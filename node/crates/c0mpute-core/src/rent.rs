@@ -1,7 +1,7 @@
 //! Rent-a-shell and rent-a-desktop (DIP 0038): the node side.
 //!
-//! c0mpute.com sells a shell (SSH with the buyer's public key) or a browser
-//! Linux desktop (KasmVNC over https, with a password) for a flat price per
+//! c0mpute.com sells a shell (SSH with the buyer's public key) or a Linux
+//! desktop (VNC, reached over the c0mpute network) for a flat price per
 //! day. Hosts are nodes with the opt-in `rent` role that c0mpute.com lists in
 //! `C0MPUTE_RENT_HOSTS`. Each host polls c0mpute.com over the signed node
 //! poll (`POST /api/v1/nodes/rentals`, signed with its identity key) for the
@@ -15,6 +15,11 @@
 //! root worker, or attested by the root `c0mpute-apps-guard` service),
 //! every capability dropped except the eight s6-overlay and sshd need,
 //! no-new-privileges, memory/CPU/pids limits, no host mounts.
+//!
+//! Desktops publish VNC on this host's loopback only. The way in is the
+//! `/c0mpute/desktop/1` libp2p stream ([`crate::desktop`]): the renter's
+//! `c0mpute rent connect`, or a gateway's WebSocket bridge for the
+//! c0mpute.com/desktop app. Nothing about a desktop listens on the internet.
 //!
 //! Expiry: s6-overlay must be PID 1, so the gameserver `timeout` wrapper does
 //! not fit. Instead the container's CMD (s6 stops the container when it
@@ -72,14 +77,15 @@ impl Kind {
     pub fn image(self) -> &'static str {
         match self {
             Kind::Shell => "lscr.io/linuxserver/openssh-server@sha256:6e3ca2367a25ad4601ccc5170c283314bbe8ae3d472ede127a606a751cba5efb",
-            Kind::Desktop => "lscr.io/linuxserver/webtop@sha256:723d89eb297e3c4096e3f96416acad3ea060e875923988ab42dee1bd974af152",
+            // Debian + Xfce + TigerVNC (ConSol), runs as uid 1000, no s6.
+            Kind::Desktop => crate::desktop::IMAGE,
         }
     }
-    /// The port inside the container: sshd, or KasmVNC's https.
+    /// The port inside the container: sshd, or VNC.
     pub fn container_port(self) -> u16 {
         match self {
             Kind::Shell => 2222,
-            Kind::Desktop => 3001,
+            Kind::Desktop => crate::desktop::VNC_PORT,
         }
     }
     pub fn memory_mb(self) -> u64 {
@@ -216,9 +222,13 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         a.push(flag.into());
         a.push(v);
     }
-    for c in CAPS {
-        a.push("--cap-add".into());
-        a.push((*c).into());
+    // The desktop image runs as an unprivileged user with no init that
+    // needs capabilities; the shell's s6 + sshd need the eight in CAPS.
+    if k == Kind::Shell {
+        for c in CAPS {
+            a.push("--cap-add".into());
+            a.push((*c).into());
+        }
     }
     if k == Kind::Desktop {
         a.push("--shm-size".into());
@@ -229,8 +239,16 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         a.push(format!("{lk}={lv}"));
     }
     a.push("-p".into());
-    a.push(format!("{host_port}:{}/tcp", k.container_port()));
-    let mut env: Vec<(String, String)> = vec![("PUID".into(), "1000".into()), ("PGID".into(), "1000".into()), ("TZ".into(), "Etc/UTC".into())];
+    // A desktop is reached over the c0mpute network only: loopback publish.
+    a.push(match k {
+        Kind::Shell => format!("{host_port}:{}/tcp", k.container_port()),
+        Kind::Desktop => format!("127.0.0.1:{host_port}:{}/tcp", k.container_port()),
+    });
+    let mut env: Vec<(String, String)> = vec![("TZ".into(), "Etc/UTC".into())];
+    if k == Kind::Shell {
+        env.push(("PUID".into(), "1000".into()));
+        env.push(("PGID".into(), "1000".into()));
+    }
     match k {
         Kind::Shell => {
             env.push(("USER_NAME".into(), USER.into()));
@@ -239,9 +257,9 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
             env.push(("SUDO_ACCESS".into(), "false".into()));
         }
         Kind::Desktop => {
-            env.push(("CUSTOM_USER".into(), USER.into()));
-            env.push(("PASSWORD".into(), d.password.clone().unwrap_or_default()));
-            env.push(("TITLE".into(), "c0mpute desktop".into()));
+            env.push(("VNC_PW".into(), d.password.clone().unwrap_or_default()));
+            env.push(("VNC_RESOLUTION".into(), crate::desktop::DEFAULT_RESOLUTION.into()));
+            env.push(("VNC_VIEW_ONLY".into(), "false".into()));
         }
     }
     for (ek, ev) in env {
@@ -249,6 +267,7 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         a.push(format!("{ek}={ev}"));
     }
     a.push(k.image().into());
+    // ConSol's entrypoint starts VNC, then execs this CMD.
     a.extend(wait_cmd());
     a
 }
@@ -321,7 +340,8 @@ pub fn reports(state: &mut State, host: Option<&str>, now: u64) -> Vec<Report> {
         .map(|l| Report {
             id: l.id.clone(),
             status: l.status.clone(),
-            address: (l.status == "running").then(|| host.map(|h| host_port_str(h, l.port))).flatten(),
+            // A desktop has no public address: it is reached over the c0mpute network.
+            address: (l.status == "running" && l.kind == Kind::Shell).then(|| host.map(|h| host_port_str(h, l.port))).flatten(),
             expires: Some(l.expires),
             error: l.error.clone(),
         })
@@ -456,8 +476,8 @@ pub async fn prepare(cfg: &crate::Config) -> Readiness {
     }
     r.reason = if !r.guard {
         Some(format!("the egress guard is not in: {}", crate::apps::guard::FIX_HINT))
-    } else if r.host.is_none() {
-        Some("no public address (set [rent] public_host or [gateway] announce)".into())
+    } else if r.host.is_none() && cfg.rent.kinds.contains(&Kind::Shell) {
+        Some("no public address for shells (set [rent] public_host or [gateway] announce, or kinds = [\"desktop\"])".into())
     } else if r.kinds.is_empty() {
         Some("no rental image could be pulled".into())
     } else {
@@ -576,8 +596,11 @@ mod tests {
         // The CMD waits on the expiry file, so the box ends itself at expiry.
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
         let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()) };
-        let j = create_argv(&d, 28002).join(" ");
-        assert!(j.contains("--shm-size 1g") && j.contains("-p 28002:3001/tcp") && j.contains("PASSWORD=Correct-Horse-9") && j.contains("--memory 4096m"));
+        let a = create_argv(&d, 28002);
+        let j = a.join(" ");
+        assert!(j.contains("--shm-size 1g") && j.contains("-p 127.0.0.1:28002:5901/tcp") && j.contains("VNC_PW=Correct-Horse-9") && j.contains("--memory 4096m"));
+        assert!(!a.iter().any(|x| x == "--cap-add"), "the desktop keeps no capabilities");
+        assert!(a.last().unwrap().contains(EXPIRES_FILE));
     }
 
     #[test]
@@ -634,6 +657,9 @@ mod tests {
         let r = reports(&mut st, Some("203.0.113.9"), 10_000);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].address.as_deref(), Some("203.0.113.9:28005"));
+        st.insert("rent_desk0000".into(), Local { id: "rent_desk0000".into(), kind: Kind::Desktop, port: 28006, expires: 20_000, status: "running".into(), error: None, ended_at: None });
+        let r = reports(&mut st, Some("203.0.113.9"), 10_000);
+        assert_eq!(r.iter().find(|x| x.id == "rent_desk0000").unwrap().address, None, "desktops are never published");
         assert_eq!(pick_port(28000, 28002, &HashSet::from([28000]), |p| p != 28001), Some(28002));
     }
 }

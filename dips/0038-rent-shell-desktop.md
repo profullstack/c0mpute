@@ -7,7 +7,7 @@ Status: live (2026-11-30)
 c0mpute.com sells two boxes by the day, $5/day each, 1 to 30 days:
 
 - **shell**: Alpine Linux + OpenSSH, log in as `c0` with the buyer's public key. 1 vCPU, 1 GiB.
-- **desktop**: Ubuntu XFCE streamed by KasmVNC over https, user `c0` and a generated password. 2 vCPU, 4 GiB.
+- **desktop**: Debian + Xfce with VNC, reached over the c0mpute network (see "Desktop access" below). 2 vCPU, 4 GiB.
 
 Surfaces: web `/rent`, `/rent/shell`, `/rent/desktop`; API `/api/v1/rentals` (+ `/<id>`, `/<id>/extend`, `/<id>/stop`);
 CLI `c0mpute rent shell|desktop|list|show|extend|stop`; MCP `rent_box`, `list_rentals`, `rental_status`, `extend_rental`, `stop_rental`.
@@ -50,7 +50,8 @@ Hardening on top:
   link-local metadata, nothing to the host but replies, and (new with this DIP, for apps too) no outbound
   25/465/587. A root worker applies it; a non-root worker (our rule) trusts the root `c0mpute-apps-guard`
   service's fresh attestation. The role hosts nothing while the guard is not in.
-- Images pinned by multi-arch index digest (linuxserver openssh-server and webtop:ubuntu-xfce).
+- Images pinned by multi-arch index digest (linuxserver openssh-server; ConSol debian-xfce-vnc for desktops,
+  which runs as uid 1000 and keeps no capabilities).
 
 Expiry: s6-overlay must be PID 1, so the gameserver `timeout` entrypoint does not work (tested: "s6-overlay-suexec:
 fatal: can only run as pid 1"). The container's CMD instead waits while `now < /etc/c0mpute-expires`; s6 stops
@@ -62,4 +63,21 @@ extension lands, so a box ends at its expiry even with the node offline. The swe
 - No read-only root (s6 images write /etc and /config) and no per-box disk quota (overlayfs on our hosts has no
   project quotas); a box is limited by RAM, CPU, pids and its lifetime.
 - No egress bandwidth cap.
-- The desktop uses KasmVNC's self-signed certificate (the browser asks once).
+- A browser session is relayed by a gateway, which could read the VNC bytes; `c0mpute rent connect` is end to end.
+
+## Desktop access over the c0mpute network
+
+A desktop publishes VNC on its host's loopback only (`127.0.0.1:<port>`); it has no public address and the
+host reports none. The way in is the libp2p protocol `/c0mpute/desktop/1` (`c0mpute-core/src/desktop.rs`):
+
+- The client opens a stream to the host's peer id and sends one line `{"v":1,"id":"<rental id>","token":"<hex>"}`.
+  The host answers `ok` and pipes the stream into the desktop's VNC port, or `err <reason>` and closes.
+- The token is derived, not stored: `sha256("c0mpute-desktop-access:" + id + ":" + password)` in hex. The host
+  already gets the id and password in the signed poll, so it checks tokens with no new field; the rent agent
+  refreshes the admitted set after every poll, so a stopped rental stops admitting at once.
+- `c0mpute rent connect <id>` forwards a local port end to end (Noise to the host's key).
+- Browsers use the c0mpute.com/desktop app (installable PWA, noVNC, mobile-first). It opens a TLS WebSocket to a
+  gateway (`/desktop/v1/ws`), sends the same hello as its first text message (plus the host peer id), and the
+  gateway opens the stream. The token never goes in a URL; the app link keeps it after `#`.
+- c0mpute.com shows the renter the link (`https://c0mpute.com/desktop#d=<base64url JSON>`: id, host, token,
+  password, expiry) once the box is running. Anyone with the link can use the desktop until it ends.

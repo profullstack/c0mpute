@@ -2974,7 +2974,13 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             if cfg.roles.contains(&Role::Rent) {
                 rent_agent::spawn(cfg.clone());
             }
+            let rent_host = cfg.roles.contains(&Role::Rent);
             let sup = Supervisor::boot(cfg).await?;
+            // Rented desktops are reached over the c0mpute network: accept
+            // VNC sessions for them on this host (DIP 0038).
+            if rent_host && let Err(e) = c0mpute_core::desktop::serve_sessions(sup.libp2p.clone()) {
+                eprintln!("rent: cannot accept desktop sessions: {e:#}");
+            }
             sup.run().await
         }
     }

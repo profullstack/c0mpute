@@ -8,7 +8,7 @@ import { PRICE_USD_PER_DAY, RentalError, type Buyer, type RentalsService } from 
 export const RENTAL_TOOLS = [
   {
     name: "rent_box",
-    description: `Rent a Linux box on c0mpute by the day, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB) or "desktop" (Ubuntu XFCE in the browser over https; 2 vCPU, 4 GiB). $${PRICE_USD_PER_DAY}/day, 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
+    description: `Rent a Linux box on c0mpute by the day, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB) or "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB). $${PRICE_USD_PER_DAY}/day, 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
     inputSchema: {
       type: "object",
       properties: {

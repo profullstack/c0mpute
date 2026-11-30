@@ -501,6 +501,46 @@ c0mpute apps destroy api --yes            # from anywhere`,
       { href: `${REPO}/docs/apps.md`, label: "apps docs" },
     ],
   },
+  {
+    slug: "desktop",
+    label: "c0mpute cloud desktop",
+    desc: "a Linux desktop for $5/day, VNC over the network",
+    summary:
+      "Rent a Linux desktop (Debian + Xfce, 2 vCPU, 4 GiB) for $5 a day from your c0mpute balance and use it from a phone or any browser with the c0mpute.com/desktop app. VNC travels over the c0mpute network: the desktop's port is never on the internet, and the desktop and its files are wiped when the rental ends.",
+    install: INSTALL,
+    example: `c0mpute rent desktop --days 1`,
+    result:
+      "You are charged only once the desktop is up. The CLI (and c0mpute.com/rent/desktop) gives you a c0mpute.com/desktop link: open it on any device and tap connect. Anyone with the link can use the desktop until it ends, so keep it private.",
+    useCases: [
+      {
+        title: "A full desktop on your phone",
+        text: "Open the link on your phone and add the desktop app to your home screen. The toolbar has a keyboard, ctrl, alt, esc, tab, right click and clipboard paste. Browser sessions go over TLS to a gateway, which relays the VNC bytes to the host over an encrypted libp2p stream.",
+        example: `c0mpute rent desktop --days 3
+# open the printed https://c0mpute.com/desktop#d=... link on the phone
+c0mpute rent show <id>        # print the link again later`,
+      },
+      {
+        title: "End-to-end VNC from your own machine",
+        text: "connect forwards a local port to the desktop over the c0mpute network with no gateway in the path. Point any VNC client at it with the password the rental shows.",
+        example: `c0mpute rent connect <id>
+# then open vnc://127.0.0.1:5901
+c0mpute rent extend <id> --days 2   # $5/day, charged now
+c0mpute rent stop <id>              # end early; files are wiped`,
+      },
+      {
+        title: "Let an agent rent one",
+        text: "The c0mpute MCP server rents, checks and stops desktops for an AI agent from your balance, after it tells you the price and you confirm.",
+        example: `# MCP at https://c0mpute.com/api/mcp
+rent_box { "kind": "desktop", "days": 1, "confirm_charge": true }
+rental_status { "id": "<id>" }   # the desktop link once it is running`,
+      },
+    ],
+    links: [
+      { href: "/rent/desktop", label: "rent a desktop" },
+      { href: "/desktop", label: "open the desktop app" },
+      { href: `${REPO}/dips/0038-rent-shell-desktop.md`, label: "DIP 0038" },
+    ],
+  },
 ];
 
 export const solutionBySlug = (slug: string) => SOLUTIONS.find((s) => s.slug === slug);
