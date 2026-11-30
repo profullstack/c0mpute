@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { kittyVirtualImage, type TextEditState } from "@profullstack/hqtui";
-import { Api, ApiError, errorMessage, LOGIN_HINT, type SyncConvo, type SyncSummary } from "./api.ts";
+import { Api, ApiError, errorMessage, LOGIN_HINT, type SyncConvo, type SyncSummary, type TurnStats } from "./api.ts";
 import { loadBench } from "./bench.ts";
 import { parseLine, HELP_COMMANDS, type Command } from "./commands.ts";
 import { expandHome, loadCreds, paths, saveCreds, saveSettings, writeJson, type PreviewMode } from "./config.ts";
@@ -433,7 +433,7 @@ export class Controller {
    */
   private async follow(
     index: number,
-    go: (onDelta: (t: string) => void, signal: AbortSignal, opts: { onRun: (id: string) => void; onReset: () => void; onStatus: (s: string) => void }) => Promise<string>,
+    go: (onDelta: (t: string) => void, signal: AbortSignal, opts: { onRun: (id: string) => void; onReset: () => void; onStatus: (s: string | TurnStats) => void }) => Promise<string>,
     run?: string,
   ): Promise<void> {
     this.abort = new AbortController();
@@ -459,6 +459,7 @@ export class Controller {
           },
           // Until the first token: show where the turn is, not a blank bubble.
           onStatus: (s) => {
+            if (typeof s !== "string") return this.patchMsg(index, { stats: s });
             if (!acc) this.patchMsg(index, { content: `// ${s}` });
           },
         },

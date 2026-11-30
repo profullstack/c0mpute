@@ -21,7 +21,7 @@ export type Decision = "once" | "always" | "deny";
 
 export type AgentEvent =
   | { type: "user"; text: string }
-  | { type: "assistant"; text: string; model?: string }
+  | { type: "assistant"; text: string; model?: string; stats?: string }
   | { type: "tool_call"; id: string; name: string; source: string; arguments: Record<string, unknown> }
   | { type: "tool_result"; id: string; name: string; output: string; error: boolean }
   | { type: "status"; text: string }
@@ -31,7 +31,7 @@ export type AgentEvent =
   | { type: "queued"; items: string[] };
 
 export interface AgentDeps {
-  complete(messages: ChatMessage[], model: string | undefined, signal?: AbortSignal): Promise<{ content: string; message?: unknown; model?: string }>;
+  complete(messages: ChatMessage[], model: string | undefined, signal?: AbortSignal): Promise<{ content: string; message?: unknown; model?: string; stats?: string }>;
   tools(): Promise<AgentTool[]>;
   /** Extra system prompt (the skills list). */
   systemExtra(): string;
@@ -137,14 +137,27 @@ export class AgentSession {
       const byName = new Map(tools.map((t) => [t.name, t]));
       for (let step = 0; step < this.maxSteps; step++) {
         if (signal?.aborted) throw new Error("stopped");
-        emit({ type: "status", text: step === 0 ? "thinking" : `thinking (step ${step + 1})` });
-        const reply = await this.deps.complete([{ role: "system", content: this.system(tools) }, ...this.messages], this.model, signal);
+        // Live: how long this step has been waiting, ticking once a second.
+        const label = step === 0 ? "thinking" : `thinking (step ${step + 1})`;
+        const t0 = Date.now();
+        const tick = () => {
+          const s = Math.round((Date.now() - t0) / 1000);
+          emit({ type: "status", text: `${label} · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` });
+        };
+        tick();
+        const timer = setInterval(tick, 1000);
+        let reply: Awaited<ReturnType<AgentDeps["complete"]>>;
+        try {
+          reply = await this.deps.complete([{ role: "system", content: this.system(tools) }, ...this.messages], this.model, signal);
+        } finally {
+          clearInterval(timer);
+        }
         const parsed = extractToolCalls(reply.content ?? "");
         const calls = [...nativeToolCalls(reply.message), ...parsed.calls];
         // Keep the raw reply (with its tool_call blocks) in history so the
         // model sees what it asked for next to the results.
         this.messages.push({ role: "assistant", content: reply.content ?? "" });
-        if (parsed.text) emit({ type: "assistant", text: parsed.text, model: reply.model });
+        if (parsed.text) emit({ type: "assistant", text: parsed.text, model: reply.model, ...(reply.stats ? { stats: reply.stats } : {}) });
         if (!calls.length) {
           emit({ type: "done" });
           return;

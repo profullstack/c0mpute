@@ -120,7 +120,7 @@ export class Api {
     model: string | null,
     onDelta: (text: string) => void,
     signal?: AbortSignal,
-    opts: { onRun?: (id: string) => void; onReset?: () => void; onStatus?: (s: string) => void } = {},
+    opts: { onRun?: (id: string) => void; onReset?: () => void; onStatus?: (s: string | TurnStats) => void } = {},
   ): Promise<string> {
     const res = await this.raw("/api/v1/chat/completions", {
       method: "POST",
@@ -146,7 +146,7 @@ export class Api {
   }
 
   /** Reattach to a resumable turn (a few tries with backoff); the replay starts at the beginning. */
-  async resumeRun(run: string, onDelta: (text: string) => void, signal?: AbortSignal, onReset?: () => void, tries = 6, onStatus?: (s: string) => void): Promise<string> {
+  async resumeRun(run: string, onDelta: (text: string) => void, signal?: AbortSignal, onReset?: () => void, tries = 6, onStatus?: (s: string | TurnStats) => void): Promise<string> {
     let last: unknown = null;
     for (let attempt = 0; attempt < tries; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, Math.min(8000, 250 * 2 ** attempt)));
@@ -211,7 +211,7 @@ export class Api {
     return { ok: true };
   }
 
-  private async readAnswer(res: Response, onDelta: (text: string) => void, signal?: AbortSignal, onStatus?: (s: string) => void): Promise<string> {
+  private async readAnswer(res: Response, onDelta: (text: string) => void, signal?: AbortSignal, onStatus?: (s: string | TurnStats) => void): Promise<string> {
     if (!res.body) throw new ApiError("empty answer stream", "http", res.status);
     let answer = "";
     const parser = sseParser((data) => {
@@ -230,6 +230,14 @@ export class Api {
       }
       return false;
     }, (line) => {
+      // ": stats {...}": live time / estimate / tokens / speed (lib/chat/live-stats.ts on the server).
+      if (onStatus && line.startsWith(": stats")) {
+        try {
+          const st = JSON.parse(line.slice(7).trim()) as TurnStats;
+          if (typeof st?.elapsed_ms === "number") onStatus(st);
+        } catch {}
+        return;
+      }
       // ": status {...}": where the turn is (queued, asking a node, running a tool).
       if (!onStatus || !line.startsWith(": status")) return;
       try {
@@ -303,4 +311,36 @@ export function sseParser(onData: (data: string) => boolean, onComment?: (line: 
     }
     return false;
   };
+}
+
+/** The server's `: stats` line (c0mpute.com lib/chat/live-stats.ts). */
+export interface TurnStats {
+  elapsed_ms: number;
+  phase: "queued" | "writing" | "done";
+  eta_ms?: number;
+  ttft_ms?: number;
+  tokens_out: number;
+  tokens_in?: number;
+  tokens_per_s?: number;
+  model?: string;
+  estimated: boolean;
+}
+
+/** "0:12 · ~45 tokens · 3.6 tok/s · first token 4.1 s · qwen2.5-coder:7b" */
+export function statsText(s: TurnStats): string {
+  const mmss = (ms: number) => {
+    const t = Math.max(0, Math.round(ms / 1000));
+    return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+  };
+  const parts = [mmss(s.elapsed_ms)];
+  if (s.phase === "queued") {
+    parts.push("waiting for a node");
+    if (s.eta_ms !== undefined) parts.push(s.eta_ms > 0 ? `about ${mmss(s.eta_ms)} left` : "past the estimate");
+  } else {
+    parts.push(`${s.estimated ? "~" : ""}${s.tokens_out} tokens`);
+    if (s.tokens_per_s) parts.push(`${s.tokens_per_s} tok/s`);
+    if (s.ttft_ms !== undefined) parts.push(`first token ${(s.ttft_ms / 1000).toFixed(1)} s`);
+  }
+  if (s.model) parts.push(s.model);
+  return parts.join(" · ");
 }

@@ -7,6 +7,7 @@ import type { TextEditState } from "@profullstack/hqtui";
 import type { BenchState } from "./bench.ts";
 import type { Creds, Settings } from "./config.ts";
 import type { FleetAction, FleetOutcome, FleetPayload, FleetRequest, TextAction } from "./fleet.ts";
+import type { TurnStats } from "./api.ts";
 import type { Job } from "./jobs.ts";
 import { emptyNode, type NodeSnapshot } from "./node.ts";
 import { idle, type Loadable, type Me, type NodesPayload, type PricingPayload, type StatusPayload } from "./network.ts";
@@ -23,6 +24,8 @@ export interface ChatMsg {
   error?: boolean;
   /** A resumable turn still streaming (reattached after a restart or a dropped connection). */
   run?: string;
+  /** Live turn stats (time, estimate, tokens, speed) from the server's `: stats` lines. */
+  stats?: TurnStats;
   at: number;
 }
 

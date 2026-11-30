@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { liveStatus } from "@/lib/chat/eta";
+import { clock as mmss, liveStatus } from "@/lib/chat/eta";
+import type { LiveStats } from "@/lib/chat/live-stats";
 import { SignInOptions } from "@/components/sign-in-options";
 import { CodeBlock } from "@/components/CodeBlock";
 import { parseImageCommand, textHistory } from "@/lib/chat/images";
@@ -159,6 +160,8 @@ type Msg = {
   status?: string;
   /** The web pages a grounded answer drew on (photo cards, [n] citations). */
   sources?: SourceCard[];
+  /** Live turn stats from the server's `: stats` lines: time, estimate, tokens, speed. */
+  stats?: LiveStats;
 };
 type VideoView = {
   /** null until POST /api/v1/videos answers. */
@@ -371,6 +374,41 @@ function statusLine(line: string): string | null {
   }
 }
 
+/** A `: stats {...}` SSE comment (lib/chat/live-stats.ts). */
+function parseStatsLine(line: string): LiveStats | null {
+  if (!line.startsWith(": stats")) return null;
+  try {
+    const s = JSON.parse(line.slice(7).trim()) as LiveStats;
+    return typeof s?.elapsed_ms === "number" ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+/** "0:12 · writing · ~45 tokens · 3.6 tok/s · first token 4.1 s · qwen2.5-coder:7b" */
+function statsText(s: LiveStats): string {
+  const parts = [mmss(s.elapsed_ms / 1000)];
+  if (s.phase === "queued") {
+    parts.push("waiting for a node");
+    if (s.eta_ms !== undefined) parts.push(s.eta_ms > 0 ? `about ${mmss(s.eta_ms / 1000)} left` : "past the estimate");
+  } else {
+    parts.push(`${s.estimated ? "~" : ""}${s.tokens_out} tokens`);
+    if (s.tokens_per_s) parts.push(`${s.tokens_per_s} tok/s`);
+    if (s.ttft_ms !== undefined) parts.push(`first token ${(s.ttft_ms / 1000).toFixed(1)} s`);
+  }
+  if (s.model) parts.push(s.model);
+  return parts.join(" · ");
+}
+
+function StatsBar({ s }: { s: LiveStats }) {
+  return (
+    <div className="mt-1 text-xs text-[var(--color-dim)] tabular-nums" title="elapsed · tokens (~ = estimated from text) · speed · time to first token · model">
+      {s.phase === "done" ? "✓ " : "⏱ "}
+      {statsText(s)}
+    </div>
+  );
+}
+
 /** Keep only well-formed http(s) sources from the stream (they come from web pages). */
 function cleanSources(raw: unknown[]): SourceCard[] {
   const out: SourceCard[] = [];
@@ -396,6 +434,7 @@ async function readStream(
   onEvent?: (e: PluginEvent) => void,
   onStatus?: (s: string) => void,
   onSources?: (s: SourceCard[]) => void,
+  onStats?: (s: LiveStats) => void,
 ) {
   const reader = res.body!.getReader();
   const dec = new TextDecoder();
@@ -424,6 +463,11 @@ async function readStream(
       const status = statusLine(line);
       if (status) {
         onStatus?.(status);
+        continue;
+      }
+      const st = parseStatsLine(line);
+      if (st) {
+        onStats?.(st);
         continue;
       }
       if (!line.startsWith("data:")) continue;
@@ -1670,6 +1714,14 @@ export function ChatApp({ error }: { error: string | null }) {
             msgs[msgs.length - 1] = { ...last, sources };
             return { ...c, messages: msgs, updated: Date.now() };
           }),
+        (stats) =>
+          update(id, (c) => {
+            const msgs = c.messages.slice();
+            const last = msgs[msgs.length - 1];
+            if (!last || last.role !== "assistant") return c;
+            msgs[msgs.length - 1] = { ...last, stats };
+            return { ...c, messages: msgs };
+          }),
       );
     }
     // Finished (or failed): the progress line is not part of the answer.
@@ -1969,6 +2021,7 @@ export function ChatApp({ error }: { error: string | null }) {
                       ))}
                   </div>
                 )}
+                {m.role === "assistant" && m.stats ? <StatsBar s={m.stats} /> : null}
                 {m.tools?.map((t) => (
                   <ToolCard
                     key={t.id}
