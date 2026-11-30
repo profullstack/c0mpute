@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { BookCallout } from "@/components/book-callout";
 import { CodeBlock } from "@/components/CodeBlock";
 import {
   duration,
@@ -390,6 +391,8 @@ $ curl -fsSL https://c0mpute.com/install.sh | sh -s -- --contact ops@example.com
           </table>
         )}
       </section>
+
+      <BookCallout source="nodes" />
 
       <p className="text-xs text-[var(--color-dim)]">
         → <Link href="/providers">running a node</Link> · <Link href="/status">network status</Link> ·{" "}

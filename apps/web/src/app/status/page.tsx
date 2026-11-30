@@ -8,6 +8,7 @@ import { getStatusPayload } from "@/lib/status";
 import type { StatusPayload } from "@/lib/status";
 import { getNetworkEarnings } from "@/lib/earnings/network-server";
 import type { NetworkEarnings, WindowKey } from "@/lib/earnings/network";
+import { BookCallout } from "@/components/book-callout";
 import { MARKET_FEE_PCT } from "@/lib/market";
 
 export const metadata = { title: "status — c0mpute" };
@@ -281,6 +282,8 @@ export default async function StatusPage() {
         rows={tagRows}
         emptyMessage="No capability advertisements received."
       />
+
+      <BookCallout source="status" />
 
       <footer className="text-xs text-[var(--color-dim)] space-y-2 pt-6 rule">
         <p>
