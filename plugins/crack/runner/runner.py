@@ -98,9 +98,9 @@ def hashcat_argv(job: dict, hashes: Path, potfile: Path, cache: Path = CACHE_DIR
         "--potfile-path", str(potfile),
         "-m", str(int(job["hash_mode"])),
     ]
-    # Device type: 1 = CPU, 2 = GPU. hashcat auto-detects, but we pin it so a
-    # CPU-only node never blocks waiting for an absent OpenCL GPU platform.
-    argv += ["-D", "2" if job.get("backend", "gpu") == "gpu" else "1"]
+    # Let hashcat auto-detect devices: a GPU job gets the card via the NVIDIA
+    # runtime, a CPU node uses pocl. Pinning -D to a device type breaks on
+    # runners where that OpenCL platform is not registered.
     rules = job.get("rules")
     if job["attack"] == "wordlist":
         argv += ["-a", "0", str(hashes), str(cache / "wordlists" / WORDLISTS[job["wordlist"]])]
@@ -178,6 +178,10 @@ def main() -> int:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         exit_code = proc.returncode
+        # Surface the engine's own output when it failed, so a device/platform
+        # problem is diagnosable from the job log instead of a bare exit code.
+        if exit_code not in (0, 1):
+            sys.stderr.write(proc.stdout.decode(errors="replace"))
     except FileNotFoundError:
         print(f"[crack] engine not installed: {argv[0]}", file=sys.stderr)
         return 3

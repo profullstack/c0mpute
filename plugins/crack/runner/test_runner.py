@@ -79,15 +79,8 @@ class Argv(unittest.TestCase):
         self.assertEqual(argv[argv.index("-a") + 1], "0")
         self.assertIn("/cache/wordlists/rockyou.txt", argv)
         self.assertIn("/cache/rules/best64.rule", argv)
-        # GPU backend -> device type 2.
-        self.assertEqual(argv[argv.index("-D") + 1], "2")
         # No shell metacharacters smuggled in: every arg is a plain token.
         self.assertTrue(all(isinstance(a, str) for a in argv))
-
-    def test_cpu_backend_pins_device_type_1(self):
-        argv = runner.hashcat_argv(good_job(backend="cpu"), Path("/j/h"),
-                                   Path("/j/p"), cache=Path("/cache"))
-        self.assertEqual(argv[argv.index("-D") + 1], "1")
 
     def test_mask_argv_uses_attack_mode_3(self):
         argv = runner.hashcat_argv(good_job(attack="mask", wordlist=None, rules=None, mask="?d?d?d?d"),
