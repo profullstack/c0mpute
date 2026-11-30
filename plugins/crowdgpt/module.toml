@@ -43,7 +43,7 @@
 [module]
 id          = "crowdgpt"
 name        = "CrowdGPT: donate idle compute"
-version     = "0.3.124"
+version     = "0.3.125"
 kind        = "donation"
 category    = "ai"
 status      = "available"

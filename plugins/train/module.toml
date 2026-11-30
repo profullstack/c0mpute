@@ -55,7 +55,7 @@
 [module]
 id          = "train"
 name        = "Fine-tune — LoRA training"
-version     = "0.3.124"
+version     = "0.3.125"
 kind        = "workload"
 category    = "ai"
 status      = "available"
