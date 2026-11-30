@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { Router, buildProfiles, MemoryStore, type Snapshot } from "@/lib/router";
-import { completionJson, routeRequest, routedChat, routedStream, sqlStatsStore, teeForLearning } from "./routed";
+import { completionJson, failoverStream, routeRequest, routedChat, routedStream, sqlStatsStore, teeForLearning } from "./routed";
 import type { Sql } from "./store";
 
 const pool = buildProfiles(["qwen2.5:0.5b", "qwen2.5:7b", "qwen3:4b", "qwen2.5-coder:7b"]);
@@ -91,5 +91,38 @@ describe("responses", () => {
     expect(await res.text()).toContain("ok");
     expect(seen.length).toBe(1);
     expect(seen[0]).toBeTruthy();
+  });
+});
+
+describe("failoverStream (2026-11-30: streamed auto failed on a busy model)", () => {
+  const sse = (parts: string[]) => new Response(sseOf(parts), { headers: { "content-type": "text/event-stream" } });
+  const busy = () => sse([": status queued\n\n", 'data: {"error":{"message":"Network is busy. Run a node or wait.","code":502}}\n\n', "data: [DONE]\n\n"]);
+  const ok = (t: string) => sse([": status\n\n", `data: {"choices":[{"delta":{"content":"${t}"},"finish_reason":null}]}\n\n`, 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', "data: [DONE]\n\n"]);
+
+  test("an error before the first token hands over to the next model", async () => {
+    const failed: string[] = [];
+    let learned = "";
+    const out = await new Response(
+      failoverStream(["a", "b", "c"], busy(), async (m) => (m === "b" ? new Response("x", { status: 502 }) : ok("hi from " + m)), {
+        failed: (m) => failed.push(m),
+        done: (m, t) => (learned = `${m}:${t}`),
+      }),
+    ).text();
+    expect(failed).toEqual(["a", "b"]);
+    expect(learned).toBe("c:hi from c");
+    expect(out).toContain("hi from c");
+    expect(out).not.toContain("Network is busy");
+    expect(out).toContain(": status");
+  });
+
+  test("the last model's error is passed to the client", async () => {
+    const out = await new Response(failoverStream(["a"], busy(), async () => busy(), { failed: () => {}, done: () => {} })).text();
+    expect(out).toContain("Network is busy");
+  });
+
+  test("a healthy first model streams straight through", async () => {
+    const out = await new Response(failoverStream(["a", "b"], ok("yo"), async () => busy(), { failed: () => {}, done: () => {} })).text();
+    expect(out).toContain('"content":"yo"');
+    expect(out).toContain("[DONE]");
   });
 });

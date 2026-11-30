@@ -220,6 +220,144 @@ export function teeForLearning(body: ReadableStream<Uint8Array>, done: (text: st
   );
 }
 
+/** First SSE `data:` payload is an error object (the network turned the job away). */
+function isErrorData(data: string): boolean {
+  try {
+    const j = JSON.parse(data) as { error?: unknown; choices?: unknown };
+    return !!j.error && !j.choices;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Stream the first model in `chain` that starts answering. Keepalive comments
+ * pass straight through; until the first `data:` line arrives nothing else is
+ * sent, so a model that fails first (HTTP error, or an error event) is
+ * dropped for the next one. Once data flows it is a plain pass-through, and
+ * the reply teaches the router like teeForLearning does.
+ */
+export function failoverStream(
+  chain: string[],
+  first: Response,
+  open: (model: string) => Promise<Response>,
+  on: {
+    failed: (model: string, ms: number) => void;
+    done: (model: string, text: string, finishReason: string | undefined, ms: number) => void;
+  },
+): ReadableStream<Uint8Array> {
+  const dec = new TextDecoder();
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let res: Response | null = first;
+      for (let i = 0; i < chain.length; i++) {
+        const model = chain[i];
+        const t0 = Date.now();
+        const last = i === chain.length - 1;
+        try {
+          if (!res) res = await open(model);
+        } catch {
+          res = null;
+        }
+        const type = res?.headers.get("content-type") ?? "";
+        if (!res || !res.ok || !res.body || !type.includes("event-stream")) {
+          on.failed(model, Date.now() - t0);
+          if (last) {
+            const msg = res ? `${model}: HTTP ${res.status}` : `${model}: unreachable`;
+            controller.enqueue(enc.encode(`data: ${JSON.stringify({ error: { message: msg, type: "c0mpute_error", code: 502 } })}\n\n`));
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+            return;
+          }
+          res = null;
+          continue;
+        }
+        const reader = res.body.getReader();
+        res = null;
+        let buf = "";
+        let held = ""; // raw text after the first data line, not yet sent
+        let started = false;
+        let text = "";
+        let finish: string | undefined;
+        let failed = false;
+        const learn = (line: string) => {
+          if (!line.startsWith("data:")) return;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") return;
+          try {
+            const j = JSON.parse(data) as { choices?: { delta?: { content?: string }; finish_reason?: string | null }[] };
+            text += j.choices?.[0]?.delta?.content ?? "";
+            finish = j.choices?.[0]?.finish_reason ?? finish;
+          } catch {
+            /* not JSON */
+          }
+        };
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const chunk = dec.decode(value, { stream: true });
+            if (started) {
+              controller.enqueue(value);
+              buf += chunk;
+            } else {
+              held += chunk;
+              buf += chunk;
+            }
+            let nl: number;
+            while ((nl = buf.indexOf("\n")) >= 0) {
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (!started) {
+                if (!line.startsWith("data:")) {
+                  // a comment / blank line before any data: forward it now
+                  continue;
+                }
+                const data = line.slice(5).trim();
+                if (isErrorData(data) && !last) {
+                  failed = true;
+                  break;
+                }
+                started = true;
+                controller.enqueue(enc.encode(held));
+                held = "";
+                learn(line);
+                continue;
+              }
+              learn(line);
+            }
+            if (failed) break;
+            if (!started && held) {
+              // forward complete comment/blank lines while still waiting
+              const cut = held.lastIndexOf("\n") + 1;
+              if (cut > 0 && !held.slice(0, cut).includes("data:")) {
+                controller.enqueue(enc.encode(held.slice(0, cut)));
+                held = held.slice(cut);
+              }
+            }
+          }
+        } catch {
+          failed = !started;
+        }
+        if (failed || (!started && !last)) {
+          await reader.cancel().catch(() => {});
+          on.failed(model, Date.now() - t0);
+          continue;
+        }
+        if (held) controller.enqueue(enc.encode(held));
+        try {
+          on.done(model, text, finish, Date.now() - t0);
+        } catch {
+          /* learning never breaks a reply */
+        }
+        controller.close();
+        return;
+      }
+      controller.close();
+    },
+  });
+}
+
 // ── the shared router ────────────────────────────────────────────────────
 
 let _router: Router | null = null;
@@ -255,20 +393,25 @@ export async function routedChat(a: RoutedChatArgs): Promise<Response> {
 
   if (a.req.stream && (opts.effort === "fast" || opts.effort === "standard")) {
     const d = await a.router.route(messages, opts, { responseFormatJson: a.responseFormatJson });
-    const model = d.plan.primary;
-    const upstream = await forwardChat(a.upstream, { ...a.req, model, stream: true }, a.signal);
-    const type = upstream.headers.get("content-type") ?? "";
-    if (!upstream.ok || !upstream.body || !type.includes("event-stream")) return upstream;
+    // The planned model first, then its fallbacks: a model that errors before
+    // its first token (HTTP error, or "Network is busy" as the first SSE data)
+    // hands over to the next one instead of failing the chat (2026-11-30).
+    const chain = [d.plan.primary, ...d.plan.fallbacks.filter((m) => m !== d.plan.primary)].slice(0, 3);
     const features = d.features;
-    const body = teeForLearning(upstream.body, (text, finish, ms) => {
-      a.router.observe(model, features, text, finish, { ms, outTokens: Math.ceil(text.length / 4) });
+    const open = (model: string) => forwardChat(a.upstream, { ...a.req, model, stream: true }, a.signal);
+    const first = await open(chain[0]);
+    const type = first.headers.get("content-type") ?? "";
+    if (chain.length === 1 && (!first.ok || !first.body || !type.includes("event-stream"))) return first;
+    const body = failoverStream(chain, first, open, {
+      failed: (model, ms) => a.router.observeFailure(model, ms),
+      done: (model, text, finish, ms) => a.router.observe(model, features, text, finish, { ms, outTokens: Math.ceil(text.length / 4) }),
     });
     return new Response(body, {
       status: 200,
       headers: {
         ...headers,
         "content-type": "text/event-stream",
-        [ROUTE_HEADER]: `pattern=single; model=${model}; streamed=true; reasons=${encodeURIComponent(d.plan.reasons.slice(-2).join(" | "))}`,
+        [ROUTE_HEADER]: `pattern=single; model=${chain[0]}; streamed=true; fallbacks=${encodeURIComponent(chain.slice(1).join(","))}; reasons=${encodeURIComponent(d.plan.reasons.slice(-2).join(" | "))}`,
       },
     });
   }

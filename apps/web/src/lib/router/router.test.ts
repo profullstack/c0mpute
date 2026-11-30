@@ -234,3 +234,39 @@ describe("engine", () => {
     expect((await reborn.route(msgs, { effort: "standard" })).plan.primary).not.toBe(first);
   });
 });
+
+describe("live capacity (2026-11-30)", () => {
+  const hello: Msg[] = [{ role: "user", content: "hello" }];
+  const prices: PriceTable = {
+    models: [
+      { model: "embeddinggemma-2:270m", input_per_m_usd: 0.01, output_per_m_usd: 0.01, live: true, market: { providers: 1, busy: 0 } },
+      { model: HOUSE_DEFAULT_MODEL, input_per_m_usd: 0.03, output_per_m_usd: 0.12, live: true, market: { providers: 5, busy: 5 } },
+      { model: "qwen3:8b", input_per_m_usd: 0.03, output_per_m_usd: 0.12, live: true, market: { providers: 0, busy: 0 } },
+      { model: "nemotron-3-nano:4b", input_per_m_usd: 0.03, output_per_m_usd: 0.12, live: true, market: { providers: 4, busy: 4 } },
+      { model: "qwen2.5-coder:7b", input_per_m_usd: 0.03, output_per_m_usd: 0.12, live: true, market: { providers: 4, busy: 3 } },
+      { model: "qwen2.5:3b", input_per_m_usd: 0.03, output_per_m_usd: 0.12, live: true, market: { providers: 1, busy: 0 } },
+    ],
+  };
+  const ids = prices.models!.map((r) => r.model);
+  const call: CallFn = async (m) => ({ text: "Hello! How can I help?", model: m });
+
+  test("embedding models are tagged and never planned", async () => {
+    expect(parseModel("embeddinggemma-2:270m").tags).toContain("embedding");
+    for (const effort of ["fast", "standard", "high"] as const) {
+      const r = new Router({ call, models: async () => buildProfiles(ids, prices) });
+      const d = await r.route(hello, { effort });
+      const all = [d.plan.primary, d.plan.escalate, ...d.plan.fallbacks, ...(d.plan.drafters ?? [])];
+      expect(all).not.toContain("embeddinggemma-2:270m");
+      expect(all).not.toContain("qwen3:8b"); // nobody serves it
+    }
+  });
+
+  test("fallbacks with a free slot come first", async () => {
+    const r = new Router({ call, models: async () => buildProfiles(ids, prices) });
+    const d = await r.route(hello, { effort: "high" });
+    const free = new Set(["qwen2.5-coder:7b", "qwen2.5:3b"]);
+    const firstSat = d.plan.fallbacks.findIndex((m) => !free.has(m));
+    const lastFree = d.plan.fallbacks.map((m) => free.has(m)).lastIndexOf(true);
+    if (firstSat >= 0) expect(lastFree).toBeLessThan(firstSat);
+  });
+});

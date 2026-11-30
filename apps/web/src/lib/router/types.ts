@@ -37,7 +37,7 @@ export type Features = {
   reasons: string[];
 };
 
-export type ModelTag = "coder" | "specialist" | "uncensored" | "reasoning" | "tiny" | "house";
+export type ModelTag = "coder" | "specialist" | "uncensored" | "reasoning" | "tiny" | "house" | "embedding";
 
 export type ModelProfile = {
   id: string;

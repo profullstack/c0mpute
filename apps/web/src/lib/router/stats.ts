@@ -11,8 +11,11 @@ import type { Category } from "./types";
 
 export const PRIOR_WEIGHT = 6;
 /** Errors in a row before a model sits out. */
-export const ERROR_STREAK_COOLDOWN = 3;
-export const COOLDOWN_MS = 2 * 60_000;
+export const ERROR_STREAK_COOLDOWN = 2;
+// A failed call on this network takes 50-100 s to surface ("Network is busy",
+// a node whose runtime died), so a 2-minute bench after 3 failures let one
+// dead model eat several minutes of every chat (2026-11-30).
+export const COOLDOWN_MS = 10 * 60_000;
 const EWMA = 0.2;
 /** One observation counts as at most this slow (ms per output token). */
 export const MAX_SAMPLE_MS_PER_TOKEN = 400;
