@@ -126,3 +126,21 @@ describe("failoverStream (2026-11-30: streamed auto failed on a busy model)", ()
     expect(out).toContain("[DONE]");
   });
 });
+
+describe("failoverStream first-data deadline", () => {
+  test("a model that only sends keepalives is replaced", async () => {
+    const silent = new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(": status queued\n\n"));
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+    const okRes = new Response(sseOf(['data: {"choices":[{"delta":{"content":"hey"},"finish_reason":null}]}\n\n', "data: [DONE]\n\n"]), { headers: { "content-type": "text/event-stream" } });
+    const failed: string[] = [];
+    const out = await new Response(failoverStream(["slow", "fast"], silent, async () => okRes, { failed: (m) => failed.push(m), done: () => {} }, 50)).text();
+    expect(failed).toEqual(["slow"]);
+    expect(out).toContain('"content":"hey"');
+  });
+});

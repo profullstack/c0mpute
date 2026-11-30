@@ -21,7 +21,10 @@ export { verify } from "./verify";
 export { Stats, MemoryStore, type StatsStore, type Snapshot } from "./stats";
 
 /** Hedge the draft at this multiple of its expected latency (per effort; none = never). */
-const HEDGE_AT: Partial<Record<Effort, number>> = { fast: 1.4, standard: 2 };
+// high/max hedge too: with no hedge a silent model held auto:high for the
+// whole first-byte wait (2026-11-30). Capped so a slow estimate cannot defer it.
+const HEDGE_AT: Partial<Record<Effort, number>> = { fast: 1.4, standard: 2, high: 2.5, max: 3 };
+const MAX_HEDGE_MS = 45_000;
 /** Never hedge sooner than this: short answers finish before a hedge helps. */
 const MIN_HEDGE_MS = 2500;
 
@@ -96,7 +99,7 @@ export class Router {
     const { plan, alternatives } = makePlan(models, features, this.stats, opts, this.deps.now?.());
     const hedgeAt = HEDGE_AT[opts.effort];
     const hedgeAfterMs =
-      opts.hedgeAfterMs ?? (hedgeAt && plan.kind !== "fuse" && plan.fallbacks.length ? Math.max(MIN_HEDGE_MS, plan.expected.latencyMs * hedgeAt) : undefined);
+      opts.hedgeAfterMs ?? (hedgeAt && plan.kind !== "fuse" && plan.fallbacks.length ? Math.min(MAX_HEDGE_MS, Math.max(MIN_HEDGE_MS, plan.expected.latencyMs * hedgeAt)) : undefined);
     try {
       return await execute({
         messages,
