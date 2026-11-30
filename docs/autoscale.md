@@ -114,7 +114,24 @@ onstart_file = "~/.config/c0mpute/vast-onstart.sh"   # gets $C0MPUTE_IDENTITY_KE
 - Each slot has its own node identity, created once under the data dir
   (`autoscale-pools/<pool>/slot-N/identity.key`) and reused on every rental,
   so the slot keeps its node id and reputation.
-- When today's spend reaches `max_usd_per_day`, every pool box is destroyed and
+- **Growth from profit** (`reinvest_share`, 0 = off): every hour the pool reads
+  your trailing-7d earnings from other buyers and your fixed GPU spend from
+  c0mpute.com (`/api/v1/operator/earnings`). Its daily budget becomes
+  `max_usd_per_day + reinvest_share x (earned - fixed spend) / 7` and its node cap
+  follows (a node all day at the price cap), never under `max_nodes` and never
+  over `max_nodes_ceiling` (8) / `max_usd_per_day_ceiling` ($50). With growth on,
+  `max_usd_per_day` is a seed and may be 0: the pool then rents only out of real
+  profit. A week of pool spend stays at or under `7 x seed + share x surplus`, so
+  the fleet keeps `(1 - share)` of its surplus. Pool boxes report to your
+  dashboard so what they earn counts.
+
+  ```toml
+  reinvest_share = 0.8
+  max_usd_per_day = 0          # seed: nothing until there is profit
+  max_nodes_ceiling = 8
+  max_usd_per_day_ceiling = 50
+  ```
+- When today's spend reaches the daily budget, every pool box is destroyed and
   nothing is rented until the next UTC day.
 - State: `<data dir>/autoscale-pools.json`; `c0mpute autoscale status` lists
   each pool's boxes and spend.
