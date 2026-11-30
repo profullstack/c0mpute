@@ -541,6 +541,46 @@ rental_status { "id": "<id>" }   # the desktop link once it is running`,
       { href: `${REPO}/dips/0038-rent-shell-desktop.md`, label: "DIP 0038" },
     ],
   },
+  {
+    slug: "exec",
+    label: "c0mpute exec",
+    desc: "run one command on the network, paid per run",
+    summary:
+      "Run one shell command on a c0mpute node and get its stdout, stderr and exit code back, paid per execution from your c0mpute balance: $0.001 a run plus $0.0001 a second, with a spend cap on every call. It is what moshscript's $(cmd) runs on, so a script can mix local code, AI and remote commands in one file.",
+    install: INSTALL,
+    example: `c0mpute exec -- uname -sm`,
+    result:
+      "The command runs in a fresh, locked-down container (no network unless asked, read-only root, 1 vCPU, 512 MiB) on one of our nodes; its output comes back once it is charged. If nothing ran (no host, the container failed to start), nothing is charged.",
+    useCases: [
+      {
+        title: "Command substitution on the network, from moshscript",
+        text: "In a .mosh file, $(cmd) runs cmd on the c0mpute network and returns its stdout, like a shell. Interpolate values with the $ tagged template: each one is shell-quoted, so a value can never become a command.",
+        example: `#!/usr/bin/env moshscript
+const arch = $(uname -m)
+const sum = $\`printf %s \${argv[0] ?? "hello"} | sha256sum\`
+console.log(arch, sum, $.last.cost_usd)`,
+      },
+      {
+        title: "From any language, over HTTP",
+        text: "POST the command with your API key. The call waits for the result (up to about 50 seconds, then poll the id). max_usd caps what this one command may cost; the timeout is cut to fit it.",
+        example: `curl -s https://c0mpute.com/api/v1/exec \\
+  -H "authorization: Bearer $C0MPUTE_KEY" \\
+  -d '{"cmd": "python3 -c \\"print(2**100)\\"", "image": "python", "max_usd": 0.01}'`,
+      },
+      {
+        title: "Fan out from a script",
+        text: "net.exec returns a promise, so a script can run many commands at once on the network and wait for all of them.",
+        example: `const runs = await Promise.all(["alpine", "debian"].map(
+  (image) => net.exec("cat /etc/os-release | head -1", { image })))
+for (const r of runs) console.log(r.stdout.trim(), r.code)`,
+      },
+    ],
+    links: [
+      { href: "/api/v1/exec/price", label: "price card (JSON)" },
+      { href: "https://moshscript.com", label: "moshscript" },
+      { href: `${REPO}/dips/0040-exec-on-the-network.md`, label: "DIP 0040" },
+    ],
+  },
 ];
 
 export const solutionBySlug = (slug: string) => SOLUTIONS.find((s) => s.slug === slug);
