@@ -83,9 +83,16 @@ export async function withPage<T>(ref: BrowserRef, fn: (page: Page) => Promise<T
     return await Promise.race([
       (async () => {
         await opened;
-        const { targetInfos } = (await raw("Target.getTargets")) as { targetInfos?: { targetId: string; type: string }[] };
-        let targetId = targetInfos?.find((t) => t.type === "page")?.targetId;
-        if (!targetId) targetId = String((await raw("Target.createTarget", { url: "about:blank" })).targetId);
+        const { targetInfos } = (await raw("Target.getTargets")) as { targetInfos?: { targetId: string; type: string; url: string }[] };
+        const pages = (targetInfos ?? []).filter((t) => t.type === "page");
+        // The browser's first about:blank tab can come up wedged (it never
+        // answers Page.* commands), so a session that has only blank tabs
+        // gets a fresh one and the blank ones are closed.
+        let targetId = pages.find((t) => t.url !== "about:blank")?.targetId;
+        if (!targetId) {
+          targetId = String((await raw("Target.createTarget", { url: "about:blank" })).targetId);
+          for (const p of pages) raw("Target.closeTarget", { targetId: p.targetId }).catch(() => {});
+        }
         const { sessionId } = (await raw("Target.attachToTarget", { targetId, flatten: true })) as { sessionId: string };
         const send: Send = (method, params) => raw(method, params ?? {}, sessionId);
         const waitFor = (event: string, ms: number) =>
