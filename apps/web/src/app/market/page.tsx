@@ -1,11 +1,12 @@
 import Link from "next/link";
 import { CodeBlock } from "@/components/CodeBlock";
+import { LaneMenu } from "@/components/market-lane-menu";
 import { getNodesPayload, priceLabel } from "@/lib/nodes";
 import { DYNAMIC_IDLE_SHARE, MARKET_FEE_PCT, UNDERCUT, OPERATOR_SHARE_PCT, splitPrice } from "@/lib/market";
 
 export const metadata = {
   title: "market — c0mpute",
-  description: `Rent GPU and CPU time from the c0mpute nodes online right now. When market settlement launches, the node operator keeps ${OPERATOR_SHARE_PCT}% of every market job and c0mpute takes a ${MARKET_FEE_PCT}% market fee; direct protocol deals pay 0%.`,
+  description: `Buy and sell humans, agents, compute, hosting, doofboxes and our agency. Rent GPU and CPU time from the c0mpute nodes online right now. When market settlement launches, the node operator keeps ${OPERATOR_SHARE_PCT}% of every market job and c0mpute takes a ${MARKET_FEE_PCT}% market fee; direct protocol deals pay 0%.`,
   alternates: { canonical: "https://c0mpute.com/market" },
 };
 
@@ -32,6 +33,8 @@ export default async function MarketPage() {
           // rent compute from the nodes online now · operators will keep {OPERATOR_SHARE_PCT}% of market jobs
         </p>
       </header>
+
+      <LaneMenu />
 
       <section className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ the split ]</h2>
@@ -120,7 +123,7 @@ export default async function MarketPage() {
         </p>
       </section>
 
-      <section className="space-y-3 text-sm leading-7">
+      <section id="rent" className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ rent ]</h2>
         <p>
           <strong className="text-[var(--color-fg)]">GPU inference.</strong> Paid
