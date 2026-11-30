@@ -164,12 +164,48 @@ pub fn inspect_guarded_network(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// `docker network inspect` of the apps network, parsed.
+pub(crate) async fn inspect_apps_network() -> Result<serde_json::Value> {
+    let bytes = docker(
+        &["network".into(), "inspect".into(), APPS_NETWORK.into()],
+        None,
+        Duration::from_secs(15),
+    )
+    .await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Whether the last non-root guard check passed, so the log says when it
+/// changes rather than on every check.
+static ATTESTED_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// Make sure the apps network exists with the egress guard on it. True when
-/// app containers can be put behind the guard; false for a non-root worker
-/// (it cannot change the firewall) or when docker or iptables refuse.
+/// app containers can be put behind the guard. A root worker puts it in
+/// place itself; a non-root worker cannot change the firewall, so it trusts
+/// a guard root installed only while that guard is attested, fresh and
+/// matches this binary's rules ([`super::guard`]). False when docker or
+/// iptables refuse, or the attestation does not hold.
 pub async fn ensure_guarded_network() -> bool {
     if !crate::container_run::is_root() {
-        return false;
+        use std::sync::atomic::Ordering;
+        return match super::guard::verify_attested().await {
+            Ok(_) => {
+                if !ATTESTED_OK.swap(true, Ordering::Relaxed) {
+                    tracing::info!("apps: the root-installed egress guard is attested again");
+                }
+                true
+            }
+            Err(e) => {
+                if ATTESTED_OK.swap(false, Ordering::Relaxed) {
+                    tracing::warn!(
+                        err = %format!("{e:#}"),
+                        "apps: this worker is not root and the root-installed egress guard is not attested; to fix: {}",
+                        super::guard::FIX_HINT
+                    );
+                }
+                false
+            }
+        };
     }
     if let Err(e) = crate::container_run::ensure_bridge_network(APPS_NETWORK, APPS_BRIDGE, "c0mpute.apps=1").await {
         tracing::warn!(err = %format!("{e:#}"), "apps: could not create the apps network");
@@ -177,15 +213,7 @@ pub async fn ensure_guarded_network() -> bool {
     }
     // Check the effective Docker network settings (including preexisting
     // networks), not just whether docker network inspect returned success.
-    let inspect = docker(
-        &["network".into(), "inspect".into(), APPS_NETWORK.into()],
-        None,
-        Duration::from_secs(15),
-    ).await;
-    let verified = inspect.and_then(|bytes| {
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        inspect_guarded_network(&value)
-    });
+    let verified = inspect_apps_network().await.and_then(|value| inspect_guarded_network(&value));
     if let Err(e) = verified {
         tracing::warn!(err = %format!("{e:#}"), "apps: refusing unverified bridge or IPv6 egress");
         return false;
@@ -200,7 +228,7 @@ pub fn network_for(guarded: bool, required: bool) -> std::result::Result<Option<
     match (guarded, required) {
         (true, _) => Ok(Some(APPS_NETWORK)),
         (false, true) => Err(
-            "[apps] require_egress_guard is set and the egress guard is not in place (it needs a root worker, docker and iptables)".into(),
+            "[apps] require_egress_guard is set and the egress guard is not in place (it needs a root worker, or on a non-root worker the root c0mpute-apps-guard service; see docs/apps.md)".into(),
         ),
         (false, false) => Ok(None),
     }

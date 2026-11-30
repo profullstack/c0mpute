@@ -1,0 +1,48 @@
+# c0mpute apps egress guard, as root, for a worker that is NOT root.
+#
+# A non-root worker cannot add the iptables rules that keep app containers
+# off the LAN, the host and cloud metadata addresses, so with the default
+# `[apps] require_egress_guard = true` it runs no apps. This oneshot does it
+# for it: `c0mpute apps guard install` creates the c0mpute-apps docker
+# network (bridge c0apps0), applies the guard rules (idempotent) and writes
+# the root-owned attestation /run/c0mpute/apps-guard.json the worker checks.
+# iptables rules are lost on reboot, docker restart and `ufw reload`, and the
+# worker trusts an attestation for 3 minutes only, so c0mpute-apps-guard.timer
+# re-runs this every minute.
+#
+# Install (system units, as root):
+#
+#   sudo install -m 0755 -o root -g root ~/.c0mpute/bin/c0mpute /usr/local/bin/c0mpute
+#   sudo cp scripts/systemd/c0mpute-apps-guard.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now c0mpute-apps-guard.timer
+#   sudo systemctl enable c0mpute-apps-guard.service   # also re-run after docker (re)starts
+#   c0mpute apps guard status                          # as the worker's user
+#
+# The binary must be root-owned (not the worker user's ~/.c0mpute/bin copy:
+# a root service must not run a file another user can replace) and the same
+# version as the worker's, since the worker only trusts the rule set its own
+# binary would apply. Re-run the `install -m 0755` line after each upgrade.
+#
+# See docs/apps.md ("Non-root workers") for the trust model.
+
+[Unit]
+Description=c0mpute apps egress guard (iptables + attestation for a non-root worker)
+Documentation=https://github.com/profullstack/c0mpute/blob/master/docs/apps.md
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+# Ordering only applies to a system worker unit; a user unit starts on its
+# own and picks the guard up within a minute (it re-checks every 30 s).
+Before=c0mpute-worker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/c0mpute apps guard install
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+TimeoutStartSec=60
+
+[Install]
+# Started at boot, and again whenever docker starts (a docker restart
+# recreates its chains and can drop the rules).
+WantedBy=multi-user.target docker.service

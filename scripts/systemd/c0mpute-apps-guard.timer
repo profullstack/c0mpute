@@ -1,0 +1,18 @@
+# Re-applies the c0mpute apps egress guard every minute (see
+# c0mpute-apps-guard.service). The non-root worker trusts the attestation for
+# 3 minutes, so a missed run or two does not stop apps, but a guard nobody
+# re-applies does.
+#
+#   sudo systemctl enable --now c0mpute-apps-guard.timer
+
+[Unit]
+Description=Re-apply the c0mpute apps egress guard every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=c0mpute-apps-guard.service
+
+[Install]
+WantedBy=timers.target
