@@ -449,6 +449,8 @@ pub struct Libp2pNetwork {
     /// Where this node's key material lives (the Scallion relay key is
     /// loaded from here on demand).
     identity_dir: PathBuf,
+    /// Opens and accepts raw protocol streams ([`Self::stream_control`]).
+    stream_control: libp2p_stream::Control,
 }
 
 /// A fresh instance id: zero-padded unix-ms start time, `-`, 8 random hex
@@ -520,6 +522,7 @@ impl Libp2pNetwork {
                 .with_context(|| format!("dial bootstrap {addr}"))?;
         }
 
+        let stream_control = task.swarm.lock().await.behaviour().stream.new_control();
         tokio::spawn(task.run(cmd_rx));
 
         if let Ok(mut h) = rpc_handlers.write() {
@@ -540,6 +543,7 @@ impl Libp2pNetwork {
             job_secret,
             instance_id: new_instance_id(),
             identity_dir,
+            stream_control,
         })
     }
 
@@ -567,6 +571,13 @@ impl Libp2pNetwork {
     /// our peer id with [`crate::identity::verify_peer_signature`].
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
         self.keypair.sign(msg).map_err(|e| anyhow!("sign: {e}"))
+    }
+
+    /// A handle for raw protocol streams on this swarm: open one to a peer
+    /// (dialing it if needed) or accept a protocol. A protocol is only
+    /// advertised to peers while something holds its `accept` handle.
+    pub fn stream_control(&self) -> libp2p_stream::Control {
+        self.stream_control.clone()
     }
 
     /// This node's persisted Scallion relay static key, created on first
@@ -910,6 +921,11 @@ struct C0mputeBehaviour {
     dcutr: dcutr::Behaviour,
     /// Whether we are publicly dialable; confirms external addresses.
     autonat: autonat::Behaviour,
+    /// Raw protocol streams. Inert until a service calls
+    /// `Control::accept` for its protocol: nothing is advertised or accepted
+    /// before that. The Scallion link layer (`scallion_link`) uses it, and
+    /// only when the operator turned relay carrying on.
+    stream: libp2p_stream::Behaviour,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -1151,6 +1167,7 @@ impl SwarmTask {
                     },
                 );
                 Ok(C0mputeBehaviour {
+                    stream: libp2p_stream::Behaviour::new(),
                     kad,
                     identify,
                     ping,
