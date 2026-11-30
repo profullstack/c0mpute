@@ -902,6 +902,9 @@ impl Supervisor {
             // Seeding: what this node seeds (`c0mpute seeding list`). GET
             // only; no route adds a torrent.
             app = app.merge(crate::seeding_node::router());
+            // Rented desktops: browsers reach them through this gateway
+            // (WebSocket -> libp2p stream to the rent host).
+            app = app.merge(crate::desktop::router(self.libp2p.clone()));
             if let Some(h) = &hosting {
                 let mut r = h.router();
                 if let Some(g) = &x402 {

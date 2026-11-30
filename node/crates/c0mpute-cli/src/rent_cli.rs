@@ -57,6 +57,13 @@ enum Sub {
     },
     /// End a rental now (unused days are not refunded).
     Stop { id: String },
+    /// Reach a rented desktop over the c0mpute network: forward a local port,
+    /// then point any VNC client at it (end to end, no gateway in the path).
+    Connect {
+        id: String,
+        #[arg(long, default_value = "127.0.0.1:5901")]
+        listen: std::net::SocketAddr,
+    },
 }
 
 pub async fn run(args: &[String]) -> Result<()> {
@@ -99,6 +106,22 @@ pub async fn run(args: &[String]) -> Result<()> {
         Sub::Stop { id } => {
             let v = call(&url, &key, reqwest::Method::POST, &format!("/api/v1/rentals/{}/stop", enc(&id)), None).await?;
             print_rental(&v["rental"], cli.json)
+        }
+        Sub::Connect { id, listen } => {
+            let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
+            let r = &v["rental"];
+            let d = &r["desktop"];
+            let (Some(host), Some(token)) = (d["host"].as_str(), d["token"].as_str()) else {
+                bail!("{id} is not a running desktop ({})", r["status"].as_str().unwrap_or("?"));
+            };
+            let rid = r["id"].as_str().unwrap_or(&id).to_string();
+            let sup = c0mpute_core::Supervisor::boot_buyer(c0mpute_core::Config::default()).await?;
+            // Let the swarm find peers before the dial.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            eprintln!("reaching {rid} on host {host} over the c0mpute network ...");
+            drop(c0mpute_core::desktop::open_session(&sup.libp2p, host, &rid, token, Duration::from_secs(60)).await?);
+            println!("connect a VNC client to vnc://{listen}  (password {}); Ctrl-C to stop", r["password"].as_str().unwrap_or("?"));
+            c0mpute_core::desktop::forward(sup.libp2p.clone(), host.to_string(), rid, token.to_string(), listen).await
         }
     }
 }
@@ -179,8 +202,12 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
     }
     println!("{}", summary(r));
     if let Some(p) = r["password"].as_str() {
-        println!("  user: {}  password: {p}", r["user"].as_str().unwrap_or("c0"));
-        println!("  (self-signed certificate: your browser asks once)");
+        println!("  VNC password: {p}");
+    }
+    if let Some(link) = r["desktop"]["link"].as_str() {
+        println!("  open on any device (phone too): {link}");
+        println!("  or any VNC client, end to end: c0mpute rent connect {}", r["id"].as_str().unwrap_or("<id>"));
+        println!("  anyone with the link can use the desktop until it ends; keep it private");
     }
     if let Some(e) = r["error"].as_str() {
         println!("  {e}");

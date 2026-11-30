@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import type { Sql } from "../chat/store";
+import { accessToken } from "./desktop";
 import { RENTAL_TOOLS, rentalTool } from "./mcp";
 import { chunks, createRentalsService, parseHosts, parseHostState, RentalError, validSshKey, type Charger } from "./service";
 import { createRentalsStore } from "./store";
@@ -78,14 +80,22 @@ describe("rentals", () => {
     expect((await svc.get(buyer, r.id)).status).toBe("starting");
     // It reports running: charged 10 + 2 days, clock starts now.
     advance(60_000);
-    const report = { ready: true, kinds: ["shell", "desktop"], free: 3, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28001" }] };
+    // A desktop reports no address: it is reached over the c0mpute network.
+    const report = { ready: true, kinds: ["shell", "desktop"], free: 3, rentals: [{ id: r.id, status: "running" }] };
     const second = await svc.hostPoll(HOST, parseHostState(report)!);
     expect(charges.map((c) => [c.kind, c.cost_usd, c.idem_key])).toEqual([
       ["rent.desktop", 50, `rent:${r.id}:start:0`],
       ["rent.desktop", 10, `rent:${r.id}:start:1`],
     ]);
     const up = await svc.get(buyer, r.id);
-    expect(up).toMatchObject({ status: "running", days_paid: 12, charged_usd: 60, connect: "https://203.0.113.9:28001/", user: "c0" });
+    expect(up).toMatchObject({ status: "running", days_paid: 12, charged_usd: 60, user: "c0" });
+    // The renter gets the c0mpute.com/desktop link and what `rent connect` needs.
+    expect(up.connect).toMatch(/^https:\/\/c0mpute\.com\/desktop#d=[A-Za-z0-9_-]+$/);
+    expect(up.desktop).toMatchObject({ host: HOST, token: accessToken(r.id, r.password!) });
+    const payload = JSON.parse(Buffer.from(up.connect!.split("#d=")[1]!, "base64url").toString());
+    expect(payload).toMatchObject({ v: 1, id: r.id, w: HOST, p: r.password, a: accessToken(r.id, r.password!), e: Math.floor((now() + 12 * DAY) / 1000) });
+    // Same derivation as the node (c0mpute-core desktop.rs access_token).
+    expect(accessToken("rent_abc12345", "pw")).toBe(createHash("sha256").update("c0mpute-desktop-access:rent_abc12345:pw").digest("hex"));
     expect(Date.parse(up.expires_at!)).toBe(now() + 12 * DAY);
     expect(second.rentals[0]!.expires).toBe(Math.floor((now() + 12 * DAY) / 1000));
     // The same report again charges nothing more.

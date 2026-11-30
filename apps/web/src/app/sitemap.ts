@@ -24,6 +24,7 @@ const staticPages: MetadataRoute.Sitemap = [
   { url: `${BASE}/rent`,               priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/rent/shell`,         priority: 0.8,  changeFrequency: "weekly" },
   { url: `${BASE}/rent/desktop`,       priority: 0.8,  changeFrequency: "weekly" },
+  { url: `${BASE}/desktop`,            priority: 0.7,  changeFrequency: "weekly" },
   { url: `${BASE}/advisor/finance`,    priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/gallery/submit`,     priority: 0.7,  changeFrequency: "monthly" },
   { url: `${BASE}/temporal`,           priority: 0.8,  changeFrequency: "monthly" },

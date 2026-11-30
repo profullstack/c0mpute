@@ -13,6 +13,7 @@
 // when the renter stops early (said on every surface).
 
 import { randomBytes } from "node:crypto";
+import { accessToken, desktopLink } from "./desktop";
 import { ACTIVE, type Rental, type RentalKind, type RentalsStore } from "./store";
 
 export const PRICE_USD_PER_DAY = 5;
@@ -30,7 +31,11 @@ export const USER = "c0";
 
 export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs: string }> = {
   shell: { title: "Rent-a-shell", blurb: "A Linux shell you SSH into with your own key.", specs: "1 vCPU, 1 GiB RAM, Alpine Linux, OpenSSH" },
-  desktop: { title: "Rent-a-desktop", blurb: "A full Linux desktop (Ubuntu XFCE) in your browser.", specs: "2 vCPU, 4 GiB RAM, Ubuntu XFCE over KasmVNC (https)" },
+  desktop: {
+    title: "Rent-a-desktop",
+    blurb: "A full Linux desktop (Debian + Xfce) on your phone or in any browser, reached over the c0mpute network.",
+    specs: "2 vCPU, 4 GiB RAM, Debian + Xfce, VNC over the c0mpute network",
+  },
 };
 
 export class RentalError extends Error {
@@ -91,7 +96,13 @@ function host(address: string | null): { host: string; port: number } | null {
 export function view(r: Rental) {
   const h = host(r.address);
   const live = r.status === "running";
-  const connect = !h || !live ? null : r.kind === "shell" ? `ssh -p ${h.port} ${USER}@${h.host}` : `https://${h.host.includes(":") ? `[${h.host}]` : h.host}:${h.port}/`;
+  // A desktop has no public address: it is reached over the c0mpute network
+  // (the app link, or `c0mpute rent connect`), so it needs the host's peer id.
+  const desk =
+    r.kind === "desktop" && live && r.host_peer && r.password && r.expires_at
+      ? { host: r.host_peer, token: accessToken(r.id, r.password), link: desktopLink({ id: r.id, host: r.host_peer, password: r.password, expiresAt: r.expires_at }) }
+      : null;
+  const connect = r.kind === "desktop" ? (desk?.link ?? null) : !h || !live ? null : `ssh -p ${h.port} ${USER}@${h.host}`;
   return {
     id: r.id,
     kind: r.kind,
@@ -108,6 +119,7 @@ export function view(r: Rental) {
     user: USER,
     connect,
     ...(r.kind === "desktop" && ACTIVE.includes(r.status) ? { password: r.password } : {}),
+    ...(desk ? { desktop: desk } : {}),
     error: r.error,
   };
 }

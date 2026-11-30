@@ -134,13 +134,12 @@ export function RentPanel(p: { kind?: "shell" | "desktop"; price: number; next: 
                   ) : (
                     <>
                       <p>
-                        <a href={r.connect} target="_blank" rel="noreferrer">
-                          open the desktop →
-                        </a>{" "}
-                        <span className="text-[var(--color-dim)] text-xs">(self-signed certificate: your browser asks once)</span>
+                        <a href={r.connect}>open the desktop →</a>{" "}
+                        <span className="text-[var(--color-dim)] text-xs">(works on a phone; add it to your home screen)</span>
                       </p>
-                      <p className="font-mono text-xs">
-                        user {r.user} · password {r.password}
+                      <p className="text-xs text-[var(--color-dim)]">
+                        VNC client instead: <code>c0mpute rent connect {r.id}</code> (password <code>{r.password}</code>). Anyone with the
+                        open link can use the desktop until it ends.
                       </p>
                     </>
                   )}

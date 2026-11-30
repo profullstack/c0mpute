@@ -110,15 +110,35 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
     let desired: Vec<Desired> = serde_json::from_value(v["rentals"].clone()).unwrap_or_default();
     if !ready.ready() {
         // Still stop what must stop, never start anything.
-        let stops: Vec<Desired> = desired.into_iter().filter(|d| d.action == "stop").collect();
+        let stops: Vec<Desired> = desired.iter().filter(|d| d.action == "stop").cloned().collect();
         rent::reconcile(&stops, &mut state, &rent::RentConfig { max_rentals: 0, ..cfg.rent.clone() }, now_s()).await;
         rent::save_state(&path, &state)?;
+        admit_desktops(&state, &desired);
         return Ok(false);
     }
     let before = state.clone();
     rent::reconcile(&desired, &mut state, &cfg.rent, now_s()).await;
     rent::save_state(&path, &state)?;
+    admit_desktops(&state, &desired);
     Ok(state != before)
+}
+
+/// Keep the desktop session admit list current: running desktops here, with
+/// the password c0mpute.com sent in this poll (the access token derives from
+/// it). Called after every poll, so a stopped desktop stops admitting at once.
+fn admit_desktops(state: &rent::State, desired: &[Desired]) {
+    c0mpute_core::desktop::admit().set(desktop_admits(state, desired));
+}
+
+pub fn desktop_admits(state: &rent::State, desired: &[Desired]) -> Vec<(String, u16, String, u64)> {
+    state
+        .values()
+        .filter(|l| l.kind == rent::Kind::Desktop && l.status == "running")
+        .filter_map(|l| {
+            let pw = desired.iter().find(|d| d.id == l.id && d.action == "run")?.password.clone()?;
+            Some((l.id.clone(), l.port, pw, l.expires))
+        })
+        .collect()
 }
 
 #[cfg(test)]

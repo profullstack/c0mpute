@@ -1,0 +1,317 @@
+/* c0mpute desktop: mobile first. Base rules are the phone layout; the
+   min-width queries widen it. Colors come from the site tokens. */
+
+.dk-home {
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 1.5rem 1rem calc(3rem + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 1.75rem;
+  font-size: 0.9rem;
+  line-height: 1.7;
+}
+
+.dk-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+.dk-section h2 {
+  font-weight: 600;
+  color: var(--color-fg);
+}
+
+.dk-notice {
+  border: 1px solid var(--color-accent-dim);
+  background: var(--color-panel);
+  padding: 0.6rem 0.8rem;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.dk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.dk-card {
+  border: 1px solid var(--color-line);
+  background: var(--color-card);
+  border-radius: 8px;
+  padding: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.dk-card-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  word-break: break-all;
+}
+.dk-left {
+  color: var(--color-fg);
+}
+.dk-ended {
+  color: var(--color-warn);
+}
+.dk-meta {
+  color: var(--color-dim);
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+
+.dk-actions,
+.dk-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.dk-row .dk-input {
+  flex: 1 1 12rem;
+}
+
+/* Touch targets: 44px minimum. */
+.dk-btn {
+  min-height: 44px;
+  padding: 0 1rem;
+  border: 1px solid var(--color-rule);
+  background: var(--color-panel);
+  color: var(--color-fg);
+  border-radius: 6px;
+  font: inherit;
+}
+.dk-btn:disabled {
+  opacity: 0.4;
+}
+.dk-primary {
+  border-color: var(--color-accent-dim);
+  color: var(--color-accent);
+}
+.dk-input {
+  min-height: 44px;
+  width: 100%;
+  padding: 0 0.75rem;
+  border: 1px solid var(--color-rule);
+  background: var(--color-bg);
+  color: var(--color-fg);
+  border-radius: 6px;
+  /* 16px stops iOS zooming the page on focus. */
+  font-size: 16px;
+}
+.dk-label {
+  color: var(--color-dim);
+  font-size: 0.8rem;
+}
+.dk-code {
+  background: var(--color-panel);
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  padding: 0.75rem;
+  overflow-x: auto;
+  font-size: 0.8rem;
+  white-space: pre;
+}
+.dk-bullets {
+  list-style: disc;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+/* ── viewer: covers the whole viewport, above the site chrome ── */
+
+.dk-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  height: 100vh;
+  height: 100dvh;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  background: #000;
+  color: var(--color-fg);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  overscroll-behavior: none;
+}
+
+.dk-topbar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0 0.25rem 0 0.75rem;
+  min-height: 40px;
+  background: var(--color-bg);
+  border-bottom: 1px solid var(--color-line);
+  font-size: 0.8rem;
+}
+.dk-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dk-tbtn {
+  min-width: 44px;
+  min-height: 40px;
+  background: none;
+  border: 0;
+  color: var(--color-dim);
+  font-size: 1rem;
+}
+
+.dk-screen {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+  /* The canvas handles gestures itself; no page pan, pinch or double-tap zoom. */
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.dk-screen > div {
+  width: 100% !important;
+  height: 100% !important;
+  background: #000 !important;
+}
+
+.dk-overlay {
+  position: absolute;
+  inset: 40px 0 auto 0;
+  bottom: calc(56px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  padding: 1rem;
+  text-align: center;
+  background: rgb(0 0 0 / 0.75);
+}
+.dk-warn {
+  color: var(--color-warn);
+  max-width: 30rem;
+  word-break: break-word;
+}
+.dk-spinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid var(--color-accent-dim);
+  border-top-color: var(--color-accent);
+  border-radius: 50%;
+  animation: dk-spin 0.9s linear infinite;
+}
+@keyframes dk-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dk-spinner {
+    animation: none;
+  }
+}
+
+.dk-toast {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(68px + env(safe-area-inset-bottom));
+  max-width: calc(100% - 2rem);
+  padding: 0.5rem 0.9rem;
+  border-radius: 6px;
+  background: var(--color-panel);
+  border: 1px solid var(--color-accent-dim);
+  font-size: 0.8rem;
+  z-index: 2;
+}
+
+/* The soft-keyboard sink: focusable but invisible, kept on screen so iOS
+   raises the keyboard. */
+.dk-kb {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  font-size: 16px;
+  border: 0;
+  padding: 0;
+  resize: none;
+  pointer-events: none;
+}
+
+.dk-toolbar,
+.dk-more {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: var(--color-bg);
+  border-top: 1px solid var(--color-line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.dk-toolbar {
+  padding-bottom: calc(4px + env(safe-area-inset-bottom));
+}
+.dk-more {
+  position: absolute;
+  left: env(safe-area-inset-left);
+  right: env(safe-area-inset-right);
+  bottom: calc(56px + env(safe-area-inset-bottom));
+  flex-wrap: wrap;
+  z-index: 1;
+}
+.dk-key {
+  flex: 1 0 auto;
+  min-width: 44px;
+  min-height: 48px;
+  padding: 0 0.6rem;
+  border: 1px solid var(--color-rule);
+  background: var(--color-panel);
+  color: var(--color-fg);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 0.85rem;
+  touch-action: manipulation;
+}
+.dk-key.on {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  background: var(--color-card);
+}
+
+/* Wider screens: the toolbar keeps its keys compact and centered. */
+@media (min-width: 48rem) {
+  .dk-home {
+    padding-top: 3rem;
+  }
+  .dk-toolbar {
+    justify-content: center;
+  }
+  .dk-key {
+    flex: 0 0 auto;
+    min-height: 40px;
+  }
+}
+
+/* Landscape phones: give the desktop every pixel of height. */
+@media (orientation: landscape) and (max-height: 30rem) {
+  .dk-topbar {
+    display: none;
+  }
+  .dk-viewer {
+    grid-template-rows: 0 1fr auto;
+  }
+  .dk-key {
+    min-height: 40px;
+  }
+  .dk-overlay {
+    inset: 0 0 auto 0;
+  }
+}
