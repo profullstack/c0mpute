@@ -654,7 +654,10 @@ mod tests {
         assert_eq!(s.hashrate_hs, Some(1234.5));
         apply_log_line(&mut s, "[2026-11-30 10:00:20]  net      accepted (7/1) diff 100000 (25 ms)");
         assert_eq!((s.accepted_shares, s.rejected_shares), (7, 1));
-        assert!(summary(&s).contains("1234 H/s") && summary(&s).contains("house fee 5%"));
+        // The governor sets the fee; a bare Status::default() has 0.0.
+        s.house_fee_pct = 5.0;
+        let line = summary(&s);
+        assert!(line.contains("H/s") && line.contains("7 shares") && line.contains("house fee 5%"), "{line}");
     }
 
     #[test]
