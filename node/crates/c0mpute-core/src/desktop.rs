@@ -19,6 +19,7 @@
 //! it ends: it carries the token and the password.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -200,31 +201,40 @@ pub async fn forward(net: Arc<Libp2pNetwork>, host_peer: String, id: String, tok
 /// the rent agent received ([`Admit::set`]).
 #[derive(Default)]
 pub struct Admit {
-    desktops: Mutex<HashMap<String, (u16, String, u64)>>,
+    /// rental id -> (VNC address, access token, expires). Loopback for a
+    /// container desktop; a Mac VM's address on the host-only VM network.
+    desktops: Mutex<HashMap<String, (SocketAddr, String, u64)>>,
     sessions: Mutex<HashMap<String, Arc<AtomicUsize>>>,
 }
 
 impl Admit {
     /// Replace the admitted desktops: `(rental id, loopback port, password, expires)`.
     pub fn set(&self, running: impl IntoIterator<Item = (String, u16, String, u64)>) {
+        self.set_targets(running.into_iter().map(|(id, port, pw, exp)| (id, SocketAddr::from(([127, 0, 0, 1], port)), pw, exp)));
+    }
+
+    /// Replace the admitted desktops with explicit VNC addresses: `(rental
+    /// id, address, password, expires)`. Rented Macs (DIP 0044) use this: the
+    /// VM's Screen Sharing is on the host's VM network, never the internet.
+    pub fn set_targets(&self, running: impl IntoIterator<Item = (String, SocketAddr, String, u64)>) {
         if let Ok(mut g) = self.desktops.lock() {
-            *g = running.into_iter().map(|(id, port, pw, exp)| { let t = access_token(&id, &pw); (id, (port, t, exp)) }).collect();
+            *g = running.into_iter().map(|(id, addr, pw, exp)| { let t = access_token(&id, &pw); (id, (addr, t, exp)) }).collect();
         }
     }
 
-    pub fn authorize(&self, hello: &Hello, now: u64) -> std::result::Result<u16, &'static str> {
+    pub fn authorize(&self, hello: &Hello, now: u64) -> std::result::Result<SocketAddr, &'static str> {
         if hello.v != 1 || !crate::rent::valid_id(&hello.id) || !is_hex(&hello.token, 64) {
             return Err("bad hello");
         }
         let g = self.desktops.lock().map_err(|_| "busy")?;
-        let Some((port, token, exp)) = g.get(&hello.id) else { return Err("no such desktop on this host") };
+        let Some((addr, token, exp)) = g.get(&hello.id) else { return Err("no such desktop on this host") };
         if !same(token, &hello.token) {
             return Err("wrong access token");
         }
         if *exp <= now {
             return Err("the rental has ended");
         }
-        Ok(*port)
+        Ok(*addr)
     }
 }
 
@@ -256,7 +266,7 @@ fn now_secs() -> u64 {
 async fn session(admit: Arc<Admit>, mut stream: P2pStream) -> Result<()> {
     let line = tokio::time::timeout(Duration::from_secs(15), read_line(&mut stream, MAX_HELLO)).await.context("no hello")??;
     let hello: Hello = serde_json::from_str(&line).context("hello is not JSON")?;
-    let port = match admit.authorize(&hello, now_secs()) {
+    let addr = match admit.authorize(&hello, now_secs()) {
         Ok(p) => p,
         Err(e) => {
             let _ = stream.write_all(format!("err {e}\n").as_bytes()).await;
@@ -271,7 +281,7 @@ async fn session(admit: Arc<Admit>, mut stream: P2pStream) -> Result<()> {
         bail!("too many sessions");
     }
     let res = async {
-        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.context("the desktop's VNC port")?;
+        let tcp = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(addr)).await.context("the desktop's VNC port timed out")?.context("the desktop's VNC port")?;
         tcp.set_nodelay(true).ok();
         stream.write_all(b"ok\n").await?;
         stream.flush().await?;
@@ -393,7 +403,7 @@ mod tests {
         let a = Admit::default();
         a.set([("rent_abc12345".to_string(), 28002u16, "Correct-Horse-9".to_string(), 100u64)]);
         let h = |tok: &str| Hello { v: 1, id: "rent_abc12345".into(), token: tok.into() };
-        assert_eq!(a.authorize(&h(&t), 50), Ok(28002));
+        assert_eq!(a.authorize(&h(&t), 50), Ok(SocketAddr::from(([127, 0, 0, 1], 28002))));
         assert_eq!(a.authorize(&h(&"0".repeat(64)), 50), Err("wrong access token"));
         assert_eq!(a.authorize(&h(&t), 100), Err("the rental has ended"));
         assert_eq!(a.authorize(&Hello { v: 1, id: "rent_zzzzzzzz".into(), token: t.clone() }, 50), Err("no such desktop on this host"));

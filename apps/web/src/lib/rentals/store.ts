@@ -28,6 +28,15 @@ export const RENTALS_SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_rentals_user ON rentals(user_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_rentals_status ON rentals(status, host_peer)`,
+  // The last signed poll from each rental host: what it offers and has room for (rent-a-mac availability).
+  `CREATE TABLE IF NOT EXISTS rent_hosts (
+     peer      TEXT PRIMARY KEY,
+     ready     INTEGER NOT NULL DEFAULT 0,
+     kinds     TEXT NOT NULL DEFAULT '',
+     free      INTEGER NOT NULL DEFAULT 0,
+     mac_free  INTEGER NOT NULL DEFAULT 0,
+     seen_at   TEXT NOT NULL
+   )`,
 ];
 
 /**
@@ -39,9 +48,13 @@ export const RENTALS_MIGRATIONS = [
   `ALTER TABLE rentals ADD COLUMN minutes INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE rentals ADD COLUMN minutes_paid INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE rentals ADD COLUMN egress TEXT`,
+  // Rent-a-mac (DIP 0044): the daily price it was sold at (0 on older rows: $5),
+  // and the license terms the renter accepted (version + time).
+  `ALTER TABLE rentals ADD COLUMN price_usd_per_day REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE rentals ADD COLUMN terms TEXT`,
 ];
 
-export type RentalKind = "shell" | "desktop" | "browser";
+export type RentalKind = "shell" | "desktop" | "browser" | "mac";
 /**
  * pending: paid for nothing yet, waiting for a host. starting: handed to a
  * host. running: up and charged. stopping: the renter ended it, the host has
@@ -64,6 +77,10 @@ export type Rental = {
   minutes_paid: number;
   /** Browser sessions: "direct" (Scallion egress is not offered yet). */
   egress: string | null;
+  /** The daily price it was sold at; 0 on rows from before it was stored ($5). */
+  price_usd_per_day: number;
+  /** Macs: the license terms the renter accepted, "<version>:<time>". */
+  terms: string | null;
   ssh_key: string | null;
   password: string | null;
   host_peer: string | null;
@@ -90,6 +107,8 @@ const toRental = (r: Row): Rental => ({
   minutes: Number(r.minutes ?? 0),
   minutes_paid: Number(r.minutes_paid ?? 0),
   egress: s(r.egress),
+  price_usd_per_day: Number(r.price_usd_per_day ?? 0),
+  terms: s(r.terms),
   ssh_key: s(r.ssh_key),
   password: s(r.password),
   host_peer: s(r.host_peer),
@@ -103,7 +122,9 @@ const toRental = (r: Row): Rental => ({
   updated_at: String(r.updated_at),
 });
 
-const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "egress", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
+const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "egress", "price_usd_per_day", "terms", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
+
+export type RentHost = { peer: string; ready: boolean; kinds: string[]; free: number; mac_free: number; seen_at: string };
 
 export function createRentalsStore(sql: Sql) {
   let ready: Promise<void> | null = null;
@@ -145,6 +166,26 @@ export function createRentalsStore(sql: Sql) {
     async forHost(peer: string): Promise<Rental[]> {
       await ensure();
       return (await sql.all(`SELECT * FROM rentals WHERE host_peer = ? AND status IN ('starting', 'running', 'stopping') ORDER BY created_at`, [peer])).map(toRental);
+    },
+    /** Record a host's latest poll. */
+    async saveHost(h: RentHost): Promise<void> {
+      await ensure();
+      await sql.run(
+        `INSERT INTO rent_hosts (peer, ready, kinds, free, mac_free, seen_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(peer) DO UPDATE SET ready = excluded.ready, kinds = excluded.kinds, free = excluded.free, mac_free = excluded.mac_free, seen_at = excluded.seen_at`,
+        [h.peer, h.ready ? 1 : 0, h.kinds.join(","), h.free, h.mac_free, h.seen_at],
+      );
+    },
+    async hosts(): Promise<RentHost[]> {
+      await ensure();
+      return (await sql.all(`SELECT * FROM rent_hosts ORDER BY seen_at DESC LIMIT 200`, [])).map((r) => ({
+        peer: String(r.peer),
+        ready: Number(r.ready) === 1,
+        kinds: String(r.kinds ?? "").split(",").filter(Boolean),
+        free: Number(r.free ?? 0),
+        mac_free: Number(r.mac_free ?? 0),
+        seen_at: String(r.seen_at),
+      }));
     },
     /** Write the changed fields; `expect` (when given) must still be the row's status. */
     async update(id: string, patch: Partial<Omit<Rental, "id">>, expect?: RentalStatus[]): Promise<Rental | null> {

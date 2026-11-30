@@ -30,7 +30,17 @@ describe("desktop links", () => {
     expect(asDesktop({ ...d, a: "short" })).toBeNull();
     expect(asDesktop({ ...d, id: "gs-0123456789abcdef" })).toBeNull();
     expect(asDesktop({ ...d, v: 2 })).toBeNull();
-    expect(asDesktop({ ...d, p: "toolongpassword" })).toBeNull();
+    expect(asDesktop({ ...d, p: "x".repeat(65) })).toBeNull();
+    expect(asDesktop({ ...d, u: "Not A User" })).toBeNull();
+  });
+
+  test("takes the 16-character passwords c0mpute.com issues, and a Mac's user", () => {
+    // c0mpute.com rentals carry randomBytes(12).base64url: 16 characters.
+    const real = { ...d, p: "Ab3_-xY9Zq0wErT7" };
+    expect(parseLink(shareLink(real))).toEqual(real);
+    const mac = { ...real, u: "c0" };
+    expect(parseLink(shareLink(mac))).toEqual(mac);
+    expect(parseLink(shareLink(real))).not.toHaveProperty("u");
   });
 
   test("bridge url and hello", () => {

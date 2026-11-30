@@ -21,6 +21,12 @@ export async function GET(req: Request) {
   const u = new URL(req.url);
   const store = bookStore();
   if (u.searchParams.get("invites") === "1") return json({ invites: await store.invites() });
+  // ?notify=rent-mac: who asked to hear when a Mac is available (or ?notify=all).
+  const notify = u.searchParams.get("notify");
+  if (notify) {
+    const rows = await store.notifyLeads(notify === "all" ? undefined : notify);
+    return json({ total: rows.length, notify: rows });
+  }
   const leads = await store.leads(u.searchParams.get("book") || undefined);
   if (u.searchParams.get("format") === "csv") {
     const cols = ["email", "book", "first_source", "last_source", "updates", "confirmed_at", "unsubscribed_at", "downloads", "created_at"] as const;

@@ -71,7 +71,25 @@ const SCHEMA = [
      email TEXT PRIMARY KEY,
      at    TEXT NOT NULL
    )`,
+  // "Tell me when it is available" sign-ups (rent-a-mac today). One row per
+  // address and topic; no email goes out until the thing exists.
+  `CREATE TABLE IF NOT EXISTS notify_leads (
+     email           TEXT NOT NULL,
+     topic           TEXT NOT NULL,
+     source          TEXT NOT NULL DEFAULT '',
+     consent_at      TEXT NOT NULL,
+     consent_version TEXT NOT NULL,
+     notified_at     TEXT,
+     created_at      TEXT NOT NULL,
+     PRIMARY KEY (email, topic)
+   )`,
 ];
+
+/** What a notify-me sign-up may ask about. */
+export const NOTIFY_TOPICS = ["rent-mac"] as const;
+export type NotifyTopic = (typeof NOTIFY_TOPICS)[number];
+export const isNotifyTopic = (t: unknown): t is NotifyTopic => typeof t === "string" && (NOTIFY_TOPICS as readonly string[]).includes(t);
+export type NotifyLead = { email: string; topic: string; source: string; consent_at: string; notified_at: string | null; created_at: string };
 
 const sha = (t: string) => createHash("sha256").update(t).digest("hex");
 const token = (prefix: string) => prefix + randomBytes(24).toString("base64url");
@@ -290,6 +308,23 @@ export function createBookStore(sql: Sql, now: () => number = Date.now) {
         ? await sql.all(`SELECT * FROM book_leads WHERE book = ? ORDER BY created_at DESC`, [book])
         : await sql.all(`SELECT * FROM book_leads ORDER BY created_at DESC`);
       return rows.map(asLead);
+    },
+
+    /** A notify-me sign-up (consent given). Repeats keep the first sign-up. True when it is new. */
+    async notifyMe(input: { email: string; topic: NotifyTopic; source: string }): Promise<boolean> {
+      await init();
+      const email = normEmail(input.email);
+      const had = await sql.all(`SELECT 1 FROM notify_leads WHERE email = ? AND topic = ?`, [email, input.topic]);
+      if (had.length) return false;
+      const t = iso();
+      await sql.run(`INSERT INTO notify_leads (email, topic, source, consent_at, consent_version, created_at) VALUES (?, ?, ?, ?, ?, ?)`, [email, input.topic, cleanSource(input.source), t, CONSENT_VERSION, t]);
+      return true;
+    },
+
+    async notifyLeads(topic?: string): Promise<NotifyLead[]> {
+      await init();
+      const rows = topic ? await sql.all(`SELECT * FROM notify_leads WHERE topic = ? ORDER BY created_at`, [topic]) : await sql.all(`SELECT * FROM notify_leads ORDER BY created_at`);
+      return rows.map((r) => ({ email: String(r.email), topic: String(r.topic), source: String(r.source ?? ""), consent_at: String(r.consent_at), notified_at: (r.notified_at as string) ?? null, created_at: String(r.created_at) }));
     },
 
     async invites(limit = 500) {

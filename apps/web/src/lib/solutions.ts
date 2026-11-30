@@ -700,6 +700,44 @@ c0mpute rent stop <id>       # pay only for the blocks used`,
       { href: `${REPO}/dips/0041-distributed-browsing.md`, label: "DIP 0041" },
     ],
   },
+  {
+    slug: "mac",
+    label: "c0mpute mac",
+    desc: "a macOS VM for builds and testing, 2x our cost per day",
+    summary:
+      "Rent a macOS VM on a dedicated Apple silicon Mac by the day for software development, building and testing, and use it from a phone or any browser with the c0mpute.com/desktop app. macOS Screen Sharing travels over the c0mpute network: the VM's port is never on the internet, one renter has the Mac at a time, and the VM is wiped when the rental ends. Priced at 2x what the Mac costs us, from your c0mpute balance.",
+    install: INSTALL,
+    example: `c0mpute rent mac --days 1 --accept-apple-sla`,
+    result:
+      "When a Mac is free you are charged once its VM is up and get a c0mpute.com/desktop link: open it, sign in to macOS as c0 with the password the rental shows. When no Mac is free, c0mpute.com/rent/mac says so and takes your email instead of your money.",
+    useCases: [
+      {
+        title: "Build and sign an iOS or macOS app without a Mac",
+        text: "Open the VM in a browser, install Xcode from the App Store or xcodes, and build, sign and test as on your own Mac. Rentals are whole days because Apple's license sets a 24-hour minimum for a leased Mac.",
+        example: `c0mpute rent mac --days 2 --accept-apple-sla
+# open the printed https://c0mpute.com/desktop#d=... link, sign in as c0
+c0mpute rent extend <id> --days 1   # charged now, at the price you rented at`,
+      },
+      {
+        title: "Screen Sharing from your own Mac, end to end",
+        text: "connect forwards a local port to the VM over the c0mpute network with no gateway in the path. Point macOS Screen Sharing or any VNC client at it and sign in as c0.",
+        example: `c0mpute rent connect <id>
+# then open vnc://127.0.0.1:5901 (user c0, the rental's password)`,
+      },
+      {
+        title: "Check before you buy",
+        text: "Macs are scarce: one renter per Mac. Ask whether one is free and what it costs today; an agent can rent one with the MCP server after you agree to the price and to Apple's license.",
+        example: `curl -s https://c0mpute.com/api/v1/rentals/mac
+# MCP at https://c0mpute.com/api/mcp
+rent_box { "kind": "mac", "days": 1, "accept_apple_sla": true, "confirm_charge": true }`,
+      },
+    ],
+    links: [
+      { href: "/rent/mac", label: "rent a Mac" },
+      { href: "/desktop", label: "open the desktop app" },
+      { href: `${REPO}/dips/0044-rent-mac.md`, label: "DIP 0044" },
+    ],
+  },
 ];
 
 export const solutionBySlug = (slug: string) => SOLUTIONS.find((s) => s.slug === slug);
