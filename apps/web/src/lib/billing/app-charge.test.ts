@@ -21,6 +21,7 @@ describe("billing scope", () => {
 describe("validateAppCharge", () => {
   test("only known kinds, positive capped amounts, small meta", () => {
     expect(validateAppCharge({ idem_key: "k", kind: "live.relay", cost_usd: 1 }).ok).toBe(false);
+    expect(validateAppCharge({ idem_key: "plan:ws_1:1", kind: "social.plan", cost_usd: 19 }).ok).toBe(true);
     expect(validateAppCharge({ idem_key: "k", kind: "board.meeting", cost_usd: "1" }).ok).toBe(false);
     expect(validateAppCharge({ idem_key: "k", kind: "board.meeting", cost_usd: 51 }).ok).toBe(false);
     expect(validateAppCharge({ idem_key: "has space", kind: "board.meeting", cost_usd: 1 }).ok).toBe(false);
