@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { BookCallout } from "@/components/book-callout";
 import Link from "next/link";
 import { CodeBlock } from "@/components/CodeBlock";
 import { getStatusPayload } from "@/lib/status";
@@ -211,6 +212,8 @@ $ c0mpute uninstall --all     # remove c0mpute and peer binaries`}</CodeBlock>
           </p>
         </div>
       </section>
+
+      <BookCallout source="home" />
 
       <section className="space-y-3 rule pt-8">
         <p className="comment">// next</p>

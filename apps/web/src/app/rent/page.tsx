@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { BookCallout } from "@/components/book-callout";
 import { PRICE_USD_PER_DAY } from "@/lib/rentals/service";
 import { RentPanel } from "./rent-panel";
 import { Aup, KindCard, OtherWays } from "./rent-info";
@@ -49,6 +50,7 @@ export default function RentPage() {
       <div className="max-w-3xl">
         <RentPanel price={PRICE_USD_PER_DAY} next="/rent" />
       </div>
+      <BookCallout source="rent" />
       <OtherWays />
       <Aup />
     </div>

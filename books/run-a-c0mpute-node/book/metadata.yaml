@@ -1,0 +1,14 @@
+---
+title: "Run a c0mpute Node"
+subtitle: "Hardware rental arbitrage, with the math left in"
+author: "Profullstack, Inc."
+date: "2026"
+lang: en-US
+rights: "© 2026 Profullstack, Inc. Licensed CC BY-SA 4.0."
+publisher: "Profullstack, Inc."
+description: "An operator handbook in two parts: install, run and get paid for a c0mpute node; then rent GPUs and servers and resell the capacity on c0mpute only when the payback math works."
+identifier:
+  - scheme: URI
+    text: https://c0mpute.com/books/run-a-c0mpute-node
+cover-image: assets/cover.jpg
+---

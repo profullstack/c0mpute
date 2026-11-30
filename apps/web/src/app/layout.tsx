@@ -5,6 +5,7 @@ import Script from "next/script";
 import { Footer } from "@profullstack/footer/react";
 import { WebMcpProvider } from "@/components/webmcp-provider";
 import { SiteNav } from "@/components/site-nav";
+import { BookStrip } from "@/components/book-strip";
 
 const SITE = "https://c0mpute.com";
 const DESCRIPTION =
@@ -86,6 +87,9 @@ export default function RootLayout({
         </header>
 
         <main className="flex-1">{children}</main>
+
+        {/* Our own free-book signup, just above the footer (not in it, and not an ad unit). */}
+        <BookStrip />
 
         {/* The shared template carries the site links, webring, and copyright. */}
         <div className="text-xs text-[var(--color-dim)] [&_a]:!border-0">
