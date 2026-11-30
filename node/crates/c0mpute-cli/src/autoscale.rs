@@ -357,8 +357,11 @@ pub fn parse_config(text: &str) -> Result<Config> {
         if p.models.is_empty() {
             bail!("pool {:?}: list its models", p.name);
         }
-        if !(p.max_usd_per_day.is_finite() && p.max_usd_per_day > 0.0) {
-            bail!("pool {:?}: max_usd_per_day must be a positive daily cap", p.name);
+        // With growth on, max_usd_per_day is the SEED and may be 0: the pool then
+        // rents only out of real profit. Without growth it is the whole budget.
+        let seed_ok = if p.reinvest_share > 0.0 { p.max_usd_per_day >= 0.0 } else { p.max_usd_per_day > 0.0 };
+        if !(p.max_usd_per_day.is_finite() && seed_ok) {
+            bail!("pool {:?}: max_usd_per_day must be a positive daily cap (0 allowed only as a growth seed)", p.name);
         }
         if !(p.rent.max_usd_per_hour.is_finite() && p.rent.max_usd_per_hour > 0.0) || p.rent.gpus.is_empty() {
             bail!("pool {:?}: [pool.rent] needs max_usd_per_hour and gpus", p.name);
@@ -2210,6 +2213,13 @@ onstart_file = "~/on.sh"
         let ps = PoolState { eff_max_nodes: Some(99), eff_max_usd_per_day: Some(999.0), ..Default::default() };
         assert_eq!((cap_nodes(&p, &ps), cap_usd(&p, &ps)), (6, 20.0));
         assert!(parse_config(&POOL.replace("max_usd_per_day = 3", "max_usd_per_day = 3\nreinvest_share = 1")).is_err());
+        // A $0 seed: nothing is rented until there is surplus, then it grows from profit alone.
+        let p0 = parse_config(&POOL.replace("max_usd_per_day = 3", "max_usd_per_day = 0\nreinvest_share = 0.8")).unwrap().pools.remove(0);
+        assert_eq!(growth_limits(&p0, 0.0, 0.0).1, 0.0);
+        let ps0 = PoolState { eff_max_usd_per_day: Some(0.0), demand_since_ms: 1, ..Default::default() };
+        assert!(scale_out_ok(&p0, &ps0, 9, 10 * M, 0.1).unwrap_err().contains("daily cap"));
+        assert!((growth_limits(&p0, 35.0, 0.0).1 - 4.0).abs() < 1e-9);
+        assert!(parse_config(&POOL.replace("max_usd_per_day = 3", "max_usd_per_day = 0")).is_err());
     }
 
     #[test]
