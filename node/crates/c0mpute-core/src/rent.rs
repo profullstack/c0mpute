@@ -1,4 +1,6 @@
-//! Rent-a-shell and rent-a-desktop (DIP 0038): the node side.
+//! Rent-a-shell and rent-a-desktop (DIP 0038): the node side. Rented Macs
+//! (DIP 0044) share the poll, the state and the reconcile loop; their VMs are
+//! run by [`crate::rent_mac`] instead of docker.
 //!
 //! c0mpute.com sells a shell (SSH with the buyer's public key) or a Linux
 //! desktop (VNC, reached over the c0mpute network) for a flat price per
@@ -59,6 +61,8 @@ pub enum Kind {
     Desktop,
     /// A remote browser session (DIP 0041): tron-headless with CDP on loopback.
     Browser,
+    /// A macOS VM on a dedicated Mac (DIP 0044), run by [`crate::rent_mac`].
+    Mac,
 }
 
 impl Kind {
@@ -67,6 +71,7 @@ impl Kind {
             Kind::Shell => "shell",
             Kind::Desktop => "desktop",
             Kind::Browser => "browser",
+            Kind::Mac => "mac",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
@@ -74,8 +79,13 @@ impl Kind {
             "shell" => Some(Kind::Shell),
             "desktop" => Some(Kind::Desktop),
             "browser" => Some(Kind::Browser),
+            "mac" => Some(Kind::Mac),
             _ => None,
         }
+    }
+    /// Run as a docker container (everything but a Mac VM).
+    pub fn docker(self) -> bool {
+        self != Kind::Mac
     }
     /// Multi-arch index digests (x86_64 + aarch64), resolved 2026-11-30.
     pub fn image(self) -> &'static str {
@@ -85,6 +95,8 @@ impl Kind {
             Kind::Desktop => crate::desktop::IMAGE,
             // TronBrowser headless (amd64), CDP on 9222, runs as uid 1000.
             Kind::Browser => crate::browse::IMAGE,
+            // Not a container: a clone of the host's base VM.
+            Kind::Mac => "",
         }
     }
     /// The port inside the container: sshd, or VNC.
@@ -93,6 +105,7 @@ impl Kind {
             Kind::Shell => 2222,
             Kind::Desktop => crate::desktop::VNC_PORT,
             Kind::Browser => crate::browse::CDP_PORT,
+            Kind::Mac => crate::rent_mac::VNC_PORT,
         }
     }
     pub fn memory_mb(self) -> u64 {
@@ -100,6 +113,7 @@ impl Kind {
             Kind::Shell => 1024,
             Kind::Desktop => 4096,
             Kind::Browser => 2048,
+            Kind::Mac => 0,
         }
     }
     pub fn cpus(self) -> f64 {
@@ -107,12 +121,14 @@ impl Kind {
             Kind::Shell => 1.0,
             Kind::Desktop => 2.0,
             Kind::Browser => 1.0,
+            Kind::Mac => 0.0,
         }
     }
     /// Reached over the c0mpute network only: published on loopback.
     pub fn loopback_only(self) -> bool {
         self != Kind::Shell
     }
+    /// The container kinds, offered by default. `mac` is opt-in (a dedicated Mac).
     pub const ALL: [Kind; 3] = [Kind::Shell, Kind::Desktop, Kind::Browser];
 }
 
@@ -132,11 +148,13 @@ pub struct RentConfig {
     pub kinds: Vec<Kind>,
     /// The site that sells the rentals.
     pub site: Option<String>,
+    /// `[rent.mac]`: how a dedicated Mac runs its rented VM (DIP 0044).
+    pub mac: crate::rent_mac::MacConfig,
 }
 
 impl Default for RentConfig {
     fn default() -> Self {
-        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None }
+        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None, mac: Default::default() }
     }
 }
 
@@ -196,6 +214,7 @@ pub fn refuse(d: &Desired, cfg: &RentConfig, now: u64) -> Option<String> {
         Kind::Shell if !d.ssh_key.as_deref().is_some_and(valid_ssh_key) => Some("a shell needs one valid SSH public key".into()),
         Kind::Desktop if !d.password.as_deref().is_some_and(valid_password) => Some("a desktop needs a 12-64 character password".into()),
         Kind::Browser if !d.password.as_deref().is_some_and(valid_password) => Some("a browser session needs a 12-64 character secret".into()),
+        Kind::Mac if !d.password.as_deref().is_some_and(valid_password) => Some("a Mac needs a 12-64 character password".into()),
         _ => None,
     }
 }
@@ -273,6 +292,8 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
             env.push(("VNC_VIEW_ONLY".into(), "false".into()));
         }
         Kind::Browser => env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into())),
+        // Never a container (rent_mac runs it).
+        Kind::Mac => {}
     }
     for (ek, ev) in env {
         a.push("-e".into());
@@ -298,6 +319,9 @@ pub struct Local {
     pub id: String,
     pub kind: Kind,
     pub port: u16,
+    /// A Mac VM's Screen Sharing address on the host's VM network.
+    #[serde(default)]
+    pub addr: Option<String>,
     pub expires: u64,
     /// "running" | "stopped" | "failed"
     pub status: String,
@@ -346,7 +370,8 @@ pub fn host_port_str(host: &str, port: u16) -> String {
 
 /// The reports for every rental in `state` (dropping ended ones older than an hour).
 pub fn reports(state: &mut State, host: Option<&str>, now: u64) -> Vec<Report> {
-    state.retain(|_, l| l.ended_at.is_none_or(|t| now.saturating_sub(t) < KEEP_ENDED_SECS));
+    // A Mac the renter stopped early stays held (and remembered) until its paid period ends.
+    state.retain(|_, l| l.ended_at.is_none_or(|t| now.saturating_sub(t) < KEEP_ENDED_SECS) || crate::rent_mac::holds_slot(l, now));
     state
         .values()
         .map(|l| Report {
@@ -378,6 +403,7 @@ pub fn plan(desired: &[Desired], state: &State, cfg: &RentConfig, now: u64) -> V
     let mut steps = Vec::new();
     let wanted: HashSet<&str> = desired.iter().filter(|d| d.action == "run").map(|d| d.id.as_str()).collect();
     let mut running = state.values().filter(|l| l.status == "running").count();
+    let mut mac_free = crate::rent_mac::free_slots(state, now);
     for d in desired {
         let local = state.get(&d.id);
         match (d.action.as_str(), local) {
@@ -386,7 +412,13 @@ pub fn plan(desired: &[Desired], state: &State, cfg: &RentConfig, now: u64) -> V
                     steps.push(Step::Refuse { d: d.clone(), why });
                 } else if running >= cfg.max_rentals as usize {
                     steps.push(Step::Refuse { d: d.clone(), why: "this node is full".into() });
+                } else if d.kind == Kind::Mac && mac_free == 0 {
+                    // Apple SLA: one lessee per Mac, held for the whole paid period.
+                    steps.push(Step::Refuse { d: d.clone(), why: "this Mac is leased".into() });
                 } else {
+                    if d.kind == Kind::Mac {
+                        mac_free -= 1;
+                    }
                     running += 1;
                     steps.push(Step::Start(d.clone()));
                 }
@@ -453,6 +485,9 @@ pub struct Readiness {
     pub host: Option<String>,
     pub kinds: Vec<Kind>,
     pub reason: Option<String>,
+    /// The Mac model when `mac` is offered, else why it is not (when asked for).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 impl Readiness {
@@ -469,32 +504,67 @@ pub fn public_host(cfg: &crate::Config) -> Option<String> {
     )
 }
 
-/// Docker, the network + egress guard (root), a public address and the pinned images.
+/// Apple SLA 3A(iii): during a lease the lessee has the Mac to themselves, so
+/// a Mac host runs nothing else: only the `rent` role, only the `mac` kind.
+pub fn mac_dedicated(cfg: &crate::Config) -> std::result::Result<(), String> {
+    if cfg.roles.iter().any(|r| *r != c0mpute_proto::Role::Rent) || cfg.rent.kinds.iter().any(|k| *k != Kind::Mac) {
+        return Err("a Mac host is the lessee's alone during a lease (Apple SLA 3A(iii)): set roles = [\"rent\"] and [rent] kinds = [\"mac\"]".into());
+    }
+    Ok(())
+}
+
+/// Docker, the network + egress guard (root), a public address and the pinned
+/// images for the container kinds; [`crate::rent_mac::readiness`] for `mac`.
 pub async fn prepare(cfg: &crate::Config) -> Readiness {
     let mut r = Readiness { host: public_host(cfg), ..Default::default() };
-    r.docker = docker(&sv(&["info", "--format", "{{.ServerVersion}}"]), Duration::from_secs(20)).await.is_ok();
-    if !r.docker {
-        r.reason = Some("docker is not reachable".into());
-        return r;
-    }
-    // Root: create the apps network and apply the rules. Not root: trust the
-    // root c0mpute-apps-guard service's fresh attestation, or host nothing.
-    r.guard = crate::apps::runtime::ensure_guarded_network().await;
-    for k in &cfg.rent.kinds {
-        let have = docker(&sv(&["image", "inspect", "--format", "{{.Id}}", k.image()]), Duration::from_secs(20)).await.is_ok();
-        if have || docker(&sv(&["pull", "-q", k.image()]), Duration::from_secs(1800)).await.is_ok() {
-            r.kinds.push(*k);
+    let docker_kinds: Vec<Kind> = cfg.rent.kinds.iter().copied().filter(|k| k.docker()).collect();
+    let mut docker_reason = None;
+    if !docker_kinds.is_empty() {
+        r.docker = docker(&sv(&["info", "--format", "{{.ServerVersion}}"]), Duration::from_secs(20)).await.is_ok();
+        if !r.docker {
+            docker_reason = Some("docker is not reachable".to_string());
+        } else {
+            // Root: create the apps network and apply the rules. Not root: trust the
+            // root c0mpute-apps-guard service's fresh attestation, or host nothing.
+            r.guard = crate::apps::runtime::ensure_guarded_network().await;
+            for k in &docker_kinds {
+                let have = docker(&sv(&["image", "inspect", "--format", "{{.Id}}", k.image()]), Duration::from_secs(20)).await.is_ok();
+                if have || docker(&sv(&["pull", "-q", k.image()]), Duration::from_secs(1800)).await.is_ok() {
+                    r.kinds.push(*k);
+                }
+            }
+            docker_reason = if !r.guard {
+                Some(format!("the egress guard is not in: {}", crate::apps::guard::FIX_HINT))
+            } else if r.host.is_none() && cfg.rent.kinds.contains(&Kind::Shell) {
+                Some("no public address for shells (set [rent] public_host or [gateway] announce, or kinds = [\"desktop\"])".into())
+            } else if r.kinds.is_empty() {
+                Some("no rental image could be pulled".into())
+            } else {
+                None
+            };
+            if docker_reason.is_some() {
+                r.kinds.clear();
+            }
         }
     }
-    r.reason = if !r.guard {
-        Some(format!("the egress guard is not in: {}", crate::apps::guard::FIX_HINT))
-    } else if r.host.is_none() && cfg.rent.kinds.contains(&Kind::Shell) {
-        Some("no public address for shells (set [rent] public_host or [gateway] announce, or kinds = [\"desktop\"])".into())
-    } else if r.kinds.is_empty() {
-        Some("no rental image could be pulled".into())
-    } else {
-        None
-    };
+    let mut mac_reason = None;
+    if cfg.rent.kinds.contains(&Kind::Mac) {
+        let ok = match mac_dedicated(cfg) {
+            Err(e) => Err(e),
+            Ok(()) => crate::rent_mac::readiness(&cfg.rent.mac).await,
+        };
+        match ok {
+            Ok(model) => {
+                r.kinds.push(Kind::Mac);
+                r.mac = Some(model);
+            }
+            Err(e) => {
+                r.mac = Some(e.clone());
+                mac_reason = Some(e);
+            }
+        }
+    }
+    r.reason = if r.kinds.is_empty() { docker_reason.or(mac_reason).or_else(|| Some("no rental kinds configured".into())) } else { None };
     r
 }
 
@@ -502,47 +572,72 @@ fn port_free(p: u16) -> bool {
     std::net::TcpListener::bind(("0.0.0.0", p)).is_ok()
 }
 
-/// Carry out one reconcile step against docker. Updates `state`.
+fn failed(d: &Desired, port: u16, why: String, now: u64) -> Local {
+    Local { id: d.id.clone(), kind: d.kind, port, addr: None, expires: d.expires, status: "failed".into(), error: Some(why), ended_at: Some(now) }
+}
+
+/// Start one container rental; the host port it got.
+async fn start_container(d: &Desired, state: &State, cfg: &RentConfig) -> std::result::Result<u16, (u16, String)> {
+    let used: HashSet<u16> = state.values().filter(|l| l.status == "running").map(|l| l.port).collect();
+    let Some(port) = pick_port(cfg.port_min, cfg.port_max, &used, port_free) else {
+        return Err((0, "no free port".into()));
+    };
+    let name = container_name(&d.id);
+    remove(&name).await;
+    let res: Result<()> = async {
+        docker(&create_argv(d, port), Duration::from_secs(1800)).await?;
+        write_expiry(&name, d.expires).await?;
+        docker(&sv(&["start", &name]), Duration::from_secs(120)).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if !running(&name).await {
+            bail!("the container stopped right after it started");
+        }
+        Ok(())
+    }
+    .await;
+    match res {
+        Ok(()) => Ok(port),
+        Err(e) => {
+            remove(&name).await;
+            Err((port, format!("{e:#}")))
+        }
+    }
+}
+
+/// Carry out one reconcile step against docker (and the Mac VM tool). Updates `state`.
 pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig, now: u64) {
     for step in plan(desired, state, cfg, now) {
         match step {
             Step::Refuse { d, why } => {
                 tracing::warn!(id = d.id, why, "rent: refusing a rental");
-                state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: 0, expires: d.expires, status: "failed".into(), error: Some(why), ended_at: Some(now) });
+                state.insert(d.id.clone(), failed(&d, 0, why, now));
             }
-            Step::Start(d) => {
-                let used: HashSet<u16> = state.values().filter(|l| l.status == "running").map(|l| l.port).collect();
-                let Some(port) = pick_port(cfg.port_min, cfg.port_max, &used, port_free) else {
-                    state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: 0, expires: d.expires, status: "failed".into(), error: Some("no free port".into()), ended_at: Some(now) });
-                    continue;
-                };
-                let name = container_name(&d.id);
-                remove(&name).await;
-                let res: Result<()> = async {
-                    docker(&create_argv(&d, port), Duration::from_secs(1800)).await?;
-                    write_expiry(&name, d.expires).await?;
-                    docker(&sv(&["start", &name]), Duration::from_secs(120)).await?;
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    if !running(&name).await {
-                        bail!("the container stopped right after it started");
-                    }
-                    Ok(())
-                }
-                .await;
-                match res {
-                    Ok(()) => {
-                        tracing::info!(id = d.id, kind = d.kind.name(), port, "rent: started");
-                        state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port, expires: d.expires, status: "running".into(), error: None, ended_at: None });
+            Step::Start(d) if d.kind == Kind::Mac => {
+                match crate::rent_mac::start(&cfg.mac, &d.id, d.password.as_deref().unwrap_or_default()).await {
+                    Ok(vnc) => {
+                        tracing::info!(id = d.id, %vnc, "rent: Mac VM started");
+                        state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: vnc.port(), addr: Some(vnc.to_string()), expires: d.expires, status: "running".into(), error: None, ended_at: None });
                     }
                     Err(e) => {
-                        remove(&name).await;
-                        tracing::warn!(id = d.id, err = %format!("{e:#}"), "rent: could not start");
-                        state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port, expires: d.expires, status: "failed".into(), error: Some(format!("{e:#}").chars().take(300).collect()), ended_at: Some(now) });
+                        tracing::warn!(id = d.id, err = %format!("{e:#}"), "rent: could not start a Mac VM");
+                        state.insert(d.id.clone(), failed(&d, 0, format!("{e:#}").chars().take(300).collect(), now));
                     }
                 }
             }
+            Step::Start(d) => match start_container(&d, state, cfg).await {
+                Ok(port) => {
+                    tracing::info!(id = d.id, kind = d.kind.name(), port, "rent: started");
+                    state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port, addr: None, expires: d.expires, status: "running".into(), error: None, ended_at: None });
+                }
+                Err((port, e)) => {
+                    tracing::warn!(id = d.id, err = %e, "rent: could not start");
+                    state.insert(d.id.clone(), failed(&d, port, e.chars().take(300).collect(), now));
+                }
+            },
             Step::Extend { id, expires } => {
-                if write_expiry(&container_name(&id), expires).await.is_ok()
+                // A Mac VM has no expiry file: this node ends it ([`plan`]'s expiry stop).
+                let mac = state.get(&id).is_some_and(|l| l.kind == Kind::Mac);
+                if (mac || write_expiry(&container_name(&id), expires).await.is_ok())
                     && let Some(l) = state.get_mut(&id)
                 {
                     tracing::info!(id, expires, "rent: extended");
@@ -550,7 +645,11 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                 }
             }
             Step::Stop { id, why } => {
-                remove(&container_name(&id)).await;
+                if state.get(&id).is_some_and(|l| l.kind == Kind::Mac) {
+                    crate::rent_mac::remove(&cfg.mac, &crate::rent_mac::vm_name(&id)).await;
+                } else {
+                    remove(&container_name(&id)).await;
+                }
                 tracing::info!(id, why, "rent: stopped");
                 if let Some(l) = state.get_mut(&id) {
                     l.status = "stopped".into();
@@ -560,11 +659,16 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
             }
         }
     }
-    // A container that ended on its own (expiry inside it, a crash, a reboot).
-    let ids: Vec<String> = state.values().filter(|l| l.status == "running").map(|l| l.id.clone()).collect();
-    for id in ids {
-        if !running(&container_name(&id)).await {
-            remove(&container_name(&id)).await;
+    // A box that ended on its own (expiry inside it, a crash, a reboot).
+    let ids: Vec<(String, Kind)> = state.values().filter(|l| l.status == "running").map(|l| (l.id.clone(), l.kind)).collect();
+    for (id, kind) in ids {
+        let up = if kind == Kind::Mac { crate::rent_mac::alive(&cfg.mac, &id).await } else { running(&container_name(&id)).await };
+        if !up {
+            if kind == Kind::Mac {
+                crate::rent_mac::remove(&cfg.mac, &crate::rent_mac::vm_name(&id)).await;
+            } else {
+                remove(&container_name(&id)).await;
+            }
             if let Some(l) = state.get_mut(&id) {
                 l.status = "stopped".into();
                 l.error = Some(if l.expires <= now { "expired".into() } else { "the box stopped".into() });
@@ -573,11 +677,21 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
         }
     }
     // Labelled containers this node does not track (lost state): remove.
-    if let Ok(out) = docker(&sv(&["ps", "-a", "--filter", &format!("label={LABEL}=1"), "--format", "{{.Names}}"]), Duration::from_secs(30)).await {
+    if cfg.kinds.iter().any(|k| k.docker())
+        && let Ok(out) = docker(&sv(&["ps", "-a", "--filter", &format!("label={LABEL}=1"), "--format", "{{.Names}}"]), Duration::from_secs(30)).await
+    {
         let known: HashSet<String> = state.values().filter(|l| l.status == "running").map(|l| container_name(&l.id)).collect();
         for n in out.lines().map(str::trim).filter(|n| !n.is_empty() && !known.contains(*n)) {
             tracing::warn!(name = n, "rent: removing an untracked rental container");
             remove(n).await;
+        }
+    }
+    // Rented Mac VMs this node does not track: delete (and their disks with them).
+    if cfg.kinds.contains(&Kind::Mac) {
+        let known: HashSet<String> = state.values().filter(|l| l.status == "running").map(|l| crate::rent_mac::vm_name(&l.id)).collect();
+        for n in crate::rent_mac::rented_vms(&cfg.mac).await.into_iter().filter(|n| !known.contains(n)) {
+            tracing::warn!(name = n, "rent: deleting an untracked Mac VM");
+            crate::rent_mac::remove(&cfg.mac, &n).await;
         }
     }
 }
@@ -657,7 +771,7 @@ mod tests {
         let steps = plan(&[shell("rent_aaaaaaaa", now + 86_400), shell("rent_bbbbbbbb", now + 86_400)], &st, &cfg, now);
         assert!(matches!(&steps[0], Step::Start(d) if d.id == "rent_aaaaaaaa"));
         assert!(matches!(&steps[1], Step::Refuse { why, .. } if why.contains("full")));
-        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28000, expires: now + 86_400, status: "running".into(), error: None, ended_at: None });
+        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28000, addr: None, expires: now + 86_400, status: "running".into(), error: None, ended_at: None });
         // Extension.
         let steps = plan(&[shell("rent_aaaaaaaa", now + 2 * 86_400)], &st, &cfg, now);
         assert_eq!(steps, vec![Step::Extend { id: "rent_aaaaaaaa".into(), expires: now + 2 * 86_400 }]);
@@ -674,14 +788,53 @@ mod tests {
     #[test]
     fn reports_carry_the_address_and_age_out() {
         let mut st = State::new();
-        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28005, expires: 9, status: "running".into(), error: None, ended_at: None });
-        st.insert("rent_old00000".into(), Local { id: "rent_old00000".into(), kind: Kind::Shell, port: 0, expires: 9, status: "stopped".into(), error: None, ended_at: Some(0) });
+        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28005, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
+        st.insert("rent_old00000".into(), Local { id: "rent_old00000".into(), kind: Kind::Shell, port: 0, addr: None, expires: 9, status: "stopped".into(), error: None, ended_at: Some(0) });
         let r = reports(&mut st, Some("203.0.113.9"), 10_000);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].address.as_deref(), Some("203.0.113.9:28005"));
-        st.insert("rent_desk0000".into(), Local { id: "rent_desk0000".into(), kind: Kind::Desktop, port: 28006, expires: 20_000, status: "running".into(), error: None, ended_at: None });
+        st.insert("rent_desk0000".into(), Local { id: "rent_desk0000".into(), kind: Kind::Desktop, port: 28006, addr: None, expires: 20_000, status: "running".into(), error: None, ended_at: None });
         let r = reports(&mut st, Some("203.0.113.9"), 10_000);
         assert_eq!(r.iter().find(|x| x.id == "rent_desk0000").unwrap().address, None, "desktops are never published");
         assert_eq!(pick_port(28000, 28002, &HashSet::from([28000]), |p| p != 28001), Some(28002));
+    }
+
+    fn mac(id: &str, exp: u64) -> Desired {
+        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()) }
+    }
+
+    #[test]
+    fn one_mac_lessee_at_a_time_held_for_the_paid_period() {
+        let cfg = RentConfig { kinds: vec![Kind::Mac], ..Default::default() };
+        let now = 1_000;
+        let mut st = State::new();
+        let steps = plan(&[mac("rent_mac00001", now + 86_400), mac("rent_mac00002", now + 86_400)], &st, &cfg, now);
+        assert!(matches!(&steps[0], Step::Start(d) if d.id == "rent_mac00001"));
+        assert!(matches!(&steps[1], Step::Refuse { why, .. } if why.contains("leased")), "{steps:?}");
+        assert!(refuse(&Desired { password: None, ..mac("rent_mac00003", now + 86_400) }, &cfg, now).is_some(), "a Mac needs its password");
+        // The renter stops an hour in: the Mac stays theirs until the day they paid for ends.
+        st.insert("rent_mac00001".into(), Local { id: "rent_mac00001".into(), kind: Kind::Mac, port: 5900, addr: Some("192.168.64.7:5900".into()), expires: now + 86_400, status: "stopped".into(), error: Some("stopped by the renter".into()), ended_at: Some(now + 3_600) });
+        let later = now + 5 * 3_600;
+        assert!(matches!(&plan(&[mac("rent_mac00002", later + 86_400)], &st, &cfg, later)[0], Step::Refuse { why, .. } if why.contains("leased")));
+        let r = reports(&mut st, None, later);
+        assert!(r.iter().any(|x| x.id == "rent_mac00001" && x.address.is_none()), "kept while it holds the Mac, never published");
+        // After the paid day the Mac is free again and the old lease ages out.
+        assert!(matches!(&plan(&[mac("rent_mac00002", now + 2 * 86_400)], &st, &cfg, now + 86_400)[0], Step::Start(_)));
+        assert!(reports(&mut st, None, now + 86_400 + KEEP_ENDED_SECS).is_empty());
+        assert_eq!(Kind::parse("mac"), Some(Kind::Mac));
+        assert!(!Kind::ALL.contains(&Kind::Mac), "mac is opt-in, never a default kind");
+    }
+
+    #[test]
+    fn a_mac_host_runs_nothing_else() {
+        let mut c = crate::Config::default();
+        c.rent.kinds = vec![Kind::Mac];
+        c.roles = vec![c0mpute_proto::Role::Rent];
+        assert!(mac_dedicated(&c).is_ok());
+        c.roles.push(c0mpute_proto::Role::Gateway);
+        assert!(mac_dedicated(&c).unwrap_err().contains("3A(iii)"));
+        c.roles = vec![c0mpute_proto::Role::Rent];
+        c.rent.kinds.push(Kind::Desktop);
+        assert!(mac_dedicated(&c).is_err());
     }
 }

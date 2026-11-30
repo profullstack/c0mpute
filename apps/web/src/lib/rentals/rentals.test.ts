@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type { Sql } from "../chat/store";
 import { accessToken } from "./desktop";
 import { RENTAL_TOOLS, rentalTool } from "./mcp";
-import { chunks, createRentalsService, parseHosts, parseHostState, RentalError, validSshKey, type Charger } from "./service";
+import { chunks, createRentalsService, macPriceUsdPerDay, parseHosts, parseHostState, RentalError, validSshKey, type Charger } from "./service";
 import { createRentalsStore } from "./store";
 
 function memSql(): Sql {
@@ -22,7 +22,7 @@ const HOST = "12D3KooWRBhwfeP2Y7TCx1SM6s8rWoXGvYUiYqfGNs6S1ujzBn7m";
 const DAY = 86_400_000;
 const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 
-function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boolean } = {}) {
+function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boolean; macLeasing?: boolean; macCost?: string } = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
   const charges: { subject: string; idem_key: string; kind: string; cost_usd: number }[] = [];
   const seen = new Set<string>();
@@ -42,6 +42,8 @@ function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boole
     balance: async () => (opts.balance === undefined ? 100 : opts.balance),
     hosts: () => [HOST],
     isAdmin: async () => opts.admin === true,
+    macLeasing: () => opts.macLeasing === true,
+    macHostUsdPerDay: () => opts.macCost,
     topUpUrl: "https://c0mpute.com/checkout",
     now: () => new Date(t),
   });
@@ -181,6 +183,55 @@ describe("rentals", () => {
     await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell"], free: 4, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28000" }] })!);
     expect(await svc.get(buyer, r.id)).toMatchObject({ status: "running", days_paid: 2, charged_usd: 0 });
     expect(charges).toHaveLength(0);
+  });
+
+  test("rent-a-mac: 2x the host's cost, Apple's terms first, only when a Mac is free, one lessee per Mac", async () => {
+    expect(macPriceUsdPerDay(undefined)).toBe(12);
+    expect(macPriceUsdPerDay("5.7")).toBe(11.4);
+    expect(macPriceUsdPerDay("junk")).toBe(12);
+    expect(chunks(9, 12)).toEqual([4, 4, 1]);
+    const err = async (p: Promise<unknown>) => p.then(() => null, (e: RentalError) => [e.status, e.code]);
+    const { svc, charges, now } = setup({ macLeasing: true });
+    const MAC = { ready: true, kinds: ["mac"], free: 4, mac_free: 1, rentals: [] };
+    // The renter must agree to Apple's license (development use only).
+    expect(await err(svc.create(buyer, { kind: "mac", days: 1 }))).toEqual([400, "terms_required"]);
+    // No Mac host has polled: honest "none available", nothing queued.
+    expect(await err(svc.create(buyer, { kind: "mac", days: 1, accept_apple_sla: true }))).toEqual([409, "no_mac_available"]);
+    expect(await svc.macStatus()).toMatchObject({ available: false, hosts: 0, price_usd_per_day: 12, host_usd_per_day: 6 });
+    // Not leasing until Apple has been told, even with a Mac free.
+    const quiet = setup({ macLeasing: false });
+    await quiet.svc.hostPoll(HOST, parseHostState(MAC)!);
+    expect(await err(quiet.svc.create(buyer, { kind: "mac", days: 1, accept_apple_sla: true }))).toEqual([409, "no_mac_available"]);
+    // A Mac host polls: one Mac free.
+    await svc.hostPoll(HOST, parseHostState({ ...MAC })!);
+    expect(await svc.macStatus()).toMatchObject({ available: true, hosts: 1, free: 1 });
+    const r = await svc.create(buyer, { kind: "mac", days: 9, accept_apple_sla: true });
+    expect(r).toMatchObject({ kind: "mac", status: "pending", price_usd_per_day: 12, user: "c0" });
+    // The one free Mac is spoken for by the pending order: the next buyer waits.
+    expect(await err(svc.create({ id: "u2", coinpay_sub: "cp2" }, { kind: "mac", days: 1, accept_apple_sla: true }))).toEqual([409, "no_mac_available"]);
+    // A host without mac, or a Mac host that is leased, does not get it.
+    expect((await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell", "desktop"], free: 4, rentals: [] })!)).rentals).toHaveLength(0);
+    expect((await svc.hostPoll(HOST, parseHostState({ ...MAC, mac_free: 0 })!)).rentals).toHaveLength(0);
+    const got = await svc.hostPoll(HOST, parseHostState(MAC)!);
+    expect(got.rentals).toEqual([expect.objectContaining({ id: r.id, kind: "mac", action: "run", password: r.password })]);
+    expect(charges).toHaveLength(0);
+    // Up: 9 days at $12, in chunks under Infernet's $50 cap, kind rent.mac.
+    await svc.hostPoll(HOST, parseHostState({ ...MAC, mac_free: 0, rentals: [{ id: r.id, status: "running" }] })!);
+    expect(charges.map((c) => [c.kind, c.cost_usd, c.idem_key])).toEqual([
+      ["rent.mac", 48, `rent:${r.id}:start:0`],
+      ["rent.mac", 48, `rent:${r.id}:start:1`],
+      ["rent.mac", 12, `rent:${r.id}:start:2`],
+    ]);
+    const up = await svc.get(buyer, r.id);
+    expect(up).toMatchObject({ status: "running", days_paid: 9, charged_usd: 108, user: "c0", desktop: { host: HOST, user: "c0" } });
+    const payload = JSON.parse(Buffer.from(up.connect!.split("#d=")[1]!, "base64url").toString());
+    expect(payload).toMatchObject({ id: r.id, w: HOST, u: "c0", p: r.password, a: accessToken(r.id, r.password!) });
+    expect(Date.parse(up.expires_at!)).toBe(now() + 9 * DAY);
+    // Extending is charged at the price it was sold at.
+    await svc.extend(buyer, r.id, { days: 1 });
+    expect(charges.at(-1)).toMatchObject({ kind: "rent.mac", cost_usd: 12, idem_key: `rent:${r.id}:x9:0` });
+    // A second Mac host poll while this one is leased hands out nothing more.
+    expect((await svc.hostPoll(HOST, parseHostState({ ...MAC, rentals: [{ id: r.id, status: "running" }] })!)).rentals).toHaveLength(1);
   });
 
   test("MCP tools need confirm_charge before spending", async () => {

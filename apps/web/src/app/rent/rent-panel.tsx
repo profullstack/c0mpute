@@ -1,8 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { NotifyMe } from "@/components/notify-me";
 
-type Kind = "shell" | "desktop" | "browser";
+type Kind = "shell" | "desktop" | "browser" | "mac";
 type Rental = {
   id: string;
   kind: Kind;
@@ -13,6 +14,7 @@ type Rental = {
   days: number;
   days_paid: number;
   charged_usd: number;
+  price_usd_per_day?: number;
   expires_at: string | null;
   connect: string | null;
   user: string;
@@ -30,13 +32,18 @@ const ACTIVE = ["pending", "starting", "running", "stopping"];
 /** Browser sessions (DIP 0041): per minute, in 5-minute blocks. */
 const PER_MINUTE = 0.005;
 
-/** Buy a shell, desktop or browser session and manage this account's rentals. */
-export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
+/**
+ * Buy a shell, desktop, Mac or browser session and manage this account's
+ * rentals. `available: false` (a Mac when none is free) shows the waitlist
+ * instead of the buy button, and still lists the renter's own rentals.
+ */
+export function RentPanel(p: { kind?: Kind; price: number; next: string; available?: boolean }) {
   const [rentals, setRentals] = useState<Rental[] | null | undefined>(undefined);
   const [kind, setKind] = useState<Kind>(p.kind ?? "shell");
   const [days, setDays] = useState(1);
   const [minutes, setMinutes] = useState(30);
   const [key, setKey] = useState("");
+  const [sla, setSla] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<ApiError | null>(null);
 
@@ -82,11 +89,21 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
       </section>
     );
 
-  const total = days * p.price;
+  const total = Math.round(days * p.price * 100) / 100;
   const browser = kind === "browser";
+  const mac = kind === "mac";
   const cap = Math.round(Math.ceil(minutes / 5) * 5 * PER_MINUTE * 1000) / 1000;
   return (
     <div className="space-y-6">
+      {mac && p.available === false ? (
+        <section className={card} id="notify">
+          <h2 className="font-bold">No Mac is free right now</h2>
+          <p className="text-sm">
+            We lease a Mac only when one is free: one renter per Mac, for at least a whole day (Apple&apos;s license). Leave your email and we will tell you once, when one is.
+          </p>
+          <NotifyMe topic="rent-mac" source="rent-mac" what="a Mac to rent" />
+        </section>
+      ) : (
       <section className={card} id="buy">
         <h2 className="font-bold">{browser ? "Start a remote browser" : `Rent a ${kind}`}</h2>
         {!p.kind && (
@@ -109,6 +126,18 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
           <input type="number" min={1} max={30} value={days} onChange={(e) => setDays(Math.max(1, Math.min(30, Math.floor(Number(e.target.value) || 1))))} className="w-20 ml-2 bg-transparent border border-[var(--color-rule)] px-2 py-1" />
         </label>
         )}
+        {mac && (
+          <label className="flex gap-2 items-start text-xs leading-5">
+            <input type="checkbox" checked={sla} onChange={(e) => setSla(e.target.checked)} className="mt-1" />
+            <span>
+              I will use this Mac only for software development, building and testing, and I agree to Apple&apos;s{" "}
+              <a href="https://www.apple.com/legal/sla/" target="_blank" rel="noreferrer">
+                macOS Software License Agreement
+              </a>{" "}
+              (its section 3 covers leased Macs).
+            </span>
+          </label>
+        )}
         {kind === "shell" && (
           <label className="block text-sm space-y-1">
             <span>your SSH public key (the contents of ~/.ssh/id_ed25519.pub)</span>
@@ -125,7 +154,11 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
           </p>
         )}
         <p>
-          <button className={btn} disabled={busy || (kind === "shell" && !key.trim())} onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : { kind, days, ...(kind === "shell" ? { ssh_key: key.trim() } : {}) })}>
+          <button
+            className={btn}
+            disabled={busy || (kind === "shell" && !key.trim()) || (mac && !sla)}
+            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : { kind, days, ...(kind === "shell" ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}) })}
+          >
             {busy ? "working…" : browser ? `start a browser (up to $${cap})` : `rent ${kind} for $${total}`}
           </button>
         </p>
@@ -134,9 +167,11 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
             {err.message}{" "}
             {err.code === "no_account" && <a href={`/api/auth/coinpay/login?link=1&next=${encodeURIComponent(p.next)}`}>connect CoinPay</a>}
             {err.top_up_url && err.code !== "no_account" && <a href={err.top_up_url}>top up your balance</a>}
+            {err.code === "no_mac_available" && <a href="/rent/mac#notify">get notified</a>}
           </p>
         )}
       </section>
+      )}
 
       <section className="space-y-3" aria-live="polite">
         <h2 className="font-bold">your rentals</h2>
@@ -174,12 +209,20 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
                   ) : (
                     <>
                       <p>
-                        <a href={r.connect}>open the desktop →</a>{" "}
+                        <a href={r.connect}>{r.kind === "mac" ? "open the Mac →" : "open the desktop →"}</a>{" "}
                         <span className="text-[var(--color-dim)] text-xs">(works on a phone; add it to your home screen)</span>
                       </p>
                       <p className="text-xs text-[var(--color-dim)]">
-                        VNC client instead: <code>c0mpute rent connect {r.id}</code> (password <code>{r.password}</code>). Anyone with the
-                        open link can use the desktop until it ends.
+                        {r.kind === "mac" ? (
+                          <>
+                            Sign in to macOS as <code>{r.user}</code> with password <code>{r.password}</code>. VNC client or Screen Sharing instead: <code>c0mpute rent connect {r.id}</code>.
+                          </>
+                        ) : (
+                          <>
+                            VNC client instead: <code>c0mpute rent connect {r.id}</code> (password <code>{r.password}</code>).
+                          </>
+                        )}{" "}
+                        Anyone with the open link can use it until it ends.
                       </p>
                     </>
                   )}
@@ -200,11 +243,18 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
                   )}
                   {r.status === "running" && r.kind !== "browser" && (
                     <button className={quiet} disabled={busy} onClick={() => call(`/api/v1/rentals/${r.id}/extend`, { days: 1 })}>
-                      +1 day (${p.price})
+                      +1 day (${r.price_usd_per_day ?? p.price})
                     </button>
                   )}
                   {r.status !== "stopping" && (
-                    <button className={quiet} disabled={busy} onClick={() => confirm("End this rental now? Everything on the box is deleted and unused days are not refunded.") && call(`/api/v1/rentals/${r.id}/stop`)}>
+                    <button
+                      className={quiet}
+                      disabled={busy}
+                      onClick={() =>
+                        confirm(r.kind === "mac" ? "End this rental now? The Mac is wiped and unused days are not refunded (it stays reserved for you until they run out)." : "End this rental now? Everything on the box is deleted and unused days are not refunded.") &&
+                        call(`/api/v1/rentals/${r.id}/stop`)
+                      }
+                    >
                       stop
                     </button>
                   )}

@@ -15,13 +15,14 @@ const idArg = { id: { type: "string", description: "the browser session's rental
 export const RENTAL_TOOLS = [
   {
     name: "rent_box",
-    description: `Rent a Linux box on c0mpute by the day, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB) or "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB). $${PRICE_USD_PER_DAY}/day, 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
+    description: `Rent a box on c0mpute by the day, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB) or "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB), $${PRICE_USD_PER_DAY}/day; or "mac" (a macOS VM on a dedicated Apple silicon Mac, opened the same way, sign in as c0), 2x our cost per day (see c0mpute.com/rent/mac for today's price; 409 no_mac_available when none is free). A Mac is for software development, building and testing only, and the person must agree to Apple's macOS license: pass accept_apple_sla: true only after they do. 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
     inputSchema: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["shell", "desktop"] },
+        kind: { type: "string", enum: ["shell", "desktop", "mac"] },
         days: { type: "integer", minimum: 1, maximum: 30 },
         ssh_key: { type: "string", description: "shell only: one OpenSSH public key line (ssh-ed25519 AAAA...)" },
+        accept_apple_sla: { type: "boolean", description: "mac only: true once the person agreed to Apple's macOS Software License Agreement and will use the Mac only for development, building and testing" },
         confirm_charge: { type: "boolean", description: `true: the person agreed to $${PRICE_USD_PER_DAY}/day` },
       },
       required: ["kind", "confirm_charge"],
@@ -119,14 +120,17 @@ export async function rentalTool(name: string, args: Record<string, unknown>, us
   try {
     switch (name) {
       case "rent_box":
-        if (args.confirm_charge !== true) return { text: `Not rented: tell the person it costs $${PRICE_USD_PER_DAY}/day from their c0mpute balance, then call again with confirm_charge: true.`, isError: true };
-        return out(await svc.create(user, { kind: args.kind, days: args.days ?? 1, ssh_key: args.ssh_key }));
+        if (args.confirm_charge !== true) {
+          const price = args.kind === "mac" ? (await svc.macStatus()).price_usd_per_day : PRICE_USD_PER_DAY;
+          return { text: `Not rented: tell the person it costs $${price}/day from their c0mpute balance, then call again with confirm_charge: true.`, isError: true };
+        }
+        return out(await svc.create(user, { kind: args.kind, days: args.days ?? 1, ssh_key: args.ssh_key, accept_apple_sla: args.accept_apple_sla }));
       case "list_rentals":
         return out(await svc.list(user));
       case "rental_status":
         return out(await svc.get(user, String(args.id ?? "")));
       case "extend_rental":
-        if (args.confirm_charge !== true) return { text: `Not extended: it costs $${PRICE_USD_PER_DAY}/day; call again with confirm_charge: true.`, isError: true };
+        if (args.confirm_charge !== true) return { text: `Not extended: it costs ${(await svc.get(user, String(args.id ?? "")).catch(() => null))?.price_usd_per_day ?? PRICE_USD_PER_DAY} USD/day; call again with confirm_charge: true.`, isError: true };
         return out(await svc.extend(user, String(args.id ?? ""), { days: args.days }));
       case "stop_rental":
         return out(await svc.stop(user, String(args.id ?? "")));

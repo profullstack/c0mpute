@@ -4,7 +4,10 @@ import { rentalErrorResponse, rentalsService } from "@/lib/rentals/server";
 export const dynamic = "force-dynamic";
 
 /**
- * Rent-a-shell / rent-a-desktop (DIP 0038), $5 a day from the c0mpute balance.
+ * Rent-a-shell / rent-a-desktop (DIP 0038), $5 a day from the c0mpute balance;
+ * rent-a-mac (DIP 0044), 2x our cost a day: {kind: "mac", days, accept_apple_sla: true}
+ * (Apple's macOS license: development, building and testing only); 409
+ * no_mac_available when no Mac is free (GET /api/v1/rentals/mac says).
  *
  *   GET  /api/v1/rentals                                  your rentals
  *   POST /api/v1/rentals {kind: "shell", days, ssh_key}   or {kind: "desktop", days}

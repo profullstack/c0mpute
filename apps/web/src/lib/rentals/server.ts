@@ -1,5 +1,5 @@
 // Server wiring for rentals (DIP 0038): SQLite Cloud, the Infernet house charge
-// (kinds rent.shell / rent.desktop / rent.browser), the balance check and the host list.
+// (kinds rent.shell / rent.desktop / rent.browser / rent.mac), the balance check and the host list.
 
 import { balanceFor, cloudSql, env, infernet, json, siteUrl } from "../chat/server";
 import { houseFeeRate } from "../billing/house-fee";
@@ -47,6 +47,10 @@ export const rentalsService = () =>
       return b?.admin === true;
     },
     houseFeeRate: () => houseFeeRate(env("C0MPUTE_HOUSE_FEE_RATE")),
+    // Rent-a-mac (DIP 0044): a Mac is 2x the host's daily cost (default $6, see service.ts).
+    macHostUsdPerDay: () => env("C0MPUTE_RENT_MAC_HOST_USD_PER_DAY") || undefined,
+    // Apple's license asks a lessor to tell Apple before leasing: set to the date it was sent.
+    macLeasing: () => /^\d{4}-\d{2}-\d{2}/.test(env("C0MPUTE_RENT_MAC_APPLE_NOTICE")),
     topUpUrl: `${siteUrl()}/checkout`,
   }));
 

@@ -1,5 +1,6 @@
-//! `c0mpute rent shell|desktop|browser|list|show|extend|stop|connect|cdp`:
-//! rent a Linux shell (SSH) or a browser desktop by the day (DIP 0038), or a
+//! `c0mpute rent shell|desktop|mac|browser|list|show|extend|stop|connect|cdp`:
+//! rent a Linux shell (SSH) or a browser desktop by the day (DIP 0038), a
+//! macOS VM on a dedicated Mac by the day for development (DIP 0044), or a
 //! remote browser by the minute (DIP 0041), `c0mpute rent marketer ...`:
 //! an AI marketer billed at 2x cost (DIP 0039), and `c0mpute rent builder ...`:
 //! an AI developer that builds and ships a web app at 2x cost (DIP 0042). Paid
@@ -44,6 +45,19 @@ enum Sub {
     Desktop {
         #[arg(long, default_value_t = 1)]
         days: u32,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Rent a Mac: a macOS VM on a dedicated Mac for software development,
+    /// building and testing, by the day (2x our cost; see c0mpute.com/rent/mac).
+    Mac {
+        /// Days (1-30, at least one: Apple's license sets a 24-hour minimum).
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+        /// You agree to the macOS Software License Agreement and will use the
+        /// Mac only for software development, building and testing (its section 3).
+        #[arg(long)]
+        accept_apple_sla: bool,
         #[arg(long)]
         no_wait: bool,
     },
@@ -441,6 +455,16 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "desktop", "days": days}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
+        Sub::Mac { days, accept_apple_sla, no_wait } => {
+            if !accept_apple_sla {
+                bail!(
+                    "a rented Mac is for software development, building and testing only, and you must agree to Apple's macOS Software License Agreement \
+                     (https://www.apple.com/legal/sla/). Run again with --accept-apple-sla to agree."
+                );
+            }
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "mac", "days": days, "accept_apple_sla": true}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
         Sub::Browser { minutes, no_wait } => {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "browser", "minutes": minutes}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
@@ -506,7 +530,11 @@ pub async fn run(args: &[String]) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(5)).await;
             eprintln!("reaching {rid} on host {host} over the c0mpute network ...");
             drop(c0mpute_core::desktop::open_session(&sup.libp2p, host, &rid, token, Duration::from_secs(60)).await?);
-            println!("connect a VNC client to vnc://{listen}  (password {}); Ctrl-C to stop", r["password"].as_str().unwrap_or("?"));
+            match d["user"].as_str() {
+                // macOS Screen Sharing: Apple Remote Desktop auth, user + password.
+                Some(u) => println!("connect a VNC client (Screen Sharing works) to vnc://{listen}  (user {u}, password {}); Ctrl-C to stop", r["password"].as_str().unwrap_or("?")),
+                None => println!("connect a VNC client to vnc://{listen}  (password {}); Ctrl-C to stop", r["password"].as_str().unwrap_or("?")),
+            }
             c0mpute_core::desktop::forward(sup.libp2p.clone(), host.to_string(), rid, token.to_string(), listen).await
         }
     }
@@ -587,7 +615,9 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
         return Ok(());
     }
     println!("{}", summary(r));
-    if let Some(p) = r["password"].as_str() {
+    if let Some(p) = r["password"].as_str()
+        && r["kind"] != "mac"
+    {
         println!("  VNC password: {p}");
     }
     if let Some(link) = r["browser"]["link"].as_str() {
@@ -600,6 +630,9 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
     }
     if let Some(link) = r["desktop"]["link"].as_str() {
         println!("  open on any device (phone too): {link}");
+        if r["kind"] == "mac" {
+            println!("  macOS sign-in: user {}  password {}", r["desktop"]["user"].as_str().unwrap_or("c0"), r["password"].as_str().unwrap_or("?"));
+        }
         println!("  or any VNC client, end to end: c0mpute rent connect {}", r["id"].as_str().unwrap_or("<id>"));
         println!("  anyone with the link can use the desktop until it ends; keep it private");
     }

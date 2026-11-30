@@ -52,7 +52,7 @@ type Rfb = EventTarget & {
   disconnect(): void;
   focus(): void;
 };
-type RfbCtor = new (target: HTMLElement, channel: WebSocket, opts: { credentials: { password: string }; shared?: boolean }) => Rfb;
+type RfbCtor = new (target: HTMLElement, channel: WebSocket, opts: { credentials: { password: string; username?: string }; shared?: boolean }) => Rfb;
 
 function nowSecs() {
   return Math.floor(Date.now() / 1000);
@@ -208,7 +208,7 @@ export default function DesktopApp() {
                     <span className={ended ? "dk-ended" : "dk-left"}>{left}</span>
                   </div>
                   <p className="dk-meta">
-                    {d.r} on host {d.w.slice(0, 8)}...{d.w.slice(-6)}
+                    {d.u ? `macOS, sign in as ${d.u}` : d.r} on host {d.w.slice(0, 8)}...{d.w.slice(-6)}
                   </p>
                   <div className="dk-actions">
                     <button
@@ -406,7 +406,8 @@ function Viewer({
         // Hand over synchronously: queued RFB frames are dispatched to the
         // handlers noVNC installs here.
         setStatus("signing in to the desktop...");
-        const rfb = new Ctor!(target, ws, { credentials: { password: desktop.p }, shared: true });
+        // A rented Mac answers with Apple Remote Desktop auth: user + password.
+        const rfb = new Ctor!(target, ws, { credentials: desktop.u ? { username: desktop.u, password: desktop.p } : { password: desktop.p }, shared: true });
         rfb.scaleViewport = true;
         rfb.resizeSession = false;
         rfb.clipViewport = false;

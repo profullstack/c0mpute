@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { BookCallout } from "@/components/book-callout";
-import { PRICE_USD_PER_DAY } from "@/lib/rentals/service";
+import { macPriceUsdPerDay, PRICE_USD_PER_DAY } from "@/lib/rentals/service";
+import { rentalsService } from "@/lib/rentals/server";
 import { RentPanel } from "./rent-panel";
 import { Aup, KindCard, OtherWays } from "./rent-info";
 
@@ -12,7 +13,10 @@ export const metadata = {
   alternates: { canonical: "https://c0mpute.com/rent" },
 };
 
-export default function RentPage() {
+export default async function RentPage() {
+  const mac = await rentalsService()
+    .macStatus()
+    .catch(() => ({ available: false, price_usd_per_day: macPriceUsdPerDay(undefined) }));
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-12 sm:py-16 space-y-10">
       <header className="space-y-3 max-w-3xl">
@@ -29,6 +33,7 @@ export default function RentPage() {
       <ul className="gallery-grid subgrid-cards" style={{ ["--card-rows" as string]: 4 }}>
         <KindCard kind="shell" />
         <KindCard kind="desktop" />
+        <KindCard kind="mac" price={mac.price_usd_per_day} note={mac.available ? "2x cost · a Mac is free" : "2x cost · waitlist"} />
         <li className="gallery-card subgrid-card squircle">
           <h2 className="font-bold text-base">
             <Link href="/rent/marketer" className="!border-0 text-[var(--color-fg)] hover:text-[var(--color-accent)]">
