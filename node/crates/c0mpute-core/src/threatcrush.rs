@@ -10,7 +10,7 @@
 //! in nginx's `vhost` format (the format ThreatCrush already parses: Host,
 //! client address, request, status, bytes, referer, user agent) to
 //! `<data_dir>/gateway/access.log`, rotating at `max_log_mib` (one `.1` kept).
-//! `c0mpute plugin install threatcrush` installs the daemon and registers this
+//! `c0mpute install threatcrush` installs the daemon and registers this
 //! file with it (`/etc/threatcrush/threatcrushd.conf.d/c0mpute.conf`).
 //!
 //! The client address is the TCP peer, unless the peer is a trusted proxy

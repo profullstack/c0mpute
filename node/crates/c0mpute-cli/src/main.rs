@@ -229,6 +229,17 @@ enum Cmd {
         #[command(subcommand)]
         cmd: storage::StorageCmd,
     },
+    /// Install a plugin: same as `c0mpute plugin install <id>`.
+    ///
+    /// Examples:
+    ///   c0mpute install threatcrush   # security scanner + root daemon (asks for sudo)
+    ///   c0mpute install transcode
+    Install {
+        target: String,
+        /// Run an installer from a URL even though nothing verifies it.
+        #[arg(long)]
+        unverified: bool,
+    },
     /// Plugin management (list / install / enable / disable / uninstall).
     #[command(alias = "plugins")]
     Plugin {
@@ -2099,6 +2110,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Plugin { cmd: PluginCmd::Live { name, confirm } } => chat_plugins::set_mode(&name, true, confirm).await,
         Cmd::Plugin { cmd: PluginCmd::Paper { name } } => chat_plugins::set_mode(&name, false, false).await,
         Cmd::Plugin { cmd } => run_plugin(cmd),
+        Cmd::Install { target, unverified } => run_plugin(PluginCmd::Install { target, unverified }),
 
         Cmd::Transcode { cmd } => run_transcode(cmd).await,
         Cmd::Tts { cmd } => run_tts(cmd, &config_path).await,
@@ -3449,6 +3461,13 @@ mod worker_stop_tests {
         }
         match parse(&["c0mpute", "plugin", "paper", "moomoo"]).unwrap() {
             Some(Cmd::Plugin { cmd: PluginCmd::Paper { name } }) => assert_eq!(name, "moomoo"),
+            other => panic!("{other:?}"),
+        }
+        match parse(&["c0mpute", "install", "threatcrush"]).unwrap() {
+            Some(Cmd::Install { target, unverified }) => {
+                assert_eq!(target, "threatcrush");
+                assert!(!unverified);
+            }
             other => panic!("parsed as {other:?}"),
         }
     }
