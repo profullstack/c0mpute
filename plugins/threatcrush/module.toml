@@ -6,7 +6,7 @@
 # lives upstream; this directory is the marketplace wrapper plus the node
 # side, which is compiled into c0mpute (node/crates/c0mpute-core/src/threatcrush.rs).
 #
-# `c0mpute plugin install threatcrush`:
+# `c0mpute install threatcrush`:
 #   1. installs the ThreatCrush CLI/daemon (threatcrush.com/install.sh),
 #   2. sets `[threatcrush] enabled = true` in the c0mpute config, so the
 #      gateway (:7777) writes an nginx-vhost access log at

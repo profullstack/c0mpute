@@ -16,6 +16,11 @@
 #   --no-coinpay    Skip CoinPay CLI
 #   --no-infernet   Skip Infernet CLI
 #   --no-transcode  Skip transcode plugin's system deps (ffmpeg)
+#   --threatcrush   Install the ThreatCrush security scanner without asking
+#   --no-threatcrush  Skip ThreatCrush. Default: asked once on the first
+#                   install (Enter = yes; it needs sudo for the root daemon);
+#                   with no terminal, installed only as root or with
+#                   passwordless sudo. The answer is kept for re-runs.
 #   --no-tui        Skip the c0mpute-tui terminal UI
 #   --desktop       Also install the desktop app (Linux AppImage; chat, agent,
 #                   node manager, hosting) as ~/.local/bin/c0mpute-desktop
@@ -65,6 +70,7 @@ RELEASE_BASE="${C0MPUTE_RELEASE_BASE:-https://c0mpute.com/releases}"
 COINPAY_INSTALL_URL="${COINPAY_INSTALL_URL:-https://c0mpute.com/plugins/coinpay/install.sh}"
 INFERNET_INSTALL_URL="${INFERNET_INSTALL_URL:-https://c0mpute.com/plugins/infernet/install.sh}"
 TRANSCODE_INSTALL_URL="${TRANSCODE_INSTALL_URL:-https://c0mpute.com/plugins/transcode/install.sh}"
+THREATCRUSH_INSTALL_URL_C0="${THREATCRUSH_PLUGIN_URL:-https://c0mpute.com/plugins/threatcrush/install.sh}"
 
 # Last release WITHOUT the signed extras (c0mpute-plugins.tar.gz,
 # c0mpute-tui.tar.gz, AppImage .minisig). Only a release this old may fall back
@@ -82,6 +88,8 @@ INSTALL_COINPAY=1
 INSTALL_INFERNET=1
 INSTALL_TRANSCODE=1
 INSTALL_TUI=1
+# ask | 1 | 0 (C0MPUTE_THREATCRUSH_INSTALL, --threatcrush / --no-threatcrush)
+INSTALL_THREATCRUSH="${C0MPUTE_THREATCRUSH_INSTALL:-ask}"
 INSTALL_DESKTOP="${C0MPUTE_DESKTOP:-0}"
 WORKER_MODE=0
 DEVELOPER_MODE=0
@@ -105,7 +113,9 @@ fi
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --minimal)      INSTALL_COINPAY=0; INSTALL_INFERNET=0; INSTALL_TRANSCODE=0; INSTALL_TUI=0 ;;
+    --minimal)      INSTALL_COINPAY=0; INSTALL_INFERNET=0; INSTALL_TRANSCODE=0; INSTALL_TUI=0; INSTALL_THREATCRUSH=0 ;;
+    --threatcrush)    INSTALL_THREATCRUSH=1 ;;
+    --no-threatcrush) INSTALL_THREATCRUSH=0 ;;
     --no-coinpay)   INSTALL_COINPAY=0 ;;
     --no-infernet)  INSTALL_INFERNET=0 ;;
     --no-transcode) INSTALL_TRANSCODE=0 ;;
@@ -665,6 +675,42 @@ house_models_notice() {
     say "  uncensored house models: off (opt in: infernet house-models uncensored on)"
   fi
   say "  opt out any time: infernet house-models off"
+}
+
+# ThreatCrush (threatcrush.com): host security scanner. Its plugin installs the
+# CLI, the root threatcrushd service (sudo) and points it at this node's
+# gateway access log. On by default: asked once on the first install (Enter =
+# yes), the answer kept in $C0MPUTE_HOME/threatcrush so re-runs never ask.
+threatcrush_step() {
+  choice_file="$C0MPUTE_HOME/threatcrush"
+  choice="$INSTALL_THREATCRUSH"
+  if [ "$choice" = ask ] && [ -s "$choice_file" ]; then
+    case "$(cat "$choice_file")" in on) choice=1 ;; off) choice=0 ;; esac
+  fi
+  if [ "$choice" = ask ]; then
+    if [ -z "${CI:-}" ] && [ -t 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+      printf '%s\n' "ThreatCrush watches this node's gateway for attacks (scanners, exploits, abusive bots) and bans them." > /dev/tty
+      printf '%s' "Install the ThreatCrush scanner? It needs sudo once for its root service. [Y/n] " > /dev/tty
+      IFS= read -r answer < /dev/tty || answer=""
+      case "$answer" in [nN]*) choice=0 ;; *) choice=1 ;; esac
+    elif [ "$(id -u)" = 0 ] || { command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; }; then
+      choice=1
+    else
+      say "threatcrush: skipped (no terminal to ask for sudo). Install later: c0mpute install threatcrush"
+      return 0
+    fi
+  fi
+  mkdir -p "$C0MPUTE_HOME"
+  if [ "$choice" != 1 ]; then
+    printf 'off\n' > "$choice_file"
+    say "threatcrush: off (install later: c0mpute install threatcrush)"
+    return 0
+  fi
+  printf 'on\n' > "$choice_file"
+  if ! run_plugin_installer threatcrush "$THREATCRUSH_INSTALL_URL_C0"; then
+    warn "threatcrush install failed (continuing without it; retry: c0mpute install threatcrush)"
+    return 1
+  fi
 }
 
 # transcode is in-process (no separate binary), but it depends on
@@ -1362,6 +1408,10 @@ main() {
   # abort the install (under `set -e` a failing last command in an `if` body
   # exits the script, and the worker never started).
   if [ "$INSTALL_TRANSCODE" -eq 1 ]; then install_transcode_deps || true; fi
+
+  # ThreatCrush scanner (on by default, asked once; needs sudo). Optional:
+  # never aborts the install.
+  if [ "$INSTALL_THREATCRUSH" != 0 ]; then threatcrush_step || true; fi
 
   # c0mpute-tui: Bun + hqtui terminal UI launched by `c0mpute tui`. bun (a
   # pinned, checksummed release) is only installed for it.

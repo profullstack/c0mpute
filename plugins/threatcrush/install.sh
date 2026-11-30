@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # threatcrush plugin installer for c0mpute nodes.
 #
-#   c0mpute plugin install threatcrush
+#   c0mpute install threatcrush
 #
 # 1. Installs the ThreatCrush CLI/daemon if it is not on PATH
 #    (https://threatcrush.com/install.sh; override $THREATCRUSH_INSTALL_URL).
@@ -17,6 +17,9 @@ set -eu
 
 say() { printf '\033[1;36m→\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!\033[0m %s\n' "$*" >&2; }
+
+SUDO=""
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 
 # --- 1. the daemon ---------------------------------------------------------
 if command -v threatcrush >/dev/null 2>&1; then
@@ -34,6 +37,19 @@ else
   if ! command -v threatcrush >/dev/null 2>&1; then
     warn "threatcrush is not on PATH yet; open a new shell, then re-run this installer"
     exit 1
+  fi
+fi
+
+# The daemon runs as root (it bans with the firewall). ThreatCrush's own
+# installer only puts the CLI on PATH, so set up the systemd unit here when
+# there is none. sudo resets PATH, so pass the binary by its full path.
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  if systemctl is-enabled threatcrushd >/dev/null 2>&1; then
+    say "threatcrushd service already installed"
+  elif $SUDO "$(command -v threatcrush)" install-service; then
+    say "threatcrushd service installed (runs as root so it can ban)"
+  else
+    warn "could not install the threatcrushd service (needs sudo). Later: sudo \"$(command -v threatcrush)\" install-service"
   fi
 fi
 
@@ -62,7 +78,7 @@ if [ -f "$CONFIG" ] && grep -q '^\[threatcrush\]' "$CONFIG"; then
 else
   cp "$CONFIG" "$CONFIG.bak-threatcrush" 2>/dev/null || true
   {
-    printf '\n# Gateway access log for ThreatCrush (c0mpute plugin install threatcrush)\n'
+    printf '\n# Gateway access log for ThreatCrush (c0mpute install threatcrush)\n'
     printf '[threatcrush]\nenabled = true\n'
     if [ -n "${C0MPUTE_ACCESS_LOG:-}" ]; then printf 'access_log = "%s"\n' "$LOG"; fi
   } >> "$CONFIG"
@@ -71,12 +87,10 @@ fi
 
 # --- 3. register the log with the daemon ------------------------------------
 DROPIN="[log-watcher]
-# Written by c0mpute plugin install threatcrush: the c0mpute gateway (:7777)
+# Written by c0mpute install threatcrush: the c0mpute gateway (:7777)
 # access log, nginx vhost format.
 paths = [\"$LOG\"]
 "
-SUDO=""
-if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 if [ -d /etc/threatcrush ] || [ "$(id -u)" -eq 0 ]; then
   CONFD=/etc/threatcrush/threatcrushd.conf.d
   if $SUDO mkdir -p "$CONFD" 2>/dev/null && printf '%s' "$DROPIN" | $SUDO tee "$CONFD/c0mpute.conf" >/dev/null 2>&1; then
@@ -90,6 +104,11 @@ else
   mkdir -p "$CONFD"
   printf '%s' "$DROPIN" > "$CONFD/c0mpute.conf"
   say "threatcrush: registered $LOG in $CONFD/c0mpute.conf (user daemon; bans need root: sudo threatcrush install-service)"
+fi
+
+# Pick up the new log path now when the system daemon is running.
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active threatcrushd >/dev/null 2>&1; then
+  $SUDO systemctl restart threatcrushd 2>/dev/null && say "threatcrushd restarted" || true
 fi
 
 cat <<EOF
