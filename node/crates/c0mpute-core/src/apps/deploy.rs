@@ -618,6 +618,243 @@ pub fn app_id_of(name_or_id: &str, unlock: Unlock<'_>) -> String {
     }
 }
 
+/// How `apps hosts` changes an app's host allowlist.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostsEdit {
+    /// Replace the list with these peers (then `remove` and `add` apply).
+    pub set: Option<Vec<String>>,
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    /// Clear the list: any apps node may hold the app.
+    pub any: bool,
+}
+
+impl HostsEdit {
+    pub fn is_empty(&self) -> bool {
+        self.set.is_none() && self.add.is_empty() && self.remove.is_empty() && !self.any
+    }
+}
+
+/// The host list `edit` makes of `current`: `--set` replaces it, then
+/// `--remove` drops peers and `--add` appends them, keeping order and each
+/// peer once. An empty result means "any apps node", so it takes `--any`.
+pub fn edit_hosts(current: &[String], edit: &HostsEdit) -> Result<Vec<String>> {
+    let given = edit
+        .set
+        .iter()
+        .flatten()
+        .chain(&edit.add)
+        .chain(&edit.remove);
+    for p in given {
+        if !site::valid_peer_id(p) {
+            bail!("{p:?} is not a peer id (12D3KooW...)");
+        }
+    }
+    if edit.any {
+        if edit.set.is_some() || !edit.add.is_empty() || !edit.remove.is_empty() {
+            bail!("--any clears the host list: it does not go with --set, --add or --remove");
+        }
+        return Ok(vec![]);
+    }
+    let mut out: Vec<String> = vec![];
+    let base = edit.set.as_deref().unwrap_or(current);
+    for p in base.iter().chain(&edit.add) {
+        if !edit.remove.contains(p) && !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    if out.is_empty() {
+        bail!(
+            "that leaves no hosts, and an empty list means any apps node may hold the app (and receive its \
+             secrets): pass --any if that is what you mean"
+        );
+    }
+    if out.len() > super::record::MAX_HOSTS {
+        bail!("at most {} hosts", super::record::MAX_HOSTS);
+    }
+    Ok(out)
+}
+
+/// Refuse to touch an app `owner` does not own, saying whose it is.
+fn require_owner(rec: &AppRecord, owner: &AppOwner) -> Result<()> {
+    if !owner.owns(rec) {
+        bail!(
+            "{} ({}) is owned by another key ({}…), not {} ({}…): only its owner can change its hosts \
+             (--key account|machine picks the key)",
+            rec.name,
+            rec.app_id,
+            &rec.owner[..12.min(rec.owner.len())],
+            owner.kind.label(),
+            &owner.owner_hex[..12.min(owner.owner_hex.len())]
+        );
+    }
+    if rec.deleted {
+        bail!("{} ({}) is deleted", rec.name, rec.app_id);
+    }
+    Ok(())
+}
+
+/// The newest of the records that verify (the gateway's and this machine's).
+fn newest(candidates: impl IntoIterator<Item = AppRecord>, app_id: &str) -> Option<AppRecord> {
+    candidates
+        .into_iter()
+        .filter(|r| r.app_id == app_id && r.verify())
+        .max_by_key(|r| r.seq)
+}
+
+/// The sealed secrets this machine can hand to new hosts: the ones kept in
+/// its owner file, or (account key, state but no secret env) the derived
+/// app key alone, whichever matches the record's hash.
+fn secrets_for(rec: &AppRecord, st: &OwnerState, owner: &AppOwner) -> Option<AppSecrets> {
+    let want = rec.secrets_hash.as_deref()?;
+    let derived = owner.app_key(&rec.name).map(|app_key| AppSecrets {
+        app_key,
+        env: BTreeMap::new(),
+    });
+    st.secrets
+        .clone()
+        .into_iter()
+        .chain(derived)
+        .find(|s| s.hash() == want)
+}
+
+#[derive(Clone, Debug)]
+pub struct HostsOptions {
+    /// App name (deployed from here, or under the account key) or app id.
+    pub app: String,
+    pub edit: HostsEdit,
+    pub replicas: Option<u8>,
+    /// Gateway the current record is read from (and the new one posted to).
+    pub gateway: String,
+    pub key: KeyChoice,
+    pub wait: Duration,
+}
+
+/// What `apps hosts` did.
+#[derive(Clone, Debug)]
+pub struct HostsOutcome {
+    pub before: AppRecord,
+    pub after: AppRecord,
+    /// The new record was published (false: nothing to change).
+    pub changed: bool,
+    /// This machine sealed the secrets to new hosts itself.
+    pub sealed_here: bool,
+    pub up: bool,
+}
+
+/// Change where an app may run (and optionally how many copies) without
+/// rebuilding or uploading anything: the live record re-signed with a new
+/// host list and a higher seq, published the way `deploy` publishes.
+///
+/// Secrets: holders keep theirs (the hash does not change) and any holder
+/// hands them to a newcomer, so a new host gets them as long as one current
+/// holder stays on the list. This machine also seals them itself when it
+/// holds them (deployed from here).
+pub async fn hosts(opts: HostsOptions, unlock: Unlock<'_>) -> Result<HostsOutcome> {
+    if opts.edit.is_empty() && opts.replicas.is_none() {
+        bail!("nothing to change: give --set, --add, --remove, --any or --replicas");
+    }
+    let named = site::valid_name(&opts.app) && !super::record::valid_app_id(&opts.app);
+    let mut st = if named { load_owner(&opts.app) } else { OwnerState::default() };
+    let legacy = if named { load_legacy(&opts.app) } else { OwnerState::default() };
+    let (owner, id) = owner::resolve(
+        &opts.app,
+        opts.key,
+        st.record.as_ref(),
+        legacy.record.as_ref(),
+        AppOwner::machine()?,
+        unlock,
+    )?;
+    let gateway = opts.gateway.trim_end_matches('/').to_string();
+    let url = format!("{gateway}/apps/v1/apps/{id}");
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let live: Option<AppRecord> = match http.get(&url).send().await {
+        Ok(r) if r.status().is_success() => r
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value(v["record"].clone()).ok()),
+        Ok(r) => {
+            eprintln!("note: GET {url}: {}", r.status());
+            None
+        }
+        Err(e) => {
+            eprintln!("note: GET {url}: {e}");
+            None
+        }
+    };
+    let prev = newest(live.into_iter().chain(st.record.clone()), &id).with_context(|| {
+        format!("no record for {} ({id}) on {gateway} or on this machine", opts.app)
+    })?;
+    require_owner(&prev, &owner)?;
+    let hosts = if opts.edit.is_empty() {
+        prev.hosts.clone()
+    } else {
+        edit_hosts(&prev.hosts, &opts.edit)?
+    };
+    if hosts == prev.hosts && opts.replicas.is_none_or(|r| r == prev.replicas) {
+        return Ok(HostsOutcome {
+            after: prev.clone(),
+            before: prev,
+            changed: false,
+            sealed_here: false,
+            up: true,
+        });
+    }
+    let rec = AppRecord::rehost(&owner.keypair, &prev, hosts, opts.replicas, now_ms())?;
+    let secrets = secrets_for(&rec, &st, &owner);
+    let added: Vec<&String> = rec.hosts.iter().filter(|h| !prev.allows(h)).collect();
+    if rec.secrets_hash.is_some() && secrets.is_none() {
+        let keeps = rec.hosts.is_empty() || prev.hosts.iter().any(|h| rec.allows(h)) || prev.hosts.is_empty();
+        eprintln!(
+            "note: the sealed secrets of {} are not on this machine, so it cannot seal them to new hosts itself. \
+             Current holders keep theirs and hand them on to a new host{}",
+            rec.name,
+            if keeps {
+                "."
+            } else {
+                "; no current host stays on the list, so a new host cannot run the app until \
+                 `c0mpute apps deploy` from the machine that holds its secrets"
+            }
+        );
+    }
+    let (_sup, _h, apps) = owner_node(&owner).await?;
+    if let Some(s) = &secrets {
+        apps.own_secrets(&rec.app_id, s.clone()).await;
+    }
+    if st.record.as_ref().is_some_and(|r| r.app_id == rec.app_id) {
+        st.record = Some(rec.clone());
+        save_owner(&rec.name, &st)?;
+    }
+    apps.publish_record(rec.clone()).await?;
+    // The gateway takes any owner-signed record too: one more way in.
+    if let Ok(r) = http
+        .post(format!("{gateway}/apps/v1/records"))
+        .json(&rec)
+        .send()
+        .await
+        && !r.status().is_success()
+    {
+        eprintln!("note: the gateway refused the record ({}); gossip carries it", r.status());
+    }
+    eprintln!(
+        "app {} ({}) re-signed at seq {} by {}; the primary restarts on the new version{}",
+        rec.name,
+        rec.app_id,
+        rec.seq,
+        owner.kind.label(),
+        if added.is_empty() { "" } else { ", new hosts take a copy" }
+    );
+    let up = wait_until_up(&apps, None, None, &rec, opts.wait).await;
+    Ok(HostsOutcome {
+        before: prev,
+        after: rec,
+        changed: true,
+        sealed_here: secrets.is_some(),
+        up,
+    })
+}
+
 /// `c0mpute.toml` in a repository: what `git push` deploys.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Manifest {
@@ -800,6 +1037,101 @@ mod tests {
         assert_eq!(s.env, env);
         assert_ne!(s.app_key, old_key);
         assert_eq!(Some(s.app_key), account(7).app_key("api"));
+    }
+
+    fn peers(n: usize) -> Vec<String> {
+        (0..n)
+            .map(|_| {
+                c0mpute_net::libp2p::identity::Keypair::generate_ed25519()
+                    .public()
+                    .to_peer_id()
+                    .to_base58()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn host_list_edits() {
+        let p = peers(4);
+        let (a, b, c, d) = (&p[0], &p[1], &p[2], &p[3]);
+        let cur = vec![a.clone(), b.clone()];
+        let e = |set: Option<Vec<&String>>, add: Vec<&String>, remove: Vec<&String>| HostsEdit {
+            set: set.map(|v| v.into_iter().cloned().collect()),
+            add: add.into_iter().cloned().collect(),
+            remove: remove.into_iter().cloned().collect(),
+            any: false,
+        };
+        // --add appends, keeping order, never twice.
+        assert_eq!(edit_hosts(&cur, &e(None, vec![c, a, c], vec![])).unwrap(), vec![a.clone(), b.clone(), c.clone()]);
+        // --remove drops (a peer not on the list is fine).
+        assert_eq!(edit_hosts(&cur, &e(None, vec![], vec![b, d])).unwrap(), vec![a.clone()]);
+        // --set replaces, deduped; then --remove and --add apply.
+        assert_eq!(edit_hosts(&cur, &e(Some(vec![c, d, c]), vec![], vec![])).unwrap(), vec![c.clone(), d.clone()]);
+        assert_eq!(edit_hosts(&cur, &e(Some(vec![c, d]), vec![a], vec![d])).unwrap(), vec![c.clone(), a.clone()]);
+        // Remove and add the same peer: removed wins (it is never on the list).
+        assert_eq!(edit_hosts(&cur, &e(None, vec![c], vec![c])).unwrap(), cur);
+        // Emptying the list needs --any, which stands alone.
+        assert!(edit_hosts(&cur, &e(None, vec![], vec![a, b])).is_err());
+        let any = HostsEdit { any: true, ..Default::default() };
+        assert_eq!(edit_hosts(&cur, &any).unwrap(), Vec::<String>::new());
+        assert!(edit_hosts(&cur, &HostsEdit { any: true, add: vec![c.clone()], ..Default::default() }).is_err());
+        assert!(edit_hosts(&cur, &HostsEdit { any: true, set: Some(vec![c.clone()]), ..Default::default() }).is_err());
+        // An open app (empty list) gets one by --add.
+        assert_eq!(edit_hosts(&[], &e(None, vec![c], vec![])).unwrap(), vec![c.clone()]);
+        // Not a peer id: refused, by name.
+        let err = edit_hosts(&cur, &HostsEdit { add: vec!["dev3".into()], ..Default::default() }).unwrap_err();
+        assert!(format!("{err}").contains("dev3"));
+        assert!(HostsEdit::default().is_empty() && !any.is_empty());
+    }
+
+    #[test]
+    fn only_the_owner_changes_hosts_and_the_newest_record_is_the_base() {
+        use super::super::record::tests::spec;
+        let a = account(7);
+        let rec = AppRecord::sign(&a.keypair, spec("api"), 10).unwrap();
+        assert!(require_owner(&rec, &a).is_ok());
+        let err = require_owner(&rec, &account(8)).unwrap_err();
+        assert!(format!("{err}").contains("only its owner"));
+        assert!(require_owner(&rec, &machine()).is_err());
+        let tomb = AppRecord::tombstone(&a.keypair, &rec, 11).unwrap();
+        assert!(require_owner(&tomb, &a).is_err(), "a deleted app is not re-hosted");
+        // The higher seq wins; a record that does not verify never does.
+        let newer = AppRecord::sign(&a.keypair, spec("api"), 20).unwrap();
+        let mut forged = AppRecord::sign(&a.keypair, spec("api"), 30).unwrap();
+        forged.port = 1;
+        let id = rec.app_id.clone();
+        assert_eq!(newest([rec.clone(), newer.clone(), forged], &id).unwrap().seq, 20);
+        assert!(newest([rec.clone()], "someotherapp0000000a").is_none());
+        // Re-hosting bumps past the live seq.
+        let next = AppRecord::rehost(&a.keypair, &newer, peers(1), None, 5).unwrap();
+        assert_eq!(next.seq, 21);
+    }
+
+    #[test]
+    fn secrets_to_reseal_come_from_this_machine_when_they_match() {
+        use super::super::record::tests::spec;
+        let a = account(7);
+        let env = BTreeMap::from([("DB".to_string(), "x".to_string())]);
+        let with_env = AppSecrets { app_key: a.app_key("api").unwrap(), env };
+        let mut sp = spec("api");
+        sp.secrets_hash = Some(with_env.hash());
+        let rec = AppRecord::sign(&a.keypair, sp, 1).unwrap();
+        let st = OwnerState { secrets: Some(with_env.clone()), record: None };
+        assert_eq!(secrets_for(&rec, &st, &a), Some(with_env.clone()));
+        // Set on another machine: nothing here matches.
+        assert_eq!(secrets_for(&rec, &OwnerState::default(), &a), None);
+        // State only (no secret env): the derived key alone matches.
+        let bare = AppSecrets { app_key: a.app_key("api").unwrap(), env: BTreeMap::new() };
+        let mut sp = spec("api");
+        sp.secrets_hash = Some(bare.hash());
+        let rec = AppRecord::sign(&a.keypair, sp, 1).unwrap();
+        assert_eq!(secrets_for(&rec, &OwnerState::default(), &a), Some(bare));
+        // No secrets at all: nothing to seal.
+        let mut sp = spec("api");
+        sp.secrets_hash = None;
+        sp.state_path = None;
+        let rec = AppRecord::sign(&a.keypair, sp, 1).unwrap();
+        assert_eq!(secrets_for(&rec, &st, &a), None);
     }
 
     #[test]

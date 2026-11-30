@@ -1058,6 +1058,48 @@ enum AppsCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Change where an app may run (its host allowlist), and optionally how
+    /// many copies, without rebuilding or uploading anything.
+    ///
+    /// Reads the live record from the gateway, re-signs it with your key
+    /// (the owner's) with only the host list / replicas changed and a higher
+    /// seq, and publishes it. The primary restarts on the new version; new
+    /// hosts take a copy. Secrets do not change: holders keep theirs and hand
+    /// them to a new host, and this machine seals them too when it holds them.
+    ///
+    ///   c0mpute apps hosts api --add 12D3KooW...
+    ///   c0mpute apps hosts api --remove 12D3KooW...
+    ///   c0mpute apps hosts api --set 12D3KooWa...,12D3KooWb... --replicas 2
+    ///   c0mpute apps hosts api --any        # any apps node may hold it
+    #[command(verbatim_doc_comment)]
+    Hosts {
+        /// App name (deployed from here, or under your account key) or app id.
+        app: String,
+        /// Allow this peer to hold the app (repeatable, or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        add: Vec<String>,
+        /// Take this peer off the list (repeatable, or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        remove: Vec<String>,
+        /// Replace the whole list (comma-separated); --remove/--add then apply.
+        #[arg(long, value_delimiter = ',')]
+        set: Option<Vec<String>>,
+        /// Clear the list: any apps node may hold the app (and get its secrets).
+        #[arg(long, conflicts_with_all = ["add", "remove", "set"])]
+        any: bool,
+        /// Copies the network keeps (2-5).
+        #[arg(long)]
+        replicas: Option<u8>,
+        #[arg(long, default_value = "http://127.0.0.1:7777")]
+        gateway: String,
+        /// Seconds to wait for a healthy primary on the new version.
+        #[arg(long, default_value_t = 300)]
+        wait_secs: u64,
+        /// Which key signs: `auto` (the app's owner here, else your account
+        /// key), `account`, or `machine`.
+        #[arg(long, value_enum, default_value_t = app_owner::KeyArg::Auto)]
+        key: app_owner::KeyArg,
+    },
     /// One app's state on a gateway: holders, primary, epoch, last snapshot.
     Status {
         /// App name (deployed from here) or app id.
@@ -3538,6 +3580,29 @@ mod worker_stop_tests {
     }
 
     #[test]
+    fn apps_hosts_parses_lists_and_refuses_any_with_a_list() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).map(|c| c.command);
+        match parse(&[
+            "c0mpute", "apps", "hosts", "hits-demo", "--set", "a,b", "--add", "c", "--add", "d,e", "--remove", "b",
+            "--replicas", "2",
+        ])
+        .unwrap()
+        {
+            Some(Cmd::Apps { cmd: AppsCmd::Hosts { app, add, remove, set, any, replicas, .. } }) => {
+                assert_eq!(app, "hits-demo");
+                assert_eq!(set, Some(vec!["a".to_string(), "b".to_string()]));
+                assert_eq!(add, vec!["c", "d", "e"]);
+                assert_eq!(remove, vec!["b"]);
+                assert!(!any);
+                assert_eq!(replicas, Some(2));
+            }
+            other => panic!("parsed as {other:?}"),
+        }
+        assert!(parse(&["c0mpute", "apps", "hosts", "x", "--any"]).is_ok());
+        assert!(parse(&["c0mpute", "apps", "hosts", "x", "--any", "--add", "p"]).is_err());
+    }
+
+    #[test]
     fn apps_guard_subcommands_parse() {
         let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).map(|c| c.command);
         for (word, want) in [("install", "Install"), ("status", "Status"), ("remove", "Remove")] {
@@ -5000,6 +5065,39 @@ fn app_id_from(app: &str) -> String {
     c0mpute_core::apps::deploy::app_id_of(app, &app_owner::unlock)
 }
 
+/// Before/after of `apps hosts`.
+fn print_hosts_change(out: &c0mpute_core::apps::deploy::HostsOutcome) {
+    fn list(h: &[String]) -> String {
+        if h.is_empty() {
+            "any apps node".to_string()
+        } else {
+            h.join(", ")
+        }
+    }
+    let (b, a) = (&out.before, &out.after);
+    println!("{} ({})", a.name, a.app_id);
+    println!("  hosts before: {}", list(&b.hosts));
+    println!("  hosts after:  {}", list(&a.hosts));
+    if b.replicas != a.replicas {
+        println!("  replicas: {} -> {}", b.replicas, a.replicas);
+    }
+    if !out.changed {
+        println!("  nothing to change (seq {})", a.seq);
+        return;
+    }
+    println!("  seq {} -> {}", b.seq, a.seq);
+    if a.secrets_hash.is_some() {
+        println!(
+            "  secrets: {}",
+            if out.sealed_here {
+                "sealed to new hosts from this machine (and by current holders)"
+            } else {
+                "not on this machine; current holders hand them to new hosts"
+            }
+        );
+    }
+}
+
 async fn run_apps(cmd: AppsCmd) -> Result<()> {
     use c0mpute_core::apps::deploy;
     match cmd {
@@ -5123,6 +5221,32 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
                     if a["healthy"].as_bool() == Some(true) { "healthy" } else { "down" }
                 );
             }
+            Ok(())
+        }
+        AppsCmd::Hosts {
+            app,
+            add,
+            remove,
+            set,
+            any,
+            replicas,
+            gateway,
+            wait_secs,
+            key,
+        } => {
+            let out = deploy::hosts(
+                deploy::HostsOptions {
+                    app,
+                    edit: deploy::HostsEdit { set, add, remove, any },
+                    replicas,
+                    gateway,
+                    key: key.into(),
+                    wait: std::time::Duration::from_secs(wait_secs),
+                },
+                &app_owner::unlock,
+            )
+            .await?;
+            print_hosts_change(&out);
             Ok(())
         }
         AppsCmd::Status { app, gateway } => {
