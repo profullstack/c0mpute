@@ -76,7 +76,9 @@ enum Sub {
     },
     /// Fine-tune on a remote worker and download the adapter, with live progress.
     Train {
-        /// Job config (@infernetprotocol/training): kind lora, base_model, hyperparams, system_prompt.
+        /// Job config (@infernetprotocol/training): kind lora, base_model, hyperparams, system_prompt
+        /// (model-card fields like disclaimer and tags go in the record, not the job). Or an
+        /// openmodel.json a past run wrote: its job is replayed on the corpus it names.
         #[arg(long)]
         job: PathBuf,
         /// JSONL corpus of {title, text}; defaults to job.dataset.url next to the job file.
@@ -201,8 +203,14 @@ pub async fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         Sub::Train { job, dataset, output, worker, max_price, gpu, min_ram_gb, legacy_http, public_url, bind, timeout_s, retries, bid_window_s, replicas, replica_tolerance, yes, json: as_json, net } => {
-            let req = TrainRequest { job_path: job, dataset_path: dataset, output, workers: worker, max_price_usd: max_price, gpu, min_ram_gb, legacy_http, public_url, bind, timeout_s, retries, bid_window: Duration::from_secs(bid_window_s), replicas, replica_tolerance, penalty_file: None };
+            let req = TrainRequest { job_path: job, dataset_path: dataset, output, workers: worker, max_price_usd: max_price, gpu, min_ram_gb, legacy_http, public_url, bind, timeout_s, retries, bid_window: Duration::from_secs(bid_window_s), replicas, replica_tolerance, penalty_file: None, input_sha256: None };
             let (_, _, p) = text::load(&req)?;
+            if let Some(w) = match &p.job_file.origin {
+                Some(o) => c0mpute_core::openmodel::revision_drift(o).await,
+                None => None,
+            } {
+                eprintln!("note: {w}");
+            }
             if !yes {
                 eprintln!(
                     "About to send {} ({} documents, {} bytes, {}) to {} to fine-tune {} as {} ({}).\nRe-run with --yes to send it.",
@@ -227,7 +235,9 @@ pub async fn run(args: &[String]) -> Result<()> {
             eprintln!("looking for a worker for {} ...", p.name);
             let mut total = None;
             let mut on_step = false;
+            let mut rec = c0mpute_core::openmodel::Recorder::new();
             let out = text::train(n, &store, &req, |ev| {
+                rec.observe(ev);
                 if as_json {
                     println!("{ev}");
                     return;
@@ -249,6 +259,24 @@ pub async fn run(args: &[String]) -> Result<()> {
             .await?;
             if on_step {
                 eprintln!();
+            }
+            let record = c0mpute_core::openmodel::build(&c0mpute_core::openmodel::Build {
+                job_file: &p.job_file,
+                sent_job: out.get("job").unwrap_or(&p.job_file.job),
+                base_revision: c0mpute_core::openmodel::hf_revision(&p.base_model).await,
+                dataset_sha256: &p.dataset_hash,
+                input_sha256: None,
+                records: p.documents,
+                bytes: p.bytes,
+                shape: None,
+                result: &out,
+                recorder: &rec,
+                command: "c0mpute infernet text train",
+            });
+            let at = req.output.join(c0mpute_core::openmodel::SPEC_FILE);
+            match c0mpute_core::openmodel::write(&req.output, &record) {
+                Ok(()) => eprintln!("recorded how it was trained: {}", at.display()),
+                Err(e) => eprintln!("warning: could not write {}: {e:#}", at.display()),
             }
             if as_json {
                 println!("{}", serde_json::to_string(&out)?);

@@ -97,6 +97,7 @@ async fn replicated_training_drops_the_worker_that_disagrees() {
         replicas: 3,
         replica_tolerance: text_verify::DEFAULT_TOLERANCE,
         penalty_file: Some(penalty_file.clone()),
+        input_sha256: None,
     };
     let mut events: Vec<Value> = Vec::new();
     let out = text::train(buyer.clone(), &store, &req, |ev| events.push(ev.clone())).await.expect("a majority agrees");
