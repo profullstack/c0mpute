@@ -88,6 +88,10 @@ pub struct Config {
     /// sends `c0mpute build` / `c0mpute run` to.
     #[serde(default)]
     pub containers: crate::container_run::ContainersConfig,
+    /// Rent-a-shell / rent-a-desktop (`rent` role, opt-in; DIP 0038): boxes
+    /// c0mpute.com sells by the day, run here behind the egress guard.
+    #[serde(default)]
+    pub rent: crate::rent::RentConfig,
     /// Money movement (hosting settlement; ads billing later). Off unless
     /// `enabled = true` and the rail's key is in the environment.
     #[serde(default)]
@@ -951,6 +955,7 @@ impl Default for Config {
             gameserver: GameserverConfig::default(),
             apps: AppsConfig::default(),
             containers: Default::default(),
+            rent: Default::default(),
             payments: Default::default(),
             crowdgpt: Default::default(),
             x402: Default::default(),

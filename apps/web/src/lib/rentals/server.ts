@@ -1,0 +1,50 @@
+// Server wiring for rentals (DIP 0038): SQLite Cloud, the Infernet house charge
+// (kinds rent.shell / rent.desktop), the balance check and the host list.
+
+import { balanceFor, cloudSql, env, infernet, json, siteUrl } from "../chat/server";
+import { createRentalsService, parseHosts, RentalError, type Charger, type RentalsService } from "./service";
+import { createRentalsStore } from "./store";
+
+const charge: Charger = async (subject, body) => {
+  try {
+    const r = await infernet(
+      "/api/v1/billing/usage-charge",
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, provider: "house" }), signal: AbortSignal.timeout(15_000) },
+      { subject },
+    );
+    const data = ((await r.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
+    if (r.status >= 400) return { error: String(data.error ?? `billing answered ${r.status}`) };
+    const dd = (data.data && typeof data.data === "object" ? data.data : data) as Record<string, unknown>;
+    const bal = Number(dd.balance_usd);
+    const balance_usd = Number.isFinite(bal) ? bal : null;
+    return dd.charged === true ? { charged: true, balance_usd } : { charged: false, reason: String(dd.reason ?? "insufficient_balance"), balance_usd };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+};
+
+/** vienna (seed.vienna, node AmaKBdpB): /mnt/vdb disk, public :28000-28199. */
+export const DEFAULT_RENT_HOSTS = "12D3KooWK9tFibPXoRih5r66qatAQL59vj5SWD53PJTLAmaKBdpB";
+
+let _svc: RentalsService | null = null;
+export const rentalsService = () =>
+  (_svc ??= createRentalsService({
+    store: createRentalsStore(cloudSql),
+    charge,
+    balance: async (sub) => {
+      // Infernet's balance: total_spendable_usd (top-ups plus node earnings), a decimal string.
+      const b = (await balanceFor(sub)) as { total_spendable_usd?: unknown; balance_usd?: unknown } | null;
+      const n = Number(b?.total_spendable_usd ?? b?.balance_usd);
+      return b && Number.isFinite(n) ? n : null;
+    },
+    // Our own rental hosts by peer id (not a secret); C0MPUTE_RENT_HOSTS replaces the list.
+    hosts: () => parseHosts(env("C0MPUTE_RENT_HOSTS") || DEFAULT_RENT_HOSTS),
+    topUpUrl: `${siteUrl()}/checkout`,
+  }));
+
+/** A RentalError (or anything) as the API's error envelope. */
+export function rentalErrorResponse(e: unknown) {
+  if (e instanceof RentalError) return json({ error: { message: e.message, code: e.code, status: e.status, ...e.extra } }, e.status);
+  console.error("rentals:", e);
+  return json({ error: { message: e instanceof Error ? e.message : String(e), code: "internal", status: 500 } }, 500);
+}

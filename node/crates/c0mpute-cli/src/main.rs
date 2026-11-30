@@ -53,6 +53,8 @@ mod seeding_cli;
 #[cfg(all(target_os = "linux", feature = "fuse"))]
 mod mount;
 mod node_status;
+mod rent_agent;
+mod rent_cli;
 mod temporal;
 mod text;
 mod train;
@@ -345,6 +347,13 @@ enum Cmd {
     // -h/--help go to the plugin's own parser, which prints the real help.
     #[command(disable_help_flag = true)]
     Gameserver {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Rent a Linux shell (SSH) or a browser desktop by the day, paid from
+    /// your c0mpute balance (`c0mpute rent shell --days 1`, `c0mpute rent desktop`).
+    #[command(disable_help_flag = true)]
+    Rent {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -2242,6 +2251,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Containers { cmd } => container_cli::run_containers(cmd, &config_path),
         Cmd::Train { args } => train::run(&args).await,
         Cmd::Gameserver { args } => gameserver::run(&args).await,
+        Cmd::Rent { args } => rent_cli::run(&args).await,
         Cmd::Git { args } => git_cli::run(&args).await,
         Cmd::Stream { cmd } => run_stream(cmd).await,
         Cmd::Ocr {
@@ -2960,6 +2970,10 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // Fleet commands from the operator's account (pause, resume,
             // update, restart), once this node is linked (`c0mpute node link`).
             fleet_agent::spawn();
+            // Rent-a-shell / rent-a-desktop host (opt-in `rent` role, DIP 0038).
+            if cfg.roles.contains(&Role::Rent) {
+                rent_agent::spawn(cfg.clone());
+            }
             let sup = Supervisor::boot(cfg).await?;
             sup.run().await
         }
@@ -6570,6 +6584,7 @@ fn parse_role(s: &str) -> Option<Role> {
         "inference" | "chat" | "llm" => Some(Role::Inference),
         "mailbox" | "dm" | "secure-chat" | "chat-mailbox" => Some(Role::Mailbox),
         "containers" | "container" | "build" | "builds" | "builder" => Some(Role::Containers),
+        "rent" | "rentals" | "rent-a-shell" | "rent-a-desktop" => Some(Role::Rent),
         other => {
             eprintln!("warning: unknown role '{other}' ignored");
             None
@@ -6899,7 +6914,7 @@ fn run_pool(model: Option<String>) -> Result<()> {
         .unwrap_or_default();
 
     println!(
-        "infernet pool @ {base} — {} Infernet provider daemons with a public address, seen in the last 15 min\n(they take chats the c0mpute auction turns away; c0mpute workers bid separately: c0mpute.com/api/status)",
+        "infernet pool @ {base} — {} dialable nodes (public address, seen in the last 15 min)",
         peers.len()
     );
     // /api/peers only lists nodes another node can dial, so NAT'd nodes that

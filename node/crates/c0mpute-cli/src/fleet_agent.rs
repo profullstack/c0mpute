@@ -259,7 +259,7 @@ pub fn spawn() {
     });
 }
 
-async fn signed_post(site: &str, path: &str, mut body: Value, msg: &str) -> Result<Value> {
+pub(crate) async fn signed_post(site: &str, path: &str, mut body: Value, msg: &str) -> Result<Value> {
     let dir = c0mpute_core::config::config_dir().ok_or_else(|| anyhow!("no config dir"))?;
     let kp = c0mpute_net::identity::load_or_create(&dir)?;
     let sig = kp.sign(msg.as_bytes()).map_err(|e| anyhow!("sign: {e}"))?;

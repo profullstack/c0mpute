@@ -133,8 +133,13 @@ pub fn guard_rules(bridge: &str) -> Vec<Vec<String>> {
     let mut rules = crate::container_run::guard_rules(bridge);
     rules.retain(|r| r.first().map(String::as_str) != Some("INPUT"));
     rules.push(s(&["INPUT", "-i", bridge, "-m", "conntrack", "!", "--ctstate", "ESTABLISHED", "-j", "DROP"]));
+    // No outbound mail from apps or rented boxes (DIP 0038): spam from our IPs.
+    rules.push(s(&["DOCKER-USER", "-i", bridge, "-p", "tcp", "-m", "multiport", "--dports", MAIL_PORTS, "-j", "DROP"]));
     rules
 }
+
+/// Outbound SMTP / submission ports the guard drops.
+pub const MAIL_PORTS: &str = "25,465,587";
 
 /// Accept only the exact Docker bridge we created. An existing network
 /// with the same name can otherwise be attached to a different interface,
@@ -850,6 +855,7 @@ mod tests {
         assert!(has(&["INPUT", "-i", "c0apps0", "-m", "conntrack", "!", "--ctstate", "ESTABLISHED", "-j", "DROP"]));
         assert!(!has(&["INPUT", "-i", "c0apps0", "-j", "DROP"]));
         assert_eq!(rules.iter().filter(|r| r[0] == "INPUT").count(), 1);
+        assert!(has(&["DOCKER-USER", "-i", "c0apps0", "-p", "tcp", "-m", "multiport", "--dports", "25,465,587", "-j", "DROP"]), "no outbound mail");
         assert!(rules.iter().all(|r| r.contains(&"c0apps0".to_string()) && r.last().unwrap() == "DROP"));
     }
 

@@ -17,6 +17,8 @@ import { REFERRAL_TOOL_NAMES, REFERRAL_TOOLS, referralTool } from "../referrals-
 import { LIVE_TOOL_NAMES, LIVE_TOOLS, liveTool, type LiveMcpDeps } from "../live/mcp";
 import { FLEET_TOOL_NAMES, FLEET_TOOLS, fleetTool, type FleetMcpDeps } from "../accounts/mcp";
 import { EXPERTS_TOOL_NAMES, EXPERTS_TOOLS, expertsTool, type ExpertsMcpDeps } from "../experts/mcp";
+import { RENTAL_TOOL_NAMES, RENTAL_TOOLS, rentalTool } from "../rentals/mcp";
+import type { RentalsService } from "../rentals/service";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const site = () => (process.env.C0MPUTE_SITE_URL || "https://c0mpute.com").replace(/\/$/, "");
@@ -117,6 +119,8 @@ export type McpCtx = {
   fleet?: FleetMcpDeps;
   /** The Experts store (list_experts, ask_expert, experts_status), when wired. */
   experts?: ExpertsMcpDeps;
+  /** Rent-a-shell / rent-a-desktop (DIP 0038). */
+  rentals?: RentalsService;
 };
 
 export const CONVO_TOOLS = [
@@ -174,7 +178,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
       return null;
     }
     case "tools/list":
-      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : [])] });
+      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : [])] });
     case "tools/call": {
       const name = params.name as string;
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -220,6 +224,11 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         if (EXPERTS_TOOL_NAMES.has(name)) {
           if (!ctx.experts) return fail(id, -32602, `unknown tool: ${name}`);
           const r = await expertsTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.experts, signal);
+          return ok(id, text(r.text, r.isError));
+        }
+        if (RENTAL_TOOL_NAMES.has(name)) {
+          if (!ctx.rentals) return fail(id, -32602, `unknown tool: ${name}`);
+          const r = await rentalTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.rentals);
           return ok(id, text(r.text, r.isError));
         }
         if (REFERRAL_TOOL_NAMES.has(name)) {
