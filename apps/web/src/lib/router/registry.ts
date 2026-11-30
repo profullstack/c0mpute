@@ -63,6 +63,9 @@ export function parseModel(id: string): Omit<ModelProfile, "priceIn" | "priceOut
   if (!house && /abliterated|uncensored|nsfw/.test(lower)) tags.push("uncensored");
   if (!house && /qwen3|deepseek-r1|reasoning|thinking|qwq/.test(name)) tags.push("reasoning");
   if (paramsB !== null && paramsB < 1.6) tags.push("tiny");
+  // Embedding models are advertised beside chat models but cannot chat:
+  // "auto" picked embeddinggemma-2:270m for "hello" and hung (2026-11-30).
+  if (/embed|\bbge-|\be5-|minilm|rerank/.test(name)) tags.push("embedding");
   if (/^hf\.co\/profullstack\//.test(lower) || /-agent\b/.test(name)) {
     for (const [re, cat] of SPECIALISTS) {
       if (re.test(name)) {

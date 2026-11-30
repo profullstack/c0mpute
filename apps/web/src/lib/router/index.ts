@@ -128,6 +128,12 @@ export class Router {
     return v;
   }
 
+  /** A call the router did not run itself failed (streamed pass-through). */
+  observeFailure(model: string, ms: number) {
+    this.stats.recordCall(model, { ok: false, ms, outTokens: 0 });
+    this.scheduleSave();
+  }
+
   /** Persist now (tests, shutdown). */
   async flush() {
     if (this.saveTimer) clearTimeout(this.saveTimer);

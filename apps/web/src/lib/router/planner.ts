@@ -76,10 +76,18 @@ function speedMsPerToken(m: ModelProfile, stats: Stats): number {
   return 6 + 3.4 * (m.paramsB ?? 7);
 }
 
+/** Every provider of this model is busy (known only when the market reports it). */
+export function saturated(m: ModelProfile): boolean {
+  return m.providers !== undefined && m.busy !== undefined && m.providers > 0 && m.busy >= m.providers;
+}
+
 export function viewModels(models: ModelProfile[], f: Features, stats: Stats, opts: RouteOptions, now = Date.now()): ModelView[] {
   const out = outTokensFor(f, opts.maxTokens);
   return models
     .filter((m) => m.live)
+    .filter((m) => !m.tags.includes("embedding"))
+    // Priced but nobody serving it right now: it can only time out.
+    .filter((m) => m.providers === undefined || m.providers > 0)
     .filter((m) => opts.allowUncensored || !m.tags.includes("uncensored"))
     .filter((m) => !stats.cooling(m.id, now))
     .filter((m) => m.context >= f.promptTokens + out)
@@ -90,7 +98,9 @@ export function viewModels(models: ModelProfile[], f: Features, stats: Stats, op
       p = Math.pow(p, 0.4 + 1.6 * f.difficulty);
       // Recent errors and a saturated pool count against it.
       p *= 1 - Math.min(0.5, stats.errorRate(m.id));
-      if (m.providers !== undefined && m.busy !== undefined && m.providers > 0 && m.busy >= m.providers) p *= 0.92;
+      // Every node serving it is busy: the job queues behind them on CPU nodes and
+      // often ends "Network is busy" (2026-11-30), so this weighs heavily.
+      if (saturated(m)) p *= 0.6;
       p = Math.max(0.01, Math.min(0.99, p));
       // "Thinking" models write their reasoning out first: on anything but
       // math/reasoning that is ~3x the tokens for the same answer (qwen3:4b
@@ -210,7 +220,20 @@ export function plan(models: ModelProfile[], f: Features, stats: Stats, opts: Ro
   const best = fitting.length ? scored[0].c : [...pool].sort((a, b) => a.est.costUsd - b.est.costUsd)[0];
 
   const used = new Set([best.plan.primary, best.plan.escalate, ...(best.plan.drafters ?? [])].filter(Boolean) as string[]);
-  const fallbacks = views.filter((v) => !used.has(v.m.id)).slice(0, 3).map((v) => v.m.id);
+  // Fallbacks with a free slot first: falling back to another saturated model
+  // just waits out the same queue again.
+  // A fallback runs because the first choice did not answer, so among models
+  // that are good enough (within 30% of the best) the fastest go first: a
+  // 27B on CPU nodes takes minutes and times out like the model it replaces.
+  const rest = views.filter((v) => !used.has(v.m.id) && !v.m.specialty && !v.m.tags.includes("tiny"));
+  // Most free providers first (one busy node cannot sink it), then speed.
+  const freeSlots = (m: ModelProfile) => (m.providers === undefined || m.busy === undefined ? 0.5 : Math.max(0, m.providers - m.busy));
+  const good = rest
+    .filter((v) => v.p >= bestSingle * 0.7)
+    .sort((a, b) => Math.min(3, freeSlots(b.m)) - Math.min(3, freeSlots(a.m)) || a.latencyMs - b.latencyMs);
+  const others = rest.filter((v) => v.p < bestSingle * 0.7);
+  const ordered = [...good, ...others];
+  const fallbacks = [...ordered.filter((v) => !saturated(v.m)), ...ordered.filter((v) => saturated(v.m))].slice(0, 3).map((v) => v.m.id);
   const reasons = [
     ...f.reasons,
     `effort ${opts.effort}: ${best.why}`,
