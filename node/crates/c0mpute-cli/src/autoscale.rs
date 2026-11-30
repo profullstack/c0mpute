@@ -984,7 +984,19 @@ async fn tick(ctx: &Ctx, n: &NodeCfg, st: &mut NodeState) -> Result<()> {
     match action {
         Action::Nothing => {}
         Action::Start(why) => {
-            prov.set_running(&instance, true).await?;
+            if let Err(e) = prov.set_running(&instance, true).await {
+                // Vast refuses a start outright when another renter holds the host's GPU
+                // ("Required resources are currently unavailable, state change queued").
+                // That never reaches the boot timeout, so without this the node retried
+                // every minute for hours while its jobs waited. Treat it as a failed start.
+                if n.replace.is_some() && host_unavailable(&e) {
+                    st.start_issued_ms = now;
+                    transition(ctx, n, st, Phase::Replacing, format!("start: {why}; host GPU taken ({e:#}); renting a replacement"));
+                    report(ctx, n, st, true).await;
+                    return replacing(ctx, n, st, &prov, signal.as_ref()).await;
+                }
+                return Err(e);
+            }
             st.start_issued_ms = now;
             transition(ctx, n, st, Phase::Starting, format!("start: {why}"));
             report(ctx, n, st, true).await;
@@ -1036,6 +1048,13 @@ async fn tick(ctx: &Ctx, n: &NodeCfg, st: &mut NodeState) -> Result<()> {
     }
     report(ctx, n, st, false).await;
     Ok(())
+}
+
+/// Vast's refusal when another renter holds the host's GPU, so a stopped
+/// instance cannot start until they leave (which may be never).
+fn host_unavailable(e: &anyhow::Error) -> bool {
+    let s = format!("{e:#}").to_ascii_lowercase();
+    s.contains("vast refused") && s.contains("resources are currently unavailable")
 }
 
 /// Vast: rent a replacement (once), wait for it to serve the same node, then
@@ -1267,6 +1286,15 @@ models = ["m:9b"]
         assert_eq!(go(&sig(false, false, None, 0, 0, 0)), Action::Nothing);
         // No signal: never start blind, never stop blind.
         assert_eq!(decide(&Inputs { cfg: &n, st: &st, provider: PState::Stopped, signal: None, busy: false, now }), Action::Nothing);
+    }
+
+    #[test]
+    fn host_unavailable_matches_only_the_vast_gpu_taken_refusal() {
+        let taken = anyhow!("vast refused: \"Required resources are currently unavailable, state change queued.\"");
+        assert!(host_unavailable(&taken));
+        assert!(host_unavailable(&taken.context("start vast-video-3090")));
+        assert!(!host_unavailable(&anyhow!("vast refused: \"insufficient credit\"")));
+        assert!(!host_unavailable(&anyhow!("error sending request: connection closed before message completed")));
     }
 
     #[test]
