@@ -1,5 +1,5 @@
 ---
-dip: 0045
+dip: 0046
 title: "dbml: database schemas as a paid plugin every node serves, and clean-room scaffolds"
 status: Accepted
 authors:
@@ -8,7 +8,7 @@ created: 2026-11-30
 updated: 2026-11-30
 ---
 
-# DIP 0045: `dbml` on the c0mpute network
+# DIP 0046: `dbml` on the c0mpute network
 
 ## What
 

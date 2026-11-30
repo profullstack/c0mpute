@@ -1,6 +1,7 @@
 import type { MetadataRoute } from "next";
 import { listPosts } from "@/lib/blog-db";
 import { SOLUTIONS, solutionPath } from "@/lib/solutions";
+import { LANES } from "@/lib/market-lanes";
 
 const BASE = "https://c0mpute.com";
 
@@ -28,6 +29,7 @@ const staticPages: MetadataRoute.Sitemap = [
   { url: `${BASE}/rent/marketer`,      priority: 0.8,  changeFrequency: "weekly" },
   { url: `${BASE}/rent/builder`,       priority: 0.8,  changeFrequency: "weekly" },
   { url: `${BASE}/doofbox`,            priority: 0.8,  changeFrequency: "weekly" },
+  { url: `${BASE}/rent/dbadmin`,       priority: 0.8,  changeFrequency: "weekly" },
   { url: `${BASE}/desktop`,            priority: 0.7,  changeFrequency: "weekly" },
   { url: `${BASE}/rent/browser`,       priority: 0.8,  changeFrequency: "weekly" },
   { url: `${BASE}/browse`,             priority: 0.7,  changeFrequency: "weekly" },
@@ -37,6 +39,7 @@ const staticPages: MetadataRoute.Sitemap = [
   { url: `${BASE}/blog`,               priority: 0.8,  changeFrequency: "daily"   },
   { url: `${BASE}/status`,             priority: 0.6,  changeFrequency: "hourly"  },
   { url: `${BASE}/market`,             priority: 0.9,  changeFrequency: "hourly"  },
+  ...LANES.filter((l) => !l.comingSoon).map((l) => ({ url: `${BASE}/market/${l.slug}`, priority: 0.8, changeFrequency: "daily" as const })),
   { url: `${BASE}/nodes`,              priority: 0.7,  changeFrequency: "hourly"  },
   { url: `${BASE}/leaderboard`,        priority: 0.7,  changeFrequency: "hourly"  },
   { url: `${BASE}/benchmark`,          priority: 0.8,  changeFrequency: "hourly"  },

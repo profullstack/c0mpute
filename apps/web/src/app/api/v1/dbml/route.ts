@@ -4,7 +4,7 @@ import { priceCard, WORK_OPS } from "@/lib/dbml/service";
 
 export const dynamic = "force-dynamic";
 
-/** GET /api/v1/dbml: what the dbml API does, its price and how many nodes serve it (public, DIP 0045). */
+/** GET /api/v1/dbml: what the dbml API does, its price and how many nodes serve it (public, DIP 0046). */
 export async function GET() {
   const site = siteUrl();
   const s = dbmlService().status();

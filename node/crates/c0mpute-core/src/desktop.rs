@@ -167,6 +167,9 @@ pub async fn pipe<S: AsyncRead + AsyncWrite + Unpin + Send>(s: S, tcp: tokio::ne
 /// Open a session to a desktop: dial the host, open the stream, shake hands.
 pub async fn open_session(net: &Libp2pNetwork, host_peer: &str, id: &str, token: &str, timeout: Duration) -> Result<P2pStream> {
     let peer: PeerId = host_peer.parse().context("host is not a peer id")?;
+    // A fresh node (`c0mpute rent cdp|connect`) may not know the host's
+    // addresses yet: dial it (DHT lookup if needed) before opening the stream.
+    net.reach(peer, timeout).await.context("could not reach the host over the c0mpute network")?;
     let mut s = tokio::time::timeout(timeout, async { net.stream_control().open_stream(peer, PROTOCOL).await.map_err(|e| anyhow!("{e}")) })
         .await
         .context("timed out reaching the host")??;

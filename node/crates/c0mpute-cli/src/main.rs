@@ -2997,7 +2997,7 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             if cfg.roles.contains(&Role::Exec) {
                 exec_agent::spawn(cfg.clone());
             }
-            // dbml calls (on by default, DIP 0045).
+            // dbml calls (on by default, DIP 0046).
             if cfg.roles.contains(&Role::Dbml) {
                 dbml_agent::spawn(cfg.clone());
             }

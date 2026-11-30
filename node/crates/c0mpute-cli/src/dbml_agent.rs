@@ -1,4 +1,4 @@
-//! The node side of dbml on the network (DIP 0045): every node with the
+//! The node side of dbml on the network (DIP 0046): every node with the
 //! `dbml` role (on by default) long-polls c0mpute.com for schema jobs, runs
 //! each one in its open dbml runner (c0mpute_core::dbml), and reports the
 //! answers inside the next signed poll. The node earns 95% of each paid call.
@@ -96,7 +96,7 @@ impl Shared {
     }
 }
 
-/// The JSON state a poll reports (DIP 0045).
+/// The JSON state a poll reports (DIP 0046).
 pub fn poll_state(r: &Readiness, max_jobs: usize, sh: &Shared) -> Value {
     json!({
         "v": 1,

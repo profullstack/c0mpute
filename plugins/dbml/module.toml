@@ -1,4 +1,4 @@
-# c0mpute plugin manifest. See dips/0006-module-model.md and dips/0045-dbml-on-the-network.md.
+# c0mpute plugin manifest. See dips/0006-module-model.md and dips/0046-dbml-on-the-network.md.
 #
 # First-party, compiled into the c0mpute binary, ON by default. The engine is
 # dbml.db (github.com/profullstack/dbml.db, MIT; parsing and SQL conversion by

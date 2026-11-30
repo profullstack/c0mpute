@@ -216,11 +216,20 @@ function Viewer({ session, gateway, onClose }: { session: BrowseSession; gateway
         await send("Target.setDiscoverTargets", { discover: true }, false);
         const t = (await send("Target.getTargets", {}, false)) as { targetInfos?: { targetId: string; type: string; title: string; url: string }[] };
         const pages = (t.targetInfos ?? []).filter((x) => x.type === "page").map((x) => ({ targetId: x.targetId, title: x.title, url: x.url }));
-        setTabs(pages);
-        if (pages[0]) attach(pages[0].targetId);
-        else if (control) {
-          const c = (await send("Target.createTarget", { url: "about:blank" }, false)) as { targetId?: string };
-          if (c.targetId) attach(c.targetId);
+        const used = pages.find((p) => p.url !== "about:blank");
+        if (used || !control) {
+          setTabs(pages);
+          if (used ?? pages[0]) attach((used ?? pages[0])!.targetId);
+          return;
+        }
+        // Only blank tabs: the browser's first about:blank tab can come up
+        // wedged (it never answers Page.* commands), so start on a fresh tab
+        // and close the blank ones.
+        const c = (await send("Target.createTarget", { url: "about:blank" }, false)) as { targetId?: string };
+        for (const p of pages) send("Target.closeTarget", { targetId: p.targetId }, false);
+        if (c.targetId) {
+          setTabs([{ targetId: c.targetId, title: "", url: "about:blank" }]);
+          attach(c.targetId);
         }
         return;
       }

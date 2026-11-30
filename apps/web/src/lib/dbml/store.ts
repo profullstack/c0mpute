@@ -1,4 +1,4 @@
-// Free dbml calls per account per UTC day (DIP 0045), in the site's SQLite
+// Free dbml calls per account per UTC day (DIP 0046), in the site's SQLite
 // Cloud database so a deploy does not hand out a fresh allowance.
 
 import type { Sql } from "../chat/store";

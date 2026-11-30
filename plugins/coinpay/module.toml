@@ -7,7 +7,7 @@
 [module]
 id          = "coinpay"
 name        = "CoinPay — DID, payments, escrow, reputation"
-version     = "0.3.135"
+version     = "0.3.137"
 kind        = "service"
 category    = "applications"
 status      = "available"

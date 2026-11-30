@@ -1,5 +1,5 @@
 //! `c0mpute dbml ...`: validate, review and convert database schemas on the
-//! c0mpute network (DIP 0045), $0.001 a call from your balance (the first
+//! c0mpute network (DIP 0046), $0.001 a call from your balance (the first
 //! calls each day are free), or `--local` with this binary's own engine
 //! (free, nothing leaves the machine; needs node 18+ or bun).
 //!

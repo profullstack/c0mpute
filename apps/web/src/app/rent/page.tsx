@@ -85,6 +85,23 @@ export default async function RentPage() {
             </Link>
           </p>
         </li>
+        <li className="gallery-card subgrid-card squircle">
+          <h2 className="font-bold text-base">
+            <Link href="/rent/dbadmin" className="!border-0 text-[var(--color-fg)] hover:text-[var(--color-accent)]">
+              Rent-a-dbadmin
+            </Link>
+          </h2>
+          <p className="text-sm leading-6">An AI Postgres DBA: a read-only health check on a schedule, ranked findings, the exact SQL to fix each one.</p>
+          <p className="text-xs text-[var(--color-dim)]">Probe on a sandboxed exec host, review by a model on the network</p>
+          <p className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>
+              <strong className="accent">usage + 5%</strong> · about a cent a check
+            </span>
+            <Link href="/rent/dbadmin">
+              <span aria-hidden="true">→ </span>rent a dbadmin
+            </Link>
+          </p>
+        </li>
       </ul>
       <div className="max-w-3xl">
         <RentPanel price={PRICE_USD_PER_DAY} next="/rent" />

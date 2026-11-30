@@ -12,7 +12,7 @@ const HOLD_MS = 20_000;
 const MAX_STATE_BYTES = 8 * 1024 * 1024;
 
 /**
- * A node with the `dbml` role (on by default, DIP 0045) long-polls for schema
+ * A node with the `dbml` role (on by default, DIP 0046) long-polls for schema
  * calls and reports answers. Any node may poll: answers are checked by
  * re-running them here. Body {peer_id, ts, signature, state}: the node signs
  * "c0mpute node poll v1\nsite: <site>\nnode: <peer_id>\nts: <ts>\nstate: <sha256 of state>"

@@ -38,6 +38,8 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         shots: num(body.shots),
         shots_done: num(body.shots_done),
         clip_seconds: num(body.clip_seconds),
+        model: str(body.model),
+        note: typeof body.note === "string" ? body.note.slice(0, 300) : undefined,
       },
       202,
     );

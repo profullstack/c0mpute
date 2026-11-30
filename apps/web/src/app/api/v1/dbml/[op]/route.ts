@@ -16,7 +16,7 @@ const CORS = {
 const FIELD: Record<string, string> = { "sql-to-dbml": "sql", scaffold: "schema" };
 
 /**
- * dbml on the c0mpute network (DIP 0045): the dbml.db API, served by network
+ * dbml on the c0mpute network (DIP 0046): the dbml.db API, served by network
  * nodes and paid per call ($0.001; the first 10 calls a day are free).
  *
  *   POST /api/v1/dbml/{validate|parse|summary|review|format|dbml-to-sql|sql-to-dbml|scaffold}

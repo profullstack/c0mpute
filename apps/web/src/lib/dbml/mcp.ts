@@ -1,4 +1,4 @@
-// MCP tools for dbml on the network (DIP 0045): the dbml.db tool names, run
+// MCP tools for dbml on the network (DIP 0046): the dbml.db tool names, run
 // on c0mpute nodes and paid per call from the person's balance ($0.001, the
 // first 10 calls a day free), plus scaffold_dbml (clean-room schema step).
 

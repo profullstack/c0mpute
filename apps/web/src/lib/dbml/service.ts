@@ -1,4 +1,4 @@
-// dbml on the c0mpute network (DIP 0045): the dbml.db engine (validate,
+// dbml on the c0mpute network (DIP 0046): the dbml.db engine (validate,
 // parse, summary, review, format, DBML <-> SQL, clean-room scaffold) served
 // by network nodes, sold here per call.
 //

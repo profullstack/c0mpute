@@ -1,4 +1,4 @@
-// Server wiring for dbml on the network (DIP 0045): the engine run here
+// Server wiring for dbml on the network (DIP 0046): the engine run here
 // (checks and fallback), the Infernet charge (kind dbml.call, the node as
 // provider), the balance, the free-call counter and the admin list.
 

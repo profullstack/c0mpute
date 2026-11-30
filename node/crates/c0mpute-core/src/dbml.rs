@@ -1,4 +1,4 @@
-//! `dbml` on the c0mpute network (DIP 0045): the node side.
+//! `dbml` on the c0mpute network (DIP 0046): the node side.
 //!
 //! Every node serves the dbml.db engine by default (validate, parse, summary,
 //! review, format, DBML <-> SQL, clean-room scaffold). c0mpute.com sells the
