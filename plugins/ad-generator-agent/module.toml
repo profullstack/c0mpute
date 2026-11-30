@@ -21,7 +21,7 @@
 [module]
 id          = "ad-generator-agent"
 name        = "Ad Generator Agent — every ad type from one URL"
-version     = "0.3.128"
+version     = "0.3.129"
 kind        = "service"
 category    = "applications"
 status      = "available"
