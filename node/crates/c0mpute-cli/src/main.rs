@@ -6775,7 +6775,7 @@ fn run_pool(model: Option<String>) -> Result<()> {
         .unwrap_or_default();
 
     println!(
-        "infernet pool @ {base} — {} dialable nodes (public address, seen in the last 15 min)",
+        "infernet pool @ {base} — {} Infernet provider daemons with a public address, seen in the last 15 min\n(they take chats the c0mpute auction turns away; c0mpute workers bid separately: c0mpute.com/api/status)",
         peers.len()
     );
     // /api/peers only lists nodes another node can dial, so NAT'd nodes that
