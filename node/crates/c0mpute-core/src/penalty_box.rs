@@ -21,10 +21,19 @@ pub const MAX_BENCH: Duration = Duration::from_secs(6 * 60 * 60);
 
 type Records = HashMap<String, (u64, u32)>; // peer -> (benched until, unix secs; strikes)
 
+/// How long a worker whose runtime just timed out, dropped a chat or was
+/// busy is left out of this gateway's auctions entirely, even as a fallback
+/// (#503: vienna timed out 18 times in two hours and, as the only bidder,
+/// kept winning as a benched fallback). After it, a bench still ranks the
+/// worker last; a busy-but-up runtime is only cooled, never benched.
+pub const RUNTIME_COOLDOWN: Duration = Duration::from_secs(90);
+
 #[derive(Clone, Default)]
 pub struct PenaltyBox {
     inner: Arc<Mutex<Records>>,
     file: Option<Arc<PathBuf>>,
+    /// peer -> cooling until (unix secs). In memory only: it is short.
+    cooling: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 /// How long the `strikes`-th strike benches a worker.
@@ -54,6 +63,7 @@ impl PenaltyBox {
         Self {
             inner: Arc::new(Mutex::new(records)),
             file: Some(Arc::new(path)),
+            cooling: Arc::default(),
         }
     }
 
@@ -100,6 +110,32 @@ impl PenaltyBox {
         if map.remove(peer).is_some() {
             self.save(&map);
         }
+        drop(map);
+        self.cooling.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
+    }
+
+    /// Leave `peer` out of every auction until `now + for_` (an earlier,
+    /// longer cool-down is kept).
+    pub fn cool_at(&self, peer: &str, now: u64, for_: Duration) {
+        let mut map = self.cooling.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, until| *until > now);
+        let until = now.saturating_add(for_.as_secs());
+        let entry = map.entry(peer.to_string()).or_insert(0);
+        *entry = (*entry).max(until);
+    }
+
+    pub fn cool(&self, peer: &str, for_: Duration) {
+        self.cool_at(peer, now_secs(), for_)
+    }
+
+    /// Peers cooling down at `now`: excluded from auctions, not even a fallback.
+    pub fn cooling_at(&self, now: u64) -> Vec<String> {
+        let map = self.cooling.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter().filter(|(_, until)| **until > now).map(|(p, _)| p.clone()).collect()
+    }
+
+    pub fn cooling(&self) -> Vec<String> {
+        self.cooling_at(now_secs())
     }
 }
 
@@ -126,6 +162,27 @@ mod tests {
         assert_eq!(pb.strike_at("a", t0), Duration::from_secs(60 * 60), "second strike doubles");
         pb.clear("a");
         assert!(pb.benched_at(t0).is_empty());
+    }
+
+    #[test]
+    fn a_runtime_timeout_cools_the_worker_for_a_window() {
+        // #503: the node that just timed out must not win the next chat.
+        let pb = PenaltyBox::new();
+        let t0 = 2_000_000;
+        pb.cool_at("vienna", t0, RUNTIME_COOLDOWN);
+        assert_eq!(pb.cooling_at(t0 + 1), vec!["vienna".to_string()]);
+        assert_eq!(pb.cooling_at(t0 + RUNTIME_COOLDOWN.as_secs() - 1), vec!["vienna".to_string()]);
+        assert!(pb.cooling_at(t0 + RUNTIME_COOLDOWN.as_secs()).is_empty(), "back in the auctions after the window");
+        // A shorter cool-down never cuts a longer one short.
+        pb.cool_at("vienna", t0, Duration::from_secs(600));
+        pb.cool_at("vienna", t0, Duration::from_secs(5));
+        assert_eq!(pb.cooling_at(t0 + 300), vec!["vienna".to_string()]);
+        // Cooling is not a bench, and a delivery ends both.
+        assert!(pb.benched_at(t0 + 1).is_empty());
+        pb.strike_at("vienna", t0);
+        pb.clear("vienna");
+        assert!(pb.cooling_at(t0 + 1).is_empty());
+        assert!(pb.benched_at(t0 + 1).is_empty());
     }
 
     #[test]

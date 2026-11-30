@@ -38,6 +38,9 @@ fn isolate_data_dir() {
     static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let dir = DIR.get_or_init(|| tempdir().unwrap());
     unsafe { std::env::set_var("XDG_DATA_HOME", dir.path()) };
+    // A busy test box (cargo builds, parallel tests) is over its cores; the
+    // host load gate (host_pressure) would keep the loopback worker from bidding.
+    unsafe { std::env::set_var(c0mpute_core::host_pressure::MAX_LOAD_ENV, "off") };
 }
 
 #[async_trait::async_trait]

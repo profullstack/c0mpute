@@ -662,8 +662,9 @@ async fn run_job(
     run_job_with_progress(state, workload, spec, spec_bytes, max_price, allowed, Vec::new(), timeout, None).await
 }
 
-/// Run one job until it is answered, it has been requeued
-/// [`JobsBridge::max_requeues`] times, or its own deadline passes.
+/// Run one job until it is answered, its budget is all but spent (see
+/// [`next_round`]; [`JobsBridge::max_requeues`] can cap the requeues), or its
+/// own deadline passes.
 ///
 /// Every round is an ordinary auction open to every capable node, GPU or CPU
 /// (bids rank by ETA). A round that does not land (nobody bid because every
@@ -671,9 +672,10 @@ async fn run_job(
 /// silent or its runtime was busy) requeues the job at the BACK of its queue
 /// (a fresh enqueue time) and releases the queue's turn, so the jobs behind it
 /// keep dispatching; it auctions again when a capable worker announces a
-/// freed slot, or after a short backoff. After the last requeue the caller
-/// gets [`NETWORK_BUSY`]. A job no node can run at all (nobody advertises its
-/// role and model) fails at once instead of waiting.
+/// freed slot, or after a backoff (5 s doubling to 30 s). When too little of
+/// the budget is left for another round the caller gets [`NETWORK_BUSY`].
+/// A job no node can run at all (nobody advertises its role and model) fails
+/// at once instead of waiting.
 #[allow(clippy::too_many_arguments)]
 async fn run_job_with_progress(
     state: &JobsBridge,
@@ -753,15 +755,15 @@ async fn run_job_with_progress(
             tracing::info!(workload = workload.name(), %detail, "jobs bridge: no capable node; failing the job");
             return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "no_capable_node", "detail": detail })));
         }
-        if requeues >= state.max_requeues {
-            tracing::info!(workload = workload.name(), requeues, waited_secs = started.elapsed().as_secs(), reason = %reason,
-                "jobs bridge: still no free node after the last requeue; ending the job");
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let NextRound::Retry(pause) = next_round(requeues, state.max_requeues, left) else {
+            tracing::info!(workload = workload.name(), requeues, waited_secs = started.elapsed().as_secs(), left_secs = left.as_secs(), reason = %reason,
+                "jobs bridge: still no free node with the job's budget spent; ending the job");
             return Err(network_busy(requeues));
-        }
+        };
         requeues += 1;
         // The back of the queue: behind every job that is waiting now.
         enqueued_ms = crate::job_progress::now_ms_pub();
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         tracing::info!(workload = workload.name(), requeues, max = state.max_requeues, waited_secs = started.elapsed().as_secs(),
             left_secs = left.as_secs(), reason = %reason, "jobs bridge: no free node; job requeued at the back");
         let behind = state.turns.waiting(&queue) + 1;
@@ -769,7 +771,7 @@ async fn run_job_with_progress(
             "status": waiting_for(workload), "reason": reason, "requeues": requeues, "waited_ms": started.elapsed().as_millis() as u64}));
         // Wait (holding no turn) for a capable worker to free a slot, else
         // the backoff; never past the deadline.
-        wait_for_freed_slot(&state.net, workload.name(), &required, exact_required.as_deref(), requeue_pause(requeues, left)).await;
+        wait_for_freed_slot(&state.net, workload.name(), &required, exact_required.as_deref(), pause).await;
     }
 }
 
@@ -780,8 +782,38 @@ fn network_busy(requeues: u32) -> ApiError {
     ApiError(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "network_busy", "detail": NETWORK_BUSY, "requeues": requeues }))
 }
 
-/// Default of `C0MPUTE_JOBS_MAX_REQUEUES`.
-pub const DEFAULT_MAX_REQUEUES: u32 = 3;
+/// Default of `C0MPUTE_JOBS_MAX_REQUEUES`: no cap, a job is re-auctioned
+/// until its own budget is spent. Three requeues ended chats ~47 s into a
+/// 420 s budget with "Network is busy" while the only capable nodes were
+/// seconds from a free slot (#503).
+pub const DEFAULT_MAX_REQUEUES: u32 = u32::MAX;
+
+/// A job with less than this left of its budget is not auctioned again: the
+/// caller hears [`NETWORK_BUSY`] instead of a round that cannot finish.
+pub const MIN_ROUND_LEFT: Duration = Duration::from_secs(15);
+
+/// Longest pause between rounds when no worker announces a freed slot.
+pub const MAX_REQUEUE_PAUSE: Duration = Duration::from_secs(30);
+
+/// What a job does after a round that did not land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextRound {
+    /// Wait up to this long (less when a capable worker frees a slot), then
+    /// auction again.
+    Retry(Duration),
+    /// The requeue cap is reached or the budget is all but spent.
+    GiveUp,
+}
+
+/// After `requeues` requeues with `left` of the budget: retry with backoff
+/// while a round still fits (never sleeping into the last [`MIN_ROUND_LEFT`]),
+/// else give up.
+fn next_round(requeues: u32, max_requeues: u32, left: Duration) -> NextRound {
+    if requeues >= max_requeues || left <= MIN_ROUND_LEFT {
+        return NextRound::GiveUp;
+    }
+    NextRound::Retry(requeue_pause(requeues.saturating_add(1), left - MIN_ROUND_LEFT))
+}
 
 /// Sleep up to `pause`, waking early when a worker advertising `required`
 /// (or `alt`) says it just freed a slot.
@@ -811,9 +843,11 @@ async fn wait_for_freed_slot(net: &Libp2pNetwork, workload: &str, required: &[St
 }
 
 /// Fallback pause between rounds when no worker announces a freed slot:
-/// 5, 10, then 20 s, never past the deadline.
-fn requeue_pause(requeues: u32, left: Duration) -> Duration {
-    Duration::from_secs(5u64 << requeues.saturating_sub(1).min(2)).min(left)
+/// 5, 10, 20, then 30 s, never longer than `room`.
+fn requeue_pause(requeues: u32, room: Duration) -> Duration {
+    Duration::from_secs(5u64 << requeues.saturating_sub(1).min(3))
+        .min(MAX_REQUEUE_PAUSE)
+        .min(room)
 }
 
 fn gave_up(workload: Workload, spec: &Value, required: &[String], waited: Duration) -> ApiError {
@@ -863,6 +897,9 @@ async fn run_round(
             .with_allowed_bidders(allowed.to_vec())
             .with_preferred_bidders(preferred.to_vec())
             .with_fallback_bidders(state.penalties.benched())
+            // Just timed out or turned a job away: out entirely for a short
+            // window, not even a fallback (#503).
+            .with_excluded_bidders(state.penalties.cooling())
             .with_max_price_usd(max_price)
             .with_bid_window(state.bid_window)
             .with_deadline(remaining)
@@ -898,10 +935,12 @@ async fn run_round(
     // winning and cost each one a ~50 s re-award (sergey-234, 2026-11-15).
     for failed in &outcome.failed_workers {
         let bench = state.penalties.strike(failed);
+        state.penalties.cool(failed, crate::penalty_box::RUNTIME_COOLDOWN);
         tracing::info!(worker = %failed, bench_secs = bench.as_secs(), "jobs bridge: worker failed a job, benched");
     }
     if outcome.receipt.status != JobStatus::Completed {
         // Turned away or failed on the worker: another round, not an error.
+        state.penalties.cool(&worker, crate::penalty_box::RUNTIME_COOLDOWN);
         return Round::Requeue(format!("worker {worker} turned the job away"));
     }
     let worker_failed = |detail: &str| {
@@ -939,6 +978,10 @@ async fn run_round(
             let bench = state.penalties.strike(&worker);
             tracing::info!(worker = %worker, bench_secs = bench.as_secs(), "jobs bridge: worker runtime down, benched");
         }
+        // Busy or down, the next round goes to someone else if anyone bids,
+        // and to nobody for the cool-down if not (#503).
+        state.penalties.cool(&worker, crate::penalty_box::RUNTIME_COOLDOWN);
+        tracing::info!(worker = %worker, cooldown_secs = crate::penalty_box::RUNTIME_COOLDOWN.as_secs(), "jobs bridge: worker runtime busy, cooling down");
         return Round::Requeue(format!("worker {worker} runtime busy: {e}"));
     }
     // Delivered an answer: good standing again.
@@ -1287,13 +1330,37 @@ mod tests {
     }
 
     #[test]
-    fn requeue_pauses_are_short_and_never_pass_the_deadline() {
+    fn requeue_pauses_back_off_and_never_pass_the_deadline() {
         let lots = Duration::from_secs(600);
-        let p: Vec<u64> = (1..=4).map(|r| requeue_pause(r, lots).as_secs()).collect();
-        assert_eq!(p, vec![5, 10, 20, 20]);
-        assert_eq!(DEFAULT_MAX_REQUEUES, 3);
+        let p: Vec<u64> = (1..=6).map(|r| requeue_pause(r, lots).as_secs()).collect();
+        assert_eq!(p, vec![5, 10, 20, 30, 30, 30]);
         assert_eq!(NETWORK_BUSY, "Network is busy. Run a node or wait. (c0mpute.com/getting-started)");
         assert_eq!(requeue_pause(1, Duration::from_millis(300)), Duration::from_millis(300));
+    }
+
+    #[test]
+    fn a_job_retries_until_its_budget_is_nearly_spent() {
+        // #503: three requeues ended a 420 s chat ~47 s in, with 395 s left.
+        assert_eq!(DEFAULT_MAX_REQUEUES, u32::MAX);
+        assert!(matches!(next_round(3, DEFAULT_MAX_REQUEUES, Duration::from_secs(395)), NextRound::Retry(_)));
+        // Simulate rounds that each find no bidder (a 2 s bid window plus
+        // slack) on a 420 s budget: the job keeps going to the end.
+        let budget = Duration::from_secs(420);
+        let round = Duration::from_secs(3);
+        let (mut spent, mut requeues) = (round, 0u32);
+        while let NextRound::Retry(pause) = next_round(requeues, DEFAULT_MAX_REQUEUES, budget.saturating_sub(spent)) {
+            assert!(pause <= MAX_REQUEUE_PAUSE);
+            // Never sleeps into the last MIN_ROUND_LEFT.
+            assert!(spent + pause <= budget - MIN_ROUND_LEFT, "{spent:?} + {pause:?}");
+            requeues += 1;
+            spent += pause + round;
+        }
+        assert!(requeues > 10, "{requeues}");
+        assert!(spent >= budget - MIN_ROUND_LEFT, "gave up with {:?} left", budget.saturating_sub(spent));
+        // An operator cap still applies, and a spent budget always ends it.
+        assert_eq!(next_round(1, 1, Duration::from_secs(400)), NextRound::GiveUp);
+        assert_eq!(next_round(0, DEFAULT_MAX_REQUEUES, MIN_ROUND_LEFT), NextRound::GiveUp);
+        assert_eq!(next_round(0, DEFAULT_MAX_REQUEUES, Duration::from_secs(16)), NextRound::Retry(Duration::from_secs(1)));
     }
 
     #[test]

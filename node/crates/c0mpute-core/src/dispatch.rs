@@ -301,15 +301,36 @@ pub fn run_worker_subscriber_with_load(
                     capacity.total_slots,
                     load.as_ref().and_then(WorkerLoad::recent_job_duration),
                 );
+                // The whole host, not only our slots (#503): a box whose load
+                // average is over its cores, that is swapping, that runs a CPU
+                // render on the same cores, or whose runtime just timed out
+                // does not bid; a busy one says so and quotes a longer ETA.
+                let mut host_load = 0.0f32;
+                let mut eta_factor = 1.0f64;
+                if offer.workload_type == crate::inference::WORKLOAD {
+                    let host = crate::host_pressure::HostPressure::probe(crate::inference::answers_on_gpu());
+                    match host.verdict() {
+                        crate::host_pressure::Verdict::Decline(why) => {
+                            debug!(job_id = %offer.job_id, load_1m = host.load_1m, cpus = host.cpus, why, "dispatch: host too busy for a chat, not bidding");
+                            continue;
+                        }
+                        crate::host_pressure::Verdict::Bid { load, eta_factor: f } => {
+                            host_load = load;
+                            eta_factor = f;
+                        }
+                    }
+                }
                 // A chat must fit the generation timeout once it reaches the
                 // runtime, including requests other local users have queued
                 // there; a node that cannot answer in time does not bid.
                 if offer.workload_type == crate::inference::WORKLOAD {
+                    eta = stretch_eta(eta, eta_factor);
                     let per_job = load
                         .as_ref()
                         .and_then(WorkerLoad::recent_job_duration)
                         .map(|d| d.as_secs_f64())
-                        .unwrap_or(DEFAULT_ETA_SECS as f64);
+                        .unwrap_or(DEFAULT_ETA_SECS as f64)
+                        * eta_factor;
                     let (wait, fits) = crate::inference::runtime_eta(crate::inference::external_busy(), capacity.total_slots, per_job);
                     // The average only moves when a job finishes here, so an
                     // over-limit one would refuse every offer forever (and is
@@ -341,7 +362,7 @@ pub fn run_worker_subscriber_with_load(
                     &market,
                     eta,
                     bench.get(),
-                    capacity.load_fraction(queue_load(tx)),
+                    bid_load(capacity.load_fraction(queue_load(tx)), host_load),
                     pick,
                 )
                 .await
@@ -642,6 +663,20 @@ fn eta_plain(queued: usize, total_slots: usize, recent: Option<Duration>) -> u64
         .unwrap_or(DEFAULT_ETA_SECS as f64);
     let waves = (queued / total_slots.max(1)) as f64 + 1.0;
     ((per_job * waves).ceil() as u64).clamp(1, MAX_ETA_SECS)
+}
+
+/// `eta` on a host whose load slows every job by `factor` (>= 1.0).
+pub(crate) fn stretch_eta(eta: u64, factor: f64) -> u64 {
+    if !factor.is_finite() || factor <= 1.0 {
+        return eta;
+    }
+    ((eta as f64 * factor).ceil() as u64).clamp(1, MAX_ETA_SECS)
+}
+
+/// The load a bid states: the busier of this workload's slots and the host as
+/// a whole. vienna bid `load=0.0` at a load average of 22 on 16 cores (#503).
+pub(crate) fn bid_load(slots: f32, host: f32) -> f32 {
+    slots.max(host).clamp(0.0, 1.0)
 }
 
 /// Until when a bid placed at `now_ms` on `offer` reserves capacity: the
@@ -1270,5 +1305,33 @@ mod tests {
         assert_eq!(eta_seconds_busy(0, 1, 2, Some(Duration::from_secs(87))), 131);
         assert_eq!(eta_seconds_busy(0, 2, 2, Some(Duration::from_secs(10))), 20);
         assert_eq!(eta_seconds_busy(0, 9, 2, Some(Duration::from_secs(10))), 20, "busy is capped at the slot count");
+    }
+
+    #[test]
+    fn a_loaded_host_bids_its_real_load_and_a_longer_eta() {
+        // #503: vienna's slots were free (load 0.0) while the host ran at 22/16.
+        assert_eq!(bid_load(0.0, 1.0), 1.0);
+        assert_eq!(bid_load(0.5, 0.25), 0.5);
+        assert_eq!(bid_load(0.0, 0.0), 0.0);
+        assert_eq!(bid_load(2.0, -1.0), 1.0);
+        assert_eq!(stretch_eta(131, 1.0), 131);
+        assert_eq!(stretch_eta(131, 0.5), 131, "never shortened");
+        assert_eq!(stretch_eta(100, 1.5), 150);
+        assert_eq!(stretch_eta(100, f64::NAN), 100);
+        assert_eq!(stretch_eta(MAX_ETA_SECS, 2.0), MAX_ETA_SECS);
+        // A host verdict feeds both: a busy host's bid is no longer "idle".
+        let busy = crate::host_pressure::HostPressure {
+            load_1m: 12.0,
+            cpus: 16,
+            mem_total: 0,
+            mem_available: 0,
+            heavy_local_job: false,
+            runtime_stalled: false,
+            on_gpu: false,
+            max_load_per_cpu: Some(crate::host_pressure::DEFAULT_MAX_LOAD_PER_CPU),
+        };
+        let crate::host_pressure::Verdict::Bid { load, eta_factor } = busy.verdict() else { panic!("a 0.75 load still bids") };
+        assert_eq!(bid_load(0.0, load), 0.75);
+        assert_eq!(stretch_eta(100, eta_factor), 125);
     }
 }
