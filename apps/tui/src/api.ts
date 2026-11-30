@@ -120,12 +120,13 @@ export class Api {
     model: string | null,
     onDelta: (text: string) => void,
     signal?: AbortSignal,
-    opts: { onRun?: (id: string) => void; onReset?: () => void; onStatus?: (s: string | TurnStats) => void } = {},
+    opts: { onRun?: (id: string) => void; onReset?: () => void; onStatus?: (s: string | TurnStats) => void; web?: boolean } = {},
   ): Promise<string> {
     const res = await this.raw("/api/v1/chat/completions", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ ...(model ? { model } : {}), messages, stream: true, resumable: true }),
+      // web: like the web chat, questions about the world are searched and pasted links read.
+      body: JSON.stringify({ ...(model ? { model } : {}), messages, stream: true, resumable: true, web: opts.web !== false }),
       // Past the server's own 20-minute stop for a turn.
       timeoutMs: 25 * 60_000,
       signal,
@@ -214,15 +215,21 @@ export class Api {
   private async readAnswer(res: Response, onDelta: (text: string) => void, signal?: AbortSignal, onStatus?: (s: string | TurnStats) => void): Promise<string> {
     if (!res.body) throw new ApiError("empty answer stream", "http", res.status);
     let answer = "";
+    let sources: { n?: unknown; title?: unknown; url?: unknown }[] = [];
     const parser = sseParser((data) => {
       if (data === "[DONE]") return true;
-      let v: { error?: { message?: string }; choices?: { delta?: { content?: string } }[] };
+      let v: { error?: { message?: string }; choices?: { delta?: { content?: string } }[]; object?: string; sources?: typeof sources };
       try {
         v = JSON.parse(data);
       } catch {
         return false;
       }
       if (v.error?.message) throw new ApiError(v.error.message, "http", 502);
+      // The pages a grounded answer cites as [n]: listed under the answer.
+      if (v.object === "c0mpute.sources" && Array.isArray(v.sources)) {
+        sources = v.sources;
+        return false;
+      }
       const t = v.choices?.[0]?.delta?.content;
       if (t) {
         answer += t;
@@ -254,6 +261,11 @@ export class Api {
       if (e instanceof ApiError) throw e;
       if (signal?.aborted) throw new ApiError("stopped", "aborted");
       throw new ApiError("the answer stream was cut off (the serving node or the network restarted); try again", "offline");
+    }
+    const list = sourceList(sources);
+    if (answer && list) {
+      answer += list;
+      onDelta(list);
     }
     return answer;
   }
@@ -343,4 +355,12 @@ export function statsText(s: TurnStats): string {
   }
   if (s.model) parts.push(s.model);
   return parts.join(" · ");
+}
+
+/** "Sources:" lines for a grounded answer's [n] citations ("" when there are none). */
+export function sourceList(sources: { n?: unknown; title?: unknown; url?: unknown }[]): string {
+  const lines = sources
+    .filter((s): s is { n?: unknown; title?: unknown; url: string } => typeof s.url === "string" && /^https?:\/\//.test(s.url))
+    .map((s) => `[${Number(s.n) || 0}] ${String(s.title ?? "").replace(/\s+/g, " ").slice(0, 80)} · ${s.url}`);
+  return lines.length ? `\n\nSources:\n${lines.join("\n")}` : "";
 }
