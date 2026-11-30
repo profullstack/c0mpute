@@ -1,11 +1,13 @@
 import { isAdminAccount } from "@/lib/accounts/alerts-runner";
-import { houseSpend } from "@/lib/billing/house-spend-server";
+import { houseSpend, isHouseSpendKey } from "@/lib/billing/house-spend-server";
 import { bad } from "@/lib/chat/push-http";
 import { currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
 
 export const dynamic = "force-dynamic";
 
+/** A house account (signed in or its c0k_ key), or the house automation's own key (C0MPUTE_HOUSE_SPEND_KEY). */
 async function admin(req: Request): Promise<Response | null> {
+  if (isHouseSpendKey(req.headers.get("authorization"))) return null;
   const user = await currentUser(req);
   if (!user) return unauthorized();
   if (!(await isAdminAccount(user.id))) return bad("house accounts only", 403);

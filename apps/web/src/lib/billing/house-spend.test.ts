@@ -1,7 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import type { Sql } from "../chat/store";
-import { createHouseSpend, HOUSE_SPEND_CAP_USD, houseSpendCap, withHouseSpend } from "./house-spend";
+import { createHouseSpend, HOUSE_SPEND_CAP_USD, houseSpendCap, houseSpendKeyMatches, withHouseSpend } from "./house-spend";
+
+describe("house spend key", () => {
+  const key = "hsk_" + "a".repeat(40);
+  test("matches only the configured key as a bearer", () => {
+    expect(houseSpendKeyMatches(`Bearer ${key}`, key)).toBe(true);
+    expect(houseSpendKeyMatches(`bearer ${key}`, key)).toBe(true);
+    expect(houseSpendKeyMatches(`Bearer ${key}x`, key)).toBe(false);
+    expect(houseSpendKeyMatches(key, key)).toBe(false);
+    expect(houseSpendKeyMatches(null, key)).toBe(false);
+  });
+  test("off when unset or shorter than 32 characters", () => {
+    expect(houseSpendKeyMatches("Bearer ", "")).toBe(false);
+    expect(houseSpendKeyMatches("Bearer short", "short")).toBe(false);
+    expect(houseSpendKeyMatches(`Bearer ${key}`, undefined)).toBe(false);
+  });
+});
 
 function memSql(): Sql {
   const db = new Database(":memory:");
