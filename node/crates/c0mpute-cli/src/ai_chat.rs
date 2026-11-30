@@ -549,7 +549,7 @@ async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: 
                 if status_shown {
                     eprintln!();
                 }
-                crate::debug::line("stream.error", &[("error", data.chars().take(2000).collect())]);
+                crate::debug::line("stream.error", &[("error", crate::debug::excerpt(data))]);
                 out.flush().ok();
                 bail!("{msg}");
             }
@@ -690,7 +690,7 @@ async fn complete(url: &str, key: &str, a: &Args, messages: &[Value], json_out: 
     }
     if !status.is_success() {
         let text = res.text().await.unwrap_or_default();
-        crate::debug::line("response.error", &[("status", status.as_u16().to_string()), ("body", text.chars().take(2000).collect())]);
+        crate::debug::line("response.error", &[("status", status.as_u16().to_string()), ("body", crate::debug::excerpt(&text)), ("body_bytes", text.len().to_string())]);
         if status.as_u16() == 401 {
             bail!("{}\nrun `c0mpute chat login`", api_error(status, &text));
         }
@@ -740,7 +740,7 @@ async fn debug_request(endpoint: &str, body: &Value, messages: &[Value]) {
             ("payload_bytes", bytes.to_string()),
             // ~4 characters per token for English text.
             ("prompt_tokens_est", prompt_chars.div_ceil(4).to_string()),
-            ("headers", "authorization=[redacted] content-type=application/json".into()),
+            ("headers", "authorization,content-type".into()),
             ("at", chrono_now()),
         ],
     );

@@ -91,6 +91,21 @@ fn quote(v: &str) -> String {
     v.to_string()
 }
 
+/// Most characters of an error body shown; the rest is summarised by size.
+pub const EXCERPT_CHARS: usize = 300;
+
+/// The first [`EXCERPT_CHARS`] characters of `body` on one line (whitespace
+/// runs collapsed, so a 5 KB HTML error page is one short line), with
+/// `… (+N bytes)` when cut.
+pub fn excerpt(body: &str) -> String {
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(EXCERPT_CHARS).collect();
+    if out.len() < flat.len() {
+        out.push_str(&format!("… (+{} bytes)", flat.len() - out.len()));
+    }
+    out
+}
+
 /// Milliseconds as a debug value.
 pub fn ms(d: std::time::Duration) -> String {
     format!("{}", d.as_millis())
@@ -374,6 +389,16 @@ mod tests {
     fn lines_are_key_value_and_quoted_when_needed() {
         let l = format_line(1.5, "request", &[("url", "https://c0mpute.com/x".into()), ("note", "two words".into()), ("auth", "Bearer c0k_secret123".into())]);
         assert_eq!(l, r#"[debug] +1.500s request url=https://c0mpute.com/x note="two words" auth="Bearer [redacted]""#);
+    }
+
+    #[test]
+    fn error_bodies_are_excerpted() {
+        let html = format!("<!doctype html>\n<html>\n  {}</html>", "x".repeat(5000));
+        let e = excerpt(&html);
+        assert!(e.chars().count() < EXCERPT_CHARS + 40, "{e}");
+        assert!(e.starts_with("<!doctype html> <html> x"));
+        assert!(e.ends_with("bytes)"));
+        assert_eq!(excerpt("short error"), "short error");
     }
 
     #[test]
