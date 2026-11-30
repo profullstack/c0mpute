@@ -120,7 +120,7 @@ export class RentalError extends Error {
 
 export type Buyer = { id: string; coinpay_sub: string | null };
 export type ChargeResult = { charged: true; balance_usd: number | null } | { charged: false; reason: string; balance_usd: number | null } | { error: string };
-export type Charger = (subject: string, body: { idem_key: string; kind: string; cost_usd: number; meta: Record<string, unknown> }) => Promise<ChargeResult>;
+export type Charger = (subject: string, body: { idem_key: string; kind: string; cost_usd: number; provider?: string; meta: Record<string, unknown> }) => Promise<ChargeResult>;
 
 export type RentalsDeps = {
   store: RentalsStore;
@@ -135,6 +135,12 @@ export type RentalsDeps = {
   isAdmin?: (subject: string) => Promise<boolean>;
   /** The Mac host's daily cost in USD (C0MPUTE_RENT_MAC_HOST_USD_PER_DAY); a Mac is 2x this a day. */
   macHostUsdPerDay?: () => number | string | undefined;
+  /**
+   * Peer Macs: the account a node is linked to (`c0mpute node link`), or null.
+   * A node not in C0MPUTE_RENT_HOSTS may host Macs (and only Macs) when it is
+   * linked, so the Mac's owner is known and credited.
+   */
+  peerOwner?: (peer: string) => Promise<string | null>;
   /** True once Apple has been given the advance notice its license asks of a lessor. */
   macLeasing?: () => boolean;
   topUpUrl: string;
@@ -285,13 +291,17 @@ export function createRentalsService(d: RentalsDeps) {
     let reason: string | null = null;
     let balance: number | null = null;
     const price = priceOf(r);
+    // A Mac on a peer's machine earns its owner the charge minus the house fee
+    // (Infernet node kind rent.mac.peer); a house Mac stays house revenue.
+    const peerMac = r.kind === "mac" && !!r.host_peer && !d.hosts().includes(r.host_peer);
     for (const [i, n] of chunks(days, price).entries()) {
       const cost = round2(n * price);
       const res = await d.charge(r.coinpay_sub, {
         idem_key: `rent:${r.id}:${tag}:${i}`,
-        kind: `rent.${r.kind}`,
+        kind: peerMac ? "rent.mac.peer" : `rent.${r.kind}`,
         cost_usd: cost,
-        meta: { rental: r.id, days: n, c0mpute_user: r.user_id },
+        ...(peerMac ? { provider: `c0mpute:${r.host_peer}` } : {}),
+        meta: { rental: r.id, days: n, c0mpute_user: r.user_id, ...(peerMac ? { host: r.host_peer, peer_mac: true, ...splitHouseFee(cost, d.houseFeeRate?.() ?? DEFAULT_HOUSE_FEE_RATE) } : {}) },
       });
       if ("error" in res) {
         reason = res.error;
@@ -372,7 +382,7 @@ export function createRentalsService(d: RentalsDeps) {
   /** Is a Mac free to lease right now (fresh poll, offers mac, room), and are we leasing at all? */
   async function macStatus() {
     const t = now().getTime();
-    const seen = (await d.store.hosts()).filter((h) => d.hosts().includes(h.peer) && t - Date.parse(h.seen_at) < HOST_FRESH_MS && h.ready && h.kinds.includes("mac"));
+    const seen = (await d.store.hosts()).filter((h) => t - Date.parse(h.seen_at) < HOST_FRESH_MS && h.ready && h.kinds.includes("mac"));
     const leasing = d.macLeasing?.() ?? false;
     // A pending order already has the next free Mac spoken for.
     const pending = (await d.store.withStatus(["pending"])).filter((r) => r.kind === "mac").length;
@@ -509,8 +519,16 @@ export function createRentalsService(d: RentalsDeps) {
      * One host poll: apply its reports (charging boxes that came up), hand it
      * new rentals if it has room, and answer what it should run.
      */
-    async hostPoll(peer: string, state: HostState): Promise<{ rentals: Desired[] }> {
-      if (!d.hosts().includes(peer)) throw new RentalError(403, "not_a_host", "this node is not a rental host (C0MPUTE_RENT_HOSTS)");
+    async hostPoll(peer: string, hostState: HostState): Promise<{ rentals: Desired[] }> {
+      let state = hostState;
+      const house = d.hosts().includes(peer);
+      if (!house) {
+        // A peer's Mac: only Macs, only from a node linked to its owner's account.
+        if (!state.kinds.includes("mac") || !(await (d.peerOwner?.(peer) ?? Promise.resolve(null)))) {
+          throw new RentalError(403, "not_a_host", "this node is not a rental host: our own nodes are listed in C0MPUTE_RENT_HOSTS; a Mac can host after `c0mpute node link` and `c0mpute rent host enable mac`");
+        }
+        state = { ...state, kinds: ["mac"] };
+      }
       const t = now();
       await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t) });
       const reported = new Map(state.rentals.map((x) => [x.id, x]));

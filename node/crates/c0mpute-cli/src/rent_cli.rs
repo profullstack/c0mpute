@@ -28,7 +28,25 @@ struct RentCli {
 }
 
 #[derive(Subcommand, Debug)]
+enum HostCmd {
+    /// Offer rentals of this kind here. `mac`: an Apple-silicon Mac hosting
+    /// rent-a-mac (DIP 0044); the Mac then runs nothing else (Apple SLA 3A(iii)).
+    Enable { kind: String },
+    /// Stop offering rentals here (running rentals end at the next worker start).
+    Disable,
+    /// What this machine offers and, for a Mac, whether it is ready to lease.
+    Status,
+}
+
+#[derive(Subcommand, Debug)]
 enum Sub {
+    /// Host rentals on this machine: `c0mpute rent host enable mac` turns an
+    /// Apple-silicon Mac into a rent-a-mac host (you earn the day price minus
+    /// the house fee). Steps: https://c0mpute.com/rent/mac#host
+    Host {
+        #[command(subcommand)]
+        cmd: HostCmd,
+    },
     /// Rent a shell: SSH in with your public key ($5/day).
     Shell {
         /// Days (1-30); charged when the box is up.
@@ -517,6 +535,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
         Sub::Marketer { cmd } => marketer(&url, &key, cmd, cli.json).await,
         Sub::Builder { cmd } => builder(&url, &key, cmd, cli.json).await,
+        Sub::Host { cmd } => host_cmd(cmd).await,
         Sub::Connect { id, listen } => {
             let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
             let r = &v["rental"];
@@ -643,4 +662,74 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
         bail!("the rental did not start (you were not charged)");
     }
     Ok(())
+}
+
+/// `c0mpute rent host enable|disable|status`: this machine's `rent` role.
+async fn host_cmd(cmd: HostCmd) -> Result<()> {
+    use c0mpute_core::config;
+    use c0mpute_core::rent::Kind;
+    use c0mpute_proto::Role;
+    let path = config::default_config_path();
+    let mut cfg = c0mpute_core::Config::load_raw(&path)?;
+    let dir = config::config_dir().context("no config dir")?;
+    let peer = c0mpute_net::identity::load_or_create(&dir)?.public().to_peer_id().to_string();
+    match cmd {
+        HostCmd::Enable { kind } => {
+            let Some(k) = Kind::parse(kind.trim()) else { bail!("kind: shell, desktop, browser or mac") };
+            if k == Kind::Mac {
+                let model = c0mpute_core::rent_mac::apple_hardware().map_err(|e| anyhow::anyhow!(e))?;
+                // Apple SLA 3A(iii): the lessee has the Mac to themselves, so a Mac host runs only this.
+                cfg.roles = vec![Role::Rent];
+                cfg.rent.kinds = vec![Kind::Mac];
+                cfg.save(&path)?;
+                println!("{model}: rent role on, kind mac only (saved to {})", path.display());
+                println!("this node: {peer}");
+                match crate::account_cli::load_link() {
+                    Some(l) if l.peer_id == peer => println!("linked to account {} on {}: you are credited the day price minus the house fee", l.account_id, l.site),
+                    _ => println!("NOT linked: run `c0mpute node link` first; c0mpute.com hands Macs only to nodes linked to their owner's account"),
+                }
+                println!("next: prepare the base VM and the network guard (https://c0mpute.com/rent/mac#host), then `c0mpute rent host status`, then restart the worker");
+            } else {
+                if !cfg.rent.kinds.contains(&k) {
+                    cfg.rent.kinds.retain(|x| *x != Kind::Mac);
+                    cfg.rent.kinds.push(k);
+                }
+                if !cfg.roles.contains(&Role::Rent) {
+                    cfg.roles.push(Role::Rent);
+                }
+                cfg.save(&path)?;
+                println!("rent role on, kinds {:?}; Linux boxes are sold on our own nodes only (C0MPUTE_RENT_HOSTS)", cfg.rent.kinds.iter().map(|k| k.name()).collect::<Vec<_>>());
+            }
+            Ok(())
+        }
+        HostCmd::Disable => {
+            cfg.roles.retain(|r| *r != Role::Rent);
+            cfg.save(&path)?;
+            println!("rent role off: restart the worker; a Mac that is leased stays held until its paid time ends");
+            Ok(())
+        }
+        HostCmd::Status => {
+            println!("this node: {peer}");
+            println!("rent role: {}", if cfg.roles.contains(&Role::Rent) { "on" } else { "off" });
+            println!("kinds: {:?}", cfg.rent.kinds.iter().map(|k| k.name()).collect::<Vec<_>>());
+            println!("linked: {}", match crate::account_cli::load_link() { Some(l) if l.peer_id == peer => format!("yes ({})", l.account_id), _ => "no (`c0mpute node link`)".into() });
+            if cfg.rent.kinds.contains(&Kind::Mac) {
+                if let Some(k) = cfg.rent.mac.key_path() {
+                    if k.exists() {
+                        println!("guest key: {} (put {}.pub in ~{}/.ssh/authorized_keys in the base VM)", k.display(), k.display(), cfg.rent.mac.admin_user);
+                    } else {
+                        println!("guest key: missing; make it with: mkdir -p {} && ssh-keygen -t ed25519 -N '' -f {}", k.parent().map(|p| p.display().to_string()).unwrap_or_default(), k.display());
+                    }
+                }
+                if let Err(e) = c0mpute_core::rent::mac_dedicated(&cfg) {
+                    println!("not ready: {e}");
+                }
+                match c0mpute_core::rent_mac::readiness(&cfg.rent.mac).await {
+                    Ok(model) => println!("ready to lease: {model}, base VM {:?}", cfg.rent.mac.base_image),
+                    Err(e) => println!("not ready: {e}"),
+                }
+            }
+            Ok(())
+        }
+    }
 }

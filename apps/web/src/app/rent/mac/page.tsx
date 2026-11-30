@@ -73,6 +73,43 @@ c0mpute rent list | extend <id> --days 2 | stop <id>`}</pre>
           <code>https://c0mpute.com/api/mcp</code>): <code>rent_box</code> with kind <code>mac</code>.
         </p>
       </section>
+      <section id="host" className="text-sm leading-7 space-y-2">
+        <h2 className="font-bold">rent out your Mac</h2>
+        <p>
+          Any Apple silicon Mac (M1 or later) can host. A renter gets a throwaway macOS VM (Apple&apos;s Virtualization.framework, through Lume), never an account on your
+          Mac, behind a network guard that keeps it off your Mac and your home network; it is deleted when the lease ends. Apple&apos;s license allows one leased VM per Mac,
+          for whole days, and the Mac is the renter&apos;s alone while they have it: the node runs nothing else for the network while hosting. You earn the day price minus the
+          house fee for every day it is leased, credited to your c0mpute account like any node earnings.
+        </p>
+        <pre className="text-xs overflow-x-auto p-3 border border-[var(--color-rule)]">{`# 1. the c0mpute node, linked to your account (earnings go there)
+curl -fsSL https://c0mpute.com/install.sh | sh
+c0mpute login
+c0mpute node link
+
+# 2. Lume (MIT), and the base VM every lease is cloned from
+brew install lume
+lume create c0mpute-mac-base --os macos --ipsw latest
+#    in the VM: an admin account "admin" with passwordless sudo
+#    (/etc/sudoers.d/admin), Remote Login on with this Mac's key,
+#    Screen Sharing allowed for all users, nothing personal. Shut it down.
+c0mpute rent host status           # prints the ssh-keygen line for this Mac's guest key
+#    run it, and put the .pub in ~admin/.ssh/authorized_keys in the VM
+
+# 3. the VM network guard (pf): VMs reach the internet, not this Mac or your LAN
+c0mpute rent host enable mac       # Apple silicon check; roles = ["rent"], kinds = ["mac"]
+#    load the pf anchor from DIP 0044, then in config.toml:
+#    [rent.mac]
+#    isolated = true
+c0mpute rent host status           # must say "ready to lease"
+
+# 4. start hosting
+c0mpute worker start`}</pre>
+        <p>
+          Keep the Mac awake and on power while it hosts (System Settings, Energy). <code>c0mpute rent host disable</code> stops offering it; a Mac that is leased stays held until
+          the renter&apos;s paid time ends. The full host guide, including the pf rules, is{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/dips/0044-rent-mac.md">DIP 0044</a>.
+        </p>
+      </section>
       <Aup />
     </div>
   );
