@@ -318,7 +318,7 @@ $ c0mpute fleet name <node> inference.vienna.example.com`}</CodeBlock>
           variable overrides it (handy in Docker or systemd).{" "}
           <code>c0mpute name --clear</code> removes it. Rules: lowercase letters,
           digits, <code>-</code> and <code>_</code>, up to 32 characters; a
-          DNS-style name may also hold dots, up to 96 characters (c0mpute 0.3.127
+          DNS-style name may also hold dots, up to 96 characters (c0mpute 0.3.128
           or newer).
           Anything else is ignored and the row stays unnamed. Names are public
           and nobody checks them, so they show who says they run a node, not
