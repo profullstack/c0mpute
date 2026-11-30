@@ -145,6 +145,15 @@ runs `rea-agents` in the container with `REA_LLM_BASE_URL` pointed at the
 node's own inference gateway and the recovered task, reads `out/report.md`
 (+ `out/report.json`) and returns it.
 
+## Billing — the 5% house fee
+
+Both `crack` and `rea` are ordinary **paid auction jobs**: the buyer pays the
+price the auction clears at, and the worker's earnings flow through the same
+`publish_receipt` → provider-earnings path as every other workload. The
+**standard 5% house fee** c0mpute takes on all earnings therefore applies
+automatically, with no plugin-specific billing code — the same 5% the job
+market, and the `mine` plugin (DIP 0039), take. We take 5% of all earnings.
+
 ## Containment (both)
 
 `docker run --rm --init --read-only --cap-drop ALL --security-opt
