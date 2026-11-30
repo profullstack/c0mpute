@@ -55,6 +55,8 @@ export type RentalsDeps = {
   balance: (subject: string) => Promise<number | null>;
   /** Peer ids allowed to host (C0MPUTE_RENT_HOSTS). */
   hosts: () => string[];
+  /** Profullstack's own accounts (by CoinPay sub): house boxes, never charged. */
+  isAdmin?: (subject: string) => Promise<boolean>;
   topUpUrl: string;
   now?: () => Date;
 };
@@ -155,6 +157,7 @@ export function createRentalsService(d: RentalsDeps) {
 
   /** Charge `days` in chunks; returns the days actually paid and the last reason a chunk failed. */
   async function chargeDays(r: Rental, days: number, tag: string): Promise<{ paid: number; usd: number; reason: string | null; balance: number | null }> {
+    if (await admin(r.coinpay_sub)) return { paid: days, usd: 0, reason: null, balance: null };
     let paid = 0;
     let usd = 0;
     let reason: string | null = null;
@@ -182,6 +185,8 @@ export function createRentalsService(d: RentalsDeps) {
     return { paid, usd, reason, balance };
   }
 
+  const admin = async (sub: string) => (d.isAdmin ? await d.isAdmin(sub).catch(() => false) : false);
+
   async function owned(user: Buyer, id: string): Promise<Rental> {
     const r = RENTAL_ID.test(id) ? await d.store.get(id) : null;
     if (!r || r.user_id !== user.id) throw new RentalError(404, "not_found", `no rental ${id} on this account`);
@@ -205,7 +210,7 @@ export function createRentalsService(d: RentalsDeps) {
       if (mine.filter((r) => ACTIVE.includes(r.status)).length >= MAX_ACTIVE_PER_USER) {
         throw new RentalError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} rentals at once`);
       }
-      const bal = await d.balance(user.coinpay_sub);
+      const bal = (await admin(user.coinpay_sub)) ? null : await d.balance(user.coinpay_sub);
       if (bal !== null && bal < PRICE_USD_PER_DAY) {
         throw new RentalError(402, "insufficient_balance", `a rental needs at least $${PRICE_USD_PER_DAY} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
       }

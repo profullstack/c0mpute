@@ -39,6 +39,12 @@ export const rentalsService = () =>
     },
     // Our own rental hosts by peer id (not a secret); C0MPUTE_RENT_HOSTS replaces the list.
     hosts: () => parseHosts(env("C0MPUTE_RENT_HOSTS") || DEFAULT_RENT_HOSTS),
+    // Our own accounts (C0MPUTE_ADMIN_SUBS or an Infernet admin) run house boxes, uncharged.
+    isAdmin: async (sub) => {
+      if (env("C0MPUTE_ADMIN_SUBS").split(",").map((x) => x.trim()).includes(sub)) return true;
+      const b = (await balanceFor(sub)) as { admin?: unknown } | null;
+      return b?.admin === true;
+    },
     topUpUrl: `${siteUrl()}/checkout`,
   }));
 

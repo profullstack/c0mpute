@@ -20,7 +20,7 @@ const HOST = "12D3KooWRBhwfeP2Y7TCx1SM6s8rWoXGvYUiYqfGNs6S1ujzBn7m";
 const DAY = 86_400_000;
 const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 
-function setup(opts: { balance?: number | null; fundsFor?: number } = {}) {
+function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boolean } = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
   const charges: { subject: string; idem_key: string; kind: string; cost_usd: number }[] = [];
   const seen = new Set<string>();
@@ -39,6 +39,7 @@ function setup(opts: { balance?: number | null; fundsFor?: number } = {}) {
     charge,
     balance: async () => (opts.balance === undefined ? 100 : opts.balance),
     hosts: () => [HOST],
+    isAdmin: async () => opts.admin === true,
     topUpUrl: "https://c0mpute.com/checkout",
     now: () => new Date(t),
   });
@@ -161,6 +162,15 @@ describe("rentals", () => {
     expect(p.rentals.map((r) => r.kind)).toEqual(["shell"]);
     const notReady = await svc.hostPoll(HOST, parseHostState({ ready: false, kinds: ["shell", "desktop"], free: 4, rentals: [] })!);
     expect(notReady.rentals).toHaveLength(1);
+  });
+
+  test("our own (admin) accounts run house boxes without a balance or a charge", async () => {
+    const { svc, charges } = setup({ admin: true, balance: 0, fundsFor: 0 });
+    const r = await svc.create(buyer, { kind: "shell", days: 2, ssh_key: KEY });
+    await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell"], free: 4, rentals: [] })!);
+    await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell"], free: 4, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28000" }] })!);
+    expect(await svc.get(buyer, r.id)).toMatchObject({ status: "running", days_paid: 2, charged_usd: 0 });
+    expect(charges).toHaveLength(0);
   });
 
   test("MCP tools need confirm_charge before spending", async () => {
