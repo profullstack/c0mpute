@@ -14,6 +14,7 @@ const BUY: { what: string; price: string; how: string; href: string }[] = [
   { what: "Remote browser", price: `$${BROWSER_PRICE_USD_PER_MINUTE}/minute`, how: "c0mpute.com/rent/browser", href: "/rent/browser" },
   { what: "GPU and CPU jobs (transcode, images, video, training)", price: "sealed-bid auction under your price cap", how: "c0mpute <job> submit --max-price", href: "#rent" },
   { what: "Apps, sites and storage (3 copies)", price: "per use", how: "c0mpute apps deploy · hosting publish · storage put", href: "/apps" },
+  { what: "Database schemas (DBML): validate, review, convert, clean-room scaffold", price: "$0.001/call; 10 free a day", how: "c0mpute dbml review · scaffold", href: "/docs#dbml" },
 ];
 
 /** How it works, what to buy, how we resell, every way in. */
