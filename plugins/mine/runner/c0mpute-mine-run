@@ -1,0 +1,77 @@
+#!/bin/sh
+# c0mpute's wrapper around XMRig (GPL-3.0, unmodified). Runs the miner headless
+# against the c0mpute house pool and stops it when c0mpute's governor stops
+# heart-beating, so a crashed or killed c0mpute worker never leaves a miner
+# running unsupervised on someone's machine. This wrapper is c0mpute's (MIT).
+#
+# Inputs (all from c0mpute; see node/crates/c0mpute-core/src/mine.rs):
+#   /data                      the only writable mount (xmrig cache)
+#   /data/c0mpute-heartbeat    touched by the governor every 2 s
+#   C0MPUTE_MINE_POOL          stratum URL (stratum+ssl://host:port or stratum+tcp://host:port)
+#   C0MPUTE_MINE_USER          pool user = the node identity (the ledger keys on it)
+#   C0MPUTE_MINE_WORKER        worker/rig name (the node nickname)
+#   C0MPUTE_MINE_COIN          monero (default)
+#   C0MPUTE_MINE_ALGO          rx/0 (default)
+#   C0MPUTE_MINE_BACKEND       cpu | gpu
+#   C0MPUTE_MINE_THREADS       CPU threads (optional)
+#   C0MPUTE_HEARTBEAT_STALE_S  seconds without a heartbeat before stopping
+set -eu
+
+DATA=/data
+HB="$DATA/c0mpute-heartbeat"
+STALE="${C0MPUTE_HEARTBEAT_STALE_S:-90}"
+mkdir -p "$DATA/cache" 2>/dev/null || true
+
+POOL="${C0MPUTE_MINE_POOL:?house pool required}"
+# Split the stratum scheme off and decide TLS.
+TLS=""
+case "$POOL" in
+  stratum+ssl://*|ssl://*) TLS="--tls"; HOSTPORT="${POOL#*://}" ;;
+  stratum+tcp://*|tcp://*) HOSTPORT="${POOL#*://}" ;;
+  *) HOSTPORT="$POOL" ;;
+esac
+
+set -- \
+  --no-color \
+  -o "$HOSTPORT" \
+  -u "${C0MPUTE_MINE_USER:?pool user (node identity) required}" \
+  -p "${C0MPUTE_MINE_WORKER:-c0mpute}" \
+  --coin "${C0MPUTE_MINE_COIN:-monero}" \
+  -a "${C0MPUTE_MINE_ALGO:-rx/0}" \
+  --donate-level 1
+[ -n "$TLS" ] && set -- "$@" "$TLS"
+if [ "${C0MPUTE_MINE_BACKEND:-cpu}" = "gpu" ]; then
+  set -- "$@" --cuda --opencl
+else
+  set -- "$@" --no-cuda --no-opencl
+  [ -n "${C0MPUTE_MINE_THREADS:-}" ] && set -- "$@" -t "$C0MPUTE_MINE_THREADS"
+fi
+
+echo "[c0mpute] XMRig starting (worker ${C0MPUTE_MINE_WORKER:-c0mpute}) against ${HOSTPORT}"
+nice -n 19 xmrig "$@" &
+pid=$!
+
+stop() {
+  kill -TERM "$pid" 2>/dev/null || true
+  wait "$pid"
+  exit $?
+}
+trap stop TERM INT
+
+while kill -0 "$pid" 2>/dev/null; do
+  sleep 5 &
+  wait $! 2>/dev/null || true
+  if [ -f "$HB" ]; then
+    age=$(( $(date +%s) - $(stat -c %Y "$HB") ))
+  else
+    age=999999
+  fi
+  if [ "$age" -gt "$STALE" ]; then
+    echo "[c0mpute] no heartbeat from the c0mpute worker for ${age}s; stopping XMRig"
+    stop
+  fi
+done
+
+set +e
+wait "$pid"
+exit $?

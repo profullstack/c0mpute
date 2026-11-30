@@ -100,6 +100,11 @@ pub struct Config {
     /// earns nothing; stops the moment paid work arrives.
     #[serde(default)]
     pub crowdgpt: crate::crowdgpt::CrowdgptConfig,
+    /// Mine crypto on idle GPU/CPU to the house pool, settled through the
+    /// earnings ledger minus the 5% house fee (`mine` plugin). Off by default;
+    /// idle-only; preempted by paid work.
+    #[serde(default)]
+    pub mine: crate::mine::MineConfig,
     /// Charge AI training crawlers for hosted files over x402, settled by
     /// CoinPay to the operator's wallet (`x402` plugin). Off by default.
     #[serde(default)]
@@ -958,6 +963,7 @@ impl Default for Config {
             rent: Default::default(),
             payments: Default::default(),
             crowdgpt: Default::default(),
+            mine: Default::default(),
             x402: Default::default(),
             moderation: Default::default(),
             threatcrush: Default::default(),
