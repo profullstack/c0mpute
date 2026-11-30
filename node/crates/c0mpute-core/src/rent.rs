@@ -596,7 +596,6 @@ mod tests {
         // The CMD waits on the expiry file, so the box ends itself at expiry.
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
         let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()) };
-        let j = create_argv(&d, 28002).join(" ");
         let a = create_argv(&d, 28002);
         let j = a.join(" ");
         assert!(j.contains("--shm-size 1g") && j.contains("-p 127.0.0.1:28002:5901/tcp") && j.contains("VNC_PW=Correct-Horse-9") && j.contains("--memory 4096m"));
