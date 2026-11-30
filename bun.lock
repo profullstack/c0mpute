@@ -20,7 +20,7 @@
     },
     "apps/desktop": {
       "name": "@c0mpute/desktop",
-      "version": "0.3.100",
+      "version": "0.3.123",
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@types/bun": "latest",
@@ -36,7 +36,7 @@
     },
     "apps/tui": {
       "name": "@c0mpute/tui",
-      "version": "0.3.100",
+      "version": "0.3.123",
       "bin": {
         "c0mpute-tui": "./src/index.ts",
       },
@@ -50,7 +50,7 @@
     },
     "apps/web": {
       "name": "c0mpute",
-      "version": "0.3.104",
+      "version": "0.3.123",
       "dependencies": {
         "@c0mpute/shared": "workspace:*",
         "@profullstack/chat-plugins": "^0.4.0",
@@ -59,7 +59,7 @@
         "@profullstack/cross-promo": "^0.2.0",
         "@profullstack/footer": "latest",
         "@profullstack/modern-css": "0.2.0",
-        "@profullstack/x402-gateway": "^0.18.4",
+        "@profullstack/x402-gateway": "^0.20.0",
         "@simplewebauthn/browser": "14.0.0",
         "@simplewebauthn/server": "14.0.3",
         "@sqlitecloud/drivers": "^1.0.982",
@@ -82,14 +82,14 @@
     },
     "packages/captcha": {
       "name": "@profullstack/c0mpute-captcha",
-      "version": "0.3.100",
+      "version": "0.3.123",
       "bin": {
         "c0mpute-captcha": "./bin/c0mpute-captcha.js",
       },
     },
     "packages/sealed": {
       "name": "@profullstack/c0mpute-sealed",
-      "version": "0.1.0",
+      "version": "0.3.123",
       "dependencies": {
         "@noble/curves": "^1.9.7",
         "@noble/hashes": "^1.8.0",
@@ -97,7 +97,7 @@
     },
     "packages/shared": {
       "name": "@c0mpute/shared",
-      "version": "0.3.100",
+      "version": "0.3.123",
       "devDependencies": {
         "typescript": "^7.0.2",
       },
@@ -359,7 +359,7 @@
 
     "@profullstack/modern-css": ["@profullstack/modern-css@0.2.0", "", {}, "sha512-cp67ad4kHyIKjmI68hC5zTycIevSsVI47zBFKPO5DItE1kxl8qTSlrOZ+VYcrUef71JKbzdpcK7bK9xcuiGegg=="],
 
-    "@profullstack/x402-gateway": ["@profullstack/x402-gateway@0.18.4", "", { "dependencies": { "@profullstack/keys": "^0.1.0" } }, "sha512-Glff1R6FvaYbiZK+zJv+vB11DOxUU7zQt9yIw/aLrVnta9OTqkULnGzqLy62egL6BZbxtVfW3kx/yHXiZOKVAw=="],
+    "@profullstack/x402-gateway": ["@profullstack/x402-gateway@0.20.0", "", { "dependencies": { "@profullstack/keys": "^0.1.0" } }, "sha512-gdOAsrxwBw4REZJHSpFR8HnC5lmuqQJGDPV8SAqZX6CQTi4HY7ztwysGcd9dp70EDYugYcHERC5hIrFtAFi1dA=="],
 
     "@simplewebauthn/browser": ["@simplewebauthn/browser@14.0.0", "", {}, "sha512-1odWVqeEBTl7lJ9zMKLEsmTlnyrDO5iRcTvfMKKk1WThUnp/i8JJdffdj2icP+tty159s4PgwE3BiMoEW9NFow=="],
 
