@@ -86,6 +86,9 @@ jobs:
           C0MPUTE_REQUIRE_FUSE: "1"
           # Keep loopback E2Es isolated when the runner is near real workers.
           C0MPUTE_DISABLE_MDNS: "1"
+          # The test run itself loads the runner past its cores; loopback chat
+          # workers must still bid (host_pressure's load gate, #503).
+          C0MPUTE_BID_MAX_LOAD_PER_CPU: "off"
         shell: bash
         run: |
           set -o pipefail

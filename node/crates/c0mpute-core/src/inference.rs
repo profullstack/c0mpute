@@ -100,6 +100,13 @@ pub fn runtime_eta(external: usize, slots: usize, per_job: f64) -> (u64, bool) {
 /// (llama-server or the local Ollama's runners: `/slots`).
 pub async fn busy_loop(base: String, load: WorkerLoad) {
     loop {
+        // A runtime that cannot list its models within a few seconds will not
+        // start an answer in time either (vienna's shared Ollama under swap,
+        // #503): no chat bids until it answers again.
+        if !runtime_answers(&base).await {
+            crate::host_pressure::note_runtime_stall(RUNTIME_PROBE_STALL);
+            tracing::debug!(runtime = %base, "inference: runtime did not answer a probe; not bidding on chats");
+        }
         let external = match crate::inference_slots::runtime_busy(&base).await {
             Some(busy) => busy.saturating_sub(load.total_slots().saturating_sub(load.free_slots())),
             None => 0,
@@ -112,6 +119,19 @@ pub async fn busy_loop(base: String, load: WorkerLoad) {
     }
 }
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a missed runtime probe stops chat bids (the probe runs every 5 s,
+/// so a runtime that keeps missing stays stalled).
+const RUNTIME_PROBE_STALL: Duration = Duration::from_secs(15);
+
+/// Whether the runtime at `base` answers `/v1/models` within 5 s (any HTTP
+/// status counts: it is up and serving requests).
+async fn runtime_answers(base: &str) -> bool {
+    let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(5)).build() else {
+        return true;
+    };
+    c.get(format!("{}/v1/models", base.trim_end_matches('/'))).send().await.is_ok()
+}
 
 pub fn model_tag(model: &str) -> String {
     format!("{ROLE_TAG}:model:{model}")
@@ -423,6 +443,21 @@ pub fn answer_ok(answer: &Value) -> bool {
     answer.get("ok").and_then(Value::as_bool) == Some(true)
 }
 
+/// A failed answer that means the local runtime itself stalled (timed out,
+/// unreachable, dropped the request), not that the request was bad. The node
+/// then stops bidding on chats for
+/// [`crate::host_pressure::RUNTIME_STALL_COOLDOWN`] (#503: vienna timed out
+/// reaching its shared Ollama and kept winning the next chat).
+pub fn runtime_stalled_answer(answer: &Value) -> bool {
+    if answer.get("ok").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    let e = answer.get("error").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    ["reach the local runtime", "timed out", "timeout", "connection refused", "connection closed", "connection reset"]
+        .iter()
+        .any(|k| e.contains(k))
+}
+
 /// Answer one spec from the runtime at `base`. Never errors: a failure is an
 /// `ok: false` result the buyer can read.
 /// Qwen 3.5 models (the house default 4B among them) think before answering
@@ -581,6 +616,10 @@ pub fn spawn_inference_runner(net: Arc<Libp2pNetwork>, store: ChunkStore, base: 
                     let spec = crate::workflow::resolve_spec(&net, &job).await?;
                     let answer = execute(&base, &spec, &ready_models()).await;
                     answered = answer_ok(&answer);
+                    if runtime_stalled_answer(&answer) {
+                        crate::host_pressure::note_runtime_stall(crate::host_pressure::RUNTIME_STALL_COOLDOWN);
+                        warn!(%job_id, cooldown_secs = crate::host_pressure::RUNTIME_STALL_COOLDOWN.as_secs(), "inference: local runtime stalled; not bidding on chats for a while");
+                    }
                     let bytes = serde_json::to_vec(&answer)?;
                     // Sealed to the buyer (e2e jobs) before it is stored.
                     crate::pieces::publish_result_bytes(&net, &store, &job.accept, &bytes).await.context("store answer")
@@ -728,6 +767,17 @@ mod tests {
         assert_eq!(local_queue_wait_secs(1, 2, 60.0), 0);
         assert_eq!(local_queue_wait_secs(4, 2, 60.0), 120);
         assert!(MAX_BID_RUNTIME_SECS < GENERATION_TIMEOUT.as_secs());
+    }
+
+    #[test]
+    fn a_runtime_timeout_stalls_the_node_a_bad_request_does_not() {
+        // #503: vienna's shared Ollama.
+        let timed_out = json!({"v": 1, "ok": false, "error": "reach the local runtime: error sending request for url (http://127.0.0.1:11434/v1/chat/completions): operation timed out"});
+        assert!(runtime_stalled_answer(&timed_out));
+        assert!(runtime_stalled_answer(&json!({"v": 1, "ok": false, "error": "reach the local runtime: connection refused"})));
+        assert!(!runtime_stalled_answer(&json!({"v": 1, "ok": false, "error": "model x is not served here"})));
+        assert!(!runtime_stalled_answer(&json!({"v": 1, "ok": false, "error": "messages must hold 1..=64 entries"})));
+        assert!(!runtime_stalled_answer(&json!({"v": 1, "ok": true, "text": "timed out", "model": "m"})));
     }
 
     #[test]

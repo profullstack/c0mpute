@@ -42,6 +42,7 @@ pub mod gameserver;
 pub mod gateway_util;
 pub mod git;
 pub mod handoff;
+pub mod host_pressure;
 pub mod jobs_gateway;
 pub mod net_guard;
 pub mod ocr;

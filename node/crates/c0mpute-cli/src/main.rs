@@ -7695,10 +7695,16 @@ const INFERNET_NPM_LATEST: &str = "https://registry.npmjs.org/@infernetprotocol/
 /// (offline, registry down, unparseable `--version`) means no: a pointless reinstall restarts the
 /// daemon, and an interrupted restart is what leaks old daemons.
 fn infernet_update_available() -> bool {
-    let Some(installed) = tool_version("infernet") else {
+    let Some(installed_raw) = tool_version("infernet") else {
         return false;
     };
-    let Some(latest) = npm_latest_version(INFERNET_NPM_LATEST) else {
+    let Some(latest_raw) = npm_latest_version(INFERNET_NPM_LATEST) else {
+        return false;
+    };
+    // A source checkout prints `0.1.113  (/path/to/apps/cli)`: compare the semver tokens, or the
+    // path suffix makes every check an "update" and the daemon restarts every minute (#503).
+    let (Some(installed), Some(latest)) = (semver_token(&installed_raw), semver_token(&latest_raw))
+    else {
         return false;
     };
     let newer = latest != installed;
@@ -7712,6 +7718,21 @@ fn infernet_update_available() -> bool {
         tracing::debug!(installed, "infernet: already latest");
     }
     newer
+}
+
+/// The first `MAJOR.MINOR.PATCH[-pre][+build]` token in a `--version` line, without a leading `v`.
+/// `"0.1.113  (/mnt/vdb/infernet/source/apps/cli)"` gives `"0.1.113"`; no such token gives None.
+fn semver_token(s: &str) -> Option<&str> {
+    s.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
+        .map(|t| t.strip_prefix('v').unwrap_or(t))
+        .find(|t| {
+            let core = t.split(['-', '+']).next().unwrap_or("");
+            let parts: Vec<&str> = core.split('.').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        })
 }
 
 /// `version` from an npm registry `/latest` document. Called from blocking threads.
@@ -7849,6 +7870,24 @@ pub(crate) fn which_on_path(bin: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod infernet_tests {
     use super::*;
+
+    #[test]
+    fn semver_token_ignores_a_source_checkout_path() {
+        assert_eq!(
+            semver_token("0.1.113  (/mnt/vdb/infernet/source/apps/cli)"),
+            Some("0.1.113")
+        );
+        assert_eq!(semver_token("0.1.113"), Some("0.1.113"));
+        assert_eq!(semver_token("v0.1.113"), Some("0.1.113"));
+        assert_eq!(semver_token("infernet 0.2.0-beta.1 (x)"), Some("0.2.0-beta.1"));
+        assert_eq!(semver_token("installed"), None);
+        assert_eq!(semver_token(""), None);
+        // Equal versions compare equal once the path is gone: no update loop.
+        assert_eq!(
+            semver_token("0.1.113  (/mnt/vdb/infernet/source/apps/cli)"),
+            semver_token("0.1.113")
+        );
+    }
 
     #[test]
     fn house_models_lines_show_models_and_opt_outs() {
