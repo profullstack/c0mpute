@@ -155,6 +155,8 @@ pub fn built_site(name: &str, blob: &[u8]) -> BuiltSite {
             size: blob.len() as u64,
             content_type: "application/octet-stream".to_string(),
             chunks: hashes,
+            sha256: None,
+            sha256_mid: None,
         },
     );
     BuiltSite {

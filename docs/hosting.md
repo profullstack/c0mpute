@@ -490,8 +490,27 @@ The owner sees how many replicas refused and why, never which: `refused` and
 `refused_by` on `GET /hosting/v1/sites`, a `refused:` line from `hosting publish`,
 and the same on a chat push ([chat-push-hosting.md](chat-push-hosting.md)).
 
-Not covered: striped sites (over 1 GiB), which a host holds in groups and cannot put
-back into files; sites this machine's own publisher key owns or pays for (the key it
+**Striped sites** (over 1 GiB) are held a group of chunks at a time, so a host cannot
+put most files back together. `hosting publish` states each file's SHA-256 in the
+manifest, with the SHA-256 state after every 1 MiB chunk (`sha256`, `sha256_mid`).
+Every hosting node checks each chunk it takes against that chain, policy or not, and a
+node with a policy asks its labelers about the stated hashes of the files it holds
+chunks of. A chain that does not match the chunks is a manifest that lies about its
+files: the node that finds it refuses the site (`c0mpute:manifest` /
+`sha256-mismatch`, naming the chunk), and a node with a policy that holds other groups
+of it checks that one chunk itself and refuses too. Striped manifests published before
+this, and files over 64 GiB, state nothing and are judged only where a host holds a
+file whole.
+
+**Refusals are kept** in `refusals.json` beside the catalog, so a restarted node does not
+fetch a refused site again to refuse it again.
+
+**Pay.** A holder that refuses a site forfeits what it earned for that site in the
+settlement window the refusal falls in: settlement owes it nothing for any window its
+refusal overlaps (`forfeited: true` on `GET /hosting/v1/dues`). Windows already
+settled are not clawed back.
+
+Not covered: sites this machine's own publisher key owns or pays for (the key it
 challenges with, so not with `challenge = "off"`); `warn`, which is a gateway action
 only. One operator's policy binds only that operator's node: the
 site lives on the others.

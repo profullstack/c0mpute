@@ -17,6 +17,7 @@ use c0mpute_net::{ChunkSource, Libp2pNetwork, NetworkConfig};
 use c0mpute_proto::Hash;
 use c0mpute_store::ChunkStore;
 use libp2p::multiaddr::Protocol;
+use sha2::Digest as _;
 use tempfile::tempdir;
 
 /// The node's chunk server, with the publisher's seed fallback (as the
@@ -184,6 +185,15 @@ async fn a_large_site_stripes_serves_ranges_and_heals() {
     )
     .unwrap();
     assert!(stripe::is_striped(scanned.manifest.total_bytes()));
+    // A striped site states each file's SHA-256, chunk by chunk (DIP-0036),
+    // so the hosts that hold pieces of it can check it; every host in this
+    // test checks the groups it takes against it and must find it true.
+    let index = &scanned.manifest.files["index.html"];
+    let declared = index.declared().expect("index.html states its SHA-256");
+    let want: [u8; 32] = sha2::Sha256::digest(b"<video src=movie.mp4 controls></video>").into();
+    assert_eq!(declared.sha256, want);
+    let movie = &scanned.manifest.files["movie.mp4"];
+    assert!(movie.chunks.len() > 1 && movie.declared().is_some(), "the movie states its chain");
     let stored = scanned.manifest.stored();
     assert!(
         !stored.parts.is_empty(),

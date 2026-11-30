@@ -108,7 +108,19 @@ pub struct ReplicaMap {
     /// last said so. Kept only for peers in [`Self::peers`], and goes when
     /// the peer does.
     pub refusals: HashMap<String, (Instant, HashMap<String, Refusal>)>,
+    /// When each (site id, peer) was first and last heard refusing the
+    /// then-current version of the site, unix seconds. Kept for
+    /// [`REFUSAL_LOG_SECS`] after the peer stops, whether or not it is still
+    /// around: settlement forfeits what a refuser earned in any window its
+    /// refusal falls in ([`super::settle::dues`]).
+    pub refused_at: HashMap<(String, String), (u64, u64)>,
 }
+
+/// How long a refusal counts against a holder's pay after it was last heard:
+/// longer than any settlement window a payer catches up on.
+pub const REFUSAL_LOG_SECS: u64 = 35 * 24 * 60 * 60;
+/// Most (site, peer) refusals remembered for settlement.
+const MAX_REFUSAL_LOG: usize = 100_000;
 
 /// How many replicas refused a site, per labeler and label value. Which
 /// workers refused is not part of it (DIP-0036: they are not named).
@@ -133,6 +145,16 @@ impl ReplicaMap {
             .filter(|r| r.sane())
             .map(|r| (r.site_id.clone(), r))
             .collect();
+        let at = crate::payments::now_secs();
+        for r in sites.values() {
+            if self.records.get(&r.site_id).is_some_and(|rec| rec.manifest == r.manifest) {
+                let e = self
+                    .refused_at
+                    .entry((r.site_id.clone(), peer.to_string()))
+                    .or_insert((at, at));
+                e.1 = e.1.max(at);
+            }
+        }
         if sites.is_empty() {
             self.refusals.remove(peer);
         } else {
@@ -566,6 +588,14 @@ impl ReplicaMap {
         let peers = &self.peers;
         self.refusals
             .retain(|p, (t, _)| now.duration_since(*t) <= ttl && peers.contains_key(p));
+        let cutoff = crate::payments::now_secs().saturating_sub(REFUSAL_LOG_SECS);
+        self.refused_at.retain(|_, (_, last)| *last >= cutoff);
+        if self.refused_at.len() > MAX_REFUSAL_LOG {
+            let mut lasts: Vec<u64> = self.refused_at.values().map(|(_, l)| *l).collect();
+            lasts.sort_unstable();
+            let floor = lasts[lasts.len() - MAX_REFUSAL_LOG];
+            self.refused_at.retain(|_, (_, l)| *l >= floor);
+        }
     }
 
     /// Live hosting peers that can take a new copy, sorted.
@@ -1033,6 +1063,7 @@ mod tests {
             manifest: manifest.to_string(),
             labeler: "did:web:labeler.test".into(),
             val: val.to_string(),
+            chunk: None,
         };
         // Whoever ranks first for this site refuses it under its own policy.
         let first = chosen(&site, &peers, 1)[0].clone();
@@ -1098,6 +1129,45 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_of_the_current_version_is_logged_for_settlement_and_outlives_the_peer() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let r = rec(&kp, 1);
+        let site = r.site_id.clone();
+        let mut m = ReplicaMap::default();
+        m.apply_record(r.clone());
+        let now = Instant::now();
+        m.apply_holding_meta("h0", HashMap::new(), now, true, None, None);
+        let refusal = |manifest: &str| Refusal {
+            site_id: site.clone(),
+            manifest: manifest.to_string(),
+            labeler: "did:web:labeler.test".into(),
+            val: "phishing".into(),
+            chunk: None,
+        };
+        let key = (site.clone(), "h0".to_string());
+        // Not a host, or another version: nothing to forfeit.
+        m.apply_refusals("stranger", vec![refusal(&r.manifest)], now);
+        m.apply_refusals("h0", vec![refusal(&Hash::of(b"older").to_hex())], now);
+        assert!(m.refused_at.is_empty());
+        let before = crate::payments::now_secs();
+        m.apply_refusals("h0", vec![refusal(&r.manifest)], now);
+        let (first, last) = m.refused_at[&key];
+        assert!(first >= before && last >= first);
+        // Repeated: the first sighting stays, the last moves on.
+        m.apply_refusals("h0", vec![refusal(&r.manifest)], now);
+        assert_eq!(m.refused_at[&key].0, first);
+        // Lifted, and the peer gone: the log stays for settlement.
+        m.apply_refusals("h0", Vec::new(), now);
+        m.prune(now + Duration::from_secs(1_000), Duration::from_secs(10));
+        assert!(m.peers.is_empty() && m.refusals.is_empty());
+        assert_eq!(m.refused_at[&key].0, first);
+        // Only once it is older than any window still to settle.
+        m.refused_at.insert(key.clone(), (1, 2));
+        m.prune(now, Duration::from_secs(10));
+        assert!(m.refused_at.is_empty());
+    }
+
+    #[test]
     fn a_node_never_takes_a_site_its_own_policy_refuses() {
         let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
         let r = rec(&kp, 1);
@@ -1115,6 +1185,7 @@ mod tests {
                 manifest: r.manifest.clone(),
                 labeler: "did:web:labeler.test".into(),
                 val: "malware".into(),
+                chunk: None,
             }],
             now,
         );

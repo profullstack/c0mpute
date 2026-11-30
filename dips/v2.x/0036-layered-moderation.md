@@ -5,10 +5,10 @@ status: Accepted
 authors:
   - anthony@profullstack.com
 created: 2026-11-22
-updated: 2026-11-25
+updated: 2026-11-30
 discussion:
   - https://github.com/profullstack/c0mpute/pull/437
-implementation: steps 1-4. Labels + gateway gate = c0mpute-core/src/moderation.rs; cloud-node push check = apps/web/src/lib/chat/moderation.ts; worker replicas + policy_refusal = c0mpute-core/src/hosting/policy.rs. Step 5 (space authority) is not started.
+implementation: steps 1-4. Labels + gateway gate = c0mpute-core/src/moderation.rs; cloud-node push check = apps/web/src/lib/chat/moderation.ts; worker replicas + policy_refusal = c0mpute-core/src/hosting/policy.rs (striped sites: hosting/sha_chain.rs; forfeiture: hosting/settle.rs). Step 5 (space authority) is not started.
 supersedes:
 superseded-by:
 ---
@@ -163,7 +163,34 @@ policy to the gateway.
   file's SHA-256 (`sha256:<hex>`). The worker puts each file of a site
   back together from its local chunks, hashes it, and asks its labelers
   about the hashes (`/query`, in batches; with a scan token small web
-  files go to `/scan` first). It trusts no SHA-256 a publisher states.
+  files go to `/scan` first). For a site it holds whole it trusts no
+  SHA-256 a publisher states.
+- **Striped sites** (over 1 GiB). A worker holds groups of chunks, not
+  whole files, so it cannot hash most files. The publisher therefore
+  states, for each file of a striped site, its SHA-256 and the SHA-256
+  state after every 1 MiB chunk but the last (`sha256`, hex, and
+  `sha256_mid`, base64 of 32 bytes per state, in the file's manifest
+  entry; the manifest is pinned by the owner-signed record, so the
+  statement is the owner's). SHA-256 reads 64-byte blocks and a chunk is
+  a multiple of 64 bytes, so each chunk takes the state before it to the
+  state after it, and the last chunk, padded, to the hash. Every hosting
+  worker checks each chunk it takes against that chain, whatever its
+  policy; a worker with a policy asks its labelers about the stated hash
+  of every file it holds a chunk of. If every link holds, the stated hash
+  is the file's hash. A false one breaks at least one link, and the
+  worker holding that chunk finds it: it refuses the site with
+  `labeler = "c0mpute:manifest"`, `val = "sha256-mismatch"` and the
+  chunk named in the refusal (`"chunk": "<blake3>"`). A worker with a
+  policy that holds other groups of that version checks the claim itself
+  by fetching that one chunk and, if it stands, refuses too; a claim is
+  never taken on the peer's word. A mismatch refusal is never lifted.
+  Backward compatible: older nodes ignore the new manifest fields and the
+  `chunk` field, sites up to 1 GiB keep the manifest older nodes write,
+  and a striped manifest without stated hashes (published before them,
+  or a file over 64 GiB, whose states would not fit its manifest part) is
+  judged only on the files a worker holds whole.
+- **Persisted.** A worker keeps its refusals on disk, so after a restart
+  it does not fetch a refused site again only to refuse it again.
 - **When.** Hosted sites are pulled by the worker, so there is no `PUT`
   to answer `451`: a new copy is judged after its chunks arrive and
   before it is held or announced, and a refused one is deleted. Held
@@ -193,16 +220,18 @@ policy to the gateway.
   expire, the worker stops announcing it and is a candidate again.
 - **Fail open.** Labelers that do not answer never stop a copy; a
   refusal already made stands while its label is unexpired.
+- **Forfeiting accrued payout.** Every node logs when it first and last
+  heard each (site, holder) refuse the site's current version. Settlement
+  pays a holder nothing for a window its refusal overlaps, so passes it
+  earned earlier in that window are forfeited (`forfeited: true` on
+  `GET /hosting/v1/dues`). Windows already settled are not clawed back.
 
 Left for later:
 
-- *Striped sites* (over 1 GiB). A worker holds groups of chunks, not
-  whole files, so it cannot hash them. Labels on a `blake3:` subject
-  (site root or chunk) would let a worker act without reassembly; v1
-  labelers issue `sha256:` only.
-- *Forfeiting accrued payout.* A refusing worker stops being challenged
-  and so stops earning, but passes it earned earlier in the settlement
-  window are still paid.
+- *Striped files without stated hashes* (manifests from before them, and
+  files over 64 GiB) are judged only where a worker holds them whole.
+  Labels on a `blake3:` subject would cover them; v1 labelers issue
+  `sha256:` only.
 - *The storage role's object `PUT`* (DIP-0015 shards) is not gated.
 
 ### The canonical gateway and the shared cloud node
@@ -333,7 +362,8 @@ they get the choice.
    matters most and should come first after 1-2.
 4. **Worker `[moderation]` config** in the reference client. The
    default stays empty, so nothing changes for anyone who doesn't opt
-   in. *Implemented for hosted sites up to 1 GiB (#444): see "Worker
+   in. *Implemented for hosted sites (#444), striped ones through stated
+   SHA-256 chains, with accrued payout forfeited: see "Worker
    enforcement as built" for what it does and what it leaves out.*
 5. **Space authority:** roles record, report endpoint and queue, first
    in tsbb (`bbs.<name>`) and pit-social (`social.<name>`).

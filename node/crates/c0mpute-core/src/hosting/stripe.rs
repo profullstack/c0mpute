@@ -360,6 +360,8 @@ mod tests {
                 size: chunks as u64 * FILE_CHUNK_BYTES as u64 - 10,
                 content_type: "video/mp4".into(),
                 chunks: hashes,
+                sha256: None,
+                sha256_mid: None,
             },
         );
         SiteManifest {

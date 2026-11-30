@@ -27,19 +27,33 @@
 //! many replicas refused, and under which labeler and value, never which
 //! peers ([`Hosting::refusals`]).
 //!
-//! Not covered: striped sites (over [`super::site::STRIPE_ABOVE`]), which a
-//! worker holds in groups and so cannot put back into files; sites this
-//! node's own key owns or pays for.
+//! Striped sites (over [`super::site::STRIPE_ABOVE`]) are held a group of
+//! chunks at a time, so a worker cannot put most files back together. Their
+//! publisher states each file's SHA-256 with the hash state after every
+//! chunk ([`super::sha_chain`]); every hosting node checks the chunks it
+//! holds against that chain ([`Hosting::striped_check`]), and a node with a
+//! policy asks its labelers about the stated hashes. A chain that breaks is
+//! a manifest that lies about its files: the node that finds it refuses the
+//! site ([`MISMATCH_VAL`]) and names the chunk, and a node with a policy
+//! that hears the claim checks that one chunk itself and refuses too
+//! ([`Hosting::policy_hear`]). A striped manifest from before the stated
+//! hashes is judged on the files a node holds whole, as far as it goes.
+//!
+//! Refusals are kept on disk (`refusals.json` beside the catalog), so a
+//! restarted node does not fetch a refused site again to refuse it again.
+//!
+//! Not covered: sites this node's own key owns or pays for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use c0mpute_proto::Hash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::replicas::RefusalTally;
 use super::site::{FileEntry, Manifest, SiteRecord};
@@ -57,6 +71,15 @@ const MAX_REFUSED: usize = 10_000;
 const SCANS_PER_SITE: usize = 64;
 /// Held sites checked per round.
 const CHECKS_PER_ROUND: usize = 16;
+/// The "labeler" of a refusal this node makes because a striped site's
+/// stated SHA-256 does not match its chunks (no labeler is involved).
+pub const MISMATCH_LABELER: &str = "c0mpute:manifest";
+/// The value of such a refusal.
+pub const MISMATCH_VAL: &str = "sha256-mismatch";
+/// Mismatch claims from peers remembered as checked, as (manifest, chunk).
+const MAX_CLAIMS: usize = 4096;
+/// Mismatch claims checked at once (each fetches one chunk).
+const CLAIMS_AT_ONCE: usize = 4;
 
 /// "I will not hold this version of this site: `labeler` labelled a file of
 /// it `val`, and my policy refuses that." Gossiped by the refusing node
@@ -70,6 +93,12 @@ pub struct Refusal {
     pub labeler: String,
     /// The label value.
     pub val: String,
+    /// For a [`MISMATCH_VAL`] refusal, the chunk (blake3, hex) at which the
+    /// publisher's stated SHA-256 chain breaks: anyone can check the claim
+    /// by fetching that one chunk. Absent otherwise (and older nodes never
+    /// send or read it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk: Option<String>,
 }
 
 impl Refusal {
@@ -82,6 +111,7 @@ impl Refusal {
             && Hash::from_hex(&self.manifest).is_ok()
             && printable(&self.labeler, 128)
             && printable(&self.val, 64)
+            && self.chunk.as_deref().is_none_or(|c| Hash::from_hex(c).is_ok())
     }
 }
 
@@ -121,14 +151,106 @@ struct Checked {
     at: Instant,
 }
 
+/// What a striped site's groups held here have shown so far.
+struct Striped {
+    manifest: String,
+    /// Groups whose chunks were checked against the stated hashes.
+    groups: BTreeSet<u32>,
+    /// SHA-256 to ask the labelers about: the stated ones of files with a
+    /// chunk here, and the real ones of files held whole that state none.
+    digests: BTreeSet<[u8; 32]>,
+    /// When the labelers were last asked about them.
+    asked: Option<Instant>,
+}
+
 /// What this node refuses, and what it has checked.
 #[derive(Default)]
 pub(super) struct State {
     refused: HashMap<String, Refused>,
     checked: HashMap<String, Checked>,
+    striped: HashMap<String, Striped>,
+    /// Mismatch claims from peers already checked (or being checked).
+    claims: HashSet<(String, String)>,
+    claims_running: usize,
     /// A non-empty refusal list is out on the gossip (so an empty one must
     /// follow once it is lifted).
     announced: bool,
+}
+
+/// One refusal as kept on disk.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    refusal: Refusal,
+    /// [`Refused::flagged`], hex.
+    #[serde(default)]
+    flagged: Vec<String>,
+}
+
+impl State {
+    /// The refusals saved at `path` before a restart. Without a policy
+    /// (`policy` false) only [`MISMATCH_VAL`] ones are kept: nothing would
+    /// ask about the labels behind the others, so they would never lift.
+    pub(super) fn load(path: Option<&Path>, policy: bool) -> Self {
+        let mut st = State::default();
+        let Some(path) = path else {
+            return st;
+        };
+        let saved: Vec<Saved> = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let now = Instant::now();
+        for s in saved.into_iter().take(MAX_REFUSED) {
+            if !s.refusal.sane() || (!policy && s.refusal.val != MISMATCH_VAL) {
+                continue;
+            }
+            let flagged: Vec<[u8; 32]> = s
+                .flagged
+                .iter()
+                .filter_map(|h| hex::decode(h).ok()?.try_into().ok())
+                .collect();
+            st.refused.insert(
+                s.refusal.site_id.clone(),
+                Refused {
+                    refusal: s.refusal,
+                    flagged,
+                    since: now,
+                    checked: now,
+                },
+            );
+        }
+        st
+    }
+
+    fn saved(&self) -> Vec<Saved> {
+        let mut v: Vec<(&Instant, Saved)> = self
+            .refused
+            .values()
+            .map(|r| {
+                (
+                    &r.since,
+                    Saved {
+                        refusal: r.refusal.clone(),
+                        flagged: r.flagged.iter().map(hex::encode).collect(),
+                    },
+                )
+            })
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(a.0));
+        v.into_iter().map(|(_, s)| s).collect()
+    }
+}
+
+/// Where a node keeps its refusals: beside its catalog.
+pub(super) fn refusals_path(catalog: &Path) -> PathBuf {
+    catalog.with_file_name("refusals.json")
+}
+
+/// What one pass over a striped site's new groups found.
+struct Scan {
+    digests: Vec<[u8; 32]>,
+    /// The first chunk that breaks its file's stated chain.
+    lie: Option<String>,
 }
 
 /// A site's files, hashed.
@@ -170,7 +292,7 @@ impl Hosting {
 
     /// The policy that applies to a copy of `rec` on this node, if any.
     fn policy_gate(&self, rec: &SiteRecord) -> Option<Arc<Gate>> {
-        if stripe::is_striped(rec.size) || self.policy_exempt(rec) {
+        if self.policy_exempt(rec) {
             return None;
         }
         self.policy()
@@ -283,7 +405,7 @@ impl Hosting {
         };
         match verdict(&gate, &hashed.digests, &hashed.scans).await {
             Some((hit, flagged)) => {
-                self.policy_refuse(rec, &hit, flagged).await;
+                self.policy_refuse(rec, &hit.labeler, &hit.val, flagged, None).await;
                 Err(PolicyRefused {
                     labeler: hit.labeler,
                     val: hit.val,
@@ -312,7 +434,7 @@ impl Hosting {
     /// network, delete the chunks. A copy that was held and announced keeps
     /// its chunks for one holder TTL, as a released surplus copy does, so a
     /// challenger that still lists this node is answered meanwhile.
-    async fn policy_refuse(&self, rec: &SiteRecord, hit: &Hit, flagged: Vec<[u8; 32]>) {
+    async fn policy_refuse(&self, rec: &SiteRecord, labeler: &str, val: &str, flagged: Vec<[u8; 32]>, chunk: Option<String>) {
         let held = {
             let mut cat = self.0.catalog.write().await;
             cat.stripes.remove(&rec.site_id);
@@ -321,6 +443,7 @@ impl Hosting {
         {
             let mut st = self.0.policy.lock().expect("policy");
             st.checked.remove(&rec.site_id);
+            st.striped.remove(&rec.site_id);
             if st.refused.len() >= MAX_REFUSED && !st.refused.contains_key(&rec.site_id) {
                 let oldest = st.refused.iter().min_by_key(|(_, r)| r.since).map(|(k, _)| k.clone());
                 if let Some(k) = oldest {
@@ -334,8 +457,9 @@ impl Hosting {
                     refusal: Refusal {
                         site_id: rec.site_id.clone(),
                         manifest: rec.manifest.clone(),
-                        labeler: hit.labeler.clone(),
-                        val: hit.val.clone(),
+                        labeler: labeler.to_string(),
+                        val: val.to_string(),
+                        chunk,
                     },
                     flagged,
                     since: now,
@@ -346,11 +470,12 @@ impl Hosting {
         info!(
             site = %rec.site_id,
             name = %rec.name,
-            labeler = %hit.labeler,
-            label = %hit.val,
+            %labeler,
+            label = %val,
             held = held.is_some(),
             "hosting: refusing a copy under this node's content policy (DIP-0036)"
         );
+        self.save_refusals();
         if held.is_some() {
             self.save_catalog().await;
         }
@@ -374,6 +499,25 @@ impl Hosting {
                 });
             }
             None => self.collect_garbage(rec, None).await,
+        }
+    }
+
+    /// Keep the refusals on disk (beside the catalog), so a restart does not
+    /// fetch a refused site again only to refuse it again.
+    fn save_refusals(&self) {
+        let Some(path) = self.0.catalog_path.as_deref().map(refusals_path) else {
+            return;
+        };
+        let saved = self.0.policy.lock().expect("policy").saved();
+        let Ok(bytes) = serde_json::to_vec(&saved) else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
         }
     }
 
@@ -401,10 +545,14 @@ impl Hosting {
     }
 
     pub(super) fn spawn_policy(&self) {
-        if self.policy().is_none() {
+        // Every hosting node checks the stated hashes of the striped sites
+        // it holds; only one with a policy asks labelers.
+        if !self.0.hosts {
             return;
         }
-        info!("hosting: this node refuses copies of sites its [moderation] labelers flag (DIP-0036)");
+        if self.policy().is_some() {
+            info!("hosting: this node refuses copies of sites its [moderation] labelers flag (DIP-0036)");
+        }
         let h = self.clone();
         tokio::spawn(async move {
             loop {
@@ -417,18 +565,63 @@ impl Hosting {
         });
     }
 
-    /// One pass: lift refusals whose labels are gone, then check held sites
-    /// that are due (never checked, or last checked `recheck_secs` ago).
+    /// One pass: lift refusals whose labels are gone, check the groups of
+    /// striped sites that are new here, then check held whole sites that
+    /// are due (never checked, or last checked `recheck_secs` ago).
     pub async fn policy_round(&self) {
-        let Some(gate) = self.policy() else {
+        if !self.0.hosts {
             return;
+        }
+        let gate = self.policy();
+        if let Some(gate) = &gate {
+            self.policy_lift(gate).await;
+        }
+        let striped: Vec<SiteRecord> = {
+            let cat = self.0.catalog.read().await;
+            cat.sites
+                .values()
+                .filter(|r| cat.stripes.contains_key(&r.site_id))
+                .cloned()
+                .collect()
         };
+        {
+            let ids: HashSet<&String> = striped.iter().map(|r| &r.site_id).collect();
+            self.0
+                .policy
+                .lock()
+                .expect("policy")
+                .striped
+                .retain(|s, _| ids.contains(s));
+        }
+        // A site still being copied is checked once the copy is done
+        // ([`Self::policy_after_groups`]).
+        let busy: HashSet<String> = self.0.replicating.read().await.clone();
+        let mut checks = 0;
+        for rec in striped {
+            if checks >= CHECKS_PER_ROUND || self.is_stopped() {
+                break;
+            }
+            if busy.contains(&rec.site_id) {
+                continue;
+            }
+            if self.striped_check(&rec, gate.as_ref()).await {
+                checks += 1;
+            }
+        }
+        if let Some(gate) = gate {
+            self.policy_whole_round(&gate).await;
+        }
+    }
+
+    /// Lift the refusals whose labels are gone. A [`MISMATCH_VAL`] refusal
+    /// is never lifted: a version's chunks and stated hashes do not change.
+    async fn policy_lift(&self, gate: &Arc<Gate>) {
         let every = gate.recheck();
         let due: Vec<(String, Vec<[u8; 32]>)> = {
             let st = self.0.policy.lock().expect("policy");
             st.refused
                 .iter()
-                .filter(|(_, r)| r.checked.elapsed() >= every)
+                .filter(|(_, r)| r.refusal.val != MISMATCH_VAL && r.checked.elapsed() >= every)
                 .map(|(s, r)| (s.clone(), r.flagged.clone()))
                 .collect()
         };
@@ -450,8 +643,14 @@ impl Hosting {
             }
         }
         if lifted {
+            self.save_refusals();
             self.announce_refusals().await;
         }
+    }
+
+    /// Check held whole copies that are due.
+    async fn policy_whole_round(&self, gate: &Arc<Gate>) {
+        let every = gate.recheck();
         let held: Vec<SiteRecord> = {
             let cat = self.0.catalog.read().await;
             cat.sites
@@ -507,10 +706,246 @@ impl Hosting {
             };
             checks += 1;
             match verdict(&gate, &digests, &scans).await {
-                Some((hit, flagged)) => self.policy_refuse(&rec, &hit, flagged).await,
+                Some((hit, flagged)) => self.policy_refuse(&rec, &hit.labeler, &hit.val, flagged, None).await,
                 None => self.policy_note_checked(&rec, digests),
             }
         }
+    }
+
+    /// Check a striped site's groups right after this node took some.
+    pub(super) async fn policy_after_groups(&self, rec: &SiteRecord) {
+        if self.0.hosts {
+            self.striped_check(rec, self.policy().as_ref()).await;
+        }
+    }
+
+    /// Check the groups of a striped site held here that are new since the
+    /// last check: every chunk in them against the SHA-256 chain its file
+    /// states ([`sha_chain`](super::sha_chain)). With a policy, also ask the
+    /// labelers about the stated hashes of every file with a chunk here
+    /// (again every `recheck_secs`). A broken chain, or a label this policy
+    /// refuses, and the site is refused. True when it did any work.
+    async fn striped_check(&self, rec: &SiteRecord, gate: Option<&Arc<Gate>>) -> bool {
+        if self.policy_exempt(rec) {
+            return false;
+        }
+        let groups = {
+            let cat = self.0.catalog.read().await;
+            match (cat.sites.get(&rec.site_id), cat.stripes.get(&rec.site_id)) {
+                (Some(r), Some(gs)) if r.manifest == rec.manifest => gs.clone(),
+                _ => return false,
+            }
+        };
+        let (done, mut digests, asked) = {
+            let st = self.0.policy.lock().expect("policy");
+            st.striped
+                .get(&rec.site_id)
+                .filter(|s| s.manifest == rec.manifest && s.groups.is_subset(&groups))
+                .map(|s| (s.groups.clone(), s.digests.clone(), s.asked))
+                .unwrap_or_default()
+        };
+        let fresh: BTreeSet<u32> = groups.difference(&done).copied().collect();
+        let ask_due = gate.is_some_and(|g| asked.is_none_or(|a| a.elapsed() >= g.recheck()));
+        if fresh.is_empty() && !ask_due {
+            return false;
+        }
+        if !fresh.is_empty() {
+            match self.striped_scan(rec, &groups, &fresh, gate.is_some()).await {
+                Ok(Scan { lie: Some(chunk), .. }) => {
+                    warn!(
+                        site = %rec.site_id,
+                        name = %rec.name,
+                        %chunk,
+                        "hosting: a striped site's stated SHA-256 does not match its chunks; refusing it (DIP-0036)"
+                    );
+                    self.policy_refuse(rec, MISMATCH_LABELER, MISMATCH_VAL, Vec::new(), Some(chunk))
+                        .await;
+                    return true;
+                }
+                Ok(scan) => digests.extend(scan.digests),
+                // Fails open, as a whole copy does: these groups are not
+                // read again, the labelers are asked about what is known.
+                Err(e) => debug!(site = %rec.site_id, err = %e, "hosting: could not check a striped site's groups"),
+            }
+        }
+        let mut hit = None;
+        let mut asked_now = asked;
+        if let Some(gate) = gate {
+            let list: Vec<[u8; 32]> = digests.iter().copied().collect();
+            hit = verdict(gate, &list, &[]).await;
+            asked_now = Some(Instant::now());
+        }
+        self.0.policy.lock().expect("policy").striped.insert(
+            rec.site_id.clone(),
+            Striped {
+                manifest: rec.manifest.clone(),
+                groups,
+                digests,
+                asked: asked_now,
+            },
+        );
+        if let Some((hit, flagged)) = hit {
+            self.policy_refuse(rec, &hit.labeler, &hit.val, flagged, None).await;
+        }
+        true
+    }
+
+    /// Read the chunks of the `fresh` groups (of the `held` ones) of a
+    /// striped site and check each against its file's stated chain. With
+    /// `labels` (a policy), also hash the files that state nothing and are
+    /// held whole, for the labelers.
+    async fn striped_scan(&self, rec: &SiteRecord, held: &BTreeSet<u32>, fresh: &BTreeSet<u32>, labels: bool) -> Result<Scan> {
+        let m = self.manifest(rec).await?;
+        let files = self.policy_files(rec, &m).await?;
+        let n = stripe::group_count(rec.size);
+        let mut out = Scan {
+            digests: Vec::new(),
+            lie: None,
+        };
+        for (path, f) in files {
+            let mut hashes = Vec::with_capacity(f.chunks.len());
+            for c in &f.chunks {
+                hashes.push(Hash::from_hex(c).with_context(|| format!("chunk hash of {path}"))?);
+            }
+            let gs: Vec<u32> = hashes.iter().map(|h| stripe::group_of_hash(h, n)).collect();
+            if !gs.iter().any(|g| held.contains(g)) {
+                continue;
+            }
+            let new_here = gs.iter().any(|g| fresh.contains(g));
+            match f.declared() {
+                Some(d) => {
+                    if new_here {
+                        for (i, h) in hashes.iter().enumerate() {
+                            if !fresh.contains(&gs[i]) {
+                                continue;
+                            }
+                            let bytes = self.0.store.get(h).await.with_context(|| format!("chunk of {path}"))?;
+                            if !d.check(i, &bytes, f.size) {
+                                out.lie = Some(h.to_hex());
+                                return Ok(out);
+                            }
+                        }
+                    }
+                    out.digests.push(d.sha256);
+                }
+                // No stated hash (a manifest from before them): only a file
+                // whose every chunk is here can be judged.
+                None if labels && new_here && gs.iter().all(|g| held.contains(g)) => {
+                    let mut hasher = Sha256::new();
+                    for h in &hashes {
+                        hasher.update(self.0.store.get(h).await.with_context(|| format!("chunk of {path}"))?);
+                    }
+                    out.digests.push(hasher.finalize().into());
+                }
+                None => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Refusals a peer gossiped. A [`MISMATCH_VAL`] one names the chunk at
+    /// which a striped site's stated SHA-256 breaks: a node with a policy
+    /// that holds groups of that version checks the claim itself (one
+    /// chunk) and, if it stands, refuses too. Never taken on the peer's
+    /// word.
+    pub(super) async fn policy_hear(&self, refusals: &[Refusal]) {
+        if self.policy().is_none() {
+            return;
+        }
+        for r in refusals {
+            let Some(chunk) = r.chunk.as_deref().and_then(|c| Hash::from_hex(c).ok()) else {
+                continue;
+            };
+            if r.labeler != MISMATCH_LABELER || r.val != MISMATCH_VAL || !r.sane() {
+                continue;
+            }
+            let rec = {
+                let cat = self.0.catalog.read().await;
+                match cat.sites.get(&r.site_id) {
+                    Some(rec) if rec.manifest == r.manifest && cat.stripes.contains_key(&r.site_id) => rec.clone(),
+                    _ => continue,
+                }
+            };
+            if self.policy_exempt(&rec) || self.policy_refuses(&rec) {
+                continue;
+            }
+            let key = (rec.manifest.clone(), chunk.to_hex());
+            {
+                let mut st = self.0.policy.lock().expect("policy");
+                if st.claims_running >= CLAIMS_AT_ONCE {
+                    // Heard again with the next announcement.
+                    return;
+                }
+                if st.claims.len() >= MAX_CLAIMS {
+                    st.claims.clear();
+                }
+                if !st.claims.insert(key.clone()) {
+                    continue;
+                }
+                st.claims_running += 1;
+            }
+            let h = self.clone();
+            tokio::spawn(async move {
+                let found = h.check_claim(&rec, &chunk).await;
+                {
+                    let mut st = h.0.policy.lock().expect("policy");
+                    st.claims_running = st.claims_running.saturating_sub(1);
+                    if found.is_err() {
+                        // Could not fetch the chunk: try again when the
+                        // claim is repeated.
+                        st.claims.remove(&key);
+                    }
+                }
+                match found {
+                    Ok(true) => {
+                        warn!(
+                            site = %rec.site_id,
+                            name = %rec.name,
+                            chunk = %key.1,
+                            "hosting: checked a peer's claim that a striped site's stated SHA-256 is false: it is; refusing it (DIP-0036)"
+                        );
+                        h.policy_refuse(&rec, MISMATCH_LABELER, MISMATCH_VAL, Vec::new(), Some(key.1.clone()))
+                            .await;
+                    }
+                    Ok(false) => debug!(site = %rec.site_id, chunk = %key.1, "hosting: a peer's mismatch claim does not hold"),
+                    Err(e) => debug!(site = %rec.site_id, err = %e, "hosting: could not check a peer's mismatch claim"),
+                }
+            });
+        }
+    }
+
+    /// Whether `chunk` breaks the stated chain of a file of `rec` that uses
+    /// it.
+    async fn check_claim(&self, rec: &SiteRecord, chunk: &Hash) -> Result<bool> {
+        let hex = chunk.to_hex();
+        let m = self.manifest(rec).await?;
+        let files = self.policy_files(rec, &m).await?;
+        let mut uses = Vec::new();
+        for (_, f) in files {
+            let at: Vec<usize> = f
+                .chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c == hex)
+                .map(|(i, _)| i)
+                .collect();
+            if at.is_empty() {
+                continue;
+            }
+            if let Some(d) = f.declared() {
+                uses.extend(at.into_iter().map(|i| (d.clone(), i, f.size)));
+            }
+        }
+        if uses.is_empty() {
+            return Ok(false);
+        }
+        let g = stripe::group_of_hash(chunk, stripe::group_count(rec.size));
+        let sources = self.0.map.read().await.group_sources(&rec.site_id, g);
+        let bytes = self.fetch_chunk(chunk, &sources).await?;
+        if Hash::of(&bytes) != *chunk {
+            bail!("chunk {hex} came back with other bytes");
+        }
+        Ok(uses.iter().any(|(d, i, size)| !d.check(*i, &bytes, *size)))
     }
 }
 
@@ -525,6 +960,7 @@ mod tests {
             manifest: Hash::of(b"m").to_hex(),
             labeler: "did:web:threatcrush.com".into(),
             val: "phishing".into(),
+            chunk: None,
         };
         assert!(good.sane());
         let bad = |f: &dyn Fn(&mut Refusal)| {
@@ -539,6 +975,9 @@ mod tests {
         assert!(!bad(&|r| r.labeler = "did web".into()));
         assert!(!bad(&|r| r.val = "x\ny".into()));
         assert!(!bad(&|r| r.val = "v".repeat(65)));
+        // A mismatch refusal names a chunk, which must be a hash.
+        assert!(!bad(&|r| r.chunk = Some("nothex".into())));
+        assert!(bad(&|r| r.chunk = Some(Hash::of(b"c").to_hex())));
 
         // What `replicate` returns is told apart from a failed copy.
         let e: anyhow::Error = PolicyRefused {
@@ -558,6 +997,7 @@ mod tests {
             manifest: Hash::of(b"m").to_hex(),
             labeler: format!("did:web:{}", "l".repeat(120)),
             val: "v".repeat(64),
+            chunk: None,
         };
         assert!(r.sane());
         let msg = HostingMsg::PolicyRefusal {
@@ -578,5 +1018,90 @@ mod tests {
         // (the gossip reader skips what it cannot read), as with any tag it
         // does not know.
         assert!(serde_json::from_slice::<HostingMsg>(br#"{"t":"something_newer","x":1}"#).is_err());
+    }
+
+    #[test]
+    fn refusals_survive_a_restart_and_mismatches_outlive_the_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = refusals_path(&dir.path().join("catalog.json"));
+        assert_eq!(path.file_name().unwrap(), "refusals.json");
+        let refusal = |site: &str, labeler: &str, val: &str, chunk: Option<String>| Refusal {
+            site_id: site.into(),
+            manifest: Hash::of(site.as_bytes()).to_hex(),
+            labeler: labeler.into(),
+            val: val.into(),
+            chunk,
+        };
+        let now = Instant::now();
+        let mut st = State::default();
+        let labelled = refusal("0123456789abcdef0123", "did:web:labeler.test", "phishing", None);
+        let lie = refusal(
+            "abcdef0123456789abcd",
+            MISMATCH_LABELER,
+            MISMATCH_VAL,
+            Some(Hash::of(b"chunk").to_hex()),
+        );
+        assert!(labelled.sane() && lie.sane());
+        for (r, flagged) in [(labelled.clone(), vec![[7u8; 32]]), (lie.clone(), Vec::new())] {
+            st.refused.insert(
+                r.site_id.clone(),
+                Refused {
+                    refusal: r,
+                    flagged,
+                    since: now,
+                    checked: now,
+                },
+            );
+        }
+        std::fs::write(&path, serde_json::to_vec(&st.saved()).unwrap()).unwrap();
+
+        // With the policy still on: both come back, with what they flagged.
+        let back = State::load(Some(&path), true);
+        assert_eq!(back.refused.len(), 2);
+        assert_eq!(back.refused[&labelled.site_id].refusal, labelled);
+        assert_eq!(back.refused[&labelled.site_id].flagged, vec![[7u8; 32]]);
+        assert_eq!(back.refused[&lie.site_id].refusal, lie);
+        // Labelers removed: only the mismatch stays (nothing would lift the other).
+        let back = State::load(Some(&path), false);
+        assert_eq!(back.refused.keys().collect::<Vec<_>>(), vec![&lie.site_id]);
+        // Nothing saved, or junk: nothing refused.
+        assert!(State::load(None, true).refused.is_empty());
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(State::load(Some(&path), true).refused.is_empty());
+        // A refusal a peer could not send is not loaded either.
+        let mut insane = labelled.clone();
+        insane.site_id = "short".into();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&vec![Saved {
+                refusal: insane,
+                flagged: Vec::new(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(State::load(Some(&path), true).refused.is_empty());
+    }
+
+    #[test]
+    fn a_mismatch_refusal_carries_its_chunk_and_an_old_one_reads_without() {
+        let r = Refusal {
+            site_id: "0123456789abcdef0123".into(),
+            manifest: Hash::of(b"m").to_hex(),
+            labeler: MISMATCH_LABELER.into(),
+            val: MISMATCH_VAL.into(),
+            chunk: Some(Hash::of(b"c").to_hex()),
+        };
+        assert!(r.sane());
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["chunk"], Hash::of(b"c").to_hex());
+        // What 0.3.113 sends: no chunk field.
+        let old: Refusal = serde_json::from_str(&format!(
+            r#"{{"site_id":"0123456789abcdef0123","manifest":"{}","labeler":"did:web:x","val":"phishing"}}"#,
+            Hash::of(b"m").to_hex()
+        ))
+        .unwrap();
+        assert_eq!(old.chunk, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("chunk"));
     }
 }

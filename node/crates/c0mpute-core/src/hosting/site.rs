@@ -81,6 +81,25 @@ pub struct FileEntry {
     pub size: u64,
     pub content_type: String,
     pub chunks: Vec<String>,
+    /// The file's SHA-256 (hex), as its publisher states it. Written for
+    /// the files of striped sites only (left out elsewhere, so a small
+    /// site's manifest is byte for byte what older nodes write and read);
+    /// a holder checks it against the chunks it holds
+    /// ([`super::sha_chain`], DIP-0036).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// The SHA-256 state after every chunk but the last, 32 bytes each,
+    /// base64. Absent for a file of one chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256_mid: Option<String>,
+}
+
+impl FileEntry {
+    /// The publisher's declared SHA-256 of this file, when it has a
+    /// well-formed one.
+    pub fn declared(&self) -> Option<super::sha_chain::Declared> {
+        super::sha_chain::Declared::parse(self.sha256.as_deref()?, self.sha256_mid.as_deref(), self.chunks.len())
+    }
 }
 
 /// A site version: every path and its file. Stored as a chunk itself; the
@@ -744,6 +763,8 @@ pub fn build_from_dir(dir: &Path, name: &str) -> Result<BuiltSite> {
                 size: bytes.len() as u64,
                 content_type: content_type_for(&rel).to_string(),
                 chunks: hashes,
+                sha256: None,
+                sha256_mid: None,
             },
         );
     }
@@ -796,6 +817,12 @@ struct CachedFile {
     size: u64,
     mtime_ns: u128,
     chunks: Vec<String>,
+    /// The declared SHA-256 and states ([`FileEntry::sha256`]), when the file
+    /// was read for a striped site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256_mid: Option<String>,
 }
 
 impl ScanCache {
@@ -904,6 +931,11 @@ pub fn scan_dir(
         metas.push(m);
     }
     check_site_size(total, true)?;
+    // A striped site states each file's SHA-256 so the hosts that hold
+    // pieces of it can check it against labels (DIP-0036, see
+    // [`super::sha_chain`]). Smaller sites are judged by hashing whole
+    // files and keep the manifest older nodes write.
+    let declare = super::stripe::is_striped(total);
     for ((rel, _), m) in paths.iter().zip(&metas) {
         if m.len() > MAX_FILE_BYTES {
             bail!(
@@ -927,21 +959,26 @@ pub fn scan_dir(
             .to_string();
         let mt = mtime_ns(&meta);
         let n = size.div_ceil(FILE_CHUNK_BYTES as u64).max(1) as usize;
+        // The states of a file over 64 GiB would not fit in its manifest
+        // part (one chunk fetch): such a file states nothing.
+        let declares = declare && n <= super::sha_chain::MAX_DECLARED_CHUNKS;
         let cached = cache
             .files
             .get(&key)
             .filter(|c| c.size == size && c.mtime_ns == mt && c.chunks.len() == n)
-            .map(|c| c.chunks.clone());
-        let hashes = match cached {
-            Some(h) => {
+            .filter(|c| !declares || c.sha256.is_some())
+            .map(|c| (c.chunks.clone(), c.sha256.clone(), c.sha256_mid.clone()));
+        let (hashes, sha256, sha256_mid) = match cached {
+            Some((h, sha, mid)) => {
                 done += size;
                 progress(done, total);
-                h
+                if declares { (h, sha, mid) } else { (h, None, None) }
             }
             None => {
                 let mut f =
                     std::fs::File::open(&abs).with_context(|| format!("open {}", abs.display()))?;
                 let mut hashes = Vec::with_capacity(n);
+                let mut chain = declares.then(super::sha_chain::Chain::new);
                 if size == 0 {
                     hashes.push(Hash::of(&[]).to_hex());
                 }
@@ -953,18 +990,27 @@ pub fn scan_dir(
                     })?;
                     hashes.push(Hash::of(&buf[..want]).to_hex());
                     left -= want as u64;
+                    if let Some(c) = &mut chain {
+                        c.push(&buf[..want], left == 0);
+                    }
                     done += want as u64;
                     progress(done, total);
                 }
+                let (sha256, sha256_mid) = match chain.map(|c| c.declare()) {
+                    Some((h, m)) => (Some(h), m),
+                    None => (None, None),
+                };
                 cache.files.insert(
                     key,
                     CachedFile {
                         size,
                         mtime_ns: mt,
                         chunks: hashes.clone(),
+                        sha256: sha256.clone(),
+                        sha256_mid: sha256_mid.clone(),
                     },
                 );
-                hashes
+                (hashes, sha256, sha256_mid)
             }
         };
         for (i, h) in hashes.iter().enumerate() {
@@ -983,6 +1029,8 @@ pub fn scan_dir(
                 size,
                 content_type: content_type_for(&rel).to_string(),
                 chunks: hashes,
+                sha256,
+                sha256_mid,
             },
         );
     }
@@ -1229,7 +1277,7 @@ mod tests {
 
     #[test]
     fn listing_of_a_folder_of_mp3s() {
-        let fe = |size, ct: &str| FileEntry { size, content_type: ct.into(), chunks: vec![] };
+        let fe = |size, ct: &str| FileEntry { size, content_type: ct.into(), chunks: vec![], sha256: None, sha256_mid: None };
         let mut files = BTreeMap::new();
         files.insert("After the Winter/001. Frost & Oar.mp3".to_string(), fe(5_918_737, "audio/mpeg"));
         files.insert("After the Winter/002.mp3".to_string(), fe(100, "audio/mpeg"));
@@ -1267,6 +1315,8 @@ mod tests {
                         size: 3,
                         content_type: "text/plain".into(),
                         chunks: vec![Hash::of(format!("{i}").as_bytes()).to_hex()],
+                        sha256: None,
+                        sha256_mid: None,
                     },
                 )
             })
@@ -1543,6 +1593,8 @@ mod tests {
                     size: n as u64 * FILE_CHUNK_BYTES as u64 - 5,
                     content_type: "video/mp4".into(),
                     chunks: mk(n, i as u64),
+                    sha256: None,
+                    sha256_mid: None,
                 },
             );
         }
@@ -1574,6 +1626,8 @@ mod tests {
                     size: MAX_FILE_BYTES,
                     content_type: "video/x-matroska".into(),
                     chunks: vec!["f".repeat(64); huge],
+                    sha256: None,
+                    sha256_mid: None,
                 },
             )]
             .into_iter()

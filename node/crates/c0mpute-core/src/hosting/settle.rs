@@ -17,8 +17,10 @@
 //!
 //! counting only receipts in the window signed by the site's owner or payer.
 //! A holder that passed fewer than half its challenges, or was never
-//! challenged, is owed nothing for the window. Amounts round down to the
-//! micro-USD.
+//! challenged, is owed nothing for the window. Nor is one that refused the
+//! site under its own content policy (DIP-0036 `policy_refusal`) at any time
+//! in the window: what it earned in the window before the refusal is
+//! forfeited. Amounts round down to the micro-USD.
 
 use std::collections::HashMap;
 
@@ -105,6 +107,9 @@ pub struct Due {
     pub amount: Micros,
     pub passed: u64,
     pub challenged: u64,
+    /// The holder refused the site in this window: owed nothing, whatever
+    /// it passed.
+    pub forfeited: bool,
     /// Idempotency key: same site, holder and window, same payment.
     pub key: String,
 }
@@ -125,12 +130,17 @@ pub fn paid_share(rec: &SiteRecord) -> u64 {
 
 /// Everything `payer` owes for `[from, to)` (unix seconds). `held` is the
 /// bytes each (site id, holder) holds now, for holders that are not preferred
-/// hosts; they are paid for those bytes.
+/// hosts; they are paid for those bytes. `refused` is when each (site id,
+/// holder) was first and last heard refusing the site
+/// ([`super::replicas::ReplicaMap::refused_at`]): a holder whose refusal
+/// overlaps the window forfeits the window.
+#[allow(clippy::too_many_arguments)]
 pub fn dues(
     records: &[SiteRecord],
     receipts: &[Receipt],
     payouts: &HashMap<String, Payee>,
     held: &HashMap<(String, String), u64>,
+    refused: &HashMap<(String, String), (u64, u64)>,
     payer: &str,
     from: u64,
     to: u64,
@@ -177,7 +187,10 @@ pub fn dues(
                     }
                 }
             }
-            let amount = owed(price, *bytes, to - from, passed, challenged);
+            let forfeited = refused
+                .get(&(rec.site_id.clone(), holder.clone()))
+                .is_some_and(|(first, last)| *first < to && *last >= from);
+            let amount = if forfeited { 0 } else { owed(price, *bytes, to - from, passed, challenged) };
             out.push(Due {
                 site_id: rec.site_id.clone(),
                 holder: holder.clone(),
@@ -187,6 +200,7 @@ pub fn dues(
                 amount,
                 passed,
                 challenged,
+                forfeited,
                 key: format!("c0mpute-hosting:{}:{}:{from}:{to}", rec.site_id, holder),
             });
         }
@@ -348,7 +362,7 @@ mod tests {
                 coin: "USDC_POL".into(),
             },
         );
-        let ds = dues(&[rec.clone()], &receipts, &payouts, &HashMap::new(), &owner_hex, 0, MONTH_SECS);
+        let ds = dues(&[rec.clone()], &receipts, &payouts, &HashMap::new(), &HashMap::new(), &owner_hex, 0, MONTH_SECS);
         assert_eq!(ds.len(), 2);
         let da = ds.iter().find(|d| d.holder == a).unwrap();
         let db = ds.iter().find(|d| d.holder == b).unwrap();
@@ -362,7 +376,7 @@ mod tests {
         assert_eq!(ts[0].amount, 2_000_000);
         assert_eq!(ts[0].key, da.key);
         // Somebody else's sites are not ours to pay.
-        assert!(dues(&[rec], &receipts, &payouts, &HashMap::new(), &"c".repeat(64), 0, MONTH_SECS).is_empty());
+        assert!(dues(&[rec], &receipts, &payouts, &HashMap::new(), &HashMap::new(), &"c".repeat(64), 0, MONTH_SECS).is_empty());
     }
 
     #[test]
@@ -409,7 +423,7 @@ mod tests {
         held.insert((rec.site_id.clone(), pref.clone()), MIB);
         // Another site's holding is not this site's.
         held.insert(("other".into(), spare.clone()), 1024 * MIB);
-        let ds = dues(&[rec.clone()], &receipts, &HashMap::new(), &held, &owner_hex, 0, MONTH_SECS);
+        let ds = dues(&[rec.clone()], &receipts, &HashMap::new(), &held, &HashMap::new(), &owner_hex, 0, MONTH_SECS);
         assert_eq!(ds.len(), 2, "the preferred host and the spare holder");
         let dp = ds.iter().find(|d| d.holder == pref).unwrap();
         let dsp = ds.iter().find(|d| d.holder == spare).unwrap();
@@ -449,11 +463,84 @@ mod tests {
         let mut held = HashMap::new();
         held.insert((free.site_id.clone(), holder.clone()), 1024 * MIB);
         held.insert((cheap.site_id.clone(), holder.clone()), 1024 * MIB);
-        let ds = dues(&[free.clone(), cheap.clone()], &receipts, &HashMap::new(), &held, &owner_hex, 0, MONTH_SECS);
+        let ds = dues(&[free.clone(), cheap.clone()], &receipts, &HashMap::new(), &held, &HashMap::new(), &owner_hex, 0, MONTH_SECS);
         assert_eq!(ds.len(), 2, "{ds:?}");
         for d in &ds {
             assert_eq!(d.amount, 4_000, "1 GiB for a month at the $0.004 floor: {d:?}");
             assert_eq!(d.price, FLOOR_PER_GIB_MONTH);
         }
+    }
+
+    #[test]
+    fn a_holder_that_refuses_a_site_forfeits_the_window_it_refused_in() {
+        let owner = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let owner_hex = crate::hosting::site::owner_hex(&owner).unwrap();
+        let (refuser, steady) = (pid(), pid());
+        let rec = SiteRecord::sign_with_terms(
+            &owner,
+            "labelled",
+            &Hash::of(b"m"),
+            1,
+            1024 * MIB,
+            vec![],
+            Some(HostingTerms {
+                preferred_hosts: vec![refuser.clone(), steady.clone()],
+                price_per_gib_month: 1_000_000,
+                payer: None,
+            }),
+        )
+        .unwrap();
+        let chunk = Hash::of(b"c").to_hex();
+        let r = |holder: &str, at: u64| {
+            Receipt::sign(
+                &owner,
+                Challenge {
+                    site_id: &rec.site_id,
+                    manifest: &rec.manifest,
+                    holder,
+                    chunk: &chunk,
+                    ok: true,
+                    rtt_ms: 1,
+                    at,
+                },
+            )
+            .unwrap()
+        };
+        const DAY: u64 = 24 * 60 * 60;
+        // Both pass every challenge on day 0 and day 1; the refuser refuses
+        // the site at noon on day 1, after it had passed that morning.
+        let receipts = vec![r(&refuser, 100), r(&steady, 100), r(&refuser, DAY + 100), r(&steady, DAY + 100)];
+        let mut refused = HashMap::new();
+        refused.insert((rec.site_id.clone(), refuser.clone()), (DAY + DAY / 2, DAY + DAY / 2 + 600));
+        let pay = |from: u64, to: u64, refused: &HashMap<(String, String), (u64, u64)>| {
+            dues(&[rec.clone()], &receipts, &HashMap::new(), &HashMap::new(), refused, &owner_hex, from, to)
+        };
+        let day_pay = owed(1_000_000, 1024 * MIB, DAY, 1, 1);
+        assert!(day_pay > 0);
+
+        // Day 1: the refuser's morning passes are not paid; the other holder's are.
+        let d1 = pay(DAY, 2 * DAY, &refused);
+        let dr = d1.iter().find(|d| d.holder == refuser).unwrap();
+        let ds = d1.iter().find(|d| d.holder == steady).unwrap();
+        assert!(dr.forfeited && dr.amount == 0, "{dr:?}");
+        assert_eq!((dr.passed, dr.challenged), (1, 1), "the passes are still reported");
+        assert!(!ds.forfeited && ds.amount == day_pay);
+        assert!(transfers(&d1, &owner_hex).is_empty(), "no payout addresses, and nothing to the refuser");
+
+        // Day 0, before the refusal: paid in full (settled windows are not
+        // clawed back, and one settled late is not either).
+        let d0 = pay(0, DAY, &refused);
+        assert!(d0.iter().all(|d| !d.forfeited && d.amount == day_pay), "{d0:?}");
+
+        // A refusal still standing reaches into the next window too; one
+        // heard only after the window ends does not reach back.
+        refused.insert((rec.site_id.clone(), refuser.clone()), (DAY + DAY / 2, 3 * DAY));
+        assert!(pay(2 * DAY, 3 * DAY, &refused).iter().any(|d| d.holder == refuser && d.forfeited));
+        refused.insert((rec.site_id.clone(), refuser.clone()), (2 * DAY, 2 * DAY + 5));
+        assert!(pay(DAY, 2 * DAY, &refused).iter().all(|d| !d.forfeited));
+        // Another site's refusal is not this site's.
+        let mut other = HashMap::new();
+        other.insert(("someothersite".to_string(), refuser.clone()), (DAY, 2 * DAY));
+        assert!(pay(DAY, 2 * DAY, &other).iter().all(|d| !d.forfeited));
     }
 }
