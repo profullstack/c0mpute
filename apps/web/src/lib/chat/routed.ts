@@ -35,6 +35,25 @@ export function routeRequest(raw: Record<string, unknown> | null): RouteOptions 
   };
 }
 
+/**
+ * Paths that call the network themselves (the plugin tool loop) cannot run a
+ * routed plan, so an "auto" request there used to go out with no model and
+ * Infernet's alias table put it on the house 9B: with the GPUs down every
+ * plugin-enabled "hello" became a 9B job on a loaded CPU node and ended
+ * "Network is busy" (2026-11-30). Give them the router's pick instead.
+ */
+export async function pinRoutedModel(router: Router | null, req: ChatRequest, raw: Record<string, unknown> | null): Promise<ChatRequest> {
+  const route = router ? routeRequest(raw) : null;
+  if (!router || !route) return req;
+  try {
+    const messages: Msg[] = req.messages.filter((m) => !isPoisonedTurn(m));
+    const d = await router.route(messages, route);
+    return { ...req, model: d.plan.primary };
+  } catch {
+    return req;
+  }
+}
+
 // ── persistence ──────────────────────────────────────────────────────────
 
 export const ROUTER_SCHEMA = [

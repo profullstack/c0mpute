@@ -3,7 +3,7 @@ import { hasEnabledPlugins } from "@/lib/chat/plugins";
 import { pluginChatResponse } from "@/lib/chat/plugin-http";
 import { runManager } from "@/lib/chat/run-manager";
 import { RunLimitError, SSE_HEADERS } from "@/lib/chat/runs";
-import { routeRequest, routedChat, routerEnabled } from "@/lib/chat/routed";
+import { pinRoutedModel, routeRequest, routedChat, routerEnabled } from "@/lib/chat/routed";
 import { toolChatResponse } from "@/lib/chat/tools-http";
 import { houseLaneChat, wantsHouseLane } from "@/lib/chat/house-lane";
 import { balanceFor, currentUser, env, infernetFor, json, modelRouter, rateLimit, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
@@ -107,7 +107,8 @@ export async function POST(req: Request) {
   }
 
   if (withPlugins) {
-    return pluginChatResponse({ userId: user.id, upstream: infernetFor(billingSubject(user)), req: parsed, approvals, events: raw?.plugin_events === true, signal: req.signal });
+    const pinned = routerEnabled(env) ? await pinRoutedModel(modelRouter(), parsed, raw) : parsed;
+    return pluginChatResponse({ userId: user.id, upstream: infernetFor(billingSubject(user)), req: pinned, approvals, events: raw?.plugin_events === true, signal: req.signal });
   }
 
   // Model router (DIP 0035): `model` "auto", "auto:<effort>" or absent picks

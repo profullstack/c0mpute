@@ -5,7 +5,7 @@ import { billingSubject } from "./billed-subject";
 import { forwardChat, parseChatRequest, type ChatMessage, type ChatRequest, type Upstream } from "./completions";
 import type { Router } from "@/lib/router";
 import { pluginChatResponse } from "./plugin-http";
-import { routeRequest, routedChat } from "./routed";
+import { pinRoutedModel, routeRequest, routedChat } from "./routed";
 import { CONTINUE_PROMPT, type RunOpener } from "./runs";
 import { groundQuestion, groundedMessages, lastUserText, needsWeb, type Grounding } from "./web-grounding";
 
@@ -40,7 +40,8 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
       // A plugin turn runs again after a restart. Approvals are dropped then: an
       // approved destructive call may already have run, so it asks again.
       const approvals = cont ? [] : Array.isArray(req.body.approvals) ? req.body.approvals : [];
-      const res = await pluginChatResponse({ userId: req.userId, upstream, req: parsed, approvals, events: req.body.plugin_events === true, signal });
+      const pinned = await pinRoutedModel(opts.router?.() ?? null, parsed, req.body);
+      const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal });
       return res.body;
     }
     const messages = cont ? continuationMessages(parsed.messages, cont.partial) : parsed.messages;
