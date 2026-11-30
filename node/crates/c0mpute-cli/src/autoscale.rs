@@ -66,6 +66,113 @@ pub struct Config {
     pub log_file: Option<String>,
     #[serde(default, rename = "node")]
     pub nodes: Vec<NodeCfg>,
+    /// Prepaid provider balance guard (Vast). Crypto-funded accounts cannot
+    /// autobill, so nothing new is rented below the floor or runway, and the
+    /// low-balance hook asks for a top-up.
+    #[serde(default)]
+    pub billing: Option<BillingCfg>,
+    /// Elastic Vast nodes rented only while jobs for their models keep waiting.
+    #[serde(default, rename = "pool")]
+    pub pools: Vec<PoolCfg>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BillingCfg {
+    /// Vast only for now.
+    #[serde(default = "d_vast")]
+    pub provider: String,
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Never rent while available credit is at or under this.
+    #[serde(default = "d_floor")]
+    pub floor_usd: f64,
+    /// Never rent while credit covers fewer hours than this at the current burn.
+    #[serde(default = "d_runway")]
+    pub min_runway_hours: f64,
+    /// Suggested top-up, handed to the hook.
+    #[serde(default = "d_topup")]
+    pub topup_usd: f64,
+    /// Run when the guard blocks renting (env C0MPUTE_AUTOSCALE_CREDIT_USD,
+    /// _BURN_USD_H, _RUNWAY_H, _TOPUP_USD, _TOPUP_URL, _REASON).
+    #[serde(default)]
+    pub low_balance_cmd: Option<String>,
+    #[serde(default = "d_alert_every")]
+    pub alert_every_hours: f64,
+}
+fn d_vast() -> String {
+    "vast".into()
+}
+fn d_floor() -> f64 {
+    2.0
+}
+fn d_runway() -> f64 {
+    24.0
+}
+fn d_topup() -> f64 {
+    25.0
+}
+fn d_alert_every() -> f64 {
+    6.0
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolCfg {
+    pub name: String,
+    /// Models the pool serves; waiting jobs for these rent a node.
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "d_one")]
+    pub max_nodes: u32,
+    /// Hard cap on what the pool may spend per UTC day; at the cap every
+    /// pool node is destroyed and nothing is rented until tomorrow.
+    pub max_usd_per_day: f64,
+    /// Jobs waiting with no taker that count as demand...
+    #[serde(default = "d_one_u64")]
+    pub scale_out_waiting: u64,
+    /// ...for at least this long before a node is rented.
+    #[serde(default = "d_scale_out_min")]
+    pub scale_out_minutes: u64,
+    /// A pool node with no job this long (past min_run) is DESTROYED: a
+    /// stopped Vast box still bills its disk.
+    #[serde(default = "d_pool_idle")]
+    pub idle_minutes: u64,
+    #[serde(default = "d_min_run")]
+    pub min_run_minutes: u64,
+    #[serde(default = "d_pool_boot")]
+    pub boot_timeout_minutes: u64,
+    /// Rent only while trailing-7d earnings from other buyers are at least
+    /// this multiple of 7d rent plus a week of the new node. 0 = off.
+    #[serde(default)]
+    pub payback_multiple: f64,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The box to rent. `identity_file` is not allowed: every pool slot gets
+    /// its own identity (kept across rentals, so its reputation is too).
+    pub rent: ReplaceCfg,
+}
+fn d_one() -> u32 {
+    1
+}
+fn d_one_u64() -> u64 {
+    1
+}
+fn d_scale_out_min() -> u64 {
+    3
+}
+fn d_pool_idle() -> u64 {
+    15
+}
+fn d_pool_boot() -> u64 {
+    15
 }
 
 fn yes() -> bool {
@@ -216,6 +323,37 @@ pub fn parse_config(text: &str) -> Result<Config> {
             }
         }
     }
+    if let Some(b) = &cfg.billing {
+        if b.provider != "vast" {
+            bail!("[billing]: provider must be vast");
+        }
+        if !(b.floor_usd.is_finite() && b.min_runway_hours.is_finite() && b.topup_usd.is_finite() && b.alert_every_hours > 0.0) {
+            bail!("[billing]: numbers must be finite, alert_every_hours > 0");
+        }
+    }
+    for p in &cfg.pools {
+        if !names.insert(p.name.clone()) {
+            bail!("pool {:?}: name already used by a node or pool", p.name);
+        }
+        if p.models.is_empty() {
+            bail!("pool {:?}: list its models", p.name);
+        }
+        if !(p.max_usd_per_day.is_finite() && p.max_usd_per_day > 0.0) {
+            bail!("pool {:?}: max_usd_per_day must be a positive daily cap", p.name);
+        }
+        if !(p.rent.max_usd_per_hour.is_finite() && p.rent.max_usd_per_hour > 0.0) || p.rent.gpus.is_empty() {
+            bail!("pool {:?}: [pool.rent] needs max_usd_per_hour and gpus", p.name);
+        }
+        if p.rent.identity_file.is_some() {
+            bail!("pool {:?}: [pool.rent] identity_file is not allowed (each slot gets its own)", p.name);
+        }
+        if p.max_nodes == 0 || p.max_nodes > 16 {
+            bail!("pool {:?}: max_nodes must be 1..=16", p.name);
+        }
+        if !(p.payback_multiple.is_finite() && p.payback_multiple >= 0.0) {
+            bail!("pool {:?}: payback_multiple must be >= 0", p.name);
+        }
+    }
     Ok(cfg)
 }
 
@@ -248,6 +386,29 @@ boot_timeout_minutes = 8
 # image = "nvidia/cuda:12.4.1-runtime-ubuntu22.04"
 # onstart_file = "~/.config/c0mpute/vast-onstart.sh"
 # identity_file = "~/.config/c0mpute/node-identity.key"
+
+# [billing]              # prepaid (crypto) balance guard: nothing is rented below it
+# api_key_file = "~/.config/c0mpute/vast.key"
+# floor_usd = 2
+# min_runway_hours = 24  # credit must cover this many hours at the current burn
+# topup_usd = 25
+# low_balance_cmd = "notify-send \"Vast credit $C0MPUTE_AUTOSCALE_CREDIT_USD: add $C0MPUTE_AUTOSCALE_TOPUP_USD at $C0MPUTE_AUTOSCALE_TOPUP_URL\""
+
+# [[pool]]               # Vast: rent extra nodes while jobs keep waiting, destroy them when idle
+# name = "9b-burst"
+# models = ["eriktonon/qwen3.8-uncensored:9b"]
+# api_key_file = "~/.config/c0mpute/vast.key"
+# max_nodes = 2
+# max_usd_per_day = 3    # hard daily cap for the whole pool
+# scale_out_waiting = 2  # jobs waiting with no taker...
+# scale_out_minutes = 3  # ...for this long
+# idle_minutes = 15      # then destroyed (a stopped Vast box still bills disk)
+# payback_multiple = 0   # e.g. 5: rent only while 7d earnings >= 5x rent
+# [pool.rent]
+# max_usd_per_hour = 0.12
+# gpus = ["RTX 3060", "RTX 3070", "RTX 4060 Ti"]
+# image = "nvidia/cuda:12.4.1-runtime-ubuntu22.04"
+# onstart_file = "~/.config/c0mpute/vast-onstart.sh"   # gets $C0MPUTE_IDENTITY_KEY_B64
 "#;
 
 // ─── persisted state ──────────────────────────────────────────────────────
@@ -412,10 +573,14 @@ impl Signal {
 }
 
 async fn fetch_signal(http: &reqwest::Client, site: &str, n: &NodeCfg) -> Result<Signal> {
-    let window = (n.idle_minutes.max(1) * 60).to_string();
+    fetch_signal_for(http, site, &n.node, &n.models, n.idle_minutes).await
+}
+
+async fn fetch_signal_for(http: &reqwest::Client, site: &str, node: &str, models: &[String], idle_minutes: u64) -> Result<Signal> {
+    let window = (idle_minutes.max(1) * 60).to_string();
     let r = http
         .get(format!("{site}/api/v1/autoscale/signal"))
-        .query(&[("node", n.node.as_str()), ("models", &n.models.join(",")), ("window_s", &window)])
+        .query(&[("node", node), ("models", &models.join(",")), ("window_s", &window)])
         .timeout(Duration::from_secs(20))
         .send()
         .await?;
@@ -504,7 +669,32 @@ const THUNDER: &str = "https://api.thundercompute.com:8443";
 
 impl Provider {
     pub fn new(n: &NodeCfg, http: reqwest::Client) -> Result<Self> {
-        let key = if let Some(f) = &n.api_key_file {
+        let key = read_key(&n.name, &n.provider, n.api_key_file.as_deref(), n.api_key_env.as_deref())?;
+        Ok(Self { kind: n.provider.clone(), key, org: n.org.clone(), project: n.project.clone(), http })
+    }
+
+    /// A Vast client for `[billing]` or a `[[pool]]`.
+    pub fn vast(name: &str, file: Option<&str>, env: Option<&str>, http: reqwest::Client) -> Result<Self> {
+        Ok(Self { kind: "vast".into(), key: read_key(name, "vast", file, env)?, org: None, project: None, http })
+    }
+
+    /// Vast account: credit available to spend, in USD.
+    pub async fn vast_funds(&self) -> Result<f64> {
+        let v = self.call(reqwest::Method::GET, format!("{VAST}/api/v0/users/current/"), None).await?;
+        vast_available_usd(&v).ok_or_else(|| anyhow!("vast account has no credit field"))
+    }
+}
+
+/// What can be spent: prepaid credit, less anything owed (a negative balance).
+pub fn vast_available_usd(v: &Value) -> Option<f64> {
+    let credit = v.get("credit").and_then(Value::as_f64)?;
+    let balance = v.get("balance").and_then(Value::as_f64).unwrap_or(0.0);
+    Some(credit + balance.min(0.0))
+}
+
+fn read_key(name: &str, provider: &str, file: Option<&str>, env: Option<&str>) -> Result<String> {
+    {
+        let key = if let Some(f) = file {
             let p = expand(f);
             #[cfg(unix)]
             {
@@ -526,12 +716,14 @@ impl Provider {
                 })
                 .ok_or_else(|| anyhow!("{}: no key", p.display()))?
         } else {
-            let var = n.api_key_env.clone().unwrap_or_else(|| format!("{}_API_KEY", n.provider.to_ascii_uppercase()));
-            std::env::var(&var).map_err(|_| anyhow!("node {:?}: set api_key_file or ${var}", n.name))?
+            let var = env.map(str::to_string).unwrap_or_else(|| format!("{}_API_KEY", provider.to_ascii_uppercase()));
+            std::env::var(&var).map_err(|_| anyhow!("{name:?}: set api_key_file or ${var}"))?
         };
-        Ok(Self { kind: n.provider.clone(), key, org: n.org.clone(), project: n.project.clone(), http })
+        Ok(key)
     }
+}
 
+impl Provider {
     async fn call(&self, method: reqwest::Method, url: String, body: Option<Value>) -> Result<Value> {
         let mut rq = self.http.request(method.clone(), &url).timeout(Duration::from_secs(30));
         rq = match self.kind.as_str() {
@@ -804,6 +996,14 @@ struct Ctx {
     verbose: bool,
     /// A `dry_run = true` node in the loop: keep its watch state, report it.
     watch: bool,
+    /// Set by the `[billing]` guard each pass: why nothing may be rented now.
+    rent_block: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Ctx {
+    fn rent_blocked(&self) -> Option<String> {
+        self.rent_block.lock().ok().and_then(|g| g.clone())
+    }
 }
 
 fn now_ms() -> u64 {
@@ -884,7 +1084,7 @@ fn transition(ctx: &Ctx, n: &NodeCfg, st: &mut NodeState, phase: Phase, reason: 
 
 async fn tick(ctx: &Ctx, n: &NodeCfg, st: &mut NodeState) -> Result<()> {
     if n.dry_run && !ctx.dry_run {
-        let dry = Ctx { cfg: ctx.cfg.clone(), site: ctx.site.clone(), http: ctx.http.clone(), dry_run: true, verbose: ctx.verbose, watch: true };
+        let dry = Ctx { cfg: ctx.cfg.clone(), site: ctx.site.clone(), http: ctx.http.clone(), dry_run: true, verbose: ctx.verbose, watch: true, rent_block: ctx.rent_block.clone() };
         return Box::pin(tick(&dry, n, st)).await;
     }
     let now = now_ms();
@@ -1075,6 +1275,15 @@ async fn replacing(ctx: &Ctx, n: &NodeCfg, st: &mut NodeState, prov: &Provider, 
                 transition(ctx, n, st, Phase::Running, "came up late; no replacement needed".into());
                 return Ok(());
             }
+            if let Some(why) = ctx.rent_blocked() {
+                let msg = format!("waiting to rent a replacement: {why}");
+                if st.reason != msg {
+                    log(ctx, &n.name, &msg);
+                    st.reason = msg;
+                    report(ctx, n, st, true).await;
+                }
+                return Ok(());
+            }
             let offers = prov.vast_offers(r).await?;
             let Some((offer, price, desc)) = offers.first().cloned() else {
                 transition(ctx, n, st, Phase::Error, format!("no offer for {:?} at or under ${}/h", r.gpus, r.max_usd_per_hour));
@@ -1119,6 +1328,385 @@ async fn replacing(ctx: &Ctx, n: &NodeCfg, st: &mut NodeState, prov: &Provider, 
             }
         }
     }
+    Ok(())
+}
+
+// ─── [billing]: the prepaid balance guard ─────────────────────────────────
+
+pub const VAST_TOPUP_URL: &str = "https://cloud.vast.ai/billing/";
+
+/// Why nothing may be rented at this balance and burn, or None.
+pub fn rent_block(b: &BillingCfg, available_usd: f64, burn_usd_h: f64) -> Option<String> {
+    if available_usd <= b.floor_usd {
+        return Some(format!("Vast credit ${available_usd:.2} is at or under the ${:.2} floor", b.floor_usd));
+    }
+    if burn_usd_h > 0.0 {
+        let runway = available_usd / burn_usd_h;
+        if runway < b.min_runway_hours {
+            return Some(format!(
+                "Vast credit ${available_usd:.2} lasts {runway:.1} h at ${burn_usd_h:.3}/h (needs {} h)",
+                b.min_runway_hours
+            ));
+        }
+    }
+    None
+}
+
+/// $/h the account burns now: running nodes at their rate, stopped Vast
+/// nodes at their disk rate, plus every rented pool node.
+fn burn_usd_h(states: &BTreeMap<String, NodeState>, cfg: &Config, pools: &PoolFile) -> f64 {
+    let nodes: f64 = cfg
+        .nodes
+        .iter()
+        .filter(|n| n.provider == "vast")
+        .filter_map(|n| states.get(&n.name))
+        .map(|st| match st.phase {
+            Phase::Running | Phase::Starting | Phase::Replacing => st.running_usd_h.unwrap_or(0.0),
+            _ => st.stopped_usd_h.unwrap_or(0.0),
+        })
+        .sum();
+    nodes + pools.pools.values().flat_map(|p| p.members.iter()).map(|m| m.usd_per_hour).sum::<f64>()
+}
+
+async fn billing_pass(ctx: &Ctx, states: &BTreeMap<String, NodeState>, pools: &mut PoolFile) {
+    let Some(b) = &ctx.cfg.billing else { return };
+    let set = |v: Option<String>| {
+        if let Ok(mut g) = ctx.rent_block.lock() {
+            *g = v;
+        }
+    };
+    let available = match Provider::vast("billing", b.api_key_file.as_deref(), b.api_key_env.as_deref(), ctx.http.clone()) {
+        Ok(p) => p.vast_funds().await,
+        Err(e) => Err(e),
+    };
+    let available = match available {
+        Ok(a) => a,
+        Err(e) => {
+            // Cannot see the balance: do not rent blind.
+            set(Some(format!("Vast balance unreadable ({e:#})")));
+            log(ctx, "billing", &format!("balance unreadable, renting held: {e:#}"));
+            return;
+        }
+    };
+    let burn = burn_usd_h(states, &ctx.cfg, pools);
+    pools.credit_usd = Some(available);
+    pools.burn_usd_h = burn;
+    let block = rent_block(b, available, burn);
+    let was = ctx.rent_blocked();
+    if block.is_some() != was.is_some() {
+        log(ctx, "billing", &match &block {
+            Some(w) => format!("renting held: {w}; add crypto credit at {VAST_TOPUP_URL}"),
+            None => format!("renting allowed again: credit ${available:.2}, burn ${burn:.3}/h"),
+        });
+    }
+    set(block.clone());
+    let Some(why) = block else { return };
+    let now = now_ms();
+    if ctx.dry_run || now.saturating_sub(pools.last_alert_ms) < (b.alert_every_hours * 3_600_000.0) as u64 {
+        return;
+    }
+    pools.last_alert_ms = now;
+    let Some(cmd) = &b.low_balance_cmd else { return };
+    let runway = if burn > 0.0 { available.max(0.0) / burn } else { f64::INFINITY };
+    let need = b.topup_usd.max(b.floor_usd - available + burn * b.min_runway_hours);
+    let fut = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .env("C0MPUTE_AUTOSCALE_CREDIT_USD", format!("{available:.2}"))
+        .env("C0MPUTE_AUTOSCALE_BURN_USD_H", format!("{burn:.4}"))
+        .env("C0MPUTE_AUTOSCALE_RUNWAY_H", if runway.is_finite() { format!("{runway:.1}") } else { "inf".into() })
+        .env("C0MPUTE_AUTOSCALE_TOPUP_USD", format!("{:.0}", need.ceil()))
+        .env("C0MPUTE_AUTOSCALE_TOPUP_URL", VAST_TOPUP_URL)
+        .env("C0MPUTE_AUTOSCALE_REASON", &why)
+        .stdin(std::process::Stdio::null())
+        .status();
+    let r = tokio::time::timeout(Duration::from_secs(60), fut).await;
+    log(ctx, "billing", &format!("low_balance_cmd: {}", match r { Ok(Ok(s)) if s.success() => "ok".into(), Ok(Ok(s)) => format!("exit {:?}", s.code()), _ => "failed or timed out".into() }));
+}
+
+// ─── [[pool]]: elastic nodes ──────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct PoolFile {
+    #[serde(default)]
+    pub pools: BTreeMap<String, PoolState>,
+    #[serde(default)]
+    pub last_alert_ms: u64,
+    #[serde(default)]
+    pub credit_usd: Option<f64>,
+    #[serde(default)]
+    pub burn_usd_h: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct PoolState {
+    #[serde(default)]
+    pub members: Vec<Member>,
+    /// When the current run of waiting jobs began (0 = none waiting).
+    #[serde(default)]
+    pub demand_since_ms: u64,
+    /// UTC day (ms / 86.4M) and what the pool spent on it.
+    #[serde(default)]
+    pub day: u64,
+    #[serde(default)]
+    pub spent_today_usd: f64,
+    #[serde(default)]
+    pub spent_total_usd: f64,
+    #[serde(default)]
+    pub last_tick_ms: u64,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Member {
+    pub slot: u32,
+    pub instance: String,
+    /// The slot's peer id.
+    pub node: String,
+    pub usd_per_hour: f64,
+    pub created_ms: u64,
+    #[serde(default)]
+    pub serving_since_ms: Option<u64>,
+}
+
+fn pools_path() -> PathBuf {
+    c0mpute_core::config::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("autoscale-pools.json")
+}
+
+fn load_pools() -> PoolFile {
+    std::fs::read_to_string(pools_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_pools(p: &PoolFile) -> Result<()> {
+    let path = pools_path();
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(p)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// The slot's identity (created once, kept across rentals): (peer id, key bytes).
+fn slot_identity(pool: &str, slot: u32) -> Result<(String, Vec<u8>)> {
+    let dir = c0mpute_core::config::data_dir()
+        .ok_or_else(|| anyhow!("no data dir"))?
+        .join("autoscale-pools")
+        .join(pool.replace(['/', '\\', '.'], "_"))
+        .join(format!("slot-{slot}"));
+    let kp = c0mpute_net::identity::load_or_create(&dir)?;
+    let bytes = std::fs::read(dir.join("identity.key"))?;
+    Ok((kp.public().to_peer_id().to_string(), bytes))
+}
+
+/// Accrue spend since the last pass and roll the UTC day.
+pub fn accrue(ps: &mut PoolState, now: u64) {
+    let day = now / 86_400_000;
+    if ps.last_tick_ms > 0 {
+        let hours = now.saturating_sub(ps.last_tick_ms) as f64 / 3_600_000.0;
+        // A gap over an hour (the loop was down) still billed: count it.
+        let cost: f64 = ps.members.iter().map(|m| m.usd_per_hour * hours).sum();
+        if ps.day != day {
+            ps.spent_today_usd = 0.0;
+        }
+        ps.spent_today_usd += cost;
+        ps.spent_total_usd += cost;
+    }
+    ps.day = day;
+    ps.last_tick_ms = now;
+}
+
+/// May the pool rent one more node now? Err = why not.
+pub fn scale_out_ok(p: &PoolCfg, ps: &PoolState, waiting: u64, now: u64, price: f64) -> std::result::Result<(), String> {
+    if waiting < p.scale_out_waiting {
+        return Err(format!("{waiting} waiting (needs {})", p.scale_out_waiting));
+    }
+    if ps.demand_since_ms == 0 || now.saturating_sub(ps.demand_since_ms) < p.scale_out_minutes * 60_000 {
+        return Err(format!("demand not yet sustained {} min", p.scale_out_minutes));
+    }
+    if ps.members.len() as u32 >= p.max_nodes {
+        return Err(format!("at max_nodes {}", p.max_nodes));
+    }
+    if ps.members.iter().any(|m| m.serving_since_ms.is_none()) {
+        return Err("a node is still booting".into());
+    }
+    let burn: f64 = ps.members.iter().map(|m| m.usd_per_hour).sum::<f64>() + price;
+    if ps.spent_today_usd + burn > p.max_usd_per_day {
+        return Err(format!("daily cap: ${:.2} spent + ${burn:.3}/h would pass ${:.2}", ps.spent_today_usd, p.max_usd_per_day));
+    }
+    Ok(())
+}
+
+/// Trailing-7d (earned from others, spend) on c0mpute.com for this operator.
+async fn earnings_7d(ctx: &Ctx) -> Result<(f64, f64)> {
+    let key = crate::ai_chat::require_key()?;
+    let v: Value = ctx
+        .http
+        .get(format!("{}/api/v1/operator/earnings", ctx.site))
+        .query(&[("range", "7d")])
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let t = v.get("totals").ok_or_else(|| anyhow!("earnings: no totals"))?;
+    let f = |k: &str| t.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    Ok((f("earned_usd"), f("spend_usd")))
+}
+
+/// Payback gate: Ok when off or when 7d earnings cover `multiple` x (7d rent + a week of the new node).
+pub fn payback_ok(multiple: f64, earned_7d: f64, spend_7d: f64, price: f64) -> std::result::Result<(), String> {
+    if multiple <= 0.0 {
+        return Ok(());
+    }
+    let need = multiple * (spend_7d + price * 168.0);
+    if earned_7d >= need {
+        Ok(())
+    } else {
+        Err(format!("payback: 7d earned ${earned_7d:.2} < {multiple}x (7d rent ${spend_7d:.2} + new node ${:.2}/wk) = ${need:.2}", price * 168.0))
+    }
+}
+
+fn pool_log(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState, msg: String) {
+    if ps.reason != msg {
+        log(ctx, &format!("pool {}", p.name), &msg);
+        ps.reason = msg;
+    }
+}
+
+async fn pool_tick(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState) -> Result<()> {
+    let now = now_ms();
+    let dry = ctx.dry_run || p.dry_run;
+    if !dry {
+        accrue(ps, now);
+    }
+    let prov = Provider::vast(&p.name, p.api_key_file.as_deref(), p.api_key_env.as_deref(), ctx.http.clone())?;
+    let name = format!("pool {}", p.name);
+
+    // Daily cap reached: tear the pool down.
+    if ps.spent_today_usd >= p.max_usd_per_day && !ps.members.is_empty() && !dry {
+        for m in std::mem::take(&mut ps.members) {
+            let r = prov.vast_destroy(&m.instance).await;
+            log(ctx, &name, &format!("daily cap ${:.2} reached: destroyed {} ({})", p.max_usd_per_day, m.instance, if r.is_ok() { "ok" } else { "FAILED, destroy by hand" }));
+        }
+    }
+
+    // Each member: gone, never came up, came up, or idle.
+    let mut keep = Vec::new();
+    for mut m in std::mem::take(&mut ps.members) {
+        let st = prov.status(&m.instance).await.map(|s| s.state).unwrap_or(PState::Unknown);
+        if st == PState::Gone {
+            log(ctx, &name, &format!("slot {} instance {} is gone", m.slot, m.instance));
+            continue;
+        }
+        let sig = fetch_signal_for(&ctx.http, &ctx.site, &m.node, &p.models, p.idle_minutes).await.ok();
+        let serving = st == PState::Running && sig.as_ref().is_some_and(|s| s.serving(&p.models));
+        match m.serving_since_ms {
+            None if serving => {
+                m.serving_since_ms = Some(now);
+                log(ctx, &name, &format!("slot {} ({}) serving {} s after the rent", m.slot, m.instance, now.saturating_sub(m.created_ms) / 1000));
+            }
+            None if now.saturating_sub(m.created_ms) > p.boot_timeout_minutes * 60_000 => {
+                if !dry {
+                    let _ = prov.vast_destroy(&m.instance).await;
+                }
+                log(ctx, &name, &format!("slot {} ({}) not serving after {} min; destroyed", m.slot, m.instance, p.boot_timeout_minutes));
+                continue;
+            }
+            Some(up) => {
+                if let Some(s) = &sig {
+                    let last = s.last_activity_ms().unwrap_or(0).max(up);
+                    let idle = now.saturating_sub(last);
+                    if s.demand().is_none()
+                        && s.node.in_flight == 0
+                        && now.saturating_sub(up) >= p.min_run_minutes * 60_000
+                        && idle >= p.idle_minutes * 60_000
+                    {
+                        if dry {
+                            pool_log(ctx, p, ps, format!("[dry-run] would destroy idle slot {} ({})", m.slot, m.instance));
+                        } else {
+                            let r = prov.vast_destroy(&m.instance).await;
+                            log(ctx, &name, &format!("slot {} ({}) idle {} min: destroyed ({})", m.slot, m.instance, idle / 60_000, if r.is_ok() { "ok" } else { "FAILED" }));
+                            if r.is_ok() {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        keep.push(m);
+    }
+    ps.members = keep;
+
+    // Demand for the pool's models (the node in the query only shapes the node half).
+    let (probe, _) = slot_identity(&p.name, 0)?;
+    let sig = match fetch_signal_for(&ctx.http, &ctx.site, &probe, &p.models, p.idle_minutes).await {
+        Ok(s) => s,
+        Err(e) => {
+            pool_log(ctx, p, ps, format!("no network signal ({e:#}); holding"));
+            return Ok(());
+        }
+    };
+    let waiting: u64 = p.models.iter().filter_map(|m| sig.models.get(m)).map(|d| d.waiting).sum();
+    if waiting >= p.scale_out_waiting {
+        if ps.demand_since_ms == 0 {
+            ps.demand_since_ms = now;
+        }
+    } else {
+        ps.demand_since_ms = 0;
+    }
+
+    if let Err(why) = scale_out_ok(p, ps, waiting, now, p.rent.max_usd_per_hour) {
+        if waiting > 0 {
+            pool_log(ctx, p, ps, format!("holding: {why}"));
+        }
+        return Ok(());
+    }
+    if let Some(why) = ctx.rent_blocked() {
+        pool_log(ctx, p, ps, format!("{waiting} waiting, not renting: {why}"));
+        return Ok(());
+    }
+    let offers = prov.vast_offers(&p.rent).await?;
+    let Some((offer, price, desc)) = offers.first().cloned() else {
+        pool_log(ctx, p, ps, format!("{waiting} waiting, no offer for {:?} at or under ${}/h", p.rent.gpus, p.rent.max_usd_per_hour));
+        return Ok(());
+    };
+    if p.payback_multiple > 0.0 {
+        match earnings_7d(ctx).await {
+            Ok((earned, spend)) => {
+                if let Err(why) = payback_ok(p.payback_multiple, earned, spend, price) {
+                    pool_log(ctx, p, ps, format!("{waiting} waiting, not renting: {why}"));
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                pool_log(ctx, p, ps, format!("{waiting} waiting, not renting: earnings unreadable ({e:#})"));
+                return Ok(());
+            }
+        }
+    }
+    let used: Vec<u32> = ps.members.iter().map(|m| m.slot).collect();
+    let slot = (0..p.max_nodes).find(|s| !used.contains(s)).unwrap_or(0);
+    let (peer, key) = slot_identity(&p.name, slot)?;
+    if dry {
+        pool_log(ctx, p, ps, format!("[dry-run] would rent slot {slot} on offer {offer} ({desc}, ${price:.4}/h) for {waiting} waiting"));
+        return Ok(());
+    }
+    use base64::Engine;
+    let mut env = BTreeMap::new();
+    env.insert("C0MPUTE_IDENTITY_KEY_B64".to_string(), base64::engine::general_purpose::STANDARD.encode(key));
+    let label = format!("{} pool {} slot {slot}", p.rent.label.clone().unwrap_or_else(|| "c0mpute-autoscale".into()), p.name);
+    let id = prov.vast_create(offer, &p.rent, env, &label).await?;
+    log(ctx, &name, &format!("rented slot {slot} = {id} (offer {offer}, {desc}, ${price:.4}/h) for {waiting} waiting job(s)"));
+    ps.members.push(Member { slot, instance: id, node: peer, usd_per_hour: price, created_ms: now, serving_since_ms: None });
+    ps.demand_since_ms = 0;
+    ps.reason = format!("rented slot {slot}");
     Ok(())
 }
 
@@ -1175,6 +1763,37 @@ pub async fn run(args: AutoscaleArgs) -> Result<()> {
                         match &sig { Some(s) => format!("online={} in_flight={} serves={:?} demand={}", s.node.online, s.node.in_flight, s.node.serves, s.demand().unwrap_or_else(|| "none".into())), None => "unavailable".into() });
                 }
             }
+            let pools = load_pools();
+            if let Some(b) = &cfg.billing {
+                let credit = match Provider::vast("billing", b.api_key_file.as_deref(), b.api_key_env.as_deref(), http.clone()) {
+                    Ok(p) => p.vast_funds().await.ok(),
+                    Err(_) => None,
+                };
+                let burn = burn_usd_h(&states, &cfg, &pools);
+                let block = credit.and_then(|c| rent_block(b, c, burn));
+                if as_json {
+                    out.push(json!({"billing": {"credit_usd": credit, "burn_usd_h": burn, "rent_blocked": block, "topup_url": VAST_TOPUP_URL}}));
+                } else {
+                    println!("billing  vast credit={}  burn=${burn:.3}/h  runway={}  renting={}",
+                        credit.map(|c| format!("${c:.2}")).unwrap_or_else(|| "unreadable".into()),
+                        match credit { Some(c) if burn > 0.0 => format!("{:.1} h", c.max(0.0) / burn), _ => "-".into() },
+                        match &block { Some(w) => format!("HELD ({w}); add crypto credit at {VAST_TOPUP_URL}"), None => "allowed".into() });
+                }
+            }
+            for p in &cfg.pools {
+                let ps = pools.pools.get(&p.name).cloned().unwrap_or_default();
+                if as_json {
+                    out.push(json!({"pool": p.name, "members": ps.members, "spent_today_usd": ps.spent_today_usd, "spent_total_usd": ps.spent_total_usd,
+                        "max_usd_per_day": p.max_usd_per_day, "max_nodes": p.max_nodes, "reason": ps.reason}));
+                } else {
+                    println!("pool {}  {}/{} nodes  today=${:.2} of ${:.2}  total=${:.2}{}\n  reason: {}",
+                        p.name, ps.members.len(), p.max_nodes, ps.spent_today_usd, p.max_usd_per_day, ps.spent_total_usd, if p.dry_run { "  [dry-run]" } else { "" }, ps.reason);
+                    for m in &ps.members {
+                        println!("  slot {} instance {} node {} ${:.4}/h {}", m.slot, m.instance, &m.node[m.node.len().saturating_sub(8)..], m.usd_per_hour,
+                            if m.serving_since_ms.is_some() { "serving" } else { "booting" });
+                    }
+                }
+            }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             }
@@ -1193,7 +1812,7 @@ pub async fn run(args: AutoscaleArgs) -> Result<()> {
         AutoscaleCmd::Start { ref name } | AutoscaleCmd::Stop { ref name } => {
             let on = matches!(args.cmd, AutoscaleCmd::Start { .. });
             let n = find(&name)?;
-            let ctx = Ctx { cfg: cfg.clone(), site, http: http.clone(), dry_run: false, verbose: true, watch: false };
+            let ctx = Ctx { cfg: cfg.clone(), site, http: http.clone(), dry_run: false, verbose: true, watch: false, rent_block: Default::default() };
             let st = states.entry(n.name.clone()).or_default();
             let inst = st.instance.clone().unwrap_or_else(|| n.instance.clone());
             Provider::new(&n, http)?.set_running(&inst, on).await?;
@@ -1209,16 +1828,26 @@ pub async fn run(args: AutoscaleArgs) -> Result<()> {
         }
         AutoscaleCmd::Once { dry_run } | AutoscaleCmd::Run { dry_run } => {
             let looping = matches!(args.cmd, AutoscaleCmd::Run { .. });
-            let ctx = Ctx { cfg: cfg.clone(), site, http, dry_run, verbose: !looping, watch: false };
+            let ctx = Ctx { cfg: cfg.clone(), site, http, dry_run, verbose: !looping, watch: false, rent_block: Default::default() };
+            let mut pools = load_pools();
             loop {
+                // The balance guard first: it decides whether anything may be rented this pass.
+                billing_pass(&ctx, &states, &mut pools).await;
                 for n in cfg.nodes.iter().filter(|n| n.enabled) {
                     let st = states.entry(n.name.clone()).or_default();
                     if let Err(e) = tick(&ctx, n, st).await {
                         log(&ctx, &n.name, &format!("error: {e:#}"));
                     }
                 }
+                for p in cfg.pools.iter().filter(|p| p.enabled) {
+                    let ps = pools.pools.entry(p.name.clone()).or_default();
+                    if let Err(e) = pool_tick(&ctx, p, ps).await {
+                        log(&ctx, &format!("pool {}", p.name), &format!("error: {e:#}"));
+                    }
+                }
                 if !dry_run {
                     save_state(&states)?;
+                    save_pools(&pools)?;
                 }
                 if !looping {
                     return Ok(());
@@ -1360,5 +1989,100 @@ models = ["m:9b"]
             {"id": 1, "dph_total": 0.07, "gpu_name": "RTX 3070"}]});
         let rows = vast_offer_rows(&v, 0.12);
         assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    const POOL: &str = r#"
+[billing]
+api_key_file = "~/k"
+[[pool]]
+name = "burst"
+models = ["m:9b"]
+max_nodes = 2
+max_usd_per_day = 3
+scale_out_waiting = 2
+[pool.rent]
+max_usd_per_hour = 0.12
+gpus = ["RTX 3060"]
+image = "img"
+onstart_file = "~/on.sh"
+"#;
+
+    fn pool() -> PoolCfg {
+        parse_config(POOL).unwrap().pools.remove(0)
+    }
+
+    #[test]
+    fn pool_and_billing_config() {
+        let c = parse_config(POOL).unwrap();
+        let b = c.billing.unwrap();
+        assert_eq!((b.floor_usd, b.min_runway_hours, b.topup_usd), (2.0, 24.0, 25.0));
+        let p = &c.pools[0];
+        assert_eq!((p.scale_out_minutes, p.idle_minutes, p.payback_multiple), (3, 15, 0.0));
+        assert!(parse_config(&POOL.replace("max_usd_per_day = 3", "max_usd_per_day = 0")).is_err());
+        assert!(parse_config(&POOL.replace("onstart_file = \"~/on.sh\"", "onstart_file = \"~/on.sh\"\nidentity_file = \"x\"")).is_err());
+        assert!(parse_config(&POOL.replace("max_nodes = 2", "max_nodes = 0")).is_err());
+        // A pool may not share a node's name.
+        let dup = format!("{POOL}\n[[node]]\nname='burst'\nprovider='vast'\ninstance='1'\nnode='sdNT3kCN'\nmodels=['m']");
+        assert!(parse_config(&dup).is_err());
+    }
+
+    #[test]
+    fn vast_credit_less_what_is_owed() {
+        assert_eq!(vast_available_usd(&json!({"credit": 0, "balance": -4.37})), Some(-4.37));
+        assert_eq!(vast_available_usd(&json!({"credit": 20.5, "balance": 3.0})), Some(20.5));
+        assert_eq!(vast_available_usd(&json!({})), None);
+    }
+
+    #[test]
+    fn rent_is_held_under_the_floor_or_short_runway() {
+        let b = parse_config(POOL).unwrap().billing.unwrap();
+        assert!(rent_block(&b, -4.37, 0.0).is_some());
+        assert!(rent_block(&b, 2.0, 0.0).is_some());
+        assert!(rent_block(&b, 10.0, 0.0).is_none());
+        // $10 at $0.50/h = 20 h < 24 h.
+        assert!(rent_block(&b, 10.0, 0.5).is_some());
+        assert!(rent_block(&b, 15.0, 0.5).is_none());
+    }
+
+    #[test]
+    fn spend_accrues_and_rolls_at_utc_midnight() {
+        let day = 86_400_000u64;
+        let mut ps = PoolState { members: vec![Member { slot: 0, instance: "1".into(), node: "n".into(), usd_per_hour: 0.12, created_ms: 0, serving_since_ms: None }], ..Default::default() };
+        accrue(&mut ps, 10 * day + 1000);
+        assert_eq!(ps.spent_today_usd, 0.0);
+        accrue(&mut ps, 10 * day + 1000 + 3_600_000);
+        assert!((ps.spent_today_usd - 0.12).abs() < 1e-9);
+        accrue(&mut ps, 11 * day + 1000);
+        // The new day starts with the hours since the last pass only.
+        assert!(ps.spent_today_usd > 0.0 && ps.spent_today_usd < 3.0);
+        assert!(ps.spent_total_usd > ps.spent_today_usd);
+    }
+
+    #[test]
+    fn scale_out_needs_sustained_waiting_room_and_budget() {
+        let p = pool();
+        let now = 1_000 * M;
+        let mut ps = PoolState { demand_since_ms: now - 4 * M, ..Default::default() };
+        assert!(scale_out_ok(&p, &ps, 2, now, 0.1).is_ok());
+        assert!(scale_out_ok(&p, &ps, 1, now, 0.1).is_err());
+        ps.demand_since_ms = now - M;
+        assert!(scale_out_ok(&p, &ps, 5, now, 0.1).is_err());
+        ps.demand_since_ms = now - 4 * M;
+        ps.spent_today_usd = 2.95;
+        assert!(scale_out_ok(&p, &ps, 5, now, 0.1).unwrap_err().contains("daily cap"));
+        ps.spent_today_usd = 0.0;
+        let m = |s: u32, up: Option<u64>| Member { slot: s, instance: s.to_string(), node: "n".into(), usd_per_hour: 0.1, created_ms: 0, serving_since_ms: up };
+        ps.members = vec![m(0, None)];
+        assert!(scale_out_ok(&p, &ps, 5, now, 0.1).unwrap_err().contains("booting"));
+        ps.members = vec![m(0, Some(1)), m(1, Some(1))];
+        assert!(scale_out_ok(&p, &ps, 5, now, 0.1).unwrap_err().contains("max_nodes"));
+    }
+
+    #[test]
+    fn payback_gate() {
+        assert!(payback_ok(0.0, 0.0, 100.0, 0.1).is_ok());
+        // 5x (7d rent $10 + $0.10 x 168 = $26.80) = $134.
+        assert!(payback_ok(5.0, 133.0, 10.0, 0.1).is_err());
+        assert!(payback_ok(5.0, 134.0, 10.0, 0.1).is_ok());
     }
 }
