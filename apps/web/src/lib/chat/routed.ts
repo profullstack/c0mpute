@@ -112,7 +112,9 @@ export function infernetCall(upstream: Upstream): CallFn {
     if (opts.temperature !== undefined) req.temperature = opts.temperature;
     // Streamed underneath: a fixed 280 s ceiling cut slow nodes off mid-answer
     // (2026-11-28); now only a first-token budget and an idle gap apply.
-    const r = await streamChatText(upstream, req, { signal: opts.signal });
+    // The router always has another model to try, so a step that has not
+    // started answering in 90 s gives way instead of the 10-minute default.
+    const r = await streamChatText(upstream, req, { signal: opts.signal, firstByteMs: ROUTER_STEP_FIRST_BYTE_MS });
     return {
       text: r.text,
       model: r.model || model,
@@ -220,6 +222,11 @@ export function teeForLearning(body: ReadableStream<Uint8Array>, done: (text: st
   );
 }
 
+/** How long a routed model call may wait for its first token before the next model is tried. */
+export const ROUTER_STEP_FIRST_BYTE_MS = 90_000;
+/** Streamed failover: a model with no data line by then (only keepalives) is replaced. */
+export const FAILOVER_FIRST_DATA_MS = 45_000;
+
 /** First SSE `data:` payload is an error object (the network turned the job away). */
 function isErrorData(data: string): boolean {
   try {
@@ -245,6 +252,7 @@ export function failoverStream(
     failed: (model: string, ms: number) => void;
     done: (model: string, text: string, finishReason: string | undefined, ms: number) => void;
   },
+  firstDataMs = FAILOVER_FIRST_DATA_MS,
 ): ReadableStream<Uint8Array> {
   const dec = new TextDecoder();
   return new ReadableStream<Uint8Array>({
@@ -294,7 +302,19 @@ export function failoverStream(
         };
         try {
           for (;;) {
-            const { value, done } = await reader.read();
+            // Until a data line arrives, a model that stays silent (only
+            // keepalives) is given up on after firstDataMs, unless it is the last.
+            const wait = !started && !last ? firstDataMs - (Date.now() - t0) : Infinity;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const next = await (wait === Infinity
+              ? reader.read()
+              : Promise.race([reader.read(), new Promise<"timeout">((res) => (timer = setTimeout(() => res("timeout"), Math.max(0, wait))))]));
+            if (timer) clearTimeout(timer);
+            if (next === "timeout") {
+              failed = true;
+              break;
+            }
+            const { value, done } = next;
             if (done) break;
             const chunk = dec.decode(value, { stream: true });
             if (started) {
