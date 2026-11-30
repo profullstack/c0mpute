@@ -620,6 +620,48 @@ marketer_status { "id": "<id>" }`,
     ],
   },
   {
+    slug: "builder",
+    label: "c0mpute builder",
+    desc: "an AI developer that builds and ships your web app, billed at 2x cost",
+    summary:
+      "Rent an AI developer that plans your web app as files, writes each one with models on the c0mpute network, syntax-checks and unit-tests it in a sandboxed container on our own exec hosts, fixes what fails, deploys the site to c0mpute hosting and hands you the source for your own c0mpute git repo. You pay 2x what each run costs (model tokens at the network's posted price, builder server time, container time and deploy, each a line in the report) from your c0mpute balance, under a spend cap you set.",
+    install: INSTALL,
+    example: `c0mpute rent builder start "A PWA that tracks dive logs: date, site, depth, notes; works offline" --cap 5`,
+    result:
+      "The build starts within a minute. `c0mpute rent builder show <id>` prints each step (plan, files written, checks, fixes, deploy), the live URL once the network has copies, and the run's cost lines and charge. A run that did nothing costs nothing, and it stops before any step that could pass your cap.",
+    useCases: [
+      {
+        title: "From an idea to a live PWA",
+        text: "Describe who it is for and what it does. Version 1 builds static web apps: HTML, CSS and plain JavaScript modules, optionally installable and offline, with unit tests on node:test, no npm dependencies and no server code.",
+        example: `c0mpute rent builder start "A tip calculator PWA: bill, tip percent, split between people, remembers the last percent" --name tipjar --cap 3
+c0mpute rent builder show <id>`,
+      },
+      {
+        title: "Ask for changes, one metered run each",
+        text: "Each change is its own run: the builder picks the files the request touches, rewrites them, checks again and redeploys to the same site.",
+        example: `c0mpute rent builder run <id> "add a dark mode toggle and a CSV export"
+c0mpute rent builder show <id>`,
+      },
+      {
+        title: "Keep the source in your own repo",
+        text: "The source is yours. Pull it and push it to a private c0mpute git repo signed by your own key; c0mpute.com never holds that key.",
+        example: `c0mpute rent builder pull <id> ./tipjar --push
+cd tipjar && npm test`,
+      },
+      {
+        title: "Start from a stack selection or an agent",
+        text: "profullstack.com/stack/build sends its selection here, and the c0mpute MCP server lets an AI agent start and watch a build after it tells you how billing works and you confirm.",
+        example: `# MCP at https://c0mpute.com/api/mcp
+rent_builder { "description": "A dive log PWA ...", "cap_usd": 5, "confirm_charge": true }
+builder_status { "id": "<id>" }`,
+      },
+    ],
+    links: [
+      { href: "/rent/builder", label: "rent a builder" },
+      { href: `${REPO}/dips/0042-rent-builder.md`, label: "DIP 0042" },
+    ],
+  },
+  {
     slug: "browser",
     label: "c0mpute remote browser",
     desc: "a TronBrowser you watch, share and script, $0.005/minute",

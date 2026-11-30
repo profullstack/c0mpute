@@ -46,6 +46,23 @@ export default function RentPage() {
             </Link>
           </p>
         </li>
+        <li className="gallery-card subgrid-card squircle">
+          <h2 className="font-bold text-base">
+            <Link href="/rent/builder" className="!border-0 text-[var(--color-fg)] hover:text-[var(--color-accent)]">
+              Rent-a-builder
+            </Link>
+          </h2>
+          <p className="text-sm leading-6">An AI developer that plans your web app, writes and tests it in a sandbox, deploys it and hands you the source.</p>
+          <p className="text-xs text-[var(--color-dim)]">Models on the c0mpute network, checks on our exec hosts, c0mpute hosting</p>
+          <p className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>
+              <strong className="accent">2x cost</strong> · your spend cap
+            </span>
+            <Link href="/rent/builder">
+              <span aria-hidden="true">→ </span>rent a builder
+            </Link>
+          </p>
+        </li>
       </ul>
       <div className="max-w-3xl">
         <RentPanel price={PRICE_USD_PER_DAY} next="/rent" />
