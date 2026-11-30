@@ -7,7 +7,7 @@
 [module]
 id          = "transcode"
 name        = "FFmpeg Transcoding"
-version     = "0.3.136"
+version     = "0.3.137"
 kind        = "workload"
 category    = "media"
 status      = "available"
