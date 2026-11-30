@@ -92,6 +92,9 @@ def hashcat_argv(job: dict, hashes: Path, potfile: Path, cache: Path = CACHE_DIR
     argv = [
         "hashcat",
         "--quiet",
+        # Containers/VMs have no "real" OpenCL device by hashcat's self-check,
+        # which otherwise aborts nonzero; --force proceeds (pocl CPU or the GPU).
+        "--force",
         "--potfile-path", str(potfile),
         "-m", str(int(job["hash_mode"])),
     ]

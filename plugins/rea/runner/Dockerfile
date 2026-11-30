@@ -26,11 +26,14 @@ ENV PYTHONUNBUFFERED=1 \
     NODE_ENV=production \
     npm_config_update_notifier=false
 
-# python3 for the runner wrapper, radare2 for open binary analysis, plus the
-# tools REA shells out to for APK/.NET. git + ca-certificates for npm.
+# python3 for the runner wrapper, plus the open tools REA shells out to for
+# triage (binutils = objdump/strings/nm, file, unzip for APK/Electron). git +
+# ca-certificates for npm. radare2 / Ghidra / Hopper are opt-in integrations
+# and are not baked in here (radare2 is not in Debian stable); add them in a
+# downstream layer if a node wants deeper disassembly.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      python3 ca-certificates git radare2 unzip binutils file \
+      python3 ca-certificates git unzip binutils file \
  && rm -rf /var/lib/apt/lists/*
 
 # Install rea-agents at the pinned version into a global prefix so `npx

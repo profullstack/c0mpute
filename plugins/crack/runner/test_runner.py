@@ -74,6 +74,7 @@ class Argv(unittest.TestCase):
         argv = runner.hashcat_argv(good_job(), Path("/job/hashes.txt"),
                                    Path("/job/cracked.pot"), cache=Path("/cache"))
         self.assertEqual(argv[0], "hashcat")
+        self.assertIn("--force", argv)  # proceed under pocl CPU / VM self-check
         self.assertIn("-a", argv)
         self.assertEqual(argv[argv.index("-a") + 1], "0")
         self.assertIn("/cache/wordlists/rockyou.txt", argv)
