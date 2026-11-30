@@ -1297,15 +1297,9 @@ async fn say_on_session(
             ApiError(status, message)
         })?;
 
-    let wav = tokio::fs::read(&spoken.wav).await.map_err(|error| {
-        ApiError(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not read the synthesized audio: {error}"),
-        )
-    })?;
     // The caller is about to play this down a phone line, so the timings ride
     // in headers: it can watch its realtime factor without parsing the body.
-    let mut response = (StatusCode::OK, wav).into_response();
+    let mut response = (StatusCode::OK, spoken.wav).into_response();
     let out = response.headers_mut();
     out.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
     if let Ok(value) = HeaderValue::from_str(&spoken.synth_ms.to_string()) {

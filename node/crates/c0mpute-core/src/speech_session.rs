@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -102,14 +103,26 @@ struct SaidLine {
     error: Option<String>,
 }
 
-/// One utterance's result: where the audio is and what it cost.
+/// One utterance's result: the audio and what it cost.
 #[derive(Debug, Clone, Serialize)]
 pub struct Spoken {
-    pub wav: PathBuf,
+    /// The WAV bytes, read while the session still held its worker. Handing
+    /// back a path instead let a `close` (or a sibling's failure) delete the
+    /// file between the render and the read (#508).
+    pub wav: Vec<u8>,
     /// Seconds of audio produced.
     pub seconds: f32,
     /// Milliseconds spent synthesizing, as the worker measured it.
     pub synth_ms: u64,
+}
+
+/// How one utterance went, as distinct from whether the worker survived it.
+enum Utterance {
+    /// The worker wrote the WAV.
+    Said { seconds: f32, synth_ms: u64 },
+    /// The worker answered `ok: false` for this line and is still serving.
+    /// Only this line failed; the worker and every session sharing it are fine.
+    Failed(anyhow::Error),
 }
 
 /// A Python worker holding a loaded Kokoro, fed one line of JSON per utterance.
@@ -186,6 +199,10 @@ impl WarmWorker {
 
     /// Speak one line. The worker writes the WAV itself and tells us how long
     /// it took, so a caller can see the realtime factor it is getting.
+    ///
+    /// `Err` means the worker itself is gone (closed pipe, timeout, garbage on
+    /// stdout); `Ok(Utterance::Failed)` means it reported a failure for this
+    /// one line and kept serving, which is no reason to drop it.
     async fn say(
         &mut self,
         text: &str,
@@ -194,7 +211,7 @@ impl WarmWorker {
         speed: f32,
         exaggeration: Option<f32>,
         out: &std::path::Path,
-    ) -> Result<Spoken> {
+    ) -> Result<Utterance> {
         self.next_id += 1;
         let mut request = serde_json::json!({
             "id": self.next_id.to_string(),
@@ -222,13 +239,12 @@ impl WarmWorker {
         let said: SaidLine = serde_json::from_str(&answer)
             .with_context(|| format!("warm worker said {answer:.200}"))?;
         if !said.ok {
-            bail!(
+            return Ok(Utterance::Failed(anyhow::anyhow!(
                 "the warm speech worker could not say it: {}",
                 said.error.unwrap_or_else(|| "no reason given".into())
-            );
+            )));
         }
-        Ok(Spoken {
-            wav: out.to_path_buf(),
+        Ok(Utterance::Said {
             seconds: said.seconds,
             synth_ms: said.ms,
         })
@@ -255,6 +271,10 @@ struct Session {
     load_ms: u64,
     dir: PathBuf,
     utterances: Mutex<u64>,
+    /// Set by `close`, read under the worker lock: a line that was queued
+    /// behind a sibling's render when its session closed must not then render
+    /// into the directory `close` is removing (#508).
+    closed: AtomicBool,
 }
 
 /// What `open` tells the caller.
@@ -346,6 +366,7 @@ impl SessionStore {
             load_ms,
             dir,
             utterances: Mutex::new(0),
+            closed: AtomicBool::new(false),
         });
         self.inner.write().await.insert(session.clone(), entry);
         info!(%session, voice, load_ms, "opened a warm speech session");
@@ -386,16 +407,44 @@ impl SessionStore {
         };
         let out = session.dir.join(format!("{index:06}.wav"));
 
-        // One utterance at a time per session: the worker is a single pipe,
-        // and a phone call speaks in sequence anyway.
-        let spoken = {
+        // One utterance at a time per worker: it is a single pipe, shared by
+        // every session on its engine, and a phone call speaks in sequence
+        // anyway. Everything that touches the session's directory happens
+        // under this lock, and so does `close`'s removal of it, so a close can
+        // never delete a file a render is writing or a caller is about to read.
+        let outcome: Result<Result<Spoken>> = {
             let mut worker = session.worker.lock().await;
-            worker
+            if session.closed.load(Ordering::Acquire) {
+                bail!(
+                    "no warm speech session {session_id}: it was closed while this line waited its turn"
+                );
+            }
+            // Cheap, and it keeps a directory something else swept away
+            // (a tmp cleaner) from failing every line of a live call.
+            tokio::fs::create_dir_all(&session.dir)
+                .await
+                .context("create the warm session's audio directory")?;
+            match worker
                 .say(text, &session.voice, locale, speed, exaggeration, &out)
                 .await
+            {
+                Err(broken) => Err(broken),
+                Ok(Utterance::Failed(error)) => Ok(Err(error)),
+                Ok(Utterance::Said { seconds, synth_ms }) => {
+                    let read = tokio::fs::read(&out)
+                        .await
+                        .with_context(|| format!("could not read the synthesized audio {}", out.display()));
+                    let _ = tokio::fs::remove_file(&out).await;
+                    Ok(read.map(|wav| Spoken {
+                        wav,
+                        seconds,
+                        synth_ms,
+                    }))
+                }
+            }
         };
-        match spoken {
-            Ok(spoken) => {
+        match outcome {
+            Ok(Ok(spoken)) => {
                 *session.last_used.lock().await = Instant::now();
                 debug!(
                     session = %session_id,
@@ -404,6 +453,14 @@ impl SessionStore {
                     "warm session spoke"
                 );
                 Ok(spoken)
+            }
+            Ok(Err(error)) => {
+                // The worker answered and is still serving: only this line
+                // failed. Tearing down every session that shares the worker
+                // here turned one bad line into a minute of failures for every
+                // caller on the voice (#508).
+                warn!(session = %session_id, err = %error, "a warm speech session could not say one line; keeping the worker");
+                Err(error)
             }
             Err(error) => {
                 // A broken worker is not worth keeping. Every session on the
@@ -431,14 +488,22 @@ impl SessionStore {
     /// Close a session and let its model go.
     pub async fn close(&self, session_id: &str) -> bool {
         let removed = self.inner.write().await.remove(session_id);
-        if let Some(session) = removed {
-            let dir = session.dir.clone();
-            drop(session);
-            let _ = tokio::fs::remove_dir_all(dir).await;
-            info!(session = %session_id, "closed a warm speech session");
-            return true;
-        }
-        false
+        let Some(session) = removed else {
+            return false;
+        };
+        session.closed.store(true, Ordering::Release);
+        // The worker is shared with every other session on this engine and
+        // may be rendering for one of them, or for this one, right now.
+        // Remove the directory under the worker lock so an in-flight line
+        // finishes and is read first, and a queued one sees `closed` instead
+        // of writing into a directory that is gone. Off this task, so closing
+        // never waits on somebody else's render.
+        tokio::spawn(async move {
+            let _worker = session.worker.lock().await;
+            let _ = tokio::fs::remove_dir_all(&session.dir).await;
+        });
+        info!(session = %session_id, "closed a warm speech session");
+        true
     }
 
     /// Drop every session idle past the TTL. Called on open, and worth calling
@@ -682,6 +747,154 @@ mod tests {
             "{error}"
         );
         assert!(!store.close("nope").await);
+        assert!(store.list().await.is_empty());
+    }
+
+    /// Stands in for the Python worker: writes a WAV to `out` the way
+    /// soundfile does (failing if the directory is gone), answers `ok: false`
+    /// for a line containing FAIL, and keeps serving either way.
+    const FAKE_WORKER: &str = r#"while IFS= read -r line; do
+  out=$(printf '%s\n' "$line" | sed -n 's/.*"out":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *FAIL*) echo '{"ok":false,"error":"the model choked on this line"}'; continue ;;
+  esac
+  if printf 'RIFF0000WAVE' > "$out" 2>/dev/null; then
+    echo '{"ok":true,"seconds":0.5,"ms":1}'
+  else
+    echo '{"ok":false,"error":"Error opening the output: System error"}'
+  fi
+done"#;
+
+    fn fake_worker() -> Arc<Mutex<WarmWorker>> {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(FAKE_WORKER)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start the fake speech worker");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        Arc::new(Mutex::new(WarmWorker {
+            child,
+            stdin,
+            stdout,
+            load_ms: 0,
+            next_id: 0,
+        }))
+    }
+
+    /// Add a session on `worker` the way `open` does, minus the voice checks.
+    async fn add_session(
+        store: &SessionStore,
+        worker: &Arc<Mutex<WarmWorker>>,
+        root: &std::path::Path,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = root.join("sessions").join(&id);
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let now = Instant::now();
+        let session = Arc::new(Session {
+            engine: "kokoro",
+            voice: "am_onyx".into(),
+            worker: worker.clone(),
+            last_used: Mutex::new(now),
+            opened_at: now,
+            load_ms: 0,
+            dir,
+            utterances: Mutex::new(0),
+            closed: AtomicBool::new(false),
+        });
+        store.inner.write().await.insert(id.clone(), session);
+        id
+    }
+
+    fn ids(list: &[SessionSummary]) -> Vec<String> {
+        let mut ids: Vec<String> = list.iter().map(|s| s.session.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_mid_line_leaves_the_shared_worker_and_its_siblings_alone() {
+        // #508: Board restarted, so its old process closed its am_onyx session
+        // while a line for it was queued on the worker both processes shared.
+        // The close deleted the session's directory, the render failed with
+        // "Error opening .../000003.wav", and that failure dropped every
+        // session on the worker, so the new process's lines failed too.
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new();
+        let worker = fake_worker();
+        let old = add_session(&store, &worker, root.path()).await;
+        let new = add_session(&store, &worker, root.path()).await;
+
+        // A render for some session is in progress: the worker is busy.
+        let busy = worker.lock().await;
+        let queued = {
+            let store = store.clone();
+            let old = old.clone();
+            tokio::spawn(async move { store.say(&old, "goodbye", "en-us", 1.0, None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(store.close(&old).await);
+        drop(busy);
+
+        let error = queued.await.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("no warm speech session"),
+            "a line for a closed session should say so: {error:#}"
+        );
+        assert_eq!(ids(&store.list().await), vec![new.clone()]);
+
+        let spoken = store.say(&new, "hello", "en-us", 1.0, None).await.unwrap();
+        assert!(spoken.wav.starts_with(b"RIFF"), "{:?}", spoken.wav);
+        assert!(!root.path().join("sessions").join(&new).join("000001.wav").exists());
+
+        // And the closed session's directory does go, once the worker is free.
+        let gone = root.path().join("sessions").join(&old);
+        for _ in 0..50 {
+            if !gone.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!gone.exists());
+    }
+
+    #[tokio::test]
+    async fn one_failed_line_does_not_drop_the_sessions_sharing_the_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new();
+        let worker = fake_worker();
+        let one = add_session(&store, &worker, root.path()).await;
+        let two = add_session(&store, &worker, root.path()).await;
+
+        let error = store.say(&one, "FAIL", "en-us", 1.0, None).await.unwrap_err();
+        assert!(error.to_string().contains("could not say it"), "{error:#}");
+
+        let mut both = vec![one.clone(), two.clone()];
+        both.sort();
+        assert_eq!(ids(&store.list().await), both);
+        assert!(store.say(&one, "again", "en-us", 1.0, None).await.unwrap().wav.starts_with(b"RIFF"));
+        assert!(store.say(&two, "hello", "en-us", 1.0, None).await.unwrap().wav.starts_with(b"RIFF"));
+    }
+
+    #[tokio::test]
+    async fn a_dead_worker_still_drops_every_session_sharing_it() {
+        // The cascade exists so a reopen cannot be handed a dead worker from a
+        // sibling (2026-11-22); keep it for workers that are actually gone.
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new();
+        let worker = fake_worker();
+        let one = add_session(&store, &worker, root.path()).await;
+        let _two = add_session(&store, &worker, root.path()).await;
+        {
+            let mut worker = worker.lock().await;
+            worker.child.kill().await.unwrap();
+        }
+        assert!(store.say(&one, "hello", "en-us", 1.0, None).await.is_err());
         assert!(store.list().await.is_empty());
     }
 }

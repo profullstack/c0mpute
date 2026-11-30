@@ -428,8 +428,7 @@ async fn run_tts_job(
         // Model load dominates a one-shot job (Chatterbox ~10-30 s), so these
         // engines speak through a warm worker this node keeps between jobs.
         let spoken = warm_say(&inline).await?;
-        fs::copy(&spoken, &output_path).await?;
-        let _ = fs::remove_file(&spoken).await;
+        fs::write(&output_path, &spoken).await?;
     } else {
         let request = serde_json::json!({
             "text": inline.text,
@@ -453,7 +452,7 @@ async fn run_tts_job(
 
 /// One warm session per voice, held for the life of the worker (idle ones
 /// are reaped by the store). Sessions on one engine share a single model.
-async fn warm_say(inline: &TtsJobInline) -> Result<std::path::PathBuf> {
+async fn warm_say(inline: &TtsJobInline) -> Result<Vec<u8>> {
     use std::collections::HashMap;
     use std::sync::OnceLock;
     static STORE: OnceLock<crate::speech_session::SessionStore> = OnceLock::new();
@@ -477,10 +476,13 @@ async fn warm_say(inline: &TtsJobInline) -> Result<std::path::PathBuf> {
             .await
         {
             Ok(spoken) => return Ok(spoken.wav),
-            // The store drops a broken session; forget it and open a new one once.
+            // The store drops a broken session itself but keeps one whose
+            // worker only failed this line; close ours either way, forget it,
+            // and open a new one once.
             Err(error) if attempt == 0 => {
                 warn!(voice = %inline.voice, err = %error, "warm TTS session failed; reopening");
                 ids.lock().await.remove(&inline.voice);
+                store.close(&id).await;
             }
             Err(error) => return Err(error),
         }
