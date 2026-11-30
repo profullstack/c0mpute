@@ -7,6 +7,7 @@
 // "anon-xxxxxx" handles. Never an email, DID, CoinPay sub, wallet, IP,
 // account id, API key, prompt or job content. See ./anon.ts.
 import { MARKET_FEE_PCT } from "../market";
+import { cleanNodeName } from "../node-name";
 import {
   MIN_PARTICIPANTS,
   TOP_N,
@@ -206,7 +207,7 @@ export function buildLeaderboard(inp: LeaderboardInputs): LeaderboardPayload {
   const nodeInfo = new Map(inp.nodes.map((n) => [n.id, n]));
   const nickname = (id: string) => {
     const n = nodeInfo.get(id)?.name;
-    return typeof n === "string" && /^[a-z0-9_-]{1,32}$/i.test(n) ? n : null;
+    return typeof n === "string" && !n.includes("{") ? cleanNodeName(n) : null;
   };
 
   const boards = {} as Record<Window, WindowBoards>;

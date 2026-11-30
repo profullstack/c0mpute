@@ -65,6 +65,8 @@ pub fn node_state() -> Value {
         "v": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "paused": c0mpute_core::fleet_pause::paused(),
+        "name": c0mpute_core::capabilities::node_name(),
+        "hostname": c0mpute_core::capabilities::expand_node_name("{host}"),
         "settings": settings,
         "effective": {
             "served_models": served,
@@ -107,6 +109,54 @@ pub fn apply_setting(action: &str, args: &str) -> std::result::Result<(String, b
         "restart": restart,
         "note": note,
     });
+    Ok((report.to_string(), restart))
+}
+
+/// Apply a `name` command: write (or remove) `~/.c0mpute/name`, the public name
+/// in this node's ad. `{host}` becomes this machine's hostname. Returns
+/// (report text, whether the worker must restart to advertise it).
+pub fn apply_name(args: &str) -> std::result::Result<(String, bool), String> {
+    use c0mpute_core::capabilities::{expand_node_name, node_name, node_name_path, sanitize_node_name};
+    let parsed: Value = serde_json::from_str(if args.trim().is_empty() { "{}" } else { args }).map_err(|_| "args are not JSON".to_string())?;
+    let path = node_name_path().ok_or("no home directory for ~/.c0mpute")?;
+    let before = node_name();
+    let want = match &parsed["name"] {
+        Value::Null => None,
+        Value::String(raw) => Some(
+            sanitize_node_name(&expand_node_name(raw)).ok_or_else(|| format!("{raw:?} is not a valid name (a handle, or a DNS-style name like inference.vienna.profullstack.com)"))?,
+        ),
+        _ => return Err("args: {name: string | null}".into()),
+    };
+    let on_disk = std::fs::read_to_string(&path).ok().and_then(|s| sanitize_node_name(&s));
+    let changed = on_disk != want;
+    if changed {
+        match &want {
+            Some(n) => {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+                }
+                std::fs::write(&path, format!("{n}\n")).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+            }
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("could not remove {}: {e}", path.display())),
+            },
+        }
+    }
+    let env_wins = std::env::var("C0MPUTE_NAME").is_ok_and(|v| !v.trim().is_empty());
+    // The ad is built at start: restart when what it would say has changed.
+    let restart = changed && !env_wins && node_name() != before;
+    let note = if env_wins {
+        "saved, but C0MPUTE_NAME is set for this worker and wins over the file"
+    } else if restart {
+        "restarting after running jobs finish so the ad carries the new name"
+    } else if changed {
+        "saved"
+    } else {
+        "already set"
+    };
+    let report = json!({"action": "name", "changed": changed, "name": want, "path": path.display().to_string(), "restart": restart, "note": note});
     Ok((report.to_string(), restart))
 }
 
@@ -292,6 +342,19 @@ async fn poll_once(rec: &LinkRecord) -> Result<()> {
                     }
                 }
             }
+            "name" => match apply_name(c["args"].as_str().unwrap_or("{}")) {
+                Ok((out, restart)) => {
+                    report(rec, &id, true, &out).await;
+                    if restart {
+                        #[cfg(unix)]
+                        {
+                            let e = c0mpute_update::drain_and_reexec().await;
+                            warn!(err = %e, "fleet: restart for a new name failed; it shows after the next restart");
+                        }
+                    }
+                }
+                Err(why) => report(rec, &id, false, &format!("refused by the node: {why}")).await,
+            },
             a if c0mpute_core::fleet_settings::handles(a) => match apply_setting(a, c["args"].as_str().unwrap_or("{}")) {
                 Ok((out, restart)) => {
                     report(rec, &id, true, &out).await;
@@ -383,6 +446,10 @@ mod tests {
         assert!(apply_setting("hosting", "not json").is_err());
         assert!(apply_setting("hosting", r#"{"on":"yes"}"#).is_err());
         assert!(apply_setting("models", r#"{"models":["a b"]}"#).is_err());
+        assert!(apply_name("not json").is_err());
+        assert!(apply_name(r#"{"name":"has space.com"}"#).is_err());
+        assert!(apply_name(r#"{"name":"a..b"}"#).is_err());
+        assert!(apply_name(r#"{"name":7}"#).is_err());
     }
 
     #[test]

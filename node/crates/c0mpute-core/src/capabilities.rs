@@ -354,10 +354,91 @@ pub fn referral_claim_path() -> Option<std::path::PathBuf> {
 /// `C0MPUTE_NAME` wins; otherwise `~/.c0mpute/name` (or `$C0MPUTE_HOME/name`),
 /// written by `c0mpute name <handle>` or `install.sh --name <handle>`. Give
 /// every machine you run the same name and the board groups them under it.
-/// Unlike `ref` (who invited you), this is who runs the node. Same rules as a
-/// referral handle: public, unverified, lowercase `[a-z0-9_-]`, up to 32.
+/// Unlike `ref` (who invited you), this is who runs the node. Public and
+/// unverified: a plain handle (`profullstack`) or a DNS-style name for this
+/// one machine (`inference.vienna.profullstack.com`), see
+/// [`sanitize_node_name`]; the board groups names by [`node_group`].
 pub fn node_name() -> Option<String> {
-    handle_setting("C0MPUTE_NAME", "name")
+    let raw = std::env::var("C0MPUTE_NAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::fs::read_to_string(node_name_path()?).ok())?;
+    sanitize_node_name(&raw)
+}
+
+/// Longest node name: room for `use.location.operator-domain.tld`.
+pub const MAX_NODE_NAME: usize = 96;
+
+/// A node name, lowercased, or nothing. Either a plain handle (the referral
+/// rule, [`sanitize_ref`]) or a DNS-style name: dot-separated labels of
+/// `[a-z0-9_-]`, each 1..=63 long and not starting or ending with `-`, at most
+/// [`MAX_NODE_NAME`] in all. Printed into public pages, so nothing else gets
+/// through. Shared with the status aggregator, which re-checks every ad.
+pub fn sanitize_node_name(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !name.contains('.') {
+        return sanitize_ref(&name);
+    }
+    let ok = name.len() <= MAX_NODE_NAME
+        && name.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    ok.then_some(name)
+}
+
+/// Who a node name belongs to, for grouping on the board: the last two labels
+/// of a DNS-style name (`inference.vienna.profullstack.com` ->
+/// `profullstack.com`), or a plain handle as it is.
+pub fn node_group(name: &str) -> String {
+    let labels: Vec<&str> = name.split('.').collect();
+    if labels.len() <= 2 {
+        return name.to_string();
+    }
+    labels[labels.len() - 2..].join(".")
+}
+
+/// `{host}` in a node name, replaced with this machine's hostname (lowercased;
+/// characters a name cannot hold become `-`). Lets one fleet command name every
+/// node after its hostname: `c0mpute fleet name --all '{host}'`.
+pub fn expand_node_name(raw: &str) -> String {
+    if !raw.contains("{host}") {
+        return raw.to_string();
+    }
+    raw.replace("{host}", &hostname_for_name())
+}
+
+fn hostname_for_name() -> String {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+        })
+        .unwrap_or_default();
+    let labels: Vec<String> = raw
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+        .split('.')
+        .map(|l| {
+            let l: String = l
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                .take(63)
+                .collect();
+            l.trim_matches('-').to_string()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    if labels.is_empty() { "node".to_string() } else { labels.join(".") }
 }
 
 /// Where `c0mpute name` stores the nickname: `$C0MPUTE_HOME/name`, else
@@ -994,6 +1075,31 @@ mod tests {
         assert_eq!(sanitize_ref("has space"), None);
         assert_eq!(sanitize_ref("<script>"), None);
         assert_eq!(sanitize_ref(&"a".repeat(33)), None);
+    }
+
+    #[test]
+    fn node_names_take_handles_and_dns_style_names() {
+        assert_eq!(sanitize_node_name(" Profullstack\n").as_deref(), Some("profullstack"));
+        assert_eq!(
+            sanitize_node_name("Inference.Vienna.Profullstack.com.").as_deref(),
+            Some("inference.vienna.profullstack.com")
+        );
+        assert_eq!(sanitize_node_name("dev2-vienna.profullstack.com").as_deref(), Some("dev2-vienna.profullstack.com"));
+        assert_eq!(sanitize_node_name("a..b"), None);
+        assert_eq!(sanitize_node_name(".a.b"), None);
+        assert_eq!(sanitize_node_name("-a.b"), None);
+        assert_eq!(sanitize_node_name("a.b-"), None);
+        assert_eq!(sanitize_node_name("a b.c"), None);
+        assert_eq!(sanitize_node_name("<x>.com"), None);
+        assert_eq!(sanitize_node_name(&format!("{}.com", "a".repeat(64))), None);
+        assert_eq!(sanitize_node_name(&format!("{}b.com", "a.".repeat(46))), None);
+        assert_eq!(node_group("inference.vienna.profullstack.com"), "profullstack.com");
+        assert_eq!(node_group("dev2-vienna.profullstack.com"), "profullstack.com");
+        assert_eq!(node_group("profullstack.com"), "profullstack.com");
+        assert_eq!(node_group("profullstack"), "profullstack");
+        let n = expand_node_name("{host}");
+        assert!(!n.contains('{') && sanitize_node_name(&n).is_some(), "{n}");
+        assert_eq!(expand_node_name("dev.sfo.profullstack.com"), "dev.sfo.profullstack.com");
     }
 
     #[test]

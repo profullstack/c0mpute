@@ -19,8 +19,10 @@ import { nodeKey, type OperatorNode } from "../earnings/store";
 import type { NodeRow } from "../nodes";
 import type { AccountStore, NodeMeta } from "./store";
 import { cleanTags } from "./store";
+import { cleanNodeName } from "../node-name";
+export { cleanNodeName };
 
-export const NODE_ACTIONS = ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage"] as const;
+export const NODE_ACTIONS = ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "name"] as const;
 /** Node settings: applied by the node to `<config dir>/fleet-settings.json` (node/crates/c0mpute-core/src/fleet_settings.rs). */
 export const SETTING_ACTIONS = ["models", "house-models", "uncensored", "hosting", "storage"] as const;
 /** Most models one allowlist may name (fleet_settings.rs MAX_MODELS). */
@@ -46,7 +48,8 @@ export const validModelId = (m: string) => m.length > 0 && m.length <= 128 && /^
  * are refused. pause/resume/update/restart carry none; the settings:
  *   models {models: string[]} (empty = every model the node has),
  *   house-models | uncensored | hosting | storage {on: true | false | null}
- *   (null hands the setting back to the node's own config).
+ *   (null hands the setting back to the node's own config);
+ *   name {name: string | null} (the public name; the node restarts to advertise it).
  */
 export function nodeArgs(action: NodeAction, args: Record<string, unknown>): Record<string, unknown> | string {
   if (action === "models") {
@@ -63,6 +66,12 @@ export function nodeArgs(action: NodeAction, args: Record<string, unknown>): Rec
     if (out.length > MAX_MODELS) return `at most ${MAX_MODELS} models`;
     return { models: out };
   }
+  if (action === "name") {
+    if (args.name === null || args.clear === true) return { name: null };
+    const name = typeof args.name === "string" ? cleanNodeName(args.name) : null;
+    if (!name) return `name: {name: "inference.vienna.profullstack.com"} (a handle, a DNS-style name, or {host} for the node's hostname; null clears it)`;
+    return { name };
+  }
   if ((SETTING_ACTIONS as readonly string[]).includes(action)) {
     const on = args.on;
     if (on === true || on === false || on === null) return { on };
@@ -77,6 +86,8 @@ export type NodeState = {
   v: number;
   version: string | null;
   paused: boolean | null;
+  name: string | null;
+  hostname: string | null;
   settings: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null };
   effective: { served_models: string[]; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null };
   disk: { free_bytes: number; total_bytes: number } | null;
@@ -100,6 +111,8 @@ export function cleanNodeState(raw: unknown): NodeState | null {
     v: Number(r.v) || 1,
     version: typeof r.version === "string" ? r.version.slice(0, 32) : null,
     paused: bool(r.paused),
+    name: typeof r.name === "string" ? cleanNodeName(r.name) : null,
+    hostname: typeof r.hostname === "string" && !r.hostname.includes("{") ? cleanNodeName(r.hostname.slice(0, 96)) : null,
     settings: { models: strs(st.models), house_models: bool(st.house_models), uncensored: bool(st.uncensored), hosting: bool(st.hosting), storage: bool(st.storage) },
     effective: { served_models: strs(ef.served_models) ?? [], house_models: bool(ef.house_models), uncensored: bool(ef.uncensored), hosting: bool(ef.hosting), storage: bool(ef.storage) },
     disk: free != null && total != null && total > 0 ? { free_bytes: free, total_bytes: total } : null,

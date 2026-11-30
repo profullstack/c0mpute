@@ -174,14 +174,17 @@ enum Cmd {
     },
     /// Your node's nickname on c0mpute.com/nodes (who runs it).
     ///
-    /// `c0mpute name` prints it, `c0mpute name <handle>` sets it, `c0mpute
-    /// name --clear` removes it. Use the same handle on every machine you run
-    /// and the board groups them under it. Lowercase a-z, 0-9, `-` and `_`, up
-    /// to 32 characters; public and unverified. Stored in `~/.c0mpute/name`
-    /// (`C0MPUTE_NAME` overrides it). A running worker picks a change up on
-    /// restart.
+    /// `c0mpute name` prints it, `c0mpute name <name>` sets it, `c0mpute
+    /// name --clear` removes it. Either one handle for every machine you run
+    /// (`profullstack`) or a DNS-style name per machine
+    /// (`inference.vienna.profullstack.com`); the board groups DNS-style names
+    /// by their last two labels (`profullstack.com`). `{host}` stands for this
+    /// machine's hostname. Lowercase a-z, 0-9, `-`, `_` and `.`, up to 96
+    /// characters (a plain handle: 32); public and unverified. Stored in
+    /// `~/.c0mpute/name` (`C0MPUTE_NAME` overrides it). A running worker picks
+    /// a change up on restart. For a whole fleet: `c0mpute fleet name`.
     Name {
-        /// The nickname to set, e.g. `profullstack`.
+        /// The name to set, e.g. `profullstack` or `inference.vienna.profullstack.com`.
         handle: Option<String>,
         /// Remove the nickname.
         #[arg(long, conflicts_with = "handle")]
@@ -3015,7 +3018,7 @@ fn run_private(cmd: Option<PrivateCmd>, config_path: &std::path::Path) -> Result
 }
 
 fn run_name(handle: Option<String>, clear: bool) -> Result<()> {
-    use c0mpute_core::capabilities::{node_name, node_name_path, sanitize_ref};
+    use c0mpute_core::capabilities::{expand_node_name, node_name, node_name_path, sanitize_node_name};
     let path = node_name_path().context("cannot find a home directory for ~/.c0mpute")?;
     let apply = "(apply: c0mpute worker stop && c0mpute worker start -d)";
     if clear {
@@ -3025,8 +3028,10 @@ fn run_name(handle: Option<String>, clear: bool) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
         }
     } else if let Some(raw) = handle {
-        let name = sanitize_ref(&raw).with_context(|| {
-            format!("{raw:?} is not a valid nickname: use a-z, 0-9, - or _, up to 32 characters")
+        let name = sanitize_node_name(&expand_node_name(&raw)).with_context(|| {
+            format!(
+                "{raw:?} is not a valid name: a handle (a-z, 0-9, - or _, up to 32) or a DNS-style name like inference.vienna.profullstack.com (up to 96)"
+            )
         })?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
