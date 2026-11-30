@@ -228,7 +228,7 @@ export async function streamChatText(
     const ms = started ? (opts.idleMs ?? STEP_IDLE_MS) : (opts.firstByteMs ?? STEP_FIRST_BYTE_MS);
     const why = started
       ? `the node stopped answering (nothing for ${Math.round(ms / 1000)} s); try again`
-      : `no node started on this within ${Math.round(ms / 60_000)} min; the network is busy, try again in a minute`;
+      : `no node started on this within ${ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`}; the network is busy, try again in a minute`;
     timer = setTimeout(() => idle.abort(new DOMException(why, "TimeoutError")), ms);
   };
   const reason = (e: unknown) => (idle.signal.aborted && idle.signal.reason instanceof Error ? idle.signal.reason : e);

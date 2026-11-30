@@ -41,7 +41,8 @@ export default async function RentBuilderPage({ searchParams }: { searchParams: 
         <p className="text-sm leading-7">
           <strong className="accent">Price: 2x cost, measured per run, line by line.</strong> Model tokens at the network&apos;s posted price (
           <a href="https://infernetprotocol.com/api/v1/pricing">live prices</a>, billed by the network), builder server time, sandboxed container time,
-          and deploy (free today: the network&apos;s free hosting copies). The builder fee is the rest of 2x. A run that did nothing costs nothing; it
+          and deploy (free today: the network&apos;s free hosting copies). If the network cannot answer a step within about 20 seconds, OpenAI or
+          Anthropic writes it instead: that call is its own &quot;fallback&quot; line at the provider&apos;s list price. The builder fee is the rest of 2x. A run that did nothing costs nothing; it
           stops before any step that could pass your spend cap, and pauses when your balance runs out.
         </p>
         <p className="text-xs leading-6 text-[var(--color-dim)]">

@@ -10,6 +10,7 @@ import { pickNode } from "../chat/push-http";
 import { balanceFor, cloudSql, env, infernet, json, pushStore, siteUrl } from "../chat/server";
 import { execService } from "../exec/server";
 import { DEFAULT_MODELS, price, renterLlm } from "../marketer/server";
+import { aiFallback } from "../ai/fallback";
 import { BuilderError, createBuilderService, DEFAULT_BOX_USD_PER_HOUR, DEFAULT_HOST_USD_PER_HOUR, type BuilderService, type Charger, type ExecOutcome } from "./service";
 import { createBuilderStore, type Deploy } from "./store";
 
@@ -79,7 +80,8 @@ export const builderService = () =>
       const b = (await balanceFor(sub)) as { admin?: unknown } | null;
       return b?.admin === true;
     },
-    llm: renterLlm(models, 0.3),
+    llm: renterLlm(models, 0.3, "rent.builder"),
+    fallbackPrice: aiFallback().worstPrice(),
     price,
     models: models(),
     exec: runExec,

@@ -14,6 +14,7 @@
     "@c0mpute/shared": "workspace:*",
     "@dbml/core": "13.1.0",
     "@novnc/novnc": "1.7.0",
+    "@profullstack/ai-providers": "^0.3.3",
     "@profullstack/chat-plugins": "^0.4.0",
     "@profullstack/checkout": "^0.1.0",
     "@profullstack/coinpay-onboard": "^0.5.1",

@@ -3,6 +3,12 @@
 
 import type { Row, Sql } from "../chat/store";
 
+/** Columns added after the first release, for tables created before them (duplicate-column errors are ignored). */
+export const BUILDER_MIGRATIONS = [
+  `ALTER TABLE builder_runs ADD COLUMN fallback_usd REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE builder_runs ADD COLUMN fallback TEXT`,
+];
+
 export const BUILDER_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS builders (
      id           TEXT PRIMARY KEY,
@@ -39,6 +45,8 @@ export const BUILDER_SCHEMA = [
      prompt_tokens     INTEGER NOT NULL DEFAULT 0,
      completion_tokens INTEGER NOT NULL DEFAULT 0,
      inference_usd     REAL NOT NULL DEFAULT 0,
+     fallback_usd      REAL NOT NULL DEFAULT 0,
+     fallback          TEXT,
      host_seconds      REAL NOT NULL DEFAULT 0,
      host_usd          REAL NOT NULL DEFAULT 0,
      box_seconds       REAL NOT NULL DEFAULT 0,
@@ -115,6 +123,10 @@ export type Run = {
   prompt_tokens: number;
   completion_tokens: number;
   inference_usd: number;
+  /** A paid OpenAI/Anthropic fallback's cost to us (list price), part of cost_usd. */
+  fallback_usd: number;
+  /** Its cost lines ("fallback: anthropic claude-haiku-5-5, ..."), one per call, or null. */
+  fallback: string | null;
   host_seconds: number;
   host_usd: number;
   box_seconds: number;
@@ -174,6 +186,8 @@ const toRun = (r: Row): Run => ({
   prompt_tokens: Number(r.prompt_tokens ?? 0),
   completion_tokens: Number(r.completion_tokens ?? 0),
   inference_usd: Number(r.inference_usd ?? 0),
+  fallback_usd: Number(r.fallback_usd ?? 0),
+  fallback: s(r.fallback),
   host_seconds: Number(r.host_seconds ?? 0),
   host_usd: Number(r.host_usd ?? 0),
   box_seconds: Number(r.box_seconds ?? 0),
@@ -202,6 +216,8 @@ const R_COLS = [
   "prompt_tokens",
   "completion_tokens",
   "inference_usd",
+  "fallback_usd",
+  "fallback",
   "host_seconds",
   "host_usd",
   "box_seconds",
@@ -230,6 +246,7 @@ export function createBuilderStore(sql: Sql) {
   const ensure = () =>
     (ready ??= (async () => {
       for (const q of BUILDER_SCHEMA) await sql.run(q);
+      for (const q of BUILDER_MIGRATIONS) await sql.run(q).catch(() => {});
     })().catch((e) => {
       ready = null;
       throw e;

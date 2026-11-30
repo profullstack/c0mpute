@@ -71,3 +71,7 @@ publish API, publishing moves there and this DIP is updated.
 - No email report: reports are on the page, the API, the CLI and MCP. Mailing them needs a double opt-in address.
 - No images or threads; one text post per network per run.
 - No review-before-post mode for Bluesky/Mastodon; use hand-off cards for networks you want to post by hand.
+
+## Paid fallback (2026-11-30)
+
+Every model call goes to the c0mpute network first. When the network fails, or no node starts writing within 20 s per model (40 s across the model list; `C0MPUTE_AI_FIRST_TOKEN_MS`, `C0MPUTE_AI_BUDGET_MS`), the call goes to OpenAI or Anthropic through `@profullstack/ai-providers` (`lib/ai/fallback.ts`; the two alternate call by call, a failing one is parked). We pay that provider, so the call becomes its own cost line, `fallback_usd` = the provider's reported tokens x the model's list price, named per call ("fallback: anthropic claude-haiku-5-5, N tokens, $X"). It sits inside `cost_usd`, so the fee (2 x cost - the network-billed tokens) charges it twice, and the spend cap counts the dearest fallback's price. A 402 from the network (the renter's balance) never falls back. With no paid key configured, c0mpute keeps its long waits.
