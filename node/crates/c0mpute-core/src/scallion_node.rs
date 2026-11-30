@@ -1,26 +1,36 @@
 //! Scallion relay participation for a running worker: config, the signed
-//! descriptor it advertises, and the directory of descriptors it hears.
+//! descriptor it advertises, the directory of descriptors it hears, and
+//! (only when the operator turns it on) the experimental relay that carries
+//! circuits.
 //!
-//! This is advertising only. A worker with participation on puts a signed
-//! relay descriptor in its capability ad (`c0mpute/cap/v1`, under
+//! Advertising: a worker with participation on puts a signed relay
+//! descriptor in its capability ad (`c0mpute/cap/v1`, under
 //! `hardware.scallion`), re-signed well before it expires; every node that
 //! keeps a capability registry verifies the descriptors it hears and lists
-//! them. No circuit is built, no stream is opened and nothing is relayed:
-//! the link layer, the stream layer and the exit are not implemented. This
-//! is not a VPN and makes no anonymity claim.
+//! them.
 //!
-//! Defaults: relay (guard + middle) on for every worker, exit off. Exit is
-//! strictly opt-in (`[scallion] exit = true`, `c0mpute scallion exit on`, or
-//! `C0MPUTE_SCALLION_EXIT=1`) and anything unclear about the opt-in leaves
-//! it off. Private mode never participates.
+//! Carrying is separate and OFF by default: `[scallion] carry = true`,
+//! `c0mpute scallion carry on` or `C0MPUTE_SCALLION_CARRY=1` starts the link
+//! layer (`c0mpute_net::scallion_link`) on `/c0mpute/scallion/link/1`, which
+//! forwards circuit cells and, only with the exit opt-in as well, opens exit
+//! streams under the exit policy. Without it the protocol is not even
+//! advertised. The relay is experimental, unreviewed and tested only in one
+//! process: this is not a VPN and makes no anonymity claim.
+//!
+//! Defaults: relay (guard + middle) advertised on every worker, carrying off,
+//! exit off. Exit is strictly opt-in (`[scallion] exit = true`, `c0mpute
+//! scallion exit on`, or `C0MPUTE_SCALLION_EXIT=1`) and anything unclear
+//! about either opt-in leaves it off. Private mode never participates.
 //!
 //! Spec: docs/protocol/scallion-participation.md.
 
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use c0mpute_net::scallion_handshake::RelayStaticKey;
+use c0mpute_net::scallion_link::{LinkLimits, RelayHandle, RelayOptions, start_relay};
+use c0mpute_net::scallion_stream::ExitService;
 use c0mpute_net::scallion_participation::{
     DEFAULT_EXIT_PORTS, DESCRIPTOR_REFRESH_BEFORE_MS, Participation, RelayDirectory, RelayRecord,
     role_names, sanitize_operator,
@@ -39,6 +49,12 @@ pub const EXIT_ENV: &str = "C0MPUTE_SCALLION_EXIT";
 pub const EXIT_PORTS_ENV: &str = "C0MPUTE_SCALLION_EXIT_PORTS";
 /// The operator label in the descriptor, overriding `[scallion] operator`.
 pub const OPERATOR_ENV: &str = "C0MPUTE_SCALLION_OPERATOR";
+/// `1`/`true`/`yes`/`on` turns relay carrying on; `0`/`false`/`no`/`off`
+/// forces it off. Any other value leaves it off.
+pub const CARRY_ENV: &str = "C0MPUTE_SCALLION_CARRY";
+
+/// Said when this node carries circuits, so it is never read as a VPN.
+pub const CARRYING: &str = "Scallion relay carrying is ON and EXPERIMENTAL: this node forwards layered-encrypted circuit cells over libp2p (and opens exit streams only if exit is also opted in, under the exit policy). It has had no independent security review and no multi-host testing. This is not a VPN and makes no anonymity claim.";
 
 /// The key of the descriptor inside a capability ad's `hardware` blob.
 pub const AD_FIELD: &str = "scallion";
@@ -46,7 +62,7 @@ pub const AD_FIELD: &str = "scallion";
 pub const RELAYS_PATH: &str = "/scallion/v1/relays";
 
 /// Said wherever Scallion state is shown, so it is never read as a VPN.
-pub const NOT_CARRYING: &str = "Scallion carries no traffic yet: nodes only advertise relay roles and verify each other's descriptors. Nothing is relayed and this is not a VPN.";
+pub const NOT_CARRYING: &str = "This node carries no Scallion traffic: it only advertises relay roles and verifies other nodes' descriptors. Relay carrying is an experimental opt-in (`c0mpute scallion carry on`). This is not a VPN.";
 
 /// Longest base64 descriptor read out of an ad.
 const MAX_DESCRIPTOR_B64: usize = 4096;
@@ -72,6 +88,13 @@ pub struct ScallionConfig {
     /// proof of anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
+    /// Actually carry circuits: accept Scallion link streams and forward
+    /// cells (and, only when `exit` is also on, open exit streams under the
+    /// exit policy). Off by default and never implied by `relay` or `exit`:
+    /// the operator opts in (`c0mpute scallion carry on` or
+    /// `C0MPUTE_SCALLION_CARRY=1`). Experimental and unreviewed.
+    #[serde(default)]
+    pub carry: bool,
 }
 
 fn default_true() -> bool {
@@ -89,6 +112,7 @@ impl Default for ScallionConfig {
             exit: false,
             exit_ports: default_exit_ports(),
             operator: None,
+            carry: false,
         }
     }
 }
@@ -100,6 +124,7 @@ pub struct ScallionEnv {
     pub exit: Option<String>,
     pub exit_ports: Option<String>,
     pub operator: Option<String>,
+    pub carry: Option<String>,
 }
 
 impl ScallionEnv {
@@ -111,6 +136,7 @@ impl ScallionEnv {
             exit: get(EXIT_ENV),
             exit_ports: get(EXIT_PORTS_ENV),
             operator: get(OPERATOR_ENV),
+            carry: get(CARRY_ENV),
         }
     }
 }
@@ -125,6 +151,10 @@ pub struct Resolved {
     pub exit_source: String,
     /// Settings that were ignored, each worded for the operator.
     pub warnings: Vec<String>,
+    /// Whether this node carries circuits (the experimental relay). Only
+    /// ever true with relay participation on and an explicit opt-in.
+    pub carry: bool,
+    pub carry_source: String,
 }
 
 fn is_off(raw: &str) -> bool {
@@ -154,7 +184,31 @@ impl ScallionConfig {
     /// Decide what this node advertises from the config, the environment
     /// and private mode. Exit is on only when it was explicitly asked for
     /// and its port list is valid; every doubtful case leaves it off.
+    /// Carrying likewise needs its own explicit opt-in, and relay
+    /// participation on.
     pub fn resolve(&self, env: &ScallionEnv, private: bool) -> Resolved {
+        let mut resolved = self.resolve_roles(env, private);
+        let (carry, source) = match env.carry.as_deref() {
+            Some(v) if is_on(v) => (true, CARRY_ENV),
+            Some(v) if is_off(v) => (false, CARRY_ENV),
+            Some(v) => {
+                resolved.warnings.push(format!(
+                    "{CARRY_ENV}={v} is not 1/true/yes/on or 0/false/no/off: carrying stays off"
+                ));
+                (false, CARRY_ENV)
+            }
+            None => (self.carry, "[scallion] carry"),
+        };
+        resolved.carry = carry && resolved.participation.relays();
+        resolved.carry_source = if carry && !resolved.carry {
+            "relay participation is off".to_string()
+        } else {
+            source.to_string()
+        };
+        resolved
+    }
+
+    fn resolve_roles(&self, env: &ScallionEnv, private: bool) -> Resolved {
         let mut warnings = Vec::new();
         let operator = match env.operator.as_deref().or(self.operator.as_deref()) {
             None => String::new(),
@@ -173,6 +227,8 @@ impl ScallionConfig {
             relay_source: relay_source.to_string(),
             exit_source: "relay participation is off".to_string(),
             warnings,
+            carry: false,
+            carry_source: String::new(),
         };
         if private {
             return off(
@@ -205,6 +261,8 @@ impl ScallionConfig {
             relay_source: relay_source.to_string(),
             exit_source: exit_source.to_string(),
             warnings,
+            carry: false,
+            carry_source: String::new(),
         };
         if !exit {
             return relay_only(exit_source, operator, warnings);
@@ -220,6 +278,8 @@ impl ScallionConfig {
                 relay_source: relay_source.to_string(),
                 exit_source: exit_source.to_string(),
                 warnings,
+                carry: false,
+                carry_source: String::new(),
             },
             Err(e) => {
                 warnings.push(format!("scallion exit stays off: {e}"));
@@ -229,7 +289,9 @@ impl ScallionConfig {
     }
 }
 
-/// `resolved` as JSON for status output. Always says nothing is relayed.
+/// `resolved` as JSON for status output. `carries_traffic` is true only
+/// when the operator opted in to carrying, and the note then says it is
+/// experimental and unreviewed.
 pub fn status_json(resolved: &Resolved) -> Value {
     let p = &resolved.participation;
     json!({
@@ -240,19 +302,42 @@ pub fn status_json(resolved: &Resolved) -> Value {
         "operator": resolved.operator,
         "relay_source": resolved.relay_source,
         "exit_source": resolved.exit_source,
+        "carry": resolved.carry,
+        "carry_source": resolved.carry_source,
+        "exit_streams": resolved.carry && p.exits(),
         "warnings": resolved.warnings,
-        "carries_traffic": false,
-        "note": NOT_CARRYING,
+        "carries_traffic": resolved.carry,
+        "production_ready": false,
+        "note": if resolved.carry { CARRYING } else { NOT_CARRYING },
     })
 }
 
 /// One line for text status output.
 pub fn status_line(resolved: &Resolved) -> String {
+    let roles = roles_line(resolved);
+    if resolved.carry {
+        let exit = if resolved.participation.exits() { ", exit streams under the exit policy" } else { ", no exit streams" };
+        format!("{roles}; carrying circuits (experimental, unreviewed{exit})")
+    } else {
+        roles
+    }
+}
+
+fn roles_line(resolved: &Resolved) -> String {
     let p = &resolved.participation;
     match p.roles() {
         None => format!(
             "scallion: not participating ({}); advertises no relay role",
             resolved.relay_source
+        ),
+        Some(roles) if p.exits() && resolved.carry => format!(
+            "scallion: advertises {} (exit ports {})",
+            role_names(roles).join(" + "),
+            p.exit_ports().iter().map(u16::to_string).collect::<Vec<_>>().join(",")
+        ),
+        Some(roles) if resolved.carry => format!(
+            "scallion: advertises {} (exit off)",
+            role_names(roles).join(" + ")
         ),
         Some(roles) if p.exits() => format!(
             "scallion: advertises {} (exit ports {}); nothing is relayed yet",
@@ -302,10 +387,11 @@ fn unix_now_ms() -> u64 {
 /// carries the descriptor. Does nothing when `resolved` says not to
 /// participate. A key that cannot be read leaves participation off rather
 /// than stopping the worker.
-pub fn start(net: &Libp2pNetwork, resolved: &Resolved) {
+pub fn start(net: &Arc<Libp2pNetwork>, resolved: &Resolved) {
     for w in &resolved.warnings {
         warn!("{w}");
     }
+    start_carrying(net, resolved);
     let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     *local = None;
     let Some(roles) = resolved.participation.roles() else {
@@ -331,6 +417,62 @@ pub fn start(net: &Libp2pNetwork, resolved: &Resolved) {
         operator: resolved.operator.clone(),
         current: None,
     });
+}
+
+/// The running relay, when this process carries circuits. `None`: it
+/// carries nothing and the link protocol is not served.
+static RELAY: Mutex<Option<RelayHandle>> = Mutex::new(None);
+
+/// Start (or stop) the experimental relay to match `resolved`. Only an
+/// explicit carry opt-in starts it, and only an explicit exit opt-in gives
+/// it an exit service; a failure leaves it off rather than stopping the
+/// worker.
+fn start_carrying(net: &Arc<Libp2pNetwork>, resolved: &Resolved) {
+    let mut relay = RELAY.lock().unwrap_or_else(|e| e.into_inner());
+    *relay = None;
+    if !resolved.carry {
+        return;
+    }
+    let key = match net.scallion_relay_key() {
+        Ok(k) => k,
+        Err(e) => {
+            warn!(err = %format!("{e:#}"), "scallion: relay key unavailable; not carrying circuits");
+            return;
+        }
+    };
+    let exit = if resolved.participation.exits() {
+        match ExitService::tcp(resolved.participation.exit_ports().iter().copied()) {
+            Ok(service) => Some(service),
+            Err(e) => {
+                warn!(err = %format!("{e:#}"), "scallion: exit service refused; carrying without exit");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let exits = exit.is_some();
+    match start_relay(net.clone(), RelayOptions { key, exit, limits: LinkLimits::default() }) {
+        Ok(handle) => {
+            warn!(
+                exit = exits,
+                "scallion: carrying circuits (EXPERIMENTAL: unreviewed, not a VPN, no anonymity claim)"
+            );
+            *relay = Some(handle);
+        }
+        Err(e) => warn!(err = %format!("{e:#}"), "scallion: could not start the relay"),
+    }
+}
+
+/// What the running relay has done, when this process carries circuits.
+pub fn relay_stats_json() -> Option<Value> {
+    let relay = RELAY.lock().unwrap_or_else(|e| e.into_inner());
+    let handle = relay.as_ref()?;
+    Some(json!({
+        "running": handle.is_running(),
+        "exit": handle.is_exit(),
+        "stats": serde_json::to_value(handle.stats()).unwrap_or(Value::Null),
+    }))
 }
 
 /// This node's signed descriptor for an ad published at `now_ms`, base64.
@@ -457,9 +599,13 @@ pub fn router(registry: crate::capabilities::Registry) -> axum::Router {
 
     async fn relays(State(registry): State<crate::capabilities::Registry>) -> Json<Value> {
         let listed: Vec<Value> = registry.scallion_relays().iter().map(relay_json).collect();
+        let relay = relay_stats_json();
+        let carrying = relay.is_some();
         Json(json!({
-            "carries_traffic": false,
-            "note": NOT_CARRYING,
+            "carries_traffic": carrying,
+            "relay": relay,
+            "production_ready": false,
+            "note": if carrying { CARRYING } else { NOT_CARRYING },
             "self": local_json(),
             "relays": listed,
         }))
@@ -483,7 +629,50 @@ mod tests {
             exit: exit.map(str::to_string),
             exit_ports: ports.map(str::to_string),
             operator: None,
+            carry: None,
         }
+    }
+
+    fn carry_env(carry: &str, exit: Option<&str>) -> ScallionEnv {
+        ScallionEnv { carry: Some(carry.to_string()), ..env(None, exit, None) }
+    }
+
+    #[test]
+    fn carrying_is_off_by_default_and_only_an_explicit_opt_in() {
+        let cfg = ScallionConfig::default();
+        assert!(!cfg.carry);
+        let r = cfg.resolve(&ScallionEnv::default(), false);
+        assert!(!r.carry, "a default worker must carry nothing");
+        assert_eq!(status_json(&r)["carries_traffic"], json!(false));
+        assert_eq!(status_json(&r)["exit_streams"], json!(false));
+        // Exit opt-in alone does not start carrying.
+        assert!(!cfg.resolve(&env(None, Some("1"), None), false).carry);
+        // Config and env opt-ins.
+        let on = ScallionConfig { carry: true, ..cfg.clone() };
+        let r = on.resolve(&ScallionEnv::default(), false);
+        assert!(r.carry && !r.participation.exits());
+        assert_eq!(status_json(&r)["carries_traffic"], json!(true));
+        assert_eq!(status_json(&r)["exit_streams"], json!(false));
+        assert_eq!(status_json(&r)["production_ready"], json!(false));
+        assert!(status_line(&r).contains("no exit streams"), "{}", status_line(&r));
+        assert!(cfg.resolve(&carry_env("1", None), false).carry);
+        // Carry plus exit opt-in: exit streams under the policy.
+        let both = cfg.resolve(&carry_env("on", Some("1")), false);
+        assert!(both.carry && both.participation.exits());
+        assert_eq!(status_json(&both)["exit_streams"], json!(true));
+        // Env can force it off; an unclear value leaves it off.
+        assert!(!on.resolve(&carry_env("0", None), false).carry);
+        let unclear = on.resolve(&carry_env("maybe", None), false);
+        assert!(!unclear.carry && !unclear.warnings.is_empty());
+        // Never without relay participation, never in private mode.
+        let no_relay = ScallionConfig { relay: false, carry: true, ..cfg.clone() };
+        let r = no_relay.resolve(&ScallionEnv::default(), false);
+        assert!(!r.carry);
+        assert_eq!(r.carry_source, "relay participation is off");
+        assert!(!on.resolve(&carry_env("1", Some("1")), true).carry);
+        // The toml key round-trips.
+        let parsed: crate::Config = toml::from_str("[scallion]\ncarry = true\n").unwrap();
+        assert!(parsed.scallion.carry);
     }
 
     fn signed(id: &Keypair, p: &Participation) -> Vec<u8> {

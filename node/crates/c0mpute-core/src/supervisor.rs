@@ -172,7 +172,8 @@ impl Supervisor {
         if policy.advertises() {
             // Scallion: put this node's signed relay descriptor in the ad
             // (guard + middle by default, exit only when the operator opted
-            // in). Advertising only: nothing is relayed.
+            // in). Carrying circuits is a separate opt-in (`[scallion] carry`),
+            // off by default.
             let scallion = self.config.scallion.resolve(&crate::scallion_node::ScallionEnv::from_process(), false);
             crate::scallion_node::start(&self.libp2p, &scallion);
             // Live tags: TTS can appear a minute or two into the run, once

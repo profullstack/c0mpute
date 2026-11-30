@@ -1,9 +1,10 @@
 # Scallion circuit handshake (experimental, v1)
 
-**Status:** an in-process state machine with unit tests. It opens no socket,
-is not wired into the node, carries no user traffic and has had no independent
-review. **Not a working VPN.** `c0mpute scallion doctor` still reports both
-client modes as not ready.
+**Status:** a state machine with unit tests, now carried over libp2p streams
+by the experimental, off-by-default link layer
+([scallion-link.md](scallion-link.md)). It has had no independent review and
+no multi-host testing. **Not a working VPN.** `c0mpute scallion doctor` still
+reports both client modes as not ready.
 
 Code: `c0mpute_net::scallion_handshake`.
 Threat model: [scallion-threat-model.md](scallion-threat-model.md) v0.1.

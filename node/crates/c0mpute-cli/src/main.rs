@@ -103,13 +103,16 @@ enum Cmd {
     /// Scallion: client-mode diagnostics, and which relay roles this node
     /// advertises (guard and middle by default; exit only if you opt in).
     ///
-    /// Scallion carries no traffic yet. Nodes advertise relay roles and
-    /// verify each other's descriptors; nothing is relayed and this is not
-    /// a VPN. Neither client mode starts an unreviewed tunnel or silently
-    /// falls back to an unprotected Internet connection.
+    /// By default a node carries no Scallion traffic: it advertises relay
+    /// roles and verifies other nodes' descriptors. `carry on` is an
+    /// EXPERIMENTAL, unreviewed opt-in that forwards circuit cells (and,
+    /// with `exit on` too, opens exit streams under the exit policy). This
+    /// is not a VPN. Neither client mode starts an unreviewed tunnel or
+    /// silently falls back to an unprotected Internet connection.
     ///
     ///   c0mpute scallion status
     ///   c0mpute scallion relay on|off
+    ///   c0mpute scallion carry on|off
     ///   c0mpute scallion exit on --ports 80,443
     ///   c0mpute scallion exit off
     ///   c0mpute scallion relays

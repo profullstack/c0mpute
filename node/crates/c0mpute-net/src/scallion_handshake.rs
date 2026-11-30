@@ -51,6 +51,9 @@ const TAG_LEN: usize = 16;
 pub const MAX_DATA: usize = 16 * 1024;
 /// Upper bound on a cell ciphertext on any link (payload plus three layers).
 const MAX_CELL: usize = MAX_DATA + 256;
+/// Largest encoded [`LinkMsg`]: a cell plus its header. The link transport
+/// (`scallion_link`) refuses any frame longer than this before reading it.
+pub const MAX_LINK_MSG: usize = MAX_CELL + 64;
 const MAX_PEER_ID: usize = 128;
 const MAX_OPERATOR: usize = 64;
 /// Most exit ports one descriptor may list.
@@ -416,7 +419,7 @@ impl LinkMsg {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        ensure!(bytes.len() <= MAX_CELL + 64, "Scallion link message too large");
+        ensure!(bytes.len() <= MAX_LINK_MSG, "Scallion link message too large");
         let mut r = Reader::new(bytes);
         ensure!(r.take(4)? == LINK_MAGIC, "not a Scallion link message");
         let kind = r.u8()?;
