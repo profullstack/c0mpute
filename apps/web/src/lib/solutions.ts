@@ -581,6 +581,44 @@ for (const r of runs) console.log(r.stdout.trim(), r.code)`,
       { href: `${REPO}/dips/0040-exec-on-the-network.md`, label: "DIP 0040" },
     ],
   },
+  {
+    slug: "marketer",
+    label: "c0mpute marketer",
+    desc: "an AI marketer for your product, billed at 2x cost",
+    summary:
+      "Rent an AI marketer that reads your product site, writes posts on the c0mpute network, publishes them to Bluesky and Mastodon on a daily or weekly schedule, leaves ready-to-post cards for X, LinkedIn, Reddit and Hacker News, and reports every run. You pay 2x what each run costs (the network's posted token price plus server time) from your c0mpute balance, under a spend cap you set.",
+    install: INSTALL,
+    example: `BLUESKY_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx c0mpute rent marketer start https://your-product.com --bluesky you.bsky.social --cap 5`,
+    result:
+      "The first run starts within a minute: it reads the site, writes a brief and a post per network, publishes what it can and leaves cards for the rest. `c0mpute rent marketer show <id>` prints the report with links, engagement on earlier posts and the run's cost and charge. A run that never reached the model costs nothing.",
+    useCases: [
+      {
+        title: "Daily posts on Bluesky and Mastodon",
+        text: "Give it an app password for Bluesky and an access token for Mastodon (never your main password). It writes a new angle every day from what your site says, and reports likes, reposts and replies on the posts from the last two weeks.",
+        example: `MASTODON_TOKEN=... BLUESKY_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx \\
+c0mpute rent marketer start https://your-product.com \\
+  --goals "indie developers; the free tier" \\
+  --bluesky you.bsky.social --mastodon https://mastodon.social --cap 5`,
+      },
+      {
+        title: "Hand-off cards for the networks that need you",
+        text: "X, LinkedIn, Reddit and Hacker News need your own sign-in, so the marketer writes the post and gives you a link that opens the composer with it filled in. Mark each one posted when you are done.",
+        example: `c0mpute rent marketer start https://your-product.com --handoff x,linkedin,hackernews --cadence weekly
+c0mpute rent marketer show <id>     # cards with their open links`,
+      },
+      {
+        title: "Let an agent run your launch",
+        text: "The c0mpute MCP server starts, checks and pauses marketers for an AI agent, after it tells you how billing works and you confirm.",
+        example: `# MCP at https://c0mpute.com/api/mcp
+rent_marketer { "urls": ["https://your-product.com"], "handoff": ["x"], "cap_usd": 5, "confirm_charge": true }
+marketer_status { "id": "<id>" }`,
+      },
+    ],
+    links: [
+      { href: "/rent/marketer", label: "rent a marketer" },
+      { href: `${REPO}/dips/0039-rent-marketer.md`, label: "DIP 0039" },
+    ],
+  },
 ];
 
 export const solutionBySlug = (slug: string) => SOLUTIONS.find((s) => s.slug === slug);

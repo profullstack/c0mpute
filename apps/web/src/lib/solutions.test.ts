@@ -46,7 +46,7 @@ describe("solutions", () => {
   test("copy has no em dashes and no placeholder text", () => {
     const text = JSON.stringify(SOLUTIONS);
     expect(text).not.toContain("—");
-    expect(text.toLowerCase()).not.toContain("todo");
+    expect(text.toLowerCase()).not.toMatch(/\btodo\b/); // a word: "Mastodon" contains "todo"
     expect(text.toLowerCase()).not.toContain("lorem");
   });
 

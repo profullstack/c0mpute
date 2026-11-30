@@ -159,7 +159,7 @@ async function safeUrl(raw: string, resolve: Resolve = dnsResolve): Promise<URL 
 
 type Page = { image: string | null; title: string | null; description: string | null; text: string; lastModified?: string | null };
 
-type ReadOpts = { resolve?: Resolve; whole?: boolean; onFail?: (why: string) => void };
+type ReadOpts = { resolve?: Resolve; whole?: boolean; onFail?: (why: string) => void; pageMs?: number };
 
 /**
  * Fetch one page (no redirects to unchecked hosts) and read what grounding needs
@@ -172,7 +172,7 @@ async function readPage(raw: string, signal: AbortSignal, fetchImpl: typeof fetc
   for (let hop = 0; url && hop < 3; hop++) {
     const res = await fetchImpl(url, {
       redirect: "manual",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(PAGE_MS)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(ro.pageMs ?? PAGE_MS)]),
       headers: { accept: "text/html,application/xhtml+xml", "user-agent": "Mozilla/5.0 (compatible; c0mpute-chat/1; +https://c0mpute.com/chat)", "accept-language": "en-US,en;q=0.8" },
     });
     if (res.status >= 300 && res.status < 400) {
@@ -194,6 +194,15 @@ async function readPage(raw: string, signal: AbortSignal, fetchImpl: typeof fetc
     return { ...page, lastModified: res.headers.get("last-modified") };
   }
   return null;
+}
+
+/**
+ * One public https page (DNS checked, no private addresses, each redirect hop
+ * re-checked), for callers outside chat: the rented marketer reads a renter's
+ * product site with it (lib/marketer).
+ */
+export async function readPublicPage(raw: string, opts: { signal?: AbortSignal; pageMs?: number } = {}): Promise<Page | null> {
+  return readPage(raw, opts.signal ?? AbortSignal.timeout(30_000), fetch, { pageMs: opts.pageMs ?? 15_000 });
 }
 
 async function readCapped(res: Response, max: number): Promise<string> {

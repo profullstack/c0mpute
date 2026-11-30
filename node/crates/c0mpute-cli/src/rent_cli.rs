@@ -1,6 +1,7 @@
 //! `c0mpute rent shell|desktop|list|show|extend|stop`: rent a Linux shell
-//! (SSH) or a browser desktop by the day from c0mpute.com (DIP 0038). Paid
-//! from your c0mpute balance (CoinPay sign-in: `c0mpute login`).
+//! (SSH) or a browser desktop by the day from c0mpute.com (DIP 0038), and
+//! `c0mpute rent marketer ...`: an AI marketer billed at 2x cost (DIP 0039).
+//! Paid from your c0mpute balance (CoinPay sign-in: `c0mpute login`).
 
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use serde_json::{Value, json};
 use crate::ai_chat::{api_error, base_url, client, require_key};
 
 #[derive(Parser, Debug)]
-#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH) or a browser desktop by the day, paid from your c0mpute balance")]
+#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH), a browser desktop or an AI marketer, paid from your c0mpute balance")]
 struct RentCli {
     /// c0mpute site URL (default https://c0mpute.com, or $C0MPUTE_URL).
     #[arg(long, global = true)]
@@ -57,6 +58,11 @@ enum Sub {
     },
     /// End a rental now (unused days are not refunded).
     Stop { id: String },
+    /// An AI marketer for your product, billed at 2x cost (`c0mpute rent marketer --help`).
+    Marketer {
+        #[command(subcommand)]
+        cmd: MarketerSub,
+    },
     /// Reach a rented desktop over the c0mpute network: forward a local port,
     /// then point any VNC client at it (end to end, no gateway in the path).
     Connect {
@@ -64,6 +70,135 @@ enum Sub {
         #[arg(long, default_value = "127.0.0.1:5901")]
         listen: std::net::SocketAddr,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum MarketerSub {
+    /// Start a marketer: it reads the site, posts on a schedule and reports
+    /// each run. Billed at 2x each run's measured cost, never past --cap.
+    Start {
+        /// Product URL(s), public https (up to 3).
+        #[arg(required = true, num_args = 1..=3)]
+        urls: Vec<String>,
+        /// Who to reach and what to push.
+        #[arg(long, default_value = "")]
+        goals: String,
+        /// daily or weekly.
+        #[arg(long, default_value = "daily")]
+        cadence: String,
+        /// Total spend cap in USD (0.5-500).
+        #[arg(long, default_value_t = 5.0)]
+        cap: f64,
+        /// Bluesky handle to post as; the app password comes from $BLUESKY_APP_PASSWORD.
+        #[arg(long)]
+        bluesky: Option<String>,
+        /// Mastodon server to post on (https://mastodon.social); the token comes from $MASTODON_TOKEN.
+        #[arg(long)]
+        mastodon: Option<String>,
+        /// Hand-off cards for: x, linkedin, reddit, hackernews (comma separated).
+        #[arg(long, value_delimiter = ',')]
+        handoff: Vec<String>,
+    },
+    /// Your marketers.
+    #[command(alias = "ls")]
+    List,
+    /// One marketer with its run reports.
+    Show { id: String },
+    /// Run now (at most every 10 minutes).
+    Run { id: String },
+    /// Pause the schedule.
+    Pause { id: String },
+    /// Resume the schedule.
+    Resume { id: String },
+    /// Set the total spend cap in USD.
+    Cap { id: String, usd: f64 },
+    /// Stop for good; saved sign-ins are deleted.
+    Stop { id: String },
+}
+
+async fn marketer(url: &str, key: &str, cmd: MarketerSub, json_out: bool) -> Result<()> {
+    let ctl = |id: &str, body: Value| (format!("/api/v1/marketers/{}", enc(id)), body);
+    let (path, body) = match cmd {
+        MarketerSub::Start { urls, goals, cadence, cap, bluesky, mastodon, handoff } => {
+            let mut b = json!({"urls": urls, "goals": goals, "cadence": cadence, "cap_usd": cap, "handoff": handoff});
+            if let Some(h) = bluesky {
+                let pw = std::env::var("BLUESKY_APP_PASSWORD").context("set $BLUESKY_APP_PASSWORD to a Bluesky app password (xxxx-xxxx-xxxx-xxxx)")?;
+                b["bluesky"] = json!({"handle": h, "app_password": pw});
+            }
+            if let Some(i) = mastodon {
+                let t = std::env::var("MASTODON_TOKEN").context("set $MASTODON_TOKEN to a Mastodon access token with write:statuses")?;
+                b["mastodon"] = json!({"instance": i, "token": t});
+            }
+            let v = call(url, key, reqwest::Method::POST, "/api/v1/marketers", Some(b)).await?;
+            eprintln!("started; the first run begins within a minute. Billed at 2x cost, at most ${cap:.2} in all.");
+            return print_marketer(&v["marketer"], json_out);
+        }
+        MarketerSub::List => {
+            let v = call(url, key, reqwest::Method::GET, "/api/v1/marketers", None).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let rows = v["data"].as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                println!("no marketers (`c0mpute rent marketer start <url>`)");
+            }
+            for m in rows {
+                println!("{}", marketer_line(&m));
+            }
+            return Ok(());
+        }
+        MarketerSub::Show { id } => {
+            let v = call(url, key, reqwest::Method::GET, &format!("/api/v1/marketers/{}", enc(&id)), None).await?;
+            return print_marketer(&v["marketer"], json_out);
+        }
+        MarketerSub::Run { id } => ctl(&id, json!({"action": "run"})),
+        MarketerSub::Pause { id } => ctl(&id, json!({"action": "pause"})),
+        MarketerSub::Resume { id } => ctl(&id, json!({"action": "resume"})),
+        MarketerSub::Cap { id, usd } => ctl(&id, json!({"action": "cap", "cap_usd": usd})),
+        MarketerSub::Stop { id } => ctl(&id, json!({"action": "stop"})),
+    };
+    let v = call(url, key, reqwest::Method::POST, &path, Some(body)).await?;
+    print_marketer(&v["marketer"], json_out)
+}
+
+fn marketer_line(m: &Value) -> String {
+    format!(
+        "{}  {:<7} {:<7} {}  spent ${:.4} of ${:.2}  next {}",
+        m["id"].as_str().unwrap_or("?"),
+        m["status"].as_str().unwrap_or("?"),
+        m["cadence"].as_str().unwrap_or("?"),
+        m["name"].as_str().unwrap_or("?"),
+        m["spent_usd"].as_f64().unwrap_or(0.0),
+        m["cap_usd"].as_f64().unwrap_or(0.0),
+        m["next_run_at"].as_str().unwrap_or("-")
+    )
+}
+
+fn print_marketer(m: &Value, json_out: bool) -> Result<()> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(m)?);
+        return Ok(());
+    }
+    println!("{}", marketer_line(m));
+    if let Some(e) = m["error"].as_str() {
+        println!("  {e}");
+    }
+    for r in m["runs"].as_array().cloned().unwrap_or_default() {
+        println!();
+        if let Some(rep) = r["report"].as_str() {
+            for l in rep.lines() {
+                println!("  {l}");
+            }
+        }
+        for p in r["posts"].as_array().cloned().unwrap_or_default() {
+            if p["mode"] == "handoff" {
+                let done = if p["done"] == true { " (posted)" } else { "" };
+                println!("  card {}{done}: {}", p["network"].as_str().unwrap_or("?"), p["link"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn run(args: &[String]) -> Result<()> {
@@ -107,6 +242,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             let v = call(&url, &key, reqwest::Method::POST, &format!("/api/v1/rentals/{}/stop", enc(&id)), None).await?;
             print_rental(&v["rental"], cli.json)
         }
+        Sub::Marketer { cmd } => marketer(&url, &key, cmd, cli.json).await,
         Sub::Connect { id, listen } => {
             let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
             let r = &v["rental"];
