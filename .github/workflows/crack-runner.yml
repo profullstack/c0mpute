@@ -1,0 +1,115 @@
+# Build and publish the `crack` runner image (plugins/crack/runner).
+#
+# The image holds hashcat (MIT) and John the Ripper (GPL-2.0, run as a
+# separate process, never linked) wrapped by c0mpute's runner.py. See
+# dips/0038-security-workloads.md. hashcat/John are at the versions pinned by
+# ARG in the Dockerfile. The CPU path is exercised here; GPU (OpenCL/CUDA) is
+# verified on a GPU node.
+#
+# Visibility: the package must be PUBLIC for outside operators to pull it (one
+# manual click by an org admin). Until then `c0mpute crack setup` builds the
+# same image from source.
+name: crack runner
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "plugins/crack/runner/**"
+      - ".github/workflows/crack-runner.yml"
+  pull_request:
+    paths:
+      - "plugins/crack/runner/**"
+      - ".github/workflows/crack-runner.yml"
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/profullstack/c0mpute-crack-runner
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Runner contract tests
+        run: cd plugins/crack/runner && python3 test_runner.py
+      - name: Manifest and image tag agree
+        run: |
+          set -eu
+          grep -q 'c0mpute-crack-runner' plugins/crack/module.toml
+          ver=$(sed -n 's/^ARG HASHCAT_VERSION=//p' plugins/crack/runner/Dockerfile)
+          echo "pinned hashcat: $ver"
+
+  build:
+    needs: contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags
+        id: tags
+        run: echo "tags=${IMAGE}:stable,${IMAGE}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Build (and push from master)
+        uses: docker/build-push-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          context: plugins/crack/runner
+          file: plugins/crack/runner/Dockerfile
+          load: ${{ github.event_name == 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Selftest — CPU crack of a known md5, non-root, and an unauthorized job is refused
+        run: |
+          set -eu
+          ref="${IMAGE}:${GITHUB_SHA}"
+          [ "${{ github.event_name }}" = "pull_request" ] || docker pull "$ref"
+          test "$(docker image inspect --format '{{ .Config.User }}' "$ref")" = "65534:65534"
+          job=$(mktemp -d); mkdir -p "$job/out" "$job/cache/wordlists"
+          printf '5f4dcc3b5aa765d61d8327deb882cf99\n' > "$job/hashes.txt"   # md5("password")
+          printf 'password\n123456\nletmein\n' > "$job/cache/wordlists/top10k.txt"
+          cat > "$job/job.json" <<'JSON'
+          {"workload":"crack.run","hash_mode":0,"attack":"wordlist","wordlist":"top10k",
+           "backend":"cpu","time_limit_secs":120,
+           "authorization":{"assertion":"password-recovery","scope":"ci md5","buyer_did":"did:key:zci"}}
+          JSON
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            -v "$job:/job" -v "$job/cache:/cache:ro" "$ref"
+          grep -q '5f4dcc3b5aa765d61d8327deb882cf99:password' "$job/out/cracked.txt"
+          echo "CPU crack OK"
+          # A job with no authorization block must be refused (exit 2).
+          echo '{"workload":"crack.run","hash_mode":0,"attack":"wordlist","wordlist":"top10k","backend":"cpu"}' > "$job/job.json"
+          set +e
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            -v "$job:/job" -v "$job/cache:/cache:ro" "$ref"; code=$?
+          set -e
+          test "$code" = "2"
+          echo "unauthorized job refused (exit 2) OK"
+      - name: Can a stranger pull it?
+        if: github.event_name != 'pull_request'
+        run: |
+          set -u
+          export DOCKER_CONFIG="$(mktemp -d)"
+          if docker manifest inspect "${IMAGE}:${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "Anonymous pull: OK (package is public)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::ghcr package c0mpute-crack-runner is not public yet; an org admin must set it Public once. Until then nodes build it from source (c0mpute crack setup)."
+          fi
