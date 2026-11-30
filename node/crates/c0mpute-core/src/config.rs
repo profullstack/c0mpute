@@ -92,6 +92,10 @@ pub struct Config {
     /// c0mpute.com sells by the day, run here behind the egress guard.
     #[serde(default)]
     pub rent: crate::rent::RentConfig,
+    /// Exec on the network (`exec` role, opt-in; DIP 0040): one shell command
+    /// per job, c0mpute.com sells it per execution, run here in a sandbox.
+    #[serde(default)]
+    pub exec: crate::exec::ExecConfig,
     /// Money movement (hosting settlement; ads billing later). Off unless
     /// `enabled = true` and the rail's key is in the environment.
     #[serde(default)]
@@ -956,6 +960,7 @@ impl Default for Config {
             apps: AppsConfig::default(),
             containers: Default::default(),
             rent: Default::default(),
+            exec: Default::default(),
             payments: Default::default(),
             crowdgpt: Default::default(),
             x402: Default::default(),
@@ -1457,6 +1462,16 @@ mod tests {
         assert!(cfg.roles.contains(&Role::Storage), "still stores for the network");
         assert!(!cfg.lists_on_d1sks());
         assert!(Config::default().lists_on_d1sks());
+    }
+
+    #[test]
+    fn exec_is_opt_in() {
+        let config = Config::default();
+        assert!(!config.roles.contains(&Role::Exec), "exec runs strangers' commands");
+        let parsed: Config = toml::from_str("roles = [\"exec\"]\n[exec]\nmax_jobs = 3\n").unwrap();
+        assert!(parsed.roles.contains(&Role::Exec));
+        assert_eq!(parsed.exec.max_jobs, 3);
+        assert_eq!(Config::default().exec.max_jobs, 2);
     }
 
     #[test]

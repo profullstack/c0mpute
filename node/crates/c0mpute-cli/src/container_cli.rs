@@ -78,7 +78,8 @@ pub struct BuildArgs {
 /// `c0mpute run`.
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Digest-pinned image to run in (name@sha256:...).
+    /// Digest-pinned image to run in (name@sha256:...). Default: the pinned
+    /// alpine 3.20 (DIP 0040).
     #[arg(long, conflicts_with = "build")]
     pub image: Option<String>,
     /// Build this directory (or tarball) first and run in the result.
@@ -105,6 +106,11 @@ pub struct RunArgs {
     /// Working directory in the container.
     #[arg(long, default_value = "/work")]
     pub workdir: String,
+    /// Print the command's full stdout (captured to a result output, not
+    /// the log tail) and nothing else on stdout, so `$(c0mpute run --stdout
+    /// -- date)` works; exits with the command's exit code.
+    #[arg(long)]
+    pub stdout: bool,
     #[command(flatten)]
     pub target_opts: Target,
     /// The command to run.
@@ -345,9 +351,18 @@ pub async fn run_run(args: RunArgs, config_path: &Path) -> Result<()> {
     let cfg = Config::load_or_default(config_path)?;
     let progress = progress_fn();
     let mut temps = Vec::new();
-    if args.image.is_none() && args.build.is_none() {
-        bail!("give --image <name@sha256:...> or --build <dir>");
-    }
+    // Neither --image nor --build: the pinned alpine (DIP 0040).
+    let image = match (&args.image, &args.build) {
+        (None, None) => Some(c0mpute_core::exec::DEFAULT_IMAGE.to_string()),
+        (img, _) => img.clone(),
+    };
+    let (cmd, mut outputs) = (args.cmd.clone(), args.outputs.clone());
+    let cmd = if args.stdout {
+        outputs.push(STDOUT_FILE.to_string());
+        stdout_cmd(&cmd, &args.workdir)
+    } else {
+        cmd
+    };
     let context = match &args.build {
         Some(dir) => Some(tarball(dir, true, &progress, &mut temps)?),
         None => None,
@@ -363,12 +378,12 @@ pub async fn run_run(args: RunArgs, config_path: &Path) -> Result<()> {
             build_args: kv(&args.build_args, "--build-arg").unwrap_or_default(),
             target: args.target.clone(),
         }),
-        image: args.image.clone(),
-        cmd: args.cmd.clone(),
+        image,
+        cmd,
         input,
         env: kv(&args.env, "--env")?,
         workdir: Some(args.workdir.clone()),
-        outputs: args.outputs.clone(),
+        outputs,
         cpus: args.target_opts.cpus,
         memory_mb: args.target_opts.memory_mb,
         disk_mb: args.target_opts.disk_mb,
@@ -386,18 +401,43 @@ pub async fn run_run(args: RunArgs, config_path: &Path) -> Result<()> {
     let outcome = result?;
     summarize(&outcome);
     print_tail_if_failed(&outcome);
-    std::fs::create_dir_all(&args.dest)?;
-    for (path, file) in &outcome.outputs {
+    // The captured stdout (--stdout) is read here, never unpacked into --dest.
+    let mut captured: Option<Vec<u8>> = None;
+    if args.stdout {
+        if let Some((_, file)) = outcome.outputs.iter().find(|(p, _)| p == STDOUT_FILE) {
+            match read_stdout_output(file) {
+                Ok(b) => captured = Some(b),
+                Err(e) => eprintln!("could not read the captured stdout: {e:#}"),
+            }
+            let _ = std::fs::remove_file(file);
+        } else {
+            eprintln!("the command's stdout was not returned");
+        }
+    }
+    if !args.outputs.is_empty() {
+        std::fs::create_dir_all(&args.dest)?;
+    }
+    for (path, file) in outcome
+        .outputs
+        .iter()
+        .filter(|(p, _)| !(args.stdout && p == STDOUT_FILE))
+    {
         match unpack_output(file, &args.dest, path) {
             Ok(()) => {
                 eprintln!("output {path} -> {}", args.dest.display());
                 let _ = std::fs::remove_file(file);
             }
-            Err(e) => eprintln!("could not unpack output {path}: {e:#}; kept {}", file.display()),
+            Err(e) => eprintln!(
+                "could not unpack output {path}: {e:#}; kept {}",
+                file.display()
+            ),
         }
     }
     if let Some(missing) = outcome.result["outputs"].as_array() {
-        for m in missing.iter().filter(|m| m["missing"] == true) {
+        for m in missing
+            .iter()
+            .filter(|m| m["missing"] == true && !(args.stdout && m["path"] == STDOUT_FILE))
+        {
             eprintln!(
                 "output {} was not produced",
                 m["path"].as_str().unwrap_or("?")
@@ -405,7 +445,23 @@ pub async fn run_run(args: RunArgs, config_path: &Path) -> Result<()> {
         }
     }
     if args.target_opts.json {
-        println!("{}", serde_json::to_string_pretty(&outcome.result)?);
+        let mut result = outcome.result.clone();
+        if let Some(b) = &captured {
+            result["stdout"] = serde_json::json!(String::from_utf8_lossy(b));
+        }
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else if args.stdout {
+        if let Some(b) = &captured {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            out.write_all(b)?;
+            out.flush()?;
+        }
+    } else if outcome.ok()
+        && let Some(t) = outcome.result["log_tail"].as_str()
+    {
+        // Success without --json: the command's output (log tail) on stdout.
+        print!("{t}");
     }
     let code = outcome.result["exit_code"]
         .as_i64()
@@ -777,6 +833,40 @@ pub async fn mcp_run(a: &serde_json::Value) -> Result<serde_json::Value> {
 
 /// The one top-level name an output archive may hold: the last component of
 /// the path that was asked for (`/work/dist` unpacks as `dist/...`).
+/// Where `c0mpute run --stdout` captures the command's stdout (relative to the workdir).
+const STDOUT_FILE: &str = ".c0mpute-stdout";
+
+/// One argument quoted for `sh`: `'...'` with each `'` as `'\''`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `--stdout`: run the original argv (quoted, never re-split) with its stdout
+/// sent to the capture file, keeping its exit code.
+fn stdout_cmd(cmd: &[String], workdir: &str) -> Vec<String> {
+    let argv = cmd
+        .iter()
+        .map(|a| sh_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let file = format!("{}/{STDOUT_FILE}", workdir.trim_end_matches('/'));
+    vec![
+        "sh".into(),
+        "-c".into(),
+        format!("exec {argv} >{}", sh_quote(&file)),
+    ]
+}
+
+/// The captured stdout out of its output archive (checked like any output).
+fn read_stdout_output(file: &Path) -> Result<Vec<u8>> {
+    let dir = scratch()?.join(format!("stdout-{}", unique()));
+    std::fs::create_dir_all(&dir)?;
+    let r = unpack_output(file, &dir, STDOUT_FILE)
+        .and_then(|()| std::fs::read(dir.join(STDOUT_FILE)).context("read the captured stdout"));
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
 fn output_root(path: &str) -> Option<&str> {
     let name = path.trim_end_matches('/').rsplit('/').next()?;
     (!name.is_empty() && name != "." && name != "..").then_some(name)
@@ -833,6 +923,30 @@ mod output_unpack_tests {
     use super::*;
 
     #[test]
+    fn stdout_capture_quotes_the_argv() {
+        let argv: Vec<String> = ["printf", "%s\\n", "it's $HOME; rm -rf /"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let c = stdout_cmd(&argv, "/work/");
+        assert_eq!(c[..2], ["sh".to_string(), "-c".to_string()]);
+        assert_eq!(
+            c[2],
+            "exec 'printf' '%s\\n' 'it'\\''s $HOME; rm -rf /' >'/work/.c0mpute-stdout'"
+        );
+        // The shell gives back the exact words.
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(c[2].replace(" >'/work/.c0mpute-stdout'", ""))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "it's $HOME; rm -rf /\n"
+        );
+    }
+
+    #[test]
     fn only_members_of_the_requested_output_are_unpacked() {
         assert_eq!(output_root("/work/dist"), Some("dist"));
         assert_eq!(output_root("dist/"), Some("dist"));
@@ -841,7 +955,14 @@ mod output_unpack_tests {
         assert_eq!(output_root("."), None);
         assert!(member_allowed("dist/", Some("dist")));
         assert!(member_allowed("./dist/app.js", Some("dist")));
-        for bad in [".git/hooks/pre-commit", "Makefile", "/etc/cron.d/x", "dist/../../x", "../dist/x", "distx/a"] {
+        for bad in [
+            ".git/hooks/pre-commit",
+            "Makefile",
+            "/etc/cron.d/x",
+            "dist/../../x",
+            "../dist/x",
+            "distx/a",
+        ] {
             assert!(!member_allowed(bad, Some("dist")), "{bad}");
         }
         // Asked for a directory's contents: anything relative, nothing that escapes.
