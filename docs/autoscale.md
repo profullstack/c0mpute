@@ -81,6 +81,69 @@ below `max_usd_per_hour`, boots it with your `onstart_file` (and
 `identity_file`, so it keeps the node id), and destroys the old instance only
 after the new one serves. Nothing above your price cap is ever rented.
 
+## Pools: rent more GPUs while jobs wait (Vast)
+
+A `[[node]]` is a box you already rent. A `[[pool]]` rents **extra** Vast
+boxes for its models only while jobs keep waiting, and destroys them when they
+go idle (destroyed, not stopped: a stopped Vast box still bills its disk).
+
+```toml
+[[pool]]
+name = "9b-burst"
+models = ["eriktonon/qwen3.8-uncensored:9b"]
+api_key_file = "~/.config/c0mpute/vast.key"
+max_nodes = 2             # never more than this many pool boxes at once
+max_usd_per_day = 3       # hard cap per UTC day for the whole pool
+scale_out_waiting = 2     # jobs waiting with no taker...
+scale_out_minutes = 3     # ...for at least this long, then rent one
+idle_minutes = 15         # no job this long (after min_run_minutes): destroy
+min_run_minutes = 15
+boot_timeout_minutes = 15 # not serving by then: destroy
+payback_multiple = 0      # e.g. 5: rent only while 7d earnings from other buyers >= 5x (7d rent + a week of the new box)
+# dry_run = true          # log what it would rent and destroy, never do it
+
+[pool.rent]
+max_usd_per_hour = 0.12
+gpus = ["RTX 3060", "RTX 3070", "RTX 4060 Ti"]
+min_gpu_ram_gb = 12
+image = "nvidia/cuda:12.4.1-runtime-ubuntu22.04"
+onstart_file = "~/.config/c0mpute/vast-onstart.sh"   # gets $C0MPUTE_IDENTITY_KEY_B64
+```
+
+- One box boots at a time; the next is rented only after it serves.
+- Each slot has its own node identity, created once under the data dir
+  (`autoscale-pools/<pool>/slot-N/identity.key`) and reused on every rental,
+  so the slot keeps its node id and reputation.
+- When today's spend reaches `max_usd_per_day`, every pool box is destroyed and
+  nothing is rented until the next UTC day.
+- State: `<data dir>/autoscale-pools.json`; `c0mpute autoscale status` lists
+  each pool's boxes and spend.
+
+## Billing: prepaid (crypto) balance guard
+
+Vast and RunPod take crypto (BitPay, Crypto.com) for **prepaid** credit only;
+crypto cannot autobill. A crypto-funded account that runs dry stops every box
+and rents nothing. `[billing]` reads the Vast credit on every pass and holds
+**every new rental** (pool scale-out and `[node.replace]`) while it is low:
+
+```toml
+[billing]
+api_key_file = "~/.config/c0mpute/vast.key"
+floor_usd = 2             # never rent at or under this credit
+min_runway_hours = 24     # never rent while credit covers fewer hours at the current burn
+topup_usd = 25            # minimum top-up the hook asks for
+alert_every_hours = 6
+low_balance_cmd = "~/bin/vast-topup-alert.sh"
+```
+
+Available credit is Vast's `credit` less anything owed (a negative `balance`).
+Burn is every running node at its rate, every stopped Vast node at its disk
+rate, and every pool box. While renting is held, `low_balance_cmd` runs every
+`alert_every_hours` with `$C0MPUTE_AUTOSCALE_CREDIT_USD`, `_BURN_USD_H`,
+`_RUNWAY_H`, `_TOPUP_USD` (enough for the floor plus the runway, at least
+`topup_usd`), `_TOPUP_URL` (Vast billing, where crypto credit is added) and
+`_REASON`. Starting and stopping boxes you already rent is never held.
+
 ## The demand signal
 
 The CLI reads `GET https://c0mpute.com/api/v1/autoscale/signal?node=<id>&models=a,b&window_s=1200`,
