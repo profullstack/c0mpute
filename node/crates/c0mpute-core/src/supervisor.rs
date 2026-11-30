@@ -241,6 +241,15 @@ impl Supervisor {
             if workload_type == crate::gameserver::WORKLOAD_STOP {
                 continue;
             }
+            // Desktops: pull the image, accept VNC sessions, subscribe to
+            // start and stop offers and run the expiry reaper.
+            if workload_type == crate::desktop::WORKLOAD_START {
+                tokio::spawn(crate::desktop::run_worker(net.clone(), self.store.clone(), self.config.clone(), cache_root.join("desktop")));
+                continue;
+            }
+            if workload_type == crate::desktop::WORKLOAD_STOP {
+                continue;
+            }
             // Chat completions from the operator's own OpenAI-compatible
             // runtime, or, on a box without one, from the house llama-server
             // the worker installs and supervises (`inference_auto`). Probe it
@@ -902,6 +911,9 @@ impl Supervisor {
             // Seeding: what this node seeds (`c0mpute seeding list`). GET
             // only; no route adds a torrent.
             app = app.merge(crate::seeding_node::router());
+            // Desktops: browsers reach a rented desktop's VNC through this
+            // gateway (WebSocket -> libp2p stream to the worker).
+            app = app.merge(crate::desktop::router(self.libp2p.clone()));
             if let Some(h) = &hosting {
                 let mut r = h.router();
                 if let Some(g) = &x402 {

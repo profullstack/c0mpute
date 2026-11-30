@@ -37,6 +37,7 @@ mod money;
 mod crowdgpt;
 mod dm_cli;
 use dm_cli::run_chat;
+mod desktop;
 mod gameserver;
 mod git_cli;
 mod peers;
@@ -345,6 +346,14 @@ enum Cmd {
     // -h/--help go to the plugin's own parser, which prints the real help.
     #[command(disable_help_flag = true)]
     Gameserver {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Desktop rentals: a Linux desktop by the day ($5/day), reached with VNC
+    /// over the c0mpute network (`c0mpute desktop rent --days 1`).
+    // -h/--help go to the plugin's own parser, which prints the real help.
+    #[command(disable_help_flag = true)]
+    Desktop {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -2200,6 +2209,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Containers { cmd } => container_cli::run_containers(cmd, &config_path),
         Cmd::Train { args } => train::run(&args).await,
         Cmd::Gameserver { args } => gameserver::run(&args).await,
+        Cmd::Desktop { args } => desktop::run(&args).await,
         Cmd::Git { args } => git_cli::run(&args).await,
         Cmd::Stream { cmd } => run_stream(cmd).await,
         Cmd::Ocr {
@@ -6440,6 +6450,7 @@ fn parse_role(s: &str) -> Option<Role> {
         "embed" | "embeddings" => Some(Role::Embed),
         "captcha" | "captchas" => Some(Role::Captcha),
         "gameserver" | "gameservers" | "games" => Some(Role::Gameserver),
+        "desktop" | "desktops" | "vnc" => Some(Role::Desktop),
         "apps" | "app" | "backends" | "backend" => Some(Role::Apps),
         "live-stream" | "live_stream" | "livestream" | "live" | "stream" => Some(Role::LiveStream),
         "render" | "blender" => Some(Role::Render),

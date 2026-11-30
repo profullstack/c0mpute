@@ -79,6 +79,9 @@ pub struct Config {
     /// Game server rentals (`gameserver` role, opt-in).
     #[serde(default)]
     pub gameserver: GameserverConfig,
+    /// Desktop rentals (`desktop` role, opt-in).
+    #[serde(default)]
+    pub desktop: DesktopConfig,
     /// Apps (`apps` role, opt-in): how many backends this node runs for the
     /// network and how much memory they may take together.
     #[serde(default)]
@@ -235,6 +238,41 @@ pub struct GameserverConfig {
     /// Lowest price per GB of RAM per hour; offers capped below it are skipped.
     pub min_usd_per_gb_hour: f64,
     pub games: Vec<crate::gameserver::Game>,
+}
+
+/// `[desktop]`: desktop rentals (`desktop` role). Opt-in: a rented desktop
+/// holds RAM for days. VNC is published on loopback only and reached over a
+/// libp2p stream, so no public address or open port is needed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DesktopConfig {
+    /// Desktops running at once.
+    pub max_desktops: u32,
+    /// RAM all rented desktops may reserve together; 0 = half the box.
+    pub max_total_ram_gb: u32,
+    /// Longest rental this node takes, days (capped at 30).
+    pub max_days: u32,
+    /// Lowest price per desktop per day; offers capped below it are skipped.
+    pub usd_per_day: f64,
+    /// Loopback port range for the desktops' VNC servers.
+    pub port_min: u16,
+    pub port_max: u16,
+    /// Pinned desktop image (Debian + Xfce + TigerVNC).
+    pub image: String,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            max_desktops: 2,
+            max_total_ram_gb: 0,
+            max_days: 7,
+            usd_per_day: crate::desktop::USD_PER_DAY,
+            port_min: 25900,
+            port_max: 25999,
+            image: crate::desktop::IMAGE.into(),
+        }
+    }
 }
 
 /// `[apps]`: limits for the apps this node runs (`apps` role).
@@ -949,6 +987,7 @@ impl Default for Config {
             captcha: CaptchaConfig::default(),
             inference: InferenceConfig::default(),
             gameserver: GameserverConfig::default(),
+            desktop: DesktopConfig::default(),
             apps: AppsConfig::default(),
             containers: Default::default(),
             payments: Default::default(),

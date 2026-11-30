@@ -119,6 +119,8 @@ pub fn role_tags(config: &Config) -> Vec<String> {
             // Docker works, a public address is known and a game image is
             // present (probed at most once a minute).
             Role::Gameserver => tags.extend(crate::gameserver::role_tags(config)),
+            // Docker works and the desktop image is pulled.
+            Role::Desktop => tags.extend(crate::desktop::role_tags(config)),
             Role::Captcha => {
                 // Appears once background provisioning finishes.
                 if crate::captcha::ready() {

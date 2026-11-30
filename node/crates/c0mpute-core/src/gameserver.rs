@@ -219,7 +219,7 @@ fn default_backup_mins() -> u32 {
     DEFAULT_BACKUP_MINS
 }
 
-fn is_hex(s: &str, len: usize) -> bool {
+pub(crate) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -484,7 +484,7 @@ pub trait Runtime: Send + Sync + 'static {
     async fn kill(&self, name: &str);
 }
 
-async fn docker(args: &[&str], timeout: Duration) -> Result<String> {
+pub(crate) async fn docker(args: &[&str], timeout: Duration) -> Result<String> {
     let out = tokio::time::timeout(timeout, crate::container::command().args(args).stdin(Stdio::null()).kill_on_drop(true).output())
         .await
         .with_context(|| format!("docker {} timed out", args.first().unwrap_or(&"")))?
@@ -495,7 +495,7 @@ async fn docker(args: &[&str], timeout: Duration) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn docker_sync_ok(args: &[&str]) -> bool {
+pub(crate) fn docker_sync_ok(args: &[&str]) -> bool {
     crate::container::command_sync().args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
@@ -860,7 +860,7 @@ pub fn allocate_ports(lo: u16, hi: u16, need: usize, used: &HashSet<u16>, bindab
     None
 }
 
-fn port_bindable(p: u16) -> bool {
+pub(crate) fn port_bindable(p: u16) -> bool {
     std::net::TcpListener::bind(("0.0.0.0", p)).is_ok() && std::net::UdpSocket::bind(("0.0.0.0", p)).is_ok()
 }
 
@@ -1888,7 +1888,7 @@ pub struct StartRequest {
     pub timeout: Duration,
 }
 
-async fn auction(
+pub(crate) async fn auction(
     net: Arc<Libp2pNetwork>,
     workload: &str,
     spec: Value,

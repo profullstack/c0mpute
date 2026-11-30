@@ -560,6 +560,8 @@ fn public_keys(workload: &str) -> &'static [&'static str] {
             "backup_mins",
         ],
         "gameserver.stop" => &["v", "id"],
+        "desktop.start" => &["v", "days", "ram_gb", "cpus", "resolution"],
+        "desktop.stop" => &["v", "id"],
         "captcha.solve" => &["v", "kind"],
         "container.run" => crate::container_run::PUBLIC_KEYS,
         _ => &["v"],
@@ -640,7 +642,7 @@ pub fn public_view(workload: &str, spec: &Value) -> Value {
                 out.insert("train_job".into(), Value::Object(p));
             }
         }
-        "gameserver.stop" => {
+        "gameserver.stop" | "desktop.stop" => {
             if let Some(t) = obj.get("token").and_then(Value::as_str) {
                 out.insert(
                     "token_hash".into(),
@@ -1493,6 +1495,14 @@ mod tests {
             (
                 "gameserver.start",
                 json!({"v": 1, "game": "minecraft", "hours": 1, "ram_gb": 2, "cpus": 1.0, "stop_hash": "SECRET-1", "client_pubkey": "SECRET-1", "backup_pubkey": "SECRET-1", "world": "SECRET-1", "server_name": "SECRET-1"}),
+            ),
+            (
+                "desktop.stop",
+                json!({"v": 1, "id": "dk", "token": "SECRET-1"}),
+            ),
+            (
+                "desktop.start",
+                json!({"v": 1, "days": 1, "ram_gb": 4, "cpus": 2.0, "resolution": "1280x800", "stop_hash": "SECRET-1", "access_hash": "SECRET-1", "client_pubkey": "SECRET-1"}),
             ),
             (
                 "captcha.solve",

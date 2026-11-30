@@ -231,6 +231,18 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
                 gated(role, "no game image pulled (`c0mpute gameserver setup`)")
             }
         }
+        Role::Desktop => {
+            let c = cfg.clone();
+            let docker = tokio::task::spawn_blocking(|| std::process::Command::new("docker").args(["info", "--format", "{{.ServerVersion}}"]).output().is_ok_and(|o| o.status.success())).await.unwrap_or(false);
+            let ready = tokio::task::spawn_blocking(move || c0mpute_core::desktop::ready_cached(&c)).await.unwrap_or(false);
+            if ready {
+                serving(role, Some(format!("up to {} desktops at ${}/day", cfg.desktop.max_desktops, cfg.desktop.usd_per_day)))
+            } else if !docker {
+                gated(role, "docker is not reachable")
+            } else {
+                gated(role, "desktop image not pulled yet: the worker pulls it at start; see the worker log")
+            }
+        }
         Role::Containers => {
             let rt = tokio::task::spawn_blocking(|| c0mpute_core::container_run::runtime().clone()).await.unwrap_or_default();
             if rt.ready() {

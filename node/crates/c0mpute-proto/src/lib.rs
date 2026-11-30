@@ -218,6 +218,10 @@ pub enum Role {
     /// role: it holds a port and RAM for the whole reservation, and needs a
     /// public address and docker.
     Gameserver,
+    /// `desktop.start` / `desktop.stop`: rent a Linux desktop by the day,
+    /// reached with VNC over a libp2p stream (no public port). Never a
+    /// default role: it holds RAM for days and needs docker.
+    Desktop,
     /// Apps (DIP 0031): run containerised backends for the network, one
     /// primary and warm standbys per app, state snapshotted between them.
     /// Never a default role: it runs other people's containers and needs

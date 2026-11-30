@@ -166,6 +166,7 @@ pub fn role_key(workload: &str) -> &'static str {
         crate::music::WORKLOAD_TXT2MUSIC => "music",
         crate::ocr::WORKLOAD => "ocr",
         crate::gameserver::WORKLOAD_START | crate::gameserver::WORKLOAD_STOP => "gameserver",
+        crate::desktop::WORKLOAD_START | crate::desktop::WORKLOAD_STOP => "desktop",
         crate::embed::WORKLOAD => "embed",
         crate::captcha::WORKLOAD => "captcha",
         crate::inference::WORKLOAD => "inference",
@@ -178,7 +179,7 @@ pub fn role_key(workload: &str) -> &'static str {
 
 /// Every role key, for docs and the startup log.
 pub const ROLE_KEYS: &[&str] = &[
-    "transcode", "tts", "stt", "workflow", "crawl", "video", "diffusion", "music", "ocr", "gameserver",
+    "transcode", "tts", "stt", "workflow", "crawl", "video", "diffusion", "music", "ocr", "gameserver", "desktop",
     "embed", "captcha", "inference", "render", "containers", "webhook",
 ];
 
@@ -204,6 +205,9 @@ pub fn profile(workload: &str, facts: &Facts) -> Profile {
         // gameserver.start/stop are docker control calls; the game server
         // itself is accounted by the gameserver role's own port/memory caps.
         "gameserver" => p(Cost::cpu(250, 128), 8),
+        // desktop.start/stop are docker control calls too; the desktop itself
+        // is held to the desktop role's own slot and RAM caps.
+        "desktop" => p(Cost::cpu(250, 128), 8),
         // GPU video (Wan/LTX in docker) fills the card; CPU video (Wan 2.1
         // 1.3B on sd-cli) holds ~8-10 GiB and every thread it is given.
         "video" if facts.nvidia => p(Cost::gpu_exclusive(2000, 8 * GIB), 2),
