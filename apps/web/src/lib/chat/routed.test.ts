@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { Router, buildProfiles, MemoryStore, type Snapshot } from "@/lib/router";
-import { completionJson, failoverStream, routeRequest, routedChat, routedStream, sqlStatsStore, teeForLearning } from "./routed";
+import { completionJson, failoverStream, pinRoutedModel, routeRequest, routedChat, routedStream, sqlStatsStore, teeForLearning } from "./routed";
 import type { Sql } from "./store";
 
 const pool = buildProfiles(["qwen2.5:0.5b", "qwen2.5:7b", "qwen3:4b", "qwen2.5-coder:7b"]);
@@ -142,5 +142,23 @@ describe("failoverStream first-data deadline", () => {
     const out = await new Response(failoverStream(["slow", "fast"], silent, async () => okRes, { failed: (m) => failed.push(m), done: () => {} }, 50)).text();
     expect(failed).toEqual(["slow"]);
     expect(out).toContain('"content":"hey"');
+  });
+});
+
+describe("pinRoutedModel (plugin turns, 2026-11-30)", () => {
+  const router = new Router({ call: async (m) => ({ text: "hi", model: m }), models: async () => pool });
+  const req = { messages: [{ role: "user" as const, content: "hello" }] };
+
+  test("auto gets the router's pick instead of going out model-less", async () => {
+    for (const model of [undefined, "auto", "auto:high"]) {
+      const out = await pinRoutedModel(router, req, model === undefined ? {} : { model });
+      expect(typeof out.model).toBe("string");
+      expect(pool.map((m) => m.id)).toContain(out.model as string);
+    }
+  });
+
+  test("a named model, or no router, is left alone", async () => {
+    expect((await pinRoutedModel(router, { ...req, model: "qwen3:4b" }, { model: "qwen3:4b" })).model).toBe("qwen3:4b");
+    expect((await pinRoutedModel(null, req, { model: "auto" })).model).toBeUndefined();
   });
 });
