@@ -350,8 +350,9 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Rent a Linux shell (SSH) or a browser desktop by the day, paid from
-    /// your c0mpute balance (`c0mpute rent shell --days 1`, `c0mpute rent desktop`).
+    /// Rent a Linux shell (SSH), a browser desktop or an AI marketer, paid from
+    /// your c0mpute balance (`c0mpute rent shell --days 1`, `c0mpute rent desktop`,
+    /// `c0mpute rent marketer start <url>`).
     #[command(disable_help_flag = true)]
     Rent {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

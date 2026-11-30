@@ -48,4 +48,11 @@ export async function register() {
   } catch (e) {
     console.error("experts: could not start the moderation pass", e);
   }
+  // Rent-a-marketer (DIP 0039): run the marketers that are due, every minute.
+  try {
+    const { startMarketers } = await import("./lib/marketer/server");
+    startMarketers();
+  } catch (e) {
+    console.error("marketers: could not start", e);
+  }
 }

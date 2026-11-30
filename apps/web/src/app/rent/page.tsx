@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { PRICE_USD_PER_DAY } from "@/lib/rentals/service";
 import { RentPanel } from "./rent-panel";
 import { Aup, KindCard, OtherWays } from "./rent-info";
@@ -24,6 +25,23 @@ export default function RentPage() {
       <ul className="gallery-grid subgrid-cards" style={{ ["--card-rows" as string]: 4 }}>
         <KindCard kind="shell" />
         <KindCard kind="desktop" />
+        <li className="gallery-card subgrid-card squircle">
+          <h2 className="font-bold text-base">
+            <Link href="/rent/marketer" className="!border-0 text-[var(--color-fg)] hover:text-[var(--color-accent)]">
+              Rent-a-marketer
+            </Link>
+          </h2>
+          <p className="text-sm leading-6">An AI marketer that reads your site, posts to Bluesky and Mastodon on a schedule, and reports every run.</p>
+          <p className="text-xs text-[var(--color-dim)]">Runs on the c0mpute network, hand-off cards for X, LinkedIn, Reddit, HN</p>
+          <p className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>
+              <strong className="accent">2x cost</strong> · your spend cap
+            </span>
+            <Link href="/rent/marketer">
+              <span aria-hidden="true">→ </span>rent a marketer
+            </Link>
+          </p>
+        </li>
       </ul>
       <div className="max-w-3xl">
         <RentPanel price={PRICE_USD_PER_DAY} next="/rent" />

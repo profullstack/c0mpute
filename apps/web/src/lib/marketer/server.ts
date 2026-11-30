@@ -1,0 +1,149 @@
+// Server wiring for rent-a-marketer (DIP 0039): SQLite Cloud, the Infernet
+// house charge (kind rent.marketer), inference on the c0mpute network billed
+// to the renter, the network's posted prices, sealed sign-ins and the ticker
+// (startMarketers, from instrumentation.ts). No "server-only" import, so
+// instrumentation.ts can load it.
+
+import { billingSubject } from "../chat/billed-subject";
+import { streamChatText, UpstreamError } from "../chat/completions";
+import { pluginKey, seal, unseal } from "../chat/plugin-store";
+import { checkPluginUrl } from "../chat/plugin-net";
+import { balanceFor, cloudSql, env, infernet, infernetFor, json, siteUrl } from "../chat/server";
+import { readPublicPage } from "../chat/web-grounding";
+import { createMarketerService, DEFAULT_HOST_USD_PER_HOUR, MarketerError, OutOfBalance, type Charger, type MarketerService, type Price } from "./service";
+import { createMarketerStore } from "./store";
+
+const charge: Charger = async (subject, body) => {
+  try {
+    const r = await infernet(
+      "/api/v1/billing/usage-charge",
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, provider: "house" }), signal: AbortSignal.timeout(15_000) },
+      { subject },
+    );
+    const data = ((await r.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
+    if (r.status >= 400) return { error: String(data.error ?? `billing answered ${r.status}`) };
+    const dd = (data.data && typeof data.data === "object" ? data.data : data) as Record<string, unknown>;
+    const bal = Number(dd.balance_usd);
+    const balance_usd = Number.isFinite(bal) ? bal : null;
+    return dd.charged === true ? { charged: true, balance_usd } : { charged: false, reason: String(dd.reason ?? "insufficient_balance"), balance_usd };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+};
+
+/** Models a marketer writes with, best first (C0MPUTE_MARKETER_MODELS, comma separated). */
+export const DEFAULT_MODELS = ["qwen3.8:27b", "qwen3:4b", "nemotron-3-nano:4b"];
+const models = () => {
+  const m = env("C0MPUTE_MARKETER_MODELS")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return m.length ? m : DEFAULT_MODELS;
+};
+
+const prices = new Map<string, { at: number; p: Price | null }>();
+async function price(model: string): Promise<Price | null> {
+  const hit = prices.get(model);
+  if (hit && Date.now() - hit.at < 5 * 60_000) return hit.p;
+  let p: Price | null = null;
+  try {
+    const r = await infernet(`/api/v1/pricing?model=${encodeURIComponent(model)}`, { signal: AbortSignal.timeout(10_000) });
+    const body = (await r.json()) as { models?: { input_per_m_usd?: unknown; output_per_m_usd?: unknown }[] };
+    const row = body.models?.[0];
+    const i = Number(row?.input_per_m_usd);
+    const o = Number(row?.output_per_m_usd);
+    if (Number.isFinite(i) && Number.isFinite(o) && i >= 0 && o >= 0) p = { input_per_m_usd: i, output_per_m_usd: o };
+  } catch {}
+  if (prices.size > 200) prices.clear();
+  prices.set(model, { at: Date.now(), p });
+  return p;
+}
+
+/** A token estimate when the node does not report usage. */
+const tokensOf = (s: string) => Math.ceil(s.length / 4);
+
+let _svc: MarketerService | null = null;
+export const marketerService = () =>
+  (_svc ??= (() => {
+    const key = pluginKey(env("C0MPUTE_PLUGIN_KEY"));
+    return createMarketerService({
+      store: createMarketerStore(cloudSql),
+      charge,
+      balance: async (sub) => {
+        const b = (await balanceFor(sub)) as { total_spendable_usd?: unknown; balance_usd?: unknown } | null;
+        const n = Number(b?.total_spendable_usd ?? b?.balance_usd);
+        return b && Number.isFinite(n) ? n : null;
+      },
+      isAdmin: async (sub) => {
+        if (env("C0MPUTE_ADMIN_SUBS").split(",").map((x) => x.trim()).includes(sub)) return true;
+        const b = (await balanceFor(sub)) as { admin?: unknown } | null;
+        return b?.admin === true;
+      },
+      llm: async (subject, messages, maxTokens) => {
+        // Billed to the renter's balance by the network, like any chat of theirs.
+        const upstream = infernetFor(billingSubject({ coinpay_sub: subject }));
+        let last: unknown = null;
+        for (const model of models()) {
+          try {
+            const r = await streamChatText(upstream, { model, messages, max_tokens: maxTokens, temperature: 0.7 }, { firstByteMs: 240_000, idleMs: 90_000 });
+            if (!r.text.trim()) throw new Error("empty answer");
+            const input = messages.reduce((n, m) => n + m.content.length, 0);
+            return {
+              text: r.text,
+              model: r.model || model,
+              prompt_tokens: Number(r.usage?.prompt_tokens) || Math.ceil(input / 4),
+              completion_tokens: Number(r.usage?.completion_tokens) || tokensOf(r.text),
+            };
+          } catch (e) {
+            if (e instanceof UpstreamError && e.status === 402) throw new OutOfBalance("your balance cannot pay for inference; top up and resume");
+            last = e;
+          }
+        }
+        throw last instanceof Error ? last : new Error("no model answered");
+      },
+      price,
+      models: models(),
+      readPage: (u) => readPublicPage(u),
+      checkUrl: (u) => {
+        try {
+          return checkPluginUrl(u).href;
+        } catch {
+          return null;
+        }
+      },
+      fetch,
+      sealer: key ? { seal: (p, aad) => seal(key, p, `marketer:${aad}`), open: (s, aad) => unseal(key, s, `marketer:${aad}`) } : null,
+      hostUsdPerHour: Number(env("C0MPUTE_MARKETER_HOST_USD_PER_HOUR")) || DEFAULT_HOST_USD_PER_HOUR,
+      topUpUrl: `${siteUrl()}/checkout`,
+    });
+  })());
+
+/** A MarketerError (or anything) as the API's error envelope. */
+export function marketerErrorResponse(e: unknown) {
+  if (e instanceof MarketerError) return json({ error: { message: e.message, code: e.code, status: e.status, ...e.extra } }, e.status);
+  console.error("marketer:", e);
+  return json({ error: { message: e instanceof Error ? e.message : String(e), code: "internal", status: 500 } }, 500);
+}
+
+let started = false;
+/** Every minute: run the marketers that are due (claimed per row, so several servers never run one twice). */
+export function startMarketers(everyMs = 60_000) {
+  if (started || env("C0MPUTE_MARKETERS") === "0" || !(env("DATABASE_PATH") || env("SQLITE_CLOUD_URL"))) return;
+  started = true;
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await marketerService().tick();
+    } catch (e) {
+      console.error("marketers: tick failed", e);
+    } finally {
+      running = false;
+    }
+  };
+  const first = setTimeout(tick, 30_000);
+  (first as { unref?: () => void }).unref?.();
+  const t = setInterval(tick, everyMs);
+  (t as { unref?: () => void }).unref?.();
+}
