@@ -52,6 +52,22 @@ impl ExitPolicy {
         })
     }
 
+    /// The checks that need no DNS: the exit is enabled, the port is
+    /// allowed and the host is a well-formed public name or a public IP
+    /// literal. Returns the normalized host. Run it before resolving, so a
+    /// refused request (a private literal, `localhost`, a closed port) never
+    /// reaches a resolver. [`Self::approve`] runs it again.
+    pub fn precheck(&self, host: &str, port: u16) -> Result<String> {
+        ensure!(self.enabled, "Scallion exit is not enabled by the operator");
+        ensure!(self.allowed_ports.contains(&port), "exit destination port is not allowed");
+        normalize_host(host)
+    }
+
+    /// Whether the operator opted in. A default policy is disabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Validate a requested hostname/port with EVERY DNS answer. If any
     /// answer is private or reserved, fail closed rather than selecting a
     /// convenient public one. Store the vetted IPs for a pinned connection,
@@ -65,9 +81,7 @@ impl ExitPolicy {
         port: u16,
         resolved: &[IpAddr],
     ) -> Result<ApprovedDestination> {
-        ensure!(self.enabled, "Scallion exit is not enabled by the operator");
-        ensure!(self.allowed_ports.contains(&port), "exit destination port is not allowed");
-        let host = normalize_host(host)?;
+        let host = self.precheck(host, port)?;
 
         ensure!(!resolved.is_empty(), "exit destination has no resolved addresses");
         ensure!(

@@ -130,7 +130,8 @@ pub struct Config {
     pub text: crate::text::TextConfig,
     /// Scallion relay participation: which relay roles this node advertises.
     /// Guard and middle are on by default on every worker; exit is off
-    /// until the operator opts in. Advertising only: nothing is relayed yet.
+    /// until the operator opts in. Carrying circuits (`carry`) is a separate,
+    /// experimental opt-in, off by default.
     #[serde(default)]
     pub scallion: crate::scallion_node::ScallionConfig,
     /// Seeding: seed the torrents c0mpute publishes (a signed list the node

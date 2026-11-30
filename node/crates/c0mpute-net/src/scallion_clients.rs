@@ -58,10 +58,12 @@ pub struct ModeReadiness {
 pub fn readiness(mode: ClientMode, components: VerifiedComponents) -> ModeReadiness {
     let mut blockers = Vec::new();
     if !components.encrypted_multihop_transport {
-        blockers.push("audited layered-encrypted multi-hop transport is not implemented");
+        blockers.push(
+            "layered-encrypted multi-hop transport exists only as an unaudited experiment (no independent review, no multi-host tests)",
+        );
     }
     if !components.opt_in_exit_policy {
-        blockers.push("consenting exit enforcement is not connected to the data plane");
+        blockers.push("exit policy enforcement is wired into the experimental data plane but has not been reviewed");
     }
     if !components.protected_dns_and_no_direct_fallback {
         blockers.push("DNS, IPv4/IPv6 and fail-closed leak handling are not verified");
@@ -86,6 +88,18 @@ pub fn readiness(mode: ClientMode, components: VerifiedComponents) -> ModeReadin
         ready: blockers.is_empty(),
         blockers,
     }
+}
+
+/// What exists in code today, for diagnostics. Each piece is experimental,
+/// off by default and unreviewed; none of it makes either client mode ready.
+pub fn implemented_pieces() -> Vec<&'static str> {
+    vec![
+        "signed relay descriptors and a Noise-NK three-hop telescoped handshake (forward secret, per-hop authenticated)",
+        "link transport over authenticated libp2p streams (/c0mpute/scallion/link/1), served only by nodes that opted in with `c0mpute scallion carry on`",
+        "relay bounds: links and circuits per peer and in total, queued frames per link, max frame size, handshake and idle timeouts",
+        "stream layer (begin, data, end, per-stream flow-control windows) with an exit that enforces the operator's exit policy (exit opt-in only; private, loopback, link-local and metadata addresses refused; no direct fallback)",
+        "tested only in-process on loopback swarms: no multi-host, leak or adversarial testing yet",
+    ]
 }
 
 /// On today's codebase neither client mode is network-ready. This function

@@ -16,7 +16,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use c0mpute_core::Config;
 use c0mpute_core::scallion_node::{self as node, NOT_CARRYING, RELAYS_PATH, ScallionEnv};
-use c0mpute_net::scallion_clients::{ClientMode, current_readiness};
+use c0mpute_net::scallion_clients::{ClientMode, current_readiness, implemented_pieces};
 use c0mpute_net::scallion_participation::Participation;
 use clap::{Subcommand, ValueEnum};
 
@@ -95,6 +95,14 @@ pub enum ScallionCmd {
         #[command(subcommand)]
         cmd: ExitCmd,
     },
+    /// Opt in or out of actually carrying circuits (EXPERIMENTAL, off by
+    /// default). On: the worker accepts Scallion link streams and forwards
+    /// layered-encrypted cells; with `exit on` as well it opens exit streams
+    /// under the exit policy. Unreviewed; not a VPN.
+    Carry {
+        #[arg(value_enum)]
+        state: OnOff,
+    },
     /// List the relays a running worker has heard advertise, with the roles
     /// in their verified descriptors. A list of advertisements: no circuit
     /// is built through them.
@@ -167,7 +175,10 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
         ScallionCmd::Doctor { mode, json } => {
             let status = current_readiness(mode.into());
             if json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
+                let mut out = serde_json::to_value(&status)?;
+                out["built_experimental"] = serde_json::json!(implemented_pieces());
+                out["production_ready"] = serde_json::json!(false);
+                println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
                 println!(
                     "Scallion {}: {}",
@@ -176,6 +187,10 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
                 );
                 for blocker in status.blockers {
                     println!("  - {blocker}");
+                }
+                println!("Built so far (experimental, off by default, not reviewed):");
+                for piece in implemented_pieces() {
+                    println!("  + {piece}");
                 }
             }
         }
@@ -288,6 +303,41 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
             println!("{RESTART_HINT}");
             println!("{NOT_CARRYING}");
         }
+        ScallionCmd::Carry { state } => {
+            let mut cfg = Config::load_or_default(config_path)?;
+            cfg.scallion.carry = state == OnOff::On;
+            cfg.save(config_path)?;
+            let resolved = resolved_for(&cfg);
+            match state {
+                OnOff::On => {
+                    println!("carry on: this node will forward Scallion circuit cells over libp2p.");
+                    println!(
+                        "  exit streams: {}",
+                        if resolved.participation.exits() {
+                            "yes, under the exit policy (private, loopback, link-local and metadata addresses refused)"
+                        } else {
+                            "no (exit is off; opt in separately with `c0mpute scallion exit on`)"
+                        }
+                    );
+                    if !cfg.scallion.relay {
+                        println!("note: relay participation is off, so nothing is carried until `c0mpute scallion relay on`.");
+                    }
+                    println!("{}", node::CARRYING);
+                }
+                OnOff::Off => println!("carry off: this node will carry no Scallion traffic (the default)."),
+            }
+            for w in &resolved.warnings {
+                println!("warning: {w}");
+            }
+            if resolved.carry != cfg.scallion.carry {
+                println!(
+                    "note: the environment or private mode overrides the config here ({}); effective carrying is {}.",
+                    resolved.carry_source,
+                    if resolved.carry { "on" } else { "off" }
+                );
+            }
+            println!("{RESTART_HINT}");
+        }
         ScallionCmd::Relays { json, gateway } => {
             let listing = fetch_relays(&gateway).await.context(
                 "the relay list lives in a running worker with the gateway role (`c0mpute worker start`)",
@@ -362,6 +412,8 @@ mod tests {
             vec!["scallion", "exit", "on", "--ports", "80,443"],
             vec!["scallion", "exit", "off"],
             vec!["scallion", "relays", "--json"],
+            vec!["scallion", "carry", "on"],
+            vec!["scallion", "carry", "off"],
         ] {
             assert!(TestRoot::try_parse_from(args.clone()).is_ok(), "{args:?}");
         }
