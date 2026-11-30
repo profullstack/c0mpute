@@ -79,6 +79,18 @@ describe("node setting args", () => {
     expect(typeof nodeArgs("models", { models: Array.from({ length: 65 }, (_, i) => `m${i}`) })).toBe("string");
     expect(typeof nodeArgs("models", { models: 5 })).toBe("string");
   });
+  test("name takes a handle, a DNS-style name or {host}; null clears it", () => {
+    expect(nodeArgs("name", { name: "Inference.Vienna.Profullstack.com" })).toEqual({ name: "inference.vienna.profullstack.com" });
+    expect(nodeArgs("name", { name: "profullstack" })).toEqual({ name: "profullstack" });
+    expect(nodeArgs("name", { name: "{host}" })).toEqual({ name: "{host}" });
+    expect(nodeArgs("name", { name: "{host}.profullstack.com" })).toEqual({ name: "{host}.profullstack.com" });
+    expect(nodeArgs("name", { name: null })).toEqual({ name: null });
+    for (const bad of ["a..b", ".a.b", "-a.b", "a b.c", "<x>.com", `${"a".repeat(64)}.com`, `${"a".repeat(33)}`, "{hostx}", 7]) {
+      expect(typeof nodeArgs("name", { name: bad as never })).toBe("string");
+    }
+    expect(cleanNodeState({ name: "<b>", hostname: "dev.sfo.profullstack.com" })).toMatchObject({ name: null, hostname: "dev.sfo.profullstack.com" });
+  });
+
   test("toggles take on: true, false or null", () => {
     expect(nodeArgs("hosting", { on: false })).toEqual({ on: false });
     expect(nodeArgs("storage", { on: "on" })).toEqual({ on: true });

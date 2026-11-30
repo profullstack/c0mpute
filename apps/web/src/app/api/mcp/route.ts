@@ -67,7 +67,7 @@ function fleetDeps(user: { coinpay_sub: string | null; did: string | null; name:
     fleet: (userId: string) => fleetFor(userId),
     account: async () => ({ coinpay: !!user.coinpay_sub, did: user.did, name: user.name, sign_in: null }),
     action: async (userId: string, body: { action: string; nodes?: unknown; tag?: unknown; all?: unknown; args?: Record<string, unknown> }) => {
-      if (!isFleetAction(body.action)) return { error: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, rename, tag, untag, set-tags, cost or unlink" };
+      if (!isFleetAction(body.action)) return { error: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, name, rename, tag, untag, set-tags, cost or unlink" };
       const f = await fleetFor(userId);
       const targets = selectNodes(f.nodes, body);
       if (typeof targets === "string") return { error: targets };

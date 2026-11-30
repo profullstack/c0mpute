@@ -365,6 +365,11 @@ pub enum FleetCmd {
     Hosting(ToggleArgs),
     /// Store shards for the network (the node restarts after running jobs finish).
     Storage(ToggleArgs),
+    /// The public name on c0mpute.com/nodes, set on the node itself:
+    /// `c0mpute fleet name --all '{host}'` (each node's hostname) or
+    /// `c0mpute fleet name <node> inference.vienna.profullstack.com`. `--clear` removes it.
+    /// The node restarts after running jobs finish so its ad carries the name.
+    Name(NameArgs),
     /// Alerts by email (and SMS for Profullstack admin accounts): node offline, earnings drop, update failed, disk low.
     Alerts {
         #[command(subcommand)]
@@ -404,6 +409,38 @@ pub enum FleetCmd {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct NameArgs {
+    /// Nodes (ids), then the name: `<node...> <name>`; with --tag/--all just `<name>`.
+    #[arg(num_args = 0..)]
+    pub words: Vec<String>,
+    /// Every node with this tag.
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// Every node on the account.
+    #[arg(long)]
+    pub all: bool,
+    /// Remove the name.
+    #[arg(long)]
+    pub clear: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Split `<node...> <name>` into the target and the action's args.
+pub fn name_target(a: &NameArgs) -> Result<(Target, Value)> {
+    let mut words = a.words.clone();
+    let args = if a.clear {
+        json!({"name": null})
+    } else {
+        let name = words
+            .pop()
+            .ok_or_else(|| anyhow!("give the name last: `c0mpute fleet name <node...|--tag T|--all> <name>` (or --clear)"))?;
+        json!({"name": name})
+    };
+    Ok((Target { nodes: words, tag: a.tag.clone(), all: a.all }, args))
 }
 
 #[derive(Args, Debug, Clone)]
@@ -675,7 +712,7 @@ async fn action(name: &str, t: &Target, args: Value, as_json: bool) -> Result<()
     for r in v["results"].as_array().cloned().unwrap_or_default() {
         println!("{} {}  {}", if r["ok"].as_bool() == Some(true) { "ok " } else { "-- " }, r["node"].as_str().unwrap_or(""), r["detail"].as_str().unwrap_or(""));
     }
-    if matches!(name, "pause" | "resume" | "update" | "restart" | "models" | "house-models" | "uncensored" | "hosting" | "storage") {
+    if matches!(name, "pause" | "resume" | "update" | "restart" | "models" | "house-models" | "uncensored" | "hosting" | "storage" | "name") {
         println!("queued: each node runs it on its next poll (about a minute); follow with `c0mpute fleet audit`.");
     }
     Ok(())
@@ -721,8 +758,9 @@ pub fn settings_line(st: &Value) -> Option<String> {
     let allow = st["settings"]["models"].as_array().map(|a| format!(" (allowlist {})", a.len())).unwrap_or_default();
     let disk = st["disk"]["free_bytes"].as_f64().map(|f| format!("  disk {:.0} GB free", f / 1e9)).unwrap_or_default();
     let upd = st["update_error"]["error"].as_str().map(|e| format!("  UPDATE FAILED: {}", e.chars().take(80).collect::<String>())).unwrap_or_default();
+    let name = st["name"].as_str().map(|n| format!("name {n}  ")).unwrap_or_default();
     Some(format!(
-        "models {served}{allow}  house {}  uncensored {}  hosting {}  storage {}{disk}{upd}",
+        "{name}models {served}{allow}  house {}  uncensored {}  hosting {}  storage {}{disk}{upd}",
         onoff(&e["house_models"]),
         onoff(&e["uncensored"]),
         onoff(&e["hosting"]),
@@ -772,6 +810,10 @@ pub async fn fleet(cmd: FleetCmd) -> Result<()> {
         FleetCmd::Uncensored(a) => action("uncensored", &a.target, toggle_args(a.state), a.json).await,
         FleetCmd::Hosting(a) => action("hosting", &a.target, toggle_args(a.state), a.json).await,
         FleetCmd::Storage(a) => action("storage", &a.target, toggle_args(a.state), a.json).await,
+        FleetCmd::Name(a) => {
+            let (t, args) = name_target(&a)?;
+            action("name", &t, args, a.json).await
+        }
         FleetCmd::Alerts { cmd } => match cmd {
             AlertsCmd::Get { json } => {
                 let v = api(Method::GET, "/api/v1/fleet/alerts", None).await?;

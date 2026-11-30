@@ -49,11 +49,11 @@ export const FLEET_TOOLS = [
   {
     name: "fleet_action",
     description:
-      "Act on one node or many (nodes, tag or all). Node-side, signed and run on the node's next poll (~1 min): pause, resume, update (to the latest release), restart; node settings: models {models: [ids]} (empty list = every model the node has), house-models {on}, uncensored {on}, hosting {on}, storage {on} (on: true, false, or null for the node's own config; hosting/storage restart the worker after running jobs finish). The node reports its new state, shown in fleet_list as node_state. Account-side, immediate: rename {label}, tag/untag/set-tags {tags}, cost {cost_usd_per_hour}, unlink. Node-side actions need nodes linked with `c0mpute node link`. Everything is audit-logged.",
+      "Act on one node or many (nodes, tag or all). Node-side, signed and run on the node's next poll (~1 min): pause, resume, update (to the latest release), restart; node settings: models {models: [ids]} (empty list = every model the node has), house-models {on}, uncensored {on}, hosting {on}, storage {on} (on: true, false, or null for the node's own config; hosting/storage restart the worker after running jobs finish); name {name} sets the public name on c0mpute.com/nodes, a handle or a DNS-style name like inference.vienna.profullstack.com, {host} = the node's hostname, null clears (restarts after running jobs finish). The node reports its new state, shown in fleet_list as node_state. Account-side, immediate: rename {label}, tag/untag/set-tags {tags}, cost {cost_usd_per_hour}, unlink. Node-side actions need nodes linked with `c0mpute node link`. Everything is audit-logged.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "rename", "tag", "untag", "set-tags", "cost", "unlink"] },
+        action: { type: "string", enum: ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "name", "rename", "tag", "untag", "set-tags", "cost", "unlink"] },
         ...sel,
         args: { type: "object" },
       },
