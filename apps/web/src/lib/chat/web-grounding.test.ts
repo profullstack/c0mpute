@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { excerpt, groundedMessages, groundQuestion, needsWeb, parsePage, searchPlan, searchQuery, type Grounding } from "./web-grounding";
+import { excerpt, groundedMessages, groundQuestion, needsWeb, parsePage, questionUrls, searchPlan, searchQuery, type Grounding } from "./web-grounding";
 import { chatRunOpener, SOURCES_OBJECT } from "./run-opener";
 import type { RunRequest } from "./runs";
 
@@ -87,6 +87,55 @@ describe("web grounding", () => {
     expect(msgs[0]!.role).toBe("system");
     expect(msgs[0]!.content).toContain("ONLY from the sources");
     expect(msgs[0]!.content).toContain("You are c0");
+  });
+});
+
+describe("pages the person links", () => {
+  const ASK = "is this page up to date? https://bbs.example.com/ if not fix it";
+  const publicDns = async () => [{ address: "93.184.216.34" }];
+
+  test("URLs in the question are found, cleaned and always read", () => {
+    expect(questionUrls(ASK)).toEqual(["https://bbs.example.com/"]);
+    expect(questionUrls("see (http://a.example.com/x#top), and https://b.example.com/y.")).toEqual(["https://a.example.com/x", "https://b.example.com/y"]);
+    expect(questionUrls("https://en.wikipedia.org/wiki/Foo_(bar)")).toEqual(["https://en.wikipedia.org/wiki/Foo_(bar)"]);
+    expect(questionUrls("no links here")).toEqual([]);
+    expect(needsWeb("summarize https://a.example.com/post")).toBe(true);
+    expect(needsWeb(ASK)).toBe(true);
+  });
+
+  test("a linked page is read whole (footer dates kept) as source 1, without a pointless search", async () => {
+    const seen: string[] = [];
+    const fake = (async (u: URL | string) => {
+      seen.push(String(u));
+      return new Response(`<html><head><title>HQ BBS</title></head><body><nav>Forums</nav><p>Welcome to the board.</p><footer>© 2024 Example. Last updated March 2024.</footer></body></html>`, {
+        headers: { "content-type": "text/html", "last-modified": "Tue, 05 Mar 2024 10:00:00 GMT" },
+      });
+    }) as unknown as typeof fetch;
+    const g = await groundQuestion(ASK, { fetch: fake, resolve: publicDns });
+    expect(seen).toEqual(["https://bbs.example.com/"]);
+    expect(g?.sources[0]).toMatchObject({ n: 1, url: "https://bbs.example.com/", title: "HQ BBS" });
+    expect(g?.context).toContain("the page the user linked");
+    expect(g?.context).toContain("Last updated March 2024");
+    expect(g?.context).toContain("last modified Tue, 05 Mar 2024");
+    expect(groundedMessages([], g!)[0]!.content).toContain("never say you cannot browse");
+  });
+
+  test("a linked page that cannot be read still grounds the answer, saying why", async () => {
+    const down = (async () => new Response("no", { status: 502 })) as unknown as typeof fetch;
+    const g = await groundQuestion(ASK, { fetch: down, resolve: publicDns });
+    expect(g?.context).toContain("could not: the site answered HTTP 502");
+    const priv = await groundQuestion("what is on https://intranet.example.com/ ?", { fetch: down, resolve: async () => [{ address: "10.0.0.5" }], namedOnly: true });
+    expect(priv?.context).toContain("not a public https address");
+  });
+
+  test("words around a link that name a topic still get searched", async () => {
+    const seen: string[] = [];
+    const fake = (async (u: URL | string) => {
+      seen.push(String(u));
+      return String(u).includes("/api/search") ? Response.json({ results: [] }) : new Response("<p>hi</p>", { headers: { "content-type": "text/html" } });
+    }) as unknown as typeof fetch;
+    await groundQuestion("compare https://a.example.com/ pricing with heroku dyno prices", { fetch: fake, resolve: publicDns });
+    expect(seen.some((u) => u.includes("/api/search"))).toBe(true);
   });
 });
 

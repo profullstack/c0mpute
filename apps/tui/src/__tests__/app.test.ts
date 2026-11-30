@@ -215,9 +215,25 @@ describe("controller", () => {
       ["user", "hi there"],
       ["assistant", "Hello"],
     ]);
-    expect(JSON.parse(body)).toEqual({ messages: [{ role: "user", content: "hi there" }], stream: true, resumable: true });
+    expect(JSON.parse(body)).toEqual({ messages: [{ role: "user", content: "hi there" }], stream: true, resumable: true, web: true });
     expect(ctl.state.chat.convo.title).toBe("hi there");
     expect(ctl.state.chat.streaming).toBe(false);
+  });
+
+  it("lists a grounded answer's web sources under it", async () => {
+    const { api } = fakeApi({
+      "POST /api/v1/chat/completions": () =>
+        sse([
+          ': status {"message":"reading bbs.example.com…"}\n\n',
+          'data: {"object":"c0mpute.sources","query":"q","sources":[{"n":1,"title":"HQ BBS","url":"https://bbs.example.com/"}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"It says 2024 [1]."}}]}\n\ndata: [DONE]\n',
+        ]),
+    });
+    const ctl = controller(api);
+    type(ctl, "is this up to date? https://bbs.example.com/");
+    handleKey(ctl, keyEvent("enter"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ctl.state.chat.convo.messages.at(-1)?.content).toBe("It says 2024 [1].\n\nSources:\n[1] HQ BBS · https://bbs.example.com/");
   });
 
   it("queues a line typed during an answer and sends it when the answer finishes", async () => {
