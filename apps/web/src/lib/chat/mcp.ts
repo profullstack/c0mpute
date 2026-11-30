@@ -1,6 +1,7 @@
 // MCP (JSON-RPC 2.0, Streamable HTTP with plain JSON responses) for c0mpute chat.
 // Tools: chat, list_models, whoami, promo_video, promo_status. Auth is the same
 // c0k_ API key as the REST API.
+import { StatsTracker, statsSummary } from "./live-stats";
 import { chatText, listModels, parseChatRequest, type ChatMessage, type ChatRequest, type Upstream } from "./completions";
 import { commandRows } from "./command-registry";
 import { describePromoProgress, sanitizePromoProgress, PROMO_STYLES } from "./promo";
@@ -290,6 +291,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
           if (typeof req === "string") return ok(id, text(req, true));
           let answer: string;
           let shown: string;
+          const stats = new StatsTracker(Date.now());
           if (ctx.plugins && args.plugins !== false && (await ctx.plugins.hasEnabled(ctx.user.id))) {
             const events: PluginEvent[] = [];
             const r = await ctx.plugins.run({ userId: ctx.user.id, upstream: ctx.upstream, req, emit: (e) => events.push(e), signal });
@@ -299,7 +301,12 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
             const r = await chatText(ctx.upstream, req, signal);
             answer = r.text;
             shown = r.text;
+            stats.model = r.model;
           }
+          stats.text(answer);
+          // How long it took and how much it wrote (tokens ~ chars/4 unless
+          // reported), as a second content item so the answer stays item 0.
+          const done = stats.snapshot(true);
           if (convoId && ctx.convos) {
             const now = Date.now();
             const firstUser = fresh.find((m) => m.role === "user")?.content ?? "";
@@ -313,7 +320,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
               })
               .catch(() => {});
           }
-          return ok(id, text(shown));
+          return ok(id, { content: [{ type: "text", text: shown }, { type: "text", text: `— ${statsSummary(done)}` }], _meta: { c0mpute_stats: done } });
         }
         return fail(id, -32602, `unknown tool: ${name}`);
       } catch (e) {

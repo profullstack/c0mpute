@@ -417,6 +417,35 @@ enum StreamEnd {
     Cut,
 }
 
+/// "0:12 · ~45 tokens · 3.6 tok/s · first token 4.1 s · qwen2.5-coder:7b"
+/// from a `: stats` object (c0mpute.com lib/chat/live-stats.ts).
+fn stats_text(v: &Value) -> String {
+    let mmss = |ms: f64| {
+        let t = (ms / 1000.0).round().max(0.0) as u64;
+        format!("{}:{:02}", t / 60, t % 60)
+    };
+    let mut parts = vec![mmss(v["elapsed_ms"].as_f64().unwrap_or(0.0))];
+    if v["phase"].as_str() == Some("queued") {
+        parts.push("waiting for a node".into());
+        if let Some(eta) = v["eta_ms"].as_f64() {
+            parts.push(if eta > 0.0 { format!("about {} left", mmss(eta)) } else { "past the estimate".into() });
+        }
+    } else {
+        let est = if v["estimated"].as_bool().unwrap_or(true) { "~" } else { "" };
+        parts.push(format!("{est}{} tokens", v["tokens_out"].as_u64().unwrap_or(0)));
+        if let Some(tps) = v["tokens_per_s"].as_f64() {
+            parts.push(format!("{tps} tok/s"));
+        }
+        if let Some(ttft) = v["ttft_ms"].as_f64() {
+            parts.push(format!("first token {:.1} s", ttft / 1000.0));
+        }
+    }
+    if let Some(m) = v["model"].as_str() {
+        parts.push(m.to_string());
+    }
+    parts.join(" · ")
+}
+
 /// Read one SSE answer to the end: text to stdout, plugin steps to stderr.
 async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: &mut Vec<Held>, track: Option<&RunTrack>) -> Result<StreamEnd> {
     let mut out = std::io::stdout();
@@ -440,6 +469,29 @@ async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: 
         while let Some(nl) = buf.find('\n') {
             let line = buf[..nl].trim().to_string();
             buf.drain(..=nl);
+            // ": stats {...}": live time / estimate / tokens / speed from the
+            // server. Before the first token it replaces the status line; when
+            // the turn is done it becomes a one-line summary (stderr, TTY only).
+            if let Some(s) = line.strip_prefix(": stats") {
+                if tty {
+                    if let Ok(v) = serde_json::from_str::<Value>(s.trim()) {
+                        if v["phase"].as_str() == Some("done") {
+                            if status_shown {
+                                eprint!("\r\x1b[2K");
+                                status_shown = false;
+                            }
+                            if !answer.is_empty() {
+                                out.flush().ok();
+                                eprint!("\n\x1b[2m— {}\x1b[0m", stats_text(&v));
+                            }
+                        } else if answer.is_empty() {
+                            eprint!("\r\x1b[2K\x1b[2m// {}\x1b[0m", stats_text(&v));
+                            status_shown = true;
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(s) = line.strip_prefix(": status") {
                 if tty && answer.is_empty() {
                     if let Some(msg) = serde_json::from_str::<Value>(s.trim()).ok().as_ref().and_then(|v| v["message"].as_str()) {
@@ -1262,6 +1314,14 @@ fn rpc_error(id: Option<Value>, msg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stats_line_reads_queued_and_done() {
+        let q = serde_json::json!({"elapsed_ms": 12_000, "phase": "queued", "eta_ms": 30_000, "tokens_out": 0, "estimated": true});
+        assert_eq!(super::stats_text(&q), "0:12 · waiting for a node · about 0:30 left");
+        let d = serde_json::json!({"elapsed_ms": 75_400, "phase": "done", "ttft_ms": 4_100, "tokens_out": 45, "tokens_per_s": 3.6, "model": "qwen2.5-coder:7b", "estimated": true});
+        assert_eq!(super::stats_text(&d), "1:15 · ~45 tokens · 3.6 tok/s · first token 4.1 s · qwen2.5-coder:7b");
+    }
+
     use super::*;
 
     #[test]

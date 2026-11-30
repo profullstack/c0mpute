@@ -1,3 +1,4 @@
+import { withLiveStats } from "@/lib/chat/live-stats";
 import { forwardChat, parseChatRequest } from "@/lib/chat/completions";
 import { hasEnabledPlugins } from "@/lib/chat/plugins";
 import { pluginChatResponse } from "@/lib/chat/plugin-http";
@@ -44,6 +45,13 @@ const err = (status: number, message: string, headers: Record<string, string> = 
  * and DELETE stops it (closing the connection no longer does).
  */
 export async function POST(req: Request) {
+  // Every path below (house lane, experts, tools, runs, plugins, router,
+  // direct) gets live stats: `: stats` SSE comments or `x_c0mpute_stats`.
+  const startedAt = Date.now();
+  return withLiveStats(await handle(req), startedAt);
+}
+
+async function handle(req: Request): Promise<Response> {
   // OAuth keys with the "inference" scope (apps acting for a person) may chat too.
   const user = await currentUser(req, { scope: "inference" });
   if (!user) return unauthorized();

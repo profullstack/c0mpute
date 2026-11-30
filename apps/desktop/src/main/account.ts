@@ -237,8 +237,8 @@ export async function complete(
   messages: { role: string; content: string }[],
   model: string | undefined,
   signal?: AbortSignal,
-): Promise<{ content: string; message?: unknown; model?: string }> {
-  const body = await api<{ model?: string; choices?: { message?: { content?: string } }[] }>("/v1/chat/completions", {
+): Promise<{ content: string; message?: unknown; model?: string; stats?: string }> {
+  const body = await api<{ model?: string; choices?: { message?: { content?: string } }[]; x_c0mpute_stats?: TurnStats }>("/v1/chat/completions", {
     method: "POST",
     body: JSON.stringify({ model: model || undefined, messages, stream: false, max_tokens: 4096 }),
     // The server no longer caps a slow node (it streams underneath); 300 s here
@@ -247,7 +247,22 @@ export async function complete(
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20 * 60_000)]) : AbortSignal.timeout(20 * 60_000),
   });
   const message = body.choices?.[0]?.message;
-  return { content: message?.content ?? "", message, model: body.model };
+  return { content: message?.content ?? "", message, model: body.model, ...(body.x_c0mpute_stats ? { stats: statsSummary(body.x_c0mpute_stats) } : {}) };
+}
+
+/** The server's `x_c0mpute_stats` (c0mpute.com lib/chat/live-stats.ts). */
+export interface TurnStats {
+  elapsed_ms: number;
+  tokens_out: number;
+  tokens_per_s?: number;
+  estimated: boolean;
+}
+
+/** "12.3 s · ~45 tokens · 3.6 tok/s" */
+export function statsSummary(s: TurnStats): string {
+  const parts = [`${(s.elapsed_ms / 1000).toFixed(1)} s`, `${s.estimated ? "~" : ""}${s.tokens_out} tokens`];
+  if (s.tokens_per_s) parts.push(`${s.tokens_per_s} tok/s`);
+  return parts.join(" · ");
 }
 
 export async function models(): Promise<string[]> {

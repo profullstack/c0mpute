@@ -4,6 +4,7 @@
  */
 import type { Container, Theme } from "@profullstack/hqtui";
 import { KIND_LABEL, mmss, type Job } from "../jobs.ts";
+import { statsText } from "../api.ts";
 import { usd, whoLabel } from "../network.ts";
 import { activeModel, adultActive, jobById, type AppState, type ChatMsg } from "../state.ts";
 import { bar, drawLines, spin, tail, wrapBlock, type Line } from "./common.ts";
@@ -85,7 +86,11 @@ export function transcriptLines(state: AppState, width: number, theme: Theme): L
     const body = m.content || (streaming ? `${spin(state.now)} waiting for a provider node…` : "");
     const lines = wrapBlock(body, width - 6, "");
     lines.forEach((l, k) => out.push({ text: `${k === 0 ? "c0 › " : "     "}${l}`, fg: m.error ? theme.danger : theme.foreground }));
-    if (streaming && m.content) out.push({ text: `     ${spin(state.now)}`, fg: theme.muted });
+    if (streaming && m.content && !m.stats) out.push({ text: `     ${spin(state.now)}`, fg: theme.muted });
+    if (m.role === "assistant" && m.stats) {
+      const live = streaming && m.stats.phase !== "done";
+      out.push({ text: `     ${live ? spin(state.now) : "✓"} ${statsText(m.stats)}`, fg: theme.muted, dim: !live });
+    }
   });
   for (const q of state.chat.queued) {
     out.push({ text: "" });

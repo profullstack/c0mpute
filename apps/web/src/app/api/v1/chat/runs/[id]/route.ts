@@ -1,3 +1,4 @@
+import { withStatsStream } from "@/lib/chat/live-stats";
 import { runManager } from "@/lib/chat/run-manager";
 import { SSE_HEADERS } from "@/lib/chat/runs";
 import { currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
@@ -21,7 +22,11 @@ export async function GET(req: Request, { params }: Ctx) {
   const run = await runs.get(user.id, id);
   if (!run) return gone(id);
   const from = Number(new URL(req.url).searchParams.get("from") ?? 0);
-  return new Response(runs.stream(id, Number.isFinite(from) ? from : 0), {
+  const body = runs.stream(id, Number.isFinite(from) ? from : 0);
+  // Live stats only on a full replay: `?from=<bytes>` counts the stored
+  // stream's bytes, and injected comments would shift a client's count.
+  const started = typeof (run as { started?: number }).started === "number" ? (run as { started: number }).started : Date.now();
+  return new Response(from > 0 ? body : withStatsStream(body, started), {
     headers: { ...SSE_HEADERS, "x-c0mpute-run": id, "x-c0mpute-run-status": run.status },
   });
 }

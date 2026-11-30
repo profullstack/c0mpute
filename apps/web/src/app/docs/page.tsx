@@ -341,6 +341,19 @@ c0mpute infernet model recommend --use-case coding`}
           instruction to the model) and the tool-calling fields below.
         </P>
         <P>
+          <b>Live stats.</b> A streamed reply carries an SSE comment about once a
+          second, <code>: stats {"{"}&quot;elapsed_ms&quot;, &quot;phase&quot;
+          (queued | writing | done), &quot;eta_ms&quot;, &quot;ttft_ms&quot;,
+          &quot;tokens_out&quot;, &quot;tokens_in&quot;, &quot;tokens_per_s&quot;,
+          &quot;model&quot;, &quot;estimated&quot;{"}"}</code>, and a last one with{" "}
+          <code>phase: &quot;done&quot;</code> just before{" "}
+          <code>[DONE]</code>; OpenAI clients ignore comments. A JSON reply
+          carries the same object as <code>x_c0mpute_stats</code>, and the MCP{" "}
+          <code>chat</code> tool adds a one-line summary. Tokens are estimated
+          at about 4 characters each (<code>estimated: true</code>) unless the
+          node reports usage.
+        </P>
+        <P>
           <b>Tool calling.</b> <code>tools</code> (type <code>function</code>),{" "}
           <code>tool_choice</code> (<code>auto</code>, <code>none</code>,{" "}
           <code>required</code> or a named function),{" "}

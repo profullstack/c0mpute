@@ -171,7 +171,7 @@ function renderEvent(ev: Any) {
       transcript.append(h("div", { class: "msg user" }, ev.text));
       break;
     case "assistant":
-      transcript.append(h("div", { class: "msg" }, ev.text, ev.model ? h("div", { class: "dim mono" }, ev.model) : null));
+      transcript.append(h("div", { class: "msg" }, ev.text, ev.model || ev.stats ? h("div", { class: "dim mono" }, [ev.model, ev.stats].filter(Boolean).join(" · ")) : null));
       break;
     case "tool_call": {
       const d = h("details", { class: "msg tool", open: true }, h("summary", {}, `→ ${ev.name} `, h("span", { class: "tag" }, ev.source)), h("pre", {}, JSON.stringify(ev.arguments, null, 2)));
