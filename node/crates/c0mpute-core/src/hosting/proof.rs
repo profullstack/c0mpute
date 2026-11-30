@@ -198,6 +198,8 @@ mod tests {
                     size: 1,
                     content_type: "text/plain".into(),
                     chunks: vec![Hash::of(&[i as u8]).to_hex()],
+                    sha256: None,
+                    sha256_mid: None,
                 },
             );
         }

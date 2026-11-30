@@ -373,6 +373,8 @@ pub fn file_entry(path: &str, bytes: &[u8]) -> (FileEntry, Vec<Vec<u8>>) {
             size: bytes.len() as u64,
             content_type: content_type.to_string(),
             chunks: hashes,
+            sha256: None,
+            sha256_mid: None,
         },
         chunks,
     )

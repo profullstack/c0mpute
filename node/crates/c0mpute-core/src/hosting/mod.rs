@@ -34,6 +34,7 @@ pub mod replicas;
 pub mod sealed_ingest;
 pub mod seed;
 pub mod settle;
+pub mod sha_chain;
 pub mod site;
 pub mod stripe;
 
@@ -486,6 +487,16 @@ impl Hosting {
             .unwrap_or_default();
         let challenger_hex = opts.challenger.as_ref().and_then(site::owner_hex);
         let records_path = opts.catalog_path.as_ref().map(|p| p.with_file_name("records.json"));
+        // What this node refused before a restart (DIP-0036): only a hosting
+        // node refuses anything.
+        let policy_state = policy::State::load(
+            opts.catalog_path
+                .as_deref()
+                .filter(|_| opts.hosts)
+                .map(policy::refusals_path)
+                .as_deref(),
+            opts.hosts && opts.moderation.as_ref().is_some_and(|g| g.refuses_replicas()),
+        );
         // Read the machine's configuration only for what the caller left open.
         let (site_host_suffix, sandbox_shared) = match (opts.site_host_suffix, opts.sandbox_shared_sites) {
             (Some(suffix), Some(sandbox)) => origin::resolve(Some(suffix), sandbox, None, None),
@@ -564,7 +575,7 @@ impl Hosting {
             disk_override: opts.disk_override,
             machine: std::sync::OnceLock::new(),
             moderation: opts.moderation,
-            policy: std::sync::Mutex::new(policy::State::default()),
+            policy: std::sync::Mutex::new(policy_state),
         });
         let h = Hosting(inner);
         // Records seen before a restart (each re-verified).
@@ -736,7 +747,10 @@ impl Hosting {
                     }
                     HostingMsg::PolicyRefusal { refusals } => {
                         // The source speaks for itself only.
-                        h.0.map.write().await.apply_refusals(&source, refusals, Instant::now());
+                        h.0.map.write().await.apply_refusals(&source, refusals.clone(), Instant::now());
+                        // A claim that a striped site's stated hashes are
+                        // false is checked here before anything is done.
+                        h.policy_hear(&refusals).await;
                     }
                 }
             }
@@ -1508,7 +1522,7 @@ impl Hosting {
     }
 
     fn spawn_replicate_groups(&self, rec: SiteRecord, groups: Vec<u32>) {
-        if self.retry_held_back(&rec, Instant::now()) {
+        if self.retry_held_back(&rec, Instant::now()) || self.policy_refuses(&rec) {
             return;
         }
         let h = self.clone();
@@ -1530,6 +1544,9 @@ impl Hosting {
                 }
                 Err(e) => h.replicate_failed(&rec, &e),
             }
+            // The new groups' chunks against the stated hashes, and (with a
+            // policy) the labelers (DIP-0036).
+            h.policy_after_groups(&rec).await;
             h.announce_holding().await;
             h.0.replicating.write().await.remove(&id);
         });
@@ -1851,7 +1868,9 @@ impl Hosting {
                     continue;
                 }
                 added.insert(g);
-                if incremental {
+                // Refused while the copy was under way (a peer's checked
+                // mismatch claim): nothing more is held.
+                if incremental && !self.policy_refuses(rec) {
                     // Hold each group as soon as it is complete, so the copy
                     // counts (and a restart resumes) group by group.
                     {
@@ -1870,7 +1889,7 @@ impl Hosting {
                 }
             }
         }
-        if !incremental && !added.is_empty() {
+        if !incremental && !added.is_empty() && !self.policy_refuses(rec) {
             {
                 let mut cat = self.0.catalog.write().await;
                 cat.sites.insert(rec.site_id.clone(), rec.clone());
@@ -2762,7 +2781,7 @@ impl Hosting {
         for payer in payers {
             held.extend(self.held_by_others(payer).await);
         }
-        let (records, payouts, mut receipts) = {
+        let (records, payouts, mut receipts, refused) = {
             let map = self.0.map.read().await;
             let records: Vec<SiteRecord> = map.records.values().cloned().collect();
             let payouts: HashMap<String, Payee> = map
@@ -2771,13 +2790,13 @@ impl Hosting {
                 .filter_map(|(p, h)| h.payout.clone().map(|po| (p.clone(), po)))
                 .collect();
             let receipts: Vec<Receipt> = map.receipts.values().flatten().cloned().collect();
-            (records, payouts, receipts)
+            (records, payouts, receipts, map.refused_at.clone())
         };
         receipts.extend(self.own_receipts().await);
         let mut out = Vec::new();
         for payer in payers {
             out.extend(
-                settle::dues(&records, &receipts, &payouts, &held, payer, from, to)
+                settle::dues(&records, &receipts, &payouts, &held, &refused, payer, from, to)
                     .into_iter()
                     .map(|d| (payer.clone(), d)),
             );
@@ -3840,6 +3859,7 @@ async fn list_dues(State(h): State<Hosting>, Query(q): Query<DuesQuery>) -> Resp
                 "amount_micros": d.amount,
                 "passed": d.passed,
                 "challenged": d.challenged,
+                "forfeited": d.forfeited,
                 "payout": d.payee.as_ref().is_some_and(|p| p.valid()),
             })
         })
