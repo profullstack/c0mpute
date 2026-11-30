@@ -539,6 +539,8 @@ export async function runPluginChat(opts: {
   signal?: AbortSignal;
   /** Progress for the person while the turn runs (": status" lines in the web chat). */
   status?: (message: string) => void;
+  /** Infernet's route info for each model step (`: route` lines), as JSON text. */
+  route?: (json: string) => void;
   /** Tests only: network options for a local MCP server. */
   net?: cp.NetOptions;
   /** Tests only: the money policy for a local URL. */
@@ -550,7 +552,7 @@ export async function runPluginChat(opts: {
   const plugins = await livePlugins(opts.userId, store, opts.emit, net, policy);
   if (!plugins.length) {
     opts.status?.("asking a node…");
-    const r = await streamChatText(opts.upstream, opts.req, { signal: opts.signal, onStatus: opts.status });
+    const r = await streamChatText(opts.upstream, opts.req, { signal: opts.signal, onStatus: opts.status, onRoute: opts.route });
     return { text: r.text, model: r.model, stopped: "done" };
   }
   const budget = stepBudget(opts.userId);
@@ -593,7 +595,7 @@ async function pluginTurn(
       .map((m) => ({ role: m.role as "system" | "user" | "assistant", content: typeof m.content === "string" ? m.content : "" }));
     const messages = ctx ? (ctx.view(plain) as typeof plain) : plain;
     opts.status?.("asking a node…");
-    const r = await streamChatText(opts.upstream, { ...opts.req, messages }, { signal: opts.signal, onStatus: opts.status });
+    const r = await streamChatText(opts.upstream, { ...opts.req, messages }, { signal: opts.signal, onStatus: opts.status, onRoute: opts.route });
     model = r.model;
     return ctx ? stripLabels(r.text) : r.text;
   };

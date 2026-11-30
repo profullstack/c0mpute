@@ -257,6 +257,56 @@ pub struct AuctionOutcome {
     /// Workers that won this auction earlier and failed the job or sent no
     /// receipt in time (it was re-awarded past them). Callers bench them.
     pub failed_workers: Vec<String>,
+    /// The bids the auction weighed, best ranked first, with which ones
+    /// shared the draw and which won (`c0mpute chat --debug`, Infernet's
+    /// route info). Empty for a resumed job.
+    pub considered: Vec<BidSummary>,
+}
+
+/// One bid as the auction weighed it. Nothing secret: peer ids, prices and
+/// self-reported load are gossiped in the open anyway.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BidSummary {
+    pub worker: String,
+    pub price: f64,
+    pub eta_s: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bench: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Position after ranking (0 = best).
+    pub rank: usize,
+    /// Shared the weighted draw with the top bid.
+    pub near_best: bool,
+    /// Won the award.
+    pub chosen: bool,
+}
+
+/// Most bids reported per auction.
+const MAX_BID_SUMMARIES: usize = 16;
+
+/// [`BidSummary`]s for ranked `bids`, `pool` the near-best indexes, `chosen` the drawn one.
+fn summarize_bids(bids: &[JobBid], pool: &[usize], chosen: usize) -> Vec<BidSummary> {
+    bids.iter()
+        .enumerate()
+        .take(MAX_BID_SUMMARIES)
+        .map(|(i, b)| BidSummary {
+            worker: b.bidder_peer_id.clone(),
+            price: b.price_usd,
+            eta_s: b.eta_seconds,
+            load: b.load.filter(|l| l.is_finite()),
+            bench: b.bench_score,
+            gpu: b.gpu,
+            model: b.model.clone(),
+            rank: i,
+            near_best: pool.contains(&i),
+            chosen: i == chosen,
+        })
+        .collect()
 }
 
 impl AuctionOutcome {
@@ -452,6 +502,11 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
                             %job_id,
                             bidder = %bid.bidder_peer_id,
                             price = bid.price_usd,
+                            eta = bid.eta_seconds,
+                            load = ?bid.load,
+                            bench = ?bid.bench_score,
+                            gpu = ?bid.gpu,
+                            model = ?bid.model,
                             "buyer: bid received"
                         );
                         bids.push(bid);
@@ -506,10 +561,26 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
         preferred: auction.preferred_bidders.clone(),
     };
     let tied = crate::routing::rank_with(&mut bids, auction.policy, auction.deadline.as_secs(), &hints);
-    if tied > 1 {
-        let offset = NEXT_EQUAL_PRICE_BID.fetch_add(1, Ordering::Relaxed) % tied;
-        bids[..tied].rotate_left(offset);
+    // Comparable bids share the work: a weighted draw among the near-best
+    // (routing::spread_pick), so one chat at a time no longer always goes to
+    // the top-ranked node. Otherwise exact ties rotate across chunks.
+    let pool = crate::routing::near_best(&bids, auction.policy, auction.deadline.as_secs(), &hints);
+    let chosen = if pool.len() > 1 {
+        crate::routing::spread_pick(&bids, auction.policy, auction.deadline.as_secs(), &hints, rand::random::<f64>)
+    } else if tied > 1 {
+        NEXT_EQUAL_PRICE_BID.fetch_add(1, Ordering::Relaxed) % tied
+    } else {
+        0
+    };
+    let considered = summarize_bids(&bids, &pool, chosen);
+    for b in &considered {
+        debug!(%job_id, worker = %b.worker, rank = b.rank, eta = b.eta_s, load = ?b.load, gpu = ?b.gpu, price = b.price, near_best = b.near_best, chosen = b.chosen, "buyer: ranked bid");
     }
+    if chosen > 0 {
+        // The drawn bid first; the rest keep their rank for re-awards.
+        bids[..=chosen].rotate_right(1);
+    }
+    info!(%job_id, bids = bids.len(), near_best = pool.len(), rank = chosen, "buyer: award drawn");
     let mut winner = bids.remove(0);
     // Not the same peer as the winner: a twin of it can never stand in.
     bids.retain(|b| b.bidder_peer_id != winner.bidder_peer_id);
@@ -634,6 +705,7 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
                                 external_ref: auction.external_ref.clone(),
                                 result_key: a.result_key,
                                 failed_workers: failed_workers.clone(),
+                                considered: considered.clone(),
                             });
                         }
                     }
@@ -653,6 +725,7 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
                     external_ref: auction.external_ref.clone(),
                     result_key: a.result_key,
                     failed_workers: failed_workers.clone(),
+                    considered: considered.clone(),
                 });
             }
             Ok(Ok(_)) => continue,
@@ -924,6 +997,7 @@ pub async fn resume_auction(
         external_ref: job.external_ref.clone(),
         result_key: key,
         failed_workers: Vec::new(),
+        considered: Vec::new(),
     };
     // A receipt is only taken from the winner itself, for this job.
     let valid = |r: &JobReceipt| r.job_id == job.job_id && r.worker_peer_id == job.winner_peer;

@@ -1,5 +1,5 @@
 import { withLiveStats } from "@/lib/chat/live-stats";
-import { forwardChat, parseChatRequest } from "@/lib/chat/completions";
+import { forwardChat, infernetRouteHeaders, parseChatRequest } from "@/lib/chat/completions";
 import { hasEnabledPlugins } from "@/lib/chat/plugins";
 import { pluginChatResponse } from "@/lib/chat/plugin-http";
 import { runManager } from "@/lib/chat/run-manager";
@@ -163,6 +163,8 @@ async function handle(req: Request): Promise<Response> {
       "content-type": upstream.headers.get("content-type") ?? "application/json",
       "cache-control": "no-store",
       "x-accel-buffering": "no",
+      // Which node served it and why (`c0mpute chat --debug` prints these).
+      ...infernetRouteHeaders(upstream.headers),
     },
   });
 }

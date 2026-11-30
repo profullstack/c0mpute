@@ -69,6 +69,13 @@ export function pluginChatResponse(opts: { userId: string; upstream: Upstream; r
             } catch {}
           },
           emit: (event) => (opts.events ? send({ object: PLUGIN_EVENT_OBJECT, event }) : asked.push(event)),
+          // Which node served each model step and why: Infernet's own
+          // `: route` comment, passed on (OpenAI clients skip comments).
+          route: (json) => {
+            try {
+              ctrl.enqueue(enc.encode(`: route ${json}\n\n`));
+            } catch {}
+          },
         });
         if (!opts.events) r.text += approvalNote(asked);
         const chunk = (delta: Record<string, unknown>, finish: string | null) => ({

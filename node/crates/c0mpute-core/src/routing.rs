@@ -25,7 +25,11 @@
 //!      other share a bucket), then the lower ETA, then the lower price,
 //!      then the earlier bid.
 //!
-//! Exact ties are rotated by the caller so parallel chunks spread out.
+//! The buyer then draws the award among the near-best ([`spread_pick`]):
+//! bids not overloaded whose ETA is within 1.5x of the top bid's, weighted by
+//! 1/ETA times free capacity, so comparable nodes share one-at-a-time jobs
+//! instead of the top-ranked one taking all of them. Otherwise exact ties are
+//! rotated by the caller so parallel chunks spread out.
 //! Bids from workers older than 0.2.49 carry no score or load: they count
 //! as unbenchmarked and unloaded, so they still win when nothing better
 //! bids. `SelectionPolicy::Cheapest` keeps the old lowest-price auction.
@@ -224,6 +228,186 @@ pub fn rank_with(bids: &mut [JobBid], policy: SelectionPolicy, deadline_secs: u6
             .iter()
             .take_while(|b| compare_with(b, top, policy, deadline_secs, best, fastest, idle, hints) == Ordering::Equal)
             .count(),
+    }
+}
+
+/// Bids whose ETA is within this ratio of the top bid's share the draw.
+pub const NEAR_BEST_ETA_RATIO: f64 = 1.5;
+
+/// Weight kept by the near-best bidder that won from this buyer most
+/// recently, so back-to-back jobs lean towards the others.
+const RECENT_WINNER_WEIGHT: f64 = 0.5;
+
+/// Indexes into `ranked` (sorted by [`rank_with`]) of the bids that may share
+/// the award with the top one: under Smart, not overloaded, not a smaller
+/// alternative the top bid is not, and an ETA within [`NEAR_BEST_ETA_RATIO`]
+/// of the top bid's. A preferred top bid (warm prompt cache) or an overloaded
+/// one keeps the job alone. Always contains 0 when `ranked` is not empty.
+pub fn near_best(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64, hints: &Hints) -> Vec<usize> {
+    let Some(top) = ranked.first() else { return Vec::new() };
+    if policy != SelectionPolicy::Smart || is_overloaded(top, deadline_secs) || is_preferred(top, hints) {
+        return vec![0];
+    }
+    let top_eta = top.eta_seconds.max(1) as f64;
+    let top_down = is_downgrade(top, hints);
+    ranked
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| {
+            *i == 0
+                || (!is_overloaded(b, deadline_secs)
+                    && (top_down || !is_downgrade(b, hints))
+                    && b.eta_seconds.max(1) as f64 <= top_eta * NEAR_BEST_ETA_RATIO)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The draw weight of a near-best bid: faster and less loaded weigh more.
+fn draw_weight(bid: &JobBid) -> f64 {
+    (1.0 / bid.eta_seconds.max(1) as f64) * (1.0 - 0.8 * f64::from(load_of(bid)))
+}
+
+/// Which ranked bid to award: a weighted draw among [`near_best`] (weight
+/// 1/ETA times free capacity, halved for the most recent winner among them).
+/// `rnd` returns uniform numbers in [0, 1).
+///
+/// Before 2026-11-30 the top-ranked bid always won, so with one chat at a
+/// time every qwen2.5:0.5b job went to the single GPU bidder (eta 6-12 s)
+/// while two idle CPU nodes bidding comparable ETAs never got one.
+pub fn spread_pick(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64, hints: &Hints, mut rnd: impl FnMut() -> f64) -> usize {
+    let pool = near_best(ranked, policy, deadline_secs, hints);
+    if pool.len() <= 1 {
+        return 0;
+    }
+    let recent = pool
+        .iter()
+        .copied()
+        .filter(|&i| last_won(&ranked[i], hints) > 0)
+        .max_by_key(|&i| last_won(&ranked[i], hints));
+    let mut chosen = 0;
+    let mut best = f64::NEG_INFINITY;
+    for &i in &pool {
+        let mut w = draw_weight(&ranked[i]);
+        if Some(i) == recent {
+            w *= RECENT_WINNER_WEIGHT;
+        }
+        if w.is_nan() || w <= 0.0 {
+            continue;
+        }
+        // Efraimidis-Spirakis: the largest u^(1/w) wins, i.e. ln(u)/w.
+        let u = rnd().clamp(1e-12, 1.0 - 1e-12);
+        let key = u.ln() / w;
+        if key > best {
+            best = key;
+            chosen = i;
+        }
+    }
+    chosen
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::*;
+
+    fn bid(peer: &str, eta: u64, gpu: Option<bool>, load: Option<f32>) -> JobBid {
+        JobBid {
+            job_id: "j".into(),
+            bidder_peer_id: peer.into(),
+            bidder_did: None,
+            price_usd: 0.006,
+            eta_seconds: eta,
+            published_at_ms: 0,
+            expires_at_ms: None,
+            bench_score: Some(5_000),
+            load,
+            e2e: None,
+            instance: None,
+            model: None,
+            fallback: None,
+            gpu,
+        }
+    }
+
+    /// A small deterministic generator, so the tests do not depend on rand.
+    fn lcg(mut seed: u64) -> impl FnMut() -> f64 {
+        move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn tally(bids: Vec<JobBid>, rounds: usize, hints: &Hints) -> HashMap<String, usize> {
+        let mut rnd = lcg(42);
+        let mut wins = HashMap::new();
+        for _ in 0..rounds {
+            let mut b = bids.clone();
+            rank_with(&mut b, SelectionPolicy::Smart, 600, hints);
+            let i = spread_pick(&b, SelectionPolicy::Smart, 600, hints, &mut rnd);
+            *wins.entry(b[i].bidder_peer_id.clone()).or_insert(0) += 1;
+        }
+        wins
+    }
+
+    #[test]
+    fn the_2026_11_30_qwen05b_auction_spreads_over_comparable_bids() {
+        // The GPU bid ranks first (rule 3) but two idle CPU nodes bid ETAs
+        // within 1.5x: all three get work, the fastest the most.
+        let bids = vec![bid("gpu", 8, Some(true), Some(0.0)), bid("cpu-a", 10, None, Some(0.0)), bid("cpu-b", 11, None, Some(0.0))];
+        let wins = tally(bids, 600, &Hints::default());
+        for peer in ["gpu", "cpu-a", "cpu-b"] {
+            assert!(wins.get(peer).copied().unwrap_or(0) > 100, "{peer} got {wins:?}");
+        }
+        assert!(wins["gpu"] > wins["cpu-b"], "{wins:?}");
+    }
+
+    #[test]
+    fn a_much_slower_bid_never_shares() {
+        let bids = vec![bid("gpu", 8, Some(true), Some(0.0)), bid("cpu", 60, None, Some(0.0))];
+        assert_eq!(tally(bids, 200, &Hints::default()).get("cpu"), None);
+    }
+
+    #[test]
+    fn overloaded_and_downgrade_bids_stay_out() {
+        let mut down = bid("small", 5, None, Some(0.0));
+        down.fallback = Some(true);
+        down.model = Some("qwen3:4b".into());
+        let bids = vec![bid("asked", 8, None, Some(0.0)), bid("busy", 8, None, Some(0.95)), down];
+        let wins = tally(bids, 200, &Hints::default());
+        assert_eq!(wins.get("asked"), Some(&200), "{wins:?}");
+    }
+
+    #[test]
+    fn a_preferred_top_bid_keeps_the_job() {
+        let hints = Hints { preferred: vec!["warm".into()], ..Hints::default() };
+        let bids = vec![bid("warm", 9, None, Some(0.0)), bid("other", 8, None, Some(0.0))];
+        assert_eq!(tally(bids, 100, &hints).get("warm"), Some(&100));
+    }
+
+    #[test]
+    fn cheapest_policy_is_untouched() {
+        let mut b = vec![bid("a", 8, None, Some(0.0)), bid("b", 8, None, Some(0.0))];
+        rank_with(&mut b, SelectionPolicy::Cheapest, 600, &Hints::default());
+        assert_eq!(near_best(&b, SelectionPolicy::Cheapest, 600, &Hints::default()), vec![0]);
+        assert_eq!(spread_pick(&b, SelectionPolicy::Cheapest, 600, &Hints::default(), lcg(1)), 0);
+    }
+
+    #[test]
+    fn the_last_winner_weighs_less() {
+        let mut last_won_ms = HashMap::new();
+        last_won_ms.insert("a".to_string(), 2_000);
+        last_won_ms.insert("b".to_string(), 1_000);
+        let hints = Hints { last_won_ms, ..Hints::default() };
+        let bids = vec![bid("a", 8, None, Some(0.0)), bid("b", 8, None, Some(0.0))];
+        let wins = tally(bids, 600, &hints);
+        assert!(wins["b"] > wins["a"], "{wins:?}");
+    }
+
+    #[test]
+    fn empty_and_single() {
+        assert!(near_best(&[], SelectionPolicy::Smart, 600, &Hints::default()).is_empty());
+        let one = vec![bid("x", 8, None, None)];
+        assert_eq!(spread_pick(&one, SelectionPolicy::Smart, 600, &Hints::default(), lcg(1)), 0);
     }
 }
 
