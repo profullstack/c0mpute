@@ -24,7 +24,8 @@ export default function RentMarketerPage() {
         <p className="text-sm leading-7">
           <strong className="accent">Price: 2x cost, measured per run.</strong> The model runs on the c0mpute network and the network bills its tokens
           to your balance at its posted price (<a href="https://infernetprotocol.com/api/v1/pricing">live prices</a>); the marketer fee is that same
-          amount again plus twice the server time. A run that never reached the model costs nothing. You set a total spend cap and it stops before a
+          amount again plus twice the server time. If the network cannot answer within about 20 seconds, OpenAI or Anthropic writes that step
+          instead; the report names which one and its list-price cost, and the fee charges twice that. A run that never reached a model costs nothing. You set a total spend cap and it stops before a
           run could cross it. Today a run costs well under a cent.
         </p>
       </header>

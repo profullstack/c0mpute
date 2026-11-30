@@ -18,7 +18,11 @@
 //                    (house exec jobs: never charged by exec, metered here).
 //   deploy_usd     = 0 today: the c0mpute cloud node publishes on the network's
 //                    free copies, and a renter's own node pays its own hosts.
-//   cost_usd       = the sum of the four
+//   fallback_usd   = tokens x list price of OpenAI/Anthropic for any call the
+//                    c0mpute network could not answer in time (lib/ai/fallback.ts),
+//                    from the provider's own usage numbers. We pay that bill, so
+//                    it is a named line ("fallback: anthropic claude-haiku-5-5, ...").
+//   cost_usd       = the sum of the five
 //   fee_usd        = 2 x cost_usd - inference_usd, charged as Infernet usage
 //                    kind "rent.builder" (house), idempotent per run.
 // So the renter pays inference_usd + fee_usd = 2 x cost_usd. A run that did
@@ -30,7 +34,7 @@
 // (lib/builder/server.ts wires them), so it runs under bun:test.
 
 import { randomBytes } from "node:crypto";
-import { OutOfBalance, parseJsonObject, type Charger, type LlmMessage, type LlmResult, type Price } from "../marketer/service";
+import { FALLBACK_OUTPUT_ALLOWANCE, OutOfBalance, isFallback, parseJsonObject, worstOf, type Charger, type LlmMessage, type LlmResult, type Price } from "../marketer/service";
 import type { BuildFile, Builder, BuilderStatus, BuilderStore, Deploy, Plan, Run, Step, Tests } from "./store";
 
 export { OutOfBalance };
@@ -101,6 +105,8 @@ export type BuilderDeps = {
   llm: (subject: string, messages: LlmMessage[], maxTokens: number) => Promise<LlmResult>;
   price: (model: string) => Promise<Price | null>;
   models: string[];
+  /** The dearest paid fallback's list price (bounds the cap checks too), or null with no paid fallback. */
+  fallbackPrice?: Price | null;
   /** Run one command in a sandboxed container as a house job (never charged by exec). */
   exec: (ownerId: string, ref: string, job: ExecJob) => Promise<ExecOutcome>;
   /** Queue the site's files for c0mpute hosting under the renter's account. */
@@ -118,7 +124,7 @@ export const SITE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
 export const usd = (n: number) => `$${n < 0.01 && n > 0 ? n.toFixed(6) : n.toFixed(2)}`;
 
-export type CostLine = { item: "inference" | "workspace" | "containers" | "deploy"; detail: string; cost_usd: number };
+export type CostLine = { item: "inference" | "fallback" | "workspace" | "containers" | "deploy"; detail: string; cost_usd: number };
 
 /** What one run cost us, line by line, and what the renter pays for it. */
 export function runMoney(o: {
@@ -131,14 +137,18 @@ export function runMoney(o: {
   boxSeconds: number;
   boxUsdPerHour: number;
   deployUsd?: number;
+  /** Paid OpenAI/Anthropic fallback calls, at list price. */
+  fallbackUsd?: number;
+  fallbackDetail?: string | null;
 }) {
   const inference = o.price ? (o.prompt_tokens * o.price.input_per_m_usd + o.completion_tokens * o.price.output_per_m_usd) / 1e6 : 0;
+  const fallback = Math.max(0, o.fallbackUsd ?? 0);
   const workspace = (Math.max(0, o.seconds) / 3600) * o.hostUsdPerHour;
   const containers = (Math.max(0, o.boxSeconds) / 3600) * o.boxUsdPerHour;
   const deploy = Math.max(0, o.deployUsd ?? 0);
-  const cost = inference + workspace + containers + deploy;
+  const cost = inference + fallback + workspace + containers + deploy;
   // The renter already pays `inference` to the network for the tokens; the fee
-  // adds the rest of 2x cost.
+  // adds the rest of 2x cost (the paid fallback twice: nobody else bills it).
   const fee = MARKUP * cost - inference;
   const lines: CostLine[] = [
     {
@@ -146,12 +156,14 @@ export function runMoney(o: {
       detail: `${o.prompt_tokens + o.completion_tokens} tokens${o.model ? ` on ${o.model}` : ""} at the network's posted price${o.price ? "" : " (price unavailable, not marked up)"}; billed by the network`,
       cost_usd: round6(inference),
     },
+    ...(fallback > 0 || o.fallbackDetail ? [{ item: "fallback" as const, detail: o.fallbackDetail || "fallback: OpenAI/Anthropic at list price", cost_usd: round6(fallback) }] : []),
     { item: "workspace", detail: `${Math.round(o.seconds)} s of builder server time at ${usd(o.hostUsdPerHour)}/hour`, cost_usd: round6(workspace) },
     { item: "containers", detail: `${Math.round(o.boxSeconds)} s of sandboxed build/test containers at ${usd(o.boxUsdPerHour)}/hour`, cost_usd: round6(containers) },
     { item: "deploy", detail: "c0mpute hosting publish (free network copies)", cost_usd: round6(deploy) },
   ];
   return {
     inference_usd: round6(inference),
+    fallback_usd: round6(fallback),
     host_usd: round6(workspace),
     box_usd: round6(containers),
     deploy_usd: round6(deploy),
@@ -162,10 +174,16 @@ export function runMoney(o: {
   };
 }
 
+/** The most one model call of `maxTokens` could cost us: the dearer of the network's price and a paid fallback's (with its thinking allowance). */
+export function callUsd(price: Price | null, maxTokens: number, fallbackPrice: Price | null = null): number {
+  const p = worstOf(price, fallbackPrice) ?? FALLBACK_PRICE;
+  const out = maxTokens + (fallbackPrice ? FALLBACK_OUTPUT_ALLOWANCE : 0);
+  return (MAX_INPUT_TOKENS * p.input_per_m_usd + out * p.output_per_m_usd) / 1e6;
+}
+
 /** The most the first model call of a run (plus its server time) could cost the renter: the bar a run must clear to start. */
-export function startUsd(price: Price | null, hostUsdPerHour: number): number {
-  const p = price ?? FALLBACK_PRICE;
-  return round6(MARKUP * ((MAX_INPUT_TOKENS * p.input_per_m_usd + MAX_TOKENS.plan * p.output_per_m_usd) / 1e6 + (600 / 3600) * hostUsdPerHour));
+export function startUsd(price: Price | null, hostUsdPerHour: number, fallbackPrice: Price | null = null): number {
+  return round6(MARKUP * (callUsd(price, MAX_TOKENS.plan, fallbackPrice) + (600 / 3600) * hostUsdPerHour));
 }
 
 /** Strip <think> blocks; take the first fenced block (the file), else the whole answer. */
@@ -307,6 +325,7 @@ export function view(b: Builder, runs: Run[] = [], live: Deploy | null = null) {
     runs: runs.map((r) => {
       const costs: CostLine[] = [
         { item: "inference", detail: `${r.prompt_tokens + r.completion_tokens} tokens${r.model ? ` on ${r.model}` : ""}, billed by the network`, cost_usd: r.inference_usd },
+        ...(r.fallback_usd > 0 || r.fallback ? [{ item: "fallback" as const, detail: r.fallback || "fallback: OpenAI/Anthropic at list price", cost_usd: r.fallback_usd }] : []),
         { item: "workspace", detail: `${Math.round(r.host_seconds)} s of builder server time`, cost_usd: r.host_usd },
         { item: "containers", detail: `${Math.round(r.box_seconds)} s of sandboxed build/test containers`, cost_usd: r.box_usd },
         { item: "deploy", detail: "c0mpute hosting publish (free network copies)", cost_usd: r.deploy_usd },
@@ -367,7 +386,7 @@ export function createBuilderService(d: BuilderDeps) {
     return d.models[0] ? await d.price(d.models[0]).catch(() => null) : null;
   }
   async function startBar(): Promise<number> {
-    return startUsd(await firstPrice(), d.hostUsdPerHour);
+    return startUsd(await firstPrice(), d.hostUsdPerHour, d.fallbackPrice ?? null);
   }
 
   async function full(b: Builder) {
@@ -394,6 +413,8 @@ export function createBuilderService(d: BuilderDeps) {
       prompt_tokens: 0,
       completion_tokens: 0,
       inference_usd: 0,
+      fallback_usd: 0,
+      fallback: null,
       host_seconds: 0,
       host_usd: 0,
       box_seconds: 0,
@@ -417,6 +438,8 @@ export function createBuilderService(d: BuilderDeps) {
     let priceOf: Price | null = null;
     const startPrice = await firstPrice();
     let inference = 0;
+    let fallback = 0;
+    const fallbackLines: string[] = [];
     let boxSeconds = 0;
     const steps: Step[] = [];
     let plan: Plan | null = b.plan;
@@ -436,7 +459,7 @@ export function createBuilderService(d: BuilderDeps) {
     const guard = (nextUsdAtCost: number) => {
       const elapsed = (now().getTime() - t0.getTime()) / 1000;
       if (elapsed * 1000 > MAX_RUN_MS) throw new Error(`the run hit its ${MAX_RUN_MS / 60_000} minute limit; what it wrote so far is kept`);
-      const soFar = inference + (elapsed / 3600) * d.hostUsdPerHour + (boxSeconds / 3600) * d.boxUsdPerHour;
+      const soFar = inference + fallback + (elapsed / 3600) * d.hostUsdPerHour + (boxSeconds / 3600) * d.boxUsdPerHour;
       if (b.spent_usd + MARKUP * (soFar + nextUsdAtCost) > b.cap_usd) {
         throw new CapReached(`the next step could pass your ${usd(b.cap_usd)} spend cap (spent ${usd(b.spent_usd)} before this run, about ${usd(MARKUP * soFar)} in it); raise the cap to continue`);
       }
@@ -444,10 +467,17 @@ export function createBuilderService(d: BuilderDeps) {
 
     const ask = async (messages: LlmMessage[], max: number) => {
       if (calls >= MAX_CALLS_PER_RUN) throw new Error(`the run used its ${MAX_CALLS_PER_RUN} model calls`);
-      const p = priceOf ?? startPrice ?? FALLBACK_PRICE;
-      guard((MAX_INPUT_TOKENS * p.input_per_m_usd + max * p.output_per_m_usd) / 1e6 + (600 / 3600) * d.hostUsdPerHour);
+      guard(callUsd(priceOf ?? startPrice, max, d.fallbackPrice ?? null) + (600 / 3600) * d.hostUsdPerHour);
       calls++;
       const r = await d.llm(b.coinpay_sub, messages, max);
+      if (isFallback(r)) {
+        // We paid OpenAI/Anthropic for this call: its own cost line, not network tokens.
+        model ??= `${r.provider}:${r.model}`;
+        fallback += Math.max(0, r.cost_usd ?? 0);
+        fallbackLines.push(r.cost_line ?? `fallback: ${r.provider} ${r.model}, ${r.prompt_tokens + r.completion_tokens} tokens, ${usd(r.cost_usd ?? 0)}`);
+        await step("fallback", `${r.provider} ${r.model} answered (c0mpute did not in time), ${usd(r.cost_usd ?? 0)} at list price`);
+        return r.text;
+      }
       prompt += r.prompt_tokens;
       completion += r.completion_tokens;
       model = r.model;
@@ -637,11 +667,12 @@ export function createBuilderService(d: BuilderDeps) {
     // 5. Money: nothing when nothing billable ran.
     const t1 = now();
     const seconds = (t1.getTime() - t0.getTime()) / 1000;
-    const ran = prompt + completion > 0 || boxSeconds > 0;
-    const money = runMoney({ prompt_tokens: prompt, completion_tokens: completion, price: priceOf, model, seconds: ran ? seconds : 0, hostUsdPerHour: d.hostUsdPerHour, boxSeconds, boxUsdPerHour: d.boxUsdPerHour, deployUsd: 0 });
+    const ran = prompt + completion > 0 || boxSeconds > 0 || fallbackLines.length > 0;
+    const fallbackUsd = round6(fallback);
+    const money = runMoney({ prompt_tokens: prompt, completion_tokens: completion, price: priceOf, model, seconds: ran ? seconds : 0, hostUsdPerHour: d.hostUsdPerHour, boxSeconds, boxUsdPerHour: d.boxUsdPerHour, deployUsd: 0, fallbackUsd });
     // Tokens with no posted price are billed by the network but cannot be marked up.
     const inferenceUsd = round6(inference);
-    const costUsd = round6(inferenceUsd + money.host_usd + money.box_usd + money.deploy_usd);
+    const costUsd = round6(inferenceUsd + fallbackUsd + money.host_usd + money.box_usd + money.deploy_usd);
     const feeUsd = ran ? round6(MARKUP * costUsd - inferenceUsd) : 0;
     let charged = false;
     let chargeError: string | null = null;
@@ -649,7 +680,7 @@ export function createBuilderService(d: BuilderDeps) {
       if (await admin(b.coinpay_sub)) {
         chargeError = "house account: fee not charged";
       } else {
-        const c = await d.charge(b.coinpay_sub, { idem_key: `bld:${b.id}:run:${run.id}`, kind: KIND, cost_usd: feeUsd, meta: { builder: b.id, run: run.id, c0mpute_user: b.user_id, cost_usd: costUsd, model } });
+        const c = await d.charge(b.coinpay_sub, { idem_key: `bld:${b.id}:run:${run.id}`, kind: KIND, cost_usd: feeUsd, meta: { builder: b.id, run: run.id, c0mpute_user: b.user_id, cost_usd: costUsd, fallback_usd: fallbackUsd, model } });
         if ("error" in c) chargeError = c.error;
         else if (!c.charged) chargeError = c.reason;
         else charged = true;
@@ -668,7 +699,7 @@ export function createBuilderService(d: BuilderDeps) {
       error ? `Stopped: ${error}` : "",
       `Source: c0mpute rent builder pull ${b.id} ./${b.site} --push (your own c0mpute git repo, signed by your key).`,
       ran
-        ? `Cost: inference ${usd(inferenceUsd)} (${prompt + completion} tokens on ${model ?? "?"}), workspace ${usd(money.host_usd)} (${Math.round(seconds)} s), containers ${usd(money.box_usd)} (${boxSeconds} s), deploy ${usd(0)}. Total cost ${usd(costUsd)}; you paid ${usd(paid)} (2x cost${charged ? "" : chargeError ? `; fee not charged: ${chargeError}` : ""}).`
+        ? `Cost: inference ${usd(inferenceUsd)} (${prompt + completion} tokens on the c0mpute network), ${fallbackLines.length ? `${fallbackLines.join("; ")}, ` : ""}workspace ${usd(money.host_usd)} (${Math.round(seconds)} s), containers ${usd(money.box_usd)} (${boxSeconds} s), deploy ${usd(0)}. Total cost ${usd(costUsd)}; you paid ${usd(paid)} (2x cost${charged ? "" : chargeError ? `; fee not charged: ${chargeError}` : ""}).`
         : "Nothing ran, nothing charged.",
       `Total so far: ${usd(b.spent_usd + paid)} of your ${usd(b.cap_usd)} cap.`,
     ].filter(Boolean);
@@ -680,6 +711,8 @@ export function createBuilderService(d: BuilderDeps) {
       prompt_tokens: prompt,
       completion_tokens: completion,
       inference_usd: inferenceUsd,
+      fallback_usd: fallbackUsd,
+      fallback: fallbackLines.length ? fallbackLines.join("\n") : null,
       host_seconds: ran ? Math.round(seconds) : 0,
       host_usd: money.host_usd,
       box_seconds: boxSeconds,
@@ -759,7 +792,7 @@ export function createBuilderService(d: BuilderDeps) {
       if (bal !== null && bal < MIN_BALANCE_USD) {
         throw new BuilderError(402, "insufficient_balance", `a builder needs at least ${usd(MIN_BALANCE_USD)} on your balance (you have ${usd(bal)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
       }
-      if (startUsd(await firstPrice(), d.hostUsdPerHour) > cap) throw new BuilderError(400, "bad_request", `cap_usd: ${usd(cap)} cannot cover the first step; raise it`);
+      if (startUsd(await firstPrice(), d.hostUsdPerHour, d.fallbackPrice ?? null) > cap) throw new BuilderError(400, "bad_request", `cap_usd: ${usd(cap)} cannot cover the first step; raise it`);
 
       const hex = randomBytes(12).toString("hex");
       const id = `bld_${hex}`;

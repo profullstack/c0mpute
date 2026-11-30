@@ -12,6 +12,7 @@ import { balanceFor, cloudSql, env, infernet, infernetFor, json, siteUrl } from 
 import { readPublicPage } from "../chat/web-grounding";
 import { createMarketerService, DEFAULT_HOST_USD_PER_HOUR, MarketerError, OutOfBalance, type Charger, type LlmMessage, type LlmResult, type MarketerService, type Price } from "./service";
 import { createMarketerStore } from "./store";
+import { aiFallback, type AiFallback } from "../ai/fallback";
 
 const charge: Charger = async (subject, body) => {
   try {
@@ -64,31 +65,39 @@ export async function price(model: string): Promise<Price | null> {
 const tokensOf = (s: string) => Math.ceil(s.length / 4);
 
 /**
- * One chat completion on the c0mpute network, billed to the renter's balance by
- * the network like any chat of theirs; tries `models()` in order. A 402 means
- * the balance cannot pay: OutOfBalance (stop, do not try another model).
+ * One chat completion: the c0mpute network first, billed to the renter's
+ * balance by the network like any chat of theirs (`models()` in order), then
+ * OpenAI or Anthropic (lib/ai/fallback.ts) when c0mpute fails or does not start
+ * writing in time. A paid answer carries its provider, its list-price cost and
+ * a cost line; the services put that cost into the 2x fee. A 402 from the
+ * network means the balance cannot pay: OutOfBalance (stop, never fall back).
  */
-export function renterLlm(models: () => string[], temperature: number) {
+export function renterLlm(models: () => string[], temperature: number, feature = "rent", ai: AiFallback = aiFallback()) {
   return async (subject: string, messages: LlmMessage[], maxTokens: number): Promise<LlmResult> => {
     const upstream = infernetFor(billingSubject({ coinpay_sub: subject }));
-    let last: unknown = null;
-    for (const model of models()) {
-      try {
-        const r = await streamChatText(upstream, { model, messages, max_tokens: maxTokens, temperature }, { firstByteMs: 240_000, idleMs: 90_000 });
-        if (!r.text.trim()) throw new Error("empty answer");
-        const input = messages.reduce((n, m) => n + m.content.length, 0);
-        return {
-          text: r.text,
-          model: r.model || model,
-          prompt_tokens: Number(r.usage?.prompt_tokens) || Math.ceil(input / 4),
-          completion_tokens: Number(r.usage?.completion_tokens) || tokensOf(r.text),
-        };
-      } catch (e) {
-        if (e instanceof UpstreamError && e.status === 402) throw new OutOfBalance("your balance cannot pay for inference; top up and resume");
-        last = e;
+    const onC0mpute = async (limits: { firstTokenMs: number; deadline: number }) => {
+      let last: unknown = null;
+      for (const model of models()) {
+        if (Date.now() >= limits.deadline) break;
+        try {
+          const r = await streamChatText(upstream, { model, messages, max_tokens: maxTokens, temperature }, { firstByteMs: Math.min(limits.firstTokenMs, Math.max(1000, limits.deadline - Date.now())), idleMs: 90_000 });
+          if (!r.text.trim()) throw new Error("empty answer");
+          const input = messages.reduce((n, m) => n + m.content.length, 0);
+          return {
+            text: r.text,
+            model: r.model || model,
+            prompt_tokens: Number(r.usage?.prompt_tokens) || Math.ceil(input / 4),
+            completion_tokens: Number(r.usage?.completion_tokens) || tokensOf(r.text),
+          };
+        } catch (e) {
+          if (e instanceof UpstreamError && e.status === 402) throw new OutOfBalance("your balance cannot pay for inference; top up and resume");
+          last = e;
+        }
       }
-    }
-    throw last instanceof Error ? last : new Error("no model answered");
+      throw last instanceof Error ? last : new Error("no c0mpute model answered in time");
+    };
+    const r = await ai.run(onC0mpute, { messages, maxTokens, temperature, feature, isFinal: (e) => e instanceof OutOfBalance });
+    return { text: r.text, model: r.model, prompt_tokens: r.prompt_tokens, completion_tokens: r.completion_tokens, provider: r.provider, cost_usd: r.cost_usd, cost_line: r.cost_line };
   };
 }
 
@@ -109,8 +118,9 @@ export const marketerService = () =>
         const b = (await balanceFor(sub)) as { admin?: unknown } | null;
         return b?.admin === true;
       },
-      llm: renterLlm(models, 0.7),
+      llm: renterLlm(models, 0.7, "rent.marketer"),
       price,
+      fallbackPrice: aiFallback().worstPrice(),
       models: models(),
       readPage: (u) => readPublicPage(u),
       checkUrl: (u) => {

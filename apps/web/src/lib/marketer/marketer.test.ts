@@ -20,7 +20,9 @@ const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 const PRICE = { input_per_m_usd: 0.03, output_per_m_usd: 0.12 };
 const BSKY = { handle: "me.bsky.social", app_password: "abcd-efgh-ijkl-mnop" };
 
-type Opts = { balance?: number | null; funds?: number; admin?: boolean; page?: boolean; llmFails?: "balance" | "garbage"; price?: typeof PRICE | null; bskyFails?: boolean };
+type Opts = { balance?: number | null; funds?: number; admin?: boolean; page?: boolean; llmFails?: "balance" | "garbage"; price?: typeof PRICE | null; bskyFails?: boolean; fallbackPosts?: boolean; fallbackPrice?: typeof PRICE | null };
+const FALLBACK_COST = 0.00055;
+const FALLBACK_LINE = "fallback: anthropic claude-haiku-5-5, 1800 tokens (1500 in, 300 out) at list price, $0.000550";
 
 function setup(o: Opts = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
@@ -64,6 +66,16 @@ function setup(o: Opts = {}) {
       const sys = messages[0]!.content;
       if (sys.includes("factual brief")) return { text: "<think>hm</think>Acme sells widgets — fast ones.", model: "qwen3:4b", prompt_tokens: 3000, completion_tokens: 200 };
       if (o.llmFails === "garbage") return { text: "I cannot do that", model: "qwen3:4b", prompt_tokens: 1000, completion_tokens: 10 };
+      if (o.fallbackPosts)
+        return {
+          text: '{"posts": [{"network": "bluesky", "text": "Acme widgets are fast. https://acme.example"}]}',
+          model: "claude-haiku-5-5",
+          prompt_tokens: 1500,
+          completion_tokens: 300,
+          provider: "anthropic",
+          cost_usd: FALLBACK_COST,
+          cost_line: FALLBACK_LINE,
+        };
       return {
         text: '```json\n{"posts": [{"network": "bluesky", "text": "Acme widgets are fast. https://acme.example"}, {"network": "x", "text": "Fast widgets — from Acme https://acme.example"}]}\n```',
         model: "qwen3:4b",
@@ -73,6 +85,7 @@ function setup(o: Opts = {}) {
     },
     price: async () => (o.price === undefined ? PRICE : o.price),
     models: ["qwen3:4b"],
+    fallbackPrice: o.fallbackPrice ?? null,
     readPage: async () => (o.page === false ? null : { title: "Acme", description: "widgets", text: "Acme makes widgets." }),
     checkUrl: (u) => (/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}(\/|$)/.test(u) ? new URL(u).href : null),
     fetch: fakeFetch,
@@ -96,6 +109,17 @@ describe("money", () => {
     expect(m.fee_usd).toBeCloseTo(0.001195, 9);
     expect(m.inference_usd + m.fee_usd).toBeCloseTo(2 * m.cost_usd, 9);
     expect(maxRunUsd(PRICE, 0.02)).toBeGreaterThan(m.total_usd);
+  });
+
+  test("a paid fallback is its own cost, marked up 2x inside the fee (the network billed nothing for it)", () => {
+    const m = runMoney({ prompt_tokens: 3200, completion_tokens: 200, price: PRICE, seconds: 90, hostUsdPerHour: 0.02, fallbackUsd: FALLBACK_COST });
+    expect(m.fallback_usd).toBeCloseTo(FALLBACK_COST, 9);
+    expect(m.cost_usd).toBeCloseTo(m.inference_usd + FALLBACK_COST + m.host_usd, 9);
+    expect(m.fee_usd).toBeCloseTo(2 * m.cost_usd - m.inference_usd, 9);
+    // What the renter pays (network tokens + fee) is 2x everything, fallback included.
+    expect(m.inference_usd + m.fee_usd).toBeCloseTo(2 * (m.inference_usd + FALLBACK_COST + m.host_usd), 9);
+    // A dearer paid fallback raises the cap check's worst case.
+    expect(maxRunUsd(PRICE, 0.02, { input_per_m_usd: 1, output_per_m_usd: 5 })).toBeGreaterThan(maxRunUsd(PRICE, 0.02));
   });
 });
 
@@ -190,6 +214,25 @@ describe("rent a marketer", () => {
     expect(v2.runs[0]!.report).toContain("4 likes, 1 reposts, 2 replies");
     expect(v2.runs[1]!.posts[0]!.stats).toEqual({ likes: 4, reposts: 1, replies: 2 });
     expect(s.charges).toHaveLength(2);
+  });
+
+  test("a step answered by a paid fallback is a named cost line and is charged at 2x inside the fee", async () => {
+    const s = setup({ fallbackPosts: true, fallbackPrice: { input_per_m_usd: 0.1, output_per_m_usd: 0.5 } });
+    const m = await s.svc.create(buyer, body());
+    await s.svc.tick();
+    const run = (await s.svc.get(buyer, m.id)).runs[0]!;
+    expect(run.status).toBe("done");
+    // Only the brief ran on the network (3000 in + 200 out).
+    expect(run.tokens).toEqual({ prompt: 3000, completion: 200 });
+    expect(run.inference_usd).toBeCloseTo((3000 * 0.03 + 200 * 0.12) / 1e6, 9);
+    expect(run.fallback_usd).toBeCloseTo(FALLBACK_COST, 9);
+    expect(run.fallback).toBe(FALLBACK_LINE);
+    expect(run.cost_usd).toBeCloseTo(run.inference_usd + FALLBACK_COST + run.host_usd, 9);
+    expect(run.fee_usd).toBeCloseTo(2 * run.cost_usd - run.inference_usd, 9);
+    expect(run.paid_usd).toBeCloseTo(2 * run.cost_usd, 9);
+    expect(s.charges).toHaveLength(1);
+    expect(s.charges[0]!.cost_usd).toBeCloseTo(run.fee_usd, 9);
+    expect(run.report).toContain(FALLBACK_LINE);
   });
 
   test("nothing ran, nothing charged", async () => {

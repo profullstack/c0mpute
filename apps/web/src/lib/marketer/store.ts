@@ -3,6 +3,12 @@
 
 import type { Row, Sql } from "../chat/store";
 
+/** Columns added after the first release, for tables created before them (duplicate-column errors are ignored). */
+export const MARKETER_MIGRATIONS = [
+  `ALTER TABLE marketer_runs ADD COLUMN fallback_usd REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE marketer_runs ADD COLUMN fallback TEXT`,
+];
+
 export const MARKETER_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS marketers (
      id           TEXT PRIMARY KEY,
@@ -39,6 +45,8 @@ export const MARKETER_SCHEMA = [
      prompt_tokens     INTEGER NOT NULL DEFAULT 0,
      completion_tokens INTEGER NOT NULL DEFAULT 0,
      inference_usd     REAL NOT NULL DEFAULT 0,
+     fallback_usd      REAL NOT NULL DEFAULT 0,
+     fallback          TEXT,
      host_seconds      REAL NOT NULL DEFAULT 0,
      host_usd          REAL NOT NULL DEFAULT 0,
      cost_usd          REAL NOT NULL DEFAULT 0,
@@ -109,6 +117,10 @@ export type Run = {
   prompt_tokens: number;
   completion_tokens: number;
   inference_usd: number;
+  /** A paid OpenAI/Anthropic fallback's cost to us (list price), part of cost_usd. */
+  fallback_usd: number;
+  /** Its cost lines ("fallback: anthropic claude-haiku-5-5, ..."), one per call, or null. */
+  fallback: string | null;
   host_seconds: number;
   host_usd: number;
   cost_usd: number;
@@ -163,6 +175,8 @@ const toRun = (r: Row): Run => ({
   prompt_tokens: Number(r.prompt_tokens ?? 0),
   completion_tokens: Number(r.completion_tokens ?? 0),
   inference_usd: Number(r.inference_usd ?? 0),
+  fallback_usd: Number(r.fallback_usd ?? 0),
+  fallback: s(r.fallback),
   host_seconds: Number(r.host_seconds ?? 0),
   host_usd: Number(r.host_usd ?? 0),
   cost_usd: Number(r.cost_usd ?? 0),
@@ -175,7 +189,7 @@ const toRun = (r: Row): Run => ({
 });
 
 const M_COLS = ["user_id", "coinpay_sub", "status", "name", "urls", "goals", "cadence", "networks", "accounts", "creds", "cap_usd", "spent_usd", "cost_usd", "brief", "brief_at", "next_run_at", "running_at", "error", "created_at", "updated_at"] as const;
-const R_COLS = ["marketer_id", "status", "started_at", "ended_at", "model", "prompt_tokens", "completion_tokens", "inference_usd", "host_seconds", "host_usd", "cost_usd", "fee_usd", "charged", "charge_error", "posts", "report", "error"] as const;
+const R_COLS = ["marketer_id", "status", "started_at", "ended_at", "model", "prompt_tokens", "completion_tokens", "inference_usd", "fallback_usd", "fallback", "host_seconds", "host_usd", "cost_usd", "fee_usd", "charged", "charge_error", "posts", "report", "error"] as const;
 
 const enc = (k: string, v: unknown) => {
   if (k === "urls" || k === "networks" || k === "accounts" || k === "posts") return JSON.stringify(v ?? (k === "accounts" ? {} : []));
@@ -188,6 +202,7 @@ export function createMarketerStore(sql: Sql) {
   const ensure = () =>
     (ready ??= (async () => {
       for (const q of MARKETER_SCHEMA) await sql.run(q);
+      for (const q of MARKETER_MIGRATIONS) await sql.run(q).catch(() => {});
     })().catch((e) => {
       ready = null;
       throw e;

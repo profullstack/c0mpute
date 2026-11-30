@@ -56,7 +56,7 @@ const FILES: Record<string, string> = {
   "README.md": "# Tip Jar\n\nnpm test",
 };
 
-type Opts = { balance?: number | null; funds?: number; admin?: boolean; llmFails?: "balance"; price?: typeof PRICE | null; exec?: "fail-once" | "fail" | "no-host"; brokenHtml?: boolean; deployFails?: boolean };
+type Opts = { balance?: number | null; funds?: number; admin?: boolean; llmFails?: "balance"; price?: typeof PRICE | null; exec?: "fail-once" | "fail" | "no-host"; brokenHtml?: boolean; deployFails?: boolean; fallbackPlan?: boolean };
 
 function setup(o: Opts = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
@@ -89,6 +89,8 @@ function setup(o: Opts = {}) {
       if (o.llmFails === "balance") throw new OutOfBalance("your balance cannot pay for inference");
       const sys = messages[0]!.content;
       const user = messages[1]!.content;
+      if (sys.includes("planning a small app") && o.fallbackPlan)
+        return { text: `\`\`\`json\n${PLAN}\n\`\`\``, model: "gpt-5-mini-2025-08-07", prompt_tokens: 800, completion_tokens: 900, provider: "openai", cost_usd: 0.002, cost_line: "fallback: openai gpt-5-mini-2025-08-07, 1700 tokens (800 in, 900 out) at list price, $0.002000" };
       if (sys.includes("planning a small app")) return { text: `<think>ok</think>\`\`\`json\n${PLAN}\n\`\`\``, model: "qwen3:4b", prompt_tokens: 800, completion_tokens: 300 };
       if (sys.includes("Decide which files to write")) {
         if (user.includes("change the owner asked for")) return { text: '{"files": [{"path": "public/js/tip.js", "purpose": "round to cents"}], "delete": []}', model: "qwen3:4b", prompt_tokens: 500, completion_tokens: 40 };
@@ -140,6 +142,17 @@ describe("money", () => {
     expect(m.lines.map((l) => l.item)).toEqual(["inference", "workspace", "containers", "deploy"]);
     expect(m.lines.reduce((n, l) => n + l.cost_usd, 0)).toBeCloseTo(m.cost_usd, 9);
     expect(startUsd(PRICE, 0.02)).toBeGreaterThan(0);
+  });
+
+  test("a paid fallback is its own named line and the fee charges it twice", () => {
+    const m = runMoney({ prompt_tokens: 10_000, completion_tokens: 2000, price: PRICE, model: "qwen3:4b", seconds: 360, hostUsdPerHour: 0.02, boxSeconds: 36, boxUsdPerHour: 0.01, fallbackUsd: 0.002, fallbackDetail: "fallback: openai gpt-5-mini, 1700 tokens" });
+    expect(m.lines.map((l) => l.item)).toEqual(["inference", "fallback", "workspace", "containers", "deploy"]);
+    expect(m.lines[1]).toEqual({ item: "fallback", detail: "fallback: openai gpt-5-mini, 1700 tokens", cost_usd: 0.002 });
+    expect(m.cost_usd).toBeCloseTo(0.00264 + 0.002, 9);
+    expect(m.fee_usd).toBeCloseTo(2 * m.cost_usd - m.inference_usd, 9);
+    expect(m.inference_usd + m.fee_usd).toBeCloseTo(2 * m.cost_usd, 9);
+    // The cap bar rises with a dearer paid fallback.
+    expect(startUsd(PRICE, 0.02, { input_per_m_usd: 1.25, output_per_m_usd: 10 })).toBeGreaterThan(startUsd(PRICE, 0.02));
   });
 });
 
@@ -225,6 +238,27 @@ describe("a build", () => {
     expect(v.running).toBe(false);
     expect(v.queued).toBe(false);
     expect((await s.svc.files(buyer, b.id)).files.find((f) => f.path === "public/js/tip.js")!.text).toContain("export const tip");
+  });
+
+  test("a step answered by a paid fallback shows as a fallback line and is charged at 2x", async () => {
+    const s = setup({ fallbackPlan: true });
+    const b = await s.svc.create(buyer, { description: DESC, name: "Tip Jar", cap_usd: 5 });
+    await s.svc.tick({ wait: true });
+    const r = (await s.svc.get(buyer, b.id)).runs[0]!;
+    expect(r.status).toBe("done");
+    expect(r.costs.map((c) => c.item)).toEqual(["inference", "fallback", "workspace", "containers", "deploy"]);
+    const fb = r.costs.find((c) => c.item === "fallback")!;
+    expect(fb.cost_usd).toBeCloseTo(0.002, 9);
+    expect(fb.detail).toContain("fallback: openai gpt-5-mini");
+    const sum = r.costs.reduce((n, c) => n + c.cost_usd, 0);
+    expect(r.cost_usd).toBeCloseTo(sum, 6);
+    expect(r.paid_usd).toBeCloseTo(2 * r.cost_usd, 6);
+    expect(s.charges[0]!.cost_usd).toBeCloseTo(r.fee_usd, 9);
+    expect(r.fee_usd).toBeGreaterThan(2 * 0.002);
+    expect(r.steps.some((x) => x.step === "fallback" && x.detail.includes("openai"))).toBe(true);
+    // The network billed none of the plan's tokens.
+    expect(r.tokens.prompt).toBeLessThan(s.llmCalls.length * 1000);
+    expect(r.report).toContain("fallback: openai");
   });
 
   test("a failing check gets fixed, re-checked and only then deployed", async () => {
