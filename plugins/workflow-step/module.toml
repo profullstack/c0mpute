@@ -14,7 +14,7 @@
 [module]
 id          = "workflow-step"
 name        = "Workflow step — webhook workflow steps (meshhook)"
-version     = "0.3.136"
+version     = "0.3.137"
 kind        = "workload"
 category    = "infrastructure"
 status      = "available"
