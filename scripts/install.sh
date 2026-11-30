@@ -1204,25 +1204,6 @@ WantedBy=$1
 UNIT
 }
 
-# An operator's own lines in the unit (Environment= other than HOME and PATH,
-# EnvironmentFile=) move to a drop-in before the unit is rewritten, so an
-# upgrade keeps them. 2026-11-30: a re-run of this installer on vienna dropped
-# Environment=XDG_CONFIG_HOME=/mnt/vdb/.config from the unit and the worker
-# came back as a different identity with an empty config.
-preserve_unit_env() { # <unit file> <drop-in dir> [sudo]
-  src=$1; dir=$2; sudo_cmd=${3:-}
-  $sudo_cmd test -f "$src" 2>/dev/null || return 0
-  kept=$($sudo_cmd grep -E '^(Environment|EnvironmentFile)=' "$src" 2>/dev/null | grep -vE '^Environment=(HOME|PATH)=')
-  [ -n "$kept" ] || return 0
-  $sudo_cmd mkdir -p "$dir" 2>/dev/null || return 0
-  {
-    echo "# Kept by the c0mpute installer from the unit it replaced ($(date -u +%Y-%m-%dT%H:%MZ))."
-    echo "[Service]"
-    printf '%s\n' "$kept"
-  } | $sudo_cmd tee "$dir/05-kept-env.conf" >/dev/null 2>&1 || return 0
-  ok "kept $(printf '%s\n' "$kept" | wc -l | tr -d ' ') Environment line(s) from the old unit in $dir/05-kept-env.conf"
-}
-
 # One identity, one worker: a user unit next to the system unit would start a
 # second worker with the same identity at every boot.
 remove_user_service() {
@@ -1239,7 +1220,6 @@ start_system_service() {
   remove_user_service
   tmp=$(mktemp)
   worker_unit multi-user.target "User=$(id -un)" > "$tmp"
-  preserve_unit_env /etc/systemd/system/c0mpute-worker.service /etc/systemd/system/c0mpute-worker.service.d "$SUDO"
   if $SUDO cp "$tmp" /etc/systemd/system/c0mpute-worker.service 2>/dev/null; then
     rm -f "$tmp"
     $SUDO systemctl daemon-reload 2>/dev/null
@@ -1258,7 +1238,6 @@ start_user_service() {
   systemctl --user show-environment >/dev/null 2>&1 || return 1
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir" || return 1
-  preserve_unit_env "$unit_dir/c0mpute-worker.service" "$unit_dir/c0mpute-worker.service.d"
   worker_unit default.target > "$unit_dir/c0mpute-worker.service" || return 1
   "$C0MPUTE_HOME/bin/c0mpute" worker stop >/dev/null 2>&1 # a daemon from an earlier install
   systemctl --user daemon-reload 2>/dev/null

@@ -1,0 +1,139 @@
+// Rent-a-shell / rent-a-desktop rentals (DIP 0038) in the site's SQLite Cloud
+// database, against the two-method Sql interface (tests run it on bun:sqlite).
+
+import type { Row, Sql } from "../chat/store";
+
+export const RENTALS_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS rentals (
+     id           TEXT PRIMARY KEY,
+     user_id      TEXT NOT NULL,
+     coinpay_sub  TEXT NOT NULL,
+     kind         TEXT NOT NULL,
+     status       TEXT NOT NULL,
+     days         INTEGER NOT NULL,
+     days_paid    INTEGER NOT NULL DEFAULT 0,
+     charged_usd  REAL NOT NULL DEFAULT 0,
+     ssh_key      TEXT,
+     password     TEXT,
+     host_peer    TEXT,
+     address      TEXT,
+     error        TEXT,
+     created_at   TEXT NOT NULL,
+     assigned_at  TEXT,
+     started_at   TEXT,
+     expires_at   TEXT,
+     ended_at     TEXT,
+     updated_at   TEXT NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_rentals_user ON rentals(user_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_rentals_status ON rentals(status, host_peer)`,
+];
+
+export type RentalKind = "shell" | "desktop";
+/**
+ * pending: paid for nothing yet, waiting for a host. starting: handed to a
+ * host. running: up and charged. stopping: the renter ended it, the host has
+ * not confirmed. stopped / expired / failed: over.
+ */
+export type RentalStatus = "pending" | "starting" | "running" | "stopping" | "stopped" | "expired" | "failed";
+export const ACTIVE: RentalStatus[] = ["pending", "starting", "running", "stopping"];
+
+export type Rental = {
+  id: string;
+  user_id: string;
+  coinpay_sub: string;
+  kind: RentalKind;
+  status: RentalStatus;
+  days: number;
+  days_paid: number;
+  charged_usd: number;
+  ssh_key: string | null;
+  password: string | null;
+  host_peer: string | null;
+  address: string | null;
+  error: string | null;
+  created_at: string;
+  assigned_at: string | null;
+  started_at: string | null;
+  expires_at: string | null;
+  ended_at: string | null;
+  updated_at: string;
+};
+
+const s = (v: unknown) => (v === null || v === undefined ? null : String(v));
+const toRental = (r: Row): Rental => ({
+  id: String(r.id),
+  user_id: String(r.user_id),
+  coinpay_sub: String(r.coinpay_sub),
+  kind: String(r.kind) as RentalKind,
+  status: String(r.status) as RentalStatus,
+  days: Number(r.days),
+  days_paid: Number(r.days_paid ?? 0),
+  charged_usd: Number(r.charged_usd ?? 0),
+  ssh_key: s(r.ssh_key),
+  password: s(r.password),
+  host_peer: s(r.host_peer),
+  address: s(r.address),
+  error: s(r.error),
+  created_at: String(r.created_at),
+  assigned_at: s(r.assigned_at),
+  started_at: s(r.started_at),
+  expires_at: s(r.expires_at),
+  ended_at: s(r.ended_at),
+  updated_at: String(r.updated_at),
+});
+
+const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
+
+export function createRentalsStore(sql: Sql) {
+  let ready: Promise<void> | null = null;
+  const ensure = () =>
+    (ready ??= (async () => {
+      for (const q of RENTALS_SCHEMA) await sql.run(q);
+    })().catch((e) => {
+      ready = null;
+      throw e;
+    }));
+  const one = async (q: string, p: unknown[]) => {
+    const r = await sql.all(q, p);
+    return r[0] ? toRental(r[0]) : null;
+  };
+  return {
+    ensure,
+    async insert(r: Rental): Promise<Rental> {
+      await ensure();
+      await sql.run(`INSERT INTO rentals (id, ${COLS.join(", ")}) VALUES (?, ${COLS.map(() => "?").join(", ")})`, [r.id, ...COLS.map((c) => r[c])]);
+      return (await this.get(r.id))!;
+    },
+    async get(id: string): Promise<Rental | null> {
+      await ensure();
+      return one(`SELECT * FROM rentals WHERE id = ?`, [id]);
+    },
+    async forUser(userId: string, limit = 50): Promise<Rental[]> {
+      await ensure();
+      return (await sql.all(`SELECT * FROM rentals WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`, [userId, limit])).map(toRental);
+    },
+    async withStatus(statuses: RentalStatus[]): Promise<Rental[]> {
+      await ensure();
+      return (await sql.all(`SELECT * FROM rentals WHERE status IN (${statuses.map(() => "?").join(", ")}) ORDER BY created_at`, statuses)).map(toRental);
+    },
+    async forHost(peer: string): Promise<Rental[]> {
+      await ensure();
+      return (await sql.all(`SELECT * FROM rentals WHERE host_peer = ? AND status IN ('starting', 'running', 'stopping') ORDER BY created_at`, [peer])).map(toRental);
+    },
+    /** Write the changed fields; `expect` (when given) must still be the row's status. */
+    async update(id: string, patch: Partial<Omit<Rental, "id">>, expect?: RentalStatus[]): Promise<Rental | null> {
+      await ensure();
+      const keys = Object.keys(patch).filter((k) => (COLS as readonly string[]).includes(k)) as (typeof COLS)[number][];
+      if (!keys.includes("updated_at")) {
+        keys.push("updated_at");
+        (patch as Record<string, unknown>).updated_at = new Date().toISOString();
+      }
+      const where = expect?.length ? ` AND status IN (${expect.map(() => "?").join(", ")})` : "";
+      await sql.run(`UPDATE rentals SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?${where}`, [...keys.map((k) => (patch as Record<string, unknown>)[k] ?? null), id, ...(expect ?? [])]);
+      return this.get(id);
+    },
+  };
+}
+
+export type RentalsStore = ReturnType<typeof createRentalsStore>;

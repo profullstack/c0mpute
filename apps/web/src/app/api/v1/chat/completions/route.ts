@@ -102,10 +102,7 @@ async function handle(req: Request): Promise<Response> {
   const approvals = Array.isArray(raw?.approvals) ? raw.approvals : [];
   const withPlugins = !appKey && raw?.plugins !== false && (approvals.length > 0 || (await hasEnabledPlugins(user.id)));
 
-  // `web: true` takes the run path too: web grounding (search + reading a pasted
-  // link) lives in the run opener, and a one-shot `c0mpute chat "<question>"`
-  // is not resumable (2026-11-30: it answered "I cannot browse" on a link).
-  if (!appKey && (raw?.resumable === true || raw?.web === true) && parsed.stream && raw) {
+  if (!appKey && raw?.resumable === true && parsed.stream && raw) {
     try {
       // Kept (sealed) with the run so any server can continue it after a deploy.
       const runs = runManager();

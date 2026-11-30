@@ -246,6 +246,11 @@ pub enum Role {
     /// files. Never a default role: it runs other people's builds and needs
     /// docker with BuildKit.
     Containers,
+    /// Rent-a-shell / rent-a-desktop (DIP 0038): run the SSH and browser
+    /// desktop boxes c0mpute.com sells by the day. Never a default role: it
+    /// runs strangers' shells, needs docker, root (for the egress guard) and a
+    /// public address, and c0mpute.com must list this node as a host.
+    Rent,
 }
 
 #[cfg(test)]

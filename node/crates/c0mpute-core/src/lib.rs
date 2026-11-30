@@ -39,6 +39,7 @@ pub mod fleet_pause;
 pub mod fleet_settings;
 pub mod embed;
 pub mod gameserver;
+pub mod rent;
 pub mod gateway_util;
 pub mod git;
 pub mod handoff;

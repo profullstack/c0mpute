@@ -44,14 +44,12 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
       // Plugins bring their own web search tool, but a page the person pasted is
       // read up front (2026-11-30: "is this page up to date? <url>" got "I cannot browse").
       const asked = lastUserText(parsed.messages);
-      let g: Grounding | null = null;
       if (req.body.web === true && !parsed.command && questionUrls(asked).length) {
-        g = await ground(asked, { signal, onStatus: () => {}, namedOnly: true }).catch(() => null);
+        const g = await ground(asked, { signal, onStatus: () => {}, namedOnly: true }).catch(() => null);
         if (g) pinned = { ...pinned, messages: groundedMessages(pinned.messages, g) };
       }
       const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal });
-      // The read pages go first, as on the plain path, so every client can list them.
-      return g && res.body && (res.headers.get("content-type") ?? "").includes("event-stream") ? prefixed(res.body, sse({ object: SOURCES_OBJECT, query: g.query, sources: g.sources })) : res.body;
+      return res.body;
     }
     const messages = cont ? continuationMessages(parsed.messages, cont.partial) : parsed.messages;
     const web = req.body.web === true;
@@ -135,25 +133,4 @@ async function openAnswer(
     throw new Error(message);
   }
   return up.body;
-}
-
-/** `body` with `first` streamed ahead of it. */
-function prefixed(body: ReadableStream<Uint8Array>, first: string): ReadableStream<Uint8Array> {
-  const reader = body.getReader();
-  let sent = false;
-  return new ReadableStream<Uint8Array>({
-    async pull(ctrl) {
-      if (!sent) {
-        sent = true;
-        ctrl.enqueue(enc.encode(first));
-        return;
-      }
-      const { done, value } = await reader.read();
-      if (done) ctrl.close();
-      else ctrl.enqueue(value);
-    },
-    cancel(reason) {
-      return reader.cancel(reason);
-    },
-  });
 }
