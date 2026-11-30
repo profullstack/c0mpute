@@ -92,6 +92,24 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "apps_hosts",
+            "description": "Change which nodes may hold and run an app (its owner-signed host allowlist), and optionally its copy count, without rebuilding or uploading the image. Re-signs the live record with a higher seq and publishes it; the primary restarts on the new version and new hosts take a copy. Owner only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": {"type": "string", "description": "App name or app id"},
+                    "add": {"type": "array", "items": {"type": "string"}, "description": "Peer ids to allow"},
+                    "remove": {"type": "array", "items": {"type": "string"}, "description": "Peer ids to drop"},
+                    "set": {"type": "array", "items": {"type": "string"}, "description": "Replace the list with these peer ids (remove/add then apply)"},
+                    "any": {"type": "boolean", "description": "Clear the list: any apps node may hold the app"},
+                    "replicas": {"type": "integer", "minimum": 2, "maximum": 5},
+                    "wait_secs": {"type": "integer"},
+                    "key": {"type": "string", "enum": ["auto", "account", "machine"]}
+                },
+                "required": ["app"]
+            }
+        },
+        {
             "name": "apps_list",
             "description": "Apps the gateway knows: holders, primary, epoch, health.",
             "inputSchema": {"type": "object", "properties": {}}
@@ -179,6 +197,44 @@ async fn call(gateway: &str, name: &str, a: &Value) -> Result<String> {
             opts.moving = a.get("move").and_then(Value::as_bool) == Some(true);
             let rec = deploy::deploy(opts, &crate::app_owner::unlock).await?;
             Ok(json!({"app_id": rec.app_id, "path": format!("/a/{}/", rec.app_id), "seq": rec.seq, "owner": rec.owner}).to_string())
+        }
+        "apps_hosts" => {
+            let list = |k: &str| {
+                a.get(k).and_then(Value::as_array).map(|v| {
+                    v.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+            };
+            let out = deploy::hosts(
+                deploy::HostsOptions {
+                    app: s("app").unwrap_or_default(),
+                    edit: deploy::HostsEdit {
+                        set: list("set"),
+                        add: list("add").unwrap_or_default(),
+                        remove: list("remove").unwrap_or_default(),
+                        any: a.get("any").and_then(Value::as_bool) == Some(true),
+                    },
+                    replicas: n("replicas").map(|r| r.min(u8::MAX as u64) as u8),
+                    gateway: gateway.to_string(),
+                    key: crate::app_owner::key_from_str(s("key").as_deref()),
+                    wait: Duration::from_secs(n("wait_secs").unwrap_or(300)),
+                },
+                &crate::app_owner::unlock,
+            )
+            .await?;
+            Ok(json!({
+                "app_id": out.after.app_id,
+                "changed": out.changed,
+                "hosts_before": out.before.hosts,
+                "hosts_after": out.after.hosts,
+                "replicas": out.after.replicas,
+                "seq": out.after.seq,
+                "secrets_sealed_here": out.sealed_here,
+                "up": out.up
+            })
+            .to_string())
         }
         "apps_list" => get(&format!("{gateway}/apps/v1/apps")).await,
         "apps_status" => {
@@ -325,6 +381,7 @@ mod tests {
             .collect();
         assert!(
             names.contains(&"apps_deploy".to_string())
+                && names.contains(&"apps_hosts".to_string())
                 && names.contains(&"apps_destroy".to_string())
         );
         assert!(

@@ -11,6 +11,7 @@ c0mpute apps secrets set api DATABASE_KEY=...                     # sealed to ho
 c0mpute apps ls                                                  # apps a gateway knows
 c0mpute apps status api
 c0mpute apps logs api                                            # owner only, from any of your machines
+c0mpute apps hosts api --add 12D3KooW...                         # change where it may run, no rebuild
 c0mpute apps destroy api --yes
 ```
 
@@ -133,6 +134,42 @@ NODE_ENV = "production"
 | Sandbox | `--cap-drop ALL` (plus CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER, NET_BIND_SERVICE), `no-new-privileges`, memory/CPU/pid limits, 64 MiB tmpfs `/tmp`, published on loopback only, no restart policy (the supervisor decides what runs). |
 | Network | On a root worker the container joins the `c0mpute-apps` network behind an egress guard: it reaches the public internet but not private, loopback, link-local (cloud metadata) or CGNAT addresses, and not the host. A non-root worker uses the same guard only when root installed it and attests it (see *Non-root workers* below); otherwise it runs no apps. |
 | Disk | State up to 1 GiB, and by default 2 GiB for state plus everything written inside the container. An app over the limit is stopped and restarts from its last snapshot. |
+
+## Changing where an app runs
+
+`c0mpute apps hosts` changes an app's host allowlist (and, with
+`--replicas`, its copy count) without rebuilding or uploading the image. It
+reads the live record from a gateway, re-signs it with the owner key with only
+`hosts`/`replicas` changed and a higher `seq`, and publishes it the way
+`deploy` does (gossip, plus a POST to the gateway).
+
+```sh
+c0mpute apps hosts api --add 12D3KooWNewHost...          # allow one more node
+c0mpute apps hosts api --remove 12D3KooWRetired...       # drop a dead or untrusted one
+c0mpute apps hosts api --set 12D3KooWa...,12D3KooWb...   # replace the list
+c0mpute apps hosts api --set 12D3KooWa...,12D3KooWb... --replicas 2
+c0mpute apps hosts api --any                             # any apps node (clears the list)
+```
+
+`--set` replaces the list, then `--remove` and `--add` apply; each peer is kept
+once, in order. A list that would end up empty is refused unless you say
+`--any`, because an empty list means any apps node may hold the app and
+receive its secrets. Only the owner can do this: the command refuses a record
+signed by another key. It prints the host list before and after, then waits
+(`--wait-secs`, default 300) for a healthy primary on the new version.
+
+- **The primary restarts.** A new `seq` is a new version: the primary restarts
+  the container on it (seconds, from its own state), and holders off the new
+  list drop their copy.
+- **Secrets.** The secrets hash does not change, so holders keep their sealed
+  secrets and any holder hands them to a new host. The machine running the
+  command also seals them when it holds them (the app was deployed from there).
+  If none of the current holders stays on the list and this machine does not
+  hold the secrets, a new host cannot run an app that needs secrets until a
+  `c0mpute apps deploy` from the machine that has them; the command says so
+  and still publishes.
+
+The MCP server (`c0mpute apps mcp`) has the same thing as `apps_hosts`.
 
 ## Custom domains
 
@@ -280,8 +317,9 @@ with `--storage-opt size=`.
   hold an app, and every holder receives its secrets and app key. `--host
   <peer-id>` (repeatable; `hosts = [...]` in `c0mpute.toml`) signs an allowlist
   into the record: holders seal secrets only to, and take snapshots only from,
-  those peers, and nodes off the list never take a copy. Operators can
-  likewise limit whose apps they run with `[apps] owners`.
+  those peers, and nodes off the list never take a copy. Change the list
+  later with `c0mpute apps hosts` (no rebuild). Operators can likewise limit
+  whose apps they run with `[apps] owners`.
 - **Operators can read a running app.** The node running the container sees
   its memory and its state volume, as with any VPS host. Snapshots at rest on
   standbys are encrypted.

@@ -226,7 +226,42 @@ impl AppRecord {
             sig: String::new(),
         };
         rec.check_fields()?;
-        rec.sig = hex::encode(keypair.sign(&rec.signing_bytes())?);
+        rec.sign_in_place(keypair)?;
+        Ok(rec)
+    }
+
+    /// Sign (or re-sign) this record as it stands with `keypair`.
+    fn sign_in_place(&mut self, keypair: &c0mpute_net::libp2p::identity::Keypair) -> Result<()> {
+        self.sig = String::new();
+        self.sig = hex::encode(keypair.sign(&self.signing_bytes())?);
+        Ok(())
+    }
+
+    /// `prev` placed differently: a new host allowlist (and, when given, a
+    /// new copy count), re-signed by its owner at a higher seq. The image,
+    /// env, secrets hash, state path and everything else stay exactly as
+    /// they are, so nothing is rebuilt or uploaded again.
+    pub fn rehost(
+        keypair: &c0mpute_net::libp2p::identity::Keypair,
+        prev: &AppRecord,
+        hosts: Vec<String>,
+        replicas: Option<u8>,
+        seq: u64,
+    ) -> Result<Self> {
+        if crate::hosting::site::owner_hex(keypair).as_deref() != Some(prev.owner.as_str()) {
+            bail!("only the owner can change where an app runs");
+        }
+        if prev.deleted {
+            bail!("{} ({}) is deleted", prev.name, prev.app_id);
+        }
+        let mut rec = prev.clone();
+        rec.hosts = hosts;
+        if let Some(r) = replicas {
+            rec.replicas = r;
+        }
+        rec.seq = seq.max(prev.seq + 1);
+        rec.check_fields()?;
+        rec.sign_in_place(keypair)?;
         Ok(rec)
     }
 
@@ -242,8 +277,7 @@ impl AppRecord {
         }
         rec.seq = seq.max(prev.seq + 1);
         rec.deleted = true;
-        rec.sig = String::new();
-        rec.sig = hex::encode(keypair.sign(&rec.signing_bytes())?);
+        rec.sign_in_place(keypair)?;
         Ok(rec)
     }
 
@@ -478,6 +512,39 @@ pub(crate) mod tests {
         let t = AppRecord::tombstone(&kp, &rec, 1).unwrap();
         assert!(t.verify() && t.deleted && t.seq == 6);
         assert!(AppRecord::tombstone(&other, &rec, 9).is_err());
+    }
+
+    #[test]
+    fn rehost_changes_only_placement_and_bumps_seq() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let other = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let peer = |k: &c0mpute_net::libp2p::identity::Keypair| k.public().to_peer_id().to_base58();
+        let (a, b) = (peer(&kp), peer(&other));
+        let mut s = spec("demo");
+        s.hosts = vec![a.clone()];
+        let prev = AppRecord::sign(&kp, s, 100).unwrap();
+        let next = AppRecord::rehost(&kp, &prev, vec![a.clone(), b.clone()], Some(2), 500).unwrap();
+        assert!(next.verify());
+        assert_eq!((next.seq, next.replicas), (500, 2));
+        assert_eq!(next.hosts, vec![a.clone(), b.clone()]);
+        // Everything else is the same app: same id, image, env, secrets.
+        let mut same = next.clone();
+        same.hosts = prev.hosts.clone();
+        same.replicas = prev.replicas;
+        same.seq = prev.seq;
+        same.sig = prev.sig.clone();
+        assert_eq!(same, prev);
+        // A clock behind the live record still wins over it.
+        let behind = AppRecord::rehost(&kp, &next, vec![], None, 7).unwrap();
+        assert_eq!(behind.seq, 501);
+        assert_eq!(behind.replicas, 2, "no --replicas keeps the count");
+        assert!(behind.hosts.is_empty() && behind.allows("anyone"));
+        // Only the owner, never on a deleted app, never an invalid list.
+        assert!(AppRecord::rehost(&other, &prev, vec![b.clone()], None, 900).is_err());
+        let tomb = AppRecord::tombstone(&kp, &prev, 600).unwrap();
+        assert!(AppRecord::rehost(&kp, &tomb, vec![a.clone()], None, 900).is_err());
+        assert!(AppRecord::rehost(&kp, &prev, vec!["nope".into()], None, 900).is_err());
+        assert!(AppRecord::rehost(&kp, &prev, vec![a], Some(1), 900).is_err());
     }
 
     #[test]
