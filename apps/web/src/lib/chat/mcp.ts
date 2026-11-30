@@ -24,6 +24,7 @@ import { BUILDER_TOOL_NAMES, BUILDER_TOOLS, builderTool } from "../builder/mcp";
 import type { BuilderService } from "../builder/service";
 import { DOOFBOX_TOOL_NAMES, DOOFBOX_TOOLS, doofboxTool } from "../doofbox/mcp";
 import type { DoofboxService } from "../doofbox/service";
+import { DBML_TOOL_NAMES, DBML_TOOLS, dbmlTool, type DbmlMcpDeps } from "../dbml/mcp";
 import type { MarketerService } from "../marketer/service";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -133,6 +134,8 @@ export type McpCtx = {
   builders?: BuilderService;
   /** Doofbox: refurbished compute boxes at 2x parts, deployed as the buyer's node (DIP 0043). */
   doofbox?: DoofboxService;
+  /** dbml on the network (DIP 0045): schema tools served by nodes, paid per call. */
+  dbml?: DbmlMcpDeps;
 };
 
 export const CONVO_TOOLS = [
@@ -190,7 +193,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
       return null;
     }
     case "tools/list":
-      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : [])] });
+      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : [])] });
     case "tools/call": {
       const name = params.name as string;
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -247,6 +250,11 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         if (MARKETER_TOOL_NAMES.has(name)) {
           if (!ctx.marketers) return fail(id, -32602, `unknown tool: ${name}`);
           const r = await marketerTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.marketers);
+          return ok(id, text(r.text, r.isError));
+        }
+        if (DBML_TOOL_NAMES.has(name)) {
+          if (!ctx.dbml) return fail(id, -32602, `unknown tool: ${name}`);
+          const r = await dbmlTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.dbml);
           return ok(id, text(r.text, r.isError));
         }
         if (DOOFBOX_TOOL_NAMES.has(name)) {

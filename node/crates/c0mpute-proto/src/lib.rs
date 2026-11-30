@@ -256,6 +256,10 @@ pub enum Role {
     /// Never a default role: it runs strangers' commands, needs docker, and
     /// c0mpute.com must list this node as a host.
     Exec,
+    /// dbml on the network (DIP 0045): validate, review and convert database
+    /// schemas (DBML <-> SQL) for c0mpute.com, which sells them per call. On
+    /// by default; needs node 18+ or bun, served from a runner in the binary.
+    Dbml,
 }
 
 #[cfg(test)]

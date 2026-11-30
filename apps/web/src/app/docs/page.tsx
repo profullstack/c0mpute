@@ -718,6 +718,64 @@ grep -v '^#' urls.txt | xargs -P 8 -I{} curl -s http://127.0.0.1:8788/v1/jobs \\
         </P>
       </Section>
 
+      <Section h="dbml" title="[ database schemas: dbml ]">
+        <P>
+          The <a href="https://dbml.db.pit.world">dbml.db</a> engine, served by
+          c0mpute nodes: validate, parse, summarize, review (score 0-100 with
+          findings), format, DBML to SQL (postgres, mysql, mssql, oracle) and
+          SQL to DBML (also snowflake, Rails schema.rb, json). Every node runs
+          the <code>dbml</code> role by default (it needs node 18+ or bun; the
+          engine is inside the binary; turn it off with{" "}
+          <code>C0MPUTE_DBML=0</code> or <code>[dbml] enabled = false</code>).
+          Answers are deterministic, so c0mpute.com re-runs every answer from a
+          new node and 1 in 10 after that; a node that answers wrong is cut off.
+        </P>
+        <P>
+          Price: <strong>$0.001 per successful call</strong> from your c0mpute
+          balance, the first 10 calls a day free. Nothing is charged for bad
+          input, a schema that does not parse (422), or a call no node took
+          (c0mpute.com answers it itself). The node that served it keeps 95%,
+          the house 5%. <code>rules</code> and <code>syntax</code> are free and
+          need no sign-in. <code>GET /api/v1/dbml/price</code> has the numbers
+          and how many nodes are online.
+        </P>
+        <Code>
+{`# API (same bodies and answers as dbml.db, plus "c0mpute": {served_by, cost_usd, free_left, ...})
+curl -s https://c0mpute.com/api/v1/dbml/review -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"dbml":"Table users { id int [pk]\\n email varchar }"}'
+curl -s 'https://c0mpute.com/api/v1/dbml/dbml-to-sql?dialect=mysql' -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: text/plain' --data-binary @schema.dbml
+
+# MCP: validate_dbml, parse_dbml, summarize_dbml, review_dbml, format_dbml,
+# dbml_to_sql, sql_to_dbml, scaffold_dbml, list_review_rules, dbml_syntax
+claude mcp add --transport http c0mpute https://c0mpute.com/api/mcp
+
+# CLI (c0mpute login first; --local runs this binary's own engine, free and offline)
+c0mpute dbml validate schema.dbml
+c0mpute dbml review schema.dbml
+c0mpute dbml to-sql schema.dbml --dialect postgres
+c0mpute dbml from-sql dump.sql --dialect mysql`}
+        </Code>
+        <P>
+          <strong>Clean-room app cloning, step one.</strong>{" "}
+          <code>c0mpute dbml scaffold</code> takes a database schema (SQL DDL,
+          schema.rb or DBML) and writes a canonical DBML model, its review, and
+          up/down migrations for a <code>c0mpute apps deploy</code> backend
+          (SQLite by default, which apps keep their state in; or{" "}
+          <code>--target postgres|mysql|mssql|oracle</code>). Clean-room means
+          schema and behaviour only: never the original app&apos;s source code
+          and never its data (inputs with INSERT/COPY rows are refused). Write
+          the new backend from what the app does and this model.
+        </P>
+        <Code>
+{`c0mpute dbml scaffold schema.sql --name shop --out ./shop
+#   ./shop/schema.dbml                        the model you own from here on
+#   ./shop/review.json, ./shop/REVIEW.txt     fix the errors, scaffold again
+#   ./shop/migrations/0001_init.up.sql        apply at backend start
+#   ./shop/migrations/0001_init.down.sql`}
+        </Code>
+      </Section>
+
       <Section h="jobs" title="[ track jobs ]">
         <Code>
 {`c0mpute job status <job-id>          # one-shot status

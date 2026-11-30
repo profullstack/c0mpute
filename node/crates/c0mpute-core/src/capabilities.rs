@@ -123,6 +123,13 @@ pub fn role_tags(config: &Config) -> Vec<String> {
             Role::Rent => {}
             // Exec jobs come the same way (DIP 0040).
             Role::Exec => {}
+            // dbml calls also come over the signed poll (DIP 0045); the tag
+            // shows the network which nodes serve them.
+            Role::Dbml => {
+                if crate::dbml::last_readiness().is_some_and(|r| r.ready()) {
+                    tags.push("c0mpute:role:dbml".to_string());
+                }
+            }
             Role::Captcha => {
                 // Appears once background provisioning finishes.
                 if crate::captcha::ready() {
