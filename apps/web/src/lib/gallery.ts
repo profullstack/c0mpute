@@ -188,4 +188,5 @@ export const BUILT_WITH = [
   "model router",
   "c0mpute apps",
   "c0mpute cloud desktop",
+  "c0mpute exec",
 ] as const;
