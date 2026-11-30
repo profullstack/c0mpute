@@ -13,6 +13,7 @@ your own CPU or on the c0mpute network, then publish the adapter to Hugging Face
 | 4 | `publish.py` | pushes the adapter + a model card to the Hugging Face Hub (private by default) |
 | 5 | `export_gguf.py` + `publish_gguf.py` | merges into the base, writes a Q8_0 GGUF, pushes it to `<repo>-GGUF` for Ollama |
 | (network) | `network_manifest.py` | turns `c0mpute infernet text train` output into a publishable dir, checks the receipt hash |
+| (record) | `openmodel.json` + `TRAINING.md` | written by c0mpute beside every network-trained adapter: how it was trained and how to train it again ([OpenModel v1](../../docs/openmodel.md)) |
 
 ## Run it: saas-business-strategist-agent
 
@@ -68,6 +69,21 @@ c0mpute infernet text train --job job-legal.json --output out/not-a-lawyer-agent
 ```
 
 `network_manifest.py` refuses an adapter whose sha256 does not match the receipt's output hash.
+
+### Reproduce a published agent
+
+[`openmodel/`](openmodel/) holds the OpenModel records of the three published agents (written
+after the fact from their Hugging Face manifests; new runs write their own). Each pins the base
+model revision, the exact job and seed, the corpus sha256, the worker and receipt, and lists the
+steps. The corpora are publishers' posts and are not redistributed, so `harvest.mjs` builds a
+corpus with the same recipe (new data, a different hash); with the original file the run replays:
+
+```bash
+cp openmodel/not-a-lawyer-agent.openmodel.json openmodel.json
+sha256sum corpus.jsonl    # must print the record's dataset.sha256 for an exact replay
+c0mpute train lora --from openmodel.json --dataset corpus.jsonl --out not-a-lawyer-agent --yes
+# same recipe, other data:  jq .job openmodel.json > job.json
+```
 
 Measured 2026-11-02, both trained on the c0mpute network (buyer dev3, worker bonita, one job at a time):
 

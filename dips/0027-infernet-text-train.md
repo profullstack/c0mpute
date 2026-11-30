@@ -105,6 +105,15 @@ distance 1.0 from a trained one and an unrelated one about 1.4, well above the
 default. Pricing: each replica is a separate job at up to `--max-price`;
 default 1 replica keeps today's cost.
 
+## Training records (DIP 0036)
+
+Every kept adapter gets `openmodel.json` + `TRAINING.md` beside it: base model and Hub
+revision, the job as sent with runner defaults and the seed written in, corpus sha256, worker,
+receipt, evals and the steps to train it again. `c0mpute train lora --from openmodel.json`
+(or `--job openmodel.json` here) replays it. Model-card fields in a job file (`description`,
+`example_question`, `disclaimer`, `tags`, `license`, `homepage`) are lifted into the record
+before the job is sent. Format: [docs/openmodel.md](../docs/openmodel.md).
+
 ## Not yet
 
 - Multi-worker / sharded training.

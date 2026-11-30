@@ -109,7 +109,7 @@ def main():
     system = job.get("system_prompt") or system_prompt(name)
     hp = {
         "lr": 2e-4, "batch_size": 4, "epochs": 1, "max_steps": None,
-        "seq_len": 256, "lora_r": 8, "threads": min(4, os.cpu_count()), "seed": 0, "dtype": "float32",
+        "seq_len": 256, "lora_r": 8, "threads": min(4, os.cpu_count()), "seed": 0, "dtype": "bfloat16",
         **job.get("hyperparams", {}),
     }
     job_id = job.get("id") or str(uuid.uuid4())

@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://c0mpute.com/schemas/openmodel/v1.json",
+  "title": "OpenModel v1",
+  "description": "How a model was trained, and how to train it again. Spec: https://github.com/profullstack/c0mpute/blob/master/docs/openmodel.md",
+  "type": "object",
+  "required": ["openmodel", "name", "base_model", "method", "dataset", "job", "artifacts", "reproduce"],
+  "properties": {
+    "openmodel": { "const": "1" },
+    "$schema": { "type": "string" },
+    "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+    "description": { "type": "string" },
+    "example_question": { "type": "string" },
+    "disclaimer": { "type": "string" },
+    "tags": { "type": "array", "items": { "type": "string" } },
+    "license": { "type": "string" },
+    "homepage": { "type": "string", "format": "uri" },
+    "created_at": { "type": "string", "format": "date-time" },
+    "base_model": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "hub": { "enum": ["huggingface"] },
+        "id": { "$ref": "#/$defs/repo_id" },
+        "revision": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}$" }
+      }
+    },
+    "method": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["lora", "peft"] },
+        "runtime": { "type": "string" },
+        "adapter_format": { "type": "string" },
+        "precision": { "type": "string" },
+        "lora_alpha": { "type": ["string", "number"] },
+        "lora_dropout": { "type": "number" },
+        "target_modules": { "type": "array", "items": { "type": "string" } },
+        "gradient_checkpointing": { "type": "boolean" }
+      }
+    },
+    "dataset": {
+      "type": "object",
+      "required": ["sha256"],
+      "properties": {
+        "format": { "const": "jsonl" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "input_sha256": { "$ref": "#/$defs/sha256" },
+        "records": { "type": "integer", "minimum": 0 },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "shape": {
+          "type": "object",
+          "properties": {
+            "text": { "type": "integer" },
+            "prompt_completion": { "type": "integer" },
+            "messages": { "type": "integer" }
+          }
+        },
+        "sources": { "type": "array", "items": { "type": "string" } },
+        "build": { "type": "array", "items": { "type": "string" } },
+        "url": { "type": "string", "format": "uri" },
+        "license": { "type": "string" }
+      }
+    },
+    "job": {
+      "type": "object",
+      "required": ["kind", "base_model", "hyperparams"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
+        "kind": { "enum": ["lora", "peft"] },
+        "base_model": { "$ref": "#/$defs/repo_id" },
+        "system_prompt": { "type": ["string", "null"], "maxLength": 8192 },
+        "hyperparams": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seed"],
+          "properties": {
+            "lr": { "type": "number", "exclusiveMinimum": 0, "maximum": 0.01 },
+            "batch_size": { "type": "integer", "minimum": 1, "maximum": 64 },
+            "epochs": { "type": "integer", "minimum": 1, "maximum": 20 },
+            "seq_len": { "type": "integer", "minimum": 32, "maximum": 4096 },
+            "lora_r": { "type": "integer", "minimum": 1, "maximum": 128 },
+            "max_steps": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+            "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "timeout_s": { "type": "integer", "minimum": 0 } }
+        },
+        "dataset": { "type": "object" },
+        "output": { "type": "object" }
+      }
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "network": { "type": "string" },
+        "workload": { "type": "string" },
+        "client": { "type": "string" },
+        "command": { "type": "string" },
+        "job_id": { "type": ["string", "null"] },
+        "worker_peer_id": { "type": ["string", "null"] },
+        "device": { "type": ["string", "null"] },
+        "total_steps": { "type": ["integer", "null"] },
+        "final_step": { "type": ["integer", "null"] },
+        "price_usd": { "type": ["number", "null"] },
+        "started_at": { "type": ["string", "null"] },
+        "finished_at": { "type": ["string", "null"] },
+        "replicas": { "type": "object" }
+      }
+    },
+    "eval": {
+      "type": ["object", "null"],
+      "properties": {
+        "metric": { "type": "string" },
+        "split": { "type": "string" },
+        "before": { "type": "number" },
+        "after": { "type": "number" }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "required": ["adapter"],
+      "properties": {
+        "adapter": {
+          "type": "object",
+          "required": ["sha256"],
+          "properties": {
+            "files": { "type": "array", "items": { "type": "string" } },
+            "sha256": { "$ref": "#/$defs/sha256" },
+            "receipt_output_hash": { "type": ["string", "null"] },
+            "repo": { "type": "string" }
+          }
+        }
+      }
+    },
+    "reproduces": {
+      "type": "object",
+      "properties": { "name": { "type": "string" }, "adapter_sha256": { "type": ["string", "null"] } }
+    },
+    "reproduce": {
+      "type": "object",
+      "required": ["steps"],
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+              "title": { "type": "string" },
+              "run": { "type": "string" },
+              "expect": { "type": "string" },
+              "note": { "type": "string" }
+            }
+          }
+        },
+        "accept": {
+          "type": "object",
+          "properties": {
+            "same_base_revision": { "type": ["string", "null"] },
+            "same_steps": { "type": ["integer", "null"] },
+            "perplexity_after": { "type": "number" },
+            "perplexity_within": { "type": "number" },
+            "adapter_distance_at_most": { "type": "number" }
+          }
+        },
+        "note": { "type": "string" }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "repo_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$" }
+  }
+}

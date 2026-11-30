@@ -338,7 +338,7 @@ pub fn render_markdown(spec: &Value) -> String {
     if let Some(d) = spec["disclaimer"].as_str() {
         md += &format!("> {d}\n\n");
     }
-    md += "Machine-readable record: [`openmodel.json`](openmodel.json) (OpenModel v1, <https://c0mpute.com/docs/openmodel>).\n\n";
+    md += "Machine-readable record: [`openmodel.json`](openmodel.json) (OpenModel v1, <https://github.com/profullstack/c0mpute/blob/master/docs/openmodel.md>).\n\n";
     let base = &spec["base_model"];
     let ds = &spec["dataset"];
     let run = &spec["run"];
@@ -402,7 +402,9 @@ pub fn render_markdown(spec: &Value) -> String {
 /// Write `openmodel.json` and `TRAINING.md` into `dir`.
 pub fn write(dir: &Path, spec: &Value) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join(SPEC_FILE), serde_json::to_vec_pretty(spec)? + b"\n")?;
+    let mut json = serde_json::to_vec_pretty(spec)?;
+    json.push(b'\n');
+    std::fs::write(dir.join(SPEC_FILE), json)?;
     std::fs::write(dir.join(CARD_FILE), render_markdown(spec))?;
     Ok(())
 }
@@ -541,6 +543,32 @@ mod tests {
         assert!(md.contains("c0mpute train lora --from openmodel.json --dataset corpus.jsonl --out not-a-lawyer-agent --yes"));
         assert!(md.contains("35.36 -> 20.61"));
         assert!(md.contains("> Not legal advice."));
+    }
+
+    /// The documented job files and the published records must be sendable
+    /// as they are: model-card fields lifted out, nothing the trainer refuses.
+    #[test]
+    fn example_jobs_and_records_are_sendable() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/business-strategist-agent");
+        let mut seen = 0;
+        for sub in [dir.clone(), dir.join("openmodel")] {
+            for e in std::fs::read_dir(&sub).unwrap() {
+                let p = e.unwrap().path();
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                if !(name.starts_with("job") || name.ends_with(".openmodel.json")) || !name.ends_with(".json") {
+                    continue;
+                }
+                let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+                let jf = read_job_file(v.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+                crate::text::validate_job(&jf.job).unwrap_or_else(|e| panic!("{name}: {e}"));
+                if is_spec(&v) {
+                    assert_eq!(v["reproduce"]["steps"][2]["expect"].as_str(), v["dataset"]["sha256"].as_str().map(|s| s.trim_start_matches("sha256:")), "{name}");
+                    assert!(v["base_model"]["revision"].as_str().is_some_and(|r| r.len() == 40), "{name}");
+                }
+                seen += 1;
+            }
+        }
+        assert!(seen >= 7, "found {seen} job files and records");
     }
 
     #[test]
