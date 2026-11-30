@@ -272,7 +272,10 @@ impl JobsBridge {
             .with_context(|| format!("unsupported workload {workload:?}"))?;
         w.check_spec(&spec).map_err(anyhow::Error::msg)?;
         let spec_bytes = serde_json::to_vec(&spec)?;
-        run_job(
+        let started = std::time::Instant::now();
+        tracing::debug!(workload, spec_bytes = spec_bytes.len(), max_price_usd = self.max_price_usd,
+            timeout_s = timeout.as_secs(), "jobs: submitting");
+        let out = run_job(
             self,
             w,
             spec,
@@ -281,8 +284,15 @@ impl JobsBridge {
             (*self.allow_peers).clone(),
             timeout,
         )
-        .await
-        .map_err(|ApiError(status, body)| anyhow::anyhow!("{status}: {body}"))
+        .await;
+        match &out {
+            Ok(r) => tracing::debug!(workload, elapsed_ms = started.elapsed().as_millis() as u64,
+                worker = r["worker"].as_str().unwrap_or("-"), price = %r["price"], job_id = r["job_id"].as_str().unwrap_or("-"),
+                bids = r["bids"].as_array().map_or(0, Vec::len), "jobs: answered"),
+            Err(ApiError(status, body)) => tracing::debug!(workload, elapsed_ms = started.elapsed().as_millis() as u64,
+                %status, %body, "jobs: failed"),
+        }
+        out.map_err(|ApiError(status, body)| anyhow::anyhow!("{status}: {body}"))
     }
 }
 
@@ -1001,6 +1011,9 @@ async fn run_round(
         "price": outcome.accepted_bid.price_usd,
         "output_hash": output_hash,
         "result": result,
+        // The bids this auction weighed and which won (route info for the
+        // caller: Infernet passes it on as x_infernet_route.bids).
+        "bids": outcome.considered,
     })))
 }
 

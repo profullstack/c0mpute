@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { streamChatText, type Upstream } from "./completions";
+import { infernetRouteHeaders, routeJson, streamChatText, type Upstream } from "./completions";
 
 const enc = new TextEncoder();
 
@@ -31,6 +31,22 @@ describe("streamChatText", () => {
     expect(r).toEqual({ text: "Passkeys win.", model: "m-9b" });
     expect(seen[0]).toBe("queued: 1 ahead");
     expect(seen.some((s) => s.startsWith("a node is writing"))).toBe(true);
+  });
+
+  test("Infernet's route lines reach onRoute as one-line JSON; junk is dropped", async () => {
+    const routes: string[] = [];
+    const info = { v: 1, route: "c0mpute", worker: "12D3KooWDoacXZDg9aUaxVbAqxqgDjK5cGiTbjM1nir3YSxTG5NF" };
+    const up = sseUpstream([`: route ${JSON.stringify(info)}\n\n`, ": route not-json\n\n", ": route [1,2]\n\n", chunk("hi"), "data: [DONE]\n\n"]);
+    const r = await streamChatText(up, { messages: [{ role: "user", content: "x" }] }, { onRoute: (j) => routes.push(j) });
+    expect(r.text).toBe("hi");
+    expect(routes).toEqual([JSON.stringify(info)]);
+    expect(routeJson(`  ${JSON.stringify(info)} `)).toBe(JSON.stringify(info));
+    expect(routeJson("x".repeat(20_000))).toBe(null);
+  });
+
+  test("only Infernet's route headers are passed on", () => {
+    const h = new Headers({ "x-infernet-route": "daemon", "x-infernet-provider": "p-1", "set-cookie": "a=b", "x-infernet-route-info": "{}" });
+    expect(infernetRouteHeaders(h)).toEqual({ "x-infernet-route": "daemon", "x-infernet-provider": "p-1", "x-infernet-route-info": "{}" });
   });
 
   test("a slow node that keeps writing is not cut off (no total ceiling)", async () => {

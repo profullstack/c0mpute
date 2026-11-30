@@ -52,6 +52,12 @@ c0mpute chat plugins ls | add <url|name> [--key] | rm | on | off | key | rename 
 c0mpute plugins paper moomoo | live moomoo --confirm  # brokerage orders: paper (default) or real money\n\n\
 A money action (Mercury payment, CoinPay invoice, moomoo order) shows its card and runs only after you\n\
 type y at the terminal. --yes approves the other held tool calls, never a money one.\n\n\
+--debug (or C0MPUTE_DEBUG=1) prints [debug] key=value lines on stderr: the endpoint, model asked for and\n\
+served, payload size and token estimate, TCP connect, time to headers, first byte, first token and total,\n\
+response size, HTTP status and error bodies, and which node answered and why (route, worker or provider\n\
+with its name, class and version, the candidates and scores, the bids the auction weighed). With --p2p it\n\
+shows the peers' bids, the ranking, the draw, re-awards and requeues. Secrets are redacted.\n\n  \
+c0mpute chat --debug -m qwen2.5:0.5b \"say hi\"\n\n\
 Secure p2p messaging moved to `c0mpute dm`."
 )]
 struct Args {
@@ -178,6 +184,9 @@ pub(crate) fn api_error(status: reqwest::StatusCode, body: &str) -> anyhow::Erro
 }
 
 pub async fn run(args: &[String]) -> Result<()> {
+    // `--debug` was already taken (main enables debug mode from argv).
+    let args: Vec<String> = args.iter().filter(|a| a.as_str() != "--debug").cloned().collect();
+    let args = args.as_slice();
     match args.first().map(String::as_str) {
         Some("login") => return login(args.get(1..).unwrap_or_default()).await,
         Some("logout") => return logout(),
@@ -447,7 +456,7 @@ fn stats_text(v: &Value) -> String {
 }
 
 /// Read one SSE answer to the end: text to stdout, plugin steps to stderr.
-async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: &mut Vec<Held>, track: Option<&RunTrack>) -> Result<StreamEnd> {
+async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: &mut Vec<Held>, track: Option<&RunTrack>, dbg: &mut crate::debug::Turn) -> Result<StreamEnd> {
     let mut out = std::io::stdout();
     let mut buf = String::new();
     // A status line (queued, asking a node, running a tool) shown on stderr
@@ -465,6 +474,7 @@ async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: 
             Err(_) if track.and_then(RunTrack::id).is_none() => bail!(CUT_OFF),
             Err(_) => return Ok(StreamEnd::Cut),
         };
+        dbg.on_bytes(chunk.len());
         buf.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(nl) = buf.find('\n') {
             let line = buf[..nl].trim().to_string();
@@ -492,7 +502,15 @@ async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: 
                 }
                 continue;
             }
+            // Which node served it and why (Infernet, through c0mpute.com).
+            if let Some(r) = line.strip_prefix(": route ") {
+                dbg.on_route(r.trim());
+                continue;
+            }
             if let Some(s) = line.strip_prefix(": status") {
+                if crate::debug::enabled() {
+                    crate::debug::line("stream.status", &[("status", s.trim().to_string())]);
+                }
                 if tty && answer.is_empty() {
                     if let Some(msg) = serde_json::from_str::<Value>(s.trim()).ok().as_ref().and_then(|v| v["message"].as_str()) {
                         eprint!("\r\x1b[2K\x1b[2m// {msg}\x1b[0m");
@@ -510,6 +528,7 @@ async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: 
                 if status_shown {
                     eprintln!();
                 }
+                crate::debug::line("stream.error", &[("error", data.chars().take(2000).collect())]);
                 out.flush().ok();
                 bail!("{msg}");
             }
@@ -524,6 +543,9 @@ async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: 
                 continue;
             }
             if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+                if !t.is_empty() {
+                    dbg.on_token();
+                }
                 if status_shown {
                     eprint!("\r\x1b[2K");
                     status_shown = false;
@@ -553,11 +575,11 @@ async fn reattach(url: &str, key: &str, id: &str) -> Result<Option<reqwest::Resp
 }
 
 /// Stream a turn, reattaching to its run when the connection drops.
-async fn stream_turn(url: &str, key: &str, mut res: reqwest::Response, track: Option<&RunTrack>) -> Result<Turn> {
+async fn stream_turn(url: &str, key: &str, mut res: reqwest::Response, track: Option<&RunTrack>, dbg: &mut crate::debug::Turn) -> Result<Turn> {
     let mut answer = String::new();
     let mut waiting = Vec::new();
     for _ in 0..5 {
-        match read_stream(&mut res, &mut answer, &mut waiting, track).await? {
+        match read_stream(&mut res, &mut answer, &mut waiting, track, dbg).await? {
             StreamEnd::Done => {
                 println!();
                 return Ok(Turn { answer, approvals: waiting });
@@ -607,28 +629,150 @@ async fn complete(url: &str, key: &str, a: &Args, messages: &[Value], json_out: 
     if let Some(t) = a.temperature {
         body["temperature"] = json!(t);
     }
+    let endpoint = format!("{url}/api/v1/chat/completions");
+    let mut dbg = crate::debug::Turn::new();
+    if crate::debug::enabled() {
+        debug_request(&endpoint, &body, messages).await;
+        dbg = crate::debug::Turn::new();
+    }
     let res = client()?
-        .post(format!("{url}/api/v1/chat/completions"))
+        .post(&endpoint)
         .bearer_auth(key)
         .json(&body)
         .send()
         .await
+        .map_err(|e| {
+            crate::debug::line("request.failed", &[("url", endpoint.clone()), ("error", format!("{e:#}")), ("after_ms", crate::debug::ms(dbg.started.elapsed()))]);
+            e
+        })
         .with_context(|| format!("could not reach {url}"))?;
+    dbg.headers_at = Some(std::time::Instant::now());
     let status = res.status();
+    if crate::debug::enabled() {
+        debug_response(&res, &dbg);
+    }
     if !status.is_success() {
         let text = res.text().await.unwrap_or_default();
+        crate::debug::line("response.error", &[("status", status.as_u16().to_string()), ("body", text.chars().take(2000).collect())]);
         if status.as_u16() == 401 {
             bail!("{}\nrun `c0mpute chat login`", api_error(status, &text));
         }
         return Err(api_error(status, &text));
     }
     if json_out {
-        return Ok(Turn { answer: res.text().await?, approvals: Vec::new() });
+        let text = res.text().await?;
+        if crate::debug::enabled() {
+            dbg.on_bytes(text.len());
+            if let Some(r) = serde_json::from_str::<Value>(&text).ok().map(|v| v["x_infernet_route"].clone()).filter(Value::is_object) {
+                crate::debug::route_line("route", &r);
+                dbg.route = Some(r);
+            }
+            dbg.finish(text.len());
+            debug_served_by(url, &dbg).await;
+        }
+        return Ok(Turn { answer: text, approvals: Vec::new() });
     }
     if let (Some(t), Some(id)) = (track, res.headers().get("x-c0mpute-run").and_then(|h| h.to_str().ok())) {
         t.seen(id);
     }
-    stream_turn(url, key, res, track).await
+    let turn = stream_turn(url, key, res, track, &mut dbg).await;
+    if crate::debug::enabled() {
+        match &turn {
+            Ok(t) => dbg.finish(t.answer.chars().count()),
+            Err(e) => crate::debug::line("response.failed", &[("error", format!("{e:#}")), ("after_ms", crate::debug::ms(dbg.started.elapsed()))]),
+        }
+        debug_served_by(url, &dbg).await;
+    }
+    turn
+}
+
+/// `--debug`: the request about to go out (never the key: Authorization is
+/// listed by name only), and the TCP connect time to its host.
+async fn debug_request(endpoint: &str, body: &Value, messages: &[Value]) {
+    let bytes = serde_json::to_vec(body).map(|b| b.len()).unwrap_or(0);
+    let prompt_chars: usize = messages.iter().filter_map(|m| m["content"].as_str()).map(|s| s.chars().count()).sum();
+    crate::debug::line(
+        "request",
+        &[
+            ("method", "POST".into()),
+            ("url", endpoint.to_string()),
+            ("model_requested", body["model"].as_str().unwrap_or("auto").to_string()),
+            ("stream", body["stream"].to_string()),
+            ("resumable", body.get("resumable").map(Value::to_string).unwrap_or_else(|| "false".into())),
+            ("messages", messages.len().to_string()),
+            ("payload_bytes", bytes.to_string()),
+            // ~4 characters per token for English text.
+            ("prompt_tokens_est", prompt_chars.div_ceil(4).to_string()),
+            ("headers", "authorization=[redacted] content-type=application/json".into()),
+            ("at", chrono_now()),
+        ],
+    );
+    let Ok(u) = reqwest::Url::parse(endpoint) else { return };
+    let (Some(host), Some(port)) = (u.host_str().map(str::to_string), u.port_or_known_default()) else { return };
+    let t0 = std::time::Instant::now();
+    match tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(s)) => crate::debug::line(
+            "connect",
+            &[("host", host), ("port", port.to_string()), ("peer", s.peer_addr().map(|a| a.to_string()).unwrap_or_default()), ("tcp_connect_ms", crate::debug::ms(t0.elapsed()))],
+        ),
+        Ok(Err(e)) => crate::debug::line("connect", &[("host", host), ("port", port.to_string()), ("error", e.to_string())]),
+        Err(_) => crate::debug::line("connect", &[("host", host), ("port", port.to_string()), ("error", "timed out after 10 s".into())]),
+    }
+}
+
+/// UTC wall-clock time, RFC 3339, for correlating with server logs.
+fn chrono_now() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = now.as_secs();
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, now.subsec_millis())
+}
+
+/// `--debug`: status, time to headers and the route headers of a response.
+fn debug_response(res: &reqwest::Response, dbg: &crate::debug::Turn) {
+    let h = res.headers();
+    let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+    crate::debug::line(
+        "response",
+        &[
+            ("status", res.status().as_u16().to_string()),
+            ("headers_ms", crate::debug::ms(dbg.started.elapsed())),
+            ("content_type", get("content-type")),
+            ("x-c0mpute-run", get("x-c0mpute-run")),
+            ("x-c0mpute-route", get("x-c0mpute-route")),
+            ("x-infernet-route", get("x-infernet-route")),
+            ("x-infernet-provider", get("x-infernet-provider")),
+            ("x-infernet-model", get("x-infernet-model")),
+            ("x-infernet-job", get("x-infernet-job")),
+            ("x-infernet-worker", get("x-infernet-worker")),
+        ],
+    );
+    if let Some(info) = h.get("x-infernet-route-info").and_then(|v| v.to_str().ok()).and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+        crate::debug::route_line("route.header", &info);
+    }
+}
+
+/// `--debug`: the node that served the turn, from the last route info, with
+/// its card from the node board.
+async fn debug_served_by(url: &str, dbg: &crate::debug::Turn) {
+    let Some(r) = &dbg.route else {
+        crate::debug::line("served_by", &[("note", "no route info from the server (Infernet or c0mpute.com older than the route passthrough)".into())]);
+        return;
+    };
+    crate::debug::route_line("served_by", r);
+    if let Some(worker) = r["worker"].as_str() {
+        crate::debug::worker_card(url, worker).await;
+    }
 }
 
 /// `--resume` with an answer still streaming when the session ended: replay
@@ -637,7 +781,7 @@ async fn resume_pending(url: &str, key: &str, id: &str) -> Result<Option<Turn>> 
     let Some(res) = reattach(url, key, id).await? else { return Ok(None) };
     let track = RunTrack::new(None);
     track.seen(id);
-    stream_turn(url, key, res, Some(&track)).await.map(Some)
+    stream_turn(url, key, res, Some(&track), &mut crate::debug::Turn::new()).await.map(Some)
 }
 
 /// What happened to a turn run through [`Input::during`].
@@ -1022,16 +1166,60 @@ impl P2pChat {
         let bridge = c0mpute_core::jobs_gateway::JobsBridge::new(sup.libp2p, sup.store, token, a.max_price, Vec::new())?;
         // Let the swarm reach peers before the first auction.
         tokio::time::sleep(Duration::from_secs(5)).await;
+        crate::debug::line("p2p.boot", &[("note", "buyer node up; peers and bids follow in the c0mpute_core::buyer debug log".into())]);
         Ok(Self { bridge })
     }
 
     async fn ask(&self, a: &Args, model: Option<String>, messages: &[Value]) -> Result<(String, Value)> {
         let spec = p2p_spec(a, model, messages)?;
+        let started = std::time::Instant::now();
+        if crate::debug::enabled() {
+            let bytes = serde_json::to_vec(&spec).map(|b| b.len()).unwrap_or(0);
+            let chars: usize = messages.iter().filter_map(|m| m["content"].as_str()).map(|s| s.chars().count()).sum();
+            crate::debug::line(
+                "p2p.request",
+                &[
+                    ("workload", c0mpute_core::inference::WORKLOAD.to_string()),
+                    ("model_requested", spec["model"].as_str().unwrap_or("any").to_string()),
+                    ("messages", messages.len().to_string()),
+                    ("spec_bytes", bytes.to_string()),
+                    ("prompt_tokens_est", chars.div_ceil(4).to_string()),
+                    ("max_price_usd", a.max_price.to_string()),
+                    ("timeout_s", a.timeout_s.clamp(10, 900).to_string()),
+                    ("at", chrono_now()),
+                ],
+            );
+        }
         let r = self
             .bridge
             .submit_once(c0mpute_core::inference::WORKLOAD, spec, Duration::from_secs(a.timeout_s.clamp(10, 900)))
             .await
+            .map_err(|e| {
+                crate::debug::line("p2p.failed", &[("error", format!("{e:#}")), ("after_ms", crate::debug::ms(started.elapsed()))]);
+                e
+            })
             .context("no worker answered (none serving infernet.inference for this model, or all over --max-price)")?;
+        if crate::debug::enabled() {
+            let result_bytes = serde_json::to_vec(&r["result"]).map(|b| b.len()).unwrap_or(0);
+            crate::debug::line(
+                "p2p.done",
+                &[
+                    ("total_ms", crate::debug::ms(started.elapsed())),
+                    ("worker", r["worker"].as_str().unwrap_or("-").to_string()),
+                    ("model", r["result"]["model"].as_str().unwrap_or("-").to_string()),
+                    ("price_usd", r["price"].to_string()),
+                    ("job_id", r["job_id"].as_str().unwrap_or("-").to_string()),
+                    ("result_bytes", result_bytes.to_string()),
+                    ("ok", r["result"]["ok"].to_string()),
+                ],
+            );
+            if let Some(bids) = r["bids"].as_array() {
+                crate::debug::bids_lines(bids);
+            }
+            if let Some(w) = r["worker"].as_str() {
+                crate::debug::worker_card(&base_url(a.url.as_deref()), w).await;
+            }
+        }
         let v = r.get("result").cloned().unwrap_or(r.clone());
         if v["ok"] != json!(true) {
             bail!("the worker could not answer: {}", v["error"].as_str().unwrap_or("?"));

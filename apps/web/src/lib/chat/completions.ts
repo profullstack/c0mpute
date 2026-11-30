@@ -210,7 +210,14 @@ export type StreamedText = { text: string; model: string; finishReason?: string;
 export async function streamChatText(
   upstream: Upstream,
   req: ChatRequest,
-  opts: { signal?: AbortSignal; onStatus?: (message: string) => void; firstByteMs?: number; idleMs?: number } = {},
+  opts: {
+    signal?: AbortSignal;
+    onStatus?: (message: string) => void;
+    /** Infernet's `: route {...}` lines (which node served it and why), as their JSON text. */
+    onRoute?: (json: string) => void;
+    firstByteMs?: number;
+    idleMs?: number;
+  } = {},
 ): Promise<StreamedText> {
   const idle = new AbortController();
   const signal = opts.signal ? AbortSignal.any([opts.signal, idle.signal]) : idle.signal;
@@ -278,6 +285,11 @@ export async function streamChatText(
           } catch {}
           continue;
         }
+        if (line.startsWith(": route ")) {
+          const raw = routeJson(line.slice(8));
+          if (raw) opts.onRoute?.(raw);
+          continue;
+        }
         if (!line.startsWith("data:")) continue;
         const data = line.slice(5).trim();
         if (data === "[DONE]") {
@@ -321,6 +333,37 @@ export async function streamChatText(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Most bytes of route info passed on (Infernet's own is far smaller). */
+const MAX_ROUTE_BYTES = 16_384;
+
+/**
+ * The JSON text of an Infernet `: route {...}` line, re-serialised so it is one
+ * line of plain JSON, or null when it is not a JSON object or too big.
+ */
+export function routeJson(text: string): string | null {
+  const t = text.trim();
+  if (!t.startsWith("{") || t.length > MAX_ROUTE_BYTES) return null;
+  try {
+    const v = JSON.parse(t) as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? JSON.stringify(v) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Infernet's route headers (x-infernet-route, -provider, -model, -job,
+ * -route-info, -worker, -source), to pass on to the caller unchanged.
+ */
+export function infernetRouteHeaders(h: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of ["x-infernet-route", "x-infernet-provider", "x-infernet-model", "x-infernet-job", "x-infernet-route-info", "x-infernet-worker", "x-infernet-source"]) {
+    const v = h.get(name);
+    if (v && v.length <= 2048) out[name] = v;
+  }
+  return out;
 }
 
 export async function listModels(upstream: Upstream): Promise<string[]> {

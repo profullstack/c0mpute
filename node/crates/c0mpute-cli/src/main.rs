@@ -26,6 +26,7 @@ mod apps_mcp;
 mod autoscale;
 mod container_cli;
 mod ai_chat;
+mod debug;
 mod account_cli;
 mod fleet_agent;
 mod chat_connect;
@@ -73,7 +74,7 @@ use clap::{Parser, Subcommand};
     name = "c0mpute",
     version,
     about = "c0mpute.com — decentralized compute network",
-    long_about = "c0mpute.com CLI. Submit jobs, run a worker, manage modules.\n\nBuilt-in workloads:\n  transcode  (FFmpeg)\n  tts        (Piper, Kokoro, or Pocket, CPU)\n  stt        (faster-whisper, CPU)\n  workflow-step (JMESPath transforms + guarded HTTP calls, for meshhook)\n  ocr        (Tesseract on the worker, images + PDFs)\n  embed      (fastembed bge-small-en-v1.5, CPU)\n  captcha    (ddddocr image/slider/gap/detect, CPU; audio + math via speech serve)\n  render     (Blender frames, Cycles on CPU or GPU)\n  coinpay    (DID + payments, peer CLI)\n  inference  (chat from your Ollama/llama-server, or a house llama.cpp it installs, p2p)\n  infernet   (temporal + LoRA runtimes, peer CLI)\n\n  c0mpute coinpay reputation did claim\n  c0mpute transcode preset list\n  c0mpute tts setup --engine all\n  c0mpute stt setup\n  c0mpute speech serve\n  c0mpute ocr scan.pdf --lang eng\n  c0mpute embed \"first text\" \"second text\"\n  c0mpute captcha code.png --charset alnum --plain\n  c0mpute render scene.blend --frames 1-120 --out frames --mp4\n  C0MPUTE_JOBS_TOKEN=<secret> c0mpute jobs serve\n  c0mpute worker start --roles tts,stt\n  c0mpute chat --p2p \"hello\"     (peer to peer, no account)\n  c0mpute chat login\n  c0mpute chat \"hello\"\n  c0mpute infernet chat --model huihui_ai/qwen3.5-abliterated:4b \"hello\"\n  c0mpute infernet model list --node <id>\n  c0mpute infernet reservation pricing\n  c0mpute infernet text serve\n  c0mpute infernet text train --job job.json --dataset corpus.jsonl --yes\n  c0mpute infernet text chat --adapter ./adapter \"How should I price my SaaS?\"\n  c0mpute train lora --base Qwen/Qwen2.5-0.5B-Instruct --dataset data.jsonl --yes\n  c0mpute gameserver start minecraft --hours 4 --ram 4g --accept-eula\n  c0mpute infernet temporal serve --model sha256:<hash> --train\n  c0mpute infernet temporal predict --session s1 --input step.json\n  c0mpute webhook serve --price 0.001\n  c0mpute webhook send https://example.com/hook -d '{\"event\":\"paid\"}' --secret whsec_..."
+    long_about = "c0mpute.com CLI. Submit jobs, run a worker, manage modules.\n\nBuilt-in workloads:\n  transcode  (FFmpeg)\n  tts        (Piper, Kokoro, or Pocket, CPU)\n  stt        (faster-whisper, CPU)\n  workflow-step (JMESPath transforms + guarded HTTP calls, for meshhook)\n  ocr        (Tesseract on the worker, images + PDFs)\n  embed      (fastembed bge-small-en-v1.5, CPU)\n  captcha    (ddddocr image/slider/gap/detect, CPU; audio + math via speech serve)\n  render     (Blender frames, Cycles on CPU or GPU)\n  coinpay    (DID + payments, peer CLI)\n  inference  (chat from your Ollama/llama-server, or a house llama.cpp it installs, p2p)\n  infernet   (temporal + LoRA runtimes, peer CLI)\n\n  c0mpute coinpay reputation did claim\n  c0mpute transcode preset list\n  c0mpute tts setup --engine all\n  c0mpute stt setup\n  c0mpute speech serve\n  c0mpute ocr scan.pdf --lang eng\n  c0mpute embed \"first text\" \"second text\"\n  c0mpute captcha code.png --charset alnum --plain\n  c0mpute render scene.blend --frames 1-120 --out frames --mp4\n  C0MPUTE_JOBS_TOKEN=<secret> c0mpute jobs serve\n  c0mpute worker start --roles tts,stt\n  c0mpute chat --p2p \"hello\"     (peer to peer, no account)\n  c0mpute chat login\n  c0mpute chat \"hello\"\n  c0mpute infernet chat --model huihui_ai/qwen3.5-abliterated:4b \"hello\"\n  c0mpute infernet model list --node <id>\n  c0mpute infernet reservation pricing\n  c0mpute infernet text serve\n  c0mpute infernet text train --job job.json --dataset corpus.jsonl --yes\n  c0mpute infernet text chat --adapter ./adapter \"How should I price my SaaS?\"\n  c0mpute train lora --base Qwen/Qwen2.5-0.5B-Instruct --dataset data.jsonl --yes\n  c0mpute gameserver start minecraft --hours 4 --ram 4g --accept-eula\n  c0mpute infernet temporal serve --model sha256:<hash> --train\n  c0mpute infernet temporal predict --session s1 --input step.json\n  c0mpute webhook serve --price 0.001\n  c0mpute webhook send https://example.com/hook -d '{\"event\":\"paid\"}' --secret whsec_...\n\nDebugging: add --debug (or set C0MPUTE_DEBUG=1) to any command to print, on stderr, [debug] key=value lines:\n  endpoint, model asked for and served, payload size, connect / first-byte / first-token / total times, HTTP\n  status and error bodies, and which node served a chat and why (route, worker or provider, its bids and\n  scores), with c0mpute tracing at debug. Secrets (keys, tokens, Authorization) are redacted.\n  c0mpute chat --debug -m qwen2.5:0.5b \"say hi\""
 )]
 struct Cli {
     /// Override the config file location.
@@ -83,6 +84,13 @@ struct Cli {
     /// Print c0mpute + every installed plugin/peer-CLI version, then exit.
     #[arg(short = 'v', long = "versions", global = true)]
     versions: bool,
+
+    /// Debug a request: print endpoint, models, sizes, timings, HTTP status
+    /// and error bodies, and which node served it and why, as `[debug]
+    /// key=value` lines on stderr, with c0mpute tracing at debug. Secrets
+    /// are redacted. Also `C0MPUTE_DEBUG=1`.
+    #[arg(long, global = true)]
+    debug: bool,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -1955,7 +1963,17 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    // `--debug` / C0MPUTE_DEBUG: decided before parsing, because commands
+    // that take raw arguments (`c0mpute chat --debug ...`) keep it there.
+    let argv: Vec<String> = std::env::args().collect();
+    if debug::env_wants_debug() || debug::argv_wants_debug(&argv) {
+        debug::enable();
+    }
+
     let cli = Cli::parse();
+    if cli.debug {
+        debug::enable();
+    }
 
     // Opportunistic self-update on any command (throttled), so c0mpute stays
     // current even when no worker is running. May re-exec into the new binary.
@@ -2046,7 +2064,18 @@ fn main() -> Result<()> {
         c0mpute_core::instance::claim(&dir)?;
     }
 
-    if matches!(&cli.command, Some(Cmd::Git { .. })) {
+    if debug::enabled() {
+        c0mpute_core::init_tracing_with(debug::TRACING_FILTER)?;
+        debug::line(
+            "c0mpute",
+            &[
+                ("version", env!("CARGO_PKG_VERSION").to_string()),
+                ("argv", argv.iter().skip(1).cloned().collect::<Vec<_>>().join(" ")),
+                ("os", std::env::consts::OS.to_string()),
+                ("arch", std::env::consts::ARCH.to_string()),
+            ],
+        );
+    } else if matches!(&cli.command, Some(Cmd::Git { .. })) {
         c0mpute_core::init_tracing_with("warn")?;
     } else {
         init_tracing()?;
@@ -2249,7 +2278,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Dm { cmd } => run_chat(cmd).await,
         // The old secure-chat forms (`c0mpute chat keygen|send|...`) keep working.
         Cmd::Chat { args } if args.first().is_some_and(|a| SECURE_CHAT_CMDS.contains(&a.as_str())) => {
-            let dm = DmCli::try_parse_from(std::iter::once("c0mpute dm".to_string()).chain(args))
+            let dm = DmCli::try_parse_from(std::iter::once("c0mpute dm".to_string()).chain(args.into_iter().filter(|a| a != "--debug")))
                 .unwrap_or_else(|e| e.exit());
             run_chat(dm.cmd).await
         }
