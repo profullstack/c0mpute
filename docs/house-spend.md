@@ -23,6 +23,10 @@ log line.
 
 ## API (house accounts only)
 
+A house account's key works, and so does the house automation's own key,
+`C0MPUTE_HOUSE_SPEND_KEY`, from the `c0mpute--prod` vault. That key opens this
+endpoint and nothing else.
+
 ```sh
 # cap, last 24h, the house wallet, the recent log
 curl -H "authorization: Bearer $C0MPUTE_API_KEY" https://c0mpute.com/api/v1/house/spend

@@ -22,7 +22,21 @@
 // The cap check and the insert are one SQL statement, so two purchases racing
 // cannot both fit under the cap when only one does.
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Row, Sql } from "../chat/store";
+
+/**
+ * Does `Authorization: Bearer <key>` carry the house automation key? Off (false)
+ * unless the configured key is at least 32 characters; compared in constant time.
+ */
+export function houseSpendKeyMatches(authorization: string | null | undefined, configured: string | null | undefined): boolean {
+  const want = (configured ?? "").trim();
+  if (want.length < 32 || !authorization) return false;
+  const m = /^Bearer\s+(\S+)$/i.exec(authorization.trim());
+  if (!m) return false;
+  const h = (s: string) => createHash("sha256").update(s).digest();
+  return timingSafeEqual(h(m[1]), h(want));
+}
 
 /** The daily ceiling on automated house spend, in USD (Anthony, 2026-11-30: "$5/day"). */
 export const HOUSE_SPEND_CAP_USD = 5;
