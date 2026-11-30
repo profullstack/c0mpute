@@ -1,5 +1,6 @@
 import "server-only";
 import { fetchFromAggregators } from "./aggregators";
+import { parseInfernetJobs24h, withInfernetJobs, type InfernetJobsCompleted } from "./status-jobs";
 
 export interface AuctionCanaryStats {
   auctions: number;
@@ -57,9 +58,28 @@ export interface StatusPayload {
 export async function getStatusPayload(
   opts: { revalidate?: number } = {},
 ): Promise<StatusPayload> {
-  const data = await fetchFromAggregators<Omit<StatusPayload, "source">>("/", opts);
-  if (data) return { ...data, source: "aggregator" };
+  const [data, inf] = await Promise.all([
+    fetchFromAggregators<Omit<StatusPayload, "source">>("/", opts),
+    infernetJobs24h(),
+  ]);
+  if (data) return { ...data, network: withInfernetJobs(data.network, inf), source: "aggregator" };
   return buildStub();
+}
+
+let infCache: { at: number; value: InfernetJobsCompleted | null } | null = null;
+/** Infernet's completed jobs in the last 24h (cached 60 s); null when unreadable. */
+async function infernetJobs24h(): Promise<InfernetJobsCompleted | null> {
+  if (infCache && Date.now() - infCache.at < 60_000) return infCache.value;
+  let value: InfernetJobsCompleted | null = null;
+  try {
+    const base = (process.env.INFERNET_URL ?? "https://infernetprotocol.com").replace(/\/+$/, "");
+    const r = await fetch(`${base}/api/v1/network/earnings`, { signal: AbortSignal.timeout(4_000), cache: "no-store" });
+    value = r.ok ? parseInfernetJobs24h(await r.json()) : null;
+  } catch {
+    value = null;
+  }
+  infCache = { at: Date.now(), value };
+  return value;
 }
 
 export function buildStub(): StatusPayload {
