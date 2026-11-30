@@ -1,5 +1,6 @@
-// Rent-a-shell / rent-a-desktop rentals (DIP 0038) in the site's SQLite Cloud
-// database, against the two-method Sql interface (tests run it on bun:sqlite).
+// Rent-a-shell / rent-a-desktop rentals (DIP 0038) and browser sessions
+// (DIP 0041) in the site's SQLite Cloud database, against the two-method Sql
+// interface (tests run it on bun:sqlite).
 
 import type { Row, Sql } from "../chat/store";
 
@@ -29,7 +30,18 @@ export const RENTALS_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_rentals_status ON rentals(status, host_peer)`,
 ];
 
-export type RentalKind = "shell" | "desktop";
+/**
+ * Columns added after the table shipped (browser sessions, DIP 0041). Each
+ * runs once per process; "duplicate column" means it already ran.
+ * minutes: the session's cap; minutes_paid: charged so far; egress: direct.
+ */
+export const RENTALS_MIGRATIONS = [
+  `ALTER TABLE rentals ADD COLUMN minutes INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE rentals ADD COLUMN minutes_paid INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE rentals ADD COLUMN egress TEXT`,
+];
+
+export type RentalKind = "shell" | "desktop" | "browser";
 /**
  * pending: paid for nothing yet, waiting for a host. starting: handed to a
  * host. running: up and charged. stopping: the renter ended it, the host has
@@ -47,6 +59,11 @@ export type Rental = {
   days: number;
   days_paid: number;
   charged_usd: number;
+  /** Browser sessions: the cap in minutes, and the minutes charged so far. 0 for boxes. */
+  minutes: number;
+  minutes_paid: number;
+  /** Browser sessions: "direct" (Scallion egress is not offered yet). */
+  egress: string | null;
   ssh_key: string | null;
   password: string | null;
   host_peer: string | null;
@@ -70,6 +87,9 @@ const toRental = (r: Row): Rental => ({
   days: Number(r.days),
   days_paid: Number(r.days_paid ?? 0),
   charged_usd: Number(r.charged_usd ?? 0),
+  minutes: Number(r.minutes ?? 0),
+  minutes_paid: Number(r.minutes_paid ?? 0),
+  egress: s(r.egress),
   ssh_key: s(r.ssh_key),
   password: s(r.password),
   host_peer: s(r.host_peer),
@@ -83,13 +103,18 @@ const toRental = (r: Row): Rental => ({
   updated_at: String(r.updated_at),
 });
 
-const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
+const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "egress", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
 
 export function createRentalsStore(sql: Sql) {
   let ready: Promise<void> | null = null;
   const ensure = () =>
     (ready ??= (async () => {
       for (const q of RENTALS_SCHEMA) await sql.run(q);
+      for (const q of RENTALS_MIGRATIONS) {
+        await sql.run(q).catch((e: unknown) => {
+          if (!/duplicate column/i.test(String((e as Error)?.message ?? e))) throw e;
+        });
+      }
     })().catch((e) => {
       ready = null;
       throw e;

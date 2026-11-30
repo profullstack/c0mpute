@@ -8,6 +8,9 @@ export const dynamic = "force-dynamic";
  *
  *   GET  /api/v1/rentals                                  your rentals
  *   POST /api/v1/rentals {kind: "shell", days, ssh_key}   or {kind: "desktop", days}
+ *     or {kind: "browser", minutes, egress?: "direct"}: a remote browser (DIP 0041),
+ *     $0.005/minute in 5-minute blocks up to `minutes`; egress "scallion" is 409
+ *     scallion_unavailable until Scallion can carry client traffic.
  *     201 {rental}: status "pending"; a host starts it within a minute or two,
  *     then it is charged and "running" with `connect` (ssh command or https URL).
  *     402 {error: {code: "no_account" | "insufficient_balance", top_up_url}}

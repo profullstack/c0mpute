@@ -13,6 +13,8 @@
 // when the renter stops early (said on every surface).
 
 import { randomBytes } from "node:crypto";
+import { DEFAULT_HOUSE_FEE_RATE, splitHouseFee } from "../billing/house-fee";
+import { browseLink, controlToken, viewToken } from "./browser";
 import { accessToken, desktopLink } from "./desktop";
 import { ACTIVE, type Rental, type RentalKind, type RentalsStore } from "./store";
 
@@ -26,7 +28,40 @@ const DAY_MS = 86_400_000;
 export const PENDING_TIMEOUT_MS = 30 * 60_000;
 /** A host that took a rental but never reported it running. */
 export const STARTING_TIMEOUT_MS = 15 * 60_000;
-export const KINDS: RentalKind[] = ["shell", "desktop"];
+export const KINDS: RentalKind[] = ["shell", "desktop", "browser"];
+
+// Browser sessions (DIP 0041): priced per minute, charged in blocks as the
+// session runs, each block one idempotent charge (browse:<id>:b<n>). Nothing
+// is charged before the host reports the browser up; the cap the renter sets
+// is the most a session can cost.
+export const BROWSER_PRICE_USD_PER_MINUTE = 0.005;
+export const BROWSER_BLOCK_MINUTES = 5;
+export const BROWSER_MIN_MINUTES = 5;
+export const BROWSER_MAX_MINUTES = 720;
+export const BROWSER_DEFAULT_MINUTES = 30;
+const MINUTE_MS = 60_000;
+/** The next block is charged when less than this is left of the paid time. */
+const BROWSER_LEAD_MS = 2 * MINUTE_MS;
+/** Expiry handed to the host while a session is starting (nothing paid yet). */
+const BROWSER_START_GRACE_MS = 15 * MINUTE_MS;
+export const blockUsd = () => round6(BROWSER_BLOCK_MINUTES * BROWSER_PRICE_USD_PER_MINUTE);
+const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
+/**
+ * Scallion egress for browser sessions. Off: the Scallion network does not
+ * carry client traffic today (no reviewed multi-hop client, carrying is an
+ * unreviewed opt-in, `c0mpute scallion doctor` says not ready), so asking for
+ * it is refused instead of silently going direct.
+ */
+export const SCALLION_EGRESS_READY = false;
+export const SCALLION_UNAVAILABLE =
+  "Scallion egress is not available yet: the Scallion network cannot carry a client's traffic today (the multi-hop client is unreviewed and no exit carries traffic). The session was not started, so nothing went out direct. Start it with egress \"direct\", or wait for Scallion.";
+
+/** A whole number of minutes in range, rounded up to a whole block. */
+export function capMinutes(raw: unknown): number | null {
+  const n = raw === undefined ? BROWSER_DEFAULT_MINUTES : Number(raw);
+  if (!Number.isInteger(n) || n < BROWSER_MIN_MINUTES || n > BROWSER_MAX_MINUTES) return null;
+  return Math.ceil(n / BROWSER_BLOCK_MINUTES) * BROWSER_BLOCK_MINUTES;
+}
 export const USER = "c0";
 
 export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs: string }> = {
@@ -35,6 +70,11 @@ export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs
     title: "Rent-a-desktop",
     blurb: "A full Linux desktop (Debian + Xfce) on your phone or in any browser, reached over the c0mpute network.",
     specs: "2 vCPU, 4 GiB RAM, Debian + Xfce, VNC over the c0mpute network",
+  },
+  browser: {
+    title: "Remote browser",
+    blurb: "A headless TronBrowser on a c0mpute node you watch and drive from any device, share as a live view, or drive from code over CDP.",
+    specs: "1 vCPU, 2 GiB RAM, Chromium (TronBrowser headless), CDP over the c0mpute network",
   },
 };
 
@@ -58,6 +98,8 @@ export type RentalsDeps = {
   charge: Charger;
   /** The buyer's balance in USD, or null when unknown. */
   balance: (subject: string) => Promise<number | null>;
+  /** The house fee rate recorded on browser charges (default 0.05%). */
+  houseFeeRate?: () => number;
   /** Peer ids allowed to host (C0MPUTE_RENT_HOSTS). */
   hosts: () => string[];
   /** Profullstack's own accounts (by CoinPay sub): house boxes, never charged. */
@@ -104,7 +146,17 @@ export function view(r: Rental) {
     r.kind === "desktop" && live && r.host_peer && r.password && r.expires_at
       ? { host: r.host_peer, token: accessToken(r.id, r.password), link: desktopLink({ id: r.id, host: r.host_peer, password: r.password, expiresAt: r.expires_at }) }
       : null;
-  const connect = r.kind === "desktop" ? (desk?.link ?? null) : !h || !live ? null : `ssh -p ${h.port} ${USER}@${h.host}`;
+  const brow =
+    r.kind === "browser" && live && r.host_peer && r.password && r.expires_at
+      ? {
+          host: r.host_peer,
+          token: controlToken(r.id, r.password),
+          view_token: viewToken(r.id, r.password),
+          link: browseLink({ id: r.id, host: r.host_peer, secret: r.password, expiresAt: r.expires_at, mode: "control" }),
+          view_link: browseLink({ id: r.id, host: r.host_peer, secret: r.password, expiresAt: r.expires_at, mode: "view" }),
+        }
+      : null;
+  const connect = r.kind === "browser" ? (brow?.link ?? null) : r.kind === "desktop" ? (desk?.link ?? null) : !h || !live ? null : `ssh -p ${h.port} ${USER}@${h.host}`;
   return {
     id: r.id,
     kind: r.kind,
@@ -122,6 +174,16 @@ export function view(r: Rental) {
     connect,
     ...(r.kind === "desktop" && ACTIVE.includes(r.status) ? { password: r.password } : {}),
     ...(desk ? { desktop: desk } : {}),
+    ...(r.kind === "browser"
+      ? {
+          price_usd_per_minute: BROWSER_PRICE_USD_PER_MINUTE,
+          minutes: r.minutes,
+          minutes_paid: r.minutes_paid,
+          max_cost_usd: round6(r.minutes * BROWSER_PRICE_USD_PER_MINUTE),
+          egress: r.egress ?? "direct",
+          ...(brow ? { browser: brow } : {}),
+        }
+      : {}),
     error: r.error,
   };
 }
@@ -199,6 +261,63 @@ export function createRentalsService(d: RentalsDeps) {
 
   const admin = async (sub: string) => (d.isAdmin ? await d.isAdmin(sub).catch(() => false) : false);
 
+  /**
+   * Charge browser block n (minutes n*5 .. n*5+5). Idempotent per block, so a
+   * retried or repeated poll never charges a block twice.
+   */
+  async function chargeBlock(r: Rental, n: number): Promise<{ ok: true; usd: number } | { ok: false; reason: string }> {
+    const cost = blockUsd();
+    const res = await d.charge(r.coinpay_sub, {
+      idem_key: `browse:${r.id}:b${n}`,
+      kind: "rent.browser",
+      cost_usd: cost,
+      meta: { rental: r.id, block: n, minutes: BROWSER_BLOCK_MINUTES, c0mpute_user: r.user_id, host: r.host_peer, ...splitHouseFee(cost, d.houseFeeRate?.() ?? DEFAULT_HOUSE_FEE_RATE) },
+    });
+    if ("error" in res) return { ok: false, reason: res.error };
+    if (!res.charged) return { ok: false, reason: res.reason };
+    return { ok: true, usd: cost };
+  }
+
+  /** A browser that came up: the first block (all of it for our own accounts). */
+  async function startBrowser(r: Rental, t: Date, address: string | null): Promise<void> {
+    if (await admin(r.coinpay_sub)) {
+      await d.store.update(r.id, { status: "running", started_at: iso(t), minutes_paid: r.minutes, expires_at: iso(t.getTime() + r.minutes * MINUTE_MS), address });
+      return;
+    }
+    const c = await chargeBlock(r, 0);
+    if (!c.ok) {
+      await d.store.update(r.id, { status: "failed", ended_at: iso(t), error: `not charged: ${c.reason}; the browser was stopped` });
+      return;
+    }
+    await d.store.update(r.id, {
+      status: "running",
+      started_at: iso(t),
+      minutes_paid: BROWSER_BLOCK_MINUTES,
+      charged_usd: c.usd,
+      expires_at: iso(t.getTime() + BROWSER_BLOCK_MINUTES * MINUTE_MS),
+      address,
+      error: null,
+    });
+  }
+
+  /** A running browser near the end of its paid time: the next block, or stop it. */
+  async function topUpBrowser(r: Rental, t: Date): Promise<Rental> {
+    const left = Date.parse(r.expires_at ?? "") - t.getTime();
+    if (!(left < BROWSER_LEAD_MS) || r.minutes_paid >= r.minutes || !r.started_at) return r;
+    const c = await chargeBlock(r, Math.floor(r.minutes_paid / BROWSER_BLOCK_MINUTES));
+    if (!c.ok) {
+      return (await d.store.update(r.id, { status: "stopping", error: `stopped after ${r.minutes_paid} minutes: ${c.reason}` }, ["running"])) ?? r;
+    }
+    const paid = r.minutes_paid + BROWSER_BLOCK_MINUTES;
+    return (
+      (await d.store.update(r.id, {
+        minutes_paid: paid,
+        charged_usd: round6(r.charged_usd + c.usd),
+        expires_at: iso(Date.parse(r.started_at) + paid * MINUTE_MS),
+      }, ["running"])) ?? r
+    );
+  }
+
   async function owned(user: Buyer, id: string): Promise<Rental> {
     const r = RENTAL_ID.test(id) ? await d.store.get(id) : null;
     if (!r || r.user_id !== user.id) throw new RentalError(404, "not_found", `no rental ${id} on this account`);
@@ -210,9 +329,19 @@ export function createRentalsService(d: RentalsDeps) {
       const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
       if (!user.coinpay_sub) throw new RentalError(402, "no_account", "rentals are paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
       const kind = b.kind;
-      if (kind !== "shell" && kind !== "desktop") throw new RentalError(400, "bad_request", "kind: shell or desktop");
-      const days = b.days === undefined ? 1 : Number(b.days);
-      if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
+      if (kind !== "shell" && kind !== "desktop" && kind !== "browser") throw new RentalError(400, "bad_request", "kind: shell, desktop or browser");
+      const browser = kind === "browser";
+      let minutes = 0;
+      if (browser) {
+        const m = capMinutes(b.minutes);
+        if (m === null) throw new RentalError(400, "bad_request", `minutes: a whole number from ${BROWSER_MIN_MINUTES} to ${BROWSER_MAX_MINUTES} (your spend cap)`);
+        minutes = m;
+        const egress = b.egress ?? "direct";
+        if (egress === "scallion" && !SCALLION_EGRESS_READY) throw new RentalError(409, "scallion_unavailable", SCALLION_UNAVAILABLE);
+        if (egress !== "direct" && egress !== "scallion") throw new RentalError(400, "bad_request", "egress: direct or scallion");
+      }
+      const days = browser ? 0 : b.days === undefined ? 1 : Number(b.days);
+      if (!browser && (!Number.isInteger(days) || days < 1 || days > MAX_DAYS)) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
       let sshKey: string | null = null;
       if (kind === "shell") {
         if (!validSshKey(b.ssh_key)) throw new RentalError(400, "bad_request", "ssh_key: one OpenSSH public key line (ssh-ed25519 AAAA...)");
@@ -223,7 +352,10 @@ export function createRentalsService(d: RentalsDeps) {
         throw new RentalError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} rentals at once`);
       }
       const bal = (await admin(user.coinpay_sub)) ? null : await d.balance(user.coinpay_sub);
-      if (bal !== null && bal < PRICE_USD_PER_DAY) {
+      if (browser && bal !== null && bal < blockUsd()) {
+        throw new RentalError(402, "insufficient_balance", `a browser session needs at least $${blockUsd()} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
+      }
+      if (!browser && bal !== null && bal < PRICE_USD_PER_DAY) {
         throw new RentalError(402, "insufficient_balance", `a rental needs at least $${PRICE_USD_PER_DAY} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
       }
       const t = iso(now());
@@ -236,8 +368,11 @@ export function createRentalsService(d: RentalsDeps) {
         days,
         days_paid: 0,
         charged_usd: 0,
+        minutes,
+        minutes_paid: 0,
+        egress: browser ? "direct" : null,
         ssh_key: sshKey,
-        password: kind === "desktop" ? randomBytes(12).toString("base64url") : null,
+        password: kind === "desktop" ? randomBytes(12).toString("base64url") : browser ? randomBytes(24).toString("base64url") : null,
         host_peer: null,
         address: null,
         error: null,
@@ -262,6 +397,16 @@ export function createRentalsService(d: RentalsDeps) {
     async extend(user: Buyer, id: string, body: unknown): Promise<RentalView> {
       const r = await owned(user, id);
       if (r.status !== "running") throw new RentalError(409, "not_running", `rental ${id} is ${r.status}; only a running rental can be extended`);
+      if (r.kind === "browser") {
+        // Raise the cap; the extra minutes are charged as they run.
+        const add = Number((body as Record<string, unknown> | null)?.minutes ?? BROWSER_DEFAULT_MINUTES);
+        if (!Number.isInteger(add) || add < 1 || r.minutes + add > BROWSER_MAX_MINUTES) throw new RentalError(400, "bad_request", `minutes: a whole number; a session runs at most ${BROWSER_MAX_MINUTES} minutes`);
+        const cap = Math.ceil((r.minutes + add) / BROWSER_BLOCK_MINUTES) * BROWSER_BLOCK_MINUTES;
+        if (await admin(r.coinpay_sub)) {
+          return view((await d.store.update(r.id, { minutes: cap, minutes_paid: cap, expires_at: iso(Date.parse(r.started_at!) + cap * MINUTE_MS) }))!);
+        }
+        return view((await d.store.update(r.id, { minutes: cap }))!);
+      }
       const days = Number((body as Record<string, unknown> | null)?.days ?? 1);
       if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
       const left = Math.max(0, Date.parse(r.expires_at ?? "") - now().getTime());
@@ -295,6 +440,14 @@ export function createRentalsService(d: RentalsDeps) {
       const reported = new Map(state.rentals.map((x) => [x.id, x]));
       for (let r of await d.store.forHost(peer)) {
         const rep = reported.get(r.id);
+        if (r.kind === "browser" && r.status === "starting" && rep?.status === "running") {
+          await startBrowser(r, t, rep.address ?? null);
+          continue;
+        }
+        if (r.kind === "browser" && r.status === "running" && rep?.status === "running") {
+          r = await topUpBrowser(r, t);
+          if (r.status !== "running") continue;
+        }
         if (r.status === "starting" && rep?.status === "running") {
           // Up: charge now (idempotent per chunk), then start the clock.
           const c = await chargeDays(r, r.days, "start");
@@ -347,7 +500,8 @@ export function createRentalsService(d: RentalsDeps) {
         for (const p of await d.store.withStatus(["pending"])) {
           if (free <= 0) break;
           if (!state.kinds.includes(p.kind)) continue;
-          const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(t.getTime() + p.days * DAY_MS) }, ["pending"]);
+          const until = p.kind === "browser" ? t.getTime() + BROWSER_START_GRACE_MS : t.getTime() + p.days * DAY_MS;
+          const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until) }, ["pending"]);
           if (got?.status === "starting" && got.host_peer === peer) free--;
         }
       }

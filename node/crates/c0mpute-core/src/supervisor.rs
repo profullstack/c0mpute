@@ -905,6 +905,9 @@ impl Supervisor {
             // Rented desktops: browsers reach them through this gateway
             // (WebSocket -> libp2p stream to the rent host).
             app = app.merge(crate::desktop::router(self.libp2p.clone()));
+            // Browser sessions: the c0mpute.com/browse viewer's CDP bridge
+            // (WebSocket -> libp2p stream to the rent host, DIP 0041).
+            app = app.merge(crate::browse::router(self.libp2p.clone()));
             if let Some(h) = &hosting {
                 let mut r = h.router();
                 if let Some(g) = &x402 {

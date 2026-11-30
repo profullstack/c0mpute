@@ -619,6 +619,45 @@ marketer_status { "id": "<id>" }`,
       { href: `${REPO}/dips/0039-rent-marketer.md`, label: "DIP 0039" },
     ],
   },
+  {
+    slug: "browser",
+    label: "c0mpute remote browser",
+    desc: "a TronBrowser you watch, share and script, $0.005/minute",
+    summary:
+      "Distributed browsing: start a headless TronBrowser (Chromium) on a c0mpute node and watch and drive it live from a phone or any browser at c0mpute.com/browse, hand out a watch-only link, or drive it from code over the Chrome DevTools Protocol. $0.005 a minute from your c0mpute balance, billed in 5-minute blocks while it runs, up to the cap you set. Its DevTools port is never on the internet: you reach it over the c0mpute network.",
+    install: INSTALL,
+    example: `c0mpute rent browser --minutes 30`,
+    result:
+      "Once the browser is up you get a c0mpute.com/browse link that drives it (tabs, address bar, back and forward, touch and keyboard) and a watch-only link to share. A watch-only link cannot click, type or navigate: the node itself refuses everything but the screencast. Nothing is charged if it never starts.",
+    useCases: [
+      {
+        title: "Drive it from Puppeteer or Playwright",
+        text: "cdp serves the remote browser as a local Chrome DevTools endpoint, end to end over the c0mpute network with no gateway in the path. Any CDP client connects to it as if Chromium ran on your machine.",
+        example: `c0mpute rent cdp <id>        # http://127.0.0.1:9222
+# puppeteer.connect({ browserURL: "http://127.0.0.1:9222" })
+# chromium.connectOverCDP("http://127.0.0.1:9222")`,
+      },
+      {
+        title: "Let an AI agent browse, and watch it work",
+        text: "The c0mpute MCP server starts a browser from your balance after the agent tells you the price, then navigates, clicks, types, reads and screenshots it. Open the live link on your phone to watch the agent, or take over.",
+        example: `# MCP at https://c0mpute.com/api/mcp
+start_browser { "minutes": 30, "confirm_charge": true }
+browser_navigate { "id": "<id>", "url": "https://example.com" }
+browser_screenshot { "id": "<id>" }`,
+      },
+      {
+        title: "Share a live view",
+        text: "Send the watch-only link to a teammate or a customer: they see the session as it happens on any device, and cannot touch it. Stop the session and every link ends with it.",
+        example: `c0mpute rent show <id>       # drive link + watch-only link
+c0mpute rent stop <id>       # pay only for the blocks used`,
+      },
+    ],
+    links: [
+      { href: "/rent/browser", label: "start a remote browser" },
+      { href: "/browse", label: "open the viewer" },
+      { href: `${REPO}/dips/0041-distributed-browsing.md`, label: "DIP 0041" },
+    ],
+  },
 ];
 
 export const solutionBySlug = (slug: string) => SOLUTIONS.find((s) => s.slug === slug);

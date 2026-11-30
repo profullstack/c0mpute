@@ -2982,6 +2982,10 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             if rent_host && let Err(e) = c0mpute_core::desktop::serve_sessions(sup.libp2p.clone()) {
                 eprintln!("rent: cannot accept desktop sessions: {e:#}");
             }
+            // Browser sessions (DIP 0041): CDP over the c0mpute network.
+            if rent_host && let Err(e) = c0mpute_core::browse::serve_sessions(sup.libp2p.clone()) {
+                eprintln!("rent: cannot accept browser sessions: {e:#}");
+            }
             sup.run().await
         }
     }

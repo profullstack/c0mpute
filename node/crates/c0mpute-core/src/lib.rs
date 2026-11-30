@@ -38,6 +38,7 @@ pub mod dispatch;
 pub mod fleet_pause;
 pub mod fleet_settings;
 pub mod embed;
+pub mod browse;
 pub mod desktop;
 pub mod gameserver;
 pub mod rent;

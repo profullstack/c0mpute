@@ -190,4 +190,5 @@ export const BUILT_WITH = [
   "c0mpute cloud desktop",
   "c0mpute exec",
   "c0mpute marketer",
+  "c0mpute remote browser",
 ] as const;

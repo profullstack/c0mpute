@@ -70,7 +70,7 @@ pub fn spawn(cfg: c0mpute_core::Config) {
         let mut ready = rent::prepare(&cfg).await;
         set_last(&ready);
         if ready.ready() {
-            info!(host = ?ready.host, kinds = ?ready.kinds, "rent: hosting shells and desktops for c0mpute.com");
+            info!(host = ?ready.host, kinds = ?ready.kinds, "rent: hosting shells, desktops and browser sessions for c0mpute.com");
         } else {
             warn!(reason = ?ready.reason, "rent: not hosting yet");
         }
@@ -127,13 +127,16 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
 /// the password c0mpute.com sent in this poll (the access token derives from
 /// it). Called after every poll, so a stopped desktop stops admitting at once.
 fn admit_desktops(state: &rent::State, desired: &[Desired]) {
-    c0mpute_core::desktop::admit().set(desktop_admits(state, desired));
+    c0mpute_core::desktop::admit().set(admits(state, desired, rent::Kind::Desktop));
+    // Browser sessions (DIP 0041) admit the same way: the secret c0mpute.com
+    // sent in this poll derives the control and view tokens.
+    c0mpute_core::browse::admit().set(admits(state, desired, rent::Kind::Browser));
 }
 
-pub fn desktop_admits(state: &rent::State, desired: &[Desired]) -> Vec<(String, u16, String, u64)> {
+pub fn admits(state: &rent::State, desired: &[Desired], kind: rent::Kind) -> Vec<(String, u16, String, u64)> {
     state
         .values()
-        .filter(|l| l.kind == rent::Kind::Desktop && l.status == "running")
+        .filter(|l| l.kind == kind && l.status == "running")
         .filter_map(|l| {
             let pw = desired.iter().find(|d| d.id == l.id && d.action == "run")?.password.clone()?;
             Some((l.id.clone(), l.port, pw, l.expires))
