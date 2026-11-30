@@ -50,10 +50,22 @@ pub const MAX_MAX_USD: f64 = 5.0;
 /// The images an exec job may name, digest-pinned multi-arch indexes (both
 /// sides know this list; DIP 0040).
 pub const IMAGES: [(&str, &str); 4] = [
-    ("alpine", "alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"),
-    ("python", "python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89"),
-    ("node", "node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a"),
-    ("debian", "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"),
+    (
+        "alpine",
+        "alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc",
+    ),
+    (
+        "python",
+        "python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89",
+    ),
+    (
+        "node",
+        "node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a",
+    ),
+    (
+        "debian",
+        "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    ),
 ];
 
 /// The default image (`alpine`), also what `c0mpute run` uses without `--image`.
@@ -65,7 +77,10 @@ pub const DEFAULT_IMAGE: &str = IMAGES[0].1;
 pub fn resolve_image(name: &str) -> Option<(&'static str, &'static str)> {
     let n = name.trim();
     IMAGES.iter().copied().find(|(short, full)| {
-        n == *short || n == *full || n.split_once("@sha256:").is_some_and(|(_, d)| full.ends_with(&format!("@sha256:{d}")) && d.len() == 64)
+        n == *short
+            || n == *full
+            || n.split_once("@sha256:")
+                .is_some_and(|(_, d)| full.ends_with(&format!("@sha256:{d}")) && d.len() == 64)
     })
 }
 
@@ -81,7 +96,10 @@ pub struct ExecConfig {
 
 impl Default for ExecConfig {
     fn default() -> Self {
-        Self { site: None, max_jobs: 2 }
+        Self {
+            site: None,
+            max_jobs: 2,
+        }
     }
 }
 
@@ -133,19 +151,31 @@ pub struct ExecResult {
 impl ExecResult {
     /// Nothing ran (not billable).
     pub fn refused(id: &str, error: impl Into<String>) -> Self {
-        Self { id: id.to_string(), error: Some(error.into()), ..Default::default() }
+        Self {
+            id: id.to_string(),
+            error: Some(error.into()),
+            ..Default::default()
+        }
     }
 }
 
 /// `exec_[A-Za-z0-9_-]{6,40}`.
 pub fn valid_id(id: &str) -> bool {
-    id.strip_prefix("exec_").is_some_and(|rest| (6..=40).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    id.strip_prefix("exec_").is_some_and(|rest| {
+        (6..=40).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`, at most 256 bytes.
 pub fn valid_env_key(k: &str) -> bool {
     let mut b = k.bytes();
-    k.len() <= MAX_ENV_KEY_BYTES && b.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_') && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    k.len() <= MAX_ENV_KEY_BYTES
+        && b.next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 /// Check a job against DIP 0040's limits. Ok: the image ref to run.
@@ -163,7 +193,10 @@ pub fn validate(job: &Job) -> Result<&'static str, String> {
         return Err("command contains a NUL byte".into());
     }
     if job.stdin.len() > MAX_STDIN_BYTES {
-        return Err(format!("stdin is over {} MiB", MAX_STDIN_BYTES / (1024 * 1024)));
+        return Err(format!(
+            "stdin is over {} MiB",
+            MAX_STDIN_BYTES / (1024 * 1024)
+        ));
     }
     if job.env.len() > MAX_ENV {
         return Err(format!("at most {MAX_ENV} environment variables"));
@@ -173,17 +206,31 @@ pub fn validate(job: &Job) -> Result<&'static str, String> {
             return Err(format!("bad environment variable name {k:?}"));
         }
         if v.len() > MAX_ENV_VALUE_BYTES {
-            return Err(format!("environment variable {k} is over {} KiB", MAX_ENV_VALUE_BYTES / 1024));
+            return Err(format!(
+                "environment variable {k} is over {} KiB",
+                MAX_ENV_VALUE_BYTES / 1024
+            ));
         }
         if v.contains('\0') {
             return Err(format!("environment variable {k} contains a NUL byte"));
         }
     }
     if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&job.timeout_secs) {
-        return Err(format!("timeout must be {MIN_TIMEOUT_SECS}-{MAX_TIMEOUT_SECS} s"));
+        return Err(format!(
+            "timeout must be {MIN_TIMEOUT_SECS}-{MAX_TIMEOUT_SECS} s"
+        ));
     }
     // c0mpute.com sends the full pinned ref; nothing else runs here.
-    IMAGES.iter().map(|(_, full)| *full).find(|full| *full == job.image).ok_or_else(|| format!("image {:?} is not offered (alpine, python, node, debian)", job.image))
+    IMAGES
+        .iter()
+        .map(|(_, full)| *full)
+        .find(|full| *full == job.image)
+        .ok_or_else(|| {
+            format!(
+                "image {:?} is not offered (alpine, python, node, debian)",
+                job.image
+            )
+        })
 }
 
 pub fn container_name(id: &str) -> String {
@@ -194,9 +241,17 @@ pub fn container_name(id: &str) -> String {
 /// is its own argument; the command is the one argument after `sh -c`.
 /// `network_name`: the guarded bridge for a network job, None for `--network none`.
 pub fn create_argv(job: &Job, network_name: Option<&str>) -> Vec<String> {
-    let image = IMAGES.iter().map(|(_, f)| *f).find(|f| *f == job.image).unwrap_or(DEFAULT_IMAGE);
+    let image = IMAGES
+        .iter()
+        .map(|(_, f)| *f)
+        .find(|f| *f == job.image)
+        .unwrap_or(DEFAULT_IMAGE);
     let mut a: Vec<String> = vec!["create".into(), "--name".into(), container_name(&job.id)];
-    let net = if job.network { network_name.unwrap_or("none") } else { "none" };
+    let net = if job.network {
+        network_name.unwrap_or("none")
+    } else {
+        "none"
+    };
     for (flag, v) in [
         ("--network", net.to_string()),
         ("--cap-drop", "ALL".into()),
@@ -255,12 +310,28 @@ pub async fn read_capped<R: AsyncRead + Unpin>(mut r: R, cap: usize) -> (Vec<u8>
 }
 
 async fn docker(args: &[String], timeout: Duration) -> Result<String, String> {
-    let out = tokio::time::timeout(timeout, crate::container::command().args(args).stdin(Stdio::null()).kill_on_drop(true).output())
-        .await
-        .map_err(|_| format!("docker {} timed out", args.first().map(String::as_str).unwrap_or("")))?
-        .map_err(|e| format!("run docker: {e}"))?;
+    let out = tokio::time::timeout(
+        timeout,
+        crate::container::command()
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "docker {} timed out",
+            args.first().map(String::as_str).unwrap_or("")
+        )
+    })?
+    .map_err(|e| format!("run docker: {e}"))?;
     if !out.status.success() {
-        return Err(format!("docker {}: {}", args.first().map(String::as_str).unwrap_or(""), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "docker {}: {}",
+            args.first().map(String::as_str).unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -276,12 +347,27 @@ async fn remove(name: &str) {
 /// The container's state after it stopped: exit code, OOM-killed, whether it
 /// ever started, and the daemon's error.
 async fn inspect(name: &str) -> Option<(i64, bool, bool, String)> {
-    let s = docker(&sv(&["inspect", "-f", "{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.StartedAt}}|{{.State.Error}}", name]), Duration::from_secs(30)).await.ok()?;
+    let s = docker(
+        &sv(&[
+            "inspect",
+            "-f",
+            "{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.State.StartedAt}}|{{.State.Error}}",
+            name,
+        ]),
+        Duration::from_secs(30),
+    )
+    .await
+    .ok()?;
     let mut p = s.splitn(4, '|');
     let code = p.next()?.trim().parse().ok()?;
     let oom = p.next()? == "true";
     let started = !p.next()?.starts_with("0001-01-01");
-    Some((code, oom, started, p.next().unwrap_or("").trim().to_string()))
+    Some((
+        code,
+        oom,
+        started,
+        p.next().unwrap_or("").trim().to_string(),
+    ))
 }
 
 /// Run one job. `network_ok`: this host's egress guard is in, so a job may
@@ -317,7 +403,9 @@ async fn attach(job: &Job, name: &str) -> ExecResult {
         .spawn()
     {
         Ok(c) => c,
-        Err(e) => return ExecResult::refused(&job.id, format!("could not start the container: {e}")),
+        Err(e) => {
+            return ExecResult::refused(&job.id, format!("could not start the container: {e}"));
+        }
     };
     let stdin = child.stdin.take();
     let input = job.stdin.clone().into_bytes();
@@ -328,22 +416,34 @@ async fn attach(job: &Job, name: &str) -> ExecResult {
             let _ = w.shutdown().await;
         }
     });
-    let out = child.stdout.take().map(|o| tokio::spawn(read_capped(o, STDOUT_CAP)));
-    let err = child.stderr.take().map(|e| tokio::spawn(read_capped(e, STDERR_CAP)));
-    let timed_out = match tokio::time::timeout(Duration::from_secs(job.timeout_secs), child.wait()).await {
-        Ok(_) => false,
-        Err(_) => {
-            // The deadline: kill and remove the container, then the attach ends.
-            remove(name).await;
-            if tokio::time::timeout(Duration::from_secs(30), child.wait()).await.is_err() {
-                let _ = child.kill().await;
+    let out = child
+        .stdout
+        .take()
+        .map(|o| tokio::spawn(read_capped(o, STDOUT_CAP)));
+    let err = child
+        .stderr
+        .take()
+        .map(|e| tokio::spawn(read_capped(e, STDERR_CAP)));
+    let timed_out =
+        match tokio::time::timeout(Duration::from_secs(job.timeout_secs), child.wait()).await {
+            Ok(_) => false,
+            Err(_) => {
+                // The deadline: kill and remove the container, then the attach ends.
+                remove(name).await;
+                if tokio::time::timeout(Duration::from_secs(30), child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = child.kill().await;
+                }
+                true
             }
-            true
-        }
-    };
+        };
     let duration_ms = t0.elapsed().as_millis() as u64;
     async fn collect(h: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>) -> (String, bool) {
-        let Some(h) = h else { return (String::new(), false) };
+        let Some(h) = h else {
+            return (String::new(), false);
+        };
         match tokio::time::timeout(Duration::from_secs(10), h).await {
             Ok(Ok((b, t))) => (String::from_utf8_lossy(&b).into_owned(), t),
             _ => (String::new(), false),
@@ -351,7 +451,15 @@ async fn attach(job: &Job, name: &str) -> ExecResult {
     }
     let (stdout, stdout_truncated) = collect(out).await;
     let (stderr, stderr_truncated) = collect(err).await;
-    let mut r = ExecResult { id: job.id.clone(), stdout, stderr, stdout_truncated, stderr_truncated, duration_ms, ..Default::default() };
+    let mut r = ExecResult {
+        id: job.id.clone(),
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        duration_ms,
+        ..Default::default()
+    };
     if timed_out {
         r.started = true;
         r.timed_out = true;
@@ -366,10 +474,28 @@ async fn attach(job: &Job, name: &str) -> ExecResult {
         }
         Some((_, _, false, daemon_err)) => {
             // Never started: nothing ran, not billable. The CLI's stderr has the daemon's words.
-            let why = if daemon_err.is_empty() { r.stderr.trim().to_string() } else { daemon_err };
-            return ExecResult { duration_ms, ..ExecResult::refused(&job.id, format!("the container did not start: {}", why.chars().take(2000).collect::<String>())) };
+            let why = if daemon_err.is_empty() {
+                r.stderr.trim().to_string()
+            } else {
+                daemon_err
+            };
+            return ExecResult {
+                duration_ms,
+                ..ExecResult::refused(
+                    &job.id,
+                    format!(
+                        "the container did not start: {}",
+                        why.chars().take(2000).collect::<String>()
+                    ),
+                )
+            };
         }
-        None => return ExecResult { duration_ms, ..ExecResult::refused(&job.id, "the container's state could not be read") },
+        None => {
+            return ExecResult {
+                duration_ms,
+                ..ExecResult::refused(&job.id, "the container's state could not be read")
+            };
+        }
     }
     r
 }
@@ -394,15 +520,32 @@ impl Readiness {
 /// Docker, the egress guard (for network jobs) and the pinned images (pulled
 /// when missing).
 pub async fn prepare() -> Readiness {
-    let mut r = Readiness { docker: docker(&sv(&["info", "--format", "{{.ServerVersion}}"]), Duration::from_secs(20)).await.is_ok(), ..Default::default() };
+    let mut r = Readiness {
+        docker: docker(
+            &sv(&["info", "--format", "{{.ServerVersion}}"]),
+            Duration::from_secs(20),
+        )
+        .await
+        .is_ok(),
+        ..Default::default()
+    };
     if !r.docker {
         r.reason = Some("docker is not reachable".into());
         return r;
     }
     r.network = crate::apps::runtime::ensure_guarded_network().await;
     for (short, full) in IMAGES {
-        let have = docker(&sv(&["image", "inspect", "--format", "{{.Id}}", full]), Duration::from_secs(20)).await.is_ok();
-        if have || docker(&sv(&["pull", "-q", full]), Duration::from_secs(1800)).await.is_ok() {
+        let have = docker(
+            &sv(&["image", "inspect", "--format", "{{.Id}}", full]),
+            Duration::from_secs(20),
+        )
+        .await
+        .is_ok();
+        if have
+            || docker(&sv(&["pull", "-q", full]), Duration::from_secs(1800))
+                .await
+                .is_ok()
+        {
             r.images.push(short.to_string());
         }
     }
@@ -415,7 +558,12 @@ pub async fn prepare() -> Readiness {
 /// Remove exec containers a previous run of this node left behind (call once,
 /// before any job runs).
 pub async fn sweep_stale() {
-    if let Ok(ids) = docker(&sv(&["ps", "-aq", "--filter", &format!("label={LABEL}=1")]), Duration::from_secs(30)).await {
+    if let Ok(ids) = docker(
+        &sv(&["ps", "-aq", "--filter", &format!("label={LABEL}=1")]),
+        Duration::from_secs(30),
+    )
+    .await
+    {
         for id in ids.lines().filter(|l| !l.trim().is_empty()) {
             remove(id.trim()).await;
         }
@@ -425,7 +573,11 @@ pub async fn sweep_stale() {
 /// The timeout a call actually gets: never more than the cap pays for.
 pub fn effective_timeout(timeout_secs: u64, max_usd: f64) -> u64 {
     let paid = ((max_usd - PRICE_PER_EXEC_USD) / PRICE_PER_SECOND_USD + 1e-9).floor();
-    let paid = if paid.is_finite() && paid > 0.0 { paid as u64 } else { 0 };
+    let paid = if paid.is_finite() && paid > 0.0 {
+        paid as u64
+    } else {
+        0
+    };
     timeout_secs.min(MAX_TIMEOUT_SECS).min(paid)
 }
 
@@ -440,7 +592,17 @@ mod tests {
     use super::*;
 
     fn job() -> Job {
-        Job { id: "exec_abc123".into(), cmd: "echo hi; uname -sm".into(), image: IMAGES[0].1.into(), stdin: String::new(), env: BTreeMap::new(), timeout_secs: 60, cpus: Some(1.0), memory_mb: Some(512), network: false }
+        Job {
+            id: "exec_abc123".into(),
+            cmd: "echo hi; uname -sm".into(),
+            image: IMAGES[0].1.into(),
+            stdin: String::new(),
+            env: BTreeMap::new(),
+            timeout_secs: 60,
+            cpus: Some(1.0),
+            memory_mb: Some(512),
+            network: false,
+        }
     }
 
     #[test]
@@ -452,7 +614,12 @@ mod tests {
             assert!(crate::container_run::valid_pinned_image(full), "{full}");
             assert_eq!(resolve_image(short).unwrap().1, full);
             assert_eq!(resolve_image(full).unwrap().1, full);
-            assert_eq!(resolve_image(&format!("{short}@sha256:{digest}")).unwrap().1, full);
+            assert_eq!(
+                resolve_image(&format!("{short}@sha256:{digest}"))
+                    .unwrap()
+                    .1,
+                full
+            );
         }
         assert_eq!(DEFAULT_IMAGE, IMAGES[0].1);
         assert!(resolve_image("ubuntu").is_none());
@@ -482,28 +649,43 @@ mod tests {
         assert!(bad(&|j| j.cmd = " ".into()).contains("empty"));
         assert!(bad(&|j| j.cmd = "x".repeat(MAX_CMD_BYTES + 1)).contains("KiB"));
         assert!(bad(&|j| j.stdin = "x".repeat(MAX_STDIN_BYTES + 1)).contains("stdin"));
-        assert!(bad(&|j| j.env = (0..33).map(|i| (format!("K{i}"), "v".into())).collect()).contains("32"));
-        assert!(bad(&|j| {
-            j.env.insert("1BAD".into(), "v".into());
-        })
-        .contains("name"));
-        assert!(bad(&|j| {
-            j.env.insert("A-B".into(), "v".into());
-        })
-        .contains("name"));
-        assert!(bad(&|j| {
-            j.env.insert("OK".into(), "v".repeat(MAX_ENV_VALUE_BYTES + 1));
-        })
-        .contains("KiB"));
+        assert!(
+            bad(&|j| j.env = (0..33).map(|i| (format!("K{i}"), "v".into())).collect())
+                .contains("32")
+        );
+        assert!(
+            bad(&|j| {
+                j.env.insert("1BAD".into(), "v".into());
+            })
+            .contains("name")
+        );
+        assert!(
+            bad(&|j| {
+                j.env.insert("A-B".into(), "v".into());
+            })
+            .contains("name")
+        );
+        assert!(
+            bad(&|j| {
+                j.env
+                    .insert("OK".into(), "v".repeat(MAX_ENV_VALUE_BYTES + 1));
+            })
+            .contains("KiB")
+        );
         assert!(bad(&|j| j.timeout_secs = 0).contains("timeout"));
         assert!(bad(&|j| j.timeout_secs = 601).contains("timeout"));
         assert!(bad(&|j| j.image = "ubuntu".into()).contains("not offered"));
-        assert!(bad(&|j| j.image = "alpine".into()).contains("not offered"), "only the full pinned ref");
+        assert!(
+            bad(&|j| j.image = "alpine".into()).contains("not offered"),
+            "only the full pinned ref"
+        );
         assert!(bad(&|j| j.id = "nope".into()).contains("id"));
         let mut j = job();
         j.cmd = "x".repeat(MAX_CMD_BYTES);
         j.stdin = "x".repeat(MAX_STDIN_BYTES);
-        j.env = (0..32).map(|i| (format!("_K{i}"), "v".repeat(MAX_ENV_VALUE_BYTES))).collect();
+        j.env = (0..32)
+            .map(|i| (format!("_K{i}"), "v".repeat(MAX_ENV_VALUE_BYTES)))
+            .collect();
         j.timeout_secs = 600;
         assert!(validate(&j).is_ok());
     }
@@ -516,9 +698,20 @@ mod tests {
         let a = create_argv(&j, Some("c0mpute-apps"));
         // The command is exactly one element, right after sh -c, last.
         let n = a.len();
-        assert_eq!(&a[n - 4..], &[IMAGES[0].1.to_string(), "sh".into(), "-c".into(), j.cmd.clone()]);
+        assert_eq!(
+            &a[n - 4..],
+            &[
+                IMAGES[0].1.to_string(),
+                "sh".into(),
+                "-c".into(),
+                j.cmd.clone()
+            ]
+        );
         assert_eq!(a.iter().filter(|x| **x == j.cmd).count(), 1);
-        let has = |pair: &[&str]| a.windows(pair.len()).any(|w| w.iter().zip(pair).all(|(x, y)| x == y));
+        let has = |pair: &[&str]| {
+            a.windows(pair.len())
+                .any(|w| w.iter().zip(pair).all(|(x, y)| x == y))
+        };
         assert_eq!(a[0], "create");
         assert!(has(&["--name", "c0exec-exec_abc123"]));
         assert!(has(&["--network", "none"]), "network off unless asked");
@@ -537,12 +730,24 @@ mod tests {
         assert!(has(&["--label", "c0mpute.exec=1"]));
         assert!(has(&["--entrypoint", ""]));
         assert!(a.contains(&"--env=FOO=bar baz;x".to_string()));
-        for forbidden in ["-v", "--volume", "--mount", "-p", "--publish", "--privileged", "--cap-add", "-t"] {
+        for forbidden in [
+            "-v",
+            "--volume",
+            "--mount",
+            "-p",
+            "--publish",
+            "--privileged",
+            "--cap-add",
+            "-t",
+        ] {
             assert!(!a[..n - 4].contains(&forbidden.to_string()), "{forbidden}");
         }
         j.network = true;
         let a = create_argv(&j, Some("c0mpute-apps"));
-        assert!(a.windows(2).any(|w| w[0] == "--network" && w[1] == "c0mpute-apps"));
+        assert!(
+            a.windows(2)
+                .any(|w| w[0] == "--network" && w[1] == "c0mpute-apps")
+        );
         // A network job without a guarded network still gets none.
         let a = create_argv(&j, None);
         assert!(a.windows(2).any(|w| w[0] == "--network" && w[1] == "none"));
@@ -567,10 +772,25 @@ mod tests {
     fn serde_matches_the_dip() {
         let j: Job = serde_json::from_value(serde_json::json!({"id":"exec_abcdef","cmd":"uname -sm","image":IMAGES[0].1,"stdin":"","env":{},"timeout_secs":60,"cpus":1,"memory_mb":512,"network":false})).unwrap();
         assert_eq!(j.cmd, "uname -sm");
-        let j: Job = serde_json::from_value(serde_json::json!({"id":"exec_abcdef","cmd":"x","image":IMAGES[0].1})).unwrap();
+        let j: Job = serde_json::from_value(
+            serde_json::json!({"id":"exec_abcdef","cmd":"x","image":IMAGES[0].1}),
+        )
+        .unwrap();
         assert_eq!(j.timeout_secs, 60);
         let v = serde_json::to_value(ExecResult::refused("exec_abcdef", "nope")).unwrap();
-        for k in ["id", "started", "exit_code", "stdout", "stderr", "stdout_truncated", "stderr_truncated", "duration_ms", "timed_out", "oom_killed", "error"] {
+        for k in [
+            "id",
+            "started",
+            "exit_code",
+            "stdout",
+            "stderr",
+            "stdout_truncated",
+            "stderr_truncated",
+            "duration_ms",
+            "timed_out",
+            "oom_killed",
+            "error",
+        ] {
             assert!(v.get(k).is_some(), "{k}");
         }
         assert_eq!(v["started"], false);
@@ -623,12 +843,23 @@ mod tests {
         j.cmd = "head -c 3000000 /dev/zero | tr '\\0' x; ping -c1 -W1 1.1.1.1 >&2; touch /etc/x 2>&1 >&2; echo $HOME >&2".into();
         j.timeout_secs = 30;
         let r = run(&j, false).await;
-        println!("stdout {} bytes truncated={} stderr={:?} exit={:?}", r.stdout.len(), r.stdout_truncated, r.stderr, r.exit_code);
+        println!(
+            "stdout {} bytes truncated={} stderr={:?} exit={:?}",
+            r.stdout.len(),
+            r.stdout_truncated,
+            r.stderr,
+            r.exit_code
+        );
         assert_eq!(r.stdout.len(), STDOUT_CAP);
         assert!(r.stdout_truncated);
         assert!(r.stderr.contains("/work"));
 
-        let left = docker(&sv(&["ps", "-aq", "--filter", &format!("label={LABEL}=1")]), Duration::from_secs(30)).await.unwrap();
+        let left = docker(
+            &sv(&["ps", "-aq", "--filter", &format!("label={LABEL}=1")]),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
         assert!(left.is_empty(), "containers left: {left}");
     }
 }

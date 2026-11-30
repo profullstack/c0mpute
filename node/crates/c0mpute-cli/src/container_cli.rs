@@ -417,13 +417,20 @@ pub async fn run_run(args: RunArgs, config_path: &Path) -> Result<()> {
     if !args.outputs.is_empty() {
         std::fs::create_dir_all(&args.dest)?;
     }
-    for (path, file) in outcome.outputs.iter().filter(|(p, _)| !(args.stdout && p == STDOUT_FILE)) {
+    for (path, file) in outcome
+        .outputs
+        .iter()
+        .filter(|(p, _)| !(args.stdout && p == STDOUT_FILE))
+    {
         match unpack_output(file, &args.dest, path) {
             Ok(()) => {
                 eprintln!("output {path} -> {}", args.dest.display());
                 let _ = std::fs::remove_file(file);
             }
-            Err(e) => eprintln!("could not unpack output {path}: {e:#}; kept {}", file.display()),
+            Err(e) => eprintln!(
+                "could not unpack output {path}: {e:#}; kept {}",
+                file.display()
+            ),
         }
     }
     if let Some(missing) = outcome.result["outputs"].as_array() {
@@ -837,16 +844,25 @@ fn sh_quote(s: &str) -> String {
 /// `--stdout`: run the original argv (quoted, never re-split) with its stdout
 /// sent to the capture file, keeping its exit code.
 fn stdout_cmd(cmd: &[String], workdir: &str) -> Vec<String> {
-    let argv = cmd.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
+    let argv = cmd
+        .iter()
+        .map(|a| sh_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
     let file = format!("{}/{STDOUT_FILE}", workdir.trim_end_matches('/'));
-    vec!["sh".into(), "-c".into(), format!("exec {argv} >{}", sh_quote(&file))]
+    vec![
+        "sh".into(),
+        "-c".into(),
+        format!("exec {argv} >{}", sh_quote(&file)),
+    ]
 }
 
 /// The captured stdout out of its output archive (checked like any output).
 fn read_stdout_output(file: &Path) -> Result<Vec<u8>> {
     let dir = scratch()?.join(format!("stdout-{}", unique()));
     std::fs::create_dir_all(&dir)?;
-    let r = unpack_output(file, &dir, STDOUT_FILE).and_then(|()| std::fs::read(dir.join(STDOUT_FILE)).context("read the captured stdout"));
+    let r = unpack_output(file, &dir, STDOUT_FILE)
+        .and_then(|()| std::fs::read(dir.join(STDOUT_FILE)).context("read the captured stdout"));
     let _ = std::fs::remove_dir_all(&dir);
     r
 }
@@ -908,17 +924,26 @@ mod output_unpack_tests {
 
     #[test]
     fn stdout_capture_quotes_the_argv() {
-        let argv: Vec<String> = ["printf", "%s\\n", "it's $HOME; rm -rf /"].iter().map(|s| s.to_string()).collect();
+        let argv: Vec<String> = ["printf", "%s\\n", "it's $HOME; rm -rf /"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let c = stdout_cmd(&argv, "/work/");
         assert_eq!(c[..2], ["sh".to_string(), "-c".to_string()]);
-        assert_eq!(c[2], "exec 'printf' '%s\\n' 'it'\\''s $HOME; rm -rf /' >'/work/.c0mpute-stdout'");
+        assert_eq!(
+            c[2],
+            "exec 'printf' '%s\\n' 'it'\\''s $HOME; rm -rf /' >'/work/.c0mpute-stdout'"
+        );
         // The shell gives back the exact words.
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(c[2].replace(" >'/work/.c0mpute-stdout'", ""))
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "it's $HOME; rm -rf /\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "it's $HOME; rm -rf /\n"
+        );
     }
 
     #[test]
@@ -930,7 +955,14 @@ mod output_unpack_tests {
         assert_eq!(output_root("."), None);
         assert!(member_allowed("dist/", Some("dist")));
         assert!(member_allowed("./dist/app.js", Some("dist")));
-        for bad in [".git/hooks/pre-commit", "Makefile", "/etc/cron.d/x", "dist/../../x", "../dist/x", "distx/a"] {
+        for bad in [
+            ".git/hooks/pre-commit",
+            "Makefile",
+            "/etc/cron.d/x",
+            "dist/../../x",
+            "../dist/x",
+            "distx/a",
+        ] {
             assert!(!member_allowed(bad, Some("dist")), "{bad}");
         }
         // Asked for a directory's contents: anything relative, nothing that escapes.

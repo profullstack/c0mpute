@@ -41,7 +41,9 @@ static LAST: OnceLock<Mutex<Option<Readiness>>> = OnceLock::new();
 
 /// The last readiness probe (for `c0mpute status`).
 pub fn last_readiness() -> Option<Readiness> {
-    LAST.get().and_then(|m| m.lock().ok()).and_then(|g| g.clone())
+    LAST.get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
 }
 
 fn set_last(r: &Readiness) {
@@ -51,7 +53,10 @@ fn set_last(r: &Readiness) {
 }
 
 fn now_s() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// The site that sells exec: `[exec] site`, else the linked account's site,
@@ -77,7 +82,9 @@ pub struct Shared {
 
 impl Shared {
     fn known(&self, id: &str) -> bool {
-        self.active.contains(id) || self.results.iter().any(|r| r.id == id) || self.recent.iter().any(|r| r == id)
+        self.active.contains(id)
+            || self.results.iter().any(|r| r.id == id)
+            || self.recent.iter().any(|r| r == id)
     }
 
     /// Drop acked results and remember their ids.
@@ -96,7 +103,11 @@ impl Shared {
 
 /// The JSON state a poll reports (DIP 0040), at most [`MAX_RESULTS_PER_POLL`] results.
 pub fn poll_state(r: &Readiness, max_jobs: usize, sh: &Shared) -> Value {
-    let free = if r.ready() { max_jobs.saturating_sub(sh.active.len()) } else { 0 };
+    let free = if r.ready() {
+        max_jobs.saturating_sub(sh.active.len())
+    } else {
+        0
+    };
     json!({
         "v": 1,
         "ready": r.ready(),
@@ -129,13 +140,27 @@ impl Agent {
         polls.spawn(async move {
             let ts = now_s();
             let msg = poll_message_with_state(&site, &peer_id, ts, &st);
-            signed_post_timeout(&site, PATH, json!({"peer_id": peer_id, "ts": ts, "state": st}), &msg, HTTP_TIMEOUT).await
+            signed_post_timeout(
+                &site,
+                PATH,
+                json!({"peer_id": peer_id, "ts": ts, "state": st}),
+                &msg,
+                HTTP_TIMEOUT,
+            )
+            .await
         });
     }
 
     /// Take one answer: drop acked results, start (or refuse) the jobs.
     fn answer(&self, v: &Value, ready: &Readiness) {
-        let acks: Vec<String> = v["ack"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let acks: Vec<String> = v["ack"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut refused = false;
         let mut sh = self.shared.lock().expect("exec state");
         sh.ack(&acks);
@@ -147,13 +172,17 @@ impl Agent {
             let job: Job = match serde_json::from_value(raw) {
                 Ok(j) => j,
                 Err(e) => {
-                    sh.results.push(ExecResult::refused(&id, format!("bad job: {e}")));
+                    sh.results
+                        .push(ExecResult::refused(&id, format!("bad job: {e}")));
                     refused = true;
                     continue;
                 }
             };
             let why = if !ready.ready() {
-                Some(format!("this host is not ready: {}", ready.reason.clone().unwrap_or_default()))
+                Some(format!(
+                    "this host is not ready: {}",
+                    ready.reason.clone().unwrap_or_default()
+                ))
             } else if let Err(e) = exec::validate(&job) {
                 Some(e)
             } else if job.network && !ready.network {
@@ -168,7 +197,12 @@ impl Agent {
                 continue;
             }
             sh.active.insert(id.clone());
-            let (shared, done, slots, network_ok) = (self.shared.clone(), self.done.clone(), self.slots.clone(), ready.network);
+            let (shared, done, slots, network_ok) = (
+                self.shared.clone(),
+                self.done.clone(),
+                self.slots.clone(),
+                ready.network,
+            );
             tokio::spawn(async move {
                 // More jobs than slots (a stale `free`): wait for one here.
                 let _permit = slots.acquire_owned().await;
@@ -207,7 +241,10 @@ async fn run(cfg: c0mpute_core::Config) -> Result<()> {
         warn!(reason = ?ready.reason, "exec: not hosting yet");
     }
     let dir = c0mpute_core::config::config_dir().ok_or_else(|| anyhow!("no config dir"))?;
-    let peer_id = c0mpute_net::identity::load_or_create(&dir)?.public().to_peer_id().to_string();
+    let peer_id = c0mpute_net::identity::load_or_create(&dir)?
+        .public()
+        .to_peer_id()
+        .to_string();
     let max_jobs = cfg.exec.max_jobs.max(1) as usize;
     let agent = Agent {
         site: site(&cfg),
@@ -260,14 +297,20 @@ mod tests {
     use super::*;
 
     fn ready() -> Readiness {
-        Readiness { docker: true, network: false, images: vec!["alpine".into()], reason: None }
+        Readiness {
+            docker: true,
+            network: false,
+            images: vec!["alpine".into()],
+            reason: None,
+        }
     }
 
     #[test]
     fn state_matches_the_dip_and_caps_results() {
         let mut sh = Shared::default();
         for i in 0..6 {
-            sh.results.push(ExecResult::refused(&format!("exec_aaaaa{i}"), "x"));
+            sh.results
+                .push(ExecResult::refused(&format!("exec_aaaaa{i}"), "x"));
         }
         sh.active.insert("exec_running1".into());
         let v = poll_state(&ready(), 2, &sh);
@@ -278,7 +321,10 @@ mod tests {
         assert_eq!(v["images"], json!(["alpine"]));
         assert_eq!(v["results"].as_array().unwrap().len(), MAX_RESULTS_PER_POLL);
         assert_eq!(v["results"][0]["started"], false);
-        let not_ready = Readiness { reason: Some("docker is not reachable".into()), ..ready() };
+        let not_ready = Readiness {
+            reason: Some("docker is not reachable".into()),
+            ..ready()
+        };
         assert_eq!(poll_state(&not_ready, 2, &sh)["free"], 0);
     }
 
@@ -289,7 +335,10 @@ mod tests {
         sh.results.push(ExecResult::refused("exec_bbbbbb", "x"));
         sh.ack(&["exec_aaaaaa".to_string()]);
         assert_eq!(sh.results.len(), 1);
-        assert!(sh.known("exec_aaaaaa"), "an acked job handed out again is skipped");
+        assert!(
+            sh.known("exec_aaaaaa"),
+            "an acked job handed out again is skipped"
+        );
         assert!(sh.known("exec_bbbbbb"));
         assert!(!sh.known("exec_cccccc"));
     }

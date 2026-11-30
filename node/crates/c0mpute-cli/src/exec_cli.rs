@@ -7,7 +7,9 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use c0mpute_core::exec::{self, DEFAULT_MAX_USD, MAX_MAX_USD, PRICE_PER_EXEC_USD, PRICE_PER_SECOND_USD};
+use c0mpute_core::exec::{
+    self, DEFAULT_MAX_USD, MAX_MAX_USD, PRICE_PER_EXEC_USD, PRICE_PER_SECOND_USD,
+};
 use clap::Args;
 use serde_json::{Value, json};
 
@@ -45,7 +47,12 @@ pub struct ExecArgs {
     #[arg(long)]
     pub url: Option<String>,
     /// The command (joined with spaces, run by `sh -c` on the host).
-    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "CMD")]
+    #[arg(
+        required = true,
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "CMD"
+    )]
     pub cmd: Vec<String>,
 }
 
@@ -53,7 +60,9 @@ pub struct ExecArgs {
 pub fn request_body(a: &ExecArgs, stdin: &str) -> Result<Value> {
     let mut env = serde_json::Map::new();
     for kv in &a.env {
-        let (k, v) = kv.split_once('=').with_context(|| format!("--env {kv:?}: want KEY=VALUE"))?;
+        let (k, v) = kv
+            .split_once('=')
+            .with_context(|| format!("--env {kv:?}: want KEY=VALUE"))?;
         if !exec::valid_env_key(k) {
             bail!("--env {k:?}: names are letters, digits and _, not starting with a digit");
         }
@@ -110,8 +119,14 @@ pub async fn run(a: ExecArgs) -> Result<()> {
         let t = exec::effective_timeout(a.timeout, a.max_usd);
         println!("POST {}/api/v1/exec", base_url(a.url.as_deref()));
         println!("{}", serde_json::to_string_pretty(&body)?);
-        println!("price: ${PRICE_PER_EXEC_USD} per execution + ${PRICE_PER_SECOND_USD} per second of wall time (rounded up, at least 1 s)");
-        println!("cap: ${} (--max-usd); the command gets at most {t} s, so it costs at most ${:.4}", a.max_usd, PRICE_PER_EXEC_USD + PRICE_PER_SECOND_USD * t.max(1) as f64);
+        println!(
+            "price: ${PRICE_PER_EXEC_USD} per execution + ${PRICE_PER_SECOND_USD} per second of wall time (rounded up, at least 1 s)"
+        );
+        println!(
+            "cap: ${} (--max-usd); the command gets at most {t} s, so it costs at most ${:.4}",
+            a.max_usd,
+            PRICE_PER_EXEC_USD + PRICE_PER_SECOND_USD * t.max(1) as f64
+        );
         if t == 0 {
             println!("the cap does not cover one second: raise --max-usd");
         }
@@ -120,16 +135,32 @@ pub async fn run(a: ExecArgs) -> Result<()> {
     let url = base_url(a.url.as_deref());
     let key = require_key()?;
     let http = client()?;
-    let res = http.post(format!("{url}/api/v1/exec")).bearer_auth(&key).json(&body).timeout(Duration::from_secs(120)).send().await.context("reach c0mpute.com")?;
+    let res = http
+        .post(format!("{url}/api/v1/exec"))
+        .bearer_auth(&key)
+        .json(&body)
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+        .context("reach c0mpute.com")?;
     let mut v = answer(res).await?;
     let id = v["id"].as_str().unwrap_or("").to_string();
     let give_up = Instant::now() + Duration::from_secs(a.timeout + 300);
     while !done(v["status"].as_str().unwrap_or("")) {
         if id.is_empty() || Instant::now() > give_up {
-            bail!("exec {id}: no result yet (status {}); check later: GET {url}/api/v1/exec/{id}", v["status"].as_str().unwrap_or("?"));
+            bail!(
+                "exec {id}: no result yet (status {}); check later: GET {url}/api/v1/exec/{id}",
+                v["status"].as_str().unwrap_or("?")
+            );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let res = http.get(format!("{url}/api/v1/exec/{id}")).bearer_auth(&key).timeout(Duration::from_secs(60)).send().await.context("reach c0mpute.com")?;
+        let res = http
+            .get(format!("{url}/api/v1/exec/{id}"))
+            .bearer_auth(&key)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .context("reach c0mpute.com")?;
         v = answer(res).await?;
     }
     if a.json {
@@ -146,14 +177,27 @@ async fn answer(res: reqwest::Response) -> Result<Value> {
     let text = res.text().await.unwrap_or_default();
     if status.as_u16() == 402 {
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let top = v["error"]["top_up_url"].as_str().or(v["top_up_url"].as_str()).unwrap_or("https://c0mpute.com/checkout");
-        bail!("{}\ntop up your balance: {top}", v["error"]["message"].as_str().or(v["error"]["code"].as_str()).unwrap_or("not enough balance"));
+        let top = v["error"]["top_up_url"]
+            .as_str()
+            .or(v["top_up_url"].as_str())
+            .unwrap_or("https://c0mpute.com/checkout");
+        bail!(
+            "{}\ntop up your balance: {top}",
+            v["error"]["message"]
+                .as_str()
+                .or(v["error"]["code"].as_str())
+                .unwrap_or("not enough balance")
+        );
     }
     if !status.is_success() {
         return Err(api_error(status, &text));
     }
     let v: Value = serde_json::from_str(&text).context("read c0mpute.com's answer")?;
-    Ok(if v["exec"].is_object() { v["exec"].clone() } else { v })
+    Ok(if v["exec"].is_object() {
+        v["exec"].clone()
+    } else {
+        v
+    })
 }
 
 fn print_output(v: &Value) -> Result<()> {
@@ -177,10 +221,28 @@ fn print_output(v: &Value) -> Result<()> {
     }
     let status = v["status"].as_str().unwrap_or("");
     if status != "done" {
-        let why = v["error"]["message"].as_str().or(v["error"]["code"].as_str()).or(v["error"].as_str()).unwrap_or("");
-        writeln!(err, "c0mpute exec {id}: {status}{}", if why.is_empty() { String::new() } else { format!(": {why}") })?;
+        let why = v["error"]["message"]
+            .as_str()
+            .or(v["error"]["code"].as_str())
+            .or(v["error"].as_str())
+            .unwrap_or("");
+        writeln!(
+            err,
+            "c0mpute exec {id}: {status}{}",
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!(": {why}")
+            }
+        )?;
         if status == "unpaid" {
-            writeln!(err, "top up your balance: {}", v["top_up_url"].as_str().unwrap_or("https://c0mpute.com/checkout"))?;
+            writeln!(
+                err,
+                "top up your balance: {}",
+                v["top_up_url"]
+                    .as_str()
+                    .unwrap_or("https://c0mpute.com/checkout")
+            )?;
         }
     }
     Ok(())
@@ -191,7 +253,10 @@ pub fn exit_code(v: &Value) -> i32 {
     if v["status"] != "done" {
         return 1;
     }
-    v["exit_code"].as_i64().map(|c| c.clamp(0, 255) as i32).unwrap_or(1)
+    v["exit_code"]
+        .as_i64()
+        .map(|c| c.clamp(0, 255) as i32)
+        .unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -206,7 +271,9 @@ mod tests {
     }
 
     fn parse(args: &[&str]) -> ExecArgs {
-        T::try_parse_from(std::iter::once("exec").chain(args.iter().copied())).unwrap().a
+        T::try_parse_from(std::iter::once("exec").chain(args.iter().copied()))
+            .unwrap()
+            .a
     }
 
     #[test]
@@ -241,9 +308,17 @@ mod tests {
     #[test]
     fn exit_codes() {
         assert_eq!(exit_code(&json!({"status": "done", "exit_code": 3})), 3);
-        assert_eq!(exit_code(&json!({"status": "done", "exit_code": 137, "timed_out": true})), 137);
-        assert_eq!(exit_code(&json!({"status": "failed", "error": {"code": "no_host"}})), 1);
+        assert_eq!(
+            exit_code(&json!({"status": "done", "exit_code": 137, "timed_out": true})),
+            137
+        );
+        assert_eq!(
+            exit_code(&json!({"status": "failed", "error": {"code": "no_host"}})),
+            1
+        );
         assert_eq!(exit_code(&json!({"status": "unpaid"})), 1);
-        assert!(done("done") && done("failed") && done("unpaid") && !done("queued") && !done("running"));
+        assert!(
+            done("done") && done("failed") && done("unpaid") && !done("queued") && !done("running")
+        );
     }
 }
