@@ -62,4 +62,11 @@ export async function register() {
   } catch (e) {
     console.error("builders: could not start", e);
   }
+  // Rent-a-dbadmin (DIP 0045): run the database checks that are due.
+  try {
+    const { startDbadmins } = await import("./lib/dbadmin/server");
+    startDbadmins();
+  } catch (e) {
+    console.error("dbadmins: could not start", e);
+  }
 }

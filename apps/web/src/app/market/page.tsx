@@ -149,6 +149,20 @@ $ c0mpute transcode submit input.mov --preset hls --max-price 1.25`}</CodeBlock>
         </p>
         <CodeBlock>{`$ c0mpute rent shell --days 1 --ssh-key ~/.ssh/id_ed25519.pub
 $ c0mpute rent desktop --days 1`}</CodeBlock>
+        <p>
+          <strong className="text-[var(--color-fg)]">Rent-a-dbadmin.</strong>{" "}
+          An AI Postgres DBA: a read-only health check of your database on a
+          daily or weekly schedule, with ranked findings and the exact SQL to
+          fix each one. Billed at usage (tokens at the network price, probe time
+          at the exec price) plus a 5% fee, about a cent a check.{" "}
+          <Link href="/rent/dbadmin">rent a dbadmin</Link>
+        </p>
+        <p>
+          More on the market: <Link href="/rent/marketer">rent-a-marketer</Link> ·{" "}
+          <Link href="/rent/builder">rent-a-builder</Link> ·{" "}
+          <Link href="/doofbox">doofbox</Link> (own a refurbished GPU box that
+          earns here; you keep 95%).
+        </p>
       </section>
 
       <section className="space-y-3 text-sm leading-7">
