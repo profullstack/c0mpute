@@ -76,6 +76,17 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string; availab
   }
 
   if (rentals === undefined) return <section className={card}>loading…</section>;
+  // No Mac free: the waitlist needs no account, so show it signed out too.
+  if (rentals === null && p.kind === "mac" && p.available === false)
+    return (
+      <section className={card} id="notify">
+        <h2 className="font-bold">No Mac is free right now</h2>
+        <p className="text-sm">
+          We lease a Mac only when one is free: one renter per Mac, for at least a whole day (Apple&apos;s license). Leave your email and we will tell you once, when one is.
+        </p>
+        <NotifyMe topic="rent-mac" source="rent-mac" what="a Mac to rent" />
+      </section>
+    );
   if (rentals === null)
     return (
       <section className={card}>
