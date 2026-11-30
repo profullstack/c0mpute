@@ -503,7 +503,7 @@ c0mpute apps destroy api --yes            # from anywhere`,
   },
   {
     slug: "desktop",
-    label: "c0mpute desktop",
+    label: "c0mpute cloud desktop",
     desc: "rent a Linux desktop for $5/day, VNC over the network",
     summary:
       "Rent a Linux desktop (Debian + Xfce) on a c0mpute worker by the day, $5 a day by default, and use it from a phone or any browser with the c0mpute.com/desktop app. VNC travels over the c0mpute network: the worker opens no ports, and the desktop and its files are wiped when the rental ends.",
@@ -538,7 +538,7 @@ usd_per_day = 5.0`,
     ],
     links: [
       { href: "/desktop", label: "open the desktop app" },
-      { href: `${REPO}/docs/desktop.md`, label: "desktop docs" },
+      { href: `${REPO}/docs/cloud-desktop.md`, label: "cloud desktop docs" },
     ],
   },
 ];

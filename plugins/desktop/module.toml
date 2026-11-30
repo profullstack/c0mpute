@@ -1,0 +1,70 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# Built in: workloads `desktop.start` and `desktop.stop`
+# (node/crates/c0mpute-core/src/desktop.rs, CLI c0mpute-cli/src/desktop.rs).
+#
+# Start is an ordinary auction with a short job: the winning worker runs
+# `docker create` (argv only, no shell) on a pinned Debian + Xfce + TigerVNC
+# image with --memory, --memory-swap, --cpus, --pids-limit 2048, --cap-drop
+# ALL, no-new-privileges, --rm and --init, a named volume for the home
+# directory, and VNC published on 127.0.0.1 only. It returns the desktop id
+# and the expiry.
+#
+# Access: libp2p stream protocol /c0mpute/desktop/1. The client sends one
+# hello line (desktop id + access token); the worker checks sha256(token)
+# against the access hash in the start spec and pipes the stream into the
+# desktop's VNC port. `c0mpute desktop connect` forwards a local port end to
+# end. Browsers (the c0mpute.com/desktop PWA) open a WebSocket to a gateway
+# (`/desktop/v1/ws`), which opens the same stream; the gateway relays the
+# VNC bytes.
+#
+# Secrets: the VNC password is sealed to the winner after the accept
+# (crate::handoff). The stop token stays on the buyer's machine.
+#
+# Expiry: the desktop runs under `timeout <rental>` behind --init and --rm;
+# the worker's sweep removes expired desktops and their home volumes.
+#
+# Worker: opt-in role (`c0mpute worker start --roles ...,desktop`), never
+# default. Needs docker only: no public address, no open ports.
+#
+# Billing: one payment at the price the auction cleared; workers refuse
+# offers below [desktop] usd_per_day x days (default $5/day).
+
+[module]
+id          = "desktop"
+name        = "Desktop: a Linux desktop by the day, VNC over the network"
+version     = "0.3.128"
+kind        = "workload"
+category    = "infrastructure"
+status      = "available"
+builtin     = true
+description = "Rent a Linux desktop (Debian + Xfce) on a c0mpute worker for $5/day and reach it with VNC over the c0mpute network: from a phone or any browser with the c0mpute.com/desktop app, or end to end with `c0mpute desktop connect` and any VNC client. No public ports; wiped when the rental ends."
+author      = "Profullstack"
+license     = "MIT"
+keywords    = ["desktop", "vnc", "remote-desktop", "linux", "rental", "novnc"]
+
+[module.requirements]
+c0mpute      = ">=0.3.129"
+os           = ["linux"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["container-runtime"]
+hardware     = "opt-in worker role: docker and RAM to hold desktops for days"
+
+[module.workloads]
+"desktop.start" = { command = "start", validation = "result_schema" }
+"desktop.stop"  = { command = "stop",  validation = "result_schema" }
+
+[module.dispatch]
+mode = "container"
+
+[module.surfaces]
+cli = "c0mpute desktop"
+web = "https://c0mpute.com/desktop"
+
+[module.config.defaults]
+max_desktops     = 2
+max_total_ram_gb = 0
+max_days         = 7
+usd_per_day      = 5.0
+port_min         = 25900
+port_max         = 25999
