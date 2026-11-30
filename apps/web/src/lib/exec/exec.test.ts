@@ -273,6 +273,21 @@ describe("exec jobs", () => {
     expect(charges).toEqual([]);
   });
 
+  test("house jobs (a product like rent-a-builder bills them itself) skip the balance and are never charged", async () => {
+    const { svc, charges } = setup({ balance: 0 });
+    await svc.hostPoll(HOST, hostState());
+    const owner = { id: "u1", coinpay_sub: null };
+    const j = await svc.create(owner, { cmd: "true", image: "node", max_usd: 5 }, { house: "builder:bld_abc123" });
+    expect(j.coinpay_sub).toBe("house:builder:bld_abc123");
+    await svc.hostPoll(HOST, hostState());
+    await svc.hostPoll(HOST, hostState({ results: [result(j.id, { duration_ms: 30_000 })] }));
+    expect(await svc.get(owner, j.id)).toMatchObject({ status: "done", cost_usd: 0, duration_ms: 30_000 });
+    expect(charges).toEqual([]);
+    // Without the house flag a null or house: subject is no account.
+    expect(await err(svc.create(owner, { cmd: "true" }))).toEqual([402, "no_account"]);
+    expect(await err(svc.create({ id: "u1", coinpay_sub: "house:builder:x" }, { cmd: "true" }))).toEqual([402, "no_account"]);
+  });
+
   test("hosts get only jobs they can run, up to their free slots", async () => {
     const { svc } = setup();
     await svc.hostPoll(HOST, hostState({ network: true }));

@@ -46,6 +46,16 @@ export const DEFAULT_IMAGE = "alpine";
 
 export const EXEC_ID = /^exec_[A-Za-z0-9_-]{6,40}$/;
 
+/**
+ * House jobs: commands c0mpute.com runs for one of its own products on a
+ * person's behalf (rent-a-builder, DIP 0042, runs its test steps this way).
+ * They are never charged here: the product meters the container time and
+ * bills it in its own charge. Their `coinpay_sub` is `house:<product ref>`,
+ * which no CoinPay account can have (create() refuses it).
+ */
+export const HOUSE_SUB_PREFIX = "house:";
+const isHouseSub = (sub: string) => sub.startsWith(HOUSE_SUB_PREFIX);
+
 export class ExecError extends Error {
   constructor(
     public status: number,
@@ -333,7 +343,8 @@ export function createExecService(d: ExecDeps) {
     let charged = true;
     let reason: string | null = null;
     let balance: number | null = null;
-    if (!(await admin(j.coinpay_sub))) {
+    const house = isHouseSub(j.coinpay_sub);
+    if (!house && !(await admin(j.coinpay_sub))) {
       const res = await d.charge(j.coinpay_sub, {
         idem_key: `exec:${j.id}`,
         kind: "exec.run",
@@ -362,7 +373,7 @@ export function createExecService(d: ExecDeps) {
           stderr: r.stderr,
           stdout_truncated: r.stdout_truncated,
           stderr_truncated: r.stderr_truncated,
-          cost_usd: (await admin(j.coinpay_sub)) ? 0 : cost,
+          cost_usd: house || (await admin(j.coinpay_sub)) ? 0 : cost,
           error: r.timed_out ? `timed out after ${j.timeout_secs}s` : r.error,
         },
         ["running"],
@@ -388,8 +399,14 @@ export function createExecService(d: ExecDeps) {
   }
 
   return {
-    async create(user: Buyer, body: unknown): Promise<ExecJob> {
-      if (!user.coinpay_sub) throw new ExecError(402, "no_account", "exec is paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
+    /**
+     * Queue a command. `opts.house` (a product ref like "builder:bld_x") makes
+     * it a house job: no balance check and no charge (the product bills it).
+     */
+    async create(user: Buyer, body: unknown, opts: { house?: string } = {}): Promise<ExecJob> {
+      const house = typeof opts.house === "string" && /^[a-z]+:[A-Za-z0-9_-]{1,64}$/.test(opts.house) ? `${HOUSE_SUB_PREFIX}${opts.house}` : null;
+      if (!house && (!user.coinpay_sub || isHouseSub(user.coinpay_sub))) throw new ExecError(402, "no_account", "exec is paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
+      const sub = house ?? user.coinpay_sub!;
       const p = parseExecRequest(body);
       if (!p.ok) throw new ExecError(400, "bad_request", p.error);
       const req = p.value;
@@ -399,8 +416,8 @@ export function createExecService(d: ExecDeps) {
         throw new ExecError(503, "no_host", req.network ? "no exec host with network access is online; try without network" : "no exec host is online right now; try again in a minute");
       }
       if ((await d.store.openForUser(user.id)) >= MAX_OPEN_PER_USER) throw new ExecError(429, "too_many", `at most ${MAX_OPEN_PER_USER} commands at once`);
-      const isAdmin = await admin(user.coinpay_sub);
-      const bal = isAdmin ? null : await d.balance(user.coinpay_sub);
+      const isAdmin = house ? true : await admin(sub);
+      const bal = isAdmin ? null : await d.balance(sub);
       if (bal !== null && bal < req.max_usd) {
         throw new ExecError(402, "insufficient_balance", `this command's cap is $${req.max_usd} and your balance is $${bal.toFixed(4)}`, { balance_usd: bal, top_up_url: d.topUpUrl });
       }
@@ -408,7 +425,7 @@ export function createExecService(d: ExecDeps) {
       const j = await d.store.insert({
         id: `exec_${randomBytes(12).toString("base64url")}`,
         user_id: user.id,
-        coinpay_sub: user.coinpay_sub,
+        coinpay_sub: sub,
         status: "queued",
         cmd: req.cmd,
         image: req.image,

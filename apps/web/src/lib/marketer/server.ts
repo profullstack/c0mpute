@@ -10,7 +10,7 @@ import { pluginKey, seal, unseal } from "../chat/plugin-store";
 import { checkPluginUrl } from "../chat/plugin-net";
 import { balanceFor, cloudSql, env, infernet, infernetFor, json, siteUrl } from "../chat/server";
 import { readPublicPage } from "../chat/web-grounding";
-import { createMarketerService, DEFAULT_HOST_USD_PER_HOUR, MarketerError, OutOfBalance, type Charger, type MarketerService, type Price } from "./service";
+import { createMarketerService, DEFAULT_HOST_USD_PER_HOUR, MarketerError, OutOfBalance, type Charger, type LlmMessage, type LlmResult, type MarketerService, type Price } from "./service";
 import { createMarketerStore } from "./store";
 
 const charge: Charger = async (subject, body) => {
@@ -42,7 +42,8 @@ const models = () => {
 };
 
 const prices = new Map<string, { at: number; p: Price | null }>();
-async function price(model: string): Promise<Price | null> {
+/** The network's posted price for a model (cached 5 minutes); rent-a-builder uses it too. */
+export async function price(model: string): Promise<Price | null> {
   const hit = prices.get(model);
   if (hit && Date.now() - hit.at < 5 * 60_000) return hit.p;
   let p: Price | null = null;
@@ -62,6 +63,35 @@ async function price(model: string): Promise<Price | null> {
 /** A token estimate when the node does not report usage. */
 const tokensOf = (s: string) => Math.ceil(s.length / 4);
 
+/**
+ * One chat completion on the c0mpute network, billed to the renter's balance by
+ * the network like any chat of theirs; tries `models()` in order. A 402 means
+ * the balance cannot pay: OutOfBalance (stop, do not try another model).
+ */
+export function renterLlm(models: () => string[], temperature: number) {
+  return async (subject: string, messages: LlmMessage[], maxTokens: number): Promise<LlmResult> => {
+    const upstream = infernetFor(billingSubject({ coinpay_sub: subject }));
+    let last: unknown = null;
+    for (const model of models()) {
+      try {
+        const r = await streamChatText(upstream, { model, messages, max_tokens: maxTokens, temperature }, { firstByteMs: 240_000, idleMs: 90_000 });
+        if (!r.text.trim()) throw new Error("empty answer");
+        const input = messages.reduce((n, m) => n + m.content.length, 0);
+        return {
+          text: r.text,
+          model: r.model || model,
+          prompt_tokens: Number(r.usage?.prompt_tokens) || Math.ceil(input / 4),
+          completion_tokens: Number(r.usage?.completion_tokens) || tokensOf(r.text),
+        };
+      } catch (e) {
+        if (e instanceof UpstreamError && e.status === 402) throw new OutOfBalance("your balance cannot pay for inference; top up and resume");
+        last = e;
+      }
+    }
+    throw last instanceof Error ? last : new Error("no model answered");
+  };
+}
+
 let _svc: MarketerService | null = null;
 export const marketerService = () =>
   (_svc ??= (() => {
@@ -79,28 +109,7 @@ export const marketerService = () =>
         const b = (await balanceFor(sub)) as { admin?: unknown } | null;
         return b?.admin === true;
       },
-      llm: async (subject, messages, maxTokens) => {
-        // Billed to the renter's balance by the network, like any chat of theirs.
-        const upstream = infernetFor(billingSubject({ coinpay_sub: subject }));
-        let last: unknown = null;
-        for (const model of models()) {
-          try {
-            const r = await streamChatText(upstream, { model, messages, max_tokens: maxTokens, temperature: 0.7 }, { firstByteMs: 240_000, idleMs: 90_000 });
-            if (!r.text.trim()) throw new Error("empty answer");
-            const input = messages.reduce((n, m) => n + m.content.length, 0);
-            return {
-              text: r.text,
-              model: r.model || model,
-              prompt_tokens: Number(r.usage?.prompt_tokens) || Math.ceil(input / 4),
-              completion_tokens: Number(r.usage?.completion_tokens) || tokensOf(r.text),
-            };
-          } catch (e) {
-            if (e instanceof UpstreamError && e.status === 402) throw new OutOfBalance("your balance cannot pay for inference; top up and resume");
-            last = e;
-          }
-        }
-        throw last instanceof Error ? last : new Error("no model answered");
-      },
+      llm: renterLlm(models, 0.7),
       price,
       models: models(),
       readPage: (u) => readPublicPage(u),

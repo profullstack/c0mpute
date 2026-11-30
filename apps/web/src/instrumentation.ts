@@ -55,4 +55,11 @@ export async function register() {
   } catch (e) {
     console.error("marketers: could not start", e);
   }
+  // Rent-a-builder (DIP 0042): start the builder runs that are due.
+  try {
+    const { startBuilders } = await import("./lib/builder/server");
+    startBuilders();
+  } catch (e) {
+    console.error("builders: could not start", e);
+  }
 }
