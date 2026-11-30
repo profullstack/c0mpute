@@ -25,6 +25,7 @@
 //!   over the `apps.http` RPC ([`proxy`]), NAT or not.
 
 pub mod deploy;
+pub mod guard;
 pub mod owner;
 pub mod placement;
 pub mod proxy;
@@ -70,11 +71,13 @@ const APPS_PER_MESSAGE: usize = 100;
 /// app may keep ([`snapshot::MAX_STATE_BYTES`]) plus as much again written
 /// inside its container.
 pub const DEFAULT_MAX_DISK_MB: u64 = 2048;
+/// How often a non-root worker re-checks the root-installed egress guard.
+const GUARD_CHECK_EVERY: Duration = Duration::from_secs(30);
 /// How often a running app's disk use is measured (docker walks the
 /// container's writable layer to answer).
 const DISK_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Logged once per run by a node that runs apps without the egress guard.
-const OPEN_EGRESS_WARNING: &str = "apps: no egress guard on this node (it needs a root worker, iptables and [apps] egress_guard on): app containers can reach this machine's LAN, the host itself and cloud metadata addresses. Set [apps] require_egress_guard = true to run apps only behind the guard";
+const OPEN_EGRESS_WARNING: &str = "apps: no egress guard on this node (it needs a root worker, or the root c0mpute-apps-guard service for a non-root one, iptables and [apps] egress_guard on): app containers can reach this machine's LAN, the host itself and cloud metadata addresses. Set [apps] require_egress_guard = true to run apps only behind the guard";
 
 /// How often things happen. Tests shrink these.
 #[derive(Clone, Debug)]
@@ -237,6 +240,15 @@ struct Inner {
     owners: Vec<String>,
     egress_guard: bool,
     require_egress_guard: bool,
+    /// A non-root worker that requires the guard: it depends on the guard
+    /// root installed and attested, so it re-checks it every
+    /// [`GUARD_CHECK_EVERY`]. Always false for a root worker.
+    guard_attested: bool,
+    /// With `guard_attested`: the attestation did not hold at the last
+    /// check, so this node takes no new copies, is not electable, and its
+    /// running apps are stopped for another holder to take over.
+    guard_down: std::sync::atomic::AtomicBool,
+    guard_checked: std::sync::Mutex<Option<Instant>>,
     /// Most disk one app may use (state plus writable layer); 0 = no limit.
     max_disk_bytes: u64,
     /// The "apps can reach the LAN" warning has been logged this run.
@@ -421,18 +433,25 @@ impl Apps {
         let require_egress_guard = opts.require_egress_guard.unwrap_or(file.require_egress_guard);
         let egress_guard = opts.egress_guard.unwrap_or(file.egress_guard) || require_egress_guard;
         let max_disk_mb = opts.max_disk_mb.unwrap_or(file.max_disk_mb);
-        let mut hosts = opts.hosts;
-        if hosts && require_egress_guard && !crate::container_run::is_root() {
-            // The guard is iptables rules, which only a root worker can add.
-            warn!("apps: [apps] require_egress_guard is set and this worker is not root, so the egress guard cannot be put in place; running no apps");
-            hosts = false;
+        let hosts = opts.hosts;
+        // The guard is iptables rules, which only root can add. A non-root
+        // worker runs apps only while root keeps the guard in place for it
+        // and attests that (the c0mpute-apps-guard service, see `guard`).
+        let guard_attested = hosts && require_egress_guard && !crate::container_run::is_root();
+        let guard_down = guard_attested && !runtime::ensure_guarded_network().await;
+        if guard_down {
+            warn!(
+                "apps: [apps] require_egress_guard is set and this worker is not root, so it runs apps only behind the egress guard root installs and attests; none is attested now, so it runs no apps until one is. To fix: {}",
+                guard::FIX_HINT
+            );
         }
         if hosts && opts.owners.is_empty() {
             warn!("apps: [apps] owners is empty, so this node runs containers for any owner on the network; list owner keys there to run only theirs");
         }
-        // Known already at start for a non-root worker or a guard turned
-        // off; a root worker finds out when docker and iptables are asked.
-        let open_egress = hosts && (!egress_guard || !crate::container_run::is_root());
+        // Known already at start for a guard turned off; a worker with it on
+        // finds out when docker and iptables (or, non-root, the
+        // attestation) are asked.
+        let open_egress = hosts && !egress_guard;
         if open_egress {
             warn!("{OPEN_EGRESS_WARNING}");
         }
@@ -446,6 +465,9 @@ impl Apps {
             owners: opts.owners,
             egress_guard,
             require_egress_guard,
+            guard_attested,
+            guard_down: std::sync::atomic::AtomicBool::new(guard_down),
+            guard_checked: std::sync::Mutex::new(Some(Instant::now())),
             max_disk_bytes: max_disk_mb.saturating_mul(1 << 20),
             rates: usage::Rates::from_config(&file.price_cpu_hour, &file.price_ram_gib_hour, &file.price_disk_gib_month, &file.price_egress_gib),
             meter: Default::default(),
@@ -733,6 +755,7 @@ impl Apps {
         let local = self.0.local.read().await;
         let used: u32 = local.values().map(|l| l.rec.memory_mb).sum();
         let room = local.len() < self.0.max_apps;
+        let guard_down = self.guard_down();
         NodeView {
             free_mb: if room {
                 self.0.max_memory_mb.saturating_sub(used)
@@ -740,8 +763,19 @@ impl Apps {
                 0
             },
             x25519: self.0.x25519.public_hex.clone(),
-            apps: local.iter().map(|(k, l)| (k.clone(), l.held())).collect(),
-            hosts: self.0.hosts,
+            apps: local
+                .iter()
+                .map(|(k, l)| {
+                    let mut held = l.held();
+                    // Without the guard this node must not be elected.
+                    if guard_down {
+                        held.ready = false;
+                    }
+                    (k.clone(), held)
+                })
+                .collect(),
+            // Without the guard, no new copies are placed here.
+            hosts: self.0.hosts && !guard_down,
             owners: self.0.owners.clone(),
         }
     }
@@ -875,8 +909,66 @@ impl Apps {
         }
     }
 
+    /// The root-installed guard a non-root worker depends on is not attested.
+    fn guard_down(&self) -> bool {
+        self.0.guard_attested && self.0.guard_down.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Non-root worker that requires the guard: re-check the attestation
+    /// every [`GUARD_CHECK_EVERY`]. While it does not hold, stop the apps
+    /// this node runs as primary the way the disk check does (give up
+    /// primary, remove the container, keep the state volume), so another
+    /// holder takes over from the last snapshot.
+    async fn check_guard(&self) {
+        if !self.0.guard_attested {
+            return;
+        }
+        {
+            let mut last = self.0.guard_checked.lock().expect("guard_checked");
+            if last.is_some_and(|t| t.elapsed() < GUARD_CHECK_EVERY) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let ok = runtime::ensure_guarded_network().await;
+        let was_down = self.0.guard_down.swap(!ok, std::sync::atomic::Ordering::Relaxed);
+        if ok {
+            if was_down {
+                info!("apps: egress guard attested; taking apps again");
+                self.announce().await;
+            }
+            return;
+        }
+        if !was_down {
+            warn!("apps: the egress guard is no longer attested; stopping this node's apps and taking no new ones. To fix: {}", guard::FIX_HINT);
+        }
+        let running: Vec<String> = self
+            .0
+            .local
+            .read()
+            .await
+            .iter()
+            .filter(|(_, l)| l.role == AppRole::Primary)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in running {
+            self.stop_for_disk(
+                &id,
+                runtime::DiskStop {
+                    reason: "the egress guard is no longer attested on this node".into(),
+                    drop_state: false,
+                },
+            )
+            .await;
+        }
+        if !was_down {
+            self.announce().await;
+        }
+    }
+
     /// One supervision pass over every known app.
     pub async fn tick(&self) {
+        self.check_guard().await;
         let records: Vec<AppRecord> = self.0.records.read().await.values().cloned().collect();
         let view = self.live_view().await;
         let mut changed = false;
@@ -912,7 +1004,7 @@ impl Apps {
             return false;
         }
         if !holding {
-            if !self.0.hosts {
+            if !self.0.hosts || self.guard_down() {
                 return false;
             }
             if let Some(at) = self.0.released.read().await.get(&id)

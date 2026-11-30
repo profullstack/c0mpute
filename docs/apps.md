@@ -131,7 +131,7 @@ NODE_ENV = "production"
 | Secrets | Secret env plus the app key travel sealed to each holder's X25519 key (`Seal` gossip): from the owner's CLI at deploy (holders accept a seal only from the owner's peer or another holder), then from any holder to newcomers, so the owner can go offline. The record carries only their blake3. |
 | Serving | Gateways forward to the primary over the `apps.http` libp2p RPC, so NAT'd primaries work. Requests up to 700 KiB, responses up to 5 MiB, 15 s upstream timeout, no websockets. The app sees `X-Forwarded-For/Host/Proto` and `X-Forwarded-Prefix: /a/<id>`. |
 | Sandbox | `--cap-drop ALL` (plus CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER, NET_BIND_SERVICE), `no-new-privileges`, memory/CPU/pid limits, 64 MiB tmpfs `/tmp`, published on loopback only, no restart policy (the supervisor decides what runs). |
-| Network | On a root worker the container joins the `c0mpute-apps` network behind an egress guard: it reaches the public internet but not private, loopback, link-local (cloud metadata) or CGNAT addresses, and not the host. On a non-root worker there is no guard (see below). |
+| Network | On a root worker the container joins the `c0mpute-apps` network behind an egress guard: it reaches the public internet but not private, loopback, link-local (cloud metadata) or CGNAT addresses, and not the host. A non-root worker uses the same guard only when root installed it and attests it (see *Non-root workers* below); otherwise it runs no apps. |
 | Disk | State up to 1 GiB, and by default 2 GiB for state plus everything written inside the container. An app over the limit is stopped and restarts from its last snapshot. |
 
 ## Custom domains
@@ -187,15 +187,75 @@ the network, and says so in its log at start.
 
 **Network.** The egress guard is a set of iptables rules on the apps bridge
 (`c0apps0`), the same ones `container.run` uses plus one that lets the app
-answer the node's own proxy. Only a root worker can add them. A non-root
-worker **refuses to run app containers by default** rather than placing
-untrusted workloads on Docker's unguarded bridge. The operator can explicitly
+answer the node's own proxy. Only root can add them: a root worker does it
+itself, and a non-root worker relies on the root `c0mpute-apps-guard` service
+(below). Without either, a worker **refuses to run app containers by default**
+rather than placing untrusted workloads on Docker's unguarded bridge. The operator can explicitly
 set `require_egress_guard = false` to opt out, but that can give containers
 access to the host, LAN and cloud metadata addresses. An app needing a private
 LAN database must be run on a trusted dedicated host with explicit restrictions:
 `egress_guard = false` **and** `require_egress_guard = false`; do not expose
 that host to arbitrary app owners. The current guard is IPv4 only; treat
 IPv6 exposure as unverified until an IPv6 policy is implemented and tested.
+
+### Non-root workers
+
+A worker that does not run as root (for example a user unit, in the `docker`
+group) cannot change iptables. Root puts the guard in place for it and writes
+an attestation the worker checks:
+
+```sh
+# as root, once per host (and after each c0mpute upgrade, the install line)
+sudo install -m 0755 -o root -g root ~/.c0mpute/bin/c0mpute /usr/local/bin/c0mpute
+sudo cp scripts/systemd/c0mpute-apps-guard.service scripts/systemd/c0mpute-apps-guard.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable c0mpute-apps-guard.service       # re-run whenever docker starts
+sudo systemctl enable --now c0mpute-apps-guard.timer   # and every minute
+
+# as the worker's user
+c0mpute apps guard status          # must print "ok"
+# add apps to the worker's roles, e.g. in its unit's ExecStart:
+#   c0mpute worker start --roles <existing roles>,apps
+systemctl --user restart c0mpute-worker
+```
+
+`c0mpute apps guard install` (what the service runs) creates the
+`c0mpute-apps` network on `c0apps0` if needed, checks it is the bridge we
+expect (ICC off, IPv6 off, our label), adds any guard rule that is missing
+and writes `/run/c0mpute/apps-guard.json` (root-owned, 0644, in a root-owned
+0755 directory) with the bridge, the docker network id, a sha256 of the rule
+set and the time. It is idempotent. `c0mpute apps guard remove` deletes the
+attestation and then the rules.
+
+The worker trusts the guard only while all of these hold, and re-checks every
+30 seconds:
+
+- the file and its directory are owned by root and not writable by group or
+  other, and the file is not a symlink;
+- it was written in the last 3 minutes;
+- `docker network inspect c0mpute-apps` still passes the bridge checks and
+  has the attested network id;
+- the attested rule hash equals the hash of the rules this worker's own
+  binary would apply (so the root binary and the worker must be the same
+  version, or at least have the same rules).
+
+When a check fails the worker logs why and how to fix it, stops announcing
+itself as having room (no new copies), makes itself unelectable, and stops
+the apps it runs as primary the same way an app over its disk limit is
+stopped: it gives up primary, removes the container, keeps the state volume,
+and another holder takes over from the last snapshot. When the attestation
+holds again it takes apps again.
+
+**Trust model, honestly.** Being in the `docker` group is root-equivalent on
+the host, so this does not protect the host from the worker's user; it keeps
+app containers (other people's code) off the LAN, the host and cloud
+metadata. The attestation proves that root applied these rules to this
+network recently, not that nothing removed them since: a docker restart, a
+`ufw reload` or any docker-group user can drop them in between. That window
+is why the timer re-applies them every minute and the attestation expires
+after 3. The root service must run a root-owned binary (not the copy in the
+worker user's home, which that user could replace). Like the root path, the
+guard is IPv4 only.
 
 **Disk.** Every minute the node asks docker how much a running app has written
 inside its container and adds the size of its last state snapshot. Over

@@ -1086,6 +1086,34 @@ enum AppsCmd {
         #[arg(long, value_enum, default_value_t = app_owner::KeyArg::Auto)]
         key: app_owner::KeyArg,
     },
+    /// The apps egress guard a non-root worker relies on (root installs it).
+    ///
+    /// A worker that is not root cannot add the iptables rules that keep app
+    /// containers off the LAN, the host and cloud metadata. Root does it for
+    /// it: `install` creates the c0mpute-apps network, applies the rules and
+    /// writes a root-owned attestation (/run/c0mpute/apps-guard.json) the
+    /// worker checks. Run it from the c0mpute-apps-guard systemd service and
+    /// timer (scripts/systemd/), which re-apply it every minute.
+    ///
+    ///   sudo c0mpute apps guard install
+    ///   c0mpute apps guard status
+    ///   sudo c0mpute apps guard remove
+    #[command(verbatim_doc_comment)]
+    Guard {
+        #[command(subcommand)]
+        cmd: AppsGuardCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AppsGuardCmd {
+    /// As root: create/verify the apps network, apply the guard rules and
+    /// write the attestation. Idempotent.
+    Install,
+    /// Check the attestation as a non-root worker would (any user).
+    Status,
+    /// As root: delete the attestation, then the guard rules.
+    Remove,
 }
 
 #[derive(Subcommand, Debug)]
@@ -3473,6 +3501,33 @@ mod worker_stop_tests {
     }
 
     #[test]
+    fn apps_guard_subcommands_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).map(|c| c.command);
+        for (word, want) in [("install", "Install"), ("status", "Status"), ("remove", "Remove")] {
+            match parse(&["c0mpute", "apps", "guard", word]).unwrap() {
+                Some(Cmd::Apps { cmd: AppsCmd::Guard { cmd } }) => assert_eq!(format!("{cmd:?}"), want),
+                other => panic!("parsed as {other:?}"),
+            }
+        }
+        assert!(parse(&["c0mpute", "apps", "guard"]).is_err());
+        assert!(parse(&["c0mpute", "apps", "guard", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn apps_guard_systemd_units_run_install_as_root_every_minute() {
+        let service = include_str!("../../../../scripts/systemd/c0mpute-apps-guard.service");
+        let timer = include_str!("../../../../scripts/systemd/c0mpute-apps-guard.timer");
+        assert!(service.contains("Type=oneshot"));
+        assert!(service.contains("apps guard install"));
+        assert!(service.contains("Before=c0mpute-worker.service"));
+        assert!(!service.lines().any(|l| l.trim_start().starts_with("User=")), "must run as root");
+        assert!(timer.contains("OnUnitActiveSec=1min"));
+        assert!(timer.contains("Unit=c0mpute-apps-guard.service"));
+        // The worker trusts an attestation for longer than the timer period.
+        assert!(c0mpute_core::apps::guard::MAX_AGE >= std::time::Duration::from_secs(120));
+    }
+
+    #[test]
     fn plugin_install_parses_the_unverified_flag() {
         let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).map(|c| c.command);
         match parse(&["c0mpute", "plugin", "install", "transcode"]).unwrap() {
@@ -5068,12 +5123,43 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
             }
         },
         AppsCmd::Mcp { gateway } => apps_mcp::serve(gateway).await,
+        AppsCmd::Guard { cmd } => run_apps_guard(cmd).await,
         AppsCmd::Destroy { name, yes, key } => {
             if !yes {
                 anyhow::bail!("this deletes {name} and its state everywhere; pass --yes to confirm");
             }
             let id = deploy::destroy(&name, key.into(), &app_owner::unlock).await?;
             println!("deleted {name} ({id})");
+            Ok(())
+        }
+    }
+}
+
+async fn run_apps_guard(cmd: AppsGuardCmd) -> Result<()> {
+    use c0mpute_core::apps::guard;
+    match cmd {
+        AppsGuardCmd::Install => {
+            let a = guard::install().await?;
+            println!(
+                "apps egress guard in place on {} ({}, network {}); attested in {}",
+                a.bridge,
+                a.network,
+                a.network_id.get(..12).unwrap_or(&a.network_id),
+                guard::ATTESTATION_PATH
+            );
+            Ok(())
+        }
+        AppsGuardCmd::Status => match guard::verify_attested().await {
+            Ok(a) => {
+                println!("{}", serde_json::to_string_pretty(&a)?);
+                println!("ok: a non-root worker running this version trusts this guard");
+                Ok(())
+            }
+            Err(e) => anyhow::bail!("apps egress guard not attested: {e:#}\nto fix: {}", guard::FIX_HINT),
+        },
+        AppsGuardCmd::Remove => {
+            guard::remove().await?;
+            println!("removed {} and the apps guard rules (the c0mpute-apps network is left in place)", guard::ATTESTATION_PATH);
             Ok(())
         }
     }
