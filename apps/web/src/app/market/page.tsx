@@ -3,6 +3,7 @@ import { CodeBlock } from "@/components/CodeBlock";
 import { LaneMenu } from "@/components/market-lane-menu";
 import { getNodesPayload, priceLabel } from "@/lib/nodes";
 import { DYNAMIC_IDLE_SHARE, MARKET_FEE_PCT, UNDERCUT, OPERATOR_SHARE_PCT, splitPrice } from "@/lib/market";
+import { MarketGuide } from "./guide";
 
 export const metadata = {
   title: "market — c0mpute",
@@ -35,6 +36,8 @@ export default async function MarketPage() {
       </header>
 
       <LaneMenu />
+
+      <MarketGuide />
 
       <section className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ the split ]</h2>
