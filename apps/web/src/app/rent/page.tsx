@@ -21,6 +21,9 @@ export default function RentPage() {
           <strong className="accent">${PRICE_USD_PER_DAY} a day</strong>, 1 to 30 days, paid from your c0mpute balance (top it up with CoinPay; no subscription, nothing renews by
           itself). You are charged when the box is up, never for one that did not start.
         </p>
+        <p className="text-sm leading-7">
+          Need just a browser? <a href="/rent/browser">A remote TronBrowser by the minute</a>: watch and drive it from any device, share a live view, or script it over CDP.
+        </p>
       </header>
       <ul className="gallery-grid subgrid-cards" style={{ ["--card-rows" as string]: 4 }}>
         <KindCard kind="shell" />

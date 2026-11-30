@@ -2,9 +2,13 @@
 
 import { useCallback, useEffect, useState } from "react";
 
+type Kind = "shell" | "desktop" | "browser";
 type Rental = {
   id: string;
-  kind: "shell" | "desktop";
+  kind: Kind;
+  minutes?: number;
+  minutes_paid?: number;
+  browser?: { link: string; view_link: string };
   status: string;
   days: number;
   days_paid: number;
@@ -23,11 +27,15 @@ const btn = "border border-[var(--color-accent)] px-3 py-1.5 accent hover:bg-[va
 const quiet = "border border-[var(--color-rule)] px-3 py-1.5 text-[var(--color-dim)] hover:text-[var(--color-fg)] disabled:opacity-50";
 const ACTIVE = ["pending", "starting", "running", "stopping"];
 
-/** Buy a shell or desktop and manage this account's rentals. */
-export function RentPanel(p: { kind?: "shell" | "desktop"; price: number; next: string }) {
+/** Browser sessions (DIP 0041): per minute, in 5-minute blocks. */
+const PER_MINUTE = 0.005;
+
+/** Buy a shell, desktop or browser session and manage this account's rentals. */
+export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
   const [rentals, setRentals] = useState<Rental[] | null | undefined>(undefined);
-  const [kind, setKind] = useState<"shell" | "desktop">(p.kind ?? "shell");
+  const [kind, setKind] = useState<Kind>(p.kind ?? "shell");
   const [days, setDays] = useState(1);
+  const [minutes, setMinutes] = useState(30);
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<ApiError | null>(null);
@@ -75,10 +83,12 @@ export function RentPanel(p: { kind?: "shell" | "desktop"; price: number; next: 
     );
 
   const total = days * p.price;
+  const browser = kind === "browser";
+  const cap = Math.round(Math.ceil(minutes / 5) * 5 * PER_MINUTE * 1000) / 1000;
   return (
     <div className="space-y-6">
       <section className={card} id="buy">
-        <h2 className="font-bold">Rent a {kind}</h2>
+        <h2 className="font-bold">{browser ? "Start a remote browser" : `Rent a ${kind}`}</h2>
         {!p.kind && (
           <div className="flex gap-2 text-sm" role="radiogroup" aria-label="kind">
             {(["shell", "desktop"] as const).map((k) => (
@@ -88,22 +98,35 @@ export function RentPanel(p: { kind?: "shell" | "desktop"; price: number; next: 
             ))}
           </div>
         )}
+        {browser ? (
+          <label className="block text-sm">
+            at most{" "}
+            <input type="number" min={5} max={720} step={5} value={minutes} onChange={(e) => setMinutes(Math.max(5, Math.min(720, Math.floor(Number(e.target.value) || 5))))} className="w-24 ml-2 bg-transparent border border-[var(--color-rule)] px-2 py-1" /> minutes
+          </label>
+        ) : (
         <label className="block text-sm">
           days{" "}
           <input type="number" min={1} max={30} value={days} onChange={(e) => setDays(Math.max(1, Math.min(30, Math.floor(Number(e.target.value) || 1))))} className="w-20 ml-2 bg-transparent border border-[var(--color-rule)] px-2 py-1" />
         </label>
+        )}
         {kind === "shell" && (
           <label className="block text-sm space-y-1">
             <span>your SSH public key (the contents of ~/.ssh/id_ed25519.pub)</span>
             <textarea value={key} onChange={(e) => setKey(e.target.value)} rows={3} spellCheck={false} placeholder="ssh-ed25519 AAAA... you@laptop" className="w-full bg-transparent border border-[var(--color-rule)] px-2 py-1 font-mono text-xs" />
           </label>
         )}
-        <p className="text-sm">
-          <strong className="accent">${total}</strong> for {days} day{days === 1 ? "" : "s"} (${p.price}/day), charged from your balance once the box is up. Nothing is charged if it does not start.
-        </p>
+        {browser ? (
+          <p className="text-sm">
+            <strong className="accent">${PER_MINUTE}/minute</strong>, billed in 5-minute blocks while it runs, from the moment it is up. At most <strong>${cap}</strong> for {Math.ceil(minutes / 5) * 5} minutes; stop it sooner and pay less. Nothing is charged if it does not start.
+          </p>
+        ) : (
+          <p className="text-sm">
+            <strong className="accent">${total}</strong> for {days} day{days === 1 ? "" : "s"} (${p.price}/day), charged from your balance once the box is up. Nothing is charged if it does not start.
+          </p>
+        )}
         <p>
-          <button className={btn} disabled={busy || (kind === "shell" && !key.trim())} onClick={() => call("/api/v1/rentals", { kind, days, ...(kind === "shell" ? { ssh_key: key.trim() } : {}) })}>
-            {busy ? "working…" : `rent ${kind} for $${total}`}
+          <button className={btn} disabled={busy || (kind === "shell" && !key.trim())} onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : { kind, days, ...(kind === "shell" ? { ssh_key: key.trim() } : {}) })}>
+            {busy ? "working…" : browser ? `start a browser (up to $${cap})` : `rent ${kind} for $${total}`}
           </button>
         </p>
         {err && (
@@ -129,7 +152,24 @@ export function RentPanel(p: { kind?: "shell" | "desktop"; price: number; next: 
               </p>
               {r.status === "running" && r.connect && (
                 <div className="text-sm space-y-1">
-                  {r.kind === "shell" ? (
+                  {r.kind === "browser" ? (
+                    <>
+                      <p>
+                        <a href={r.connect}>watch and drive it →</a> <span className="text-[var(--color-dim)] text-xs">(works on a phone)</span>
+                      </p>
+                      {r.browser?.view_link && (
+                        <p className="text-xs">
+                          watch-only link to share:{" "}
+                          <button className="underline" onClick={() => navigator.clipboard?.writeText(r.browser!.view_link)}>
+                            copy
+                          </button>
+                        </p>
+                      )}
+                      <p className="text-xs text-[var(--color-dim)]">
+                        From code: <code>c0mpute rent cdp {r.id}</code>, then Puppeteer or Playwright on <code>http://127.0.0.1:9222</code>. Anyone with the drive link can use it until it ends.
+                      </p>
+                    </>
+                  ) : r.kind === "shell" ? (
                     <pre className="text-xs overflow-x-auto p-2 border border-[var(--color-rule)]">{r.connect}</pre>
                   ) : (
                     <>
@@ -144,14 +184,21 @@ export function RentPanel(p: { kind?: "shell" | "desktop"; price: number; next: 
                     </>
                   )}
                   <p className="text-xs text-[var(--color-dim)]">
-                    until {r.expires_at?.replace("T", " ").slice(0, 16)} UTC · {r.days_paid} day{r.days_paid === 1 ? "" : "s"} paid (${r.charged_usd})
+                    {r.kind === "browser"
+                      ? `${r.minutes_paid} of ${r.minutes} minutes paid ($${r.charged_usd}) · paid through ${r.expires_at?.replace("T", " ").slice(11, 16)} UTC`
+                      : `until ${r.expires_at?.replace("T", " ").slice(0, 16)} UTC · ${r.days_paid} day${r.days_paid === 1 ? "" : "s"} paid ($${r.charged_usd})`}
                   </p>
                 </div>
               )}
               {r.error && <p className="text-xs text-[var(--color-dim)]">{r.error}</p>}
               {ACTIVE.includes(r.status) && (
                 <p className="flex flex-wrap gap-2 text-sm">
-                  {r.status === "running" && (
+                  {r.status === "running" && r.kind === "browser" && (
+                    <button className={quiet} disabled={busy} onClick={() => call(`/api/v1/rentals/${r.id}/extend`, { minutes: 30 })}>
+                      +30 minutes (cap)
+                    </button>
+                  )}
+                  {r.status === "running" && r.kind !== "browser" && (
                     <button className={quiet} disabled={busy} onClick={() => call(`/api/v1/rentals/${r.id}/extend`, { days: 1 })}>
                       +1 day (${p.price})
                     </button>

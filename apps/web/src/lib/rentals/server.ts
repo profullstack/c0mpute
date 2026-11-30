@@ -1,7 +1,8 @@
 // Server wiring for rentals (DIP 0038): SQLite Cloud, the Infernet house charge
-// (kinds rent.shell / rent.desktop), the balance check and the host list.
+// (kinds rent.shell / rent.desktop / rent.browser), the balance check and the host list.
 
 import { balanceFor, cloudSql, env, infernet, json, siteUrl } from "../chat/server";
+import { houseFeeRate } from "../billing/house-fee";
 import { createRentalsService, parseHosts, RentalError, type Charger, type RentalsService } from "./service";
 import { createRentalsStore } from "./store";
 
@@ -45,6 +46,7 @@ export const rentalsService = () =>
       const b = (await balanceFor(sub)) as { admin?: unknown } | null;
       return b?.admin === true;
     },
+    houseFeeRate: () => houseFeeRate(env("C0MPUTE_HOUSE_FEE_RATE")),
     topUpUrl: `${siteUrl()}/checkout`,
   }));
 

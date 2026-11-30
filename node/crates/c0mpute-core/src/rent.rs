@@ -57,6 +57,8 @@ pub const CAPS: &[&str] = &["CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE", "FOWNER
 pub enum Kind {
     Shell,
     Desktop,
+    /// A remote browser session (DIP 0041): tron-headless with CDP on loopback.
+    Browser,
 }
 
 impl Kind {
@@ -64,12 +66,14 @@ impl Kind {
         match self {
             Kind::Shell => "shell",
             Kind::Desktop => "desktop",
+            Kind::Browser => "browser",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
         match s {
             "shell" => Some(Kind::Shell),
             "desktop" => Some(Kind::Desktop),
+            "browser" => Some(Kind::Browser),
             _ => None,
         }
     }
@@ -79,6 +83,8 @@ impl Kind {
             Kind::Shell => "lscr.io/linuxserver/openssh-server@sha256:6e3ca2367a25ad4601ccc5170c283314bbe8ae3d472ede127a606a751cba5efb",
             // Debian + Xfce + TigerVNC (ConSol), runs as uid 1000, no s6.
             Kind::Desktop => crate::desktop::IMAGE,
+            // TronBrowser headless (amd64), CDP on 9222, runs as uid 1000.
+            Kind::Browser => crate::browse::IMAGE,
         }
     }
     /// The port inside the container: sshd, or VNC.
@@ -86,21 +92,28 @@ impl Kind {
         match self {
             Kind::Shell => 2222,
             Kind::Desktop => crate::desktop::VNC_PORT,
+            Kind::Browser => crate::browse::CDP_PORT,
         }
     }
     pub fn memory_mb(self) -> u64 {
         match self {
             Kind::Shell => 1024,
             Kind::Desktop => 4096,
+            Kind::Browser => 2048,
         }
     }
     pub fn cpus(self) -> f64 {
         match self {
             Kind::Shell => 1.0,
             Kind::Desktop => 2.0,
+            Kind::Browser => 1.0,
         }
     }
-    pub const ALL: [Kind; 2] = [Kind::Shell, Kind::Desktop];
+    /// Reached over the c0mpute network only: published on loopback.
+    pub fn loopback_only(self) -> bool {
+        self != Kind::Shell
+    }
+    pub const ALL: [Kind; 3] = [Kind::Shell, Kind::Desktop, Kind::Browser];
 }
 
 /// `[rent]`: the opt-in host side of rent-a-shell / rent-a-desktop.
@@ -182,6 +195,7 @@ pub fn refuse(d: &Desired, cfg: &RentConfig, now: u64) -> Option<String> {
     match d.kind {
         Kind::Shell if !d.ssh_key.as_deref().is_some_and(valid_ssh_key) => Some("a shell needs one valid SSH public key".into()),
         Kind::Desktop if !d.password.as_deref().is_some_and(valid_password) => Some("a desktop needs a 12-64 character password".into()),
+        Kind::Browser if !d.password.as_deref().is_some_and(valid_password) => Some("a browser session needs a 12-64 character secret".into()),
         _ => None,
     }
 }
@@ -212,7 +226,7 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         ("--memory", mem.clone()),
         ("--memory-swap", mem),
         ("--cpus", format!("{}", k.cpus())),
-        ("--pids-limit", if k == Kind::Desktop { "1024".to_string() } else { "512".to_string() }),
+        ("--pids-limit", if k == Kind::Shell { "512".to_string() } else { "1024".to_string() }),
         ("--security-opt", "no-new-privileges".into()),
         ("--cap-drop", "ALL".into()),
         ("--log-opt", "max-size=5m".into()),
@@ -230,7 +244,7 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
             a.push((*c).into());
         }
     }
-    if k == Kind::Desktop {
+    if k != Kind::Shell {
         a.push("--shm-size".into());
         a.push("1g".into());
     }
@@ -239,11 +253,8 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         a.push(format!("{lk}={lv}"));
     }
     a.push("-p".into());
-    // A desktop is reached over the c0mpute network only: loopback publish.
-    a.push(match k {
-        Kind::Shell => format!("{host_port}:{}/tcp", k.container_port()),
-        Kind::Desktop => format!("127.0.0.1:{host_port}:{}/tcp", k.container_port()),
-    });
+    // Desktops and browsers are reached over the c0mpute network only: loopback publish.
+    a.push(if k.loopback_only() { format!("127.0.0.1:{host_port}:{}/tcp", k.container_port()) } else { format!("{host_port}:{}/tcp", k.container_port()) });
     let mut env: Vec<(String, String)> = vec![("TZ".into(), "Etc/UTC".into())];
     if k == Kind::Shell {
         env.push(("PUID".into(), "1000".into()));
@@ -261,13 +272,14 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
             env.push(("VNC_RESOLUTION".into(), crate::desktop::DEFAULT_RESOLUTION.into()));
             env.push(("VNC_VIEW_ONLY".into(), "false".into()));
         }
+        Kind::Browser => env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into())),
     }
     for (ek, ev) in env {
         a.push("-e".into());
         a.push(format!("{ek}={ev}"));
     }
     a.push(k.image().into());
-    // ConSol's entrypoint starts VNC, then execs this CMD.
+    // ConSol's entrypoint starts VNC, tron-headless's starts Chromium; both then run this CMD.
     a.extend(wait_cmd());
     a
 }
@@ -601,6 +613,16 @@ mod tests {
         assert!(j.contains("--shm-size 1g") && j.contains("-p 127.0.0.1:28002:5901/tcp") && j.contains("VNC_PW=Correct-Horse-9") && j.contains("--memory 4096m"));
         assert!(!a.iter().any(|x| x == "--cap-add"), "the desktop keeps no capabilities");
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
+        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()) };
+        let a = create_argv(&b, 28003);
+        let j = a.join(" ");
+        assert!(j.contains("-p 127.0.0.1:28003:9222/tcp") && j.contains("--shm-size 1g") && j.contains("--memory 2048m") && j.contains("TRON_WINDOW=1280,800"), "{j}");
+        assert!(!a.iter().any(|x| x == "--cap-add"), "the browser keeps no capabilities");
+        assert!(!j.contains("Correct-Horse-9"), "the session secret never reaches the container");
+        assert!(a.contains(&Kind::Browser.image().to_string()) && Kind::Browser.image().contains("@sha256:"));
+        assert!(a.last().unwrap().contains(EXPIRES_FILE));
+        assert!(refuse(&Desired { password: None, ..b.clone() }, &RentConfig::default(), 1).is_some(), "a browser needs its secret");
+        assert_eq!(Kind::parse("browser"), Some(Kind::Browser));
     }
 
     #[test]

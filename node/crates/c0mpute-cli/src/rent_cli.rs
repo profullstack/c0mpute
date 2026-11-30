@@ -1,7 +1,8 @@
-//! `c0mpute rent shell|desktop|list|show|extend|stop`: rent a Linux shell
-//! (SSH) or a browser desktop by the day from c0mpute.com (DIP 0038), and
-//! `c0mpute rent marketer ...`: an AI marketer billed at 2x cost (DIP 0039).
-//! Paid from your c0mpute balance (CoinPay sign-in: `c0mpute login`).
+//! `c0mpute rent shell|desktop|browser|list|show|extend|stop|connect|cdp`:
+//! rent a Linux shell (SSH) or a browser desktop by the day (DIP 0038), or a
+//! remote browser by the minute (DIP 0041), and `c0mpute rent marketer ...`:
+//! an AI marketer billed at 2x cost (DIP 0039). Paid from your c0mpute
+//! balance (CoinPay sign-in: `c0mpute login`).
 
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use crate::ai_chat::{api_error, base_url, client, require_key};
 
 #[derive(Parser, Debug)]
-#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH), a browser desktop or an AI marketer, paid from your c0mpute balance")]
+#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH) or a desktop by the day, a remote browser by the minute, or an AI marketer, paid from your c0mpute balance")]
 struct RentCli {
     /// c0mpute site URL (default https://c0mpute.com, or $C0MPUTE_URL).
     #[arg(long, global = true)]
@@ -45,6 +46,16 @@ enum Sub {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Start a remote browser (TronBrowser headless) by the minute: watch and
+    /// drive it at c0mpute.com/browse, or from code with `c0mpute rent cdp`.
+    Browser {
+        /// Most minutes it may run (5-720): your spend cap. Billed in 5-minute
+        /// blocks as it runs, from the moment it is up.
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Your rentals.
     #[command(alias = "ls")]
     List,
@@ -69,6 +80,17 @@ enum Sub {
         id: String,
         #[arg(long, default_value = "127.0.0.1:5901")]
         listen: std::net::SocketAddr,
+    },
+    /// Serve a running browser session as a local Chrome DevTools endpoint:
+    /// point Puppeteer (browserURL), Playwright (connectOverCDP) or any CDP
+    /// client at http://<listen>. End to end over the c0mpute network.
+    Cdp {
+        id: String,
+        #[arg(long, default_value = "127.0.0.1:9222")]
+        listen: std::net::SocketAddr,
+        /// Watch only: the host refuses anything but the screencast.
+        #[arg(long)]
+        view: bool,
     },
 }
 
@@ -215,6 +237,29 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "desktop", "days": days}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
+        Sub::Browser { minutes, no_wait } => {
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "browser", "minutes": minutes}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
+        Sub::Cdp { id, listen, view } => {
+            let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
+            let r = &v["rental"];
+            let b = &r["browser"];
+            let tok = if view { b["view_token"].as_str() } else { b["token"].as_str() };
+            let (Some(host), Some(token)) = (b["host"].as_str(), tok) else {
+                bail!("{id} is not a running browser session ({})", r["status"].as_str().unwrap_or("?"));
+            };
+            let rid = r["id"].as_str().unwrap_or(&id).to_string();
+            let sup = c0mpute_core::Supervisor::boot_buyer(c0mpute_core::Config::default()).await?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            eprintln!("reaching {rid} on host {host} over the c0mpute network ...");
+            let (probe, access) = c0mpute_core::browse::open_session(&sup.libp2p, host, &rid, token, Duration::from_secs(60)).await?;
+            drop(probe);
+            println!("CDP endpoint ({}): http://{listen}  (webSocketDebuggerUrl ws://{listen}/devtools/browser/c0mpute)", access.name());
+            println!("  puppeteer.connect({{ browserURL: \"http://{listen}\" }})   |   chromium.connectOverCDP(\"http://{listen}\")");
+            println!("  billed per minute until it ends ({}); Ctrl-C stops the endpoint, not the browser", r["expires_at"].as_str().unwrap_or("-"));
+            c0mpute_core::browse::serve_cdp(sup.libp2p.clone(), host.to_string(), rid, token.to_string(), listen).await
+        }
         Sub::List => {
             let v = call(&url, &key, reqwest::Method::GET, "/api/v1/rentals", None).await?;
             if cli.json {
@@ -339,6 +384,14 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
     println!("{}", summary(r));
     if let Some(p) = r["password"].as_str() {
         println!("  VNC password: {p}");
+    }
+    if let Some(link) = r["browser"]["link"].as_str() {
+        println!("  watch and drive it (phone too): {link}");
+        if let Some(v) = r["browser"]["view_link"].as_str() {
+            println!("  watch-only link to share: {v}");
+        }
+        println!("  from code: c0mpute rent cdp {}  (then Puppeteer/Playwright on http://127.0.0.1:9222)", r["id"].as_str().unwrap_or("<id>"));
+        println!("  ${}/minute, billed in 5-minute blocks; `c0mpute rent stop {}` ends it", r["price_usd_per_minute"].as_f64().unwrap_or(0.0), r["id"].as_str().unwrap_or("<id>"));
     }
     if let Some(link) = r["desktop"]["link"].as_str() {
         println!("  open on any device (phone too): {link}");

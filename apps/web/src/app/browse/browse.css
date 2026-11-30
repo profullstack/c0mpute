@@ -1,0 +1,225 @@
+/* c0mpute browse: mobile first. Colors come from the site tokens. */
+
+.bw-home {
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 1.5rem 1rem calc(3rem + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 1.75rem;
+  font-size: 0.9rem;
+  line-height: 1.7;
+}
+.bw-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+.bw-section h1 {
+  font-size: 1.4rem;
+  font-weight: 700;
+}
+.bw-section h2 {
+  font-weight: 600;
+  color: var(--color-fg);
+}
+.bw-dim {
+  color: var(--color-dim);
+}
+.bw-warn {
+  color: var(--color-warn);
+}
+.bw-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+.bw-input {
+  flex: 1 1 12rem;
+  min-height: 44px;
+  padding: 0 0.75rem;
+  background: transparent;
+  border: 1px solid var(--color-rule);
+  color: var(--color-fg);
+  border-radius: 6px;
+  min-width: 0;
+}
+.bw-btn {
+  min-height: 44px;
+  padding: 0 1rem;
+  border: 1px solid var(--color-accent);
+  color: var(--color-accent);
+  background: transparent;
+  border-radius: 6px;
+}
+.bw-quiet {
+  border-color: var(--color-rule);
+  color: var(--color-dim);
+}
+.bw-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.bw-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  border: 1px solid var(--color-line);
+  background: var(--color-card);
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  word-break: break-all;
+}
+.bw-link {
+  text-align: left;
+  color: var(--color-accent);
+  background: none;
+  border: 0;
+  min-height: 44px;
+}
+
+/* The viewer fills the screen. */
+.bw-app {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-bg, #0a0a0b);
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  z-index: 50;
+}
+.bw-tabs {
+  display: flex;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--color-line);
+  flex: none;
+}
+.bw-tab {
+  display: flex;
+  align-items: center;
+  max-width: 14rem;
+  min-width: 6rem;
+  border: 1px solid var(--color-line);
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+  background: var(--color-panel);
+}
+.bw-tab-on {
+  background: var(--color-card);
+  border-color: var(--color-accent-dim);
+}
+.bw-tab-title {
+  flex: 1;
+  min-height: 36px;
+  padding: 0 0.6rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+  font-size: 0.8rem;
+  background: none;
+  border: 0;
+  color: var(--color-fg);
+}
+.bw-tab-x,
+.bw-tab-new {
+  min-width: 36px;
+  min-height: 36px;
+  background: none;
+  border: 0;
+  color: var(--color-dim);
+}
+.bw-bar {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.35rem;
+  align-items: center;
+  flex: none;
+}
+.bw-nav {
+  min-width: 40px;
+  min-height: 40px;
+  border: 1px solid var(--color-rule);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-fg);
+  font-size: 1.05rem;
+}
+.bw-url {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 0.6rem;
+  border: 1px solid var(--color-rule);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-fg);
+  font-size: 16px; /* no iOS zoom on focus */
+}
+.bw-banner {
+  flex: none;
+  text-align: center;
+  font-size: 0.8rem;
+  padding: 0.2rem;
+  color: var(--color-dim);
+  border-bottom: 1px solid var(--color-line);
+}
+.bw-screen {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+}
+.bw-frame {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.bw-frame:not([src]) {
+  visibility: hidden;
+}
+.bw-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 1rem;
+  color: var(--color-dim);
+}
+.bw-keys {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  font-size: 16px;
+}
+.bw-status {
+  flex: none;
+  font-size: 0.75rem;
+  color: var(--color-dim);
+  padding: 0.2rem 0.5rem;
+}
+
+@media (min-width: 48rem) {
+  .bw-bar {
+    padding: 0.5rem;
+  }
+}
