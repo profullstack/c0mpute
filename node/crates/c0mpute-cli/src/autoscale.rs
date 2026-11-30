@@ -151,6 +151,19 @@ pub struct PoolCfg {
     /// this multiple of 7d rent plus a week of the new node. 0 = off.
     #[serde(default)]
     pub payback_multiple: f64,
+    /// Growth: reinvest this share of trailing-7d surplus (earned from other
+    /// buyers on c0mpute.com, less the operator's fixed GPU spend) into the
+    /// pool. 0 = off (the pool keeps max_nodes / max_usd_per_day). With it on,
+    /// max_usd_per_day becomes the SEED budget and max_nodes the floor; both grow
+    /// with surplus, up to the ceilings, and shrink when it does. Pool spend
+    /// over a week then stays at or under 7 x seed + share x surplus, so the
+    /// fleet keeps (1 - share) of its surplus as profit.
+    #[serde(default)]
+    pub reinvest_share: f64,
+    #[serde(default = "d_ceiling_nodes")]
+    pub max_nodes_ceiling: u32,
+    #[serde(default = "d_ceiling_usd")]
+    pub max_usd_per_day_ceiling: f64,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
@@ -161,6 +174,12 @@ pub struct PoolCfg {
 }
 fn d_one() -> u32 {
     1
+}
+fn d_ceiling_nodes() -> u32 {
+    8
+}
+fn d_ceiling_usd() -> f64 {
+    50.0
 }
 fn d_one_u64() -> u64 {
     1
@@ -349,6 +368,15 @@ pub fn parse_config(text: &str) -> Result<Config> {
         }
         if p.max_nodes == 0 || p.max_nodes > 16 {
             bail!("pool {:?}: max_nodes must be 1..=16", p.name);
+        }
+        if !(p.reinvest_share.is_finite() && (0.0..1.0).contains(&p.reinvest_share)) {
+            bail!("pool {:?}: reinvest_share must be 0 (off) up to but under 1 (keep some profit)", p.name);
+        }
+        if p.max_nodes_ceiling < p.max_nodes || p.max_nodes_ceiling > 64 {
+            bail!("pool {:?}: max_nodes_ceiling must be max_nodes..=64", p.name);
+        }
+        if !(p.max_usd_per_day_ceiling.is_finite() && p.max_usd_per_day_ceiling >= p.max_usd_per_day) {
+            bail!("pool {:?}: max_usd_per_day_ceiling must be at least max_usd_per_day", p.name);
         }
         if !(p.payback_multiple.is_finite() && p.payback_multiple >= 0.0) {
             bail!("pool {:?}: payback_multiple must be >= 0", p.name);
@@ -1456,6 +1484,46 @@ pub struct PoolState {
     pub last_tick_ms: u64,
     #[serde(default)]
     pub reason: String,
+    /// Growth: the limits the governor set from profit, and when / why.
+    #[serde(default)]
+    pub eff_max_nodes: Option<u32>,
+    #[serde(default)]
+    pub eff_max_usd_per_day: Option<f64>,
+    #[serde(default)]
+    pub growth_at_ms: u64,
+    #[serde(default)]
+    pub growth: String,
+}
+
+/// The node cap in force: the governor's when growth is on, else the config's.
+pub fn cap_nodes(p: &PoolCfg, ps: &PoolState) -> u32 {
+    ps.eff_max_nodes.unwrap_or(p.max_nodes).clamp(1, p.max_nodes_ceiling.max(p.max_nodes))
+}
+/// The daily budget in force.
+pub fn cap_usd(p: &PoolCfg, ps: &PoolState) -> f64 {
+    ps.eff_max_usd_per_day.unwrap_or(p.max_usd_per_day).clamp(0.0, p.max_usd_per_day_ceiling.max(p.max_usd_per_day))
+}
+
+/**
+ * The growth governor (pure): from trailing-7d earnings from other buyers and
+ * the operator's fixed GPU spend, the pool's node cap and daily budget.
+ * budget = seed + share x surplus / 7, surplus = earned - fixed spend (>= 0);
+ * nodes = budget / (a node all day at the price cap), never under max_nodes.
+ */
+pub fn growth_limits(p: &PoolCfg, earned_7d: f64, fixed_spend_7d: f64) -> (u32, f64, String) {
+    if p.reinvest_share <= 0.0 {
+        return (p.max_nodes, p.max_usd_per_day, "growth off".into());
+    }
+    let surplus = (earned_7d - fixed_spend_7d.max(0.0)).max(0.0);
+    let budget = (p.max_usd_per_day + p.reinvest_share * surplus / 7.0).min(p.max_usd_per_day_ceiling);
+    let node_day = (p.rent.max_usd_per_hour * 24.0).max(0.01);
+    let nodes = ((budget / node_day).floor() as u32).max(p.max_nodes).min(p.max_nodes_ceiling);
+    let why = format!(
+        "7d earned ${earned_7d:.2} - fixed GPU spend ${:.2} = surplus ${surplus:.2}; reinvest {:.0}% -> ${budget:.2}/day, {nodes} node(s)",
+        fixed_spend_7d.max(0.0),
+        p.reinvest_share * 100.0
+    );
+    (nodes, budget, why)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1526,15 +1594,15 @@ pub fn scale_out_ok(p: &PoolCfg, ps: &PoolState, waiting: u64, now: u64, price: 
     if ps.demand_since_ms == 0 || now.saturating_sub(ps.demand_since_ms) < p.scale_out_minutes * 60_000 {
         return Err(format!("demand not yet sustained {} min", p.scale_out_minutes));
     }
-    if ps.members.len() as u32 >= p.max_nodes {
-        return Err(format!("at max_nodes {}", p.max_nodes));
+    if ps.members.len() as u32 >= cap_nodes(p, ps) {
+        return Err(format!("at max_nodes {}", cap_nodes(p, ps)));
     }
     if ps.members.iter().any(|m| m.serving_since_ms.is_none()) {
         return Err("a node is still booting".into());
     }
     let burn: f64 = ps.members.iter().map(|m| m.usd_per_hour).sum::<f64>() + price;
-    if ps.spent_today_usd + burn > p.max_usd_per_day {
-        return Err(format!("daily cap: ${:.2} spent + ${burn:.3}/h would pass ${:.2}", ps.spent_today_usd, p.max_usd_per_day));
+    if ps.spent_today_usd + burn > cap_usd(p, ps) {
+        return Err(format!("daily cap: ${:.2} spent + ${burn:.3}/h would pass ${:.2}", ps.spent_today_usd, cap_usd(p, ps)));
     }
     Ok(())
 }
@@ -1578,6 +1646,36 @@ fn pool_log(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState, msg: String) {
     }
 }
 
+/// Refresh the pool's limits from profit (hourly). Unreadable earnings fall back to the seed limits.
+async fn govern(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState) {
+    ps.growth_at_ms = now_ms();
+    let (nodes, budget, why) = match earnings_7d(ctx).await {
+        Ok((earned, spend)) => growth_limits(p, earned, spend),
+        Err(e) => (p.max_nodes, p.max_usd_per_day, format!("earnings unreadable ({e:#}); seed limits")),
+    };
+    if ps.eff_max_nodes != Some(nodes) || ps.eff_max_usd_per_day.map(|b| (b - budget).abs() > 0.005) != Some(false) {
+        log(ctx, &format!("pool {}", p.name), &format!("growth: {why}"));
+    }
+    ps.eff_max_nodes = Some(nodes);
+    ps.eff_max_usd_per_day = Some(budget);
+    ps.growth = why;
+}
+
+/// Put a pool box on the operator's dashboard (and account), so what it earns counts as profit.
+async fn report_member(ctx: &Ctx, p: &PoolCfg, m: &Member, state: &str) {
+    if !ctx.cfg.report || ctx.dry_run || p.dry_run {
+        return;
+    }
+    let Ok(key) = crate::ai_chat::require_key() else { return };
+    let body = json!({
+        "node": m.node, "provider": "vast", "instance": m.instance, "state": state,
+        "reason": format!("pool {} slot {}", p.name, m.slot), "at_ms": now_ms(), "saved_usd": 0.0,
+        "running_usd_per_hour": m.usd_per_hour, "stopped_usd_per_hour": 0.0,
+        "idle_minutes": p.idle_minutes, "models": p.models,
+    });
+    let _ = ctx.http.post(format!("{}/api/v1/operator/autoscale", ctx.site)).bearer_auth(key).json(&body).timeout(Duration::from_secs(15)).send().await;
+}
+
 async fn pool_tick(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState) -> Result<()> {
     let now = now_ms();
     let dry = ctx.dry_run || p.dry_run;
@@ -1588,10 +1686,14 @@ async fn pool_tick(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState) -> Result<()> {
     let name = format!("pool {}", p.name);
 
     // Daily cap reached: tear the pool down.
-    if ps.spent_today_usd >= p.max_usd_per_day && !ps.members.is_empty() && !dry {
+    if p.reinvest_share > 0.0 && now.saturating_sub(ps.growth_at_ms) >= 3_600_000 {
+        govern(ctx, p, ps).await;
+    }
+    let budget = cap_usd(p, ps);
+    if ps.spent_today_usd >= budget && !ps.members.is_empty() && !dry {
         for m in std::mem::take(&mut ps.members) {
             let r = prov.vast_destroy(&m.instance).await;
-            log(ctx, &name, &format!("daily cap ${:.2} reached: destroyed {} ({})", p.max_usd_per_day, m.instance, if r.is_ok() { "ok" } else { "FAILED, destroy by hand" }));
+            log(ctx, &name, &format!("daily cap ${budget:.2} reached: destroyed {} ({})", m.instance, if r.is_ok() { "ok" } else { "FAILED, destroy by hand" }));
         }
     }
 
@@ -1608,6 +1710,7 @@ async fn pool_tick(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState) -> Result<()> {
         match m.serving_since_ms {
             None if serving => {
                 m.serving_since_ms = Some(now);
+                report_member(ctx, p, &m, "running").await;
                 log(ctx, &name, &format!("slot {} ({}) serving {} s after the rent", m.slot, m.instance, now.saturating_sub(m.created_ms) / 1000));
             }
             None if now.saturating_sub(m.created_ms) > p.boot_timeout_minutes * 60_000 => {
@@ -1692,7 +1795,7 @@ async fn pool_tick(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState) -> Result<()> {
         }
     }
     let used: Vec<u32> = ps.members.iter().map(|m| m.slot).collect();
-    let slot = (0..p.max_nodes).find(|s| !used.contains(s)).unwrap_or(0);
+    let slot = (0..cap_nodes(p, ps)).find(|s| !used.contains(s)).unwrap_or(0);
     let (peer, key) = slot_identity(&p.name, slot)?;
     if dry {
         pool_log(ctx, p, ps, format!("[dry-run] would rent slot {slot} on offer {offer} ({desc}, ${price:.4}/h) for {waiting} waiting"));
@@ -1704,7 +1807,9 @@ async fn pool_tick(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState) -> Result<()> {
     let label = format!("{} pool {} slot {slot}", p.rent.label.clone().unwrap_or_else(|| "c0mpute-autoscale".into()), p.name);
     let id = prov.vast_create(offer, &p.rent, env, &label).await?;
     log(ctx, &name, &format!("rented slot {slot} = {id} (offer {offer}, {desc}, ${price:.4}/h) for {waiting} waiting job(s)"));
-    ps.members.push(Member { slot, instance: id, node: peer, usd_per_hour: price, created_ms: now, serving_since_ms: None });
+    let member = Member { slot, instance: id, node: peer, usd_per_hour: price, created_ms: now, serving_since_ms: None };
+    report_member(ctx, p, &member, "starting").await;
+    ps.members.push(member);
     ps.demand_since_ms = 0;
     ps.reason = format!("rented slot {slot}");
     Ok(())
@@ -1784,10 +1889,11 @@ pub async fn run(args: AutoscaleArgs) -> Result<()> {
                 let ps = pools.pools.get(&p.name).cloned().unwrap_or_default();
                 if as_json {
                     out.push(json!({"pool": p.name, "members": ps.members, "spent_today_usd": ps.spent_today_usd, "spent_total_usd": ps.spent_total_usd,
-                        "max_usd_per_day": p.max_usd_per_day, "max_nodes": p.max_nodes, "reason": ps.reason}));
+                        "max_usd_per_day": cap_usd(p, &ps), "max_nodes": cap_nodes(p, &ps), "growth": ps.growth, "reason": ps.reason}));
                 } else {
-                    println!("pool {}  {}/{} nodes  today=${:.2} of ${:.2}  total=${:.2}{}\n  reason: {}",
-                        p.name, ps.members.len(), p.max_nodes, ps.spent_today_usd, p.max_usd_per_day, ps.spent_total_usd, if p.dry_run { "  [dry-run]" } else { "" }, ps.reason);
+                    println!("pool {}  {}/{} nodes  today=${:.2} of ${:.2}  total=${:.2}{}\n  reason: {}{}",
+                        p.name, ps.members.len(), cap_nodes(p, &ps), ps.spent_today_usd, cap_usd(p, &ps), ps.spent_total_usd, if p.dry_run { "  [dry-run]" } else { "" }, ps.reason,
+                        if ps.growth.is_empty() { String::new() } else { format!("\n  growth: {}", ps.growth) });
                     for m in &ps.members {
                         println!("  slot {} instance {} node {} ${:.4}/h {}", m.slot, m.instance, &m.node[m.node.len().saturating_sub(8)..], m.usd_per_hour,
                             if m.serving_since_ms.is_some() { "serving" } else { "booting" });
@@ -2076,6 +2182,34 @@ onstart_file = "~/on.sh"
         assert!(scale_out_ok(&p, &ps, 5, now, 0.1).unwrap_err().contains("booting"));
         ps.members = vec![m(0, Some(1)), m(1, Some(1))];
         assert!(scale_out_ok(&p, &ps, 5, now, 0.1).unwrap_err().contains("max_nodes"));
+    }
+
+    #[test]
+    fn growth_reinvests_a_share_of_surplus_and_shrinks_with_it() {
+        let mut p = parse_config(&POOL.replace("max_usd_per_day = 3", "max_usd_per_day = 1\nreinvest_share = 0.8\nmax_nodes_ceiling = 6\nmax_usd_per_day_ceiling = 20"))
+            .unwrap()
+            .pools
+            .remove(0);
+        // No surplus: seed budget and the node floor.
+        let (n, b, _) = growth_limits(&p, 0.0, 14.6);
+        assert_eq!((n, b), (2, 1.0));
+        // $70/7d earned over $14 fixed spend: 0.8 x 56 / 7 = $6.40 + $1 seed = $7.40; 7.40 / 2.88 = 2 nodes.
+        let (n, b, why) = growth_limits(&p, 70.0, 14.0);
+        assert!((b - 7.4).abs() < 1e-9, "{why}");
+        assert_eq!(n, 2);
+        // Big surplus hits the ceilings.
+        let (n, b, _) = growth_limits(&p, 10_000.0, 0.0);
+        assert_eq!((n, b), (6, 20.0));
+        // Spend over a week never exceeds 7 x seed + share x surplus: profit >= (1 - share) x surplus - 7 x seed.
+        let (_, b, _) = growth_limits(&p, 140.0, 0.0);
+        assert!(b * 7.0 <= 7.0 * 1.0 + 0.8 * 140.0 + 1e-9);
+        // Off: config limits.
+        p.reinvest_share = 0.0;
+        assert_eq!(growth_limits(&p, 10_000.0, 0.0).0, 2);
+        // The caps in force come from the governor's state, clamped to the ceilings.
+        let ps = PoolState { eff_max_nodes: Some(99), eff_max_usd_per_day: Some(999.0), ..Default::default() };
+        assert_eq!((cap_nodes(&p, &ps), cap_usd(&p, &ps)), (6, 20.0));
+        assert!(parse_config(&POOL.replace("max_usd_per_day = 3", "max_usd_per_day = 3\nreinvest_share = 1")).is_err());
     }
 
     #[test]
