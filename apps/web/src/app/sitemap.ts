@@ -19,6 +19,7 @@ const staticPages: MetadataRoute.Sitemap = [
   { url: `${BASE}/chat`,               priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/train`,              priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/apps`,               priority: 0.9,  changeFrequency: "weekly" },
+  { url: `${BASE}/desktop`,            priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/gallery`,            priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/experts`,            priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/advisor/finance`,    priority: 0.9,  changeFrequency: "weekly" },

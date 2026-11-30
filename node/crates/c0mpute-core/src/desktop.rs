@@ -41,9 +41,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use c0mpute_net::topics::{JobOffer, JobStatus};
-use c0mpute_net::{Libp2pNetwork, Network};
+use c0mpute_net::Libp2pNetwork;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
-use libp2p::{PeerId, StreamProtocol};
+use c0mpute_net::libp2p::swarm::Stream as P2pStream;
+use c0mpute_net::libp2p::{PeerId, StreamProtocol};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -419,7 +420,7 @@ pub async fn pipe<S: AsyncRead + AsyncWrite + Unpin + Send>(s: S, tcp: tokio::ne
 }
 
 /// Open a session to a desktop: dial the worker, open the stream, shake hands.
-pub async fn open_session(net: &Libp2pNetwork, worker: &str, id: &str, token: &str, timeout: Duration) -> Result<libp2p::Stream> {
+pub async fn open_session(net: &Libp2pNetwork, worker: &str, id: &str, token: &str, timeout: Duration) -> Result<P2pStream> {
     let peer: PeerId = worker.parse().context("worker is not a peer id")?;
     let mut s = tokio::time::timeout(timeout, async { net.stream_control().open_stream(peer, PROTOCOL).await.map_err(|e| anyhow!("{e}")) })
         .await
@@ -695,7 +696,7 @@ impl Worker {
         }))
     }
 
-    async fn session(&self, mut stream: libp2p::Stream) -> Result<()> {
+    async fn session(&self, mut stream: P2pStream) -> Result<()> {
         let line = tokio::time::timeout(Duration::from_secs(15), read_line(&mut stream, MAX_HELLO)).await.context("no hello")??;
         let hello: Hello = serde_json::from_str(&line).context("hello is not JSON")?;
         let port = match authorize(&self.snapshot(), &hello, now_secs()) {

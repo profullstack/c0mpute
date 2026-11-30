@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@c0mpute/shared": "workspace:*",
+    "@novnc/novnc": "1.7.0",
     "@profullstack/chat-plugins": "^0.4.0",
     "@profullstack/checkout": "^0.1.0",
     "@profullstack/coinpay-onboard": "^0.5.1",

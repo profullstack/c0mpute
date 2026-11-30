@@ -501,6 +501,46 @@ c0mpute apps destroy api --yes            # from anywhere`,
       { href: `${REPO}/docs/apps.md`, label: "apps docs" },
     ],
   },
+  {
+    slug: "desktop",
+    label: "c0mpute desktop",
+    desc: "rent a Linux desktop for $5/day, VNC over the network",
+    summary:
+      "Rent a Linux desktop (Debian + Xfce) on a c0mpute worker by the day, $5 a day by default, and use it from a phone or any browser with the c0mpute.com/desktop app. VNC travels over the c0mpute network: the worker opens no ports, and the desktop and its files are wiped when the rental ends.",
+    install: INSTALL,
+    example: `c0mpute desktop rent --days 1`,
+    result:
+      "A worker wins the auction and starts the desktop. The CLI prints its id and a c0mpute.com/desktop link: open it on any device and tap connect. Anyone with the link can use the desktop until it ends, so keep it private.",
+    useCases: [
+      {
+        title: "A full desktop on your phone",
+        text: "Rent a portrait screen, open the link on your phone and add the desktop app to your home screen. The toolbar has a keyboard, ctrl, alt, esc, tab, right click and clipboard paste. Browser sessions go over TLS to a gateway, which relays the VNC bytes to the worker over an encrypted libp2p stream.",
+        example: `c0mpute desktop rent --days 1 --resolution 430x932
+# open the printed https://c0mpute.com/desktop#d=... link on the phone
+c0mpute desktop link <id>     # print the link again later`,
+      },
+      {
+        title: "End-to-end VNC from your own machine",
+        text: "connect forwards a local port to the desktop over the c0mpute network with no gateway in the path. Point any VNC client at it with the password rent printed.",
+        example: `c0mpute desktop connect <id>
+# then open vnc://127.0.0.1:5901
+c0mpute desktop stop <id>     # end early; its files are wiped`,
+      },
+      {
+        title: "Earn by renting out desktops",
+        text: "Any machine with docker can rent desktops to the network. The role is opt-in and needs no public address or open port: VNC stays on the worker's loopback and is reached over libp2p.",
+        example: `c0mpute worker start --roles desktop
+# limits and price in ~/.config/c0mpute/config.toml
+[desktop]
+max_desktops = 2
+usd_per_day = 5.0`,
+      },
+    ],
+    links: [
+      { href: "/desktop", label: "open the desktop app" },
+      { href: `${REPO}/docs/desktop.md`, label: "desktop docs" },
+    ],
+  },
 ];
 
 export const solutionBySlug = (slug: string) => SOLUTIONS.find((s) => s.slug === slug);

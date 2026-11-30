@@ -1,5 +1,5 @@
-const CACHE='c0mpute-shell-v3';
-const SHELLS=['/','/chat'];
+const CACHE='c0mpute-shell-v4';
+const SHELLS=['/','/chat','/desktop'];
 const EXT=/\.(?:css|js|png|svg|webmanifest|woff2?)$/i;
 self.addEventListener('install',event=>event.waitUntil((async()=>{
  const cache=await caches.open(CACHE);
@@ -21,6 +21,6 @@ self.addEventListener('activate',event=>event.waitUntil((async()=>{for(const key
 self.addEventListener('fetch',event=>{
  const request=event.request,url=new URL(request.url);
  if(request.method!=='GET'||url.origin!==self.location.origin||url.pathname.startsWith('/api/'))return;
- if(request.mode==='navigate'&&url.pathname==='/'){event.respondWith(fetch(request).catch(()=>caches.match('/')));return}
+ if(request.mode==='navigate'&&(url.pathname==='/'||url.pathname==='/desktop')){const shell=url.pathname;event.respondWith(fetch(request).catch(()=>caches.match(shell)));return}
  if(EXT.test(url.pathname)){event.respondWith(fetch(new Request(request,{credentials:'omit'})).then(response=>{if(response.ok)caches.open(CACHE).then(cache=>cache.put(request,response.clone()));return response}).catch(()=>caches.match(request)))}
 });
