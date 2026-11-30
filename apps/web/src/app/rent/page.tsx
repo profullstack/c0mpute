@@ -63,6 +63,23 @@ export default function RentPage() {
             </Link>
           </p>
         </li>
+        <li className="gallery-card subgrid-card squircle">
+          <h2 className="font-bold text-base">
+            <Link href="/doofbox" className="!border-0 text-[var(--color-fg)] hover:text-[var(--color-accent)]">
+              Doofbox
+            </Link>
+          </h2>
+          <p className="text-sm leading-6">Own the hardware instead: a refurbished GPU box we build and deploy as a c0mpute node on your account.</p>
+          <p className="text-xs text-[var(--color-dim)]">Pick a budget or the parts; eBay, Amazon Renewed, Newegg refurbished</p>
+          <p className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>
+              <strong className="accent">2x parts</strong> · you keep 95%
+            </span>
+            <Link href="/doofbox">
+              <span aria-hidden="true">→ </span>build a doofbox
+            </Link>
+          </p>
+        </li>
       </ul>
       <div className="max-w-3xl">
         <RentPanel price={PRICE_USD_PER_DAY} next="/rent" />
