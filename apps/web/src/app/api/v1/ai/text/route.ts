@@ -91,5 +91,5 @@ export async function POST(req: Request) {
   const body = parseTextBody(await req.json().catch(() => null), () => randomBytes(12).toString("base64url"));
   if (typeof body === "string") return json({ error: { code: "bad_request", message: body } }, 400);
   const out = await aiText(deps(), { id: user.id, coinpay_sub: user.coinpay_sub ?? null }, body);
-  return json(out.body, out.status, out.status === 200 ? { "x-c0mpute-ai-provider": out.body.provider } : {});
+  return json(out.body, out.status, "provider" in out.body ? { "x-c0mpute-ai-provider": out.body.provider } : {});
 }

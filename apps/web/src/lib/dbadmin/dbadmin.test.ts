@@ -98,6 +98,13 @@ describe("money", () => {
     expect(m.total_usd).toBeCloseTo(m.fee_usd + 0.003, 6);
     expect(runMoney({ seconds: 20, inference_usd: 0, base_usd: 0.001, per_second_usd: 0.0001, ran: false }).fee_usd).toBe(0);
   });
+
+  test("a paid fallback review is usage on the fee (never free), with the same 5%", () => {
+    const m = runMoney({ seconds: 20.2, inference_usd: 0, base_usd: 0.001, per_second_usd: 0.0001, ran: true, fallback_usd: 0.0004 });
+    expect(m.fallback_usd).toBe(0.0004);
+    expect(m.fee_usd).toBeCloseTo((m.exec_usd + 0.0004) * (1 + HOUSE_FEE), 6);
+    expect(m.total_usd).toBeCloseTo(m.fee_usd, 9);
+  });
 });
 
 function setup(o: { stdout?: string; started?: boolean; llm?: "ok" | "balance" | "fail"; funds?: number; sealer?: boolean } = {}) {

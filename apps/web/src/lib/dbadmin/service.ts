@@ -10,8 +10,12 @@
 //                   to the renter as ordinary chat usage (its own 5% fee inside).
 //   exec_usd      = the probe's exec time at the exec price (DIP 0040):
 //                   BASE + PER_SECOND x started seconds.
-//   fee_usd       = exec_usd x (1 + HOUSE_FEE), charged as Infernet usage kind
-//                   "exec.run" (house), idempotent per run.
+//   fallback_usd  = when the network does not answer in time and OpenAI or
+//                   Anthropic writes the review (lib/ai/fallback.ts): its tokens
+//                   at that provider's list price. We pay that bill, so it is
+//                   usage like the probe time and carries the same 5% fee.
+//   fee_usd       = (exec_usd + fallback_usd) x (1 + HOUSE_FEE), charged as
+//                   Infernet usage kind "exec.run" (house), idempotent per run.
 // A run whose probe never reached the database charges nothing and pauses the
 // dbadmin with the connection error. The spend cap stops it before a run that
 // could cross it.
@@ -52,7 +56,7 @@ export type ChargeResult = { charged: true; balance_usd: number | null } | { cha
 export type Charger = (subject: string, body: { idem_key: string; kind: string; cost_usd: number; meta: Record<string, unknown> }) => Promise<ChargeResult>;
 export type Price = { input_per_m_usd: number; output_per_m_usd: number };
 export type LlmMessage = { role: "system" | "user"; content: string };
-export type LlmResult = { text: string; model: string; prompt_tokens: number; completion_tokens: number };
+export type LlmResult = { text: string; model: string; prompt_tokens: number; completion_tokens: number; provider?: string; cost_usd?: number; cost_line?: string | null };
 /** Thrown by `llm` when the renter's balance cannot pay for inference (the marketer's class, so renterLlm's throw matches). */
 export { OutOfBalance };
 export type Sealer = { seal: (plain: string, aad: string) => string; open: (sealed: string, aad: string) => string | null };
@@ -80,10 +84,11 @@ const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
 const usd = (n: number) => `$${n < 0.01 && n > 0 ? n.toFixed(4) : n.toFixed(2)}`;
 
 /** Exec time at the posted exec price, and the house charge on it. */
-export function runMoney(o: { seconds: number; inference_usd: number; base_usd: number; per_second_usd: number; ran: boolean }) {
+export function runMoney(o: { seconds: number; inference_usd: number; base_usd: number; per_second_usd: number; ran: boolean; fallback_usd?: number }) {
   const exec = o.ran ? o.base_usd + Math.ceil(Math.max(0, o.seconds)) * o.per_second_usd : 0;
-  const fee = exec * (1 + HOUSE_FEE);
-  return { exec_usd: round6(exec), fee_usd: round6(fee), usage_usd: round6(exec + o.inference_usd), total_usd: round6(fee + o.inference_usd) };
+  const fallback = Math.max(0, o.fallback_usd ?? 0);
+  const fee = (exec + fallback) * (1 + HOUSE_FEE);
+  return { exec_usd: round6(exec), fallback_usd: round6(fallback), fee_usd: round6(fee), usage_usd: round6(exec + fallback + o.inference_usd), total_usd: round6(fee + o.inference_usd) };
 }
 
 /** The most one run could cost the renter, for the spend cap. */
@@ -198,6 +203,8 @@ export function createDbadminService(d: DbadminDeps) {
     let completion = 0;
     let model: string | null = null;
     let inference = 0;
+    let fallback = 0;
+    let fallbackLine: string | null = null;
     let error: string | null = null;
     let pause: string | null = null;
     let ran = false;
@@ -230,11 +237,18 @@ export function createDbadminService(d: DbadminDeps) {
           ],
           MAX_TOKENS,
         );
-        prompt += r.prompt_tokens;
-        completion += r.completion_tokens;
-        model = r.model;
-        const pr = await d.price(r.model).catch(() => null);
-        if (pr) inference += (r.prompt_tokens * pr.input_per_m_usd + r.completion_tokens * pr.output_per_m_usd) / 1e6;
+        if (r.provider && r.provider !== "c0mpute") {
+          // OpenAI/Anthropic wrote it: we pay that bill, so it is usage on the fee, not network tokens.
+          model = `${r.provider}:${r.model}`;
+          fallback += Math.max(0, r.cost_usd ?? 0);
+          fallbackLine = r.cost_line ?? `fallback: ${r.provider} ${r.model}, ${usd(r.cost_usd ?? 0)}`;
+        } else {
+          prompt += r.prompt_tokens;
+          completion += r.completion_tokens;
+          model = r.model;
+          const pr = await d.price(r.model).catch(() => null);
+          if (pr) inference += (r.prompt_tokens * pr.input_per_m_usd + r.completion_tokens * pr.output_per_m_usd) / 1e6;
+        }
         report = cleanText(r.text) || null;
       } catch (e) {
         if (e instanceof OutOfBalance) pause = `paused: ${e.message}`;
@@ -247,7 +261,7 @@ export function createDbadminService(d: DbadminDeps) {
 
     // Money: exec time only when the probe reached the database.
     const t1 = now();
-    const money = runMoney({ seconds, inference_usd: inference, ...d.execPrice, ran });
+    const money = runMoney({ seconds, inference_usd: inference, ...d.execPrice, ran, fallback_usd: fallback });
     let charged = false;
     let chargeError: string | null = null;
     if (ran && money.fee_usd >= 0.000001) {
@@ -257,7 +271,7 @@ export function createDbadminService(d: DbadminDeps) {
           idem_key: `dba:${x.id}:run:${run.id}`,
           kind: KIND,
           cost_usd: money.fee_usd,
-          meta: { product: PRODUCT, dbadmin: x.id, run: run.id, c0mpute_user: x.user_id, exec_usd: money.exec_usd, house_fee: HOUSE_FEE },
+          meta: { product: PRODUCT, dbadmin: x.id, run: run.id, c0mpute_user: x.user_id, exec_usd: money.exec_usd, fallback_usd: money.fallback_usd, house_fee: HOUSE_FEE },
         });
         if ("error" in c) chargeError = c.error;
         else if (!c.charged) chargeError = c.reason;
@@ -273,7 +287,7 @@ export function createDbadminService(d: DbadminDeps) {
       error ? `Problem: ${error}` : `${found.length} finding(s): ${sev("high")} high, ${sev("medium")} medium, ${sev("low")} low.`,
       report ?? (ran ? "(The written review was not available this run; the findings below stand on their own.)" : ""),
       ran
-        ? `This run: ${Math.round(seconds)} s of probe time (${usd(money.exec_usd)}) + ${prompt + completion} tokens on ${model ?? "-"} (${usd(round6(inference))} network price). You paid ${usd(paid)}: usage plus a ${HOUSE_FEE * 100}% fee on the probe time${charged ? "" : chargeError ? `; not charged: ${chargeError}` : ""}.`
+        ? `This run: ${Math.round(seconds)} s of probe time (${usd(money.exec_usd)}) + ${fallbackLine ? `${fallbackLine} (the c0mpute network did not answer in time)` : `${prompt + completion} tokens on ${model ?? "-"} (${usd(round6(inference))} network price)`}. You paid ${usd(paid)}: usage plus a ${HOUSE_FEE * 100}% fee on the probe time${fallbackLine ? " and the fallback" : ""}${charged ? "" : chargeError ? `; not charged: ${chargeError}` : ""}.`
         : "Nothing reached the database, nothing charged.",
       `Total so far: ${usd(x.spent_usd + paid)} of your ${usd(x.cap_usd)} cap.`,
     ].filter(Boolean);

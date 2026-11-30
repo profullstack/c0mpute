@@ -72,7 +72,7 @@ const tokensOf = (s: string) => Math.ceil(s.length / 4);
  * a cost line; the services put that cost into the 2x fee. A 402 from the
  * network means the balance cannot pay: OutOfBalance (stop, never fall back).
  */
-export function renterLlm(models: () => string[], temperature: number, feature: string, ai: AiFallback = aiFallback()) {
+export function renterLlm(models: () => string[], temperature: number, feature = "rent", ai: AiFallback = aiFallback()) {
   return async (subject: string, messages: LlmMessage[], maxTokens: number): Promise<LlmResult> => {
     const upstream = infernetFor(billingSubject({ coinpay_sub: subject }));
     const onC0mpute = async (limits: { firstTokenMs: number; deadline: number }) => {

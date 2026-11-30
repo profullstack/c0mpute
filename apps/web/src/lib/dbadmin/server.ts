@@ -76,7 +76,7 @@ export const dbadminService = () =>
         const b = (await balanceFor(sub)) as { admin?: unknown } | null;
         return b?.admin === true;
       },
-      llm: renterLlm(models, 0.2),
+      llm: renterLlm(models, 0.2, "rent.dbadmin"),
       price,
       models: models(),
       exec: runProbe,
