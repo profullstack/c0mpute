@@ -20,7 +20,7 @@
 [module]
 id          = "dbml"
 name        = "dbml — database schemas as a service"
-version     = "0.3.135"
+version     = "0.3.137"
 kind        = "workload"
 category    = "data"
 status      = "available"
@@ -33,7 +33,7 @@ source      = "https://github.com/profullstack/dbml.db"
 keywords    = ["dbml", "database", "schema", "sql", "ddl", "migrations", "review", "lint", "mcp", "clean-room"]
 
 [module.requirements]
-c0mpute      = ">=0.3.137"
+c0mpute      = ">=0.3.138"
 os           = ["linux", "darwin"]
 arch         = ["x86_64", "aarch64"]
 capabilities = ["cpu", "node:>=18|bun"]
