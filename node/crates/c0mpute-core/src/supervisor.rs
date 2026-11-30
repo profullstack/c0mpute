@@ -1057,6 +1057,9 @@ impl Supervisor {
                 // files its gateway serves and, with the hosting role, for
                 // the copies it holds. Off unless labelers are configured.
                 moderation: crate::moderation::Gate::from_config(&self.config),
+                // The gateway listens only after this returns: never make it
+                // wait for the held-sites check (an hour on a big disk).
+                restore_in_background: true,
                 ..Default::default()
             },
         )
