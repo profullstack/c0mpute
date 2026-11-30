@@ -53,6 +53,8 @@ mod seeding_cli;
 #[cfg(all(target_os = "linux", feature = "fuse"))]
 mod mount;
 mod node_status;
+mod dbml_agent;
+mod dbml_cli;
 mod exec_agent;
 mod exec_cli;
 mod rent_agent;
@@ -365,6 +367,13 @@ enum Cmd {
     /// from your balance ($0.001 + $0.0001/s): `c0mpute exec -- uname -sm`.
     /// The words are joined with spaces and run by `sh -c` remotely.
     Exec(exec_cli::ExecArgs),
+    /// Validate, review and convert database schemas (DBML <-> SQL) on the
+    /// c0mpute network, $0.001 a call (first calls each day free), or free
+    /// offline with --local: `c0mpute dbml review schema.dbml`,
+    /// `c0mpute dbml to-sql schema.dbml --dialect mysql`. `c0mpute dbml
+    /// scaffold schema.sql` starts a clean-room clone: reviewed DBML plus
+    /// migrations for a `c0mpute apps deploy` backend (schema only, never source).
+    Dbml(dbml_cli::DbmlArgs),
     /// Git hosting: repos kept by the network, signed by your key, push to
     /// deploy (`c0mpute git init my-repo`, `git push origin main`,
     /// `git clone c0mpute://<owner>/<repo>`). Full guide: `c0mpute git --help`.
@@ -2261,6 +2270,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Gameserver { args } => gameserver::run(&args).await,
         Cmd::Rent { args } => rent_cli::run(&args).await,
         Cmd::Exec(args) => exec_cli::run(args).await,
+        Cmd::Dbml(args) => dbml_cli::run(args).await,
         Cmd::Git { args } => git_cli::run(&args).await,
         Cmd::Stream { cmd } => run_stream(cmd).await,
         Cmd::Ocr {
@@ -2986,6 +2996,10 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // Exec host (opt-in `exec` role, DIP 0040).
             if cfg.roles.contains(&Role::Exec) {
                 exec_agent::spawn(cfg.clone());
+            }
+            // dbml calls (on by default, DIP 0046).
+            if cfg.roles.contains(&Role::Dbml) {
+                dbml_agent::spawn(cfg.clone());
             }
             let rent_host = cfg.roles.contains(&Role::Rent);
             let sup = Supervisor::boot(cfg).await?;
@@ -6494,6 +6508,7 @@ fn effective_worker_roles(
             Role::Render,
             Role::Inference,
             Role::Mailbox,
+            Role::Dbml,
         ] {
             if !cfg.roles.contains(&role) {
                 cfg.roles.push(role);
@@ -6609,6 +6624,7 @@ fn parse_role(s: &str) -> Option<Role> {
         "containers" | "container" | "build" | "builds" | "builder" => Some(Role::Containers),
         "rent" | "rentals" | "rent-a-shell" | "rent-a-desktop" => Some(Role::Rent),
         "exec" => Some(Role::Exec),
+        "dbml" | "schema" | "schemas" => Some(Role::Dbml),
         other => {
             eprintln!("warning: unknown role '{other}' ignored");
             None

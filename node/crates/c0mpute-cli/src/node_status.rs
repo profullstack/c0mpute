@@ -236,6 +236,11 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
             Some(r) => gated(role, r.reason.unwrap_or_default()),
             None => gated(role, "starting: the worker checks docker, the egress guard and the images, then polls c0mpute.com"),
         },
+        Role::Dbml => match c0mpute_core::dbml::last_readiness() {
+            Some(r) if r.ready() => serving(role, Some(format!("dbml engine {} on {}", r.engine.unwrap_or_default(), r.runtime.unwrap_or_default()))),
+            Some(r) => gated(role, r.reason.unwrap_or_default()),
+            None => gated(role, "starting: the worker unpacks the dbml runner and starts it with node or bun, then polls c0mpute.com"),
+        },
         Role::Exec => match crate::exec_agent::last_readiness() {
             Some(r) if r.ready() => serving(role, Some(format!("{}{}", r.images.join(" + "), if r.network { ", network jobs too" } else { ", no network jobs (egress guard not in)" }))),
             Some(r) => gated(role, r.reason.unwrap_or_default()),

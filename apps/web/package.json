@@ -10,7 +10,9 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@c0mpute/dbml-engine": "workspace:*",
     "@c0mpute/shared": "workspace:*",
+    "@dbml/core": "13.1.0",
     "@novnc/novnc": "1.7.0",
     "@profullstack/chat-plugins": "^0.4.0",
     "@profullstack/checkout": "^0.1.0",

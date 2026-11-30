@@ -166,6 +166,16 @@ $ c0mpute rent desktop --days 1`}</CodeBlock>
           <Link href="/doofbox">doofbox</Link> (own a refurbished GPU box that
           earns here; you keep 95%).
         </p>
+        <p>
+          <strong className="text-[var(--color-fg)]">Database schemas (dbml).</strong>{" "}
+          Validate, review and convert schemas (DBML to SQL and back) and
+          scaffold clean-room migrations, served by every node that runs the
+          default <code>dbml</code> role. $0.001 per successful call from your
+          balance, the first 10 a day free; the node keeps 95%. API, MCP and
+          CLI: <Link href="/docs#dbml">docs</Link> · <a href="/api/v1/dbml/price">/api/v1/dbml/price</a>
+        </p>
+        <CodeBlock>{`$ c0mpute dbml review schema.dbml
+$ c0mpute dbml scaffold schema.sql --out ./clone   # DBML + review + SQLite migrations`}</CodeBlock>
       </section>
 
       <section className="space-y-3 text-sm leading-7">

@@ -44,6 +44,7 @@ pub mod gameserver;
 pub mod rent;
 pub mod rent_mac;
 pub mod exec;
+pub mod dbml;
 pub mod gateway_util;
 pub mod git;
 pub mod handoff;
