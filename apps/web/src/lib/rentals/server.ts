@@ -10,7 +10,7 @@ const charge: Charger = async (subject, body) => {
   try {
     const r = await infernet(
       "/api/v1/billing/usage-charge",
-      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, provider: "house" }), signal: AbortSignal.timeout(15_000) },
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider: "house", ...body }), signal: AbortSignal.timeout(15_000) },
       { subject },
     );
     const data = ((await r.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
@@ -40,6 +40,8 @@ export const rentalsService = () =>
     },
     // Our own rental hosts by peer id (not a secret); C0MPUTE_RENT_HOSTS replaces the list.
     hosts: () => parseHosts(env("C0MPUTE_RENT_HOSTS") || DEFAULT_RENT_HOSTS),
+    // Peer Macs (rent-a-mac): listed by peer id once the operator runs `c0mpute rent host enable mac`.
+    macHosts: () => parseHosts(env("C0MPUTE_RENT_MAC_HOSTS")),
     // Our own accounts (C0MPUTE_ADMIN_SUBS or an Infernet admin) run house boxes, uncharged.
     isAdmin: async (sub) => {
       if (env("C0MPUTE_ADMIN_SUBS").split(",").map((x) => x.trim()).includes(sub)) return true;

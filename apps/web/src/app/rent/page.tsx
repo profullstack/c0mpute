@@ -29,6 +29,7 @@ export default function RentPage() {
       <ul className="gallery-grid subgrid-cards" style={{ ["--card-rows" as string]: 4 }}>
         <KindCard kind="shell" />
         <KindCard kind="desktop" />
+        <KindCard kind="mac" />
         <li className="gallery-card subgrid-card squircle">
           <h2 className="font-bold text-base">
             <Link href="/rent/marketer" className="!border-0 text-[var(--color-fg)] hover:text-[var(--color-accent)]">

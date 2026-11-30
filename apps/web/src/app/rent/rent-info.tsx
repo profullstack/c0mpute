@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { KIND_INFO, MAX_DAYS, PRICE_USD_PER_DAY } from "@/lib/rentals/service";
+import { KIND_INFO, MAX_DAYS, pricePerDay } from "@/lib/rentals/service";
 
 /** The acceptable-use line every rent page shows. */
 export function Aup() {
@@ -29,7 +29,7 @@ c0mpute rent list | extend <id> --days 2 | stop <id>`}</pre>
   );
 }
 
-export function KindCard({ kind }: { kind: "shell" | "desktop" }) {
+export function KindCard({ kind }: { kind: "shell" | "desktop" | "mac" }) {
   const k = KIND_INFO[kind];
   return (
     <li className="gallery-card subgrid-card squircle">
@@ -42,7 +42,7 @@ export function KindCard({ kind }: { kind: "shell" | "desktop" }) {
       <p className="text-xs text-[var(--color-dim)]">{k.specs}</p>
       <p className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span>
-          <strong className="accent">${PRICE_USD_PER_DAY}/day</strong> · 1-{MAX_DAYS} days
+          <strong className="accent">${pricePerDay(kind)}/day</strong> · 1-{MAX_DAYS} days
         </span>
         <Link href={`/rent/${kind}`}>
           <span aria-hidden="true">→ </span>rent a {kind}

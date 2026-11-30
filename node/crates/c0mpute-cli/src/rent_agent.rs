@@ -127,7 +127,15 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
 /// the password c0mpute.com sent in this poll (the access token derives from
 /// it). Called after every poll, so a stopped desktop stops admitting at once.
 fn admit_desktops(state: &rent::State, desired: &[Desired]) {
-    c0mpute_core::desktop::admit().set(admits(state, desired, rent::Kind::Desktop));
+    // Rented Macs ride the same VNC transport: the screen as `<id>`, SSH as `<id>-ssh`.
+    let mut desk = admits(state, desired, rent::Kind::Desktop);
+    for (id, port, pw, exp) in admits(state, desired, rent::Kind::Mac) {
+        if let Some(sp) = c0mpute_core::rent_mac::ssh_port(&id) {
+            desk.push((c0mpute_core::rent_mac::ssh_tunnel_id(&id), sp, pw.clone(), exp));
+        }
+        desk.push((id, port, pw, exp));
+    }
+    c0mpute_core::desktop::admit().set(desk);
     // Browser sessions (DIP 0041) admit the same way: the secret c0mpute.com
     // sent in this poll derives the control and view tokens.
     c0mpute_core::browse::admit().set(admits(state, desired, rent::Kind::Browser));

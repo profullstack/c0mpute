@@ -19,6 +19,18 @@ import { accessToken, desktopLink } from "./desktop";
 import { ACTIVE, type Rental, type RentalKind, type RentalsStore } from "./store";
 
 export const PRICE_USD_PER_DAY = 5;
+/**
+ * Rent-a-mac: an ephemeral macOS VM (Tart, Virtualization.framework) on a
+ * peer's Apple-silicon Mac. $12/day; the Mac's operator is credited the
+ * charge minus the house fee (provider c0mpute:<peer>, kind rent.mac).
+ * Whole days only: macOS's license allows leasing a Mac for 24 hours or more,
+ * and at most two VMs per Mac.
+ */
+export const MAC_PRICE_USD_PER_DAY = 12;
+/** Price per day for a day-priced kind. */
+export const pricePerDay = (kind: RentalKind) => (kind === "mac" ? MAC_PRICE_USD_PER_DAY : PRICE_USD_PER_DAY);
+/** Days charged in one call for a kind: Infernet caps one usage charge at $50. */
+export const chunkDaysFor = (kind: RentalKind) => Math.max(1, Math.floor(50 / pricePerDay(kind)));
 export const MAX_DAYS = 30;
 export const MAX_ACTIVE_PER_USER = 3;
 /** Days charged in one call: Infernet caps one usage charge at $50. */
@@ -28,7 +40,7 @@ const DAY_MS = 86_400_000;
 export const PENDING_TIMEOUT_MS = 30 * 60_000;
 /** A host that took a rental but never reported it running. */
 export const STARTING_TIMEOUT_MS = 15 * 60_000;
-export const KINDS: RentalKind[] = ["shell", "desktop", "browser"];
+export const KINDS: RentalKind[] = ["shell", "desktop", "browser", "mac"];
 
 // Browser sessions (DIP 0041): priced per minute, charged in blocks as the
 // session runs, each block one idempotent charge (browse:<id>:b<n>). Nothing
@@ -63,6 +75,8 @@ export function capMinutes(raw: unknown): number | null {
   return Math.ceil(n / BROWSER_BLOCK_MINUTES) * BROWSER_BLOCK_MINUTES;
 }
 export const USER = "c0";
+/** The account in a rented Mac VM (the base image's admin, password set to the rental's). */
+export const MAC_USER = "admin";
 
 export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs: string }> = {
   shell: { title: "Rent-a-shell", blurb: "A Linux shell you SSH into with your own key.", specs: "1 vCPU, 1 GiB RAM, Alpine Linux, OpenSSH" },
@@ -70,6 +84,11 @@ export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs
     title: "Rent-a-desktop",
     blurb: "A full Linux desktop (Debian + Xfce) on your phone or in any browser, reached over the c0mpute network.",
     specs: "2 vCPU, 4 GiB RAM, Debian + Xfce, VNC over the c0mpute network",
+  },
+  mac: {
+    title: "Rent-a-mac",
+    blurb: "A macOS VM on someone's Apple-silicon Mac: SSH with your key and the screen in any browser, over the c0mpute network.",
+    specs: "macOS Sequoia VM (Tart), SSH + Screen Sharing, wiped when the rental ends",
   },
   browser: {
     title: "Remote browser",
@@ -91,7 +110,7 @@ export class RentalError extends Error {
 
 export type Buyer = { id: string; coinpay_sub: string | null };
 export type ChargeResult = { charged: true; balance_usd: number | null } | { charged: false; reason: string; balance_usd: number | null } | { error: string };
-export type Charger = (subject: string, body: { idem_key: string; kind: string; cost_usd: number; meta: Record<string, unknown> }) => Promise<ChargeResult>;
+export type Charger = (subject: string, body: { idem_key: string; kind: string; cost_usd: number; provider?: string; meta: Record<string, unknown> }) => Promise<ChargeResult>;
 
 export type RentalsDeps = {
   store: RentalsStore;
@@ -102,6 +121,8 @@ export type RentalsDeps = {
   houseFeeRate?: () => number;
   /** Peer ids allowed to host (C0MPUTE_RENT_HOSTS). */
   hosts: () => string[];
+  /** Peer Apple-silicon Macs allowed to host rent-a-mac (C0MPUTE_RENT_MAC_HOSTS). */
+  macHosts?: () => string[];
   /** Profullstack's own accounts (by CoinPay sub): house boxes, never charged. */
   isAdmin?: (subject: string) => Promise<boolean>;
   topUpUrl: string;
@@ -124,9 +145,9 @@ export function validSshKey(k: unknown): k is string {
 export const RENTAL_ID = /^rent_[A-Za-z0-9_-]{6,34}$/;
 
 /** Chunks of days to charge: [10, 10, 5] for 25. */
-export function chunks(days: number): number[] {
+export function chunks(days: number, size = CHUNK_DAYS): number[] {
   const out: number[] = [];
-  for (let left = days; left > 0; left -= CHUNK_DAYS) out.push(Math.min(CHUNK_DAYS, left));
+  for (let left = days; left > 0; left -= size) out.push(Math.min(size, left));
   return out;
 }
 
@@ -143,7 +164,7 @@ export function view(r: Rental) {
   // A desktop has no public address: it is reached over the c0mpute network
   // (the app link, or `c0mpute rent connect`), so it needs the host's peer id.
   const desk =
-    r.kind === "desktop" && live && r.host_peer && r.password && r.expires_at
+    (r.kind === "desktop" || r.kind === "mac") && live && r.host_peer && r.password && r.expires_at
       ? { host: r.host_peer, token: accessToken(r.id, r.password), link: desktopLink({ id: r.id, host: r.host_peer, password: r.password, expiresAt: r.expires_at }) }
       : null;
   const brow =
@@ -156,14 +177,14 @@ export function view(r: Rental) {
           view_link: browseLink({ id: r.id, host: r.host_peer, secret: r.password, expiresAt: r.expires_at, mode: "view" }),
         }
       : null;
-  const connect = r.kind === "browser" ? (brow?.link ?? null) : r.kind === "desktop" ? (desk?.link ?? null) : !h || !live ? null : `ssh -p ${h.port} ${USER}@${h.host}`;
+  const connect = r.kind === "browser" ? (brow?.link ?? null) : r.kind === "desktop" || r.kind === "mac" ? (desk?.link ?? null) : !h || !live ? null : `ssh -p ${h.port} ${USER}@${h.host}`;
   return {
     id: r.id,
     kind: r.kind,
     status: r.status,
     days: r.days,
     days_paid: r.days_paid,
-    price_usd_per_day: PRICE_USD_PER_DAY,
+    price_usd_per_day: pricePerDay(r.kind),
     charged_usd: r.charged_usd,
     created_at: r.created_at,
     started_at: r.started_at,
@@ -172,7 +193,9 @@ export function view(r: Rental) {
     address: live ? r.address : null,
     user: USER,
     connect,
-    ...(r.kind === "desktop" && ACTIVE.includes(r.status) ? { password: r.password } : {}),
+    ...((r.kind === "desktop" || r.kind === "mac") && ACTIVE.includes(r.status) ? { password: r.password } : {}),
+    // The Mac's SSH rides the same tunnel as its screen: `c0mpute rent ssh <id>`.
+    ...(r.kind === "mac" ? { user: MAC_USER, ...(live ? { ssh: `c0mpute rent ssh ${r.id}` } : {}) } : {}),
     ...(desk ? { desktop: desk } : {}),
     ...(r.kind === "browser"
       ? {
@@ -236,13 +259,16 @@ export function createRentalsService(d: RentalsDeps) {
     let usd = 0;
     let reason: string | null = null;
     let balance: number | null = null;
-    for (const [i, n] of chunks(days).entries()) {
-      const cost = n * PRICE_USD_PER_DAY;
+    const mac = r.kind === "mac";
+    for (const [i, n] of chunks(days, chunkDaysFor(r.kind)).entries()) {
+      const cost = n * pricePerDay(r.kind);
       const res = await d.charge(r.coinpay_sub, {
         idem_key: `rent:${r.id}:${tag}:${i}`,
         kind: `rent.${r.kind}`,
         cost_usd: cost,
-        meta: { rental: r.id, days: n, c0mpute_user: r.user_id },
+        // A peer's Mac earns the charge minus the house fee; our own boxes are house revenue.
+        ...(mac && r.host_peer ? { provider: `c0mpute:${r.host_peer}` } : {}),
+        meta: { rental: r.id, days: n, c0mpute_user: r.user_id, ...(mac ? { host: r.host_peer, ...splitHouseFee(cost, d.houseFeeRate?.() ?? DEFAULT_HOUSE_FEE_RATE) } : {}) },
       });
       if ("error" in res) {
         reason = res.error;
@@ -329,7 +355,7 @@ export function createRentalsService(d: RentalsDeps) {
       const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
       if (!user.coinpay_sub) throw new RentalError(402, "no_account", "rentals are paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
       const kind = b.kind;
-      if (kind !== "shell" && kind !== "desktop" && kind !== "browser") throw new RentalError(400, "bad_request", "kind: shell, desktop or browser");
+      if (kind !== "shell" && kind !== "desktop" && kind !== "browser" && kind !== "mac") throw new RentalError(400, "bad_request", "kind: shell, desktop, browser or mac");
       const browser = kind === "browser";
       let minutes = 0;
       if (browser) {
@@ -343,7 +369,7 @@ export function createRentalsService(d: RentalsDeps) {
       const days = browser ? 0 : b.days === undefined ? 1 : Number(b.days);
       if (!browser && (!Number.isInteger(days) || days < 1 || days > MAX_DAYS)) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
       let sshKey: string | null = null;
-      if (kind === "shell") {
+      if (kind === "shell" || kind === "mac") {
         if (!validSshKey(b.ssh_key)) throw new RentalError(400, "bad_request", "ssh_key: one OpenSSH public key line (ssh-ed25519 AAAA...)");
         sshKey = (b.ssh_key as string).trim();
       }
@@ -355,8 +381,8 @@ export function createRentalsService(d: RentalsDeps) {
       if (browser && bal !== null && bal < blockUsd()) {
         throw new RentalError(402, "insufficient_balance", `a browser session needs at least $${blockUsd()} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
       }
-      if (!browser && bal !== null && bal < PRICE_USD_PER_DAY) {
-        throw new RentalError(402, "insufficient_balance", `a rental needs at least $${PRICE_USD_PER_DAY} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
+      if (!browser && bal !== null && bal < pricePerDay(kind)) {
+        throw new RentalError(402, "insufficient_balance", `a ${kind} rental needs at least $${pricePerDay(kind)} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
       }
       const t = iso(now());
       const r = await d.store.insert({
@@ -372,7 +398,7 @@ export function createRentalsService(d: RentalsDeps) {
         minutes_paid: 0,
         egress: browser ? "direct" : null,
         ssh_key: sshKey,
-        password: kind === "desktop" ? randomBytes(12).toString("base64url") : browser ? randomBytes(24).toString("base64url") : null,
+        password: kind === "desktop" || kind === "mac" ? randomBytes(12).toString("base64url") : browser ? randomBytes(24).toString("base64url") : null,
         host_peer: null,
         address: null,
         error: null,
@@ -412,7 +438,7 @@ export function createRentalsService(d: RentalsDeps) {
       const left = Math.max(0, Date.parse(r.expires_at ?? "") - now().getTime());
       if (left + days * DAY_MS > (MAX_DAYS + 1) * DAY_MS) throw new RentalError(400, "too_long", `a rental runs at most ${MAX_DAYS} days ahead`);
       const c = await chargeDays(r, days, `x${r.days_paid}`);
-      if (c.paid === 0) throw new RentalError(402, "insufficient_balance", `not enough balance for ${days} more day(s) at $${PRICE_USD_PER_DAY}/day`, { balance_usd: c.balance, top_up_url: d.topUpUrl, reason: c.reason });
+      if (c.paid === 0) throw new RentalError(402, "insufficient_balance", `not enough balance for ${days} more day(s) at $${pricePerDay(r.kind)}/day`, { balance_usd: c.balance, top_up_url: d.topUpUrl, reason: c.reason });
       const out = await d.store.update(r.id, {
         days: r.days + c.paid,
         days_paid: r.days_paid + c.paid,
@@ -435,7 +461,9 @@ export function createRentalsService(d: RentalsDeps) {
      * new rentals if it has room, and answer what it should run.
      */
     async hostPoll(peer: string, state: HostState): Promise<{ rentals: Desired[] }> {
-      if (!d.hosts().includes(peer)) throw new RentalError(403, "not_a_host", "this node is not a rental host (C0MPUTE_RENT_HOSTS)");
+      const house = d.hosts().includes(peer);
+      const macHost = (d.macHosts?.() ?? []).includes(peer);
+      if (!house && !macHost) throw new RentalError(403, "not_a_host", "this node is not a rental host (C0MPUTE_RENT_HOSTS / C0MPUTE_RENT_MAC_HOSTS)");
       const t = now();
       const reported = new Map(state.rentals.map((x) => [x.id, x]));
       for (let r of await d.store.forHost(peer)) {
@@ -500,6 +528,8 @@ export function createRentalsService(d: RentalsDeps) {
         for (const p of await d.store.withStatus(["pending"])) {
           if (free <= 0) break;
           if (!state.kinds.includes(p.kind)) continue;
+          // Peer Macs host Macs only; a Mac rental goes only to a listed Mac supplier.
+          if ((p.kind === "mac") !== macHost) continue;
           const until = p.kind === "browser" ? t.getTime() + BROWSER_START_GRACE_MS : t.getTime() + p.days * DAY_MS;
           const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until) }, ["pending"]);
           if (got?.status === "starting" && got.host_peer === peer) free--;

@@ -59,6 +59,9 @@ pub enum Kind {
     Desktop,
     /// A remote browser session (DIP 0041): tron-headless with CDP on loopback.
     Browser,
+    /// Rent-a-mac: an ephemeral macOS VM (Tart) on an Apple-silicon Mac
+    /// ([`crate::rent_mac`]). Opt-in only: never in the default kinds.
+    Mac,
 }
 
 impl Kind {
@@ -67,6 +70,7 @@ impl Kind {
             Kind::Shell => "shell",
             Kind::Desktop => "desktop",
             Kind::Browser => "browser",
+            Kind::Mac => "mac",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
@@ -74,6 +78,7 @@ impl Kind {
             "shell" => Some(Kind::Shell),
             "desktop" => Some(Kind::Desktop),
             "browser" => Some(Kind::Browser),
+            "mac" => Some(Kind::Mac),
             _ => None,
         }
     }
@@ -85,6 +90,8 @@ impl Kind {
             Kind::Desktop => crate::desktop::IMAGE,
             // TronBrowser headless (amd64), CDP on 9222, runs as uid 1000.
             Kind::Browser => crate::browse::IMAGE,
+            // A Tart (OCI) image, not docker: never pulled by docker.
+            Kind::Mac => crate::rent_mac::BASE_IMAGE,
         }
     }
     /// The port inside the container: sshd, or VNC.
@@ -93,6 +100,7 @@ impl Kind {
             Kind::Shell => 2222,
             Kind::Desktop => crate::desktop::VNC_PORT,
             Kind::Browser => crate::browse::CDP_PORT,
+            Kind::Mac => crate::rent_mac::VNC_PORT,
         }
     }
     pub fn memory_mb(self) -> u64 {
@@ -100,6 +108,7 @@ impl Kind {
             Kind::Shell => 1024,
             Kind::Desktop => 4096,
             Kind::Browser => 2048,
+            Kind::Mac => 8192,
         }
     }
     pub fn cpus(self) -> f64 {
@@ -107,6 +116,7 @@ impl Kind {
             Kind::Shell => 1.0,
             Kind::Desktop => 2.0,
             Kind::Browser => 1.0,
+            Kind::Mac => 4.0,
         }
     }
     /// Reached over the c0mpute network only: published on loopback.
@@ -196,6 +206,10 @@ pub fn refuse(d: &Desired, cfg: &RentConfig, now: u64) -> Option<String> {
         Kind::Shell if !d.ssh_key.as_deref().is_some_and(valid_ssh_key) => Some("a shell needs one valid SSH public key".into()),
         Kind::Desktop if !d.password.as_deref().is_some_and(valid_password) => Some("a desktop needs a 12-64 character password".into()),
         Kind::Browser if !d.password.as_deref().is_some_and(valid_password) => Some("a browser session needs a 12-64 character secret".into()),
+        Kind::Mac if !d.ssh_key.as_deref().is_some_and(valid_ssh_key) || !d.password.as_deref().is_some_and(valid_password) => {
+            Some("a Mac needs one valid SSH public key and a 12-64 character password".into())
+        }
+        Kind::Mac if d.expires < now + 86_400 - 3600 => Some("a Mac is rented for 24 hours or more (macOS license)".into()),
         _ => None,
     }
 }
@@ -273,6 +287,8 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
             env.push(("VNC_VIEW_ONLY".into(), "false".into()));
         }
         Kind::Browser => env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into())),
+        // Never a container: a Tart VM (rent_mac.rs). Not reached.
+        Kind::Mac => {}
     }
     for (ek, ev) in env {
         a.push("-e".into());
@@ -378,6 +394,7 @@ pub fn plan(desired: &[Desired], state: &State, cfg: &RentConfig, now: u64) -> V
     let mut steps = Vec::new();
     let wanted: HashSet<&str> = desired.iter().filter(|d| d.action == "run").map(|d| d.id.as_str()).collect();
     let mut running = state.values().filter(|l| l.status == "running").count();
+    let mut macs = state.values().filter(|l| l.status == "running" && l.kind == Kind::Mac).count();
     for d in desired {
         let local = state.get(&d.id);
         match (d.action.as_str(), local) {
@@ -386,8 +403,13 @@ pub fn plan(desired: &[Desired], state: &State, cfg: &RentConfig, now: u64) -> V
                     steps.push(Step::Refuse { d: d.clone(), why });
                 } else if running >= cfg.max_rentals as usize {
                     steps.push(Step::Refuse { d: d.clone(), why: "this node is full".into() });
+                } else if d.kind == Kind::Mac && macs >= crate::rent_mac::MAX_VMS {
+                    steps.push(Step::Refuse { d: d.clone(), why: format!("this Mac already runs {} VMs (the macOS license limit)", crate::rent_mac::MAX_VMS) });
                 } else {
                     running += 1;
+                    if d.kind == Kind::Mac {
+                        macs += 1;
+                    }
                     steps.push(Step::Start(d.clone()));
                 }
             }
@@ -472,6 +494,17 @@ pub fn public_host(cfg: &crate::Config) -> Option<String> {
 /// Docker, the network + egress guard (root), a public address and the pinned images.
 pub async fn prepare(cfg: &crate::Config) -> Readiness {
     let mut r = Readiness { host: public_host(cfg), ..Default::default() };
+    if cfg.rent.kinds.contains(&Kind::Mac) {
+        // A Mac host: Tart VMs, no docker. Linux kinds on a Mac are not offered.
+        match crate::rent_mac::ready().await {
+            Ok(()) => r.kinds.push(Kind::Mac),
+            Err(e) => r.reason = Some(e),
+        }
+        if r.reason.is_none() && r.kinds.is_empty() {
+            r.reason = Some("no rental kind is ready".into());
+        }
+        return r;
+    }
     r.docker = docker(&sv(&["info", "--format", "{{.ServerVersion}}"]), Duration::from_secs(20)).await.is_ok();
     if !r.docker {
         r.reason = Some("docker is not reachable".into());
@@ -510,6 +543,19 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                 tracing::warn!(id = d.id, why, "rent: refusing a rental");
                 state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: 0, expires: d.expires, status: "failed".into(), error: Some(why), ended_at: Some(now) });
             }
+            Step::Start(d) if d.kind == Kind::Mac => {
+                let res = crate::rent_mac::start(&d.id, d.ssh_key.as_deref().unwrap_or(""), d.password.as_deref().unwrap_or(""), d.expires, now).await;
+                match res {
+                    Ok((vnc, _ssh)) => {
+                        tracing::info!(id = d.id, "rent: Mac VM started");
+                        state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: vnc, expires: d.expires, status: "running".into(), error: None, ended_at: None });
+                    }
+                    Err(e) => {
+                        tracing::warn!(id = d.id, err = %format!("{e:#}"), "rent: could not start a Mac VM");
+                        state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: 0, expires: d.expires, status: "failed".into(), error: Some(format!("{e:#}").chars().take(300).collect()), ended_at: Some(now) });
+                    }
+                }
+            }
             Step::Start(d) => {
                 let used: HashSet<u16> = state.values().filter(|l| l.status == "running").map(|l| l.port).collect();
                 let Some(port) = pick_port(cfg.port_min, cfg.port_max, &used, port_free) else {
@@ -541,6 +587,12 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                     }
                 }
             }
+            Step::Extend { id, expires } if state.get(&id).is_some_and(|l| l.kind == Kind::Mac) => {
+                crate::rent_mac::extend(&id, expires, now);
+                if let Some(l) = state.get_mut(&id) {
+                    l.expires = expires;
+                }
+            }
             Step::Extend { id, expires } => {
                 if write_expiry(&container_name(&id), expires).await.is_ok()
                     && let Some(l) = state.get_mut(&id)
@@ -550,7 +602,11 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                 }
             }
             Step::Stop { id, why } => {
-                remove(&container_name(&id)).await;
+                if state.get(&id).is_some_and(|l| l.kind == Kind::Mac) {
+                    crate::rent_mac::stop(&id).await;
+                } else {
+                    remove(&container_name(&id)).await;
+                }
                 tracing::info!(id, why, "rent: stopped");
                 if let Some(l) = state.get_mut(&id) {
                     l.status = "stopped".into();
@@ -561,7 +617,23 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
         }
     }
     // A container that ended on its own (expiry inside it, a crash, a reboot).
-    let ids: Vec<String> = state.values().filter(|l| l.status == "running").map(|l| l.id.clone()).collect();
+    let ids: Vec<String> = state.values().filter(|l| l.status == "running" && l.kind != Kind::Mac).map(|l| l.id.clone()).collect();
+    let macs: Vec<String> = state.values().filter(|l| l.status == "running" && l.kind == Kind::Mac).map(|l| l.id.clone()).collect();
+    for id in &macs {
+        if !crate::rent_mac::running(id) {
+            crate::rent_mac::stop(id).await;
+            if let Some(l) = state.get_mut(id) {
+                l.status = "stopped".into();
+                l.error = Some(if l.expires <= now { "expired".into() } else { "the VM stopped".into() });
+                l.ended_at = Some(now);
+            }
+        }
+    }
+    if cfg.kinds.contains(&Kind::Mac) {
+        let live: Vec<String> = state.values().filter(|l| l.status == "running" && l.kind == Kind::Mac).map(|l| l.id.clone()).collect();
+        crate::rent_mac::sweep(&live).await;
+        return;
+    }
     for id in ids {
         if !running(&container_name(&id)).await {
             remove(&container_name(&id)).await;
@@ -646,6 +718,25 @@ mod tests {
         assert!(refuse(&shell("rent_abc12345", 100), &cfg, 200).is_some(), "expired");
         assert!(refuse(&shell("rent_abc12345", 200 + 40 * 86_400), &cfg, 200).is_some(), "over 30 days");
         assert!(refuse(&shell("rent_abc12345", 200 + 86_400), &cfg, 200).is_none());
+    }
+
+    #[test]
+    fn macs_need_a_key_a_password_a_whole_day_and_cap_at_two() {
+        let cfg = RentConfig { kinds: vec![Kind::Mac], max_rentals: 8, ..Default::default() };
+        let now = 1_000;
+        let mac = |id: &str, exp: u64| Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: Some("Correct-Horse-9x".into()) };
+        assert_eq!(Kind::parse("mac"), Some(Kind::Mac));
+        assert!(!Kind::ALL.contains(&Kind::Mac), "never a default kind");
+        assert!(refuse(&mac("rent_mac00001", now + 86_400), &cfg, now).is_none());
+        assert!(refuse(&mac("rent_mac00001", now + 3_600), &cfg, now).unwrap().contains("24 hours"));
+        let mut no_pw = mac("rent_mac00001", now + 86_400);
+        no_pw.password = None;
+        assert!(refuse(&no_pw, &cfg, now).is_some());
+        let steps = plan(&[mac("rent_mac00001", now + 86_400), mac("rent_mac00002", now + 86_400), mac("rent_mac00003", now + 86_400)], &State::new(), &cfg, now);
+        assert!(matches!(&steps[0], Step::Start(_)) && matches!(&steps[1], Step::Start(_)));
+        assert!(matches!(&steps[2], Step::Refuse { why, .. } if why.contains("macOS license")));
+        // A Linux host does not run Macs.
+        assert!(refuse(&mac("rent_mac00001", now + 86_400), &RentConfig::default(), now).unwrap().contains("not offered"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-type Kind = "shell" | "desktop" | "browser";
+type Kind = "shell" | "desktop" | "browser" | "mac";
 type Rental = {
   id: string;
   kind: Kind;
@@ -109,7 +109,7 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
           <input type="number" min={1} max={30} value={days} onChange={(e) => setDays(Math.max(1, Math.min(30, Math.floor(Number(e.target.value) || 1))))} className="w-20 ml-2 bg-transparent border border-[var(--color-rule)] px-2 py-1" />
         </label>
         )}
-        {kind === "shell" && (
+        {(kind === "shell" || kind === "mac") && (
           <label className="block text-sm space-y-1">
             <span>your SSH public key (the contents of ~/.ssh/id_ed25519.pub)</span>
             <textarea value={key} onChange={(e) => setKey(e.target.value)} rows={3} spellCheck={false} placeholder="ssh-ed25519 AAAA... you@laptop" className="w-full bg-transparent border border-[var(--color-rule)] px-2 py-1 font-mono text-xs" />
@@ -125,7 +125,7 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
           </p>
         )}
         <p>
-          <button className={btn} disabled={busy || (kind === "shell" && !key.trim())} onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : { kind, days, ...(kind === "shell" ? { ssh_key: key.trim() } : {}) })}>
+          <button className={btn} disabled={busy || ((kind === "shell" || kind === "mac") && !key.trim())} onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : { kind, days, ...(kind === "shell" || kind === "mac" ? { ssh_key: key.trim() } : {}) })}>
             {busy ? "working…" : browser ? `start a browser (up to $${cap})` : `rent ${kind} for $${total}`}
           </button>
         </p>
@@ -181,6 +181,11 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string }) {
                         VNC client instead: <code>c0mpute rent connect {r.id}</code> (password <code>{r.password}</code>). Anyone with the
                         open link can use the desktop until it ends.
                       </p>
+                      {r.kind === "mac" && (
+                        <p className="text-xs text-[var(--color-dim)]">
+                          Shell: <code>c0mpute rent ssh {r.id}</code> (user <code>admin</code>, your key; the same password unlocks the screen).
+                        </p>
+                      )}
                     </>
                   )}
                   <p className="text-xs text-[var(--color-dim)]">

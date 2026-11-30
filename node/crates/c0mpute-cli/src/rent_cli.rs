@@ -27,6 +27,16 @@ struct RentCli {
 }
 
 #[derive(Subcommand, Debug)]
+enum HostCmd {
+    /// Offer a kind here (`mac`: needs an Apple-silicon Mac with Tart and softnet).
+    Enable { kind: String },
+    /// Stop offering rentals here.
+    Disable,
+    /// What this machine offers and whether it is ready.
+    Status,
+}
+
+#[derive(Subcommand, Debug)]
 enum Sub {
     /// Rent a shell: SSH in with your public key ($5/day).
     Shell {
@@ -39,6 +49,31 @@ enum Sub {
         /// Return at once instead of waiting for the box.
         #[arg(long)]
         no_wait: bool,
+    },
+    /// Rent a Mac: a macOS VM on a peer's Apple-silicon Mac ($12/day, 1-30
+    /// days). SSH with your key (`c0mpute rent ssh <id>`) and the screen in any
+    /// browser, over the c0mpute network. Wiped when the rental ends.
+    Mac {
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+        /// Public key file (default ~/.ssh/id_ed25519.pub, then id_ecdsa.pub, id_rsa.pub).
+        #[arg(long)]
+        ssh_key: Option<String>,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// SSH into a rented Mac over the c0mpute network (opens a local tunnel and runs ssh).
+    Ssh {
+        id: String,
+        /// Only forward this local address; run ssh yourself.
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+    },
+    /// Host rentals on this machine: `c0mpute rent host enable mac` turns an
+    /// Apple-silicon Mac into a rent-a-mac supplier.
+    Host {
+        #[command(subcommand)]
+        cmd: HostCmd,
     },
     /// Rent a desktop: a Linux desktop in your browser ($5/day).
     Desktop {
@@ -437,6 +472,47 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "shell", "days": days, "ssh_key": key_text}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
+        Sub::Mac { days, ssh_key, no_wait } => {
+            let key_text = read_ssh_key(ssh_key.as_deref())?;
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "mac", "days": days, "ssh_key": key_text}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
+        Sub::Ssh { id, listen } => {
+            let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
+            let r = &v["rental"];
+            let (Some(host), Some(pw)) = (r["desktop"]["host"].as_str(), r["password"].as_str()) else {
+                bail!("{id} is not a running Mac ({})", r["status"].as_str().unwrap_or("?"));
+            };
+            if r["kind"] != "mac" {
+                bail!("{id} is a {}, not a Mac (shells: the ssh line in `c0mpute rent show`)", r["kind"].as_str().unwrap_or("?"));
+            }
+            let rid = r["id"].as_str().unwrap_or(&id).to_string();
+            let tunnel = c0mpute_core::rent_mac::ssh_tunnel_id(&rid);
+            let token = c0mpute_core::desktop::access_token(&tunnel, pw);
+            let addr = match listen {
+                Some(a) => a,
+                None => std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?,
+            };
+            let sup = c0mpute_core::Supervisor::boot_buyer(c0mpute_core::Config::default()).await?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            eprintln!("reaching {rid} on host {host} over the c0mpute network ...");
+            drop(c0mpute_core::desktop::open_session(&sup.libp2p, host, &tunnel, &token, Duration::from_secs(60)).await?);
+            let fwd = tokio::spawn(c0mpute_core::desktop::forward(sup.libp2p.clone(), host.to_string(), tunnel, token, addr));
+            if listen.is_some() {
+                println!("ssh -p {} {}@127.0.0.1   (Ctrl-C to stop the tunnel)", addr.port(), r["user"].as_str().unwrap_or("admin"));
+                return fwd.await?;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let user = r["user"].as_str().unwrap_or("admin").to_string();
+            let port = addr.port().to_string();
+            let status = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("ssh").args(["-p", &port, "-o", &format!("HostKeyAlias=c0mpute-{rid}"), "-o", "StrictHostKeyChecking=accept-new", &format!("{user}@127.0.0.1")]).status()
+            })
+            .await??;
+            fwd.abort();
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Sub::Host { cmd } => host_cmd(cmd).await,
         Sub::Desktop { days, no_wait } => {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "desktop", "days": days}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
@@ -603,6 +679,9 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
         println!("  or any VNC client, end to end: c0mpute rent connect {}", r["id"].as_str().unwrap_or("<id>"));
         println!("  anyone with the link can use the desktop until it ends; keep it private");
     }
+    if let Some(ssh) = r["ssh"].as_str() {
+        println!("  shell: {ssh}  (user {}, your key; the same password logs in on the screen)", r["user"].as_str().unwrap_or("admin"));
+    }
     if let Some(e) = r["error"].as_str() {
         println!("  {e}");
     }
@@ -610,4 +689,62 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
         bail!("the rental did not start (you were not charged)");
     }
     Ok(())
+}
+
+/// `c0mpute rent host enable|disable|status`: this machine's rent role and kinds.
+async fn host_cmd(cmd: HostCmd) -> Result<()> {
+    use c0mpute_core::config;
+    use c0mpute_core::rent::Kind;
+    let path = config::default_config_path();
+    let mut cfg = c0mpute_core::Config::load_raw(&path)?;
+    match cmd {
+        HostCmd::Enable { kind } => {
+            let Some(k) = Kind::parse(kind.trim()) else { bail!("kind: shell, desktop, browser or mac") };
+            if k == Kind::Mac {
+                c0mpute_core::rent_mac::platform_ok(std::env::consts::OS, std::env::consts::ARCH).map_err(|e| anyhow::anyhow!(e))?;
+                for (bin, how) in [("tart", "brew install cirruslabs/cli/tart"), ("softnet", "brew install cirruslabs/cli/softnet")] {
+                    let ok = std::process::Command::new("sh").args(["-c", &format!("command -v {bin}")]).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                    if !ok {
+                        bail!("{bin} is not installed: {how}");
+                    }
+                }
+                // A Mac hosts Macs only.
+                cfg.rent.kinds = vec![Kind::Mac];
+            } else if !cfg.rent.kinds.contains(&k) {
+                cfg.rent.kinds.retain(|x| *x != Kind::Mac);
+                cfg.rent.kinds.push(k);
+            }
+            if !cfg.roles.contains(&c0mpute_proto::Role::Rent) {
+                cfg.roles.push(c0mpute_proto::Role::Rent);
+            }
+            cfg.save(&path)?;
+            let dir = config::config_dir().context("no config dir")?;
+            let peer = c0mpute_net::identity::load_or_create(&dir)?.public().to_peer_id().to_string();
+            println!("rent role on, kinds {:?} (saved to {})", cfg.rent.kinds.iter().map(|k| k.name()).collect::<Vec<_>>(), path.display());
+            if k == Kind::Mac {
+                println!("the macOS base image (~25 GB) downloads when the worker starts: `c0mpute worker start` (or restart it)");
+                println!("send this node's peer id to c0mpute (it is listed in C0MPUTE_RENT_MAC_HOSTS before Macs are sold on it):");
+            }
+            println!("{peer}");
+            Ok(())
+        }
+        HostCmd::Disable => {
+            cfg.roles.retain(|r| *r != c0mpute_proto::Role::Rent);
+            cfg.save(&path)?;
+            println!("rent role off (running rentals end when the worker restarts)");
+            Ok(())
+        }
+        HostCmd::Status => {
+            let on = cfg.roles.contains(&c0mpute_proto::Role::Rent);
+            println!("rent role: {}", if on { "on" } else { "off" });
+            println!("kinds: {:?}", cfg.rent.kinds.iter().map(|k| k.name()).collect::<Vec<_>>());
+            if cfg.rent.kinds.contains(&Kind::Mac) {
+                match c0mpute_core::rent_mac::platform_ok(std::env::consts::OS, std::env::consts::ARCH) {
+                    Ok(()) => println!("platform: Apple silicon, ok"),
+                    Err(e) => println!("platform: {e}"),
+                }
+            }
+            Ok(())
+        }
+    }
 }

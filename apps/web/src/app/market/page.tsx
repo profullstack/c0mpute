@@ -144,8 +144,15 @@ $ c0mpute transcode submit input.mov --preset hls --max-price 1.25`}</CodeBlock>
           after you sign in with CoinPay. <Link href="/rent/shell">rent a shell</Link> ·{" "}
           <Link href="/rent/desktop">rent a desktop</Link>
         </p>
+        <p>
+          <strong className="text-[var(--color-fg)]">Rent-a-mac.</strong>{" "}
+          A macOS VM on a peer&apos;s Apple-silicon Mac: SSH with your key and the screen in any browser, over the c0mpute
+          network. $12/day (1-30 days, 24 hours minimum), the Mac&apos;s owner earns it minus the house fee.{" "}
+          <Link href="/rent/mac">rent a mac</Link> · <Link href="/rent/mac#host">rent out your Mac</Link>
+        </p>
         <CodeBlock>{`$ c0mpute rent shell --days 1 --ssh-key ~/.ssh/id_ed25519.pub
-$ c0mpute rent desktop --days 1`}</CodeBlock>
+$ c0mpute rent desktop --days 1
+$ c0mpute rent mac --days 1 --ssh-key ~/.ssh/id_ed25519.pub`}</CodeBlock>
       </section>
 
       <section className="space-y-3 text-sm leading-7">

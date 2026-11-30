@@ -15,13 +15,13 @@ const idArg = { id: { type: "string", description: "the browser session's rental
 export const RENTAL_TOOLS = [
   {
     name: "rent_box",
-    description: `Rent a Linux box on c0mpute by the day, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB) or "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB). $${PRICE_USD_PER_DAY}/day, 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
+    description: `Rent a Linux box on c0mpute by the day, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB) or "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB), $${PRICE_USD_PER_DAY}/day; or "mac" (a macOS VM on a peer's Apple-silicon Mac, SSH + screen over the c0mpute network, wiped at the end), $12/day. 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
     inputSchema: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["shell", "desktop"] },
+        kind: { type: "string", enum: ["shell", "desktop", "mac"], description: "mac: a macOS VM on a peer's Apple-silicon Mac, $12/day, needs ssh_key" },
         days: { type: "integer", minimum: 1, maximum: 30 },
-        ssh_key: { type: "string", description: "shell only: one OpenSSH public key line (ssh-ed25519 AAAA...)" },
+        ssh_key: { type: "string", description: "shell and mac: one OpenSSH public key line (ssh-ed25519 AAAA...)" },
         confirm_charge: { type: "boolean", description: `true: the person agreed to $${PRICE_USD_PER_DAY}/day` },
       },
       required: ["kind", "confirm_charge"],

@@ -19,12 +19,13 @@ function memSql(): Sql {
 
 const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop";
 const HOST = "12D3KooWRBhwfeP2Y7TCx1SM6s8rWoXGvYUiYqfGNs6S1ujzBn7m";
+const MAC = "12D3KooWMacMacMacMacMacMacMacMacMacMacMacMacMacMacMac1";
 const DAY = 86_400_000;
 const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 
 function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boolean } = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
-  const charges: { subject: string; idem_key: string; kind: string; cost_usd: number }[] = [];
+  const charges: { subject: string; idem_key: string; kind: string; cost_usd: number; provider?: string; meta?: Record<string, unknown> }[] = [];
   const seen = new Set<string>();
   let funds = opts.fundsFor ?? 1_000;
   const charge: Charger = async (subject, body) => {
@@ -41,6 +42,7 @@ function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boole
     charge,
     balance: async () => (opts.balance === undefined ? 100 : opts.balance),
     hosts: () => [HOST],
+    macHosts: () => [MAC],
     isAdmin: async () => opts.admin === true,
     topUpUrl: "https://c0mpute.com/checkout",
     now: () => new Date(t),
@@ -191,5 +193,46 @@ describe("rentals", () => {
     expect((await svc.list(buyer)).length).toBe(0);
     const yes = await rentalTool("rent_box", { kind: "desktop", confirm_charge: true }, buyer, svc);
     expect(JSON.parse(yes.text).status).toBe("pending");
+  });
+});
+
+describe("rent-a-mac", () => {
+  const poll = (svc: ReturnType<typeof setup>["svc"], peer: string, kinds: string[], rentals: { id: string; status: string; address?: string }[] = [], free = 2) =>
+    svc.hostPoll(peer, parseHostState({ ready: true, kinds, free, rentals })!);
+
+  test("a Mac rental needs a key, goes only to a listed Mac, and pays the Mac's operator $12/day", async () => {
+    const { svc, charges } = setup();
+    await expect(svc.create(buyer, { kind: "mac" })).rejects.toThrow("ssh_key");
+    const r = await svc.create(buyer, { kind: "mac", days: 5, ssh_key: KEY });
+    expect(r.password).toMatch(/^[A-Za-z0-9_-]{16}$/);
+    expect(r.price_usd_per_day).toBe(12);
+    // A house host never gets it, even claiming the kind.
+    expect((await poll(svc, HOST, ["shell", "desktop", "mac"])).rentals).toHaveLength(0);
+    const took = await poll(svc, MAC, ["mac"]);
+    expect(took.rentals[0]).toMatchObject({ id: r.id, kind: "mac", action: "run", ssh_key: KEY, password: r.password });
+    expect(charges).toHaveLength(0);
+    await poll(svc, MAC, ["mac"], [{ id: r.id, status: "running" }]);
+    // 5 days at $12 in chunks of at most $50 (4 days), credited to the Mac's node.
+    expect(charges.map((c) => [c.kind, c.cost_usd, c.provider, c.idem_key])).toEqual([
+      ["rent.mac", 48, `c0mpute:${MAC}`, `rent:${r.id}:start:0`],
+      ["rent.mac", 12, `c0mpute:${MAC}`, `rent:${r.id}:start:1`],
+    ]);
+    expect(charges[0]!.meta).toMatchObject({ host: MAC, operator_usd: expect.any(Number), house_fee_usd: expect.any(Number) });
+    const up = await svc.get(buyer, r.id);
+    expect(up).toMatchObject({ status: "running", days_paid: 5, charged_usd: 60, user: "admin", ssh: `c0mpute rent ssh ${r.id}` });
+    expect(up.connect).toStartWith("https://c0mpute.com/desktop#d=");
+  });
+
+  test("a Mac supplier never gets Linux boxes", async () => {
+    const { svc } = setup();
+    await svc.create(buyer, { kind: "shell", ssh_key: KEY });
+    expect((await poll(svc, MAC, ["shell", "mac"])).rentals).toHaveLength(0);
+    expect((await poll(svc, HOST, ["shell"])).rentals).toHaveLength(1);
+  });
+
+  test("$12 is the floor for a Mac; shells and desktops keep their own price", async () => {
+    const poor = setup({ balance: 8 });
+    await expect(poor.svc.create(buyer, { kind: "mac", ssh_key: KEY })).rejects.toThrow("at least $12");
+    expect((await poor.svc.create(buyer, { kind: "shell", ssh_key: KEY })).price_usd_per_day).toBe(5);
   });
 });

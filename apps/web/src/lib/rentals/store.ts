@@ -41,7 +41,7 @@ export const RENTALS_MIGRATIONS = [
   `ALTER TABLE rentals ADD COLUMN egress TEXT`,
 ];
 
-export type RentalKind = "shell" | "desktop" | "browser";
+export type RentalKind = "shell" | "desktop" | "browser" | "mac";
 /**
  * pending: paid for nothing yet, waiting for a host. starting: handed to a
  * host. running: up and charged. stopping: the renter ended it, the host has
