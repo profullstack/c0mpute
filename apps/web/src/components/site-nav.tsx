@@ -28,6 +28,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/rent/mac", label: "rent-a-mac", desc: "a macOS VM for builds and testing, by the day" },
       { href: "/rent/marketer", label: "rent-a-marketer", desc: "an AI marketer, billed at 2x cost" },
       { href: "/rent/builder", label: "rent-a-builder", desc: "an AI developer that builds and ships your app, at 2x cost" },
+      { href: "/rent/dbadmin", label: "rent-a-dbadmin", desc: "an AI Postgres DBA, usage + 5%" },
       { href: "/doofbox", label: "doofbox", desc: "a refurbished GPU box that earns to you" },
       { href: "/scallion", label: "Scallion (VPN Network)", desc: "private 3-hop routing, experimental" },
       { href: "/dashboard", label: "my dashboard", desc: "balance, keys, jobs" },
