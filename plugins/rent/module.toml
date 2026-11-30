@@ -18,7 +18,7 @@
 [module]
 id          = "rent"
 name        = "Rent-a-shell / rent-a-desktop"
-version     = "0.3.128"
+version     = "0.3.130"
 kind        = "workload"
 category    = "infrastructure"
 status      = "available"
@@ -29,7 +29,7 @@ license     = "MIT"
 keywords    = ["rent", "shell", "ssh", "desktop", "vnc", "kasmvnc", "vps-replacement"]
 
 [module.requirements]
-c0mpute      = ">=0.3.129"
+c0mpute      = ">=0.3.130"
 os           = ["linux"]
 arch         = ["x86_64", "aarch64"]
 capabilities = ["container-runtime", "network:public-ip", "network:ingress"]
