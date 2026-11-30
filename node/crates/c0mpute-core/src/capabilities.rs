@@ -121,6 +121,8 @@ pub fn role_tags(config: &Config) -> Vec<String> {
             Role::Gameserver => tags.extend(crate::gameserver::role_tags(config)),
             // Rentals are assigned by c0mpute.com over the signed node poll, not auctioned.
             Role::Rent => {}
+            // Exec jobs come the same way (DIP 0040).
+            Role::Exec => {}
             Role::Captcha => {
                 // Appears once background provisioning finishes.
                 if crate::captcha::ready() {

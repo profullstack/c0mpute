@@ -251,6 +251,11 @@ pub enum Role {
     /// runs strangers' shells, needs docker, root (for the egress guard) and a
     /// public address, and c0mpute.com must list this node as a host.
     Rent,
+    /// Exec on the network (DIP 0040): run one shell command per job in a
+    /// sandboxed container for c0mpute.com, which sells it per execution.
+    /// Never a default role: it runs strangers' commands, needs docker, and
+    /// c0mpute.com must list this node as a host.
+    Exec,
 }
 
 #[cfg(test)]

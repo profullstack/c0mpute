@@ -53,6 +53,8 @@ mod seeding_cli;
 #[cfg(all(target_os = "linux", feature = "fuse"))]
 mod mount;
 mod node_status;
+mod exec_agent;
+mod exec_cli;
 mod rent_agent;
 mod rent_cli;
 mod temporal;
@@ -358,6 +360,10 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run one shell command on the c0mpute network, paid per execution
+    /// from your balance ($0.001 + $0.0001/s): `c0mpute exec -- uname -sm`.
+    /// The words are joined with spaces and run by `sh -c` remotely.
+    Exec(exec_cli::ExecArgs),
     /// Git hosting: repos kept by the network, signed by your key, push to
     /// deploy (`c0mpute git init my-repo`, `git push origin main`,
     /// `git clone c0mpute://<owner>/<repo>`). Full guide: `c0mpute git --help`.
@@ -2253,6 +2259,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Train { args } => train::run(&args).await,
         Cmd::Gameserver { args } => gameserver::run(&args).await,
         Cmd::Rent { args } => rent_cli::run(&args).await,
+        Cmd::Exec(args) => exec_cli::run(args).await,
         Cmd::Git { args } => git_cli::run(&args).await,
         Cmd::Stream { cmd } => run_stream(cmd).await,
         Cmd::Ocr {
@@ -2974,6 +2981,10 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // Rent-a-shell / rent-a-desktop host (opt-in `rent` role, DIP 0038).
             if cfg.roles.contains(&Role::Rent) {
                 rent_agent::spawn(cfg.clone());
+            }
+            // Exec host (opt-in `exec` role, DIP 0040).
+            if cfg.roles.contains(&Role::Exec) {
+                exec_agent::spawn(cfg.clone());
             }
             let rent_host = cfg.roles.contains(&Role::Rent);
             let sup = Supervisor::boot(cfg).await?;
@@ -6592,6 +6603,7 @@ fn parse_role(s: &str) -> Option<Role> {
         "mailbox" | "dm" | "secure-chat" | "chat-mailbox" => Some(Role::Mailbox),
         "containers" | "container" | "build" | "builds" | "builder" => Some(Role::Containers),
         "rent" | "rentals" | "rent-a-shell" | "rent-a-desktop" => Some(Role::Rent),
+        "exec" => Some(Role::Exec),
         other => {
             eprintln!("warning: unknown role '{other}' ignored");
             None

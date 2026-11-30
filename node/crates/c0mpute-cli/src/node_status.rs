@@ -236,6 +236,11 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
             Some(r) => gated(role, r.reason.unwrap_or_default()),
             None => gated(role, "starting: the worker checks docker, the egress guard and the images, then polls c0mpute.com"),
         },
+        Role::Exec => match crate::exec_agent::last_readiness() {
+            Some(r) if r.ready() => serving(role, Some(format!("{}{}", r.images.join(" + "), if r.network { ", network jobs too" } else { ", no network jobs (egress guard not in)" }))),
+            Some(r) => gated(role, r.reason.unwrap_or_default()),
+            None => gated(role, "starting: the worker checks docker and pulls the exec images, then polls c0mpute.com"),
+        },
         Role::Containers => {
             let rt = tokio::task::spawn_blocking(|| c0mpute_core::container_run::runtime().clone()).await.unwrap_or_default();
             if rt.ready() {

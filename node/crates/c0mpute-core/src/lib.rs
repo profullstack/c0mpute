@@ -41,6 +41,7 @@ pub mod embed;
 pub mod desktop;
 pub mod gameserver;
 pub mod rent;
+pub mod exec;
 pub mod gateway_util;
 pub mod git;
 pub mod handoff;
