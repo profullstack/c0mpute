@@ -78,6 +78,7 @@ pub mod speech_session;
 pub mod status_aggregator;
 pub mod supervisor;
 pub mod temporal;
+pub mod openmodel;
 pub mod text;
 pub mod train;
 pub mod train_verify;

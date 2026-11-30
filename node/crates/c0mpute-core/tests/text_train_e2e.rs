@@ -113,6 +113,7 @@ async fn trains_peer_to_peer_with_pieces_and_conversations() {
         replicas: 1,
         replica_tolerance: c0mpute_core::train_verify::DEFAULT_TOLERANCE,
         penalty_file: None,
+        input_sha256: None,
     };
     let mut events: Vec<Value> = Vec::new();
     let out = text::train(buyer.clone(), &store, &req, |ev| events.push(ev.clone())).await.expect("trains");

@@ -1,0 +1,131 @@
+{
+  "openmodel": "1",
+  "$schema": "https://c0mpute.com/schemas/openmodel/v1.json",
+  "name": "saas-business-strategist-agent",
+  "homepage": "https://huggingface.co/profullstack/saas-business-strategist-agent",
+  "created_at": "2026-11-02T13:53:18Z",
+  "base_model": {
+    "hub": "huggingface",
+    "id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "revision": "7ae557604adf67be50417f59c2c2f167def9a775"
+  },
+  "method": {
+    "kind": "lora",
+    "runtime": "peft",
+    "adapter_format": "peft-lora",
+    "precision": "float32",
+    "lora_alpha": "2 x lora_r",
+    "lora_dropout": 0.05,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj"
+    ],
+    "gradient_checkpointing": true
+  },
+  "dataset": {
+    "format": "jsonl",
+    "sha256": "sha256:7a6bd4df2649be9507f8396552844dda522fcb3974b2d9c7656ac81a45564f49",
+    "records": 3672,
+    "sources": [
+      "https://rssamplifier.com/topics/business,saas,crypto",
+      "https://pit.world/search?q=saas,business,crypto"
+    ],
+    "build": [
+      "node harvest.mjs https://rssamplifier.com/topics/business,saas,crypto 'https://pit.world/search?q=saas,business,crypto' --full --out corpus.jsonl"
+    ],
+    "license": "Posts are their publishers' copyright; the corpus is not redistributed."
+  },
+  "job": {
+    "name": "saas-business-strategist-agent",
+    "kind": "lora",
+    "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+    "system_prompt": "You are saas-business-strategist-agent. You give concise, practical SaaS and business strategy grounded in what independent writers on business, SaaS and crypto are publishing.",
+    "hyperparams": {
+      "lr": 0.0002,
+      "batch_size": 2,
+      "epochs": 1,
+      "max_steps": 400,
+      "seq_len": 256,
+      "lora_r": 8,
+      "seed": 0
+    },
+    "dataset": {
+      "url": "corpus.jsonl",
+      "format": "jsonl"
+    },
+    "output": {
+      "destination_url": "adapter",
+      "format": "peft-lora"
+    }
+  },
+  "run": {
+    "network": "c0mpute",
+    "workload": "infernet.text.train",
+    "command": "c0mpute infernet text train",
+    "job_id": "a8b79035-14b0-44a1-8bdc-72143c41478c",
+    "worker_peer_id": "12D3KooWSB7L3bAD9ovM6rinAVXFF7YPt6pC22JpamPL8Vx8AXPo",
+    "device": "cpu",
+    "total_steps": 400,
+    "final_step": 400,
+    "finished_at": "2026-11-02T13:53:18Z"
+  },
+  "eval": {
+    "metric": "perplexity",
+    "split": "held-out",
+    "before": 40.94,
+    "after": 26.02
+  },
+  "artifacts": {
+    "adapter": {
+      "files": [
+        "adapter_model.safetensors",
+        "adapter_config.json",
+        "manifest.json"
+      ],
+      "sha256": "sha256:21a96aafae47791cd3dd500b888b6f7792952d04fe416a4862139f047d4be593",
+      "receipt_output_hash": "sha256:21a96aafae47791cd3dd500b888b6f7792952d04fe416a4862139f047d4be593",
+      "repo": "profullstack/saas-business-strategist-agent",
+      "revision": "daac85d7f7cbb187eac76e9fa3c9b4ecc55d4290"
+    },
+    "gguf": {
+      "repo": "profullstack/saas-business-strategist-agent-GGUF",
+      "file": "saas-business-strategist-agent-Q8_0.gguf",
+      "sha256": "sha256:4885680cccfe1ff5fb75c03ca6e6c664b2dd22c7ceb745ebb6e13a53e23da7de",
+      "revision": "f9ca7426bfddff8705b8e51b51d253d533ae8160"
+    }
+  },
+  "reproduce": {
+    "steps": [
+      {
+        "title": "Install c0mpute",
+        "run": "curl -fsSL https://c0mpute.com/install.sh | sh"
+      },
+      {
+        "title": "Build the corpus",
+        "run": "git clone --depth 1 https://github.com/profullstack/c0mpute && cd c0mpute/examples/business-strategist-agent\nnode harvest.mjs https://rssamplifier.com/topics/business,saas,crypto 'https://pit.world/search?q=saas,business,crypto' --full --out corpus.jsonl",
+        "note": "Sources change over time: a fresh build is new data and will not match the hash below. With the original corpus the run replays exactly."
+      },
+      {
+        "title": "Check the corpus",
+        "run": "sha256sum corpus.jsonl",
+        "expect": "7a6bd4df2649be9507f8396552844dda522fcb3974b2d9c7656ac81a45564f49"
+      },
+      {
+        "title": "Train",
+        "run": "c0mpute train lora --from openmodel.json --dataset corpus.jsonl --out saas-business-strategist-agent --yes",
+        "note": "openmodel.json is this file. c0mpute refuses a corpus whose sha256 differs from the record. Add --replicas 3 to have three independent workers check each other."
+      }
+    ],
+    "accept": {
+      "same_base_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+      "same_steps": 400,
+      "perplexity_after": 26.02,
+      "perplexity_within": 0.1,
+      "adapter_distance_at_most": 0.3
+    },
+    "note": "Adapters are never bit-identical across machines (CPU and CUDA draw different dropout masks, BLAS reduces in different orders), so a reproduction matches on base revision, step count, held-out perplexity within 10%, and LoRA weight-delta distance (DIP 0027), not on the adapter hash."
+  },
+  "x-backfilled": "Written 2026-11-30 from the published manifest.json: this run predates OpenModel. The job sent hyperparams.threads 4 (a runner setting, not a job key now) and dtype bfloat16, which the runner ignored (it trains in float32)."
+}

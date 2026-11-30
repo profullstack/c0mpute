@@ -93,6 +93,30 @@ To price your SaaS product effectively, consider the following ...
         </p>
       </section>
 
+      <section className="space-y-3 text-sm leading-7" id="openmodel">
+        <h2 className="font-semibold text-[var(--color-fg)]">[ how it was trained: openmodel.json ]</h2>
+        <p>
+          Every adapter comes back with <code>openmodel.json</code> and <code>TRAINING.md</code> beside it: the base
+          model and the exact Hugging Face revision, the job with every hyperparameter and the seed written in, the
+          corpus by sha256, the worker, the receipt, the evals, and the steps that train it again. Hand the record back
+          to re-run the training; c0mpute refuses a corpus whose hash differs.
+        </p>
+        <Code>{`ls my-agent/
+adapter_config.json  adapter_model.safetensors  manifest.json  openmodel.json  TRAINING.md
+
+c0mpute train lora --from my-agent/openmodel.json --dataset corpus.jsonl --out my-agent-again --yes
+# or: c0mpute infernet text train --job my-agent/openmodel.json --output my-agent-again --yes`}</Code>
+        <p>
+          Training is not bit-identical across machines, so a reproduction counts when it has the same base revision
+          and step count, held-out perplexity within 10%, and LoRA weights within the replica tolerance of the
+          original. Format: <a href="https://github.com/profullstack/c0mpute/blob/master/docs/openmodel.md">OpenModel v1</a>
+          {" · "}
+          <a href="/schemas/openmodel/v1.json">JSON Schema</a>
+          {" · "}
+          <a href="https://github.com/profullstack/c0mpute/tree/master/examples/business-strategist-agent/openmodel">records for our published agents</a>
+        </p>
+      </section>
+
       <section className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ 3. or run a worker ]</h2>
         <Code>{`curl -fsSL https://c0mpute.com/install.sh | sh

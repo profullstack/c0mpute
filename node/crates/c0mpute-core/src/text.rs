@@ -1210,6 +1210,10 @@ pub struct TrainRequest {
     /// Where the buyer remembers train workers that disagreed or did not
     /// deliver; `None` = `<data dir>/train-penalties.json`.
     pub penalty_file: Option<PathBuf>,
+    /// sha256 of the dataset as the user gave it, when the client rewrote it
+    /// before staging (`c0mpute train lora` normalizes): an `openmodel.json`
+    /// replay accepts a match on either form.
+    pub input_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1224,11 +1228,19 @@ pub struct Preview {
     pub workers: Vec<String>,
     /// Replicas the job will run (1 = one worker); each costs up to `max_price_usd`.
     pub replicas: u32,
+    /// The job file split into the job and its model-card fields, and the
+    /// `openmodel.json` it came from when it was one (a replay).
+    #[serde(skip)]
+    pub job_file: crate::openmodel::JobFile,
 }
 
-/// The job and corpus the buyer is about to send.
+/// The job and corpus the buyer is about to send. The job file may be a plain
+/// job (its model-card fields are lifted out: the trainer refuses them) or an
+/// `openmodel.json`, whose job is replayed on the corpus it names.
 pub fn load(req: &TrainRequest) -> Result<(Value, Vec<u8>, Preview)> {
-    let job: Value = serde_json::from_slice(&std::fs::read(&req.job_path).with_context(|| format!("read {}", req.job_path.display()))?)?;
+    let file: Value = serde_json::from_slice(&std::fs::read(&req.job_path).with_context(|| format!("read {}", req.job_path.display()))?)?;
+    let job_file = crate::openmodel::read_job_file(file)?;
+    let job = job_file.job.clone();
     let dataset = match &req.dataset_path {
         Some(p) => p.clone(),
         None => {
@@ -1241,16 +1253,21 @@ pub fn load(req: &TrainRequest) -> Result<(Value, Vec<u8>, Preview)> {
     };
     let bytes = std::fs::read(&dataset).with_context(|| format!("read {}", dataset.display()))?;
     let documents = bytes.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)).count();
+    let dataset_hash = sha256_hex(&bytes);
+    if let Some(origin) = &job_file.origin {
+        crate::openmodel::check_dataset(origin, &[dataset_hash.as_str(), req.input_sha256.as_deref().unwrap_or("")])?;
+    }
     let p = Preview {
         name: job["name"].as_str().unwrap_or("adapter").to_string(),
         base_model: job["base_model"].as_str().unwrap_or("").to_string(),
         dataset: dataset.display().to_string(),
-        dataset_hash: sha256_hex(&bytes),
+        dataset_hash,
         documents,
         bytes: bytes.len(),
         max_price_usd: req.max_price_usd,
         workers: req.workers.clone(),
         replicas: replica_count(req, &mut job.clone()).unwrap_or(1),
+        job_file,
     };
     Ok((job, bytes, p))
 }
@@ -1373,6 +1390,11 @@ pub async fn train(net: Arc<Libp2pNetwork>, store: &ChunkStore, req: &TrainReque
         None
     };
     spec.validate()?;
+    let sent_job = spec.job.clone();
+    let with_job = |r: Result<Value>| r.map(|mut v| {
+        v["job"] = sent_job.clone();
+        v
+    });
     let mut tags = required_tags(&bytes);
     drop(bytes);
     if req.gpu {
@@ -1383,7 +1405,7 @@ pub async fn train(net: Arc<Libp2pNetwork>, store: &ChunkStore, req: &TrainReque
         tags.push(format!("c0mpute:ram:{b}gb+"));
     }
     if replicas > 1 {
-        let result = train_replicated(&net, req, &spec, &tags, replicas, &preview, &mut on_event).await;
+        let result = with_job(train_replicated(&net, req, &spec, &tags, replicas, &preview, &mut on_event).await);
         for h in stored.pieces.iter().chain(std::iter::once(&stored.hash)) {
             if let Ok(h) = c0mpute_proto::Hash::from_hex(h) {
                 let _ = store.delete(&h).await;
@@ -1489,7 +1511,7 @@ pub async fn train(net: Arc<Libp2pNetwork>, store: &ChunkStore, req: &TrainReque
             let _ = store.delete(&h).await;
         }
     }
-    result
+    with_job(result)
 }
 
 /// How many replicas this job runs: the request's count, else the job file's
@@ -2235,6 +2257,7 @@ mod tests {
             replicas,
             replica_tolerance: crate::train_verify::DEFAULT_TOLERANCE,
             penalty_file: None,
+            input_sha256: None,
         }
     }
 

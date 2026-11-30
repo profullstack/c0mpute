@@ -13,8 +13,7 @@
     "epochs": 1,
     "max_steps": 400,
     "seq_len": 256,
-    "lora_r": 8,
-    "dtype": "bfloat16"
+    "lora_r": 8
   },
   "output": {
     "destination_url": "out/tax-guy-agent",

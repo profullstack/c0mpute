@@ -1,0 +1,140 @@
+{
+  "openmodel": "1",
+  "$schema": "https://c0mpute.com/schemas/openmodel/v1.json",
+  "name": "tax-guy-agent",
+  "example_question": "Do I have to pay quarterly estimated taxes as a freelancer?",
+  "disclaimer": "Not a CPA. Not tax advice. Tax research from public sources; rules change every year and vary by place, so check with a CPA or enrolled agent before filing.",
+  "tags": [
+    "tax",
+    "taxes",
+    "accounting",
+    "tax-research"
+  ],
+  "homepage": "https://huggingface.co/profullstack/tax-guy-agent",
+  "created_at": "2026-11-02T22:23:54Z",
+  "base_model": {
+    "hub": "huggingface",
+    "id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "revision": "7ae557604adf67be50417f59c2c2f167def9a775"
+  },
+  "method": {
+    "kind": "lora",
+    "runtime": "peft",
+    "adapter_format": "peft-lora",
+    "precision": "float32",
+    "lora_alpha": "2 x lora_r",
+    "lora_dropout": 0.05,
+    "target_modules": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj"
+    ],
+    "gradient_checkpointing": true
+  },
+  "dataset": {
+    "format": "jsonl",
+    "sha256": "sha256:fd8cd1dd91969132581e75c26c8b2ae51183b086f1f392002e5ad6640e3d33f7",
+    "records": 2614,
+    "bytes": 8778413,
+    "sources": [
+      "https://rssamplifier.com/topics/tax,irs,accounting,tax-planning,taxation,taxpayer",
+      "https://pit.world/search?q=tax,taxes,irs,deduction,tax return,self-employed tax,estimated tax,sales tax,llc tax,capital gains"
+    ],
+    "build": [
+      "node harvest.mjs https://rssamplifier.com/topics/tax,irs,accounting,tax-planning,taxation,taxpayer 'https://pit.world/search?q=tax,taxes,irs,deduction,tax return,self-employed tax,estimated tax,sales tax,llc tax,capital gains' --full --out corpus.jsonl"
+    ],
+    "license": "Posts are their publishers' copyright; the corpus is not redistributed."
+  },
+  "job": {
+    "name": "tax-guy-agent",
+    "kind": "lora",
+    "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+    "system_prompt": "You are tax-guy-agent, a tax research assistant. You are not a CPA or tax attorney and this is not tax advice. Explain tax rules in plain English, say which country, state and tax year a rule applies to, cite the sources you were given, and say when someone should see a CPA or enrolled agent.",
+    "hyperparams": {
+      "lr": 0.0002,
+      "batch_size": 2,
+      "epochs": 1,
+      "max_steps": 400,
+      "seq_len": 256,
+      "lora_r": 8,
+      "seed": 0
+    },
+    "dataset": {
+      "url": "corpus.jsonl",
+      "format": "jsonl"
+    },
+    "output": {
+      "destination_url": "adapter",
+      "format": "peft-lora"
+    }
+  },
+  "run": {
+    "network": "c0mpute",
+    "workload": "infernet.text.train",
+    "command": "c0mpute infernet text train",
+    "job_id": "27b2dab7-9e82-4b48-b4fc-d77f4b22997c",
+    "worker_peer_id": "12D3KooWSB7L3bAD9ovM6rinAVXFF7YPt6pC22JpamPL8Vx8AXPo",
+    "device": "cpu",
+    "total_steps": 400,
+    "final_step": 400,
+    "finished_at": "2026-11-02T22:23:54Z"
+  },
+  "eval": {
+    "metric": "perplexity",
+    "split": "held-out",
+    "before": 33.63,
+    "after": 17.77
+  },
+  "artifacts": {
+    "adapter": {
+      "files": [
+        "adapter_model.safetensors",
+        "adapter_config.json",
+        "manifest.json"
+      ],
+      "sha256": "sha256:821a038ac1ea43f804b795e795a308cfbebb141c24e3675223c29d80fb8db5b7",
+      "receipt_output_hash": "sha256:821a038ac1ea43f804b795e795a308cfbebb141c24e3675223c29d80fb8db5b7",
+      "repo": "profullstack/tax-guy-agent",
+      "revision": "017d943e00c57a105644bc30f4def825765094e3"
+    },
+    "gguf": {
+      "repo": "profullstack/tax-guy-agent-GGUF",
+      "file": "tax-guy-agent-Q8_0.gguf",
+      "sha256": "sha256:8b5a61b61f0e993fc9ce425ebc58dfe6c538e0adc75198f11a60f803992103db",
+      "revision": "0130d9710ec68ebd5afb7233aa01dc543b4bd0e1"
+    }
+  },
+  "reproduce": {
+    "steps": [
+      {
+        "title": "Install c0mpute",
+        "run": "curl -fsSL https://c0mpute.com/install.sh | sh"
+      },
+      {
+        "title": "Build the corpus",
+        "run": "git clone --depth 1 https://github.com/profullstack/c0mpute && cd c0mpute/examples/business-strategist-agent\nnode harvest.mjs https://rssamplifier.com/topics/tax,irs,accounting,tax-planning,taxation,taxpayer 'https://pit.world/search?q=tax,taxes,irs,deduction,tax return,self-employed tax,estimated tax,sales tax,llc tax,capital gains' --full --out corpus.jsonl",
+        "note": "Sources change over time: a fresh build is new data and will not match the hash below. With the original corpus the run replays exactly."
+      },
+      {
+        "title": "Check the corpus",
+        "run": "sha256sum corpus.jsonl",
+        "expect": "fd8cd1dd91969132581e75c26c8b2ae51183b086f1f392002e5ad6640e3d33f7"
+      },
+      {
+        "title": "Train",
+        "run": "c0mpute train lora --from openmodel.json --dataset corpus.jsonl --out tax-guy-agent --yes",
+        "note": "openmodel.json is this file. c0mpute refuses a corpus whose sha256 differs from the record. Add --replicas 3 to have three independent workers check each other."
+      }
+    ],
+    "accept": {
+      "same_base_revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+      "same_steps": 400,
+      "perplexity_after": 17.77,
+      "perplexity_within": 0.1,
+      "adapter_distance_at_most": 0.3
+    },
+    "note": "Adapters are never bit-identical across machines (CPU and CUDA draw different dropout masks, BLAS reduces in different orders), so a reproduction matches on base revision, step count, held-out perplexity within 10%, and LoRA weight-delta distance (DIP 0027), not on the adapter hash."
+  },
+  "x-backfilled": "Written 2026-11-30 from the published manifest.json: this run predates OpenModel. The job sent hyperparams.threads 4 (a runner setting, not a job key now) and dtype bfloat16, which the runner ignored (it trains in float32)."
+}

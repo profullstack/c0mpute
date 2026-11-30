@@ -7,8 +7,9 @@
 Needs a token with write access (huggingface.co/settings/tokens). Private by
 default: the adapter was trained on other publishers' posts, so making it
 public is a deliberate choice (--public), not the default.
-Uploads the adapter, tokenizer, manifest.json and a generated model card. The
-corpus itself is never uploaded.
+Uploads the adapter, tokenizer, manifest.json, the OpenModel record c0mpute
+writes (openmodel.json + TRAINING.md: how it was trained and how to train it
+again) and a generated model card. The corpus itself is never uploaded.
 """
 
 import argparse
@@ -19,7 +20,7 @@ from pathlib import Path
 from huggingface_hub import HfApi
 
 
-def model_card(m, repo):
+def model_card(m, repo, has_record=False):
     hp = m.get("hyperparams", {})
     ev = m.get("eval") or {}
     net = m.get("trained_on") or {}
@@ -58,6 +59,7 @@ The GGUF is at [{repo}-GGUF](https://huggingface.co/{repo}-GGUF); this repo is t
 | adapter sha256 | `{m['adapter_sha256']}` |
 
 Built with the [c0mpute example](https://github.com/profullstack/c0mpute/tree/master/examples/business-strategist-agent).
+{"How it was trained, and the exact steps to train it again: [TRAINING.md](TRAINING.md) ([openmodel.json](openmodel.json), [OpenModel v1](https://github.com/profullstack/c0mpute/blob/master/docs/openmodel.md))." if has_record else ""}
 Sources are rssamplifier.com topic feeds and pit.world search; the corpus is not redistributed here.
 
 ## Use from Python (adapter)
@@ -91,14 +93,14 @@ def main():
         raise SystemExit("set HF_TOKEN to a write token from https://huggingface.co/settings/tokens")
     d = Path(args.model_dir)
     m = json.loads((d / "manifest.json").read_text())
-    (d / "README.md").write_text(model_card(m, args.repo))
+    (d / "README.md").write_text(model_card(m, args.repo, (d / "openmodel.json").exists()))
 
     api = HfApi(token=token)
     api.create_repo(args.repo, private=not args.public, exist_ok=True)
     api.upload_folder(
         repo_id=args.repo,
         folder_path=d,
-        allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt", "README.md", "merges.txt", "vocab.json"],
+        allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt", "README.md", "TRAINING.md", "merges.txt", "vocab.json"],
         ignore_patterns=["resume.pt", "*.tmp"],
         commit_message=f"{m['name']}: {m['steps']} steps on {m['documents']} posts",
     )
