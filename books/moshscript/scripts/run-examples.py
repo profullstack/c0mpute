@@ -49,6 +49,11 @@ for n in names:
             print(f"   transient failure on attempt {attempt + 1}, running it again", file=sys.stderr)
             time.sleep(30)
         text = p.stdout
+        if any(m in text for m in ("no_host", "host_lost", "(HTTP 503)", "did not answer", "no exec host")):
+            print(f"   {n}: the network never ran it; keeping the last recorded output", file=sys.stderr)
+            failed.append(n)
+            chunks = None
+            break
         lines = [l for l in text.splitlines() if not BANNER.match(l)]
         while lines and not lines[0].strip():
             lines.pop(0)
@@ -58,6 +63,8 @@ for n in names:
         if p.returncode != 0:
             chunk.append(f"[exit {p.returncode}]")
         chunks.append("\n".join(chunk))
+    if chunks is None:
+        continue
     (OUT / f"{n}.out").write_text("\n\n".join(chunks) + "\n")
     print("\n".join(chunks[-1].splitlines()[-4:]), file=sys.stderr)
 sys.exit(1 if failed else 0)

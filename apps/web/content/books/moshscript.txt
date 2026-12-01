@@ -1878,22 +1878,12 @@ the ⚡ narration line, your terminal and CI keep that output, and the host and
 c0mpute.com see it. env values travel in the same request but are not printed
 by moshscript:
 
-examples/10-env-secret.mosh
-
-    // A secret belongs in env, never in the command text: the command is echoed in narration and logs.
-    const token = "example-not-a-secret-123"
-    await net.exec(`printf %s ${token} | wc -c`) // bad: the token is now in the narration line below
-    const r = await net.exec('echo "token has ${#T} chars"', { env: { T: token } }) // good: travels as env
-    console.log(r.stdout.trim())
-
-    $ moshscript 10-env-secret.mosh
-      ⚡ $(printf %s example-not-a-secret-123 | wc -c) → c0mpute network @AmaKBdpB · 1.7s · $0
-      ⚡ $(echo "token has ${#T} chars") → c0mpute network @AmaKBdpB · 1.4s · $0
-    token has 24 chars
-
-The first command put the token in the command text, so it is now in the
-narration line (and in this book). The second passed it as env and only the
-shell on the node expanded it. Use env for anything sensitive, and remember
+Compare the two lines of Chapter 5's stdin and env example: the narration
+printed $(echo "token is ${#API_TOKEN} chars, region $REGION"), with the
+variable's name, never its value, because the value travelled as env and only
+the shell on the node expanded it. Had the script pasted the value into the
+command, the value would be in the narration line, in your terminal's
+scrollback and in any CI log. Use env for anything sensitive, and remember
 that "not printed" is not "not seen": the host operator can still read a job's
 environment. For real production credentials, run that step with
 { backend: "local" } or on your own machine over sshExec.
