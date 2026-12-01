@@ -48,6 +48,7 @@ pub mod dbml;
 pub mod gateway_util;
 pub mod git;
 pub mod handoff;
+pub mod fd_limit;
 pub mod host_pressure;
 pub mod jobs_gateway;
 pub mod net_guard;

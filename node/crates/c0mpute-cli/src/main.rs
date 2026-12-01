@@ -2891,6 +2891,13 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             attach: _,
             daemon: _,
         } => {
+            // Every peer connection and runtime probe is a file descriptor;
+            // a 1024 soft limit starved the Vast 3060 (2026-12-01).
+            if let Some((before, after)) = c0mpute_core::fd_limit::raise_nofile() {
+                if after != before {
+                    eprintln!("open-file limit: raised {before} -> {after}");
+                }
+            }
             let mut cfg = Config::load_or_default(config_path)?;
             if private {
                 cfg.private.enabled = true;
