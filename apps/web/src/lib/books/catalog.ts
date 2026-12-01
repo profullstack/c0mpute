@@ -99,9 +99,9 @@ export const BOOKS: Book[] = [
     pitch: "Free book: moshscript, shell scripts with the c0mpute network built in",
     description:
       "For developers and ops people who write shell scripts and want agents and distributed compute in them. moshscript is JavaScript with moshcode's command vocabulary: $(cmd) runs a command on the c0mpute network, ai() asks the network's models, and the herd verbs drive coding agents. The book covers install, the language, every global, backends and dry runs, quoting, exit codes, pricing, the security model and a cookbook of real scripts, each one run against the live network with its real output printed.",
-    pages: 138,
-    words: 18400,
-    edition: "Edition 1.0, December 2026",
+    pages: 145,
+    words: 19600,
+    edition: "Edition 1.1, December 2026",
     source: "https://github.com/profullstack/c0mpute/tree/master/books/moshscript",
     formats: ["pdf", "epub", "html", "md", "zip", "txt"],
     home: "https://moshscript.com/book",

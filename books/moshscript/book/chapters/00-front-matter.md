@@ -10,7 +10,7 @@ moshscript is built for that. It is JavaScript with two additions that matter: `
 
 Every example in this book is a file in `books/moshscript/examples/` in the c0mpute repository. A script (`scripts/run-examples.py`) ran each one, and the build pulls the code and the recorded output into the chapters. So the code you read is the code that ran, and the output under it is what it printed, on these dates:
 
-- **Run on 2026-12-01** with moshcode **0.130.0** (`npm i -g moshcode`) against the live c0mpute network.
+- **Run on 2026-12-01** with moshcode **0.130.0** (`npm i -g moshcode`) against the live c0mpute network. The CI recipe in Chapter 12 ran with **0.131.1**, the first version that passes a script's exit code through.
 - Output is shown as printed, with one exception: moshcode prints a banner line before every run (`moshcode, running moshscript`) and a closing line after it (`N loop(s), no bugs, only features`). Those two lines are left out to save space. Nothing else is edited.
 - Lines starting with `⚡` are moshscript narrating a network command: what ran, where, how long it took and what it cost.
 - The examples ran on a **house account**. c0mpute does not charge its own accounts, so every run in this book shows a cost of `$0`. Your runs will show the real price: $0.001 a run plus $0.0001 a second (Chapter 9 has the math). A typical one-second command costs $0.0011.
