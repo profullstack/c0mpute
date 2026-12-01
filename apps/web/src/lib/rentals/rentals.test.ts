@@ -260,9 +260,12 @@ describe("rentals", () => {
       ["rent.mac.peer", `c0mpute:${PEER}`, 48],
       ["rent.mac.peer", `c0mpute:${PEER}`, 12],
     ]);
-    expect(charges[0]!.meta).toMatchObject({ host: PEER, peer_mac: true, operator_usd: expect.any(Number), house_fee_usd: expect.any(Number) });
-    const m0 = charges[0]!.meta as { operator_usd: number; house_fee_usd: number };
+    // (Read the split before toMatchObject: bun's asymmetric matchers can write into the received object.)
+    const m0 = { ...(charges[0]!.meta as { host: string; peer_mac: boolean; operator_usd: number; house_fee_usd: number }) };
+    expect(typeof m0.operator_usd).toBe("number");
+    expect(m0.house_fee_usd).toBeGreaterThan(0);
     expect(Math.round((m0.operator_usd + m0.house_fee_usd) * 1e6)).toBe(48_000_000);
+    expect([m0.host, m0.peer_mac]).toEqual([PEER, true]);
     // A house Mac keeps the house kind.
     const house = setup({ macLeasing: true });
     await house.svc.hostPoll(HOST, parseHostState(MAC)!);
