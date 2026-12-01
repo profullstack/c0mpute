@@ -1,0 +1,9 @@
+// A failing command does not throw. Check the exit code, like a shell.
+const out = $(ls /etc/alpine-release /nope)
+console.log("stdout:", out)
+console.log("code:  ", $.last.code, "ok:", $.last.ok)
+console.log("stderr:", $.last.stderr.trim())
+
+// $.run gives you the whole result object back.
+const r = $.run("grep -q root /etc/passwd")
+console.log("grep found root:", r.ok)

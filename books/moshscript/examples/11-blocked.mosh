@@ -1,0 +1,11 @@
+// run: moshscript --dry-run {file}
+// Wait for blocked as well as idle, and hand a blocked agent to a person.
+herdStart("claude", { name: "api" })
+herdPrompt("api", "add a /health route that returns 200")
+const state = await herdWait("api", { states: ["blocked", "idle", "done"], timeout: 120000 })
+if (state === "blocked") {
+  const screen = herdRead("api", { lines: 30 })
+  notify(`api needs a decision:\n${screen.slice(-400)}`)
+} else {
+  say(`api is ${state}`)
+}

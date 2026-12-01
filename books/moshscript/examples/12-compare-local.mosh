@@ -1,0 +1,6 @@
+// Does it behave the same here and on the network? Run it both ways and diff.
+const cmd = "printf 'b\\na\\nc\\na\\n' | sort | uniq -c | awk '{print $2\"=\"$1}' | tr '\\n' ' '"
+const [here, there] = await Promise.all([net.exec(cmd, { backend: "local" }), net.exec(cmd)])
+console.log(`local:   ${here.stdout.trim()}`)
+console.log(`network: ${there.stdout.trim()}`)
+console.log(here.stdout === there.stdout ? "same output" : "outputs differ: check tool versions (busybox vs GNU)")

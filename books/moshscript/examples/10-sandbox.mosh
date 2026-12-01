@@ -1,0 +1,13 @@
+// What a job sees from inside its container.
+const r = $.run(`
+  echo "user:    $(id -un) (uid $(id -u))"
+  echo "cwd:     $(pwd), HOME=$HOME"
+  echo "root fs: $(touch /x 2>&1 || true)"
+  echo "work:    $(df -h /work | tail -1 | awk '{print $2}') tmpfs, tmp: $(df -h /tmp | tail -1 | awk '{print $2}')"
+  echo "caps:    $(grep CapEff /proc/self/status | awk '{print $2}')"
+  echo "net:     $(wget -q -T 3 -O- http://1.1.1.1 >/dev/null 2>&1 && echo up || echo none)"
+  echo "memory:  $(cat /sys/fs/cgroup/memory.max) bytes max"
+  echo "cpu:     $(cat /sys/fs/cgroup/cpu.max)"
+  echo "pids:    $(cat /sys/fs/cgroup/pids.max) max"
+`)
+console.log(r.stdout.trimEnd())

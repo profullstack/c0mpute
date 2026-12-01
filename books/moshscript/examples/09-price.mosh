@@ -1,0 +1,8 @@
+// The live price card, and what a few runs would cost at that price.
+const p = await net.price()
+console.log(`$${p.base_usd} a run + $${p.per_second_usd} a second, cap $${p.default_max_usd} by default (max $${p.max_max_usd})`)
+console.log(`${p.cpus} cpu, ${p.memory_mb} MiB, network ${p.network_default ? "on" : "off"} by default, images: ${Object.keys(p.images).join(", ")}`)
+const cost = (secs) => (p.base_usd + p.per_second_usd * Math.max(1, Math.ceil(secs))).toFixed(4)
+for (const s of [0.4, 1, 5, 30, 90]) console.log(`a ${String(s).padStart(4)}s run costs $${cost(s)}`)
+const cap = (usd) => Math.min(600, Math.floor(Math.round(((usd - p.base_usd) / p.per_second_usd) * 1e6) / 1e6))
+for (const usd of [0.0011, 0.01, 0.05, 0.1]) console.log(`a $${usd} cap allows up to ${cap(usd)}s`)

@@ -1,0 +1,14 @@
+#!/usr/bin/env moshscript
+// A taste: one command on the network, three at once, and a model reading the results.
+const os = $(. /etc/os-release && echo $PRETTY_NAME)
+console.log(`a c0mpute node ran this in ${os}`)
+
+const [py, js, sh] = await Promise.all([
+  net.exec("python3 -c 'print(2 ** 64)'", { image: "python" }),
+  net.exec("node -p '2n ** 64n'", { image: "node" }),
+  net.exec("echo $((2 ** 64))"),
+])
+const answers = { python: py.stdout.trim(), node: js.stdout.trim(), sh: sh.stdout.trim() }
+console.log(answers)
+
+console.log(await ai(`Three runtimes printed these numbers: ${JSON.stringify(answers)}. In one sentence, why is the shell's number different?`))

@@ -94,7 +94,7 @@ export type NotifyLead = { email: string; topic: string; source: string; consent
 const sha = (t: string) => createHash("sha256").update(t).digest("hex");
 const token = (prefix: string) => prefix + randomBytes(24).toString("base64url");
 /** Page names a capture point may report; anything else is stored as "other". */
-export const cleanSource = (s: unknown) => (typeof s === "string" && /^[a-z0-9/_:-]{1,48}$/i.test(s) ? s.toLowerCase() : "other");
+export const cleanSource = (s: unknown) => (typeof s === "string" && /^[a-z0-9/_:.-]{1,48}$/i.test(s) ? s.toLowerCase() : "other");
 
 export type Lead = {
   email: string;

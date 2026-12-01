@@ -1,0 +1,7 @@
+// Which tools does each image have? One job per image, side by side.
+const images = ["alpine", "python", "node", "debian"]
+const tools = ["sh", "bash", "python3", "node", "wget", "curl", "jq", "git"]
+const cmd = tools.map((t) => `command -v ${t} >/dev/null && printf 'x ' || printf '. '`).join("; ")
+const runs = await Promise.all(images.map((image) => net.exec(cmd, { image })))
+console.log("tool".padEnd(8), images.map((i) => i.padEnd(7)).join(" "))
+tools.forEach((t, row) => console.log(t.padEnd(8), runs.map((r) => r.stdout.trim().split(" ")[row].padEnd(7)).join(" ")))

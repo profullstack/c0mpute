@@ -1,0 +1,16 @@
+// Split one job into chunks and run the chunks as separate network jobs.
+const N = 2_000_000, chunks = 4, size = N / chunks
+const py = (lo, hi) => `python3 -c "
+lo, hi = ${lo}, ${hi}
+s = bytearray([1]) * (hi - lo)
+for p in range(2, int(hi ** .5) + 1):
+    start = max(p * p, (lo + p - 1) // p * p)
+    s[start - lo::p] = bytearray(len(s[start - lo::p]))
+print(sum(s) - (2 - lo if lo < 2 else 0))"`
+const t0 = Date.now()
+const parts = await Promise.all(
+  Array.from({ length: chunks }, (_, i) => net.exec(py(i * size, (i + 1) * size), { image: "python" })),
+)
+const counts = parts.map((r) => Number(r.stdout.trim()))
+console.log(`primes below ${N.toLocaleString("en-US")}: ${counts.reduce((a, b) => a + b, 0)} (chunks: ${counts.join(" + ")})`)
+console.log(`${chunks} jobs, ${((Date.now() - t0) / 1000).toFixed(1)}s wall, ${(parts.reduce((a, r) => a + r.duration_ms, 0) / 1000).toFixed(1)}s of job time`)

@@ -1,0 +1,10 @@
+// run: moshscript --max 3 {file}
+// `alive` is true until the loop has run --max times (default 3), or stop() is called.
+let n = 0
+while (alive) {
+  n++
+  say(`iteration ${n}`)
+  if (n === 5) stop()
+  sleep(200)
+}
+say(`done after ${n}`)

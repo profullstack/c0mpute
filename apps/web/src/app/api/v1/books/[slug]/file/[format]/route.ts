@@ -1,16 +1,16 @@
 import { clientIp, rateLimit, siteUrl } from "@/lib/chat/server";
-import { BOOK_FORMATS, bookBySlug, isBookFormat } from "@/lib/books/catalog";
+import { BOOK_FORMATS, bookBySlug, bookHasFormat } from "@/lib/books/catalog";
 import { bookStore, readBookFile } from "@/lib/books/server";
 
 export const dynamic = "force-dynamic";
 
 type Ctx = { params: Promise<{ slug: string; format: string }> };
 
-/** GET /api/v1/books/<slug>/file/<pdf|epub|html>?t=c0b_...: the file, only with a valid emailed link. */
+/** GET /api/v1/books/<slug>/file/<format>?t=c0b_...: the file, only with a valid emailed link. */
 export async function GET(req: Request, { params }: Ctx) {
   const { slug, format } = await params;
   const book = bookBySlug(slug);
-  if (!book || !isBookFormat(format)) return new Response("not found", { status: 404 });
+  if (!book || !bookHasFormat(book, format)) return new Response("not found", { status: 404 });
   if (!rateLimit(`book-file:${clientIp(req)}`, 60).ok) return new Response("slow down", { status: 429 });
   const t = new URL(req.url).searchParams.get("t") ?? "";
   const lead = await bookStore().download(book.slug, t).catch(() => null);

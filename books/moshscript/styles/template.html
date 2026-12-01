@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="$lang$">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$title$</title>
+<meta name="description" content="$description$">
+<meta name="author" content="$author$">
+$for(css)$
+<link rel="stylesheet" href="$css$">
+$endfor$
+</head>
+<body class="$if(print)$print$else$web$endif$">
+
+$if(kdp)$
+$else$
+<section class="cover-page">
+  <img src="assets/cover.jpg" alt="Cover: $title$">
+</section>
+$endif$
+
+<section class="title-page">
+  <p class="kicker">The definitive guide · $date$</p>
+  <h1 class="book-title">$title$</h1>
+  <p class="book-subtitle">$subtitle$</p>
+  <p class="book-author">$author$</p>
+  <p class="book-links">
+    <a href="https://moshscript.com/book">moshscript.com/book</a><br>
+    <a href="https://github.com/profullstack/c0mpute/tree/master/books/moshscript">github.com/profullstack/c0mpute</a>
+  </p>
+  <p class="book-rights">$rights$</p>
+</section>
+
+$if(toc)$
+<nav id="TOC" class="toc" role="doc-toc">
+  <h2>Contents</h2>
+  $table-of-contents$
+</nav>
+$endif$
+
+<main>
+$body$
+</main>
+
+<footer class="colophon">
+  <p>Built from Markdown with pandoc. Set in Space Grotesk, Source Serif and JetBrains Mono.</p>
+  <p><a href="https://moshscript.com">moshscript.com</a> · <a href="https://c0mpute.com">c0mpute</a>, the open compute network · a <a href="https://profullstack.com">Profullstack, Inc.</a> project</p>
+</footer>
+</body>
+</html>

@@ -1,0 +1,3 @@
+// ai() asks the c0mpute network's models when you are signed in to c0mpute.
+const answer = await ai("In one sentence, what is command substitution in a Unix shell?")
+console.log(answer)

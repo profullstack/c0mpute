@@ -578,6 +578,7 @@ for (const r of runs) console.log(r.stdout.trim(), r.code)`,
     links: [
       { href: "/api/v1/exec/price", label: "price card (JSON)" },
       { href: "https://moshscript.com", label: "moshscript" },
+      { href: "https://moshscript.com/book", label: "free book: moshscript" },
       { href: `${REPO}/dips/0040-exec-on-the-network.md`, label: "DIP 0040" },
     ],
   },

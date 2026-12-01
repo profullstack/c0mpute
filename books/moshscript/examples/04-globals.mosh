@@ -1,0 +1,8 @@
+// run: moshscript {file}
+// A few local verbs. shell() runs on THIS machine, in your $SHELL, and returns { ok, code }.
+say("say() prints one line")
+const r = shell("printf 'shell() ran here, in %s\\n' \"$(basename $SHELL)\"")
+say(`shell() returned ok=${r.ok} code=${r.code}`)
+const bad = shell("false")
+say(`a failing shell() does not throw: ok=${bad.ok} code=${bad.code}`)
+sleep(100)
