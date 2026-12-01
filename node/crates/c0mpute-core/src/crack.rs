@@ -337,6 +337,23 @@ pub fn blocked_reason(cfg: &CrackConfig) -> Option<String> {
     None
 }
 
+/// Put the runner image on this node: pull the published `:stable` tag and tag
+/// it locally. (The image is published by CI on merge; a node that cannot pull
+/// builds it from `plugins/crack/runner`.)
+pub async fn setup(say: &(dyn Fn(&str) + Sync)) -> Result<()> {
+    if crate::container::which().is_none() {
+        bail!("no container runtime: install docker");
+    }
+    let r = format!("{RUNNER_REPOSITORY}:stable");
+    say(&format!("pulling {r}"));
+    let ok = crate::container::command().args(["pull", &r]).status().await.map(|s| s.success()).unwrap_or(false);
+    if ok && image_present(&r) {
+        crate::container::command().args(["tag", &r, RUNNER_IMAGE]).status().await?;
+        return Ok(());
+    }
+    bail!("could not pull {r}; build it from source: docker build -t {RUNNER_IMAGE} plugins/crack/runner");
+}
+
 /// Is an image present locally?
 pub fn image_present(image: &str) -> bool {
     crate::container::command_sync()

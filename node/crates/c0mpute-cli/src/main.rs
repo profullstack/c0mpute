@@ -34,6 +34,7 @@ mod chat_history;
 mod chat_plugins;
 mod chat_push;
 mod money;
+mod crack;
 mod crowdgpt;
 mod dm_cli;
 use dm_cli::run_chat;
@@ -290,6 +291,13 @@ enum Cmd {
     Crowdgpt {
         #[command(subcommand)]
         cmd: crowdgpt::CrowdgptCmd,
+    },
+    /// Authorized offline password recovery / hash auditing (hashcat, John).
+    /// Opt-in, off by default; every job carries a signed authorization
+    /// assertion and runs with no network: `c0mpute crack on|off|status|setup|run`.
+    Crack {
+        #[command(subcommand)]
+        cmd: crack::CrackCmd,
     },
     /// This node at a glance: the worker, auto-update, bench, idle donation
     /// (same as `c0mpute worker status`).
@@ -2250,6 +2258,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Stt { cmd } => run_stt(cmd).await,
         Cmd::Video { cmd } => run_video(cmd).await,
         Cmd::Crowdgpt { cmd } => crowdgpt::run(cmd, &config_path).await,
+        Cmd::Crack { cmd } => crack::run(cmd, &config_path).await,
         Cmd::Status { json } => run_worker(WorkerCmd::Status { json }, &config_path).await,
         Cmd::Speech { cmd } => {
             let cfg = Config::load_or_default(&config_path)?;
