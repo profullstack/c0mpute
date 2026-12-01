@@ -11,7 +11,7 @@ const BALANCE = /insufficient[_ ]balance|balance cannot pay|top (it )?up|lacks c
 /** A top-up offer for a chat failure, or null when the failure is something else. */
 export function topUpPrompt(failure: string | null | undefined, opts: { signedIn?: boolean } = {}): TopUpPrompt | null {
   if (!failure) return null;
-  const href = "/checkout?amount=5&source=chat-limit";
+  const href = "/checkout?option=5&source=chat-limit";
   if (FREE.test(failure)) {
     return {
       kind: "free_limit",
