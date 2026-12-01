@@ -23,7 +23,19 @@ export function useFormToken() {
   return token;
 }
 
-export function BookSignup({ source, variant = "card", slug = SLUG }: { source: string; variant?: "card" | "inline" | "strip"; slug?: string }) {
+const UPDATES_LABEL = "Also send me the occasional update about new editions and c0mpute operator news (optional).";
+
+export function BookSignup({
+  source,
+  variant = "card",
+  slug = SLUG,
+  updatesLabel = UPDATES_LABEL,
+}: {
+  source: string;
+  variant?: "card" | "inline" | "strip";
+  slug?: string;
+  updatesLabel?: string;
+}) {
   const token = useFormToken();
   const [email, setEmail] = useState("");
   const [consent, setConsent] = useState(false);
@@ -93,7 +105,7 @@ export function BookSignup({ source, variant = "card", slug = SLUG }: { source: 
       {variant === "card" && (
         <label className="flex gap-2 items-start text-xs text-[var(--color-dim)] leading-5">
           <input type="checkbox" checked={updates} onChange={(e) => setUpdates(e.target.checked)} className="mt-1" />
-          <span>Also send me the occasional update about new editions and c0mpute operator news (optional).</span>
+          <span>{updatesLabel}</span>
         </label>
       )}
       {state === "error" && (

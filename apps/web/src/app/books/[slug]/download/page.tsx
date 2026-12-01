@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { BookInvite } from "@/components/book-invite";
-import { BOOK_FORMATS, bookBySlug, bookPath, type BookFormat } from "@/lib/books/catalog";
+import { BOOK_FORMATS, bookBySlug, bookFormats, bookPath } from "@/lib/books/catalog";
 import { welcomeMail } from "@/lib/books/mail";
 import { bookMailer, bookSite, bookStore } from "@/lib/books/server";
 
@@ -38,7 +38,7 @@ export default async function DownloadPage({ params, searchParams }: { params: P
       .catch((e) => console.error("books: welcome failed", e));
   }
   const invited = await store.invitedCount(lead.email).catch(() => 0);
-  const file = (f: BookFormat) => `/api/v1/books/${b.slug}/file/${f}?t=${encodeURIComponent(t)}`;
+  const file = (f: string) => `/api/v1/books/${b.slug}/file/${f}?t=${encodeURIComponent(t)}`;
 
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 py-12 sm:py-16 space-y-10">
@@ -51,7 +51,7 @@ export default async function DownloadPage({ params, searchParams }: { params: P
       </header>
 
       <section className="grid gap-3 sm:grid-cols-3">
-        {(Object.keys(BOOK_FORMATS) as BookFormat[]).map((f) => (
+        {bookFormats(b).map((f) => (
           <a key={f} href={file(f)} rel="nofollow noreferrer" className="!border border-[var(--color-rule)] rounded-lg p-4 hover:border-[var(--color-accent)] block">
             <span className="font-semibold accent">Download {BOOK_FORMATS[f].label}</span>
             <span className="block text-xs text-[var(--color-dim)] mt-1">{BOOK_FORMATS[f].note}</span>
@@ -63,13 +63,24 @@ export default async function DownloadPage({ params, searchParams }: { params: P
         <BookInvite slug={b.slug} token={t} inviter={lead.email} invitedBefore={invited} />
       </section>
 
-      <section className="text-sm leading-7 space-y-2">
-        <h2 className="font-semibold text-[var(--color-fg)]">Start with Chapter 4</h2>
-        <pre className="text-xs bg-[var(--color-panel)] border border-[var(--color-rule)] rounded p-3 overflow-x-auto">curl -fsSL https://c0mpute.com/install.sh | sh</pre>
-        <p className="text-xs text-[var(--color-dim)]">
-          Then <Link href="/estimates">check the live numbers</Link> before you rent anything. Not financial advice.
-        </p>
-      </section>
+      {b.start ? (
+        <section className="text-sm leading-7 space-y-2">
+          <h2 className="font-semibold text-[var(--color-fg)]">Start here</h2>
+          <ul className="list-disc pl-5 text-xs leading-6 break-words">
+            {b.start.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </section>
+      ) : (
+        <section className="text-sm leading-7 space-y-2">
+          <h2 className="font-semibold text-[var(--color-fg)]">Start with Chapter 4</h2>
+          <pre className="text-xs bg-[var(--color-panel)] border border-[var(--color-rule)] rounded p-3 overflow-x-auto">curl -fsSL https://c0mpute.com/install.sh | sh</pre>
+          <p className="text-xs text-[var(--color-dim)]">
+            Then <Link href="/estimates">check the live numbers</Link> before you rent anything. Not financial advice.
+          </p>
+        </section>
+      )}
     </div>
   );
 }

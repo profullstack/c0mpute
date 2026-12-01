@@ -3,11 +3,12 @@ import { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Sql } from "../chat/store";
-import { BOOK_FORMATS, BOOKS } from "./catalog";
+import { BOOK_FORMATS, BOOKS, bookBySlug, bookFormats, bookHasFormat } from "./catalog";
+import { bookCorsHeaders, bookCorsOrigins } from "./cors";
 import { checkForm, HONEYPOT_FIELD, renderToken } from "./guard";
 import { INVITE_CAPS, parseEmailList, planInvites, type InviteContext } from "./invites";
-import { createBookStore, LINK_TTL_MS, RESEND_GAP_MS } from "./leads";
-import { downloadMail, inviteMail } from "./mail";
+import { cleanSource, createBookStore, LINK_TTL_MS, RESEND_GAP_MS } from "./leads";
+import { downloadMail, inviteMail, welcomeMail } from "./mail";
 
 function memSql(db = new Database(":memory:")): Sql {
   return {
@@ -155,11 +156,79 @@ describe("mail", () => {
 describe("gated files", () => {
   test("every format exists under content/books and none under public/", () => {
     for (const b of BOOKS) {
-      for (const f of Object.keys(BOOK_FORMATS)) {
+      for (const f of bookFormats(b)) {
         expect(existsSync(join(import.meta.dir, "../../../content/books", `${b.slug}.${f}`))).toBe(true);
         expect(existsSync(join(import.meta.dir, "../../../public/books", `${b.slug}.${f}`))).toBe(false);
       }
       expect(readFileSync(join(import.meta.dir, "../../../content/books", `${b.slug}.pdf`)).subarray(0, 4).toString()).toBe("%PDF");
     }
+  });
+});
+
+describe("catalog", () => {
+  test("each book offers its own formats", () => {
+    const node = bookBySlug("run-a-c0mpute-node")!;
+    const mosh = bookBySlug("moshscript")!;
+    expect(bookFormats(node)).toEqual(["pdf", "epub", "html"]);
+    expect(bookFormats(mosh)).toEqual(["pdf", "epub", "html", "md", "zip", "txt"]);
+    expect(bookHasFormat(node, "md")).toBe(false);
+    expect(bookHasFormat(mosh, "md")).toBe(true);
+    expect(bookHasFormat(mosh, "exe")).toBe(false);
+    for (const b of BOOKS) for (const f of bookFormats(b)) expect(BOOK_FORMATS[f]).toBeTruthy();
+    expect(mosh.toc?.[0].chapters.length).toBe(14);
+  });
+});
+
+describe("sources", () => {
+  test("a brand site's page is recorded with its dots; junk is 'other'", () => {
+    expect(cleanSource("moshscript.com/book")).toBe("moshscript.com/book");
+    expect(cleanSource("book:moshscript")).toBe("book:moshscript");
+    expect(cleanSource("<script>")).toBe("other");
+  });
+});
+
+describe("cors", () => {
+  const req = (origin?: string) => new Request("https://c0mpute.com/api/v1/books/form-token", { headers: origin ? { origin } : {} });
+  test("brand sites are allowed, anyone else gets no CORS headers", () => {
+    expect(bookCorsHeaders(req("https://moshscript.com"))["access-control-allow-origin"]).toBe("https://moshscript.com");
+    expect(bookCorsHeaders(req("https://moshcoding.com"))["access-control-allow-origin"]).toBe("https://moshcoding.com");
+    expect(bookCorsHeaders(req("https://evil.com"))).toEqual({});
+    expect(bookCorsHeaders(req("http://moshscript.com"))).toEqual({});
+    expect(bookCorsHeaders(req())).toEqual({});
+    expect(bookCorsHeaders(req("https://moshscript.com"))["access-control-allow-credentials"]).toBeUndefined();
+  });
+  test("BOOK_CORS_ORIGINS adds origins; malformed entries are dropped", () => {
+    const o = bookCorsOrigins({ BOOK_CORS_ORIGINS: "https://example.org, javascript:alert(1) http://plain.org" });
+    expect(o).toContain("https://example.org");
+    expect(o).toContain("https://moshscript.com");
+    expect(o.some((x) => x.includes("plain.org") || x.includes("javascript"))).toBe(false);
+  });
+});
+
+describe("brand-site book mail", () => {
+  const book = bookBySlug("moshscript")!;
+  test("download mail lists this book's formats and has a one-click unsubscribe", () => {
+    const m = downloadMail({ to: "a@acme.com", book, site: "https://c0mpute.com", token: "c0b_x", unsubToken: "c0u_y" });
+    expect(m.text).toContain("PDF, EPUB, HTML, Markdown, Markdown, per chapter or Plain text");
+    expect(m.text).toContain("https://c0mpute.com/books/moshscript/download?t=c0b_x");
+    expect(m.text).toContain("moshscript.com");
+    expect(m.text).not.toContain("financial advice");
+    expect(m.headers?.["List-Unsubscribe-Post"]).toBe("List-Unsubscribe=One-Click");
+  });
+  test("welcome mail uses the book's own start lines", async () => {
+    const m = await welcomeMail({ to: "a@acme.com", book, site: "https://c0mpute.com", unsubToken: "c0u_y" });
+    expect(m.text).toContain("npm i -g moshcode");
+    expect(m.text).toContain("https://moshscript.com/book/sample");
+    expect(m.text).not.toContain("/estimates");
+    expect(m.headers?.["List-Unsubscribe"]).toBe("<https://c0mpute.com/api/v1/books/unsubscribe?t=c0u_y>");
+  });
+  test("an invite links the brand site's landing page", () => {
+    const m = inviteMail({ to: "bob@acme.com", inviter: "jane@acme.com", book, site: "https://c0mpute.com", suppressToken: "c0s_z" });
+    expect(m.text).toContain("https://moshscript.com/book?ref=team");
+    expect(m.text).toContain("/api/v1/books/suppress?t=c0s_z");
+  });
+  test("no em dashes in the moshscript copy", async () => {
+    const w = await welcomeMail({ to: "a@b.co", book, site: "s", unsubToken: null });
+    expect(JSON.stringify([book, w, downloadMail({ to: "a@b.co", book, site: "s", token: "t", unsubToken: "u" })])).not.toContain("\u2014");
   });
 });
