@@ -2415,6 +2415,10 @@ async fn run_doctor(fix: bool) -> Result<()> {
         println!("{:5} {} — {:?}", status_label(&r.status), r.name, r.status);
     }
     print_worker_census(fix);
+    if let Some(v) = worker_open_files(read_worker_pid().filter(|p| pid_alive(*p))) {
+        let label = if v["warn"].as_bool() == Some(true) { "WARN" } else { "OK" };
+        println!("{label:5} worker {}", open_files_line(&v));
+    }
 
     println!("{:5} c0mpute — Ok (this binary)", "OK");
     println!(
@@ -2701,6 +2705,31 @@ fn ensure_current_version_benchmark() {
 
 /// `c0mpute status --json`: everything the text report says, as one object.
 /// Reads only: no identity is generated, no network is touched.
+/// The running worker's open descriptors and soft limit (`/proc`, Linux; the
+/// count needs the worker's own user or root). The pid file first, else the
+/// process found by its command line.
+fn worker_open_files(pid: Option<i32>) -> Option<serde_json::Value> {
+    let pid = pid.or_else(|| node_status::find_worker(None).map(|(p, _)| p))?;
+    let (open, soft_limit) = c0mpute_core::fd_limit::process_fds(pid);
+    if open.is_none() && soft_limit.is_none() {
+        return None;
+    }
+    let warn = matches!((open, soft_limit), (Some(o), Some(l)) if c0mpute_core::fd_limit::over_warn_line(o, l));
+    Some(serde_json::json!({"pid": pid, "open": open, "soft_limit": soft_limit, "warn": warn}))
+}
+
+fn open_files_line(v: &serde_json::Value) -> String {
+    let n = |k: &str| v[k].as_u64().map(|x| x.to_string()).unwrap_or_else(|| "?".into());
+    let mut line = format!("open files: {} of {} (soft limit)", n("open"), n("soft_limit"));
+    if v["warn"].as_bool() == Some(true) {
+        line.push_str(&format!(
+            " - past {}%: a connection or file leak? restart the worker and report it",
+            c0mpute_core::fd_limit::WARN_PERCENT
+        ));
+    }
+    line
+}
+
 fn worker_status_json(config_path: &std::path::Path) -> Result<serde_json::Value> {
     let cfg = Config::load_or_default(config_path)?;
     let pid = read_worker_pid();
@@ -2726,6 +2755,8 @@ fn worker_status_json(config_path: &std::path::Path) -> Result<serde_json::Value
             "stale_pid": pid.is_some() && !running,
             "pid_file": pid_file,
             "log_file": log_file,
+            // Open descriptors against the soft limit: a leak shows here first.
+            "open_files": worker_open_files(pid.filter(|p| pid_alive(*p))),
         },
         "peer_id": worker_peer.map(|p| p.to_string()),
         // The key sites are signed with (`hosting ls --mine` matches on it).
@@ -2826,7 +2857,12 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
         WorkerCmd::Status { json: false } => {
             println!("version: c0mpute {}", env!("CARGO_PKG_VERSION"));
             match read_worker_pid() {
-                Some(pid) if pid_alive(pid) => println!("worker: running (pid {pid})"),
+                Some(pid) if pid_alive(pid) => {
+                    println!("worker: running (pid {pid})");
+                    if let Some(v) = worker_open_files(Some(pid)) {
+                        println!("{}", open_files_line(&v));
+                    }
+                }
                 Some(pid) => println!("worker: not running (stale pid {pid})"),
                 None => println!("worker: not running"),
             }
@@ -2898,6 +2934,7 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
                     eprintln!("open-file limit: raised {before} -> {after}");
                 }
             }
+            tokio::spawn(c0mpute_core::fd_limit::watch());
             let mut cfg = Config::load_or_default(config_path)?;
             if private {
                 cfg.private.enabled = true;
