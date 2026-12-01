@@ -103,9 +103,22 @@ pub async fn busy_loop(base: String, load: WorkerLoad) {
         // A runtime that cannot list its models within a few seconds will not
         // start an answer in time either (vienna's shared Ollama under swap,
         // #503): no chat bids until it answers again.
-        if !runtime_answers(&base).await {
-            crate::host_pressure::note_runtime_stall(RUNTIME_PROBE_STALL);
-            tracing::debug!(runtime = %base, "inference: runtime did not answer a probe; not bidding on chats");
+        match runtime_probe(&base).await {
+            Probe::Answered => {}
+            Probe::NoAnswer => {
+                crate::host_pressure::note_runtime_stall(RUNTIME_PROBE_STALL);
+                tracing::debug!(runtime = %base, "inference: runtime did not answer a probe; not bidding on chats");
+            }
+            Probe::OutOfFds => {
+                // Not the runtime's fault: the worker itself cannot open a
+                // socket. Still no chat bids (an answer needs one too).
+                crate::host_pressure::note_runtime_stall(RUNTIME_PROBE_STALL);
+                tracing::warn!(
+                    runtime = %base,
+                    "inference: this worker is out of file descriptors (too many open files); \
+                     the runtime probe could not open a socket, not bidding on chats"
+                );
+            }
         }
         let external = match crate::inference_slots::runtime_busy(&base).await {
             Some(busy) => busy.saturating_sub(load.total_slots().saturating_sub(load.free_slots())),
@@ -124,13 +137,35 @@ const REFRESH_EVERY: Duration = Duration::from_secs(60);
 /// so a runtime that keeps missing stays stalled).
 const RUNTIME_PROBE_STALL: Duration = Duration::from_secs(15);
 
+/// One HTTP client for the runtime probes, built once: a client per probe
+/// (every 5 s) set up a new connection pool and socket each time.
+pub(crate) fn probe_client() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(2)
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    Answered,
+    NoAnswer,
+    /// The request failed because this process has no file descriptors left.
+    OutOfFds,
+}
+
 /// Whether the runtime at `base` answers `/v1/models` within 5 s (any HTTP
 /// status counts: it is up and serving requests).
-async fn runtime_answers(base: &str) -> bool {
-    let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(5)).build() else {
-        return true;
-    };
-    c.get(format!("{}/v1/models", base.trim_end_matches('/'))).send().await.is_ok()
+async fn runtime_probe(base: &str) -> Probe {
+    match probe_client().get(format!("{}/v1/models", base.trim_end_matches('/'))).send().await {
+        Ok(_) => Probe::Answered,
+        Err(e) if crate::fd_limit::is_fd_exhaustion(&e) => Probe::OutOfFds,
+        Err(_) => Probe::NoAnswer,
+    }
 }
 
 pub fn model_tag(model: &str) -> String {
@@ -403,8 +438,7 @@ fn set_ready(models: Vec<String>) {
 
 /// Model ids at `{base}/v1/models` (OpenAI shape, as Ollama and llama-server serve it).
 pub async fn list_models(base: &str) -> Result<Vec<String>> {
-    let c = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
-    let v: Value = c.get(format!("{base}/v1/models")).send().await?.error_for_status()?.json().await?;
+    let v: Value = probe_client().get(format!("{base}/v1/models")).send().await?.error_for_status()?.json().await?;
     let mut models: Vec<String> = v["data"]
         .as_array()
         .into_iter()

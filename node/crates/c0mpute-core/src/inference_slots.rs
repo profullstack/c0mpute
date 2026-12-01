@@ -212,11 +212,11 @@ pub fn local_ollama_runner_ports() -> Vec<u16> {
 /// runners' `/slots`. None when it cannot.
 pub async fn runtime_busy(base: &str) -> Option<usize> {
     let base = base.trim_end_matches('/');
-    let c = reqwest::Client::builder().timeout(Duration::from_secs(3)).build().ok()?;
+    // Polled every 5 s: the shared probe client, not a new one per call.
+    let c = crate::inference::probe_client();
     let slots = |url: String| {
-        let c = c.clone();
         async move {
-            let r = c.get(url).send().await.ok()?;
+            let r = c.get(url).timeout(Duration::from_secs(3)).send().await.ok()?;
             if !r.status().is_success() {
                 return None;
             }
