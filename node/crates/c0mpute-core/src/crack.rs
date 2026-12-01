@@ -365,6 +365,20 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Decode + validate a crack spec (the jobs bridge's `check_spec`).
+pub fn parse_spec(spec: &serde_json::Value) -> std::result::Result<CrackJob, String> {
+    let job: CrackJob = serde_json::from_value(spec.clone()).map_err(|e| format!("decode crack spec: {e}"))?;
+    job.validate()?;
+    Ok(job)
+}
+
+/// The capability tags a crack offer requires: the role, and the backend the
+/// job asks for (so a `gpu` job never goes to a CPU-only crack node).
+pub fn required_capabilities_for(spec: &serde_json::Value) -> Vec<String> {
+    let backend = spec.get("backend").and_then(|v| v.as_str()).unwrap_or("gpu");
+    vec![ROLE_TAG.to_string(), backend_tag(backend)]
+}
+
 /// Can this node serve crack jobs right now? (Role enabled, not private,
 /// docker present, runner image present.)
 pub fn ready(cfg: &CrackConfig) -> bool {
