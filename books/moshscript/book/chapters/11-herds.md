@@ -58,7 +58,7 @@ In 0.130.0, `herdStart("claude", { agent: true })` launched `claude agents`, Cla
 
 ## Herds and the network together
 
-The herd runs on your machine and the network runs commands elsewhere; a script can use both. A common shape: agents write code locally, each in its own worktree; when `herdWait` says they are done, the script packs each worktree into stdin and runs the tests on a clean `node` or `python` container with `net.exec` ; when a check fails, it sends the failing output back to that agent with `herdPrompt`. The tests run on a clean machine, not on one an agent has been editing.
+The herd runs on your machine and the network runs commands elsewhere; a script can use both. A common shape: agents write code locally, each in its own worktree; when `herdWait` says they are done, the script packs each worktree into stdin and runs the tests on a clean `node` or `python` container with `net.exec` (Chapter 12's CI recipe is exactly that step); when a check fails, it sends the failing output back to that agent with `herdPrompt`. The tests run on a clean machine, not on one an agent has been editing.
 
 ## Bigger herds: swarm
 

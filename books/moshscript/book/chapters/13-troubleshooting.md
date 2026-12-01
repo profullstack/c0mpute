@@ -89,6 +89,10 @@ It is probably `blocked`, asking you something (a trust prompt for a new folder,
 - An engine error: `ai()` throws rather than falling back. Use the fallback helper from Chapter 8.
 - Slow answers: the network routes `auto` to a model that is online, and a busy model can take tens of seconds. Wrap calls a person waits on in a timeout.
 
+## The script failed but the exit status is 0
+
+moshcode 0.130 ended every script with exit status 0, even when the script set `process.exitCode` or a check failed. Upgrade to 0.131.1 or newer (`npm i -g moshcode@latest`). A thrown error has always exited 1.
+
 ## The script never ends
 
 - A `while (true)` loop is not bounded by `--max`; only `while (alive)` is.

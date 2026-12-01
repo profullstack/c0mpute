@@ -43,7 +43,11 @@ Multiply the number of commands by the cap for the worst case. For a loop, the d
 
 ## Staying under a budget
 
-`$.last.cost_usd` and `balance_usd` come back on every result, so a script can keep its own books: add up `cost_usd` as you go and stop before the next job's cap would pass your budget. A worked, run example of this is coming in the next edition of this book.
+`$.last.cost_usd` and `balance_usd` come back on every result, so a script can keep its own books. This one stops a batch before the next job could take it over budget, using the same formula c0mpute bills with:
+
+{{example 09-budget}}
+
+On the house account every job was billed `$0`, so the "billed" column is zero; the "list" column is what a paying account is charged for the same runs, and it is what the budget counts. Three jobs fit under half a cent with a 0.2-cent cap each, and the script stopped before the fourth.
 
 ## Topping up
 

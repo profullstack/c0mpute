@@ -39,7 +39,9 @@ So there is no state to leak from one of your jobs to the next, or from another 
 
 The command text is the most visible part of a job. moshscript prints it in the `⚡` narration line, your terminal and CI keep that output, and the host and c0mpute.com see it. `env` values travel in the same request but are not printed by moshscript:
 
-Compare the two lines of Chapter 5's `stdin` and `env` example: the narration printed `$(echo "token is ${#API_TOKEN} chars, region $REGION")`, with the variable's name, never its value, because the value travelled as `env` and only the shell on the node expanded it. Had the script pasted the value into the command, the value would be in the narration line, in your terminal's scrollback and in any CI log. Use `env` for anything sensitive, and remember that "not printed" is not "not seen": the host operator can still read a job's environment. For real production credentials, run that step with `{ backend: "local" }` or on your own machine over `sshExec`.
+{{example 10-env-secret}}
+
+The first command put the value in the command text, so it is now in the narration line (and in this book). The second passed it as `env` and only the shell on the node expanded it. Use `env` for anything sensitive, and remember that "not printed" is not "not seen": the host operator can still read a job's environment. For real production credentials, run that step with `{ backend: "local" }` or on your own machine over `sshExec`.
 
 ## What moshscript does on your machine
 

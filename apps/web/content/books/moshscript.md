@@ -61,7 +61,9 @@ chapters. So the code you read is the code that ran, and the output
 under it is what it printed, on these dates:
 
 - **Run on 2026-12-01** with moshcode **0.130.0** (`npm i -g moshcode`)
-  against the live c0mpute network.
+  against the live c0mpute network. The CI recipe in Chapter 12 ran with
+  **0.131.1**, the first version that passes a script's exit code
+  through.
 - Output is shown as printed, with one exception: moshcode prints a
   banner line before every run (`moshcode, running moshscript`) and a
   closing line after it (`N loop(s), no bugs, only features`). Those two
@@ -1857,9 +1859,42 @@ loop, the dry run shows you how many times it would go around.
 ## Staying under a budget
 
 `$.last.cost_usd` and `balance_usd` come back on every result, so a
-script can keep its own books: add up `cost_usd` as you go and stop
-before the next job's cap would pass your budget. A worked, run example
-of this is coming in the next edition of this book.
+script can keep its own books. This one stops a batch before the next
+job could take it over budget, using the same formula c0mpute bills
+with:
+
+*`examples/09-budget.mosh`*
+
+``` js
+// Stop a batch before it passes a budget. The price is the same formula c0mpute.com bills with:
+// $0.001 + $0.0001 per started second of the run time the host reports, never more than the cap.
+const price = (r, cap) => Math.min(cap, 0.001 + 0.0001 * Math.max(1, Math.ceil(r.duration_ms / 1000)))
+const budget = 0.005
+const cap = 0.002 // per job: at most 10 seconds each
+let spent = 0
+for (const cmd of ["date -u +%F", "uname -r", "id -un", "echo four", "echo five", "echo six"]) {
+  if (spent + cap > budget) { console.log(`stopping: $${spent.toFixed(4)} spent, the next job could pass $${budget}`); break }
+  const r = await net.exec(cmd, { maxUsd: cap })
+  spent += price(r, cap)
+  console.log(`${cmd.padEnd(12)} ${r.stdout.trim().padEnd(18)} billed $${r.cost_usd}, list $${price(r, cap).toFixed(4)}, total $${spent.toFixed(4)}`)
+}
+```
+
+```
+$ moshscript 09-budget.mosh
+  ⚡ $(date -u +%F) → c0mpute network @AmaKBdpB · 0.5s · $0
+date -u +%F  2026-12-01         billed $0, list $0.0011, total $0.0011
+  ⚡ $(uname -r) → c0mpute network @AmaKBdpB · 0.4s · $0
+uname -r     7.0.0-43-generic   billed $0, list $0.0011, total $0.0022
+  ⚡ $(id -un) → c0mpute network @AmaKBdpB · 0.5s · $0
+id -un       root               billed $0, list $0.0011, total $0.0033
+stopping: $0.0033 spent, the next job could pass $0.005
+```
+
+On the house account every job was billed `$0`, so the "billed" column
+is zero; the "list" column is what a paying account is charged for the
+same runs, and it is what the budget counts. Three jobs fit under half a
+cent with a 0.2-cent cap each, and the script stopped before the fourth.
 
 ## Topping up
 
@@ -2011,13 +2046,26 @@ in the `⚡` narration line, your terminal and CI keep that output, and
 the host and c0mpute.com see it. `env` values travel in the same request
 but are not printed by moshscript:
 
-Compare the two lines of Chapter 5's `stdin` and `env` example: the
-narration printed
-`$(echo "token is ${#API_TOKEN} chars, region $REGION")`, with the
-variable's name, never its value, because the value travelled as `env`
-and only the shell on the node expanded it. Had the script pasted the
-value into the command, the value would be in the narration line, in
-your terminal's scrollback and in any CI log. Use `env` for anything
+*`examples/10-env-secret.mosh`*
+
+``` js
+// A secret belongs in env, never in the command text: the command is echoed in narration and logs.
+const value = "shh-not-for-logs-42" // stands in for a password or key
+await net.exec(`printf %s ${value} | wc -c`) // bad: the value is now in the narration line below
+const r = await net.exec('echo "value has ${#T} chars"', { env: { T: value } }) // good: travels as env
+console.log(r.stdout.trim())
+```
+
+```
+$ moshscript 10-env-secret.mosh
+  ⚡ $(printf %s shh-not-for-logs-42 | wc -c) → c0mpute network @AmaKBdpB · 0.5s · $0
+  ⚡ $(echo "value has ${#T} chars") → c0mpute network @AmaKBdpB · 0.5s · $0
+value has 19 chars
+```
+
+The first command put the value in the command text, so it is now in the
+narration line (and in this book). The second passed it as `env` and
+only the shell on the node expanded it. Use `env` for anything
 sensitive, and remember that "not printed" is not "not seen": the host
 operator can still read a job's environment. For real production
 credentials, run that step with `{ backend: "local" }` or on your own
@@ -2224,9 +2272,10 @@ The herd runs on your machine and the network runs commands elsewhere; a
 script can use both. A common shape: agents write code locally, each in
 its own worktree; when `herdWait` says they are done, the script packs
 each worktree into stdin and runs the tests on a clean `node` or
-`python` container with `net.exec` ; when a check fails, it sends the
-failing output back to that agent with `herdPrompt`. The tests run on a
-clean machine, not on one an agent has been editing.
+`python` container with `net.exec` (Chapter 12's CI recipe is exactly
+that step); when a check fails, it sends the failing output back to that
+agent with `herdPrompt`. The tests run on a clean machine, not on one an
+agent has been editing.
 
 ## Bigger herds: swarm
 
@@ -2318,7 +2367,79 @@ For HTML pages, strip tags on the node too (`sed -e 's/<[^>]*>//g'`, or
 text, not markup. Pass the URL with `$.quote`, since it came from
 `argv`.
 
-## 3. A data pipeline: local file in, report out
+## 3. A CI-style check on clean containers
+
+Pack a project directory, ship it as stdin, unpack and run the checks on
+fresh containers, and exit non-zero if any fail. This is the shape of a
+CI job, without a CI service.
+
+*`examples/12-ci-check.mosh`*
+
+``` js
+// A CI gate: ship a small project to clean containers, run its checks there, exit non-zero on a failure.
+const { execFileSync } = await import("node:child_process")
+const dir = argv[0] ?? "."
+const tarball = execFileSync("tar", ["-C", dir, "-czf", "-", "."]).toString("base64")
+const unpack = "base64 -d | tar -xzf - && "
+const checks = [
+  ["node syntax", "node", unpack + "for f in *.js; do node --check $f || exit 1; done && echo ok"],
+  ["unit tests", "node", unpack + "node --test > t.log 2>&1; s=$?; grep -E '^# (pass|fail) ' t.log | tr '\\n' ' '; exit $s"],
+  ["shell lint", "alpine", unpack + "for f in *.sh; do sh -n $f || exit 1; done && echo ok"],
+  ["json valid", "python", unpack + "python3 -m json.tool package.json >/dev/null && echo ok"],
+]
+const runs = await Promise.all(checks.map(([, image, cmd]) => net.exec(cmd, { image, stdin: tarball })))
+let failed = 0
+checks.forEach(([name], i) => {
+  const r = runs[i]
+  if (!r.ok) failed++
+  console.log(`${r.ok ? "PASS" : "FAIL"}  ${name.padEnd(12)} ${(r.stdout + r.stderr).trim().split("\n").pop()}`)
+})
+if (failed) { console.log(`${failed} check(s) failed`); process.exitCode = 1 }
+```
+
+```
+$ moshscript 12-ci-check.mosh data/project
+  ⚡ $(base64 -d | tar -xzf - && node --test > t.log 2>&1; s=$?;...) → c0mpute network @AmaKBdpB · 3.0s · $0
+  ⚡ $(base64 -d | tar -xzf - && for f in *.js; do node --check ...) → c0mpute network @AmaKBdpB · 2.9s · $0
+  ⚡ $(base64 -d | tar -xzf - && for f in *.sh; do sh -n $f || e...) → c0mpute network @AmaKBdpB · 0.9s · $0
+  ⚡ $(base64 -d | tar -xzf - && python3 -m json.tool package.js...) → c0mpute network @AmaKBdpB · 2.4s · $0
+PASS  node syntax  ok
+PASS  unit tests   # pass 2 # fail 0
+PASS  shell lint   ok
+PASS  json valid   ok
+
+$ moshscript 12-ci-check.mosh data/project-broken
+  ⚡ $(base64 -d | tar -xzf - && for f in *.js; do node --check ...) → c0mpute network @AmaKBdpB · 1.9s · $0
+  ⚡ $(base64 -d | tar -xzf - && node --test > t.log 2>&1; s=$?;...) → c0mpute network @AmaKBdpB · 2.0s · $0 · exit 1
+  ⚡ $(base64 -d | tar -xzf - && for f in *.sh; do sh -n $f || e...) → c0mpute network @AmaKBdpB · 1.3s · $0
+  ⚡ $(base64 -d | tar -xzf - && python3 -m json.tool package.js...) → c0mpute network @AmaKBdpB · 2.4s · $0
+PASS  node syntax  ok
+FAIL  unit tests   # pass 0 # fail 2
+PASS  shell lint   ok
+PASS  json valid   ok
+1 check(s) failed
+[exit 1]
+```
+
+The first run passed. The second ran against a copy of the project with
+a bug in `add.js`: the unit tests failed, the script printed the failing
+check and exited 1, so a calling shell script or CI step stops there.
+Details that make this work:
+
+- The tarball travels as base64 on stdin (1 MiB limit), so the project
+  must be small: source files, not `node_modules`. Install dependencies
+  inside the job with `network: true` if it needs them.
+- Each check is its own job, in the image that fits it, running at the
+  same time as the others.
+- The test step saves the runner's exit status before trimming its
+  output (`s=$?; ...; exit $s`). Piping a test command into `tail` or
+  `grep` would hide a failure behind the exit code of the last command
+  in the pipe.
+- `process.exitCode = 1` is what the calling shell sees. moshcode 0.130
+  ignored it and always exited 0; use 0.131.1 or newer for gates like
+  this one.
+
+## 4. A data pipeline: local file in, report out
 
 *`examples/12-csv-pipeline.mosh`*
 
@@ -2356,7 +2477,43 @@ The CSV is read here, the Python runs on the network (a clean
 comes back to be written here. The script is the pipeline; there is no
 workflow engine.
 
-## 4. Log triage
+## 5. Uptime from outside your network
+
+Check URLs from a node rather than from your office or your laptop, then
+let `ai()` write the one line someone on call will read.
+
+*`examples/12-uptime-triage.mosh`*
+
+``` js
+// Check several URLs from a node (not from your own network), then have ai() write the summary.
+const urls = ["https://c0mpute.com/api/v1/exec/price", "https://moshcoding.com", "https://example.com", "https://httpbin.org/status/503"]
+const probe = (u) => `wget -S -q -T 8 -O /dev/null ${$.quote(u)} 2>&1 | grep -o 'HTTP/[0-9.]* [0-9][0-9][0-9]' | tail -1 | cut -d' ' -f2 | grep . || echo "no answer"`
+const runs = await Promise.all(urls.map((u) => net.exec(probe(u), { network: true })))
+const table = urls.map((u, i) => `${runs[i].stdout.trim().padEnd(9)} ${u}`).join("\n")
+console.log(table)
+console.log(await ai(`HTTP status per URL, checked just now:\n${table}\nWrite one line for an on-call channel: what is down, if anything.`))
+```
+
+```
+$ moshscript 12-uptime-triage.mosh
+  ⚡ $(wget -S -q -T 8 -O /dev/null https://c0mpute.com/api/v1/e...) → c0mpute network @AmaKBdpB · 2.4s · $0
+  ⚡ $(wget -S -q -T 8 -O /dev/null https://moshcoding.com 2>&1 ...) → c0mpute network @AmaKBdpB · 2.5s · $0
+  ⚡ $(wget -S -q -T 8 -O /dev/null https://example.com 2>&1 | g...) → c0mpute network @AmaKBdpB · 1.3s · $0
+  ⚡ $(wget -S -q -T 8 -O /dev/null https://httpbin.org/status/5...) → c0mpute network @AmaKBdpB · 2.2s · $0
+200       https://c0mpute.com/api/v1/exec/price
+200       https://moshcoding.com
+200       https://example.com
+503       https://httpbin.org/status/503
+  🧠 ai() → c0mpute: HTTP status per URL, checked just now:
+200       https://c0m…
+httpbin.org/status/503 is down (503 error).
+```
+
+The status codes come from the commands, not from the model: the model
+only turns a table you can already trust into a sentence. That division
+of labor is the theme of this chapter.
+
+## 6. Log triage
 
 Crunch the log with the usual tools on the network, then ask what stands
 out.
@@ -2393,7 +2550,7 @@ rather than the 404s on `/`. That is why the numbers are printed above
 the opinion. Ask narrower questions ("which status codes other than 200
 and 304 appear, and on which paths?") when you want sharper answers.
 
-## 5. Which image has what
+## 7. Which image has what
 
 *`examples/12-image-matrix.mosh`*
 
@@ -2430,7 +2587,7 @@ One job per image, run side by side. Note what is missing everywhere:
 `node -e` for JSON, and install `git` inside a job (`apk add git`, with
 `network: true`) when you really need it.
 
-## 6. Review a diff before you push
+## 8. Review a diff before you push
 
 *`examples/12-review-diff.mosh`*
 
@@ -2462,7 +2619,7 @@ for, so strip fences before you parse or post an answer anywhere. Run
 this from a git hook or a pre-push alias; with no argument it reviews
 `git diff`.
 
-## 7. Release notes from commits
+## 9. Release notes from commits
 
 *`examples/12-release-notes.mosh`*
 
@@ -2491,7 +2648,7 @@ did the opposite. It removed an injection risk. A model writing for
 users will smooth over exactly the details that matter, so a person
 signs off on anything published.
 
-## 8. Same command, two machines
+## 10. Same command, two machines
 
 *`examples/12-compare-local.mosh`*
 
@@ -2519,7 +2676,7 @@ Mac's BSD tools or Linux's GNU tools differ in flags and output formats;
 `sort`, `sed -i`, `date` and `grep -P` are the usual suspects. The
 `debian` image has GNU coreutils when you need them.
 
-## 9. Retry with backoff
+## 11. Retry with backoff
 
 *`examples/12-retry.mosh`*
 
@@ -2551,10 +2708,11 @@ Retry only failures that can go away (a flaky endpoint, a busy host),
 never a deterministic failure such as a syntax error, and cap the tries.
 Combine with Chapter 9's budget so retries cannot run up a bill.
 
-## 10. An agent herd
+## 12. An agent herd
 
 The herd recipe is in Chapter 11: two agents started, prompted, joined
-and read from one script.
+and read from one script. Pair it with recipe 3 to test what the agents
+wrote on clean containers.
 
 ## Patterns behind the recipes
 
@@ -2568,17 +2726,6 @@ and read from one script.
   it.
 - **Cheap by default.** Low caps, network off, `--dry-run` before the
   first real run.
-
-<div class="tip">
-
-**Coming in the next edition**
-
-Two more recipes, a CI-style check that ships a project to clean
-containers and fails the build on a broken test, and an uptime check run
-from outside your own network, are being recorded and will be in the
-next edition.
-
-</div>
 
 # Troubleshooting
 
@@ -2767,6 +2914,12 @@ well as `idle` in scripts (Chapter 11).
 - Slow answers: the network routes `auto` to a model that is online, and
   a busy model can take tens of seconds. Wrap calls a person waits on in
   a timeout.
+
+## The script failed but the exit status is 0
+
+moshcode 0.130 ended every script with exit status 0, even when the
+script set `process.exitCode` or a check failed. Upgrade to 0.131.1 or
+newer (`npm i -g moshcode@latest`). A thrown error has always exited 1.
 
 ## The script never ends
 
