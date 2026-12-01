@@ -687,6 +687,18 @@ async fn complete(url: &str, key: &str, a: &Args, messages: &[Value], json_out: 
     let status = res.status();
     if crate::debug::enabled() {
         debug_response(&res, &dbg);
+        // The route header is served_by until a `: route` line in the body
+        // (or the JSON's x_infernet_route) says otherwise: a stream that
+        // carries no route line still names its node.
+        if let Some(info) = res
+            .headers()
+            .get("x-infernet-route-info")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(Value::is_object)
+        {
+            dbg.route = Some(info);
+        }
     }
     if !status.is_success() {
         let text = res.text().await.unwrap_or_default();

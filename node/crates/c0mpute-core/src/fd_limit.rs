@@ -81,9 +81,109 @@ fn is_fd_exhaustion_io(io: &std::io::Error) -> bool {
     }
 }
 
+/// Warn once open descriptors pass this share of the soft limit.
+pub const WARN_PERCENT: u64 = 70;
+
+/// Whether `open` of `limit` is at or past [`WARN_PERCENT`].
+pub fn over_warn_line(open: u64, limit: u64) -> bool {
+    limit > 0 && open * 100 >= limit * WARN_PERCENT
+}
+
+/// This process's soft RLIMIT_NOFILE.
+#[cfg(unix)]
+pub fn soft_limit() -> Option<u64> {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes into the struct we pass.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Some(lim.rlim_cur as u64)
+}
+
+#[cfg(not(unix))]
+pub fn soft_limit() -> Option<u64> {
+    None
+}
+
+/// Descriptors open in this process.
+pub fn open_count() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    let dir = "/proc/self/fd";
+    #[cfg(not(target_os = "linux"))]
+    let dir = "/dev/fd";
+    // The listing holds one descriptor of its own while it runs.
+    count_dir(dir).map(|n| n.saturating_sub(1))
+}
+
+fn count_dir(dir: &str) -> Option<u64> {
+    Some(std::fs::read_dir(dir).ok()?.count() as u64)
+}
+
+/// Another process's open descriptors and soft limit, from `/proc` (Linux):
+/// what `c0mpute status` and `doctor` show for the worker. The count needs the
+/// worker's own user (or root); the limit is readable by anyone.
+pub fn process_fds(pid: i32) -> (Option<u64>, Option<u64>) {
+    let count = count_dir(&format!("/proc/{pid}/fd"));
+    let limit = std::fs::read_to_string(format!("/proc/{pid}/limits")).ok().and_then(|s| soft_limit_from_proc(&s));
+    (count, limit)
+}
+
+/// The soft "Max open files" value from a `/proc/<pid>/limits` text.
+pub fn soft_limit_from_proc(limits: &str) -> Option<u64> {
+    let line = limits.lines().find(|l| l.starts_with("Max open files"))?;
+    line["Max open files".len()..].split_whitespace().next()?.parse().ok()
+}
+
+/// Count this process's descriptors every minute and warn while they are past
+/// [`WARN_PERCENT`] of the soft limit: a leak shows in the log long before
+/// sockets start failing (the 3060 went silent for 18 h at 1024/1024).
+pub async fn watch() {
+    let mut warned = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let (Some(open), Some(limit)) = (open_count(), soft_limit()) else {
+            continue;
+        };
+        if over_warn_line(open, limit) {
+            tracing::warn!(open, limit, "open files past {WARN_PERCENT}% of the soft limit: a connection or file leak? (`c0mpute status` shows the count)");
+            warned = true;
+        } else if warned {
+            tracing::info!(open, limit, "open files back under {WARN_PERCENT}% of the soft limit");
+            warned = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warns_at_seventy_percent() {
+        assert!(!over_warn_line(716, 1024));
+        assert!(over_warn_line(717, 1024));
+        assert!(!over_warn_line(5, 0));
+    }
+
+    #[test]
+    fn reads_the_soft_limit_from_proc() {
+        let text = "Limit                     Soft Limit           Hard Limit           Units     \n\
+                    Max processes             63443                63443                processes \n\
+                    Max open files            1024                 524288               files     \n";
+        assert_eq!(soft_limit_from_proc(text), Some(1024));
+        assert_eq!(soft_limit_from_proc("nothing"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn counts_this_process() {
+        let n = open_count().unwrap();
+        assert!(n >= 3, "stdin, stdout, stderr at least: {n}");
+        let (count, limit) = process_fds(std::process::id() as i32);
+        assert!(count.unwrap() >= n);
+        assert!(limit.unwrap() >= 1);
+    }
 
     #[test]
     fn soft_limit_goes_to_the_target_within_the_hard_limit() {
