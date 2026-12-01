@@ -389,6 +389,7 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   const img = useRef<HTMLImageElement | null>(null);
   const keys = useRef<HTMLInputElement | null>(null);
   const openedInitial = useRef(false);
+  const retries = useRef(0);
   const [status, setStatus] = useState("reaching the gateway...");
   const [live, setLive] = useState(false);
   const [tabs, setTabs] = useState<Tab[]>([]);
@@ -450,7 +451,16 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
     };
     s.onclose = (e) => {
       setLive(false);
-      if (!closedByUs) setStatus(e.reason || "the session closed (it may have ended)");
+      if (closedByUs) return;
+      // A browser that is still starting (or a host that is briefly busy):
+      // retry a few times on its own before asking the person to.
+      if (!greeted && retries.current < 6 && /not answering yet|stream closed|timed out|could not reach|gateway busy/i.test(e.reason || "")) {
+        retries.current += 1;
+        setStatus(`the browser is still starting, retrying (${retries.current} of 6)...`);
+        setTimeout(() => setAttempt((a) => a + 1), 3000);
+        return;
+      }
+      setStatus(e.reason || "the session closed (it may have ended)");
     };
     s.onmessage = async (ev) => {
       const data = typeof ev.data === "string" ? ev.data : "";
@@ -459,6 +469,7 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
         if (!data.startsWith("ok ")) return setStatus(`unexpected answer: ${data.slice(0, 80)}`);
         setStatus("");
         setLive(true);
+        retries.current = 0;
         await send("Target.setDiscoverTargets", { discover: true }, false);
         const t = (await send("Target.getTargets", {}, false)) as { targetInfos?: { targetId: string; type: string; title: string; url: string }[] };
         const pages = (t.targetInfos ?? []).filter((x) => x.type === "page").map((x) => ({ targetId: x.targetId, title: x.title, url: x.url }));

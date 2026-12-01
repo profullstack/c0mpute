@@ -348,8 +348,21 @@ async fn session(admit: Arc<Admit>, mut stream: P2pStream) -> Result<()> {
         bail!("too many sessions");
     }
     let res = async {
-        let url = cdp_url(port).await?;
-        let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.context("open the browser's CDP WebSocket")?;
+        let connected = async {
+            let url = cdp_url(port).await?;
+            let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.context("open the browser's CDP WebSocket")?;
+            anyhow::Ok(ws)
+        }
+        .await;
+        // Tell the client why instead of closing the stream silently.
+        let ws = match connected {
+            Ok(ws) => ws,
+            Err(e) => {
+                let _ = stream.write_all(b"err the browser is not answering yet (still starting, or busy); try again in a few seconds\n").await;
+                let _ = stream.close().await;
+                return Err(e);
+            }
+        };
         stream.write_all(format!("ok {}\n", access.name()).as_bytes()).await?;
         stream.flush().await?;
         relay_cdp(stream, ws, access).await;
