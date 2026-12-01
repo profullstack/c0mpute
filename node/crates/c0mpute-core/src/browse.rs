@@ -45,9 +45,11 @@ use crate::desktop::read_line;
 pub const PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/browse/1");
 /// TronBrowser's headless image (ghcr.io/profullstack/tron-headless), pinned
 /// by digest: headless ungoogled-chromium, CDP on :9222, runs as uid 1000,
-/// runs its CMD in the foreground and exits when it does. v3.21.0 index
-/// digest (linux/amd64), resolved 2026-11-30.
-pub const IMAGE: &str = "ghcr.io/profullstack/tron-headless@sha256:220ab8fb4a40c6516631117bce50eec35f947fc5d82351204e1bbd0a0d179277";
+/// runs its CMD in the foreground and exits when it does. v3.23.0: the
+/// real TronBrowser build (launcher profile, bundled extensions, new-tab
+/// page, pit.world search) on the pinned engine, headful under Xvfb.
+/// Index digest (linux/amd64), resolved 2026-12-01.
+pub const IMAGE: &str = "ghcr.io/profullstack/tron-headless@sha256:9c029f33346b0bf7e92ec6c130071baff26d62fde0b62c2055aad9d2265574ab";
 /// CDP inside the container.
 pub const CDP_PORT: u16 = 9222;
 /// Window size the browser starts with (TRON_WINDOW).
@@ -556,7 +558,7 @@ struct Local {
 /// The `/json/version` answer of the local endpoint.
 pub fn version_json(listen: SocketAddr) -> Value {
     json!({
-        "Browser": "TronBrowser headless (c0mpute)",
+        "Browser": "TronBrowser (c0mpute)",
         "Protocol-Version": "1.3",
         "webSocketDebuggerUrl": format!("ws://{listen}/devtools/browser/c0mpute"),
     })

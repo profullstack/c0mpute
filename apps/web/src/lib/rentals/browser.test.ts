@@ -148,6 +148,23 @@ describe("browser sessions (DIP 0041)", () => {
     expect(charges).toHaveLength(0);
   });
 
+  test("browser sessions go only to browser hosts", async () => {
+    const OTHER = "12D3KooWNotABrowserHostNotABrowserHostNotABrowse1";
+    const store = createRentalsStore(memSql());
+    const svc = createRentalsService({
+      store,
+      charge: async () => ({ charged: true, balance_usd: 10 }),
+      balance: async () => 10,
+      hosts: () => [HOST, OTHER],
+      browserHosts: () => [HOST],
+      topUpUrl: "https://c0mpute.com/checkout",
+    });
+    const r = await svc.create(buyer, { kind: "browser" });
+    const state = parseHostState({ ready: true, kinds: ["shell", "desktop", "browser"], free: 4, rentals: [] })!;
+    expect((await svc.hostPoll(OTHER, state)).rentals).toHaveLength(0);
+    expect((await svc.hostPoll(HOST, state)).rentals.map((x) => x.id)).toEqual([r.id]);
+  });
+
   test("MCP: start_browser needs confirm_charge; driving needs a running browser", async () => {
     const { svc } = setup();
     expect((await rentalTool("start_browser", {}, buyer, svc)).isError).toBe(true);
