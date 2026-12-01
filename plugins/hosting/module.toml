@@ -30,7 +30,7 @@
 [module]
 id          = "hosting"
 name        = "Hosting — p2p static sites"
-version     = "0.3.139"
+version     = "0.3.140"
 kind        = "service"
 category    = "data"
 status      = "available"
