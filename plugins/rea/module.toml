@@ -1,0 +1,72 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md and dips/0038-security-workloads.md.
+#
+# Containerized "reverse engineer anything" workload. Wraps the MIT-licensed
+# rea-agents CLI (github.com/morluto/rea) in a locked-down container. A job
+# submits an artifact — a native binary, an Android APK, a .NET assembly, an
+# Electron/JS bundle, or a URL — plus a task, and gets back REA's structured
+# reverse-engineering report. REA's own LLM calls are pointed at the node's
+# c0mpute inference, so analysis stays on-network and needs no third-party AI
+# key. The runner lives at plugins/rea/runner; the node's rea runner
+# (node/crates/c0mpute-core/src/rea.rs) invokes it per job and reads files.
+#
+# ACCEPTABLE USE — enforced, not advisory (see the DIP):
+#   * Operator opt-in, OFF by default (`c0mpute rea on`, `[rea] enabled`).
+#   * Every job carries a signed `authorization` block (assertion + scope +
+#     the buyer's DID); the worker refuses a job without it and records it.
+#   * The container has NO outbound network except a single egress allow to
+#     the node's OWN inference endpoint. It analyzes the SUBMITTED artifact; it
+#     does not reach out and pull a victim's software. Lawful reverse-
+#     engineering research only (malware triage, interop, firmware/protocol
+#     analysis, auditing software you are authorized to inspect, CTFs) — this
+#     mirrors REA's own lawful-use disclaimer. Never license/DRM circumvention.
+#
+# Pinning: rea-agents is installed at a reviewed npm version (ARG REA_VERSION),
+# carried as an image label and checked by a unit test in rea.rs; the runner
+# never self-updates (`npx --no-install` after a pinned install).
+
+[module]
+id          = "rea"
+name        = "REA — reverse engineer anything (binaries, APKs, .NET, Electron, sites)"
+version     = "0.3.140"
+kind        = "workload"
+category    = "security"
+status      = "available"
+builtin     = true
+description = "Authorized AI-assisted reverse engineering with rea-agents (MIT): native binaries, Android APKs, .NET assemblies, Electron/JS bundles and websites, analyzed in a sandbox with the node's own inference as the model. Opt-in, off by default; every job carries a signed lawful-use assertion and runs with no network beyond the local model. For malware triage, interop, audits and CTFs — not for circumvention."
+author      = "Profullstack"
+license     = "MIT"
+keywords    = ["rea", "reverse-engineering", "re", "binary", "apk", "dotnet", "electron", "malware", "triage", "ghidra", "security", "ctf", "interop"]
+
+[module.requirements]
+c0mpute      = ">=0.3.100"
+os           = ["linux"]
+arch         = ["x86_64"]
+capabilities = ["container"]
+hardware     = "Any Linux x86_64 with docker. CPU only; the heavy analysis is REA's static tooling plus the node's own inference, so a node that already serves chat has everything it needs. Binary disassembly uses the open tools in the image (radare2); Ghidra/Hopper integrations are opt-in extras."
+
+[module.workloads]
+"rea.analyze" = { command = "analyze", validation = "schema" }
+
+# Artifact kinds REA understands, mapped to the submission shape the runner
+# expects. `url` fetches the page once (through the gated egress) on the
+# buyer's responsibility; everything else is an uploaded file from the chunk
+# store, verified against its hash.
+[module.artifacts]
+binary   = { description = "A native executable or library (ELF/PE/Mach-O)", max_mib = 256 }
+apk      = { description = "An Android APK", max_mib = 256 }
+dotnet   = { description = "A .NET assembly (.dll/.exe)", max_mib = 256 }
+electron = { description = "An Electron / packaged-JS app bundle", max_mib = 256 }
+url      = { description = "A website, fetched once through the gated egress" }
+
+[module.engine]
+rea = { package = "rea-agents", version = "latest", url = "https://github.com/morluto/rea", license = "MIT", note = "unmodified; run via npx at the pinned version, never self-updated" }
+
+[module.dispatch]
+mode  = "container"
+image = "ghcr.io/profullstack/c0mpute-rea-runner:stable"
+
+[module.surfaces]
+cli = "c0mpute rea"
+
+[module.config.defaults]
+time_limit_secs = 1800

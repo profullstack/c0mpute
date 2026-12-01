@@ -1,0 +1,98 @@
+# Build and publish the `rea` runner image (plugins/rea/runner).
+#
+# The image holds the MIT rea-agents CLI (github.com/morluto/rea, unmodified)
+# at the version pinned by ARG REA_VERSION in the Dockerfile, wrapped by
+# c0mpute's runner.py. See dips/0038-security-workloads.md.
+#
+# Visibility: the package must be PUBLIC for outside operators to pull it.
+# Until then `c0mpute rea setup` builds the same image from source.
+name: rea runner
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "plugins/rea/runner/**"
+      - ".github/workflows/rea-runner.yml"
+  pull_request:
+    paths:
+      - "plugins/rea/runner/**"
+      - ".github/workflows/rea-runner.yml"
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/profullstack/c0mpute-rea-runner
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Runner contract tests
+        run: cd plugins/rea/runner && python3 test_runner.py
+      - name: Manifest and image name agree
+        run: grep -q 'c0mpute-rea-runner' plugins/rea/module.toml
+
+  build:
+    needs: contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags
+        id: tags
+        run: echo "tags=${IMAGE}:stable,${IMAGE}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Build (and push from master)
+        uses: docker/build-push-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          context: plugins/rea/runner
+          file: plugins/rea/runner/Dockerfile
+          load: ${{ github.event_name == 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Selftest — rea-agents present, non-root, unauthorized job refused
+        run: |
+          set -eu
+          ref="${IMAGE}:${GITHUB_SHA}"
+          [ "${{ github.event_name }}" = "pull_request" ] || docker pull "$ref"
+          test "$(docker image inspect --format '{{ .Config.User }}' "$ref")" = "65534:65534"
+          # rea-agents resolves offline (installed globally, --no-install).
+          docker run --rm --entrypoint npx "$ref" --no-install rea-agents --version || \
+            docker run --rm --entrypoint npm "$ref" ls -g rea-agents
+          # A job with no authorization block must be refused (exit 2).
+          job=$(mktemp -d); mkdir -p "$job/out" "$job/artifact"
+          printf 'MZ\n' > "$job/artifact/sample.bin"
+          printf '%s' '{"workload":"rea.analyze","artifact_kind":"binary","artifact_name":"sample.bin","task":"x"}' > "$job/job.json"
+          set +e
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$job:/job" "$ref"; code=$?
+          set -e
+          test "$code" = "2"
+          echo "unauthorized job refused (exit 2) OK"
+      - name: Can a stranger pull it?
+        if: github.event_name != 'pull_request'
+        run: |
+          set -u
+          export DOCKER_CONFIG="$(mktemp -d)"
+          if docker manifest inspect "${IMAGE}:${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "Anonymous pull: OK (package is public)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::ghcr package c0mpute-rea-runner is not public yet; an org admin must set it Public once. Until then nodes build it from source (c0mpute rea setup)."
+          fi

@@ -66,6 +66,7 @@ enum Workload {
     CaptchaSolve,
     RenderFrame,
     Inference,
+    CrackRun,
 }
 
 impl Workload {
@@ -77,6 +78,7 @@ impl Workload {
         Workload::CaptchaSolve,
         Workload::RenderFrame,
         Workload::Inference,
+        Workload::CrackRun,
     ];
 
     fn parse(name: &str) -> Option<Self> {
@@ -91,6 +93,7 @@ impl Workload {
             Workload::CaptchaSolve => crate::captcha::WORKLOAD,
             Workload::RenderFrame => crate::render::WORKLOAD,
             Workload::Inference => crate::inference::WORKLOAD,
+            Workload::CrackRun => crate::crack::WORKLOAD_RUN,
         }
     }
     /// Reject a spec no worker could run before auctioning it. `workflow.step`
@@ -104,6 +107,7 @@ impl Workload {
             Workload::CaptchaSolve => crate::captcha::parse_spec(spec).map(|_| ()),
             Workload::RenderFrame => crate::render::parse_spec(spec).map(|_| ()),
             Workload::Inference => crate::inference::parse_spec(spec).map(|_| ()),
+            Workload::CrackRun => crate::crack::parse_spec(spec).map(|_| ()),
         }
     }
     fn required_capabilities(self, spec: &Value) -> Vec<String> {
@@ -123,6 +127,7 @@ impl Workload {
             Workload::CaptchaSolve => vec![crate::captcha::ROLE_TAG.to_string()],
             Workload::RenderFrame => crate::render::required_capabilities_for(spec),
             Workload::Inference => crate::inference::required_capabilities(spec),
+            Workload::CrackRun => crate::crack::required_capabilities_for(spec),
         }
     }
     fn max_result_bytes(self) -> usize {
@@ -133,6 +138,7 @@ impl Workload {
             Workload::CaptchaSolve => crate::captcha::MAX_RESULT_BYTES,
             Workload::RenderFrame => crate::render::MAX_RESULT_BYTES,
             Workload::Inference => crate::inference::MAX_RESULT_BYTES,
+            Workload::CrackRun => crate::crack::MAX_RESULT_BYTES as usize,
         }
     }
     fn valid_result(self, spec: &Value, value: &Value) -> bool {
@@ -150,6 +156,7 @@ impl Workload {
             Workload::RenderFrame => crate::render::parse_spec(spec)
                 .is_ok_and(|parsed| crate::render::valid_result(&parsed, value)),
             Workload::Inference => crate::inference::valid_result(value),
+            Workload::CrackRun => value.is_object(),
         }
     }
 }

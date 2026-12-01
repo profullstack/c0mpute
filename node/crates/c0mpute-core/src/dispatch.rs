@@ -993,6 +993,9 @@ pub fn workload_types_from_roles(roles: &[c0mpute_proto::Role]) -> Vec<String> {
     if roles.contains(&c0mpute_proto::Role::Containers) {
         types.push(crate::container_run::WORKLOAD.to_string());
     }
+    if roles.contains(&c0mpute_proto::Role::Crack) {
+        types.push(crate::crack::WORKLOAD_RUN.to_string());
+    }
     types
 }
 
