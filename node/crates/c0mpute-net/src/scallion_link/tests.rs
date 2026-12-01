@@ -13,9 +13,9 @@ use crate::scallion_exit::{ApprovedDestination, ExitPolicy};
 use crate::scallion_handshake::{RelayDescriptor, RelayRoles};
 use crate::scallion_stream::{ExitConnector, ExitIo};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
-const GUARD_MIDDLE: RelayRoles = RelayRoles { guard: true, middle: true, exit: false };
-const ALL_ROLES: RelayRoles = RelayRoles { guard: true, middle: true, exit: true };
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const GUARD_MIDDLE: RelayRoles = RelayRoles { guard: true, middle: true, exit: false };
+pub(crate) const ALL_ROLES: RelayRoles = RelayRoles { guard: true, middle: true, exit: true };
 
 fn tempdir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -31,7 +31,7 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
-async fn node(name: &str) -> Arc<Libp2pNetwork> {
+pub(crate) async fn node(name: &str) -> Arc<Libp2pNetwork> {
     let net = Libp2pNetwork::spawn(
         NetworkConfig::for_dir(tempdir(name)).with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()]),
     )
@@ -51,7 +51,7 @@ async fn listen_addr(net: &Libp2pNetwork) -> Multiaddr {
 }
 
 /// Connect every pair of nodes.
-async fn mesh(nodes: &[&Arc<Libp2pNetwork>]) {
+pub(crate) async fn mesh(nodes: &[&Arc<Libp2pNetwork>]) {
     let mut addrs = Vec::new();
     for n in nodes {
         addrs.push(listen_addr(n).await);
@@ -118,9 +118,9 @@ fn echo_exit() -> ExitService {
     }
 }
 
-struct TestRelay {
-    handle: RelayHandle,
-    verified: VerifiedRelay,
+pub(crate) struct TestRelay {
+    pub(crate) handle: RelayHandle,
+    pub(crate) verified: VerifiedRelay,
     tap: Tap,
 }
 
@@ -132,12 +132,17 @@ impl TestRelay {
 
 /// A descriptor for `net`, signed by its identity, verified.
 fn describe(net: &Libp2pNetwork, key: &RelayStaticKey, roles: RelayRoles) -> VerifiedRelay {
+    describe_ports(net, key, roles, if roles.exit { vec![443] } else { vec![] })
+}
+
+/// [`describe`] with the exit ports the descriptor advertises.
+fn describe_ports(net: &Libp2pNetwork, key: &RelayStaticKey, roles: RelayRoles, exit_ports: Vec<u16>) -> VerifiedRelay {
     let now = now_ms();
     let descriptor = RelayDescriptor {
         peer_id: net.peer_id().to_string(),
         noise_static: key.public(),
         roles,
-        exit_ports: if roles.exit { vec![443] } else { vec![] },
+        exit_ports,
         operator: String::new(),
         issued_at_ms: now - 1000,
         expires_at_ms: now + 3_600_000,
@@ -146,8 +151,20 @@ fn describe(net: &Libp2pNetwork, key: &RelayStaticKey, roles: RelayRoles) -> Ver
 }
 
 fn start(net: &Arc<Libp2pNetwork>, roles: RelayRoles, exit: Option<ExitService>, limits: LinkLimits) -> TestRelay {
+    let ports = if roles.exit { vec![443] } else { vec![] };
+    start_with_ports(net, roles, ports, exit, limits)
+}
+
+/// A relay on `net` whose descriptor advertises `exit_ports`.
+pub(crate) fn start_with_ports(
+    net: &Arc<Libp2pNetwork>,
+    roles: RelayRoles,
+    exit_ports: Vec<u16>,
+    exit: Option<ExitService>,
+    limits: LinkLimits,
+) -> TestRelay {
     let key = net.scallion_relay_key().unwrap();
-    let verified = describe(net, &key, roles);
+    let verified = describe_ports(net, &key, roles, exit_ports);
     let tap: Tap = Arc::new(Mutex::new(Vec::new()));
     let handle = spawn_relay(net.clone(), RelayOptions { key, exit, limits }, Some(tap.clone())).unwrap();
     TestRelay { handle, verified, tap }

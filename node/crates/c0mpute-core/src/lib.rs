@@ -75,6 +75,7 @@ pub mod register;
 pub mod resources;
 pub mod routing;
 pub mod runner;
+pub mod scallion_client;
 pub mod scallion_node;
 pub mod sealed_store;
 pub mod seeding_node;
