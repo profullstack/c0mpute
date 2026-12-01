@@ -118,7 +118,7 @@ impl ClientRun {
         registry.run(net.clone());
         let heard = registry.clone();
         let relays: c0mpute_net::scallion_socks::RelaySource =
-            Arc::new(move || heard.scallion_relays().into_iter().map(|r| r.relay).collect());
+            Arc::new(move || heard.scallion_relays().into_iter().map(|r| r.relay).collect::<Vec<_>>());
         let socks = start_socks(net.clone(), SocksOptions { listen, limits: SocksLimits::default(), relays }).await?;
         let run = Self { dir: dir.to_path_buf(), net, registry, socks, started_ms: unix_now_ms() };
         run.write_status()?;
