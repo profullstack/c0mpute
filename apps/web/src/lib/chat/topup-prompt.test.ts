@@ -7,7 +7,7 @@ describe("chat top-up prompt", () => {
       "free daily limit reached (10 queries a day). Top up a compute balance to keep going, or spend what your nodes earned: POST /api/v1/billing/topup, or /api/v1/billing/fund-from-earnings.",
     );
     expect(p?.kind).toBe("free_limit");
-    expect(p?.href).toBe("/checkout?amount=5&source=chat-limit");
+    expect(p?.href).toBe("/checkout?option=5&source=chat-limit");
     expect(p?.body).toContain("sign in first");
     expect(topUpPrompt("this app's free queries for today are used up.", { signedIn: true })?.body).not.toContain("sign in first");
   });
