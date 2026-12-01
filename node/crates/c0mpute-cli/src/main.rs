@@ -130,6 +130,8 @@ enum Cmd {
     ///   c0mpute scallion exit on --ports 80,443
     ///   c0mpute scallion exit off
     ///   c0mpute scallion relays
+    ///   c0mpute scallion start [--port 9150]   (experimental SOCKS5 client, loopback only)
+    ///   c0mpute scallion stop
     #[command(verbatim_doc_comment)]
     Scallion {
         #[command(subcommand)]
