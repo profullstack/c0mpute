@@ -43,10 +43,15 @@ on inference earnings, which this DIP does not change.
 
 ## Node side (`c0mpute-core/src/browse.rs`, `rent.rs` kind `browser`)
 
-- Image: `ghcr.io/profullstack/tron-headless` (TronBrowser v3.21.0), pinned by index digest. Headless
-  ungoogled-chromium as uid 1000, `--no-sandbox` (the container is the sandbox), CDP on 9222; the entrypoint runs the
-  container CMD and exits when it (or Chromium) does, so the DIP 0038 expiry CMD ends the session at its paid time
-  even with the node offline.
+- Image: `ghcr.io/profullstack/tron-headless` (TronBrowser v3.23.0), pinned by index digest. The real TronBrowser
+  build from tronbrowser.dev (launcher profile, bundled extensions, its new-tab page, pit.world search, user agent
+  ending `TronBrowser/3.23.0`) on its pinned ungoogled-chromium engine, headful under Xvfb (v3.21.0 was the bare
+  engine with none of that). uid 1000, `--no-sandbox` (the container is the sandbox), CDP on 9222; the entrypoint
+  runs the container CMD and exits when it (or the browser) does, so the DIP 0038 expiry CMD ends the session at its
+  paid time even with the node offline. The screencast shows page content only: the toolbar in the viewer is the
+  viewer's, not TronBrowser's own window chrome.
+- Hosts: browser sessions go only to `C0MPUTE_BROWSER_HOSTS` (default inference.vienna); the busy seed.vienna keeps
+  shells and desktops.
 - 1 vCPU, 2 GiB, 1 GiB shm, 1024 pids, `--cap-drop ALL`, `no-new-privileges`, no host mounts, the `c0mpute-apps`
   bridge behind the apps egress guard. CDP is published on **loopback only**.
 - The session secret (a random 24-byte value, the `password` column) never enters the container; it only derives
