@@ -246,6 +246,12 @@ pub enum Role {
     /// files. Never a default role: it runs other people's builds and needs
     /// docker with BuildKit.
     Containers,
+    /// `crack.run` (DIP 0038): authorized offline password recovery / hash
+    /// auditing (hashcat GPU/CPU, John CPU) in a `--network none` container.
+    /// Never a default role: opt-in, off by default, every job carries a
+    /// signed authorization assertion. (`rea` lands in a follow-up once this
+    /// pattern is validated.)
+    Crack,
 }
 
 #[cfg(test)]

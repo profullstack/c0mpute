@@ -244,6 +244,10 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
         Role::Hosting if !cfg.hosting_enabled() => gated(role, "turned off (--no-hosting, [hosting] enabled = false or C0MPUTE_HOSTING=0)"),
         Role::LiveStream if !cfg.live_enabled() => gated(role, LIVE_OFF),
         Role::LiveStream => serving(role, Some("relaying live streams; $0.01 per GB served of paid streams".into())),
+        Role::Crack => match c0mpute_core::crack::blocked_reason(&cfg.crack) {
+            Some(why) => gated(role, why),
+            None => serving(role, Some("hashcat (+ John on CPU); authorized jobs only".into())),
+        },
         _ => serving(role, None),
     }
 }

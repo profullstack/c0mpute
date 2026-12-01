@@ -29,8 +29,25 @@
 //!   anything to attack. Never license/DRM circumvention.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result, bail};
+use c0mpute_net::Libp2pNetwork;
+use c0mpute_net::topics::JobStatus;
+use c0mpute_store::ChunkStore;
 use serde::{Deserialize, Serialize};
+use tokio::fs;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::pieces::InputRef;
+use crate::runner::{AcceptedJob, WorkerLoad, cleanup_job_dir, publish_receipt, safe_job_dir};
+
+/// Largest hash list a crack job may carry (fetched from the chunk store).
+pub const MAX_HASHES_BYTES: usize = 64 * 1024 * 1024;
+/// Largest result (cracked.txt + report.json, tarred) a worker stores.
+pub const MAX_RESULT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Advertised only when the role is enabled, docker works and the runner image
 /// is present (plus an NVIDIA GPU for `backend = gpu`): see [`blocked_reason`].
@@ -138,9 +155,19 @@ pub struct CrackJob {
     pub wordlist: Option<String>,
     #[serde(default = "default_backend")]
     pub backend: String,
-    /// Chunk-store key + hash of the hash list the worker fetches.
-    pub hashes_key: String,
+    /// The hash list, as a standard chunk-store input ref (prefix `hashes`):
+    /// `hashes_hash` always, `hashes_size`/`hashes_pieces` for a multi-piece
+    /// input, `hashes_provider_peer_id` for who to fetch from, `hashes_key`
+    /// when the input is sealed (DIP 0032).
     pub hashes_hash: String,
+    #[serde(default)]
+    pub hashes_size: Option<u64>,
+    #[serde(default)]
+    pub hashes_pieces: Option<Vec<String>>,
+    #[serde(default)]
+    pub hashes_provider_peer_id: Option<String>,
+    #[serde(default)]
+    pub hashes_key: Option<String>,
     pub authorization: Authorization,
 }
 
@@ -176,6 +203,34 @@ impl CrackJob {
             return Err("backend must be 'gpu' or 'cpu'".into());
         }
         Ok(())
+    }
+
+    /// The hash list as a chunk-store input ref.
+    pub fn hashes_input(&self) -> Result<InputRef, String> {
+        InputRef::parse(
+            "hashes",
+            &self.hashes_hash,
+            self.hashes_size,
+            self.hashes_pieces.as_deref(),
+            MAX_HASHES_BYTES,
+        )
+    }
+
+    /// The `job.json` the runner container reads (`plugins/crack/runner`): the
+    /// attack + authorization, without the chunk-store fetch fields (the node
+    /// fetches the list and writes `hashes.txt` beside it).
+    pub fn container_job_json(&self, time_limit_secs: u64) -> serde_json::Value {
+        serde_json::json!({
+            "workload": WORKLOAD_RUN,
+            "hash_mode": self.hash_mode,
+            "attack": self.attack,
+            "mask": self.mask,
+            "rules": self.rules,
+            "wordlist": self.wordlist,
+            "backend": self.backend,
+            "time_limit_secs": time_limit_secs,
+            "authorization": self.authorization,
+        })
     }
 }
 
@@ -306,6 +361,152 @@ pub fn explain_exit(code: Option<i32>) -> &'static str {
     }
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Can this node serve crack jobs right now? (Role enabled, not private,
+/// docker present, runner image present.)
+pub fn ready(cfg: &CrackConfig) -> bool {
+    blocked_reason(cfg).is_none()
+}
+
+/// Capability tags to advertise. Cheap (no docker shell): advertise the role
+/// when it is enabled, not blocked by private mode, and docker is on PATH; the
+/// supervisor's subscribe-time readiness ([`ready`]) is the real serve gate.
+pub fn role_tags(cfg: &CrackConfig) -> Vec<String> {
+    if !cfg.enabled {
+        return vec![];
+    }
+    if crate::private::current().enabled && !cfg.allow_in_private {
+        return vec![];
+    }
+    if crate::container::which().is_none() {
+        return vec![];
+    }
+    vec![ROLE_TAG.to_string(), backend_tag(&cfg.backend)]
+}
+
+#[cfg(unix)]
+fn owner_of(dir: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).ok().map(|m| (m.uid(), m.gid()))
+}
+#[cfg(not(unix))]
+fn owner_of(_dir: &Path) -> Option<(u32, u32)> {
+    None
+}
+
+// ── job runner (paid container workload; see runner.rs transcode/video) ────
+
+/// Spawn the crack runner. Returns the sender; the dispatch loop delivers
+/// `AcceptedJob`s to it. One job at a time per slot.
+pub fn spawn_crack_runner(
+    net: Arc<Libp2pNetwork>,
+    store: ChunkStore,
+    cache_root: PathBuf,
+    cfg: CrackConfig,
+    load: WorkerLoad,
+) -> mpsc::Sender<AcceptedJob> {
+    let (tx, mut rx) = mpsc::channel::<AcceptedJob>(4);
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            let Some(slot) = load.acquire().await else {
+                return;
+            };
+            let (net, store, cache_root, cfg, load) = (net.clone(), store.clone(), cache_root.clone(), cfg.clone(), load.clone());
+            tokio::spawn(async move {
+                let _slot = slot;
+                let started = Instant::now();
+                let job_id = job.accept.job_id.clone();
+                let result = crate::job_control::cancellable(&job_id, run_crack_job(&net, &store, &cache_root, &cfg, &job)).await;
+                cleanup_job_dir(&cache_root, &job_id).await;
+                match result {
+                    Ok(hash) => {
+                        load.record_job(started.elapsed());
+                        info!(%job_id, %hash, "crack runner: job complete");
+                        publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
+                    }
+                    Err(e) => {
+                        warn!(%job_id, err = %e, "crack runner: job failed");
+                        publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
+                    }
+                }
+            });
+        }
+    });
+    tx
+}
+
+async fn run_crack_job(
+    net: &Arc<Libp2pNetwork>,
+    store: &ChunkStore,
+    cache_root: &Path,
+    cfg: &CrackConfig,
+    job: &AcceptedJob,
+) -> Result<String> {
+    let spec = job.accept.spec_inline.as_ref().context("accept missing spec_inline")?;
+    let inline: CrackJob = serde_json::from_value(spec.clone()).context("decode crack job")?;
+    inline.validate().map_err(|e| anyhow::anyhow!(e))?;
+    // Accountability: who asserted what, before any work.
+    AuditRecord::new(&job.accept.job_id, &inline, unix_now()).append();
+
+    let job_dir = safe_job_dir(cache_root, &job.accept.job_id)?;
+    fs::create_dir_all(job_dir.join("out")).await?;
+
+    // Fetch + verify + unseal the hash list into hashes.txt.
+    let input = inline.hashes_input().map_err(|e| anyhow::anyhow!(e))?;
+    let provider = inline
+        .hashes_provider_peer_id
+        .as_deref()
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("invalid hashes provider peer id"))?;
+    let key = crate::pieces::input_key(inline.hashes_key.as_deref())?;
+    input
+        .fetch_to_file_opened(net, provider, MAX_HASHES_BYTES, key.as_ref(), &job_dir.join("hashes.txt"))
+        .await
+        .context("fetch the hash list")?;
+
+    // The runner's job.json (no chunk-store fields).
+    fs::write(job_dir.join("job.json"), serde_json::to_vec_pretty(&inline.container_job_json(cfg.time_limit_secs))?).await?;
+
+    // Run the container: no network, wordlist/rules cache read-only, non-root.
+    let cache = cache_dir();
+    let _ = fs::create_dir_all(cache.join("wordlists")).await;
+    let ram_gb = crate::text::local_ram_mb() / 1024;
+    let name = format!("{CONTAINER_PREFIX}-{}", job.accept.job_id);
+    let argv = run_argv(cfg, &inline, &name, &job_dir, &cache, owner_of(&job_dir), ram_gb);
+    let budget = Duration::from_secs(cfg.time_limit_secs.saturating_add(180));
+    let status = tokio::time::timeout(budget, crate::container::command().args(&argv).status())
+        .await
+        .map_err(|_| anyhow::anyhow!("crack container exceeded its time budget"))?
+        .context("run crack container")?;
+    // The runner writes out/report.json even on a nonzero engine exit; only a
+    // container-level failure with no report is a job failure.
+    if !status.success() && !job_dir.join("out").join("report.json").exists() {
+        bail!("crack runner failed ({status})");
+    }
+
+    // Tar the results (cracked.txt + report.json) and publish from disk.
+    let out_tar = job_dir.join("result.tar");
+    let tar = tokio::process::Command::new("tar")
+        .args(["-cf"])
+        .arg(&out_tar)
+        .args(["-C"])
+        .arg(&job_dir)
+        .arg("out")
+        .status()
+        .await
+        .context("tar crack result")?;
+    if !tar.success() {
+        bail!("packaging the crack result failed ({tar})");
+    }
+    crate::pieces::publish_result_file(net, store, &job.accept, &out_tar, MAX_RESULT_BYTES)
+        .await
+        .context("publish crack result")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,8 +519,11 @@ mod tests {
             rules: Some("best64".into()),
             wordlist: Some("rockyou".into()),
             backend: "gpu".into(),
-            hashes_key: "k".into(),
             hashes_hash: "h".into(),
+            hashes_size: None,
+            hashes_pieces: None,
+            hashes_provider_peer_id: None,
+            hashes_key: None,
             authorization: Authorization {
                 assertion: Assertion::AuthorizedEngagement,
                 scope: "ACME pentest SOW-1234".into(),

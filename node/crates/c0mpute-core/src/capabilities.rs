@@ -110,6 +110,10 @@ pub fn role_tags(config: &Config) -> Vec<String> {
                     tags.push(crate::container_run::ROLE_TAG.to_string());
                 }
             }
+            // Authorized offline hash cracking (opt-in, off by default). Cheap
+            // advertise gate; the supervisor's subscribe-time readiness (image
+            // present) is the real serve gate.
+            Role::Crack => tags.extend(crate::crack::role_tags(&config.crack)),
             Role::Ocr => {
                 // Only where `tesseract` actually runs (probed once).
                 if crate::ocr::runtime().ready() {

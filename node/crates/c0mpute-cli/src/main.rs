@@ -6441,6 +6441,7 @@ fn parse_role(s: &str) -> Option<Role> {
         "inference" | "chat" | "llm" => Some(Role::Inference),
         "mailbox" | "dm" | "secure-chat" | "chat-mailbox" => Some(Role::Mailbox),
         "containers" | "container" | "build" | "builds" | "builder" => Some(Role::Containers),
+        "crack" | "hashcat" | "hashcrack" => Some(Role::Crack),
         other => {
             eprintln!("warning: unknown role '{other}' ignored");
             None
