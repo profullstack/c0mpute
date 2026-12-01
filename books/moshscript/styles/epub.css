@@ -1,0 +1,21 @@
+/* EPUB edition. Readers bring their own fonts and colours; keep this light. */
+body { font-family: serif; line-height: 1.6; }
+h1, h2, h3 { font-family: sans-serif; line-height: 1.2; }
+h1 { margin-top: 2em; }
+code, pre { font-family: monospace; font-size: .85em; }
+pre { white-space: pre-wrap; padding: .8em; border: 1px solid #ccc; border-radius: 4px; }
+blockquote { margin: 1.2em 0; padding-left: 1em; border-left: 3px solid #4f8f00; font-style: italic; }
+div.tool, div.tip, div.rule { margin: 1.4em 0; padding: .8em 1em; border: 1px solid #ccc; border-left: 4px solid #4f8f00; }
+div.rule { border-left-color: #e02337; }
+div.tip { border-left-color: #9b3cff; }
+table { border-collapse: collapse; }
+th, td { border-bottom: 1px solid #ccc; padding: .3em .5em; text-align: left; }
+/* Margins: a small, even inset (readers add their own on top). Nothing may be wider
+   than the text column, so long code, URLs and tables wrap instead of running off the page. */
+body { margin: 0 4%; padding: 0; }
+p, li, td, th, code { overflow-wrap: break-word; word-wrap: break-word; }
+pre { margin: 1em 0; max-width: 100%; overflow-wrap: anywhere; }
+img { max-width: 100%; height: auto; }
+table { width: 100%; max-width: 100%; table-layout: fixed; font-size: .85em; }
+
+code, pre { font-variant-ligatures: none; }

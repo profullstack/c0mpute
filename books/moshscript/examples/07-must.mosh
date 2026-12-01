@@ -1,0 +1,10 @@
+// run: moshscript {file}
+// A tiny "set -e": throw when a command fails, and let the script exit non-zero.
+function must(cmd, opts) {
+  const r = $.run(cmd, opts)
+  if (!r.ok) throw new Error(`${cmd} exited ${r.code}: ${r.stderr.trim()}`)
+  return r.stdout.trim()
+}
+console.log(must("echo first step ok"))
+console.log(must("cat /does/not/exist"))
+console.log("never printed")

@@ -1,0 +1,9 @@
+// Ask for JSON, then check it: a model is not a parser, so validate before you trust it.
+const raw = await ai('Return only a JSON array of the three Unix tools you would use to count unique lines in a file, as strings, nothing else. Example: ["a","b","c"]')
+let tools
+try {
+  tools = JSON.parse(raw.replace(/^```(json)?\s*|\s*```$/g, ""))
+} catch {
+  tools = null
+}
+console.log(Array.isArray(tools) ? `tools: ${tools.join(", ")}` : `not JSON, got: ${raw.slice(0, 80)}`)

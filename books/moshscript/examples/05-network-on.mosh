@@ -1,0 +1,5 @@
+// The container has no network unless you ask for it.
+const off = await net.exec("wget -q -T 5 -O- https://example.com >/dev/null && echo reachable || echo offline")
+const on = await net.exec("wget -q -T 5 -O- https://example.com | grep -o '<title>[^<]*'", { network: true })
+console.log("default:        ", off.stdout.trim())
+console.log("network: true:  ", on.stdout.trim())

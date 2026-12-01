@@ -1,0 +1,13 @@
+// Retry a flaky network command with backoff, and give up with a clear message.
+async function retry(cmd, { tries = 3, opts = {} } = {}) {
+  for (let i = 1; i <= tries; i++) {
+    const r = await net.exec(cmd, opts)
+    if (r.ok) return r
+    console.log(`  try ${i} failed (exit ${r.code})${i < tries ? `, waiting ${i}s` : ""}`)
+    if (i < tries) sleep(i * 1000)
+  }
+  throw new Error(`${cmd} failed ${tries} times`)
+}
+// Fails twice, then works: the random test stands in for a flaky endpoint.
+const r = await retry('test $(( $(od -An -N1 -tu1 /dev/urandom) % 3 )) -eq 0 && echo "worked" || exit 7', { tries: 6 })
+console.log(r.stdout.trim())

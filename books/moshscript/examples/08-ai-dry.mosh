@@ -1,0 +1,5 @@
+// run: moshscript --dry-run {file}
+// In a dry run ai() names the endpoint and model it would call, and returns "".
+const a = await ai("summarize this")
+const b = await ai("summarize this", { engine: "claude" })
+console.log(JSON.stringify([a, b]))

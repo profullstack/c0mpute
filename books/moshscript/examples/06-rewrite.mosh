@@ -1,0 +1,14 @@
+// Only real code is rewritten. Strings, comments and regexes keep their $( text.
+const s = "this $(is not run) because it is a string"
+// and neither is this: $(rm -rf /)
+const re = /\$\(literal\)/
+console.log(s, re.test("$(literal)"))
+
+// $("...") with one plain string is the same call written as JavaScript.
+console.log($("echo written as a call"))
+
+// Quotes and parentheses inside the command are matched the way a shell would.
+console.log($(echo "a)b" | tr ')' x))
+
+// Template expressions are code, so this one runs.
+console.log(`a node says ${$(echo hi)}`)

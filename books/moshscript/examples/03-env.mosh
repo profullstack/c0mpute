@@ -1,0 +1,5 @@
+// run: GREETING=hola moshscript {file} --verbose
+// env is the process environment; argv is what came after the file name.
+const greeting = env.GREETING ?? "hello"
+const verbose = argv.includes("--verbose")
+say(greeting, "from", env.USER ? "a named user" : "nobody", verbose ? "(verbose)" : "")
