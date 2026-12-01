@@ -261,7 +261,8 @@ describe("rentals", () => {
       ["rent.mac.peer", `c0mpute:${PEER}`, 12],
     ]);
     expect(charges[0]!.meta).toMatchObject({ host: PEER, peer_mac: true, operator_usd: expect.any(Number), house_fee_usd: expect.any(Number) });
-    expect((charges[0]!.meta!.operator_usd as number) + (charges[0]!.meta!.house_fee_usd as number)).toBeCloseTo(48, 6);
+    const m0 = charges[0]!.meta as { operator_usd: number; house_fee_usd: number };
+    expect(Math.round((m0.operator_usd + m0.house_fee_usd) * 1e6)).toBe(48_000_000);
     // A house Mac keeps the house kind.
     const house = setup({ macLeasing: true });
     await house.svc.hostPoll(HOST, parseHostState(MAC)!);
