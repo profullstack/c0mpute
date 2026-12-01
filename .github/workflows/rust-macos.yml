@@ -1,0 +1,59 @@
+name: rust-macos
+
+# Rent-a-mac (DIP 0044) has macOS-only paths (cfg(target_os = "macos")) that
+# the Linux gate never compiles; release.yml builds darwin only on tags. This
+# compiles c0mpute-core and runs the rent tests on an Apple silicon runner,
+# only when the rental code changes, so the cost stays small (macOS minutes
+# are billed at a multiple of Linux ones).
+
+on:
+  pull_request:
+    paths:
+      - "node/crates/c0mpute-core/src/rent*.rs"
+      - "node/crates/c0mpute-core/src/desktop.rs"
+      - "node/crates/c0mpute-cli/src/rent*.rs"
+      - "Cargo.lock"
+      - ".github/workflows/rust-macos.yml"
+  push:
+    branches: [master, main]
+    paths:
+      - "node/crates/c0mpute-core/src/rent*.rs"
+      - "node/crates/c0mpute-core/src/desktop.rs"
+      - "node/crates/c0mpute-cli/src/rent*.rs"
+      - ".github/workflows/rust-macos.yml"
+
+concurrency:
+  group: rust-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: macOS (aarch64) check + rent tests
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Resolve the pinned toolchain
+        id: toolchain
+        run: |
+          version=$(grep -E '^rust\s*=' .mise.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check c0mpute-core
+        run: cargo check -p c0mpute-core --lib --locked
+
+      - name: Rent tests (rent_mac on macOS)
+        run: cargo test -p c0mpute-core --lib --locked -- rent

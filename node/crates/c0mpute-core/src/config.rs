@@ -88,6 +88,18 @@ pub struct Config {
     /// sends `c0mpute build` / `c0mpute run` to.
     #[serde(default)]
     pub containers: crate::container_run::ContainersConfig,
+    /// Rent-a-shell / rent-a-desktop (`rent` role, opt-in; DIP 0038): boxes
+    /// c0mpute.com sells by the day, run here behind the egress guard.
+    #[serde(default)]
+    pub rent: crate::rent::RentConfig,
+    /// Exec on the network (`exec` role, opt-in; DIP 0040): one shell command
+    /// per job, c0mpute.com sells it per execution, run here in a sandbox.
+    #[serde(default)]
+    pub exec: crate::exec::ExecConfig,
+    /// dbml on the network (`dbml` role, on by default; DIP 0046): schema
+    /// validate/review/convert calls c0mpute.com sells per call.
+    #[serde(default)]
+    pub dbml: crate::dbml::DbmlConfig,
     /// Money movement (hosting settlement; ads billing later). Off unless
     /// `enabled = true` and the rail's key is in the environment.
     #[serde(default)]
@@ -459,6 +471,7 @@ pub fn default_roles() -> Vec<Role> {
         Role::Render,
         Role::Inference,
         Role::Mailbox,
+        Role::Dbml,
     ]
 }
 
@@ -961,6 +974,9 @@ impl Default for Config {
             gameserver: GameserverConfig::default(),
             apps: AppsConfig::default(),
             containers: Default::default(),
+            rent: Default::default(),
+            exec: Default::default(),
+            dbml: Default::default(),
             payments: Default::default(),
             crowdgpt: Default::default(),
             crack: Default::default(),
@@ -1153,7 +1169,7 @@ pub fn default_config_path() -> PathBuf {
 
 /// An on/off switch from the environment: `0`/`false`/`no`/`off` is off,
 /// anything else set is on, unset keeps `configured`.
-fn env_switch(name: &str, configured: bool) -> bool {
+pub(crate) fn env_switch(name: &str, configured: bool) -> bool {
     auto_install_enabled_with(configured, std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
 }
 
@@ -1464,6 +1480,16 @@ mod tests {
         assert!(cfg.roles.contains(&Role::Storage), "still stores for the network");
         assert!(!cfg.lists_on_d1sks());
         assert!(Config::default().lists_on_d1sks());
+    }
+
+    #[test]
+    fn exec_is_opt_in() {
+        let config = Config::default();
+        assert!(!config.roles.contains(&Role::Exec), "exec runs strangers' commands");
+        let parsed: Config = toml::from_str("roles = [\"exec\"]\n[exec]\nmax_jobs = 3\n").unwrap();
+        assert!(parsed.roles.contains(&Role::Exec));
+        assert_eq!(parsed.exec.max_jobs, 3);
+        assert_eq!(Config::default().exec.max_jobs, 2);
     }
 
     #[test]

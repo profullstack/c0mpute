@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { BookCallout } from "@/components/book-callout";
 import Link from "next/link";
 import { EarningsEstimator, type ObservedEarnings } from "@/components/earnings-estimator";
 import { getStatusPayload } from "@/lib/status";
@@ -79,6 +80,8 @@ export default async function EstimatesPage() {
         liveRates={rates}
         observedByClass={byClass ? { history_from: byClass.history_from, windows: byClass.windows } : null}
       />
+
+      <BookCallout source="estimates" />
 
       <p className="text-xs text-[var(--color-dim)]">
         Ready to join? <Link href="/providers">Run a node</Link> · <Link href="/status#earnings">What nodes earned</Link> · <Link href="/market">See current providers</Link> · <Link href="/pricing">How pricing works</Link>

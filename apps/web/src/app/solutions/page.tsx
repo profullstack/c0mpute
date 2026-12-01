@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { BookCallout } from "@/components/book-callout";
 import type { GalleryEntry } from "@/lib/gallery";
 import { galleryEntries } from "@/lib/gallery/server";
 import { SOLUTIONS, solutionPath } from "@/lib/solutions";
@@ -49,6 +50,8 @@ export default async function SolutionsPage() {
           );
         })}
       </ul>
+
+      <BookCallout source="solutions" />
 
       <p className="text-xs text-[var(--color-dim)] rule pt-6">
         → <Link href="/getting-started">getting started</Link> · <Link href="/docs">docs</Link> ·{" "}

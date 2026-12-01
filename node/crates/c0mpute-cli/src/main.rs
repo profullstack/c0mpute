@@ -53,6 +53,12 @@ mod seeding_cli;
 #[cfg(all(target_os = "linux", feature = "fuse"))]
 mod mount;
 mod node_status;
+mod dbml_agent;
+mod dbml_cli;
+mod exec_agent;
+mod exec_cli;
+mod rent_agent;
+mod rent_cli;
 mod temporal;
 mod text;
 mod train;
@@ -124,6 +130,8 @@ enum Cmd {
     ///   c0mpute scallion exit on --ports 80,443
     ///   c0mpute scallion exit off
     ///   c0mpute scallion relays
+    ///   c0mpute scallion start [--port 9150]   (experimental SOCKS5 client, loopback only)
+    ///   c0mpute scallion stop
     #[command(verbatim_doc_comment)]
     Scallion {
         #[command(subcommand)]
@@ -174,14 +182,17 @@ enum Cmd {
     },
     /// Your node's nickname on c0mpute.com/nodes (who runs it).
     ///
-    /// `c0mpute name` prints it, `c0mpute name <handle>` sets it, `c0mpute
-    /// name --clear` removes it. Use the same handle on every machine you run
-    /// and the board groups them under it. Lowercase a-z, 0-9, `-` and `_`, up
-    /// to 32 characters; public and unverified. Stored in `~/.c0mpute/name`
-    /// (`C0MPUTE_NAME` overrides it). A running worker picks a change up on
-    /// restart.
+    /// `c0mpute name` prints it, `c0mpute name <name>` sets it, `c0mpute
+    /// name --clear` removes it. Either one handle for every machine you run
+    /// (`profullstack`) or a DNS-style name per machine
+    /// (`inference.vienna.profullstack.com`); the board groups DNS-style names
+    /// by their last two labels (`profullstack.com`). `{host}` stands for this
+    /// machine's hostname. Lowercase a-z, 0-9, `-`, `_` and `.`, up to 96
+    /// characters (a plain handle: 32); public and unverified. Stored in
+    /// `~/.c0mpute/name` (`C0MPUTE_NAME` overrides it). A running worker picks
+    /// a change up on restart. For a whole fleet: `c0mpute fleet name`.
     Name {
-        /// The nickname to set, e.g. `profullstack`.
+        /// The name to set, e.g. `profullstack` or `inference.vienna.profullstack.com`.
         handle: Option<String>,
         /// Remove the nickname.
         #[arg(long, conflicts_with = "handle")]
@@ -345,6 +356,26 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Rent a Linux shell (SSH), a browser desktop, an AI marketer or an AI
+    /// builder, paid from your c0mpute balance (`c0mpute rent shell --days 1`,
+    /// `c0mpute rent desktop`, `c0mpute rent marketer start <url>`,
+    /// `c0mpute rent builder start "what to build"`).
+    #[command(disable_help_flag = true)]
+    Rent {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run one shell command on the c0mpute network, paid per execution
+    /// from your balance ($0.001 + $0.0001/s): `c0mpute exec -- uname -sm`.
+    /// The words are joined with spaces and run by `sh -c` remotely.
+    Exec(exec_cli::ExecArgs),
+    /// Validate, review and convert database schemas (DBML <-> SQL) on the
+    /// c0mpute network, $0.001 a call (first calls each day free), or free
+    /// offline with --local: `c0mpute dbml review schema.dbml`,
+    /// `c0mpute dbml to-sql schema.dbml --dialect mysql`. `c0mpute dbml
+    /// scaffold schema.sql` starts a clean-room clone: reviewed DBML plus
+    /// migrations for a `c0mpute apps deploy` backend (schema only, never source).
+    Dbml(dbml_cli::DbmlArgs),
     /// Git hosting: repos kept by the network, signed by your key, push to
     /// deploy (`c0mpute git init my-repo`, `git push origin main`,
     /// `git clone c0mpute://<owner>/<repo>`). Full guide: `c0mpute git --help`.
@@ -1054,6 +1085,48 @@ enum AppsCmd {
         gateway: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Change where an app may run (its host allowlist), and optionally how
+    /// many copies, without rebuilding or uploading anything.
+    ///
+    /// Reads the live record from the gateway, re-signs it with your key
+    /// (the owner's) with only the host list / replicas changed and a higher
+    /// seq, and publishes it. The primary restarts on the new version; new
+    /// hosts take a copy. Secrets do not change: holders keep theirs and hand
+    /// them to a new host, and this machine seals them too when it holds them.
+    ///
+    ///   c0mpute apps hosts api --add 12D3KooW...
+    ///   c0mpute apps hosts api --remove 12D3KooW...
+    ///   c0mpute apps hosts api --set 12D3KooWa...,12D3KooWb... --replicas 2
+    ///   c0mpute apps hosts api --any        # any apps node may hold it
+    #[command(verbatim_doc_comment)]
+    Hosts {
+        /// App name (deployed from here, or under your account key) or app id.
+        app: String,
+        /// Allow this peer to hold the app (repeatable, or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        add: Vec<String>,
+        /// Take this peer off the list (repeatable, or comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        remove: Vec<String>,
+        /// Replace the whole list (comma-separated); --remove/--add then apply.
+        #[arg(long, value_delimiter = ',')]
+        set: Option<Vec<String>>,
+        /// Clear the list: any apps node may hold the app (and get its secrets).
+        #[arg(long, conflicts_with_all = ["add", "remove", "set"])]
+        any: bool,
+        /// Copies the network keeps (2-5).
+        #[arg(long)]
+        replicas: Option<u8>,
+        #[arg(long, default_value = "http://127.0.0.1:7777")]
+        gateway: String,
+        /// Seconds to wait for a healthy primary on the new version.
+        #[arg(long, default_value_t = 300)]
+        wait_secs: u64,
+        /// Which key signs: `auto` (the app's owner here, else your account
+        /// key), `account`, or `machine`.
+        #[arg(long, value_enum, default_value_t = app_owner::KeyArg::Auto)]
+        key: app_owner::KeyArg,
     },
     /// One app's state on a gateway: holders, primary, epoch, last snapshot.
     Status {
@@ -2197,6 +2270,9 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Containers { cmd } => container_cli::run_containers(cmd, &config_path),
         Cmd::Train { args } => train::run(&args).await,
         Cmd::Gameserver { args } => gameserver::run(&args).await,
+        Cmd::Rent { args } => rent_cli::run(&args).await,
+        Cmd::Exec(args) => exec_cli::run(args).await,
+        Cmd::Dbml(args) => dbml_cli::run(args).await,
         Cmd::Git { args } => git_cli::run(&args).await,
         Cmd::Stream { cmd } => run_stream(cmd).await,
         Cmd::Ocr {
@@ -2341,6 +2417,10 @@ async fn run_doctor(fix: bool) -> Result<()> {
         println!("{:5} {} — {:?}", status_label(&r.status), r.name, r.status);
     }
     print_worker_census(fix);
+    if let Some(v) = worker_open_files(read_worker_pid().filter(|p| pid_alive(*p))) {
+        let label = if v["warn"].as_bool() == Some(true) { "WARN" } else { "OK" };
+        println!("{label:5} worker {}", open_files_line(&v));
+    }
 
     println!("{:5} c0mpute — Ok (this binary)", "OK");
     println!(
@@ -2627,6 +2707,31 @@ fn ensure_current_version_benchmark() {
 
 /// `c0mpute status --json`: everything the text report says, as one object.
 /// Reads only: no identity is generated, no network is touched.
+/// The running worker's open descriptors and soft limit (`/proc`, Linux; the
+/// count needs the worker's own user or root). The pid file first, else the
+/// process found by its command line.
+fn worker_open_files(pid: Option<i32>) -> Option<serde_json::Value> {
+    let pid = pid.or_else(|| node_status::find_worker(None).map(|(p, _)| p))?;
+    let (open, soft_limit) = c0mpute_core::fd_limit::process_fds(pid);
+    if open.is_none() && soft_limit.is_none() {
+        return None;
+    }
+    let warn = matches!((open, soft_limit), (Some(o), Some(l)) if c0mpute_core::fd_limit::over_warn_line(o, l));
+    Some(serde_json::json!({"pid": pid, "open": open, "soft_limit": soft_limit, "warn": warn}))
+}
+
+fn open_files_line(v: &serde_json::Value) -> String {
+    let n = |k: &str| v[k].as_u64().map(|x| x.to_string()).unwrap_or_else(|| "?".into());
+    let mut line = format!("open files: {} of {} (soft limit)", n("open"), n("soft_limit"));
+    if v["warn"].as_bool() == Some(true) {
+        line.push_str(&format!(
+            " - past {}%: a connection or file leak? restart the worker and report it",
+            c0mpute_core::fd_limit::WARN_PERCENT
+        ));
+    }
+    line
+}
+
 fn worker_status_json(config_path: &std::path::Path) -> Result<serde_json::Value> {
     let cfg = Config::load_or_default(config_path)?;
     let pid = read_worker_pid();
@@ -2652,6 +2757,8 @@ fn worker_status_json(config_path: &std::path::Path) -> Result<serde_json::Value
             "stale_pid": pid.is_some() && !running,
             "pid_file": pid_file,
             "log_file": log_file,
+            // Open descriptors against the soft limit: a leak shows here first.
+            "open_files": worker_open_files(pid.filter(|p| pid_alive(*p))),
         },
         "peer_id": worker_peer.map(|p| p.to_string()),
         // The key sites are signed with (`hosting ls --mine` matches on it).
@@ -2752,7 +2859,12 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
         WorkerCmd::Status { json: false } => {
             println!("version: c0mpute {}", env!("CARGO_PKG_VERSION"));
             match read_worker_pid() {
-                Some(pid) if pid_alive(pid) => println!("worker: running (pid {pid})"),
+                Some(pid) if pid_alive(pid) => {
+                    println!("worker: running (pid {pid})");
+                    if let Some(v) = worker_open_files(Some(pid)) {
+                        println!("{}", open_files_line(&v));
+                    }
+                }
                 Some(pid) => println!("worker: not running (stale pid {pid})"),
                 None => println!("worker: not running"),
             }
@@ -2817,6 +2929,14 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             attach: _,
             daemon: _,
         } => {
+            // Every peer connection and runtime probe is a file descriptor;
+            // a 1024 soft limit starved the Vast 3060 (2026-12-01).
+            if let Some((before, after)) = c0mpute_core::fd_limit::raise_nofile() {
+                if after != before {
+                    eprintln!("open-file limit: raised {before} -> {after}");
+                }
+            }
+            tokio::spawn(c0mpute_core::fd_limit::watch());
             let mut cfg = Config::load_or_default(config_path)?;
             if private {
                 cfg.private.enabled = true;
@@ -2915,7 +3035,29 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // Fleet commands from the operator's account (pause, resume,
             // update, restart), once this node is linked (`c0mpute node link`).
             fleet_agent::spawn();
+            // Rent-a-shell / rent-a-desktop host (opt-in `rent` role, DIP 0038).
+            if cfg.roles.contains(&Role::Rent) {
+                rent_agent::spawn(cfg.clone());
+            }
+            // Exec host (opt-in `exec` role, DIP 0040).
+            if cfg.roles.contains(&Role::Exec) {
+                exec_agent::spawn(cfg.clone());
+            }
+            // dbml calls (on by default, DIP 0046).
+            if cfg.roles.contains(&Role::Dbml) {
+                dbml_agent::spawn(cfg.clone());
+            }
+            let rent_host = cfg.roles.contains(&Role::Rent);
             let sup = Supervisor::boot(cfg).await?;
+            // Rented desktops are reached over the c0mpute network: accept
+            // VNC sessions for them on this host (DIP 0038).
+            if rent_host && let Err(e) = c0mpute_core::desktop::serve_sessions(sup.libp2p.clone()) {
+                eprintln!("rent: cannot accept desktop sessions: {e:#}");
+            }
+            // Browser sessions (DIP 0041): CDP over the c0mpute network.
+            if rent_host && let Err(e) = c0mpute_core::browse::serve_sessions(sup.libp2p.clone()) {
+                eprintln!("rent: cannot accept browser sessions: {e:#}");
+            }
             sup.run().await
         }
     }
@@ -3015,7 +3157,7 @@ fn run_private(cmd: Option<PrivateCmd>, config_path: &std::path::Path) -> Result
 }
 
 fn run_name(handle: Option<String>, clear: bool) -> Result<()> {
-    use c0mpute_core::capabilities::{node_name, node_name_path, sanitize_ref};
+    use c0mpute_core::capabilities::{expand_node_name, node_name, node_name_path, sanitize_node_name};
     let path = node_name_path().context("cannot find a home directory for ~/.c0mpute")?;
     let apply = "(apply: c0mpute worker stop && c0mpute worker start -d)";
     if clear {
@@ -3025,8 +3167,10 @@ fn run_name(handle: Option<String>, clear: bool) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
         }
     } else if let Some(raw) = handle {
-        let name = sanitize_ref(&raw).with_context(|| {
-            format!("{raw:?} is not a valid nickname: use a-z, 0-9, - or _, up to 32 characters")
+        let name = sanitize_node_name(&expand_node_name(&raw)).with_context(|| {
+            format!(
+                "{raw:?} is not a valid name: a handle (a-z, 0-9, - or _, up to 32) or a DNS-style name like inference.vienna.profullstack.com (up to 96)"
+            )
         })?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -3530,6 +3674,29 @@ mod worker_stop_tests {
             }
             other => panic!("parsed as {other:?}"),
         }
+    }
+
+    #[test]
+    fn apps_hosts_parses_lists_and_refuses_any_with_a_list() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).map(|c| c.command);
+        match parse(&[
+            "c0mpute", "apps", "hosts", "hits-demo", "--set", "a,b", "--add", "c", "--add", "d,e", "--remove", "b",
+            "--replicas", "2",
+        ])
+        .unwrap()
+        {
+            Some(Cmd::Apps { cmd: AppsCmd::Hosts { app, add, remove, set, any, replicas, .. } }) => {
+                assert_eq!(app, "hits-demo");
+                assert_eq!(set, Some(vec!["a".to_string(), "b".to_string()]));
+                assert_eq!(add, vec!["c", "d", "e"]);
+                assert_eq!(remove, vec!["b"]);
+                assert!(!any);
+                assert_eq!(replicas, Some(2));
+            }
+            other => panic!("parsed as {other:?}"),
+        }
+        assert!(parse(&["c0mpute", "apps", "hosts", "x", "--any"]).is_ok());
+        assert!(parse(&["c0mpute", "apps", "hosts", "x", "--any", "--add", "p"]).is_err());
     }
 
     #[test]
@@ -4995,6 +5162,39 @@ fn app_id_from(app: &str) -> String {
     c0mpute_core::apps::deploy::app_id_of(app, &app_owner::unlock)
 }
 
+/// Before/after of `apps hosts`.
+fn print_hosts_change(out: &c0mpute_core::apps::deploy::HostsOutcome) {
+    fn list(h: &[String]) -> String {
+        if h.is_empty() {
+            "any apps node".to_string()
+        } else {
+            h.join(", ")
+        }
+    }
+    let (b, a) = (&out.before, &out.after);
+    println!("{} ({})", a.name, a.app_id);
+    println!("  hosts before: {}", list(&b.hosts));
+    println!("  hosts after:  {}", list(&a.hosts));
+    if b.replicas != a.replicas {
+        println!("  replicas: {} -> {}", b.replicas, a.replicas);
+    }
+    if !out.changed {
+        println!("  nothing to change (seq {})", a.seq);
+        return;
+    }
+    println!("  seq {} -> {}", b.seq, a.seq);
+    if a.secrets_hash.is_some() {
+        println!(
+            "  secrets: {}",
+            if out.sealed_here {
+                "sealed to new hosts from this machine (and by current holders)"
+            } else {
+                "not on this machine; current holders hand them to new hosts"
+            }
+        );
+    }
+}
+
 async fn run_apps(cmd: AppsCmd) -> Result<()> {
     use c0mpute_core::apps::deploy;
     match cmd {
@@ -5118,6 +5318,32 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
                     if a["healthy"].as_bool() == Some(true) { "healthy" } else { "down" }
                 );
             }
+            Ok(())
+        }
+        AppsCmd::Hosts {
+            app,
+            add,
+            remove,
+            set,
+            any,
+            replicas,
+            gateway,
+            wait_secs,
+            key,
+        } => {
+            let out = deploy::hosts(
+                deploy::HostsOptions {
+                    app,
+                    edit: deploy::HostsEdit { set, add, remove, any },
+                    replicas,
+                    gateway,
+                    key: key.into(),
+                    wait: std::time::Duration::from_secs(wait_secs),
+                },
+                &app_owner::unlock,
+            )
+            .await?;
+            print_hosts_change(&out);
             Ok(())
         }
         AppsCmd::Status { app, gateway } => {
@@ -6328,6 +6554,7 @@ fn effective_worker_roles(
             Role::Render,
             Role::Inference,
             Role::Mailbox,
+            Role::Dbml,
         ] {
             if !cfg.roles.contains(&role) {
                 cfg.roles.push(role);
@@ -6442,6 +6669,9 @@ fn parse_role(s: &str) -> Option<Role> {
         "mailbox" | "dm" | "secure-chat" | "chat-mailbox" => Some(Role::Mailbox),
         "containers" | "container" | "build" | "builds" | "builder" => Some(Role::Containers),
         "crack" | "hashcat" | "hashcrack" => Some(Role::Crack),
+        "rent" | "rentals" | "rent-a-shell" | "rent-a-desktop" => Some(Role::Rent),
+        "exec" => Some(Role::Exec),
+        "dbml" | "schema" | "schemas" => Some(Role::Dbml),
         other => {
             eprintln!("warning: unknown role '{other}' ignored");
             None

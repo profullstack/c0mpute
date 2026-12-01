@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { excerpt, groundedMessages, groundQuestion, needsWeb, parsePage, searchPlan, searchQuery, type Grounding } from "./web-grounding";
+import { excerpt, groundedMessages, groundQuestion, needsWeb, parsePage, questionUrls, searchPlan, searchQuery, type Grounding } from "./web-grounding";
 import { chatRunOpener, SOURCES_OBJECT } from "./run-opener";
 import type { RunRequest } from "./runs";
 
@@ -90,6 +90,55 @@ describe("web grounding", () => {
   });
 });
 
+describe("pages the person links", () => {
+  const ASK = "is this page up to date? https://bbs.example.com/ if not fix it";
+  const publicDns = async () => [{ address: "93.184.216.34" }];
+
+  test("URLs in the question are found, cleaned and always read", () => {
+    expect(questionUrls(ASK)).toEqual(["https://bbs.example.com/"]);
+    expect(questionUrls("see (http://a.example.com/x#top), and https://b.example.com/y.")).toEqual(["https://a.example.com/x", "https://b.example.com/y"]);
+    expect(questionUrls("https://en.wikipedia.org/wiki/Foo_(bar)")).toEqual(["https://en.wikipedia.org/wiki/Foo_(bar)"]);
+    expect(questionUrls("no links here")).toEqual([]);
+    expect(needsWeb("summarize https://a.example.com/post")).toBe(true);
+    expect(needsWeb(ASK)).toBe(true);
+  });
+
+  test("a linked page is read whole (footer dates kept) as source 1, without a pointless search", async () => {
+    const seen: string[] = [];
+    const fake = (async (u: URL | string) => {
+      seen.push(String(u));
+      return new Response(`<html><head><title>HQ BBS</title></head><body><nav>Forums</nav><p>Welcome to the board.</p><footer>© 2024 Example. Last updated March 2024.</footer></body></html>`, {
+        headers: { "content-type": "text/html", "last-modified": "Tue, 05 Mar 2024 10:00:00 GMT" },
+      });
+    }) as unknown as typeof fetch;
+    const g = await groundQuestion(ASK, { fetch: fake, resolve: publicDns });
+    expect(seen).toEqual(["https://bbs.example.com/"]);
+    expect(g?.sources[0]).toMatchObject({ n: 1, url: "https://bbs.example.com/", title: "HQ BBS" });
+    expect(g?.context).toContain("the page the user linked");
+    expect(g?.context).toContain("Last updated March 2024");
+    expect(g?.context).toContain("last modified Tue, 05 Mar 2024");
+    expect(groundedMessages([], g!)[0]!.content).toContain("never say you cannot browse");
+  });
+
+  test("a linked page that cannot be read still grounds the answer, saying why", async () => {
+    const down = (async () => new Response("no", { status: 502 })) as unknown as typeof fetch;
+    const g = await groundQuestion(ASK, { fetch: down, resolve: publicDns });
+    expect(g?.context).toContain("could not: the site answered HTTP 502");
+    const priv = await groundQuestion("what is on https://intranet.example.com/ ?", { fetch: down, resolve: async () => [{ address: "10.0.0.5" }], namedOnly: true });
+    expect(priv?.context).toContain("not a public https address");
+  });
+
+  test("words around a link that name a topic still get searched", async () => {
+    const seen: string[] = [];
+    const fake = (async (u: URL | string) => {
+      seen.push(String(u));
+      return String(u).includes("/api/search") ? Response.json({ results: [] }) : new Response("<p>hi</p>", { headers: { "content-type": "text/html" } });
+    }) as unknown as typeof fetch;
+    await groundQuestion("compare https://a.example.com/ pricing with heroku dyno prices", { fetch: fake, resolve: publicDns });
+    expect(seen.some((u) => u.includes("/api/search"))).toBe(true);
+  });
+});
+
 describe("grounded run opener", () => {
   const sseAnswer = `data: {"choices":[{"delta":{"content":"About $5,500 [1]."}}]}\n\ndata: [DONE]\n\n`;
   const upstream = (async () => new Response(sseAnswer, { headers: { "content-type": "text/event-stream" } })) as never;
@@ -130,6 +179,23 @@ describe("grounded run opener", () => {
     expect(grounded).toBe(1);
     expect(out).not.toContain(SOURCES_OBJECT);
     expect(out).toContain("About $5,500");
+  });
+
+  test("Infernet's route headers reach a resumable turn as a `: route` comment", async () => {
+    const info = { v: 1, route: "c0mpute", worker: "12D3KooWDoacXZDg9aUaxVbAqxqgDjK5cGiTbjM1nir3YSxTG5NF" };
+    const routed = (async () =>
+      new Response(sseAnswer, { headers: { "content-type": "text/event-stream", "x-infernet-route-info": JSON.stringify(info) } })) as never;
+    const open = chatRunOpener(() => routed, { ground: async () => g });
+    for (const body of [{}, { web: true }]) {
+      const out = await read(await open(req(body), new AbortController().signal));
+      expect(out).toContain(`: route ${JSON.stringify(info)}\n\n`);
+      expect(out.indexOf(": route")).toBeLessThan(out.indexOf("About $5,500"));
+      expect(out.trim().endsWith("[DONE]")).toBe(true);
+    }
+    const plain = (async () =>
+      new Response(sseAnswer, { headers: { "content-type": "text/event-stream", "x-infernet-worker": "12D3KooWabc", "x-infernet-model": "qwen2.5:0.5b" } })) as never;
+    const out = await read(await chatRunOpener(() => plain)(req({}), new AbortController().signal));
+    expect(out.startsWith(`: route ${JSON.stringify({ model: "qwen2.5:0.5b", worker: "12D3KooWabc" })}\n\n`)).toBe(true);
   });
 
   test("a network that refuses the turn ends the stream with a readable error", async () => {

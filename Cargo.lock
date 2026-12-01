@@ -396,6 +396,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "form_urlencoded",
  "futures-util",
@@ -414,8 +415,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
+ "sha1",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -642,7 +645,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "c0mpute-api"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "c0mpute-proto",
@@ -657,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-bench"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "blake3",
@@ -668,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-cli"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -708,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-core"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -751,6 +754,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "toml",
  "tower",
  "tower-http",
@@ -767,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-doctor"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "serde",
@@ -779,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-envelope"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "blake3",
  "bs58",
@@ -792,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-gateway"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "axum",
@@ -814,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-market"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "c0mpute-envelope",
  "serde",
@@ -824,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-net"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -849,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-placement"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -870,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-proto"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "blake3",
  "hex",
@@ -882,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-sealed"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -904,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-secure-chat"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -927,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-seeding"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "bytes",
@@ -946,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-store"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "blake3",
@@ -965,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-transcode"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "c0mpute-proto",
@@ -978,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-update"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "hex",
@@ -993,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "c0mpute-verify"
-version = "0.3.125"
+version = "0.3.140"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5429,6 +5433,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5964,6 +5979,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6172,6 +6199,22 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "sha1",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "twox-hash"

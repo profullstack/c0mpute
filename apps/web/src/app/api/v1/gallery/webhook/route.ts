@@ -2,6 +2,7 @@ import { readWebhook, verifyWebhook } from "@profullstack/coinpay-onboard";
 import { env } from "@/lib/chat/server";
 import { gallery } from "@/lib/gallery/server";
 import { expertsService } from "@/lib/experts/server";
+import { doofboxService } from "@/lib/doofbox/server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -31,6 +32,9 @@ export async function POST(req: Request) {
     // One webhook URL for the c0mpute.com business: Experts subscriptions carry metadata.kind "experts_subscription".
     const x = await expertsService().onPaid(ev);
     if (x.handled) return j({ received: true, action: x.action });
+    // Doofbox orders carry metadata.kind "doofbox_order".
+    const d = await doofboxService().onPaid(ev);
+    if (d.handled) return j({ received: true, action: d.action, order: d.order ?? null });
     const r = await gallery().onPaid(ev);
     return j({ received: true, action: r.action, listing: r.listing?.id ?? null });
   } catch (e) {

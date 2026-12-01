@@ -55,7 +55,7 @@
 [module]
 id          = "gameserver"
 name        = "Game server — Minecraft / Factorio / Valheim"
-version     = "0.3.125"
+version     = "0.3.140"
 kind        = "workload"
 category    = "infrastructure"
 status      = "available"

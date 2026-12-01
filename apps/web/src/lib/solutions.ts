@@ -501,6 +501,243 @@ c0mpute apps destroy api --yes            # from anywhere`,
       { href: `${REPO}/docs/apps.md`, label: "apps docs" },
     ],
   },
+  {
+    slug: "desktop",
+    label: "c0mpute cloud desktop",
+    desc: "a Linux desktop for $5/day, VNC over the network",
+    summary:
+      "Rent a Linux desktop (Debian + Xfce, 2 vCPU, 4 GiB) for $5 a day from your c0mpute balance and use it from a phone or any browser with the c0mpute.com/desktop app. VNC travels over the c0mpute network: the desktop's port is never on the internet, and the desktop and its files are wiped when the rental ends.",
+    install: INSTALL,
+    example: `c0mpute rent desktop --days 1`,
+    result:
+      "You are charged only once the desktop is up. The CLI (and c0mpute.com/rent/desktop) gives you a c0mpute.com/desktop link: open it on any device and tap connect. Anyone with the link can use the desktop until it ends, so keep it private.",
+    useCases: [
+      {
+        title: "A full desktop on your phone",
+        text: "Open the link on your phone and add the desktop app to your home screen. The toolbar has a keyboard, ctrl, alt, esc, tab, right click and clipboard paste. Browser sessions go over TLS to a gateway, which relays the VNC bytes to the host over an encrypted libp2p stream.",
+        example: `c0mpute rent desktop --days 3
+# open the printed https://c0mpute.com/desktop#d=... link on the phone
+c0mpute rent show <id>        # print the link again later`,
+      },
+      {
+        title: "End-to-end VNC from your own machine",
+        text: "connect forwards a local port to the desktop over the c0mpute network with no gateway in the path. Point any VNC client at it with the password the rental shows.",
+        example: `c0mpute rent connect <id>
+# then open vnc://127.0.0.1:5901
+c0mpute rent extend <id> --days 2   # $5/day, charged now
+c0mpute rent stop <id>              # end early; files are wiped`,
+      },
+      {
+        title: "Let an agent rent one",
+        text: "The c0mpute MCP server rents, checks and stops desktops for an AI agent from your balance, after it tells you the price and you confirm.",
+        example: `# MCP at https://c0mpute.com/api/mcp
+rent_box { "kind": "desktop", "days": 1, "confirm_charge": true }
+rental_status { "id": "<id>" }   # the desktop link once it is running`,
+      },
+    ],
+    links: [
+      { href: "/rent/desktop", label: "rent a desktop" },
+      { href: "/desktop", label: "open the desktop app" },
+      { href: `${REPO}/dips/0038-rent-shell-desktop.md`, label: "DIP 0038" },
+    ],
+  },
+  {
+    slug: "exec",
+    label: "c0mpute exec",
+    desc: "run one command on the network, paid per run",
+    summary:
+      "Run one shell command on a c0mpute node and get its stdout, stderr and exit code back, paid per execution from your c0mpute balance: $0.001 a run plus $0.0001 a second, with a spend cap on every call. It is what moshscript's $(cmd) runs on, so a script can mix local code, AI and remote commands in one file.",
+    install: INSTALL,
+    example: `c0mpute exec -- uname -sm`,
+    result:
+      "The command runs in a fresh, locked-down container (no network unless asked, read-only root, 1 vCPU, 512 MiB) on one of our nodes; its output comes back once it is charged. If nothing ran (no host, the container failed to start), nothing is charged.",
+    useCases: [
+      {
+        title: "Command substitution on the network, from moshscript",
+        text: "In a .mosh file, $(cmd) runs cmd on the c0mpute network and returns its stdout, like a shell. Interpolate values with the $ tagged template: each one is shell-quoted, so a value can never become a command.",
+        example: `#!/usr/bin/env moshscript
+const arch = $(uname -m)
+const sum = $\`printf %s \${argv[0] ?? "hello"} | sha256sum\`
+console.log(arch, sum, $.last.cost_usd)`,
+      },
+      {
+        title: "From any language, over HTTP",
+        text: "POST the command with your API key. The call waits for the result (up to about 50 seconds, then poll the id). max_usd caps what this one command may cost; the timeout is cut to fit it.",
+        example: `curl -s https://c0mpute.com/api/v1/exec \\
+  -H "authorization: Bearer $C0MPUTE_KEY" \\
+  -d '{"cmd": "python3 -c \\"print(2**100)\\"", "image": "python", "max_usd": 0.01}'`,
+      },
+      {
+        title: "Fan out from a script",
+        text: "net.exec returns a promise, so a script can run many commands at once on the network and wait for all of them.",
+        example: `const runs = await Promise.all(["alpine", "debian"].map(
+  (image) => net.exec("cat /etc/os-release | head -1", { image })))
+for (const r of runs) console.log(r.stdout.trim(), r.code)`,
+      },
+    ],
+    links: [
+      { href: "/api/v1/exec/price", label: "price card (JSON)" },
+      { href: "https://moshscript.com", label: "moshscript" },
+      { href: `${REPO}/dips/0040-exec-on-the-network.md`, label: "DIP 0040" },
+    ],
+  },
+  {
+    slug: "marketer",
+    label: "c0mpute marketer",
+    desc: "an AI marketer for your product, billed at 2x cost",
+    summary:
+      "Rent an AI marketer that reads your product site, writes posts on the c0mpute network, publishes them to Bluesky and Mastodon on a daily or weekly schedule, leaves ready-to-post cards for X, LinkedIn, Reddit and Hacker News, and reports every run. You pay 2x what each run costs (the network's posted token price plus server time) from your c0mpute balance, under a spend cap you set.",
+    install: INSTALL,
+    example: `BLUESKY_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx c0mpute rent marketer start https://your-product.com --bluesky you.bsky.social --cap 5`,
+    result:
+      "The first run starts within a minute: it reads the site, writes a brief and a post per network, publishes what it can and leaves cards for the rest. `c0mpute rent marketer show <id>` prints the report with links, engagement on earlier posts and the run's cost and charge. A run that never reached the model costs nothing.",
+    useCases: [
+      {
+        title: "Daily posts on Bluesky and Mastodon",
+        text: "Give it an app password for Bluesky and an access token for Mastodon (never your main password). It writes a new angle every day from what your site says, and reports likes, reposts and replies on the posts from the last two weeks.",
+        example: `MASTODON_TOKEN=... BLUESKY_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx \\
+c0mpute rent marketer start https://your-product.com \\
+  --goals "indie developers; the free tier" \\
+  --bluesky you.bsky.social --mastodon https://mastodon.social --cap 5`,
+      },
+      {
+        title: "Hand-off cards for the networks that need you",
+        text: "X, LinkedIn, Reddit and Hacker News need your own sign-in, so the marketer writes the post and gives you a link that opens the composer with it filled in. Mark each one posted when you are done.",
+        example: `c0mpute rent marketer start https://your-product.com --handoff x,linkedin,hackernews --cadence weekly
+c0mpute rent marketer show <id>     # cards with their open links`,
+      },
+      {
+        title: "Let an agent run your launch",
+        text: "The c0mpute MCP server starts, checks and pauses marketers for an AI agent, after it tells you how billing works and you confirm.",
+        example: `# MCP at https://c0mpute.com/api/mcp
+rent_marketer { "urls": ["https://your-product.com"], "handoff": ["x"], "cap_usd": 5, "confirm_charge": true }
+marketer_status { "id": "<id>" }`,
+      },
+    ],
+    links: [
+      { href: "/rent/marketer", label: "rent a marketer" },
+      { href: `${REPO}/dips/0039-rent-marketer.md`, label: "DIP 0039" },
+    ],
+  },
+  {
+    slug: "builder",
+    label: "c0mpute builder",
+    desc: "an AI developer that builds and ships your web app, billed at 2x cost",
+    summary:
+      "Rent an AI developer that plans your web app as files, writes each one with models on the c0mpute network, syntax-checks and unit-tests it in a sandboxed container on our own exec hosts, fixes what fails, deploys the site to c0mpute hosting and hands you the source for your own c0mpute git repo. You pay 2x what each run costs (model tokens at the network's posted price, builder server time, container time and deploy, each a line in the report) from your c0mpute balance, under a spend cap you set.",
+    install: INSTALL,
+    example: `c0mpute rent builder start "A PWA that tracks dive logs: date, site, depth, notes; works offline" --cap 5`,
+    result:
+      "The build starts within a minute. `c0mpute rent builder show <id>` prints each step (plan, files written, checks, fixes, deploy), the live URL once the network has copies, and the run's cost lines and charge. A run that did nothing costs nothing, and it stops before any step that could pass your cap.",
+    useCases: [
+      {
+        title: "From an idea to a live PWA",
+        text: "Describe who it is for and what it does. Version 1 builds static web apps: HTML, CSS and plain JavaScript modules, optionally installable and offline, with unit tests on node:test, no npm dependencies and no server code.",
+        example: `c0mpute rent builder start "A tip calculator PWA: bill, tip percent, split between people, remembers the last percent" --name tipjar --cap 3
+c0mpute rent builder show <id>`,
+      },
+      {
+        title: "Ask for changes, one metered run each",
+        text: "Each change is its own run: the builder picks the files the request touches, rewrites them, checks again and redeploys to the same site.",
+        example: `c0mpute rent builder run <id> "add a dark mode toggle and a CSV export"
+c0mpute rent builder show <id>`,
+      },
+      {
+        title: "Keep the source in your own repo",
+        text: "The source is yours. Pull it and push it to a private c0mpute git repo signed by your own key; c0mpute.com never holds that key.",
+        example: `c0mpute rent builder pull <id> ./tipjar --push
+cd tipjar && npm test`,
+      },
+      {
+        title: "Start from a stack selection or an agent",
+        text: "profullstack.com/stack/build sends its selection here, and the c0mpute MCP server lets an AI agent start and watch a build after it tells you how billing works and you confirm.",
+        example: `# MCP at https://c0mpute.com/api/mcp
+rent_builder { "description": "A dive log PWA ...", "cap_usd": 5, "confirm_charge": true }
+builder_status { "id": "<id>" }`,
+      },
+    ],
+    links: [
+      { href: "/rent/builder", label: "rent a builder" },
+      { href: `${REPO}/dips/0042-rent-builder.md`, label: "DIP 0042" },
+    ],
+  },
+  {
+    slug: "browser",
+    label: "c0mpute remote browser",
+    desc: "a TronBrowser you watch, share and script, $0.005/minute",
+    summary:
+      "Distributed browsing: start TronBrowser (the tronbrowser.dev build, with its new-tab page, extensions and pit.world search) on a c0mpute node and watch and drive it live from a phone or any browser at c0mpute.com/browse, hand out a watch-only link, or drive it from code over the Chrome DevTools Protocol. $0.005 a minute from your c0mpute balance, billed in 5-minute blocks while it runs, up to the cap you set. Its DevTools port is never on the internet: you reach it over the c0mpute network.",
+    install: INSTALL,
+    example: `c0mpute rent browser --minutes 30`,
+    result:
+      "Once the browser is up you get a c0mpute.com/browse link that drives it (tabs, address bar, back and forward, touch and keyboard) and a watch-only link to share. A watch-only link cannot click, type or navigate: the node itself refuses everything but the screencast. Nothing is charged if it never starts.",
+    useCases: [
+      {
+        title: "Drive it from Puppeteer or Playwright",
+        text: "cdp serves the remote browser as a local Chrome DevTools endpoint, end to end over the c0mpute network with no gateway in the path. Any CDP client connects to it as if Chromium ran on your machine.",
+        example: `c0mpute rent cdp <id>        # http://127.0.0.1:9222
+# puppeteer.connect({ browserURL: "http://127.0.0.1:9222" })
+# chromium.connectOverCDP("http://127.0.0.1:9222")`,
+      },
+      {
+        title: "Let an AI agent browse, and watch it work",
+        text: "The c0mpute MCP server starts a browser from your balance after the agent tells you the price, then navigates, clicks, types, reads and screenshots it. Open the live link on your phone to watch the agent, or take over.",
+        example: `# MCP at https://c0mpute.com/api/mcp
+start_browser { "minutes": 30, "confirm_charge": true }
+browser_navigate { "id": "<id>", "url": "https://example.com" }
+browser_screenshot { "id": "<id>" }`,
+      },
+      {
+        title: "Share a live view",
+        text: "Send the watch-only link to a teammate or a customer: they see the session as it happens on any device, and cannot touch it. Stop the session and every link ends with it.",
+        example: `c0mpute rent show <id>       # drive link + watch-only link
+c0mpute rent stop <id>       # pay only for the blocks used`,
+      },
+    ],
+    links: [
+      { href: "/rent/browser", label: "start a remote browser" },
+      { href: "/browse", label: "open the viewer" },
+      { href: `${REPO}/dips/0041-distributed-browsing.md`, label: "DIP 0041" },
+    ],
+  },
+  {
+    slug: "mac",
+    label: "c0mpute mac",
+    desc: "a macOS VM for builds and testing, 2x our cost per day",
+    summary:
+      "Rent a macOS VM on a dedicated Apple silicon Mac by the day for software development, building and testing, and use it from a phone or any browser with the c0mpute.com/desktop app. macOS Screen Sharing travels over the c0mpute network: the VM's port is never on the internet, one renter has the Mac at a time, and the VM is wiped when the rental ends. Priced at 2x what the Mac costs us, from your c0mpute balance.",
+    install: INSTALL,
+    example: `c0mpute rent mac --days 1 --accept-apple-sla`,
+    result:
+      "When a Mac is free you are charged once its VM is up and get a c0mpute.com/desktop link: open it, sign in to macOS as c0 with the password the rental shows. When no Mac is free, c0mpute.com/rent/mac says so and takes your email instead of your money.",
+    useCases: [
+      {
+        title: "Build and sign an iOS or macOS app without a Mac",
+        text: "Open the VM in a browser, install Xcode from the App Store or xcodes, and build, sign and test as on your own Mac. Rentals are whole days because Apple's license sets a 24-hour minimum for a leased Mac.",
+        example: `c0mpute rent mac --days 2 --accept-apple-sla
+# open the printed https://c0mpute.com/desktop#d=... link, sign in as c0
+c0mpute rent extend <id> --days 1   # charged now, at the price you rented at`,
+      },
+      {
+        title: "Screen Sharing from your own Mac, end to end",
+        text: "connect forwards a local port to the VM over the c0mpute network with no gateway in the path. Point macOS Screen Sharing or any VNC client at it and sign in as c0.",
+        example: `c0mpute rent connect <id>
+# then open vnc://127.0.0.1:5901 (user c0, the rental's password)`,
+      },
+      {
+        title: "Check before you buy",
+        text: "Macs are scarce: one renter per Mac. Ask whether one is free and what it costs today; an agent can rent one with the MCP server after you agree to the price and to Apple's license.",
+        example: `curl -s https://c0mpute.com/api/v1/rentals/mac
+# MCP at https://c0mpute.com/api/mcp
+rent_box { "kind": "mac", "days": 1, "accept_apple_sla": true, "confirm_charge": true }`,
+      },
+    ],
+    links: [
+      { href: "/rent/mac", label: "rent a Mac" },
+      { href: "/desktop", label: "open the desktop app" },
+      { href: `${REPO}/dips/0044-rent-mac.md`, label: "DIP 0044" },
+    ],
+  },
 ];
 
 export const solutionBySlug = (slug: string) => SOLUTIONS.find((s) => s.slug === slug);

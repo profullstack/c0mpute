@@ -35,7 +35,7 @@ const usd = (n: number) => `$${n.toFixed(4)}`;
 const gb = (b: number | null | undefined) => (b ? `${Math.round(b / 1e9)}G` : "–");
 const ago = (s: number | null) => (s == null ? "–" : s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`);
 const btn = "border border-[var(--color-rule)] px-2.5 py-1 hover:text-[var(--color-accent)] hover:border-[var(--color-accent)] disabled:opacity-40";
-const NODE_SIDE = ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage"];
+const NODE_SIDE = ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "name"];
 const TOGGLES: { action: string; label: string; restarts?: boolean }[] = [
   { action: "house-models", label: "house models" },
   { action: "uncensored", label: "uncensored" },

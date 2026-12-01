@@ -1138,8 +1138,13 @@ async fn run_checked_job(
 /// with the GPU-sized defaults (81 frames, 30 steps, 1280x704) was refused by
 /// every CPU node's offer filter, so it never got a bid. Clip it to what they
 /// take, keeping the orientation, as songs are clipped to their model.
-fn clip_for_cpu_video(job: &mut crate::video::VideoJobInline, workload: &str) {
-    if workload != crate::video::WORKLOAD_TXT2VID || job.model != crate::video_cpu::MODEL_ID {
+///
+/// Not when the buyer named `frames` itself: a GPU node with 8 GiB+ serves the
+/// same model at full size (Infernet's /video shots are 81 frames of 832x480 on
+/// the Vast 3060), and clipping those gave 2 s shots (2026-11-30). CPU nodes'
+/// offer filter still refuses what they cannot take, so only a GPU bids.
+fn clip_for_cpu_video(job: &mut crate::video::VideoJobInline, workload: &str, explicit_size: bool) {
+    if explicit_size || workload != crate::video::WORKLOAD_TXT2VID || job.model != crate::video_cpu::MODEL_ID {
         return;
     }
     job.frames = job.frames.min(crate::video_cpu::MAX_FRAMES);
@@ -1414,6 +1419,7 @@ async fn generate_video(
     authenticate(&state, &headers)?;
     // A buyer who names only the model gets that model's own defaults (the
     // small Wan 2.1 model is 33 frames of 480x272, not 81 of 1280x704).
+    let explicit_size = raw.get("frames").is_some_and(|v| !v.is_null());
     crate::video::apply_model_defaults(&mut raw);
     let input: VideoRequest = serde_json::from_value(raw)
         .map_err(|error| ApiError(StatusCode::BAD_REQUEST, format!("invalid video request: {error}")))?;
@@ -1460,7 +1466,7 @@ async fn generate_video(
         }
         None => crate::video::WORKLOAD_TXT2VID,
     };
-    clip_for_cpu_video(&mut job, workload);
+    clip_for_cpu_video(&mut job, workload, explicit_size);
     job.validate(workload)
         .map_err(|message| ApiError(StatusCode::BAD_REQUEST, message))?;
     let spec = serde_json::to_value(&job).map_err(|error| gateway_failure(error.into()))?;
@@ -2457,13 +2463,13 @@ mod tests {
             "prompt": "a cat",
         }))
         .unwrap();
-        clip_for_cpu_video(&mut job, crate::video::WORKLOAD_TXT2VID);
+        clip_for_cpu_video(&mut job, crate::video::WORKLOAD_TXT2VID, false);
         crate::video_cpu::fits(&job, crate::video::WORKLOAD_TXT2VID).unwrap();
         assert_eq!((job.width, job.height), (480, 272));
         // Portrait stays portrait; other models are left alone.
         let mut tall = job.clone();
         (tall.width, tall.height) = (704, 1280);
-        clip_for_cpu_video(&mut tall, crate::video::WORKLOAD_TXT2VID);
+        clip_for_cpu_video(&mut tall, crate::video::WORKLOAD_TXT2VID, false);
         assert_eq!((tall.width, tall.height), (272, 480));
         let mut big: crate::video::VideoJobInline = serde_json::from_value(serde_json::json!({
             "model": "wan2.1-t2v-14b",
@@ -2471,8 +2477,17 @@ mod tests {
         }))
         .unwrap();
         let before = (big.frames, big.steps, big.width);
-        clip_for_cpu_video(&mut big, crate::video::WORKLOAD_TXT2VID);
+        clip_for_cpu_video(&mut big, crate::video::WORKLOAD_TXT2VID, false);
         assert_eq!((big.frames, big.steps, big.width), before);
+        // A buyer who sized the shot (a GPU node runs it) keeps that size.
+        let mut sized: crate::video::VideoJobInline = serde_json::from_value(serde_json::json!({
+            "model": crate::video_cpu::MODEL_ID,
+            "prompt": "a cat",
+            "frames": 81, "fps": 16, "width": 832, "height": 480, "steps": 25,
+        }))
+        .unwrap();
+        clip_for_cpu_video(&mut sized, crate::video::WORKLOAD_TXT2VID, true);
+        assert_eq!((sized.frames, sized.width, sized.height, sized.steps), (81, 832, 480, 25));
     }
 
     #[test]

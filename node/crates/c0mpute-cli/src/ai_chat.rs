@@ -99,6 +99,11 @@ struct Args {
     /// machine's, else the account's).
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "ID")]
     resume: Option<String>,
+    /// Do not read the web for this chat. By default, like the web chat, a
+    /// question about the world is searched on pit.world and a link you paste
+    /// is read, and the answer cites those pages.
+    #[arg(long)]
+    no_web: bool,
     /// The prompt. Omit for an interactive session, or pipe it on stdin.
     prompt: Vec<String>,
 }
@@ -286,6 +291,22 @@ fn describe_call(e: &Value) -> String {
     let args = e.get("arguments").map(|a| a.to_string()).unwrap_or_default();
     let args = if args.len() > 200 { format!("{}…", &args[..args.char_indices().nth(200).map(|(i, _)| i).unwrap_or(args.len())]) } else { args };
     format!("{} · {} {}", e["plugin"].as_str().unwrap_or("?"), e["tool"].as_str().unwrap_or("?"), if args == "{}" { String::new() } else { args })
+}
+
+/// "[1] Title · https://..." for each web source of a grounded turn.
+fn source_lines(sources: &Value) -> Vec<String> {
+    sources
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    let url = s["url"].as_str()?;
+                    let title: String = s["title"].as_str().unwrap_or("").chars().take(80).collect();
+                    Some(format!("[{}] {} · {url}", s["n"].as_u64().unwrap_or(0), title.replace('\n', " ")))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Print a chat plugin step to stderr (the answer itself goes to stdout).
@@ -542,6 +563,17 @@ async fn read_stream(res: &mut reqwest::Response, answer: &mut String, waiting: 
                 show_plugin_event(&v["event"], waiting);
                 continue;
             }
+            // The pages a grounded answer cites as [n] (the web chat shows them as cards).
+            if v["object"].as_str() == Some("c0mpute.sources") {
+                if status_shown {
+                    eprint!("\r\x1b[2K");
+                    status_shown = false;
+                }
+                for line in source_lines(&v["sources"]) {
+                    eprintln!("\x1b[2m{line}\x1b[0m");
+                }
+                continue;
+            }
             if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
                 if !t.is_empty() {
                     dbg.on_token();
@@ -617,6 +649,11 @@ async fn complete(url: &str, key: &str, a: &Args, messages: &[Value], json_out: 
     if !json_out && track.is_some() {
         body["resumable"] = json!(true);
     }
+    // Web grounding (search + reading pasted links), as the web chat asks for.
+    // Streamed turns only: a grounded answer always comes back as SSE.
+    if !json_out && !a.no_web {
+        body["web"] = json!(true);
+    }
     if !approvals.is_empty() {
         body["approvals"] = json!(approvals);
     }
@@ -650,6 +687,18 @@ async fn complete(url: &str, key: &str, a: &Args, messages: &[Value], json_out: 
     let status = res.status();
     if crate::debug::enabled() {
         debug_response(&res, &dbg);
+        // The route header is served_by until a `: route` line in the body
+        // (or the JSON's x_infernet_route) says otherwise: a stream that
+        // carries no route line still names its node.
+        if let Some(info) = res
+            .headers()
+            .get("x-infernet-route-info")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(Value::is_object)
+        {
+            dbg.route = Some(info);
+        }
     }
     if !status.is_success() {
         let text = res.text().await.unwrap_or_default();
@@ -1131,6 +1180,7 @@ fn clone_args(a: &Args) -> Args {
         timeout_s: a.timeout_s,
         url: a.url.clone(),
         resume: None,
+        no_web: a.no_web,
         prompt: vec![],
     }
 }
@@ -1517,6 +1567,8 @@ mod tests {
         assert_eq!(run_event_id(&json!({"object": "c0mpute.run", "id": "r_abc"})), Some("r_abc"));
         assert_eq!(run_event_id(&json!({"object": "c0mpute.run", "id": ""})), None);
         assert_eq!(run_event_id(&json!({"object": "c0mpute.plugin_event", "id": "x"})), None);
+        let s = json!([{"n": 1, "title": "HQ BBS", "url": "https://bbs.example.com/"}, {"n": 2, "title": "no url"}]);
+        assert_eq!(source_lines(&s), vec!["[1] HQ BBS · https://bbs.example.com/".to_string()]);
         assert_eq!(run_event_id(&json!({"choices": [{"delta": {"content": "c0mpute.run"}}]})), None);
     }
 

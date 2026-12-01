@@ -836,7 +836,7 @@ fn build_nodes(ads: &[(String, c0mpute_net::topics::CapabilityAd)], now: u64) ->
                 .hardware
                 .get("name")
                 .and_then(|v| v.as_str())
-                .and_then(crate::capabilities::sanitize_ref),
+                .and_then(crate::capabilities::sanitize_node_name),
             contact: ad
                 .hardware
                 .get("contact")
@@ -879,7 +879,7 @@ fn build_nodes(ads: &[(String, c0mpute_net::topics::CapabilityAd)], now: u64) ->
     let mut by_name: BTreeMap<String, u64> = BTreeMap::new();
     for n in &nodes {
         if let Some(name) = &n.name {
-            *by_name.entry(name.clone()).or_insert(0) += 1;
+            *by_name.entry(crate::capabilities::node_group(name)).or_insert(0) += 1;
         }
     }
     let mut operators: Vec<OperatorRow> = by_name

@@ -154,7 +154,7 @@ fn heartbeat_path() -> PathBuf {
 /// The name CrowdGPT should credit: `c0mpute-<node nickname>`.
 pub fn worker_name() -> String {
     match crate::capabilities::node_name() {
-        Some(n) => format!("c0mpute-{n}"),
+        Some(n) => format!("c0mpute-{}", n.replace('.', "-")),
         None => "c0mpute-node".to_string(),
     }
 }

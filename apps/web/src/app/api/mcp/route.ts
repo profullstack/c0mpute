@@ -5,6 +5,12 @@ import { gallery } from "@/lib/gallery/server";
 import { experts } from "@/lib/experts/catalog";
 import { expertPriceUsd, expertsConfig } from "@/lib/experts/config";
 import { expertAnswer, expertsService } from "@/lib/experts/server";
+import { rentalsService } from "@/lib/rentals/server";
+import { marketerService } from "@/lib/marketer/server";
+import { builderService } from "@/lib/builder/server";
+import { doofboxService } from "@/lib/doofbox/server";
+import { dbadminService } from "@/lib/dbadmin/server";
+import { dbmlService, staticAnswer } from "@/lib/dbml/server";
 import { accountStore, fleetFor, fleetService } from "@/lib/accounts/server";
 import { isFleetAction, runAction, selectNodes } from "@/lib/accounts/fleet";
 import { alertsView, saveAlerts, testAlert } from "@/lib/accounts/alerts-api";
@@ -55,7 +61,7 @@ export async function POST(req: Request) {
     hasEnabled: (userId: string) => hasEnabledPlugins(userId),
     run: runPluginChat,
   };
-  const out = (await Promise.all(batch.map((m) => handleRpc(m, { user, upstream, push: pushStore(), plugins, signal: req.signal, convos: convoStore(), jobs: { record: (u, k, j) => recordJob(u, k, j), owns: ownsJob }, gallery: gallery(), experts: { list: () => experts(), price: (m) => expertPriceUsd(m.pricing.monthly_usd, expertsConfig()), ask: expertAnswer, status: (u) => expertsService().status(u), startTrial: (u) => expertsService().startTrial(u) }, fleet: fleetDeps(user), live: { store: liveStore(), site: siteUrl() } })))).filter(Boolean);
+  const out = (await Promise.all(batch.map((m) => handleRpc(m, { user, upstream, push: pushStore(), plugins, signal: req.signal, convos: convoStore(), jobs: { record: (u, k, j) => recordJob(u, k, j), owns: ownsJob }, gallery: gallery(), experts: { list: () => experts(), price: (m) => expertPriceUsd(m.pricing.monthly_usd, expertsConfig()), ask: expertAnswer, status: (u) => expertsService().status(u), startTrial: (u) => expertsService().startTrial(u) }, fleet: fleetDeps(user), live: { store: liveStore(), site: siteUrl() }, rentals: rentalsService(), marketers: marketerService(), builders: builderService(), doofbox: doofboxService(), dbadmins: dbadminService(), dbml: { service: dbmlService(), rules: () => staticAnswer("rules"), syntax: () => String(staticAnswer("syntax")) } })))).filter(Boolean);
   if (out.length === 0) return new Response(null, { status: 202 });
   return json(Array.isArray(body) ? out : out[0]);
 }
@@ -67,7 +73,7 @@ function fleetDeps(user: { coinpay_sub: string | null; did: string | null; name:
     fleet: (userId: string) => fleetFor(userId),
     account: async () => ({ coinpay: !!user.coinpay_sub, did: user.did, name: user.name, sign_in: null }),
     action: async (userId: string, body: { action: string; nodes?: unknown; tag?: unknown; all?: unknown; args?: Record<string, unknown> }) => {
-      if (!isFleetAction(body.action)) return { error: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, rename, tag, untag, set-tags, cost or unlink" };
+      if (!isFleetAction(body.action)) return { error: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, name, rename, tag, untag, set-tags, cost or unlink" };
       const f = await fleetFor(userId);
       const targets = selectNodes(f.nodes, body);
       if (typeof targets === "string") return { error: targets };

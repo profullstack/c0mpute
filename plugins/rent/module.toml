@@ -1,0 +1,50 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# Rent-a-shell / rent-a-desktop (DIP 0038). Built in: node side in
+# node/crates/c0mpute-core/src/rent.rs, host loop c0mpute-cli/src/rent_agent.rs,
+# buyer CLI c0mpute-cli/src/rent_cli.rs; c0mpute.com side in
+# apps/web/src/lib/rentals/.
+#
+# Not an auction: c0mpute.com sells the boxes at a flat $5/day from the
+# buyer's balance (CoinPay sub) and hands them to hosts it lists in
+# C0MPUTE_RENT_HOSTS over the signed node poll (POST /api/v1/nodes/rentals).
+#
+# Containers: pinned linuxserver images (openssh-server, webtop:ubuntu-xfce)
+# on the c0mpute-apps bridge behind the apps egress guard (root, or the root
+# c0mpute-apps-guard service's attestation), which also drops outbound mail; --cap-drop ALL with 8 caps back for s6 and sshd,
+# no-new-privileges, memory/CPU/pids limits, no host mounts. The CMD waits on
+# a root-owned expiry file, so a box ends itself at expiry.
+
+[module]
+id          = "rent"
+name        = "Rent-a-shell / rent-a-desktop"
+version     = "0.3.140"
+kind        = "workload"
+category    = "infrastructure"
+status      = "available"
+builtin     = true
+description = "Host the Linux shells (SSH with the renter's key) and browser desktops (Ubuntu XFCE over KasmVNC) c0mpute.com sells for $5/day: locked-down containers behind the egress guard, ended at expiry even if the node is offline."
+author      = "Profullstack"
+license     = "MIT"
+keywords    = ["rent", "shell", "ssh", "desktop", "vnc", "kasmvnc", "vps-replacement"]
+
+[module.requirements]
+c0mpute      = ">=0.3.130"
+os           = ["linux"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["container-runtime", "network:public-ip", "network:ingress"]
+hardware     = "opt-in worker role (`--roles ...,rent`): docker, the apps egress guard (root worker or the root c0mpute-apps-guard service), a public IP with [rent] port_min..port_max open (TCP); listed in c0mpute.com's C0MPUTE_RENT_HOSTS"
+
+[module.dispatch]
+mode = "container"
+
+[module.surfaces]
+cli = "c0mpute rent"
+web = "https://c0mpute.com/rent"
+api = "/api/v1/rentals"
+
+[module.config.defaults]
+port_min    = 28000
+port_max    = 28199
+max_rentals = 4
+kinds       = ["shell", "desktop"]

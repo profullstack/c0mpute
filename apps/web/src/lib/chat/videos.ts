@@ -136,7 +136,7 @@ export function videoRequestBody(cmd: VideoCommand, adultMode: boolean): { promp
   return body;
 }
 
-export type VideoProgress = { stage?: string | null; detail?: string | null; queue_position?: number | null; eta_s?: number | null; worker?: string | null };
+export type VideoProgress = { stage?: string | null; detail?: string | null; queue_position?: number | null; eta_s?: number | null; worker?: string | null; note?: string | null };
 
 const mins = (s: number) => (s < 90 ? `${Math.max(1, Math.round(s))}s` : `${Math.round(s / 60)} min`);
 
@@ -152,6 +152,8 @@ export function describeVideoProgress(p: VideoProgress): string {
   if (p.detail && p.detail.trim() && p.detail.trim() !== stage) parts.push(p.detail.trim());
   if (p.worker) parts.push(`worker ${p.worker}`);
   if (typeof p.eta_s === "number" && p.eta_s > 0) parts.push(`about ${mins(p.eta_s)} left`);
+  // The network moved the clip to another model (no GPU online for the one asked for): say so up front.
+  if (p.note && p.note.trim()) parts.unshift(p.note.trim());
   return parts.join(" · ");
 }
 

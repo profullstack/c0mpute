@@ -1,0 +1,196 @@
+// MCP tools for rentals (DIP 0038): rent_box, list_rentals, rental_status,
+// extend_rental, stop_rental; and remote browsers (DIP 0041): start_browser,
+// browser_navigate, browser_screenshot, browser_click, browser_type,
+// browser_text. Thin over the same service as /api/v1/rentals. Anything that
+// spends needs confirm_charge: true, so an agent says the price to its person
+// before it buys.
+
+import { BROWSE_GATEWAY } from "./browser";
+import { navigableUrl, withPage, type Page } from "./cdp";
+import { BROWSER_BLOCK_MINUTES, BROWSER_MAX_MINUTES, BROWSER_PRICE_USD_PER_MINUTE, PRICE_USD_PER_DAY, RentalError, type Buyer, type RentalsService } from "./service";
+
+const BROWSER_PRICE = `$${BROWSER_PRICE_USD_PER_MINUTE}/minute (billed in ${BROWSER_BLOCK_MINUTES}-minute blocks while it runs)`;
+const idArg = { id: { type: "string", description: "the browser session's rental id (rent_...)" } };
+
+export const RENTAL_TOOLS = [
+  {
+    name: "rent_box",
+    description: `Rent a box on c0mpute by the day, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB) or "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB), $${PRICE_USD_PER_DAY}/day; or "mac" (a macOS VM on a dedicated Apple silicon Mac, opened the same way, sign in as c0), 2x our cost per day (see c0mpute.com/rent/mac for today's price; 409 no_mac_available when none is free). A Mac is for software development, building and testing only, and the person must agree to Apple's macOS license: pass accept_apple_sla: true only after they do. 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["shell", "desktop", "mac"] },
+        days: { type: "integer", minimum: 1, maximum: 30 },
+        ssh_key: { type: "string", description: "shell only: one OpenSSH public key line (ssh-ed25519 AAAA...)" },
+        accept_apple_sla: { type: "boolean", description: "mac only: true once the person agreed to Apple's macOS Software License Agreement and will use the Mac only for development, building and testing" },
+        confirm_charge: { type: "boolean", description: `true: the person agreed to $${PRICE_USD_PER_DAY}/day` },
+      },
+      required: ["kind", "confirm_charge"],
+    },
+    annotations: { title: "Rent a shell or desktop", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: "list_rentals",
+    description: "This account's rented shells, desktops and browser sessions: id, kind, status, connection, expiry.",
+    inputSchema: { type: "object", properties: {} },
+    annotations: { title: "List rentals", readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "rental_status",
+    description: "One rental: status and, once running, how to connect (ssh command, or desktop URL with user and password).",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    annotations: { title: "Rental status", readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "extend_rental",
+    description: `Add days to a running rental ($${PRICE_USD_PER_DAY}/day, charged now). Pass confirm_charge: true.`,
+    inputSchema: { type: "object", properties: { id: { type: "string" }, days: { type: "integer", minimum: 1, maximum: 30 }, confirm_charge: { type: "boolean" } }, required: ["id", "days", "confirm_charge"] },
+    annotations: { title: "Extend a rental", readOnlyHint: false, openWorldHint: false },
+  },
+  {
+    name: "stop_rental",
+    description: "End a rental now. The box and everything on it is deleted; days left are not refunded.",
+    inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    annotations: { title: "Stop a rental", readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: "start_browser",
+    description: `Start a remote TronBrowser (the tronbrowser.dev build, Chromium engine) on a c0mpute node, paid from this account's c0mpute balance: ${BROWSER_PRICE}, nothing if it never starts. minutes (5-${BROWSER_MAX_MINUTES}, default 30) is the spend cap. Tell the person the price and pass confirm_charge: true. Poll rental_status until "running": it returns a live-view link the person can open on any device (browser.link to drive, browser.view_link to share watch-only). Then drive it with browser_navigate, browser_screenshot, browser_click, browser_type, browser_text; stop_rental ends it.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        minutes: { type: "integer", minimum: 5, maximum: BROWSER_MAX_MINUTES, description: "most minutes it may run (your spend cap)" },
+        confirm_charge: { type: "boolean", description: `true: the person agreed to ${BROWSER_PRICE}` },
+      },
+      required: ["confirm_charge"],
+    },
+    annotations: { title: "Start a remote browser", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: "browser_navigate",
+    description: "Open a URL in a running remote browser's current tab and wait for it to load (up to 20 s). Returns the final URL and title.",
+    inputSchema: { type: "object", properties: { ...idArg, url: { type: "string" } }, required: ["id", "url"] },
+    annotations: { title: "Navigate the remote browser", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: "browser_screenshot",
+    description: "A JPEG screenshot of the remote browser's current tab (the visible viewport).",
+    inputSchema: { type: "object", properties: idArg, required: ["id"] },
+    annotations: { title: "Screenshot the remote browser", readOnlyHint: true, openWorldHint: true },
+  },
+  {
+    name: "browser_click",
+    description: "Click at viewport pixel x,y in the remote browser (take a screenshot first to find the spot).",
+    inputSchema: { type: "object", properties: { ...idArg, x: { type: "number" }, y: { type: "number" } }, required: ["id", "x", "y"] },
+    annotations: { title: "Click in the remote browser", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: "browser_type",
+    description: "Type text into whatever has focus in the remote browser (click a field first). submit: true presses Enter after.",
+    inputSchema: { type: "object", properties: { ...idArg, text: { type: "string" }, submit: { type: "boolean" } }, required: ["id", "text"] },
+    annotations: { title: "Type in the remote browser", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: "browser_text",
+    description: "The current tab's URL, title and visible text (up to 20,000 characters).",
+    inputSchema: { type: "object", properties: idArg, required: ["id"] },
+    annotations: { title: "Read the remote browser's page", readOnlyHint: true, openWorldHint: true },
+  },
+];
+export const RENTAL_TOOL_NAMES = new Set(RENTAL_TOOLS.map((t) => t.name));
+
+export type RentalToolResult = { text: string; isError?: boolean; image?: { data: string; mimeType: string } };
+
+/** Run `fn` against a running browser session this person owns. */
+async function drive<T>(svc: RentalsService, user: Buyer, id: unknown, fn: (p: Page) => Promise<T>, gateway: string): Promise<T> {
+  const r = await svc.get(user, String(id ?? ""));
+  const b = (r as { browser?: { host: string; token: string } }).browser;
+  if (r.kind !== "browser") throw new RentalError(400, "not_a_browser", `${r.id} is a ${r.kind}, not a browser session`);
+  if (!b) throw new RentalError(409, "not_running", `${r.id} is ${r.status}; wait until it is running`);
+  return withPage({ gateway, host: b.host, id: r.id, token: b.token }, fn);
+}
+
+const pageInfo = async (p: Page) => {
+  const v = (await p.send("Runtime.evaluate", { expression: "JSON.stringify({url: location.href, title: document.title})", returnByValue: true })) as { result?: { value?: string } };
+  return JSON.parse(v.result?.value ?? "{}") as { url?: string; title?: string };
+};
+
+export async function rentalTool(name: string, args: Record<string, unknown>, user: Buyer, svc: RentalsService, gateway = BROWSE_GATEWAY): Promise<RentalToolResult> {
+  const out = (v: unknown) => ({ text: JSON.stringify(v, null, 2) });
+  try {
+    switch (name) {
+      case "rent_box":
+        if (args.confirm_charge !== true) {
+          const price = args.kind === "mac" ? (await svc.macStatus()).price_usd_per_day : PRICE_USD_PER_DAY;
+          return { text: `Not rented: tell the person it costs $${price}/day from their c0mpute balance, then call again with confirm_charge: true.`, isError: true };
+        }
+        return out(await svc.create(user, { kind: args.kind, days: args.days ?? 1, ssh_key: args.ssh_key, accept_apple_sla: args.accept_apple_sla }));
+      case "list_rentals":
+        return out(await svc.list(user));
+      case "rental_status":
+        return out(await svc.get(user, String(args.id ?? "")));
+      case "extend_rental":
+        if (args.confirm_charge !== true) return { text: `Not extended: it costs ${(await svc.get(user, String(args.id ?? "")).catch(() => null))?.price_usd_per_day ?? PRICE_USD_PER_DAY} USD/day; call again with confirm_charge: true.`, isError: true };
+        return out(await svc.extend(user, String(args.id ?? ""), { days: args.days }));
+      case "stop_rental":
+        return out(await svc.stop(user, String(args.id ?? "")));
+      case "start_browser":
+        if (args.confirm_charge !== true) return { text: `Not started: tell the person it costs ${BROWSER_PRICE} from their c0mpute balance, up to the minutes cap, then call again with confirm_charge: true.`, isError: true };
+        return out(await svc.create(user, { kind: "browser", minutes: args.minutes }));
+      case "browser_navigate": {
+        const url = navigableUrl(args.url);
+        if (!url) return { text: "url: an http or https address", isError: true };
+        return out(
+          await drive(svc, user, args.id, async (p) => {
+            await p.send("Page.enable");
+            const loaded = p.waitFor("Page.loadEventFired", 20_000);
+            const nav = (await p.send("Page.navigate", { url })) as { errorText?: string };
+            if (nav.errorText) throw new Error(`could not open ${url}: ${nav.errorText}`);
+            const done = await loaded;
+            return { ...(await pageInfo(p)), loaded: done };
+          }, gateway),
+        );
+      }
+      case "browser_screenshot": {
+        const shot = await drive(svc, user, args.id, (p) => p.send("Page.captureScreenshot", { format: "jpeg", quality: 70 }), gateway);
+        return { text: "screenshot of the current tab's viewport", image: { data: String(shot.data ?? ""), mimeType: "image/jpeg" } };
+      }
+      case "browser_click": {
+        const x = Number(args.x);
+        const y = Number(args.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 10_000 || y > 10_000) return { text: "x and y: viewport pixels", isError: true };
+        return out(
+          await drive(svc, user, args.id, async (p) => {
+            for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+              await p.send("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });
+            }
+            return { clicked: { x, y }, ...(await pageInfo(p)) };
+          }, gateway),
+        );
+      }
+      case "browser_type": {
+        const text = typeof args.text === "string" ? args.text.slice(0, 10_000) : "";
+        return out(
+          await drive(svc, user, args.id, async (p) => {
+            if (text) await p.send("Input.insertText", { text });
+            if (args.submit === true) {
+              for (const type of ["keyDown", "keyUp"]) await p.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) });
+            }
+            return { typed: text.length, submitted: args.submit === true };
+          }, gateway),
+        );
+      }
+      case "browser_text":
+        return out(
+          await drive(svc, user, args.id, async (p) => {
+            const v = (await p.send("Runtime.evaluate", { expression: "JSON.stringify({url: location.href, title: document.title, text: (document.body ? document.body.innerText : '').slice(0, 20000)})", returnByValue: true })) as { result?: { value?: string } };
+            return JSON.parse(v.result?.value ?? "{}");
+          }, gateway),
+        );
+    }
+    return { text: `unknown tool: ${name}`, isError: true };
+  } catch (e) {
+    if (e instanceof RentalError) return { text: JSON.stringify({ error: e.code, message: e.message, ...e.extra }), isError: true };
+    return { text: e instanceof Error ? e.message : String(e), isError: true };
+  }
+}

@@ -252,6 +252,20 @@ pub enum Role {
     /// signed authorization assertion. (`rea` lands in a follow-up once this
     /// pattern is validated.)
     Crack,
+    /// Rent-a-shell / rent-a-desktop (DIP 0038): run the SSH and browser
+    /// desktop boxes c0mpute.com sells by the day. Never a default role: it
+    /// runs strangers' shells, needs docker, root (for the egress guard) and a
+    /// public address, and c0mpute.com must list this node as a host.
+    Rent,
+    /// Exec on the network (DIP 0040): run one shell command per job in a
+    /// sandboxed container for c0mpute.com, which sells it per execution.
+    /// Never a default role: it runs strangers' commands, needs docker, and
+    /// c0mpute.com must list this node as a host.
+    Exec,
+    /// dbml on the network (DIP 0046): validate, review and convert database
+    /// schemas (DBML <-> SQL) for c0mpute.com, which sells them per call. On
+    /// by default; needs node 18+ or bun, served from a runner in the binary.
+    Dbml,
 }
 
 #[cfg(test)]

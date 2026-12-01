@@ -1299,14 +1299,26 @@ start_worker() {
 #         C0MPUTE_REF=<code> sh` (links from c0mpute.com/r/<code>) -> $C0MPUTE_HOME/ref
 #   name: who runs this node (your nickname). `... | sh -s -- --name <handle>`
 #         or C0MPUTE_NAME=<handle> -> $C0MPUTE_HOME/name; later `c0mpute name <handle>`.
-save_handle() { # <value> <file> <label>
+#         A name may also be DNS-style, one per machine: inference.vienna.profullstack.com
+#         (capabilities.rs `sanitize_node_name`; the worker re-checks it).
+save_handle() { # <value> <file> <label> [dns]
   code=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')
   [ -n "$code" ] || return 0
+  max=32
   case "$code" in
+    *.*)
+      if [ "${4:-}" = dns ]; then
+        max=96
+        case "$code" in
+          .*|*.|*..*|*[!a-z0-9_.-]*|-*|*-.*|*.-*|*-) warn "ignoring $3 '$code' (labels of a-z, 0-9, - or _ joined by dots)"; return 0 ;;
+        esac
+      else
+        warn "ignoring $3 '$code' (use a-z, 0-9, - or _)"; return 0
+      fi ;;
     *[!a-z0-9_-]*) warn "ignoring $3 '$code' (use a-z, 0-9, - or _)"; return 0 ;;
   esac
-  if [ "${#code}" -gt 32 ]; then
-    warn "ignoring $3 longer than 32 characters"
+  if [ "${#code}" -gt "$max" ]; then
+    warn "ignoring $3 longer than $max characters"
     return 0
   fi
   mkdir -p "$C0MPUTE_HOME" && printf '%s\n' "$code" > "$C0MPUTE_HOME/$2" \
@@ -1315,7 +1327,7 @@ save_handle() { # <value> <file> <label>
 
 save_ref() {
   save_handle "${C0MPUTE_REF:-}" ref "referral code"
-  save_handle "${C0MPUTE_NAME:-}" name "node name"
+  save_handle "${C0MPUTE_NAME:-}" name "node name" dns
   save_contact
 }
 

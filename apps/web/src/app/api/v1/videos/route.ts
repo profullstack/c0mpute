@@ -65,7 +65,7 @@ export async function POST(req: Request) {
   const id = body.id;
   await recordJob(user.id, "video", body.id);
   const accepted = (extra: Record<string, unknown> = {}) =>
-    json({ id, status: "pending", model: parsed.model, poll: `/api/v1/videos/${id}`, video: `/api/v1/videos/${id}/video`, ...extra }, 202, {
+    json({ id, status: "pending", model: typeof body.model === "string" ? body.model : parsed.model, ...(typeof body.note === "string" ? { note: body.note.slice(0, 300) } : {}), poll: `/api/v1/videos/${id}`, video: `/api/v1/videos/${id}/video`, ...extra }, 202, {
       "cache-control": "no-store",
       location: `/api/v1/videos/${id}`,
     });

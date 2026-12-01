@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { BookCallout } from "@/components/book-callout";
 import { CodeBlock } from "@/components/CodeBlock";
 import {
   duration,
@@ -293,14 +294,22 @@ $ c0mpute bench        # one full run puts a score next to your node`}</CodeBloc
         <p className="text-sm leading-7">
           Every row starts as <span className="text-[var(--color-dim)]">unnamed</span>{" "}
           with only the last 8 characters of its peer id. Give it a nickname so
-          people can see who runs it. Use the same nickname on every machine
-          you run and they are counted together under{" "}
-          <a href="#operators">operators</a>.
+          people can see who runs it. Use one handle on every machine, or a
+          DNS-style name per machine such as{" "}
+          <code>inference.vienna.profullstack.com</code> (use, location, your
+          domain): either way they are counted together under{" "}
+          <a href="#operators">operators</a>, DNS-style names by their domain.
         </p>
         <p className="text-sm leading-7">On a node that is already running:</p>
-        <CodeBlock>{`$ c0mpute name profullstack       # set it (use your own handle)
+        <CodeBlock>{`$ c0mpute name inference.vienna.example.com   # set it (use your own)
 $ c0mpute worker stop && c0mpute worker start -d   # restart to publish it
 $ c0mpute name                    # check what is set`}</CodeBlock>
+        <p className="text-sm leading-7">
+          For every node linked to your account at once (<code>{"{host}"}</code>{" "}
+          is each machine&apos;s hostname; the nodes restart after running jobs finish):
+        </p>
+        <CodeBlock>{`$ c0mpute fleet name --all '{host}'
+$ c0mpute fleet name <node> inference.vienna.example.com`}</CodeBlock>
         <p className="text-sm leading-7">When installing a new one:</p>
         <CodeBlock>{`$ curl -fsSL https://c0mpute.com/install.sh | sh -s -- --name profullstack`}</CodeBlock>
         <p className="text-xs text-[var(--color-dim)] leading-6">
@@ -309,7 +318,9 @@ $ c0mpute name                    # check what is set`}</CodeBlock>
           <code>~/.c0mpute/name</code>; the <code>C0MPUTE_NAME</code> environment
           variable overrides it (handy in Docker or systemd).{" "}
           <code>c0mpute name --clear</code> removes it. Rules: lowercase letters,
-          digits, <code>-</code> and <code>_</code>, up to 32 characters.
+          digits, <code>-</code> and <code>_</code>, up to 32 characters; a
+          DNS-style name may also hold dots, up to 96 characters (c0mpute 0.3.128
+          or newer).
           Anything else is ignored and the row stays unnamed. Names are public
           and nobody checks them, so they show who says they run a node, not
           who gets paid: earnings go to the payout address set on the node
@@ -380,6 +391,8 @@ $ curl -fsSL https://c0mpute.com/install.sh | sh -s -- --contact ops@example.com
           </table>
         )}
       </section>
+
+      <BookCallout source="nodes" />
 
       <p className="text-xs text-[var(--color-dim)]">
         → <Link href="/providers">running a node</Link> · <Link href="/status">network status</Link> ·{" "}

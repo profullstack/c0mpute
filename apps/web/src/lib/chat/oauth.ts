@@ -33,8 +33,12 @@ export const SCOPE = "mcp";
  */
 export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing"] as const;
 
-/** What an app holding "billing" may charge for (Infernet usage-charge kinds billed to the house). */
-export const BILLING_KINDS = ["board.meeting"] as const;
+/**
+ * What an app holding "billing" may charge for (Infernet usage-charge kinds billed to the house).
+ * "board.meeting": Board as a Service. "social.plan": a 30-day Myna Studio plan (the social
+ * scheduler at mynaposter.com/studio and crawlproof.com/studio).
+ */
+export const BILLING_KINDS = ["board.meeting", "social.plan"] as const;
 
 /** The client ids allowed to request "billing", from C0MPUTE_BILLING_CLIENTS (comma separated). */
 export function billingClientAllowed(clientId: string, list = process.env.C0MPUTE_BILLING_CLIENTS ?? ""): boolean {

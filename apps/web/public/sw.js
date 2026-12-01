@@ -1,5 +1,5 @@
-const CACHE='c0mpute-shell-v3';
-const SHELLS=['/','/chat'];
+const CACHE='c0mpute-shell-v4';
+const SHELLS=['/','/chat','/desktop'];
 const EXT=/\.(?:css|js|png|svg|webmanifest|woff2?)$/i;
 self.addEventListener('install',event=>event.waitUntil((async()=>{
  const cache=await caches.open(CACHE);

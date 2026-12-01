@@ -1,0 +1,646 @@
+//! `c0mpute rent shell|desktop|mac|browser|list|show|extend|stop|connect|cdp`:
+//! rent a Linux shell (SSH) or a browser desktop by the day (DIP 0038), a
+//! macOS VM on a dedicated Mac by the day for development (DIP 0044), or a
+//! remote browser by the minute (DIP 0041), `c0mpute rent marketer ...`:
+//! an AI marketer billed at 2x cost (DIP 0039), and `c0mpute rent builder ...`:
+//! an AI developer that builds and ships a web app at 2x cost (DIP 0042). Paid
+//! from your c0mpute balance (CoinPay sign-in: `c0mpute login`).
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+
+use crate::ai_chat::{api_error, base_url, client, require_key};
+
+#[derive(Parser, Debug)]
+#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH) or a desktop by the day, a remote browser by the minute, an AI marketer or an AI builder, paid from your c0mpute balance")]
+struct RentCli {
+    /// c0mpute site URL (default https://c0mpute.com, or $C0MPUTE_URL).
+    #[arg(long, global = true)]
+    url: Option<String>,
+    /// Print JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Sub,
+}
+
+#[derive(Subcommand, Debug)]
+enum Sub {
+    /// Rent a shell: SSH in with your public key ($5/day).
+    Shell {
+        /// Days (1-30); charged when the box is up.
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+        /// Public key file (default ~/.ssh/id_ed25519.pub, then id_ecdsa.pub, id_rsa.pub).
+        #[arg(long)]
+        ssh_key: Option<String>,
+        /// Return at once instead of waiting for the box.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Rent a desktop: a Linux desktop in your browser ($5/day).
+    Desktop {
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Rent a Mac: a macOS VM on a dedicated Mac for software development,
+    /// building and testing, by the day (2x our cost; see c0mpute.com/rent/mac).
+    Mac {
+        /// Days (1-30, at least one: Apple's license sets a 24-hour minimum).
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+        /// You agree to the macOS Software License Agreement and will use the
+        /// Mac only for software development, building and testing (its section 3).
+        #[arg(long)]
+        accept_apple_sla: bool,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Start a remote browser (TronBrowser headless) by the minute: watch and
+    /// drive it at c0mpute.com/browse, or from code with `c0mpute rent cdp`.
+    Browser {
+        /// Most minutes it may run (5-720): your spend cap. Billed in 5-minute
+        /// blocks as it runs, from the moment it is up.
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Your rentals.
+    #[command(alias = "ls")]
+    List,
+    /// One rental with its connection details.
+    Show { id: String },
+    /// Add days to a running rental ($5/day, charged now).
+    Extend {
+        id: String,
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+    },
+    /// End a rental now (unused days are not refunded).
+    Stop { id: String },
+    /// An AI marketer for your product, billed at 2x cost (`c0mpute rent marketer --help`).
+    Marketer {
+        #[command(subcommand)]
+        cmd: MarketerSub,
+    },
+    /// An AI developer that builds and ships a web app, billed at 2x cost (`c0mpute rent builder --help`).
+    Builder {
+        #[command(subcommand)]
+        cmd: BuilderSub,
+    },
+    /// Reach a rented desktop over the c0mpute network: forward a local port,
+    /// then point any VNC client at it (end to end, no gateway in the path).
+    Connect {
+        id: String,
+        #[arg(long, default_value = "127.0.0.1:5901")]
+        listen: std::net::SocketAddr,
+    },
+    /// Serve a running browser session as a local Chrome DevTools endpoint:
+    /// point Puppeteer (browserURL), Playwright (connectOverCDP) or any CDP
+    /// client at http://<listen>. End to end over the c0mpute network.
+    Cdp {
+        id: String,
+        #[arg(long, default_value = "127.0.0.1:9222")]
+        listen: std::net::SocketAddr,
+        /// Watch only: the host refuses anything but the screencast.
+        #[arg(long)]
+        view: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum BuilderSub {
+    /// Start a builder: it plans the app, writes it, checks it in a sandbox,
+    /// deploys it to c0mpute hosting and reports each step. Billed at 2x each
+    /// run's measured cost, never past --cap.
+    Start {
+        /// What to build: who it is for, what it does, the pages (20-4000 characters).
+        description: String,
+        /// The app's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Total spend cap in USD (0.5-500).
+        #[arg(long, default_value_t = 5.0)]
+        cap: f64,
+    },
+    /// Your builders.
+    #[command(alias = "ls")]
+    List,
+    /// One builder: steps, checks, live URL and each run's cost lines.
+    Show { id: String },
+    /// Make a change (a new metered run). Without a change, retries a build that did not finish.
+    Run { id: String, instruction: Option<String> },
+    /// Write the app's source to a directory; --push also commits it and pushes
+    /// it to your own c0mpute git repo (`c0mpute git init`, signed by your key).
+    Pull {
+        id: String,
+        /// Target directory (default ./<site>).
+        dir: Option<String>,
+        #[arg(long)]
+        push: bool,
+        /// Repo name for --push (default: the builder's site name).
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Pause (a run in progress finishes).
+    Pause { id: String },
+    /// Resume.
+    Resume { id: String },
+    /// Set the total spend cap in USD.
+    Cap { id: String, usd: f64 },
+    /// Stop for good (the source stays downloadable, the site stays up).
+    Stop { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum MarketerSub {
+    /// Start a marketer: it reads the site, posts on a schedule and reports
+    /// each run. Billed at 2x each run's measured cost, never past --cap.
+    Start {
+        /// Product URL(s), public https (up to 3).
+        #[arg(required = true, num_args = 1..=3)]
+        urls: Vec<String>,
+        /// Who to reach and what to push.
+        #[arg(long, default_value = "")]
+        goals: String,
+        /// daily or weekly.
+        #[arg(long, default_value = "daily")]
+        cadence: String,
+        /// Total spend cap in USD (0.5-500).
+        #[arg(long, default_value_t = 5.0)]
+        cap: f64,
+        /// Bluesky handle to post as; the app password comes from $BLUESKY_APP_PASSWORD.
+        #[arg(long)]
+        bluesky: Option<String>,
+        /// Mastodon server to post on (https://mastodon.social); the token comes from $MASTODON_TOKEN.
+        #[arg(long)]
+        mastodon: Option<String>,
+        /// Hand-off cards for: x, linkedin, reddit, hackernews (comma separated).
+        #[arg(long, value_delimiter = ',')]
+        handoff: Vec<String>,
+    },
+    /// Your marketers.
+    #[command(alias = "ls")]
+    List,
+    /// One marketer with its run reports.
+    Show { id: String },
+    /// Run now (at most every 10 minutes).
+    Run { id: String },
+    /// Pause the schedule.
+    Pause { id: String },
+    /// Resume the schedule.
+    Resume { id: String },
+    /// Set the total spend cap in USD.
+    Cap { id: String, usd: f64 },
+    /// Stop for good; saved sign-ins are deleted.
+    Stop { id: String },
+}
+
+async fn marketer(url: &str, key: &str, cmd: MarketerSub, json_out: bool) -> Result<()> {
+    let ctl = |id: &str, body: Value| (format!("/api/v1/marketers/{}", enc(id)), body);
+    let (path, body) = match cmd {
+        MarketerSub::Start { urls, goals, cadence, cap, bluesky, mastodon, handoff } => {
+            let mut b = json!({"urls": urls, "goals": goals, "cadence": cadence, "cap_usd": cap, "handoff": handoff});
+            if let Some(h) = bluesky {
+                let pw = std::env::var("BLUESKY_APP_PASSWORD").context("set $BLUESKY_APP_PASSWORD to a Bluesky app password (xxxx-xxxx-xxxx-xxxx)")?;
+                b["bluesky"] = json!({"handle": h, "app_password": pw});
+            }
+            if let Some(i) = mastodon {
+                let t = std::env::var("MASTODON_TOKEN").context("set $MASTODON_TOKEN to a Mastodon access token with write:statuses")?;
+                b["mastodon"] = json!({"instance": i, "token": t});
+            }
+            let v = call(url, key, reqwest::Method::POST, "/api/v1/marketers", Some(b)).await?;
+            eprintln!("started; the first run begins within a minute. Billed at 2x cost, at most ${cap:.2} in all.");
+            return print_marketer(&v["marketer"], json_out);
+        }
+        MarketerSub::List => {
+            let v = call(url, key, reqwest::Method::GET, "/api/v1/marketers", None).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let rows = v["data"].as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                println!("no marketers (`c0mpute rent marketer start <url>`)");
+            }
+            for m in rows {
+                println!("{}", marketer_line(&m));
+            }
+            return Ok(());
+        }
+        MarketerSub::Show { id } => {
+            let v = call(url, key, reqwest::Method::GET, &format!("/api/v1/marketers/{}", enc(&id)), None).await?;
+            return print_marketer(&v["marketer"], json_out);
+        }
+        MarketerSub::Run { id } => ctl(&id, json!({"action": "run"})),
+        MarketerSub::Pause { id } => ctl(&id, json!({"action": "pause"})),
+        MarketerSub::Resume { id } => ctl(&id, json!({"action": "resume"})),
+        MarketerSub::Cap { id, usd } => ctl(&id, json!({"action": "cap", "cap_usd": usd})),
+        MarketerSub::Stop { id } => ctl(&id, json!({"action": "stop"})),
+    };
+    let v = call(url, key, reqwest::Method::POST, &path, Some(body)).await?;
+    print_marketer(&v["marketer"], json_out)
+}
+
+async fn builder(url: &str, key: &str, cmd: BuilderSub, json_out: bool) -> Result<()> {
+    let ctl = |id: &str, body: Value| (format!("/api/v1/builders/{}", enc(id)), body);
+    let (path, body) = match cmd {
+        BuilderSub::Start { description, name, cap } => {
+            let mut b = json!({"description": description, "cap_usd": cap});
+            if let Some(n) = name {
+                b["name"] = json!(n);
+            }
+            let v = call(url, key, reqwest::Method::POST, "/api/v1/builders", Some(b)).await?;
+            print_builder(&v["builder"], json_out)?;
+            if !json_out {
+                println!("  the build starts within a minute: `c0mpute rent builder show {}`", v["builder"]["id"].as_str().unwrap_or("<id>"));
+            }
+            return Ok(());
+        }
+        BuilderSub::List => {
+            let v = call(url, key, reqwest::Method::GET, "/api/v1/builders", None).await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let rows = v["data"].as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                println!("no builders (`c0mpute rent builder start \"what to build\"`)");
+            }
+            for b in rows {
+                println!("{}", builder_line(&b));
+            }
+            return Ok(());
+        }
+        BuilderSub::Show { id } => {
+            let v = call(url, key, reqwest::Method::GET, &format!("/api/v1/builders/{}", enc(&id)), None).await?;
+            return print_builder(&v["builder"], json_out);
+        }
+        BuilderSub::Pull { id, dir, push, repo } => return pull(url, key, &id, dir, push, repo).await,
+        BuilderSub::Run { id, instruction } => ctl(&id, json!({"action": "run", "instruction": instruction.unwrap_or_default()})),
+        BuilderSub::Pause { id } => ctl(&id, json!({"action": "pause"})),
+        BuilderSub::Resume { id } => ctl(&id, json!({"action": "resume"})),
+        BuilderSub::Cap { id, usd } => ctl(&id, json!({"action": "cap", "cap_usd": usd})),
+        BuilderSub::Stop { id } => ctl(&id, json!({"action": "stop"})),
+    };
+    let v = call(url, key, reqwest::Method::POST, &path, Some(body)).await?;
+    print_builder(&v["builder"], json_out)
+}
+
+/// A builder file path, checked again here: relative, no `..`, no hidden segments.
+fn safe_rel(p: &str) -> Option<std::path::PathBuf> {
+    if p.is_empty() || p.len() > 400 || p.starts_with('/') || p.contains('\\') {
+        return None;
+    }
+    let mut out = std::path::PathBuf::new();
+    for seg in p.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
+async fn pull(url: &str, key: &str, id: &str, dir: Option<String>, push: bool, repo: Option<String>) -> Result<()> {
+    let v = call(url, key, reqwest::Method::GET, &format!("/api/v1/builders/{}/files", enc(id)), None).await?;
+    let site = v["site"].as_str().unwrap_or("app").to_string();
+    let files = v["files"].as_array().cloned().unwrap_or_default();
+    if files.is_empty() {
+        bail!("{id} has no source yet; `c0mpute rent builder show {id}` for its progress");
+    }
+    let root = std::path::PathBuf::from(dir.unwrap_or_else(|| format!("./{site}")));
+    std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+    let mut n = 0;
+    for f in &files {
+        let (Some(p), Some(text)) = (f["path"].as_str(), f["text"].as_str()) else { continue };
+        let Some(rel) = safe_rel(p) else {
+            eprintln!("skipped unsafe path {p:?}");
+            continue;
+        };
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, text).with_context(|| format!("write {}", dest.display()))?;
+        n += 1;
+    }
+    println!("wrote {n} files to {}", root.display());
+    if !push {
+        println!("  test: cd {} && npm test", root.display());
+        println!("  repo: c0mpute rent builder pull {id} {} --push", root.display());
+        return Ok(());
+    }
+    let repo = repo.unwrap_or(site);
+    let sh = |prog: &str, args: &[&str]| -> Result<()> {
+        let st = std::process::Command::new(prog).args(args).current_dir(&root).status().with_context(|| format!("run {prog}"))?;
+        if !st.success() {
+            bail!("`{prog} {}` failed ({st})", args.join(" "));
+        }
+        Ok(())
+    };
+    let exe = std::env::current_exe().context("find the c0mpute binary")?;
+    let exe = exe.to_string_lossy().to_string();
+    if !root.join(".git").exists() {
+        sh("git", &["init", "-q", "-b", "main"])?;
+    }
+    sh("git", &["add", "-A"])?;
+    // Nothing new to commit is fine (a second pull of the same source).
+    let msg = format!("c0mpute builder {id}");
+    let _ = std::process::Command::new("git").args(["commit", "-q", "-m", msg.as_str()]).current_dir(&root).status();
+    let has_origin = std::process::Command::new("git").args(["remote", "get-url", "origin"]).current_dir(&root).output().map(|o| o.status.success()).unwrap_or(false);
+    if !has_origin {
+        sh(&exe, &["git", "init", repo.as_str()])?;
+    }
+    sh(&exe, &["git", "push", "origin", "HEAD:main"])?;
+    println!("pushed to your c0mpute git repo {repo} (`c0mpute git url {repo}`)");
+    Ok(())
+}
+
+fn builder_line(b: &Value) -> String {
+    let state = if b["running"] == true { "building" } else if b["queued"] == true { "queued" } else { b["status"].as_str().unwrap_or("?") };
+    format!(
+        "{}  {:<8} {}  spent ${:.4} of ${:.2}  {}",
+        b["id"].as_str().unwrap_or("?"),
+        state,
+        b["name"].as_str().unwrap_or("?"),
+        b["spent_usd"].as_f64().unwrap_or(0.0),
+        b["cap_usd"].as_f64().unwrap_or(0.0),
+        b["url"].as_str().unwrap_or("-")
+    )
+}
+
+fn print_builder(b: &Value, json_out: bool) -> Result<()> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(b)?);
+        return Ok(());
+    }
+    println!("{}", builder_line(b));
+    if let Some(e) = b["error"].as_str() {
+        println!("  {e}");
+    }
+    for r in b["runs"].as_array().cloned().unwrap_or_default() {
+        println!();
+        for s in r["steps"].as_array().cloned().unwrap_or_default() {
+            println!("  {:<7} {}", s["step"].as_str().unwrap_or("?"), s["detail"].as_str().unwrap_or(""));
+        }
+        for c in r["costs"].as_array().cloned().unwrap_or_default() {
+            println!("  cost {:<10} ${:<10.6} {}", c["item"].as_str().unwrap_or("?"), c["cost_usd"].as_f64().unwrap_or(0.0), c["detail"].as_str().unwrap_or(""));
+        }
+        if let Some(rep) = r["report"].as_str() {
+            for l in rep.lines() {
+                println!("  {l}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn marketer_line(m: &Value) -> String {
+    format!(
+        "{}  {:<7} {:<7} {}  spent ${:.4} of ${:.2}  next {}",
+        m["id"].as_str().unwrap_or("?"),
+        m["status"].as_str().unwrap_or("?"),
+        m["cadence"].as_str().unwrap_or("?"),
+        m["name"].as_str().unwrap_or("?"),
+        m["spent_usd"].as_f64().unwrap_or(0.0),
+        m["cap_usd"].as_f64().unwrap_or(0.0),
+        m["next_run_at"].as_str().unwrap_or("-")
+    )
+}
+
+fn print_marketer(m: &Value, json_out: bool) -> Result<()> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(m)?);
+        return Ok(());
+    }
+    println!("{}", marketer_line(m));
+    if let Some(e) = m["error"].as_str() {
+        println!("  {e}");
+    }
+    for r in m["runs"].as_array().cloned().unwrap_or_default() {
+        println!();
+        if let Some(rep) = r["report"].as_str() {
+            for l in rep.lines() {
+                println!("  {l}");
+            }
+        }
+        for p in r["posts"].as_array().cloned().unwrap_or_default() {
+            if p["mode"] == "handoff" {
+                let done = if p["done"] == true { " (posted)" } else { "" };
+                println!("  card {}{done}: {}", p["network"].as_str().unwrap_or("?"), p["link"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(args: &[String]) -> Result<()> {
+    let cli = RentCli::try_parse_from(std::iter::once("c0mpute rent".to_string()).chain(args.iter().cloned())).unwrap_or_else(|e| e.exit());
+    let url = base_url(cli.url.as_deref());
+    let key = require_key()?;
+    match cli.cmd {
+        Sub::Shell { days, ssh_key, no_wait } => {
+            let key_text = read_ssh_key(ssh_key.as_deref())?;
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "shell", "days": days, "ssh_key": key_text}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
+        Sub::Desktop { days, no_wait } => {
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "desktop", "days": days}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
+        Sub::Mac { days, accept_apple_sla, no_wait } => {
+            if !accept_apple_sla {
+                bail!(
+                    "a rented Mac is for software development, building and testing only, and you must agree to Apple's macOS Software License Agreement \
+                     (https://www.apple.com/legal/sla/). Run again with --accept-apple-sla to agree."
+                );
+            }
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "mac", "days": days, "accept_apple_sla": true}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
+        Sub::Browser { minutes, no_wait } => {
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "browser", "minutes": minutes}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
+        Sub::Cdp { id, listen, view } => {
+            let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
+            let r = &v["rental"];
+            let b = &r["browser"];
+            let tok = if view { b["view_token"].as_str() } else { b["token"].as_str() };
+            let (Some(host), Some(token)) = (b["host"].as_str(), tok) else {
+                bail!("{id} is not a running browser session ({})", r["status"].as_str().unwrap_or("?"));
+            };
+            let rid = r["id"].as_str().unwrap_or(&id).to_string();
+            let sup = c0mpute_core::Supervisor::boot_buyer(c0mpute_core::Config::default()).await?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            eprintln!("reaching {rid} on host {host} over the c0mpute network ...");
+            let (probe, access) = c0mpute_core::browse::open_session(&sup.libp2p, host, &rid, token, Duration::from_secs(60)).await?;
+            drop(probe);
+            println!("CDP endpoint ({}): http://{listen}  (webSocketDebuggerUrl ws://{listen}/devtools/browser/c0mpute)", access.name());
+            println!("  puppeteer.connect({{ browserURL: \"http://{listen}\" }})   |   chromium.connectOverCDP(\"http://{listen}\")");
+            println!("  billed per minute until it ends ({}); Ctrl-C stops the endpoint, not the browser", r["expires_at"].as_str().unwrap_or("-"));
+            c0mpute_core::browse::serve_cdp(sup.libp2p.clone(), host.to_string(), rid, token.to_string(), listen).await
+        }
+        Sub::List => {
+            let v = call(&url, &key, reqwest::Method::GET, "/api/v1/rentals", None).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let rows = v["data"].as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                println!("no rentals (`c0mpute rent shell` or `c0mpute rent desktop`)");
+            }
+            for r in rows {
+                println!("{}", summary(&r));
+            }
+            Ok(())
+        }
+        Sub::Show { id } => {
+            let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
+            print_rental(&v["rental"], cli.json)
+        }
+        Sub::Extend { id, days } => {
+            let v = call(&url, &key, reqwest::Method::POST, &format!("/api/v1/rentals/{}/extend", enc(&id)), Some(json!({"days": days}))).await?;
+            print_rental(&v["rental"], cli.json)
+        }
+        Sub::Stop { id } => {
+            let v = call(&url, &key, reqwest::Method::POST, &format!("/api/v1/rentals/{}/stop", enc(&id)), None).await?;
+            print_rental(&v["rental"], cli.json)
+        }
+        Sub::Marketer { cmd } => marketer(&url, &key, cmd, cli.json).await,
+        Sub::Builder { cmd } => builder(&url, &key, cmd, cli.json).await,
+        Sub::Connect { id, listen } => {
+            let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
+            let r = &v["rental"];
+            let d = &r["desktop"];
+            let (Some(host), Some(token)) = (d["host"].as_str(), d["token"].as_str()) else {
+                bail!("{id} is not a running desktop ({})", r["status"].as_str().unwrap_or("?"));
+            };
+            let rid = r["id"].as_str().unwrap_or(&id).to_string();
+            let sup = c0mpute_core::Supervisor::boot_buyer(c0mpute_core::Config::default()).await?;
+            // Let the swarm find peers before the dial.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            eprintln!("reaching {rid} on host {host} over the c0mpute network ...");
+            drop(c0mpute_core::desktop::open_session(&sup.libp2p, host, &rid, token, Duration::from_secs(60)).await?);
+            match d["user"].as_str() {
+                // macOS Screen Sharing: Apple Remote Desktop auth, user + password.
+                Some(u) => println!("connect a VNC client (Screen Sharing works) to vnc://{listen}  (user {u}, password {}); Ctrl-C to stop", r["password"].as_str().unwrap_or("?")),
+                None => println!("connect a VNC client to vnc://{listen}  (password {}); Ctrl-C to stop", r["password"].as_str().unwrap_or("?")),
+            }
+            c0mpute_core::desktop::forward(sup.libp2p.clone(), host.to_string(), rid, token.to_string(), listen).await
+        }
+    }
+}
+
+fn enc(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
+}
+
+fn read_ssh_key(path: Option<&str>) -> Result<String> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").context("no home directory ($HOME)")?);
+    let candidates: Vec<std::path::PathBuf> = match path {
+        Some(p) => vec![p.into()],
+        None => ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"].iter().map(|f| home.join(".ssh").join(f)).collect(),
+    };
+    for p in &candidates {
+        if let Ok(s) = std::fs::read_to_string(p) {
+            let line = s.lines().find(|l| l.starts_with("ssh-") || l.starts_with("ecdsa-") || l.starts_with("sk-")).unwrap_or("").trim().to_string();
+            if c0mpute_core::rent::valid_ssh_key(&line) {
+                return Ok(line);
+            }
+            bail!("{} is not an OpenSSH public key", p.display());
+        }
+    }
+    bail!("no SSH public key found; make one with `ssh-keygen -t ed25519` or pass --ssh-key <file.pub>")
+}
+
+async fn call(url: &str, key: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+    let mut req = client()?.request(method, format!("{url}{path}")).bearer_auth(key).timeout(Duration::from_secs(60));
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let res = req.send().await.context("reach c0mpute.com")?;
+    let status = res.status();
+    let text = res.text().await.unwrap_or_default();
+    if status.as_u16() == 402 {
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let top = v["error"]["top_up_url"].as_str().or(v["top_up_url"].as_str()).unwrap_or("https://c0mpute.com/checkout");
+        bail!("{}\ntop up your balance: {top}", v["error"]["message"].as_str().unwrap_or("not enough balance"));
+    }
+    if !status.is_success() {
+        return Err(api_error(status, &text));
+    }
+    serde_json::from_str(&text).context("read c0mpute.com's answer")
+}
+
+async fn finish(url: &str, key: &str, created: Value, no_wait: bool, json_out: bool) -> Result<()> {
+    let mut r = created["rental"].clone();
+    let id = r["id"].as_str().unwrap_or("").to_string();
+    if !no_wait {
+        eprintln!("rental {id}: waiting for a host to start it (a minute or two)...");
+        for _ in 0..60 {
+            let st = r["status"].as_str().unwrap_or("");
+            if st != "pending" && st != "starting" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            r = call(url, key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?["rental"].clone();
+        }
+    }
+    print_rental(&r, json_out)
+}
+
+fn summary(r: &Value) -> String {
+    format!(
+        "{}  {:<7} {:<8} {}  until {}",
+        r["id"].as_str().unwrap_or("?"),
+        r["kind"].as_str().unwrap_or("?"),
+        r["status"].as_str().unwrap_or("?"),
+        r["connect"].as_str().unwrap_or("-"),
+        r["expires_at"].as_str().unwrap_or("-")
+    )
+}
+
+fn print_rental(r: &Value, json_out: bool) -> Result<()> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(r)?);
+        return Ok(());
+    }
+    println!("{}", summary(r));
+    if let Some(p) = r["password"].as_str()
+        && r["kind"] != "mac"
+    {
+        println!("  VNC password: {p}");
+    }
+    if let Some(link) = r["browser"]["link"].as_str() {
+        println!("  watch and drive it (phone too): {link}");
+        if let Some(v) = r["browser"]["view_link"].as_str() {
+            println!("  watch-only link to share: {v}");
+        }
+        println!("  from code: c0mpute rent cdp {}  (then Puppeteer/Playwright on http://127.0.0.1:9222)", r["id"].as_str().unwrap_or("<id>"));
+        println!("  ${}/minute, billed in 5-minute blocks; `c0mpute rent stop {}` ends it", r["price_usd_per_minute"].as_f64().unwrap_or(0.0), r["id"].as_str().unwrap_or("<id>"));
+    }
+    if let Some(link) = r["desktop"]["link"].as_str() {
+        println!("  open on any device (phone too): {link}");
+        if r["kind"] == "mac" {
+            println!("  macOS sign-in: user {}  password {}", r["desktop"]["user"].as_str().unwrap_or("c0"), r["password"].as_str().unwrap_or("?"));
+        }
+        println!("  or any VNC client, end to end: c0mpute rent connect {}", r["id"].as_str().unwrap_or("<id>"));
+        println!("  anyone with the link can use the desktop until it ends; keep it private");
+    }
+    if let Some(e) = r["error"].as_str() {
+        println!("  {e}");
+    }
+    if r["status"] == "failed" {
+        bail!("the rental did not start (you were not charged)");
+    }
+    Ok(())
+}

@@ -940,6 +940,12 @@ impl Supervisor {
             // Seeding: what this node seeds (`c0mpute seeding list`). GET
             // only; no route adds a torrent.
             app = app.merge(crate::seeding_node::router());
+            // Rented desktops: browsers reach them through this gateway
+            // (WebSocket -> libp2p stream to the rent host).
+            app = app.merge(crate::desktop::router(self.libp2p.clone()));
+            // Browser sessions: the c0mpute.com/browse viewer's CDP bridge
+            // (WebSocket -> libp2p stream to the rent host, DIP 0041).
+            app = app.merge(crate::browse::router(self.libp2p.clone()));
             if let Some(h) = &hosting {
                 let mut r = h.router();
                 if let Some(g) = &x402 {
@@ -1089,6 +1095,9 @@ impl Supervisor {
                 // files its gateway serves and, with the hosting role, for
                 // the copies it holds. Off unless labelers are configured.
                 moderation: crate::moderation::Gate::from_config(&self.config),
+                // The gateway listens only after this returns: never make it
+                // wait for the held-sites check (an hour on a big disk).
+                restore_in_background: true,
                 ..Default::default()
             },
         )

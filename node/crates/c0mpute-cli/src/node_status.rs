@@ -231,6 +231,21 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
                 gated(role, "no game image pulled (`c0mpute gameserver setup`)")
             }
         }
+        Role::Rent => match crate::rent_agent::last_readiness() {
+            Some(r) if r.ready() => serving(role, Some(format!("{} at {}", r.kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(" + "), r.host.unwrap_or_default()))),
+            Some(r) => gated(role, r.reason.unwrap_or_default()),
+            None => gated(role, "starting: the worker checks docker, the egress guard and the images, then polls c0mpute.com"),
+        },
+        Role::Dbml => match c0mpute_core::dbml::last_readiness() {
+            Some(r) if r.ready() => serving(role, Some(format!("dbml engine {} on {}", r.engine.unwrap_or_default(), r.runtime.unwrap_or_default()))),
+            Some(r) => gated(role, r.reason.unwrap_or_default()),
+            None => gated(role, "starting: the worker unpacks the dbml runner and starts it with node or bun, then polls c0mpute.com"),
+        },
+        Role::Exec => match crate::exec_agent::last_readiness() {
+            Some(r) if r.ready() => serving(role, Some(format!("{}{}", r.images.join(" + "), if r.network { ", network jobs too" } else { ", no network jobs (egress guard not in)" }))),
+            Some(r) => gated(role, r.reason.unwrap_or_default()),
+            None => gated(role, "starting: the worker checks docker and pulls the exec images, then polls c0mpute.com"),
+        },
         Role::Containers => {
             let rt = tokio::task::spawn_blocking(|| c0mpute_core::container_run::runtime().clone()).await.unwrap_or_default();
             if rt.ready() {

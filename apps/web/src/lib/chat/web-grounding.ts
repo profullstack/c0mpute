@@ -33,6 +33,37 @@ const PAGE_MS = 3_500;
 const PAGE_MAX_BYTES = 700_000;
 const PAGES_READ = 5;
 const SOURCES_KEPT = 5;
+/** Pages the person pasted into the question that are read in full (2026-11-30). */
+const NAMED_PAGES = 2;
+const NAMED_TEXT_CHARS = 4_000;
+const URL_IN_TEXT = /\bhttps?:\/\/[^\s<>"'`]+/gi;
+
+/**
+ * The pages a question names: its http(s) URLs (http is read as https, trailing
+ * punctuation and fragments dropped), at most NAMED_PAGES. "is this page up to
+ * date? https://..." is about that page, so the app reads it, not just a search.
+ */
+export function questionUrls(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(URL_IN_TEXT)) {
+    let raw = m[0].replace(/[.,;:!?'"]+$/, "");
+    // A closing bracket belongs to the URL only when it opened one.
+    while (/[)\]]$/.test(raw) && (raw.match(/[(\[]/g)?.length ?? 0) < (raw.match(/[)\]]/g)?.length ?? 0)) raw = raw.slice(0, -1);
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "http:") u.protocol = "https:";
+      u.hash = "";
+      if (!out.includes(u.href)) out.push(u.href);
+    } catch {}
+    if (out.length >= NAMED_PAGES) break;
+  }
+  return out;
+}
+
+/** Words that only point at a linked page ("is this page up to date?"), not a topic worth a search. */
+const PAGE_WORDS = new Set(
+  "page pages site website link url this that here up date dated updated current outdated old stale fix check look read open visit say says said summarize summarise summary tell about what does is not still live working broken right correct wrong".split(" "),
+);
 const EXCERPT_CHARS = 900;
 
 const SEARCH_URL = process.env.C0MPUTE_SEARCH_URL || "https://pit.world/api/search";
@@ -45,9 +76,12 @@ const SEARCH_URL = process.env.C0MPUTE_SEARCH_URL || "https://pit.world/api/sear
  */
 export function needsWeb(text: string): boolean {
   const t = text.trim();
-  if (t.length < 8 || t.length > 1_500) return false;
+  if (t.length < 8) return false;
   if (t.startsWith("/")) return false;
   if (/```|^\s*(import|def|function|class|const|let|var|#include)\b/m.test(t)) return false;
+  // A pasted link is always read, whatever the question around it.
+  if (questionUrls(t).length) return true;
+  if (t.length > 1_500) return false;
   const lower = t.toLowerCase();
   // Making or reworking text, not looking something up.
   if (/^(write|compose|draft|rewrite|rephrase|translate|summari[sz]e (this|the following)|fix (this|my)|refactor|explain (this|the following) code|generate (a|an) (poem|story|song|joke))\b/.test(lower)) return false;
@@ -99,7 +133,10 @@ async function search(query: string, signal: AbortSignal, fetchImpl: typeof fetc
 }
 
 /** https only, a public hostname that resolves only to public addresses. */
-async function safeUrl(raw: string): Promise<URL | null> {
+type Resolve = (host: string) => Promise<{ address: string }[]>;
+const dnsResolve: Resolve = (host) => lookup(host, { all: true });
+
+async function safeUrl(raw: string, resolve: Resolve = dnsResolve): Promise<URL | null> {
   let u: URL;
   try {
     u = new URL(raw);
@@ -112,7 +149,7 @@ async function safeUrl(raw: string): Promise<URL | null> {
   if (isIP(host)) return isBlockedAddress(host) ? null : u;
   if (!isPublicHostname(host)) return null;
   try {
-    const addrs = await lookup(host, { all: true });
+    const addrs = await resolve(host);
     if (!addrs.length || addrs.some((a) => isBlockedAddress(a.address))) return null;
   } catch {
     return null;
@@ -120,31 +157,52 @@ async function safeUrl(raw: string): Promise<URL | null> {
   return u;
 }
 
-type Page = { image: string | null; title: string | null; description: string | null; text: string };
+type Page = { image: string | null; title: string | null; description: string | null; text: string; lastModified?: string | null };
 
-/** Fetch one page (no redirects to unchecked hosts) and read what grounding needs from it. */
-async function readPage(raw: string, signal: AbortSignal, fetchImpl: typeof fetch): Promise<Page | null> {
-  let url = await safeUrl(raw);
+type ReadOpts = { resolve?: Resolve; whole?: boolean; onFail?: (why: string) => void; pageMs?: number };
+
+/**
+ * Fetch one page (no redirects to unchecked hosts) and read what grounding needs
+ * from it. `whole`: a page the person linked: plain text is fine too, and its
+ * header, nav and footer stay (copyright years and "last updated" live there).
+ */
+async function readPage(raw: string, signal: AbortSignal, fetchImpl: typeof fetch, ro: ReadOpts = {}): Promise<Page | null> {
+  let url = await safeUrl(raw, ro.resolve);
+  if (!url) ro.onFail?.("it is not a public https address");
   for (let hop = 0; url && hop < 3; hop++) {
     const res = await fetchImpl(url, {
       redirect: "manual",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(PAGE_MS)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(ro.pageMs ?? PAGE_MS)]),
       headers: { accept: "text/html,application/xhtml+xml", "user-agent": "Mozilla/5.0 (compatible; c0mpute-chat/1; +https://c0mpute.com/chat)", "accept-language": "en-US,en;q=0.8" },
     });
     if (res.status >= 300 && res.status < 400) {
       const next = res.headers.get("location");
       await res.body?.cancel().catch(() => {});
-      url = next ? await safeUrl(new URL(next, url).href) : null;
+      url = next ? await safeUrl(new URL(next, url).href, ro.resolve) : null;
+      if (!url) ro.onFail?.("it redirects to an address the app does not read");
       continue;
     }
-    if (!res.ok || !(res.headers.get("content-type") ?? "").includes("html")) {
+    const type = res.headers.get("content-type") ?? "";
+    const readable = type.includes("html") || (ro.whole && /^text\/|json|xml/.test(type));
+    if (!res.ok || !readable) {
       await res.body?.cancel().catch(() => {});
+      ro.onFail?.(res.ok ? `it is not a web page (${type.split(";")[0] || "no content type"})` : `the site answered HTTP ${res.status}`);
       return null;
     }
-    const html = await readCapped(res, PAGE_MAX_BYTES);
-    return parsePage(html, url);
+    const body = await readCapped(res, PAGE_MAX_BYTES);
+    const page = type.includes("html") ? parsePage(body, url, ro.whole) : { image: null, title: null, description: null, text: clean(body) };
+    return { ...page, lastModified: res.headers.get("last-modified") };
   }
   return null;
+}
+
+/**
+ * One public https page (DNS checked, no private addresses, each redirect hop
+ * re-checked), for callers outside chat: the rented marketer reads a renter's
+ * product site with it (lib/marketer).
+ */
+export async function readPublicPage(raw: string, opts: { signal?: AbortSignal; pageMs?: number } = {}): Promise<Page | null> {
+  return readPage(raw, opts.signal ?? AbortSignal.timeout(30_000), fetch, { pageMs: opts.pageMs ?? 15_000 });
 }
 
 async function readCapped(res: Response, max: number): Promise<string> {
@@ -190,7 +248,7 @@ function meta(html: string, names: string[]): string | null {
   return null;
 }
 
-export function parsePage(html: string, base: URL): Page {
+export function parsePage(html: string, base: URL, whole = false): Page {
   const imageRaw = meta(html, ["og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"]);
   let image: string | null = null;
   if (imageRaw) {
@@ -203,7 +261,7 @@ export function parsePage(html: string, base: URL): Page {
   const description = meta(html, ["og:description", "description", "twitter:description"]);
   const text = clean(
     html
-      .replace(/<(script|style|noscript|svg|nav|footer|header|form|iframe|template)[\s\S]*?<\/\1>/gi, " ")
+      .replace(whole ? /<(script|style|noscript|svg|iframe|template)[\s\S]*?<\/\1>/gi : /<(script|style|noscript|svg|nav|footer|header|form|iframe|template)[\s\S]*?<\/\1>/gi, " ")
       .replace(/<!--[\s\S]*?-->/g, " ")
       .replace(/<\/(p|div|li|h[1-6]|tr|td|th|section|article|br)>/gi, ". ")
       .replace(/<[^>]+>/g, " "),
@@ -248,17 +306,26 @@ export function excerpt(text: string, query: string, max = EXCERPT_CHARS): strin
  */
 export async function groundQuestion(
   question: string,
-  opts: { signal?: AbortSignal; fetch?: typeof fetch; budgetMs?: number; onStatus?: (message: string) => void } = {},
+  opts: { signal?: AbortSignal; fetch?: typeof fetch; budgetMs?: number; onStatus?: (message: string) => void; resolve?: Resolve; namedOnly?: boolean } = {},
 ): Promise<Grounding | null> {
   const fetchImpl = opts.fetch ?? fetch;
   const budget = AbortSignal.timeout(opts.budgetMs ?? GROUNDING_BUDGET_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, budget]) : budget;
-  const query = searchQuery(question);
-  if (!query) return null;
-  const plan = searchPlan(question);
-  opts.onStatus?.(plan.queries.length > 1 ? `searching pit.world (${plan.queries.length} searches)…` : "searching pit.world…");
-  // Web searches and place summaries side by side; any of them may fail alone.
-  const [lists, places] = await Promise.all([
+  const named = questionUrls(question);
+  const rest = question.replace(URL_IN_TEXT, " ");
+  const query = searchQuery(named.length ? rest : question);
+  // With a linked page, search only when the words around it name a topic of their own.
+  const searching = !opts.namedOnly && !!query && (!named.length || terms(rest).filter((w) => !PAGE_WORDS.has(w)).length >= 2);
+  if (!searching && !named.length) return null;
+  const plan = searching ? searchPlan(rest) : { queries: [] as string[], subjects: [] as string[] };
+  const hosts = named.map((u) => new URL(u).hostname.replace(/^www\./, ""));
+  opts.onStatus?.(
+    [named.length ? `reading ${hosts.join(", ")}` : "", searching ? (plan.queries.length > 1 ? `searching pit.world (${plan.queries.length} searches)` : "searching pit.world") : ""].filter(Boolean).join(" and ") + "…",
+  );
+  // The linked pages, web searches and place summaries side by side; any of them may fail alone.
+  const namedFails: string[] = named.map(() => "it did not answer in time");
+  const [linked, lists, places] = await Promise.all([
+    Promise.all(named.map((u, i) => readPage(u, signal, fetchImpl, { resolve: opts.resolve, whole: true, onFail: (why) => (namedFails[i] = why) }).catch(() => null))),
     Promise.all(
       plan.queries.map((q) =>
         search(q, signal, fetchImpl).catch((e) => {
@@ -288,11 +355,36 @@ export async function groundQuestion(
     });
   }
   const placeList = places.filter((p): p is WikiPlace => !!p && !urls.has(p.url));
-  if (!top.length && !placeList.length) return null;
+  if (!named.length && !top.length && !placeList.length) return null;
   if (top.length) opts.onStatus?.(`reading ${Math.min(PAGES_READ, top.length)} pages…`);
   const pages = await Promise.all(top.map((t, i) => (i < PAGES_READ ? readPage(t.hit.url, signal, fetchImpl).catch(() => null) : Promise.resolve(null))));
   const sources: WebSource[] = [];
   const blocks: string[] = [];
+  const fetched = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+  named.forEach((u, i) => {
+    const p = linked[i];
+    const n = sources.length + 1;
+    const host = hosts[i]!;
+    if (!p) {
+      sources.push({ n, title: host, url: u, host, image: null, snippet: `Could not read this page: ${namedFails[i]}.` });
+      blocks.push(`[${n}] The page the user linked: ${u}\nThe app tried to read it just now and could not: ${namedFails[i]}.`);
+      return;
+    }
+    const title = p.title || host;
+    const text = p.text.length > NAMED_TEXT_CHARS ? `${p.text.slice(0, NAMED_TEXT_CHARS)} [...]` : p.text;
+    sources.push({ n, title, url: u, host, image: p.image, snippet: (p.description || p.text).slice(0, 240) });
+    blocks.push(
+      [
+        `[${n}] ${title} (${host}): the page the user linked, read in full just now`,
+        `URL: ${u}`,
+        `Fetched: ${fetched}${p.lastModified ? `; the server says it was last modified ${p.lastModified}` : ""}`,
+        p.description ? `Description: ${p.description}` : "",
+        `Page text: ${text || "(the page has no readable text; it may be built by JavaScript)"}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  });
   top.forEach(({ hit: h, q }, i) => {
     const p = pages[i];
     const n = sources.length + 1;
@@ -436,11 +528,13 @@ export function groundingSystemMessage(g: Grounding, today = new Date()): ChatMe
     content: [
       C0_SYSTEM_PROMPT,
       "",
-      `Today is ${date}. The app searched the web for the user's question and read these pages just now:`,
+      `Today is ${date}. For the user's question the app fetched these web pages just now (a page the user linked is marked as such):`,
       "",
       g.context,
       "",
       "How to answer:",
+      "- You can see these pages: never say you cannot browse, open links or see websites. When the user linked a page, answer about that page from its text above; if the app could not read it, say so and why.",
+      "- To judge whether a page is up to date, compare the dates, years, versions and events on it with today's date, and say which lines look stale. You cannot edit websites: when asked to fix one, say exactly what to change.",
       "- Lead with the direct answer in one or two sentences, then go deeper.",
       "- Use facts, prices and numbers ONLY from the sources above, and cite them inline like [1] or [2][4]. Never invent a number, a statistic or a source.",
       "- When sources disagree, give the range and say which source says what. When they do not cover part of the question, say so plainly and suggest what to check, instead of guessing.",

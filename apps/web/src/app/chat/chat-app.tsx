@@ -10,6 +10,7 @@ import { audioExtension, describeNodeProgress, parseMusicCommand, sanitizeNodePr
 import { describeAlbumStage, sanitizeAlbum, trackFileBase, parseAlbumCommand, type AlbumCommand, type AlbumTrack } from "@/lib/chat/album";
 import { describePromoProgress, detectPromoRequest, parsePromoCommand, type PromoCommand, type PromoScene } from "@/lib/chat/promo";
 import { collectPushFiles, parseConnectCommand, parsePushCommand, type ConnectCommand, type PushCommand } from "@/lib/chat/push-shared";
+import { topUpPrompt } from "@/lib/chat/topup-prompt";
 import { describeVideoProgress, parseVideoCommand, videoPollOutcome, videoRequestBody, type VideoCommand } from "@/lib/chat/videos";
 import { adultModeActive, slashCommand, slashReplyText, SUGGESTIONS } from "@/lib/chat/commands";
 import { completeCommands, FINANCE_DISCLAIMER, splitCommand } from "@/lib/chat/command-registry";
@@ -1295,7 +1296,7 @@ export function ChatApp({ error }: { error: string | null }) {
         set({ status: "failed", error: j.error?.message ?? (res ? `HTTP ${res.status}` : "network error: the video was not started") });
         return;
       }
-      const started = { ...view, id: j.id as string, model: typeof j.model === "string" ? j.model : view.model, status: "pending" as const, progress: "queued for a c0mpute worker" };
+      const started = { ...view, id: j.id as string, model: typeof j.model === "string" ? j.model : view.model, status: "pending" as const, progress: typeof j.note === "string" ? j.note : "queued for a c0mpute worker" };
       set(started);
       void pollVideo(convo.id, index, started);
     } finally {
@@ -2180,7 +2181,19 @@ export function ChatApp({ error }: { error: string | null }) {
                 )}
               </div>
             ))}
-            {failure && <p className="text-[var(--color-warn)] text-xs">error: {failure}</p>}
+            {failure && (() => {
+              const offer = topUpPrompt(failure, { signedIn: Boolean(me) });
+              if (!offer) return <p className="text-[var(--color-warn)] text-xs">error: {failure}</p>;
+              return (
+                <div role="status" className="!border border-[var(--color-accent)] px-4 py-3 space-y-2 text-sm">
+                  <p className="accent font-bold">{offer.title}</p>
+                  <p className="text-[var(--color-dim)]">{offer.body}</p>
+                  <a className="inline-block !border border-[var(--color-accent)] px-3 py-1 accent" href={offer.href}>
+                    {offer.cta}
+                  </a>
+                </div>
+              );
+            })()}
             {queued.length > 0 && (
               <ol className="space-y-1" aria-label="queued messages">
                 {queued.map((q, i) => (

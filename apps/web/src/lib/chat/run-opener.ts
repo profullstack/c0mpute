@@ -2,12 +2,12 @@
 // first time (from the completions route) or after a restart (recovery).
 
 import { billingSubject } from "./billed-subject";
-import { forwardChat, parseChatRequest, type ChatMessage, type ChatRequest, type Upstream } from "./completions";
+import { forwardChat, parseChatRequest, withRouteComment, type ChatMessage, type ChatRequest, type Upstream } from "./completions";
 import type { Router } from "@/lib/router";
 import { pluginChatResponse } from "./plugin-http";
 import { pinRoutedModel, routeRequest, routedChat } from "./routed";
 import { CONTINUE_PROMPT, type RunOpener } from "./runs";
-import { groundQuestion, groundedMessages, lastUserText, needsWeb, type Grounding } from "./web-grounding";
+import { groundQuestion, groundedMessages, lastUserText, needsWeb, questionUrls, type Grounding } from "./web-grounding";
 
 /** The messages for a continued answer: history, the partial answer, then "continue". */
 export function continuationMessages(messages: ChatMessage[], partial: string): ChatMessage[] {
@@ -25,7 +25,7 @@ const status = (message: string) => `: status ${JSON.stringify({ state: "groundi
 export type OpenerDeps = {
   router?: () => Router | null;
   /** Web grounding (tests swap it). */
-  ground?: (question: string, opts: { signal: AbortSignal; onStatus: (m: string) => void }) => Promise<Grounding | null>;
+  ground?: (question: string, opts: { signal: AbortSignal; onStatus: (m: string) => void; namedOnly?: boolean }) => Promise<Grounding | null>;
 };
 
 export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream, opts: OpenerDeps = {}): RunOpener {
@@ -40,7 +40,14 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
       // A plugin turn runs again after a restart. Approvals are dropped then: an
       // approved destructive call may already have run, so it asks again.
       const approvals = cont ? [] : Array.isArray(req.body.approvals) ? req.body.approvals : [];
-      const pinned = await pinRoutedModel(opts.router?.() ?? null, parsed, req.body);
+      let pinned = await pinRoutedModel(opts.router?.() ?? null, parsed, req.body);
+      // Plugins bring their own web search tool, but a page the person pasted is
+      // read up front (2026-11-30: "is this page up to date? <url>" got "I cannot browse").
+      const asked = lastUserText(parsed.messages);
+      if (req.body.web === true && !parsed.command && questionUrls(asked).length) {
+        const g = await ground(asked, { signal, onStatus: () => {}, namedOnly: true }).catch(() => null);
+        if (g) pinned = { ...pinned, messages: groundedMessages(pinned.messages, g) };
+      }
       const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal });
       return res.body;
     }
@@ -109,7 +116,7 @@ async function openAnswer(
   if (router && route) {
     try {
       const res = await routedChat({ router, upstream, req: { ...parsed, messages, stream: true }, route, signal });
-      if (res.ok && res.body && (res.headers.get("content-type") ?? "").includes("event-stream")) return res.body;
+      if (res.ok && res.body && (res.headers.get("content-type") ?? "").includes("event-stream")) return withRouteComment(res.body, res.headers);
       await res.body?.cancel().catch(() => {});
     } catch (e) {
       if (signal.aborted) throw e;
@@ -125,5 +132,8 @@ async function openAnswer(
     } catch {}
     throw new Error(message);
   }
-  return up.body;
+  // A run answers with its own headers, so Infernet's route headers would be
+  // lost: they travel as a `: route` comment (`c0mpute chat --debug` prints
+  // served_by from it).
+  return up.body ? withRouteComment(up.body, up.headers) : null;
 }

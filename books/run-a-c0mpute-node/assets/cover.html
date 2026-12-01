@@ -1,0 +1,62 @@
+<!doctype html>
+<!-- Cover source: pure type and CSS, no image. Render with scripts/cover.sh (1024x1536 = 6x9). -->
+<html>
+<head>
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;700&display=block" rel="stylesheet">
+<style>
+  html, body { margin: 0; width: 1024px; height: 1536px; overflow: hidden; background: #0a0a0b; }
+  .cover { position: relative; width: 1024px; height: 1536px; color: #e8e8e8; font-family: 'Space Grotesk', sans-serif;
+    background:
+      radial-gradient(ellipse 70% 45% at 78% 72%, rgba(74,222,128,.16), transparent 70%),
+      radial-gradient(ellipse 60% 40% at 10% 0%, rgba(74,222,128,.08), transparent 70%),
+      #0a0a0b; }
+  /* A rack of nodes: rows of LEDs, some lit. */
+  .rack { position: absolute; left: 84px; right: 84px; top: 860px; height: 420px;
+    display: grid; grid-template-rows: repeat(7, 1fr); gap: 14px; }
+  .unit { border: 2px solid #1f2937; border-radius: 6px; background: #0f0f13; display: flex; align-items: center; gap: 14px; padding: 0 22px;
+    font-family: 'JetBrains Mono', monospace; font-size: 18px; color: #555561; }
+  .led { width: 12px; height: 12px; border-radius: 50%; background: #1f2937; }
+  .on { background: #4ade80; box-shadow: 0 0 12px #4ade80; }
+  .warn { background: #f6c177; box-shadow: 0 0 10px #f6c177; }
+  .unit .id { margin-left: auto; }
+  .unit .rate { color: #4ade80; min-width: 210px; text-align: right; }
+  .top { position: absolute; top: 104px; left: 84px; right: 84px; }
+  .kicker { font-family: 'JetBrains Mono', monospace; font-size: 24px; letter-spacing: .3em; color: #4ade80; text-transform: uppercase; display: flex; align-items: center; gap: 18px; }
+  .kicker::after { content: ''; flex: 1; height: 2px; background: linear-gradient(to right, #4ade80, transparent); }
+  .prompt { font-family: 'JetBrains Mono', monospace; font-size: 30px; color: #6b7280; margin-top: 64px; }
+  .prompt b { color: #4ade80; font-weight: 400; }
+  h1 { margin: 22px 0 0; font-weight: 700; letter-spacing: -.04em; line-height: .92; }
+  h1 .a { display: block; font-size: 132px; }
+  h1 .b { display: block; font-size: 132px; color: #4ade80; text-shadow: 0 0 40px rgba(74,222,128,.35); }
+  .sub { margin-top: 42px; font-size: 44px; line-height: 1.18; font-weight: 500; color: #d4d4d4; max-width: 820px; }
+  .sub em { font-style: normal; color: #f6c177; }
+  .bottom { position: absolute; left: 84px; right: 84px; bottom: 84px; display: flex; justify-content: space-between; align-items: flex-end; font-family: 'JetBrains Mono', monospace; }
+  .brand { font-size: 46px; font-weight: 700; color: #4ade80; }
+  .tag { font-size: 21px; color: #6b7280; text-align: right; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <div class="cover">
+    <div class="top">
+      <div class="kicker">operator handbook · 2026</div>
+      <div class="prompt">$ <b>c0mpute worker start</b></div>
+      <h1><span class="a">Run a</span><span class="b">c0mpute node</span></h1>
+      <div class="sub">Hardware rental arbitrage, <em>with the math left in</em></div>
+    </div>
+    <div class="rack">
+      <div class="unit"><span class="led on"></span><span class="led on"></span>rtx-3090 · infernet<span class="id">rent $0.11/h</span><span class="rate">price ~2x cost</span></div>
+      <div class="unit"><span class="led on"></span><span class="led"></span>cpu-16c · transcode,tts<span class="id">owned</span><span class="rate">power only</span></div>
+      <div class="unit"><span class="led warn"></span><span class="led"></span>rtx-4090 · pool slot 2<span class="id">idle 14m</span><span class="rate">destroy at 15</span></div>
+      <div class="unit"><span class="led on"></span><span class="led on"></span>vps-4c · storage,crawl<span class="id">rent $6/mo</span><span class="rate">break-even?</span></div>
+      <div class="unit"><span class="led"></span><span class="led"></span>rtx-3060 · stopped<span class="id">disk still bills</span><span class="rate">count it</span></div>
+      <div class="unit"><span class="led on"></span><span class="led"></span>m2-max · music<span class="id">owned</span><span class="rate">power only</span></div>
+      <div class="unit"><span class="led on"></span><span class="led on"></span>autoscale · reinvest 0.8<span class="id">profit only</span><span class="rate">never principal</span></div>
+    </div>
+    <div class="bottom">
+      <div class="brand">c0mpute</div>
+      <div class="tag">install · price · rent · autoscale<br>and when not to</div>
+    </div>
+  </div>
+</body>
+</html>

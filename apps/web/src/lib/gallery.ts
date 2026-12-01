@@ -187,4 +187,10 @@ export const BUILT_WITH = [
   "fine-tune",
   "model router",
   "c0mpute apps",
+  "c0mpute cloud desktop",
+  "c0mpute exec",
+  "c0mpute marketer",
+  "c0mpute builder",
+  "c0mpute remote browser",
+  "c0mpute mac",
 ] as const;

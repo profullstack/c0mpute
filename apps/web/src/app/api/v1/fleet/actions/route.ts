@@ -24,7 +24,7 @@ export async function POST(req: Request) {
   if (!sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
   const body = (await req.json().catch(() => ({}))) as { action?: unknown; nodes?: unknown; tag?: unknown; all?: unknown; args?: unknown };
   const action = typeof body.action === "string" ? body.action : "";
-  if (!isFleetAction(action)) return json({ error: { message: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, rename, tag, untag, set-tags, cost or unlink", code: 400 } }, 400);
+  if (!isFleetAction(action)) return json({ error: { message: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, name, rename, tag, untag, set-tags, cost or unlink", code: 400 } }, 400);
   const fleet = await fleetFor(user.id);
   const targets = selectNodes(fleet.nodes, body);
   if (typeof targets === "string") return json({ error: { message: targets, code: 400 } }, 400);

@@ -433,6 +433,15 @@ pub struct Options {
     /// have a file one of its labelers labelled with a `refuse` action
     /// (DIP-0036, see [`policy`]). `None` (the default): every site is held.
     pub moderation: Option<Arc<crate::moderation::Gate>>,
+    /// Check the sites held before a restart in the background instead of
+    /// before [`Hosting::start`] returns. That check stats every chunk of
+    /// every held site: on a multi-TiB node under load it took over an hour,
+    /// and the worker's gateway (HTTP on :7777, app uploads included) only
+    /// listens once hosting has started, so every auto-update took the
+    /// gateway down for that long. The gossip, announce and repair loops still
+    /// start only after the check. Off by default (tests restart nodes and
+    /// expect the catalog back when `start` returns); the worker turns it on.
+    pub restore_in_background: bool,
 }
 
 impl Default for Options {
@@ -455,6 +464,7 @@ impl Default for Options {
             site_host_suffix: None,
             sandbox_shared_sites: None,
             moderation: None,
+            restore_in_background: false,
         }
     }
 }
@@ -585,8 +595,27 @@ impl Hosting {
                 map.apply_record(rec);
             }
         }
-        // Sites held before a restart: keep them only if their chunks are
-        // still here.
+        if opts.restore_in_background {
+            let bg = h.clone();
+            tokio::spawn(async move {
+                let started = Instant::now();
+                bg.restore_catalog(catalog).await;
+                info!(secs = started.elapsed().as_secs(), "hosting: sites held before the restart checked");
+                if let Err(e) = bg.start_loops().await {
+                    tracing::warn!(err = %e, "hosting: not started");
+                }
+            });
+        } else {
+            h.restore_catalog(catalog).await;
+            h.start_loops().await?;
+        }
+        Ok(h)
+    }
+
+    /// Sites held before a restart: keep them only if their chunks are
+    /// still here.
+    async fn restore_catalog(&self, catalog: Catalog) {
+        let h = self;
         for (id, rec) in catalog.sites {
             match catalog.stripes.get(&id) {
                 Some(groups) => {
@@ -607,14 +636,19 @@ impl Hosting {
             }
             h.0.map.write().await.apply_record(rec);
         }
-        net.subscribe(TOPIC).await.context("subscribe to hosting topic")?;
-        h.spawn_gossip_reader();
-        h.spawn_announcer();
-        h.spawn_repair();
-        h.spawn_challenger();
-        h.spawn_policy();
-        net.register_rpc(RPC_RECORD, Arc::new(RecordRpc(h.clone())));
-        Ok(h)
+    }
+
+    /// Join the hosting topic and start the gossip, announce, repair,
+    /// challenge and policy loops.
+    async fn start_loops(&self) -> Result<()> {
+        self.0.net.subscribe(TOPIC).await.context("subscribe to hosting topic")?;
+        self.spawn_gossip_reader();
+        self.spawn_announcer();
+        self.spawn_repair();
+        self.spawn_challenger();
+        self.spawn_policy();
+        self.0.net.register_rpc(RPC_RECORD, Arc::new(RecordRpc(self.clone())));
+        Ok(())
     }
 
     pub fn peer_id(&self) -> &str {
