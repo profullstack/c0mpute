@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { Sql } from "../chat/store";
 import { accessToken } from "./desktop";
+import { enabledSlugs, parsePrefs, readPrefs } from "./extensions";
 import { RENTAL_TOOLS, rentalTool } from "./mcp";
 import { chunks, createRentalsService, macPriceUsdPerDay, parseHosts, parseHostState, RentalError, validSshKey, type Charger } from "./service";
 import { createRentalsStore } from "./store";
@@ -310,5 +311,37 @@ describe("rentals", () => {
     expect((await svc.list(buyer)).length).toBe(0);
     const yes = await rentalTool("rent_box", { kind: "desktop", confirm_charge: true }, buyer, svc);
     expect(JSON.parse(yes.text).status).toBe("pending");
+  });
+});
+
+describe("browser plugins (TronBrowser store)", () => {
+  test("parsePrefs keeps store slugs, only built-ins can be off", () => {
+    expect(parsePrefs({ on: ["defpromo", "marksyncr", "defpromo"], off: ["coinpay-wallet"] })).toEqual({ on: ["defpromo"], off: ["coinpay-wallet"] });
+    expect(typeof parsePrefs({ on: ["../etc"] })).toBe("string");
+    expect(typeof parsePrefs({ off: ["defpromo"] })).toBe("string");
+    expect(typeof parsePrefs({ on: Array.from({ length: 13 }, (_, i) => `x${i}`) })).toBe("string");
+    expect(enabledSlugs(readPrefs(null))).toEqual(["marksyncr", "coinpay-wallet"]);
+  });
+
+  test("a session starts with the saved plugins and the host is told which", async () => {
+    const { svc } = setup();
+    expect((await svc.extensionPrefs(buyer)).enabled).toEqual(["marksyncr", "coinpay-wallet"]);
+    await expect(svc.saveExtensionPrefs(buyer, { on: ["bad slug"] })).rejects.toThrow("not a TronBrowser store slug");
+    const saved = await svc.saveExtensionPrefs(buyer, { on: ["defpromo"], off: ["marksyncr"] });
+    expect(saved.enabled).toEqual(["coinpay-wallet", "defpromo"]);
+
+    const r = await svc.create(buyer, { kind: "browser", minutes: 30 });
+    expect((r as { extensions?: string[] }).extensions).toEqual(["coinpay-wallet", "defpromo"]);
+    const once = await svc.create(buyer, { kind: "browser", minutes: 30, extensions: { on: [] } });
+    expect((once as { extensions?: string[] }).extensions).toEqual(["marksyncr", "coinpay-wallet"]);
+    await expect(svc.create(buyer, { kind: "browser", minutes: 30, extensions: { on: ["UPPER"] } })).rejects.toThrow("store slug");
+
+    const { rentals } = await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["browser"], free: 4, rentals: [] })!);
+    const mine = rentals.find((x) => x.id === r.id)!;
+    expect(mine.extensions).toEqual(["defpromo"]);
+    expect(mine.extensions_off).toEqual(["marksyncr"]);
+    const plain = rentals.find((x) => x.id === once.id)!;
+    expect(plain.extensions).toBeUndefined();
+    expect(plain.extensions_off).toBeUndefined();
   });
 });
