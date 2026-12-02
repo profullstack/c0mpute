@@ -791,9 +791,10 @@ mod tests {
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
         let cfg = RentConfig::default();
         assert!(cfg.kinds.contains(&Kind::W3bs), "offered by default, like the shell");
-        assert!(refuse(&w, &cfg, 200).is_none());
-        assert!(refuse(&Desired { ssh_key: None, ..w.clone() }, &cfg, 200).is_some(), "a W3BS OS box needs an SSH key");
-        assert!(refuse(&Desired { ssh_key: Some("not a key".into()), ..w.clone() }, &cfg, 200).is_some());
+        let now = 2_000_000_000 - 86_400;
+        assert!(refuse(&w, &cfg, now).is_none());
+        assert!(refuse(&Desired { ssh_key: None, ..w.clone() }, &cfg, now).is_some(), "a W3BS OS box needs an SSH key");
+        assert!(refuse(&Desired { ssh_key: Some("not a key".into()), ..w.clone() }, &cfg, now).is_some());
         assert_eq!(Kind::parse("w3bs"), Some(Kind::W3bs));
         assert_eq!(Kind::W3bs.name(), "w3bs");
         assert!(Kind::W3bs.ssh() && !Kind::W3bs.loopback_only() && Kind::W3bs.docker());
