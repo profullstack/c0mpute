@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { keyAction, SELECTION_EXPRESSION, type KeyLike } from "./browse-link";
+import { keyAction, parseSelectMenu, SELECT_HOOK, SELECT_OPEN_EXPRESSION, selectChooseExpression, SELECTION_EXPRESSION, type KeyLike } from "./browse-link";
 
 const k = (key: string, more: Partial<KeyLike> = {}): KeyLike => ({
   key,
@@ -72,5 +72,31 @@ describe("SELECTION_EXPRESSION", () => {
     expect(SELECTION_EXPRESSION.trim().endsWith("})()")).toBe(true);
     // Text fields first: window.getSelection() does not see their selection.
     expect(SELECTION_EXPRESSION.indexOf("selectionStart")).toBeLessThan(SELECTION_EXPRESSION.indexOf("getSelection()"));
+  });
+});
+
+describe("remote <select> menus", () => {
+  test("the hook and expressions are valid scripts", () => {
+    for (const src of [SELECT_HOOK, SELECT_OPEN_EXPRESSION, selectChooseExpression(3), selectChooseExpression(-1)]) expect(() => new Function(src)).not.toThrow();
+  });
+  test("choose picks the option and fires input + change once", () => {
+    const fired: string[] = [];
+    const s = { isConnected: true, selectedIndex: 0, options: [{ disabled: false }, { disabled: false }, { disabled: true }], dispatchEvent: (e: { type: string }) => fired.push(e.type), focus: () => {} };
+    class Ev {
+      constructor(public type: string) {}
+    }
+    const run = (i: number) => new Function("window", "Event", `return ${selectChooseExpression(i)}`)({ __c0SelectOpen: s }, Ev);
+    expect(run(1)).toBe(true);
+    expect(s.selectedIndex).toBe(1);
+    expect(fired).toEqual(["input", "change"]);
+    expect(run(2)).toBe(false); // disabled option
+    expect(run(-1)).toBe(false); // closed without a choice
+  });
+  test("parseSelectMenu accepts the open result and rejects junk", () => {
+    const ok = JSON.stringify({ selected: 0, rect: { x: 1, y: 2, width: 3, height: 4 }, options: [{ i: 0, label: "CA", disabled: false, group: null }] });
+    expect(parseSelectMenu(ok)?.options[0]?.label).toBe("CA");
+    expect(parseSelectMenu(null)).toBeNull();
+    expect(parseSelectMenu("not json")).toBeNull();
+    expect(parseSelectMenu(JSON.stringify({ selected: 0, rect: {}, options: [] }))).toBeNull();
   });
 });
