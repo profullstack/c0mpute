@@ -4,7 +4,8 @@
 set -euo pipefail
 B=${1:?base url}; T=${2:?token}
 H=(-H "authorization: Bearer $T" -H 'content-type: application/json')
-fail() { echo "FAIL: $*" >&2; exit 1; }
+# Never print the token: failure lines echo the curl arguments, which carry it.
+fail() { local msg="$*"; echo "FAIL: ${msg//$T/<token>}" >&2; exit 1; }
 req() { curl -sS -w '\n%{http_code}' "$@"; }
 check() { # check <expected-status> <jq-ish grep> <curl args...>
   local want=$1 grep=$2; shift 2
