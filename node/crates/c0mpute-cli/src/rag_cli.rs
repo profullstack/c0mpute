@@ -33,8 +33,7 @@ use crate::db_cli::{DEFAULT_GATEWAY, DbConn};
 /// string bound to a jsonb parameter), so unwrap that case.
 const META: &str =
     "CASE jsonb_typeof(metadata) WHEN 'string' THEN (metadata#>>'{}')::jsonb ELSE metadata END";
-const TMETA: &str =
-    "CASE jsonb_typeof(t.metadata) WHEN 'string' THEN (t.metadata#>>'{}')::jsonb ELSE t.metadata END";
+const TMETA: &str = "CASE jsonb_typeof(t.metadata) WHEN 'string' THEN (t.metadata#>>'{}')::jsonb ELSE t.metadata END";
 /// Answers stick to the sources: low sampling temperature.
 const ANSWER_TEMPERATURE: f32 = 0.2;
 /// Texts per `embed.text` job (the workload takes up to [`embed::MAX_TEXTS`]).
