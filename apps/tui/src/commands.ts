@@ -29,6 +29,7 @@ export type Command =
   | { kind: "new" }
   | { kind: "help" }
   | { kind: "jobs" }
+  | { kind: "extensions"; action: "list" | "on" | "off"; slug?: string }
   | { kind: "history" }
   | { kind: "open"; target: string }
   | { kind: "error"; message: string };
@@ -59,6 +60,7 @@ export const HELP_COMMANDS: [string, string][] = [
   ["/new", "start a new conversation"],
   ["/history", "your conversations (synced to your account: web, TUI and CLI share them)"],
   ["/open <n|id>", "switch to one from /history"],
+  ["/extensions [on|off <slug>]", "browser plugins your remote browser sessions start with (TronBrowser store, hosted on c0mpute; MarkSyncr and CoinPay Wallet built in)"],
   ["/jobs", "go to the Jobs tab"],
   ["/help", "this list"],
 ];
@@ -105,6 +107,12 @@ export function parseLine(input: string): Command | null {
         return { kind: "help" };
       case "jobs":
         return { kind: "jobs" };
+      case "extensions":
+      case "ext": {
+        const m = /^(on|off)\s+([a-z0-9][a-z0-9-]{0,63})$/.exec(arg?.trim() ?? "");
+        if (m) return { kind: "extensions", action: m[1] as "on" | "off", slug: m[2] };
+        return arg?.trim() ? { kind: "error", message: "usage: /extensions [on|off <store slug>]" } : { kind: "extensions", action: "list" };
+      }
       case "history":
       case "chats":
         return { kind: "history" };

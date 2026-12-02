@@ -7,6 +7,7 @@
 
 import { BROWSE_GATEWAY } from "./browser";
 import { navigableUrl, withPage, type Page } from "./cdp";
+import { storeExtensions } from "./extensions";
 import { BROWSER_BLOCK_MINUTES, BROWSER_MAX_MINUTES, BROWSER_PRICE_USD_PER_MINUTE, PRICE_USD_PER_DAY, RentalError, W3BS_PRICE_USD_PER_DAY, type Buyer, type RentalsService } from "./service";
 
 const BROWSER_PRICE = `$${BROWSER_PRICE_USD_PER_MINUTE}/minute (billed in ${BROWSER_BLOCK_MINUTES}-minute blocks while it runs)`;
@@ -60,11 +61,29 @@ export const RENTAL_TOOLS = [
       type: "object",
       properties: {
         minutes: { type: "integer", minimum: 5, maximum: BROWSER_MAX_MINUTES, description: "most minutes it may run (your spend cap)" },
+        extensions: {
+          type: "object",
+          description: "this session's plugins (TronBrowser store slugs, see browser_plugins); omit to use the saved choice",
+          properties: { on: { type: "array", items: { type: "string" } }, off: { type: "array", items: { type: "string" }, description: "built-in plugins to leave out: marksyncr, coinpay-wallet" } },
+        },
         confirm_charge: { type: "boolean", description: `true: the person agreed to ${BROWSER_PRICE}` },
       },
       required: ["confirm_charge"],
     },
     annotations: { title: "Start a remote browser", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
+  {
+    name: "browser_plugins",
+    description:
+      "The plugins remote browser sessions start with: extensions from the TronBrowser store (tronbrowser.dev/store). MarkSyncr (bookmark sync) and CoinPay Wallet are built in and on unless switched off. Without on/off: list the store and the saved choice. With on (store slugs to add) and/or off (built-ins to leave out): save a new choice, replacing the old one; it applies to the next session.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        on: { type: "array", items: { type: "string" }, description: "store slugs every new session starts with" },
+        off: { type: "array", items: { type: "string" }, description: "built-in plugins to leave out: marksyncr, coinpay-wallet" },
+      },
+    },
+    annotations: { title: "Remote browser plugins", readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   },
   {
     name: "browser_navigate",
@@ -136,7 +155,12 @@ export async function rentalTool(name: string, args: Record<string, unknown>, us
         return out(await svc.stop(user, String(args.id ?? "")));
       case "start_browser":
         if (args.confirm_charge !== true) return { text: `Not started: tell the person it costs ${BROWSER_PRICE} from their c0mpute balance, up to the minutes cap, then call again with confirm_charge: true.`, isError: true };
-        return out(await svc.create(user, { kind: "browser", minutes: args.minutes }));
+        return out(await svc.create(user, { kind: "browser", minutes: args.minutes, ...(args.extensions !== undefined ? { extensions: args.extensions } : {}) }));
+      case "browser_plugins": {
+        const mine = args.on !== undefined || args.off !== undefined ? await svc.saveExtensionPrefs(user, { on: args.on, off: args.off }) : await svc.extensionPrefs(user);
+        const store = await storeExtensions().catch(() => []);
+        return out({ mine, store: store.map((x) => ({ slug: x.slug, name: x.name, summary: x.summary, bundled: x.bundled, on: mine.enabled.includes(x.slug) })) });
+      }
       case "browser_navigate": {
         const url = navigableUrl(args.url);
         if (!url) return { text: "url: an http or https address", isError: true };

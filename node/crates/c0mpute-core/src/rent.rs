@@ -337,6 +337,10 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         Kind::Browser => {
             env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into()));
             if !d.extensions.is_empty() {
+                // Plugins come from the c0mpute network: c0mpute.com/api/store
+                // serves the TronBrowser store's API over the c0mpute-hosted
+                // "browser-plugins" site, so downloads come from gateways.
+                env.push(("TRONBROWSER_STORE".into(), crate::browse::PLUGIN_STORE.into()));
                 env.push(("TRON_EXTENSIONS".into(), d.extensions.join(",")));
             }
             if !d.extensions_off.is_empty() {
@@ -810,6 +814,7 @@ mod tests {
         let p = Desired { extensions: vec!["defpromo".into(), "b1dz-sync".into()], extensions_off: vec!["marksyncr".into()], ..b.clone() };
         let pj = create_argv(&p, 28003).join(" ");
         assert!(pj.contains("TRON_EXTENSIONS=defpromo,b1dz-sync") && pj.contains("TRON_EXTENSIONS_OFF=marksyncr"), "{pj}");
+        assert!(pj.contains("TRONBROWSER_STORE=https://c0mpute.com"), "plugins come from the c0mpute network: {pj}");
         let soon = 2_000_000_000 - 3_600;
         assert_eq!(refuse(&p, &RentConfig::default(), soon), None);
         for bad in ["UPPER", "-x", "a b", "../x", "a,b", ""] {

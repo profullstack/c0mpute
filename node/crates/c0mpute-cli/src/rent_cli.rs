@@ -99,8 +99,31 @@ enum Sub {
         /// blocks as it runs, from the moment it is up.
         #[arg(long, default_value_t = 30)]
         minutes: u32,
+        /// TronBrowser store plugin (slug) for this session only; repeat for more.
+        /// Without --plugin/--no-plugin the session uses your saved plugins
+        /// (`c0mpute rent plugins`).
+        #[arg(long = "plugin", value_name = "SLUG")]
+        plugin: Vec<String>,
+        /// Leave a built-in plugin (marksyncr, coinpay-wallet) out of this session.
+        #[arg(long = "no-plugin", value_name = "SLUG")]
+        no_plugin: Vec<String>,
         #[arg(long)]
         no_wait: bool,
+    },
+    /// Browser plugins your sessions start with: extensions from the
+    /// TronBrowser store (tronbrowser.dev/store). MarkSyncr and CoinPay Wallet
+    /// are built in and on unless switched off. No flags: list the store and
+    /// your choice. --on/--off: save a new choice (replaces the old one).
+    Plugins {
+        /// Store plugin (slug) to start every session with; repeat for more.
+        #[arg(long = "on", value_name = "SLUG")]
+        on: Vec<String>,
+        /// Built-in plugin to leave out (marksyncr, coinpay-wallet); repeat for more.
+        #[arg(long = "off", value_name = "SLUG")]
+        off: Vec<String>,
+        /// Back to the built-in plugins only.
+        #[arg(long, conflicts_with_all = ["on", "off"])]
+        reset: bool,
     },
     /// Your rentals.
     #[command(alias = "ls")]
@@ -502,9 +525,38 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "mac", "days": days, "accept_apple_sla": true}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
-        Sub::Browser { minutes, no_wait } => {
-            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "browser", "minutes": minutes}))).await?;
+        Sub::Browser { minutes, plugin, no_plugin, no_wait } => {
+            let mut body = json!({"kind": "browser", "minutes": minutes});
+            if !plugin.is_empty() || !no_plugin.is_empty() {
+                body["extensions"] = json!({"on": plugin, "off": no_plugin});
+            }
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(body)).await?;
             finish(&url, &key, r, no_wait, cli.json).await
+        }
+        Sub::Plugins { on, off, reset } => {
+            let v = if reset || !on.is_empty() || !off.is_empty() {
+                call(&url, &key, reqwest::Method::PUT, "/api/v1/rentals/extensions", Some(json!({"on": on, "off": off}))).await?
+            } else {
+                call(&url, &key, reqwest::Method::GET, "/api/v1/rentals/extensions", None).await?
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let enabled: Vec<&str> = v["mine"]["enabled"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+            if let Some(store) = v["store"].as_array() {
+                for x in store {
+                    let slug = x["slug"].as_str().unwrap_or("?");
+                    let on = if enabled.contains(&slug) { "on " } else { "off" };
+                    let built = if x["bundled"].as_bool() == Some(true) { " (built in)" } else { "" };
+                    println!("{on}  {slug:<20} {}{built}  {}", x["name"].as_str().unwrap_or(""), x["summary"].as_str().unwrap_or(""));
+                }
+                if let Some(e) = v["store_error"].as_str() {
+                    eprintln!("{e}");
+                }
+            }
+            println!("your sessions start with: {}", if enabled.is_empty() { "no plugins".to_string() } else { enabled.join(", ") });
+            Ok(())
         }
         Sub::Cdp { id, listen, view } => {
             let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
