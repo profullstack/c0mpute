@@ -19,6 +19,11 @@ import {
   type KeyLike,
   modifiers,
   parseBrowseLink,
+  parseSelectMenu,
+  SELECT_HOOK,
+  SELECT_OPEN_EXPRESSION,
+  selectChooseExpression,
+  type SelectMenu,
   toPage,
   urlFromBar,
   viewLinkFor,
@@ -501,6 +506,8 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   const [editing, setEditing] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [copied, setCopied] = useState("");
+  // A remote <select> that was clicked: its options, drawn here (see SELECT_HOOK).
+  const [menu, setMenu] = useState<(SelectMenu & { left: number; top: number; maxHeight: number }) | null>(null);
   // The hidden input that carries keys to the remote page has focus.
   const [typing, setTyping] = useState(false);
   // Extensions loaded in the remote browser (its toolbar is not in the screencast, so they are listed here).
@@ -581,9 +588,16 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
         return;
       }
       setStatus("");
+      if (control) {
+        // <select> menus are drawn here, not by the remote browser (see SELECT_HOOK).
+        send("Page.addScriptToEvaluateOnNewDocument", { source: SELECT_HOOK }).catch(() => {});
+        send("Runtime.evaluate", { expression: SELECT_HOOK }).catch(() => {});
+      }
       const box = img.current?.parentElement?.getBoundingClientRect();
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      await send("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: Math.round((box?.width ?? 1280) * dpr), maxHeight: Math.round((box?.height ?? 800) * dpr), everyNthFrame: 1 });
+      // Frames at CSS-pixel size, JPEG 60: every frame crosses node -> gateway -> here and
+      // the next waits for its ack, so bytes are latency. At devicePixelRatio 2 a frame
+      // was 4x the pixels for a sharpness nobody notices on a remote page.
+      await send("Page.startScreencast", { format: "jpeg", quality: 60, maxWidth: Math.round(box?.width ?? 1280), maxHeight: Math.round(box?.height ?? 800), everyNthFrame: 1 });
     },
     [send, control],
   );
@@ -723,6 +737,23 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
     if (!el) return null;
     const r = el.getBoundingClientRect();
     return toPage(e.clientX - r.left, e.clientY - r.top, r, { width: el.naturalWidth, height: el.naturalHeight }, meta.current);
+  };
+
+  /** After a click: if it hit a remote <select>, open its options here, under the pointer. */
+  const openSelect = async (clientX: number, clientY: number) => {
+    const r = (await send("Runtime.evaluate", { expression: SELECT_OPEN_EXPRESSION, returnByValue: true }).catch(() => ({}))) as {
+      result?: { value?: unknown };
+    };
+    const m = parseSelectMenu(r?.result?.value);
+    const screen = img.current?.parentElement?.getBoundingClientRect();
+    if (!m || !screen) return;
+    const left = Math.max(4, Math.min(clientX - screen.left, screen.width - 220));
+    const below = screen.bottom - clientY - 8;
+    const above = clientY - screen.top - 8;
+    const down = below >= 160 || below >= above;
+    const maxHeight = Math.max(120, Math.min(360, down ? below : above));
+    const top = down ? clientY - screen.top + 4 : Math.max(4, clientY - screen.top - maxHeight - 4);
+    setMenu({ ...m, left, top, maxHeight });
   };
 
   const mouse = (type: string, e: React.PointerEvent | React.MouseEvent, extra: Record<string, unknown> = {}) => {
@@ -1063,6 +1094,12 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           alt={tab?.title ? `remote page: ${tab.title}` : "remote browser"}
           draggable={false}
           onPointerDown={(e) => {
+            if (menu) {
+              // A press outside the open menu closes it, like a native one.
+              setMenu(null);
+              send("Runtime.evaluate", { expression: selectChooseExpression(-1) }).catch(() => {});
+              return;
+            }
             (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
             mouse("mousePressed", e);
             focusKeys();
@@ -1072,6 +1109,7 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
             if (control) refreshSelection();
             // iOS opens the keyboard only for a focus inside the gesture's end.
             focusKeys();
+            if (control && e.button === 0) void openSelect(e.clientX, e.clientY);
           }}
           onPointerMove={(e) => {
             const now = performance.now();
@@ -1080,6 +1118,44 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
             mouse("mouseMoved", e);
           }}
         />
+        {menu && (
+          <div
+            className="bw-select"
+            role="listbox"
+            aria-label="choose an option"
+            style={{ left: menu.left, top: menu.top, maxHeight: menu.maxHeight }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setMenu(null);
+                send("Runtime.evaluate", { expression: selectChooseExpression(-1) }).catch(() => {});
+                focusKeys();
+              }
+            }}
+          >
+            {menu.options.map((o, n) => (
+              <div key={o.i}>
+                {o.group && o.group !== menu.options[n - 1]?.group && <div className="bw-select-group">{o.group}</div>}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={o.i === menu.selected}
+                  disabled={o.disabled}
+                  autoFocus={o.i === menu.selected}
+                  className={`bw-select-opt${o.i === menu.selected ? " bw-select-on" : ""}${o.group ? " bw-select-in" : ""}`}
+                  onClick={() => {
+                    setMenu(null);
+                    send("Runtime.evaluate", { expression: selectChooseExpression(o.i) }).catch(() => {});
+                    focusKeys();
+                  }}
+                >
+                  {o.label || " "}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         {control && live && !typing && (
           <p className="bw-hint" aria-hidden="true">
             click the page to type

@@ -156,6 +156,80 @@ export const SELECTION_EXPRESSION = `(() => {
 })()`;
 
 /**
+ * Native <select> menus. Headless Chrome draws a <select>'s popup outside the
+ * page, so a screencast never shows it: a click opened a menu nobody could see
+ * or use. This hook, installed in the remote page (every frame, every new
+ * document), stops the native popup for a single-choice <select> in the top
+ * frame and parks the element; the viewer then reads it (SELECT_OPEN_EXPRESSION)
+ * and draws the options itself. Keyboard use of a focused <select> is untouched.
+ */
+export const SELECT_HOOK = `(() => {
+  if (window.__c0SelectHook || window !== window.top) return;
+  window.__c0SelectHook = true;
+  addEventListener("mousedown", (e) => {
+    const s = e.target && e.target.closest ? e.target.closest("select") : null;
+    if (!s || s.multiple || s.size > 1 || s.disabled || e.button !== 0) return;
+    e.preventDefault();
+    s.focus();
+    window.__c0Select = s;
+  }, true);
+})()`;
+
+/** Runtime.evaluate expression: the <select> just clicked, as JSON (or null), and keeps it for the choice. */
+export const SELECT_OPEN_EXPRESSION = `(() => {
+  const s = window.__c0Select;
+  window.__c0Select = null;
+  if (!s || !s.isConnected) return null;
+  window.__c0SelectOpen = s;
+  const r = s.getBoundingClientRect();
+  return JSON.stringify({
+    selected: s.selectedIndex,
+    rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+    options: Array.from(s.options).map((o, i) => ({
+      i,
+      label: (o.label || o.text || "").trim(),
+      disabled: !!(o.disabled || (o.parentElement && o.parentElement.tagName === "OPTGROUP" && o.parentElement.disabled)),
+      group: o.parentElement && o.parentElement.tagName === "OPTGROUP" ? o.parentElement.label : null,
+    })),
+  });
+})()`;
+
+/** Runtime.evaluate expression that picks option `index` on the open <select>, firing input and change like a person would. */
+export function selectChooseExpression(index: number): string {
+  const i = Math.max(-1, Math.floor(Number(index) || 0));
+  return `(() => {
+  const s = window.__c0SelectOpen;
+  window.__c0SelectOpen = null;
+  if (!s || !s.isConnected || ${i} < 0 || ${i} >= s.options.length || s.options[${i}].disabled) return false;
+  if (s.selectedIndex !== ${i}) {
+    s.selectedIndex = ${i};
+    s.dispatchEvent(new Event("input", { bubbles: true }));
+    s.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  s.focus();
+  return true;
+})()`;
+}
+
+export type SelectMenu = {
+  selected: number;
+  rect: { x: number; y: number; width: number; height: number };
+  options: { i: number; label: string; disabled: boolean; group: string | null }[];
+};
+
+/** The SELECT_OPEN_EXPRESSION result, checked; null for anything else. */
+export function parseSelectMenu(value: unknown): SelectMenu | null {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const m = JSON.parse(value) as SelectMenu;
+    if (!m || !Array.isArray(m.options) || !m.options.length || typeof m.selected !== "number" || !m.rect) return null;
+    return { selected: m.selected, rect: m.rect, options: m.options.slice(0, 2000) };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Map a point on the displayed frame to page CSS pixels. The frame is drawn
  * with object-fit: contain, so letterboxing is taken out.
  */
