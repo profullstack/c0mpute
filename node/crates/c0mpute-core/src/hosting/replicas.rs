@@ -19,7 +19,7 @@
 //! lowest-ranked free holder once the site has been over the target for a
 //! grace period, and at once above the hard ceiling ([`releases`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use c0mpute_proto::Hash;
@@ -57,6 +57,10 @@ pub struct Holding {
     pub addrs: Vec<String>,
     /// Its failure-domain id (machine + disk), when it says.
     pub machine: Option<String>,
+    /// Sites whose copy here rides on bytes it keeps for another site (see
+    /// [`releases_keeping`]): letting one go frees no disk, so these are
+    /// released last. Absent from older nodes.
+    pub shared: HashSet<String>,
 }
 
 /// Site records and receipt lists a node keeps. Both come signed, but keys
@@ -288,8 +292,23 @@ impl ReplicaMap {
                 room,
                 addrs,
                 machine: None,
+                shared: HashSet::new(),
             },
         );
+    }
+
+    /// Record which of `peer`'s copies ride on bytes it keeps for another
+    /// site (see [`Holding::shared`]).
+    pub fn set_shared(&mut self, peer: &str, shared: HashSet<String>) {
+        if let Some(h) = self.peers.get_mut(peer) {
+            h.shared = shared;
+        }
+    }
+
+    /// Whether `peer` said its copy of `site_id` rides on bytes it keeps for
+    /// another site.
+    pub fn is_shared(&self, site_id: &str, peer: &str) -> bool {
+        self.peers.get(peer).is_some_and(|h| h.shared.contains(site_id))
     }
 
     /// Record the failure domain `peer` announced (see [`Holding::machine`]).
@@ -874,6 +893,25 @@ pub fn surplus(site_id: &str, holders: &[String], max: usize) -> Option<String> 
 /// is only briefly extra (two nodes filling the same gap, a view that has not
 /// caught up yet) does not churn.
 pub fn releases(key: &str, holders: usize, free: &[String], me: &str, target: usize, max: usize, trim: bool) -> bool {
+    releases_keeping(key, holders, free, me, target, max, trim, &|_| false)
+}
+
+/// [`releases`], where a free copy that is `shared` (it rides on bytes its
+/// holder keeps for another site, so letting it go frees no disk) is
+/// released only once no unshared free copy is left. This is how the same
+/// bytes published as different sites settle on the same few nodes: the
+/// copies that cost a disk something go first.
+#[allow(clippy::too_many_arguments)]
+pub fn releases_keeping(
+    key: &str,
+    holders: usize,
+    free: &[String],
+    me: &str,
+    target: usize,
+    max: usize,
+    trim: bool,
+    shared: &dyn Fn(&str) -> bool,
+) -> bool {
     let paid = holders.saturating_sub(free.len());
     if free.len() <= target.saturating_sub(paid) {
         return false;
@@ -881,7 +919,9 @@ pub fn releases(key: &str, holders: usize, free: &[String], me: &str, target: us
     if holders <= max && !trim {
         return false;
     }
-    surplus(key, free, 0).as_deref() == Some(me)
+    let unshared: Vec<String> = free.iter().filter(|p| !shared(p)).cloned().collect();
+    let pool = if unshared.is_empty() { free } else { &unshared[..] };
+    surplus(key, pool, 0).as_deref() == Some(me)
 }
 
 /// What this node should do about one site, given the map.
@@ -940,7 +980,8 @@ pub fn decide_counting(
             return Action::Nothing;
         }
         let free: Vec<String> = holders.iter().filter(|p| !preferred.contains(p)).cloned().collect();
-        if releases(site_id, holders.len(), &free, me, target, max, trim) {
+        let shared = |p: &str| map.is_shared(site_id, p);
+        if releases_keeping(site_id, holders.len(), &free, me, target, max, trim, &shared) {
             return Action::Drop;
         }
         return Action::Nothing;
@@ -997,6 +1038,53 @@ pub fn decide_counting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unshared_free_copies_are_released_before_shared_ones() {
+        let free: Vec<String> = ["a", "b", "c", "d", "e", "f"].iter().map(|s| s.to_string()).collect();
+        let shared = |p: &str| matches!(p, "a" | "b" | "c");
+        // Six copies, three riding on bytes their nodes keep anyway: exactly
+        // one node lets go, and it is one of the three that cost a disk.
+        let going: Vec<&String> = free
+            .iter()
+            .filter(|me| releases_keeping("site", 6, &free, me, 3, 5, true, &shared))
+            .collect();
+        assert_eq!(going.len(), 1);
+        assert!(!shared(going[0]), "a shared copy was released while unshared ones remain");
+        // Only shared copies over the target: the plain rendezvous order.
+        let all_shared = |_: &str| true;
+        let going: Vec<&String> = free
+            .iter()
+            .filter(|me| releases_keeping("site", 6, &free, me, 3, 5, true, &all_shared))
+            .collect();
+        assert_eq!(going, free.iter().filter(|me| releases("site", 6, &free, me, 3, 5, true)).collect::<Vec<_>>());
+        // Never below the target, shared or not.
+        let three = &free[..3];
+        assert!(!three.iter().any(|me| releases_keeping("site", 3, three, me, 3, 5, true, &|_| false)));
+    }
+
+    #[test]
+    fn a_holder_drops_by_the_shared_flags_it_heard() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let r = rec(&kp, 1);
+        let site = r.site_id.clone();
+        let mut map = ReplicaMap::default();
+        map.apply_record(r.clone());
+        let now = Instant::now();
+        for p in ["a", "b", "c", "d", "e", "f"] {
+            map.apply_holding(p, HashMap::from([(site.clone(), (r.manifest.clone(), 1))]), now);
+        }
+        for p in ["a", "b", "c"] {
+            map.set_shared(p, HashSet::from([site.clone()]));
+        }
+        assert!(map.is_shared(&site, "a") && !map.is_shared(&site, "d") && !map.is_shared("other", "a"));
+        let dropping: Vec<&str> = ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .filter(|me| decide(&map, &site, me, true, 3, 5, true) == Action::Drop)
+            .collect();
+        assert_eq!(dropping.len(), 1);
+        assert!(["d", "e", "f"].contains(&dropping[0]));
+    }
 
     #[test]
     fn the_record_table_is_capped_and_sheds_unannounced_sites_first() {

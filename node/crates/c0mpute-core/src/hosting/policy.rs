@@ -446,6 +446,7 @@ impl Hosting {
         let held = {
             let mut cat = self.0.catalog.write().await;
             cat.stripes.remove(&rec.site_id);
+            cat.shared.remove(&rec.site_id);
             cat.sites.remove(&rec.site_id)
         };
         {
