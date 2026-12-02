@@ -1,12 +1,14 @@
-//! The host side of rent-a-shell / rent-a-desktop (DIP 0038): a node with
-//! the `rent` role polls c0mpute.com for the rentals it should run, runs them
-//! (c0mpute_core::rent), and reports their state in its next poll.
+//! The host side of rent-a-shell / rent-a-desktop (DIP 0038) and rent-a-mac
+//! (DIP 0044): a node with the `rent` role polls c0mpute.com for the rentals
+//! it should run, runs them (c0mpute_core::rent), and reports their state in
+//! its next poll.
 //!
 //! Every poll is signed with this node's identity key, and the state it
 //! reports (its readiness and every rental's status and address) is inside
 //! the signed text as a SHA-256, the same way fleet polls carry node state.
 //! c0mpute.com hands rentals only to peer ids in its C0MPUTE_RENT_HOSTS.
 
+use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,8 +52,9 @@ fn site(cfg: &c0mpute_core::Config) -> String {
         .to_string()
 }
 
-/// The JSON state a poll reports.
-pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report], running: usize) -> Value {
+/// The JSON state a poll reports. `mac_free` is 1 when this Mac can take a
+/// lessee now (Apple SLA: one at a time, held for the whole paid period).
+pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report], running: usize, mac_free: u32) -> Value {
     json!({
         "v": 1,
         "ready": r.ready(),
@@ -59,6 +62,7 @@ pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report
         "host": r.host,
         "kinds": r.kinds.iter().map(|k| k.name()).collect::<Vec<_>>(),
         "free": (cfg.max_rentals as usize).saturating_sub(running),
+        "mac_free": if r.kinds.contains(&rent::Kind::Mac) { mac_free } else { 0 },
         "version": env!("CARGO_PKG_VERSION"),
         "rentals": reports,
     })
@@ -70,7 +74,7 @@ pub fn spawn(cfg: c0mpute_core::Config) {
         let mut ready = rent::prepare(&cfg).await;
         set_last(&ready);
         if ready.ready() {
-            info!(host = ?ready.host, kinds = ?ready.kinds, "rent: hosting shells and desktops for c0mpute.com");
+            info!(host = ?ready.host, kinds = ?ready.kinds, "rent: hosting shells, desktops and browser sessions for c0mpute.com");
         } else {
             warn!(reason = ?ready.reason, "rent: not hosting yet");
         }
@@ -104,7 +108,7 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
     let now = now_s();
     let reports = rent::reports(&mut state, ready.host.as_deref(), now);
     let running = state.values().filter(|l| l.status == "running").count();
-    let st = poll_state(ready, &cfg.rent, &reports, running).to_string();
+    let st = poll_state(ready, &cfg.rent, &reports, running, c0mpute_core::rent_mac::free_slots(&state, now)).to_string();
     let msg = poll_message_with_state(&site, &peer_id, now, &st);
     let v = signed_post(&site, "/api/v1/nodes/rentals", json!({"peer_id": peer_id, "ts": now, "state": st}), &msg).await?;
     let desired: Vec<Desired> = serde_json::from_value(v["rentals"].clone()).unwrap_or_default();
@@ -127,13 +131,33 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
 /// the password c0mpute.com sent in this poll (the access token derives from
 /// it). Called after every poll, so a stopped desktop stops admitting at once.
 fn admit_desktops(state: &rent::State, desired: &[Desired]) {
-    c0mpute_core::desktop::admit().set(desktop_admits(state, desired));
+    // Desktops on loopback and Macs on the VM network share the desktop protocol.
+    let mut targets: Vec<(String, SocketAddr, String, u64)> =
+        admits(state, desired, rent::Kind::Desktop).into_iter().map(|(id, port, pw, exp)| (id, SocketAddr::from(([127, 0, 0, 1], port)), pw, exp)).collect();
+    targets.extend(mac_admits(state, desired));
+    c0mpute_core::desktop::admit().set_targets(targets);
+    // Browser sessions (DIP 0041) admit the same way: the secret c0mpute.com
+    // sent in this poll derives the control and view tokens.
+    c0mpute_core::browse::admit().set(admits(state, desired, rent::Kind::Browser));
 }
 
-pub fn desktop_admits(state: &rent::State, desired: &[Desired]) -> Vec<(String, u16, String, u64)> {
+/// Running Mac VMs: their Screen Sharing address and the password c0mpute.com sent.
+pub fn mac_admits(state: &rent::State, desired: &[Desired]) -> Vec<(String, SocketAddr, String, u64)> {
     state
         .values()
-        .filter(|l| l.kind == rent::Kind::Desktop && l.status == "running")
+        .filter(|l| l.kind == rent::Kind::Mac && l.status == "running")
+        .filter_map(|l| {
+            let addr: SocketAddr = l.addr.as_deref()?.parse().ok()?;
+            let pw = desired.iter().find(|d| d.id == l.id && d.action == "run")?.password.clone()?;
+            Some((l.id.clone(), addr, pw, l.expires))
+        })
+        .collect()
+}
+
+pub fn admits(state: &rent::State, desired: &[Desired], kind: rent::Kind) -> Vec<(String, u16, String, u64)> {
+    state
+        .values()
+        .filter(|l| l.kind == kind && l.status == "running")
         .filter_map(|l| {
             let pw = desired.iter().find(|d| d.id == l.id && d.action == "run")?.password.clone()?;
             Some((l.id.clone(), l.port, pw, l.expires))
@@ -147,12 +171,23 @@ mod tests {
 
     #[test]
     fn state_reports_readiness_and_rentals() {
-        let r = Readiness { docker: true, guard: true, host: Some("203.0.113.9".into()), kinds: vec![rent::Kind::Shell], reason: None };
+        let r = Readiness { docker: true, guard: true, host: Some("203.0.113.9".into()), kinds: vec![rent::Kind::Shell], reason: None, mac: None };
         let rep = vec![rent::Report { id: "rent_aaaaaaaa".into(), status: "running".into(), address: Some("203.0.113.9:28000".into()), expires: Some(9), error: None }];
-        let v = poll_state(&r, &rent::RentConfig::default(), &rep, 1);
+        let v = poll_state(&r, &rent::RentConfig::default(), &rep, 1, 1);
         assert_eq!(v["ready"], true);
         assert_eq!(v["free"], 3);
+        assert_eq!(v["mac_free"], 0, "only a host that offers mac reports a free Mac");
         assert_eq!(v["kinds"], json!(["shell"]));
         assert_eq!(v["rentals"][0]["address"], "203.0.113.9:28000");
+    }
+
+    #[test]
+    fn a_running_mac_is_admitted_at_its_vm_address() {
+        let mut st = rent::State::new();
+        st.insert("rent_mac00001".into(), rent::Local { id: "rent_mac00001".into(), kind: rent::Kind::Mac, port: 5900, addr: Some("192.168.64.7:5900".into()), expires: 9, status: "running".into(), error: None, ended_at: None });
+        let d = vec![Desired { id: "rent_mac00001".into(), kind: rent::Kind::Mac, action: "run".into(), expires: 9, ssh_key: None, password: Some("Correct-Horse-9".into()) }];
+        assert_eq!(mac_admits(&st, &d), vec![("rent_mac00001".to_string(), "192.168.64.7:5900".parse().unwrap(), "Correct-Horse-9".to_string(), 9)]);
+        assert!(mac_admits(&st, &[]).is_empty(), "no password in this poll: not admitted");
+        assert!(admits(&st, &d, rent::Kind::Desktop).is_empty());
     }
 }

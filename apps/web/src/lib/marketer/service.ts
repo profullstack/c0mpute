@@ -10,10 +10,14 @@
 //                   /api/v1/pricing) for the model that answered. Infernet
 //                   bills these tokens to the renter as ordinary chat usage.
 //   host_usd      = the run's wall-clock seconds x C0MPUTE_MARKETER_HOST_USD_PER_HOUR.
-//   cost_usd      = inference_usd + host_usd
-//   fee_usd       = inference_usd + 2 x host_usd, charged as Infernet usage
+//   fallback_usd  = tokens x list price of OpenAI/Anthropic for any call the
+//                   c0mpute network could not answer in time (lib/ai/fallback.ts),
+//                   from the provider's own usage numbers. We pay that bill, so
+//                   it is its own named line ("fallback: anthropic ...").
+//   cost_usd      = inference_usd + fallback_usd + host_usd
+//   fee_usd       = 2 x cost_usd - inference_usd, charged as Infernet usage
 //                   kind "rent.marketer" (house), idempotent per run.
-// So the renter pays inference_usd + fee_usd = 2 x cost_usd. A run that never
+// So the renter pays inference_usd + fee_usd = 2 x cost_usd, fallback included. A run that never
 // reached the model (site unreadable, paused, over the cap, no balance)
 // charges nothing. The renter's spend cap stops the marketer before a run
 // that could cross it.
@@ -61,7 +65,20 @@ export type ChargeResult = { charged: true; balance_usd: number | null } | { cha
 export type Charger = (subject: string, body: { idem_key: string; kind: string; cost_usd: number; meta: Record<string, unknown> }) => Promise<ChargeResult>;
 export type Price = { input_per_m_usd: number; output_per_m_usd: number };
 export type LlmMessage = { role: "system" | "user"; content: string };
-export type LlmResult = { text: string; model: string; prompt_tokens: number; completion_tokens: number };
+export type LlmResult = {
+  text: string;
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  /** Who answered: "c0mpute" (billed by the network) or a paid fallback ("openai", "anthropic"). Missing means c0mpute. */
+  provider?: string;
+  /** A paid fallback's cost to us at list price (0 or missing for c0mpute). */
+  cost_usd?: number;
+  /** The cost-breakdown line for a paid fallback. */
+  cost_line?: string | null;
+};
+/** True when a paid provider answered (its cost is ours, so it goes in the fee). */
+export const isFallback = (r: LlmResult) => !!r.provider && r.provider !== "c0mpute";
 /** Thrown by `llm` when the renter's balance cannot pay for inference (stop, do not try another model). */
 export class OutOfBalance extends Error {}
 export type Page = { title: string | null; description: string | null; text: string };
@@ -78,6 +95,8 @@ export type MarketerDeps = {
   price: (model: string) => Promise<Price | null>;
   /** The models runs prefer (the first one's price bounds the cap check). */
   models: string[];
+  /** The dearest paid fallback's list price (bounds the cap check too), or null with no paid fallback. */
+  fallbackPrice?: Price | null;
   /** Read a public https page (no private addresses), or null. */
   readPage: (url: string) => Promise<Page | null>;
   /** Shape check for a public https URL (no DNS); normalized href or null. */
@@ -94,20 +113,33 @@ const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
 const usd = (n: number) => `$${n < 0.01 && n > 0 ? n.toFixed(6) : n.toFixed(2)}`;
 
 /** What one run costs us, and what the renter pays for it. */
-export function runMoney(o: { prompt_tokens: number; completion_tokens: number; price: Price | null; seconds: number; hostUsdPerHour: number }) {
+export function runMoney(o: { prompt_tokens: number; completion_tokens: number; price: Price | null; seconds: number; hostUsdPerHour: number; fallbackUsd?: number }) {
   const inference = o.price ? (o.prompt_tokens * o.price.input_per_m_usd + o.completion_tokens * o.price.output_per_m_usd) / 1e6 : 0;
+  const fallback = Math.max(0, o.fallbackUsd ?? 0);
   const host = (Math.max(0, o.seconds) / 3600) * o.hostUsdPerHour;
-  const cost = inference + host;
+  const cost = inference + fallback + host;
   // The renter already pays `inference` to the network for the tokens; the fee
-  // adds the same again plus twice the host time, so the total is 2x cost.
+  // is the rest of 2x cost: inference again, twice the paid fallback (which
+  // nobody else bills) and twice the host time.
   const fee = MARKUP * cost - inference;
-  return { inference_usd: round6(inference), host_usd: round6(host), cost_usd: round6(cost), fee_usd: round6(fee), total_usd: round6(MARKUP * cost) };
+  return { inference_usd: round6(inference), fallback_usd: round6(fallback), host_usd: round6(host), cost_usd: round6(cost), fee_usd: round6(fee), total_usd: round6(MARKUP * cost) };
 }
 
-/** The most one run could cost the renter (both parts), for the spend cap. */
-export function maxRunUsd(price: Price | null, hostUsdPerHour: number): number {
-  const p = price ?? { input_per_m_usd: 2, output_per_m_usd: 2 };
-  return runMoney({ prompt_tokens: MAX_INPUT_TOKENS, completion_tokens: MAX_TOKENS.brief + MAX_TOKENS.posts, price: p, seconds: MAX_RUN_SECONDS, hostUsdPerHour }).total_usd;
+/** The dearer of two prices, part by part (null when both are). */
+export function worstOf(a: Price | null | undefined, b: Price | null | undefined): Price | null {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  return { input_per_m_usd: Math.max(a.input_per_m_usd, b.input_per_m_usd), output_per_m_usd: Math.max(a.output_per_m_usd, b.output_per_m_usd) };
+}
+
+/** Extra output a paid fallback may spend thinking, per call (lib/ai/fallback.ts PAID_OUTPUT_ALLOWANCE). */
+export const FALLBACK_OUTPUT_ALLOWANCE = 2048;
+
+/** The most one run could cost the renter (both parts), for the spend cap; a paid fallback's price counts when it is dearer. */
+export function maxRunUsd(price: Price | null, hostUsdPerHour: number, fallbackPrice: Price | null = null): number {
+  const p = worstOf(price, fallbackPrice) ?? { input_per_m_usd: 2, output_per_m_usd: 2 };
+  const extra = fallbackPrice ? 2 * FALLBACK_OUTPUT_ALLOWANCE : 0;
+  return runMoney({ prompt_tokens: MAX_INPUT_TOKENS, completion_tokens: MAX_TOKENS.brief + MAX_TOKENS.posts + extra, price: p, seconds: MAX_RUN_SECONDS, hostUsdPerHour }).total_usd;
 }
 
 /** Drop <think> blocks and fences, and the em dashes models love. */
@@ -162,6 +194,8 @@ export function view(m: Marketer, runs: Run[] = []) {
       tokens: { prompt: r.prompt_tokens, completion: r.completion_tokens },
       cost_usd: r.cost_usd,
       inference_usd: r.inference_usd,
+      fallback_usd: r.fallback_usd,
+      fallback: r.fallback,
       host_usd: r.host_usd,
       fee_usd: r.fee_usd,
       paid_usd: round6(r.inference_usd + (r.charged ? r.fee_usd : 0)),
@@ -196,7 +230,7 @@ export function createMarketerService(d: MarketerDeps) {
 
   async function capEstimate(): Promise<number> {
     const p = d.models[0] ? await d.price(d.models[0]).catch(() => null) : null;
-    return maxRunUsd(p, d.hostUsdPerHour);
+    return maxRunUsd(p, d.hostUsdPerHour, d.fallbackPrice ?? null);
   }
 
   function openCreds(m: Marketer): Creds {
@@ -227,6 +261,8 @@ export function createMarketerService(d: MarketerDeps) {
       prompt_tokens: 0,
       completion_tokens: 0,
       inference_usd: 0,
+      fallback_usd: 0,
+      fallback: null,
       host_seconds: 0,
       host_usd: 0,
       cost_usd: 0,
@@ -242,6 +278,8 @@ export function createMarketerService(d: MarketerDeps) {
     let model: string | null = null;
     let priceOf: Price | null = null;
     let inference = 0;
+    let fallback = 0;
+    const fallbackLines: string[] = [];
     const posts: PostRecord[] = [];
     let error: string | null = null;
     let brief = m.brief;
@@ -250,9 +288,17 @@ export function createMarketerService(d: MarketerDeps) {
 
     const ask = async (messages: LlmMessage[], max: number) => {
       const r = await d.llm(m.coinpay_sub, messages, max);
+      if (isFallback(r)) {
+        model ??= `${r.provider}:${r.model}`;
+        // We paid OpenAI/Anthropic for this one: it is a cost line of its own,
+        // not network tokens (the network billed the renter nothing for it).
+        fallback += Math.max(0, r.cost_usd ?? 0);
+        fallbackLines.push(r.cost_line ?? `fallback: ${r.provider} ${r.model}, ${r.prompt_tokens + r.completion_tokens} tokens, ${usd(r.cost_usd ?? 0)}`);
+        return cleanText(r.text);
+      }
+      model = r.model;
       prompt += r.prompt_tokens;
       completion += r.completion_tokens;
-      model = r.model;
       const p = await d.price(r.model).catch(() => null);
       if (p) {
         priceOf = p;
@@ -366,10 +412,11 @@ export function createMarketerService(d: MarketerDeps) {
     // 5. Money: nothing when the model never ran.
     const t1 = now();
     const seconds = (t1.getTime() - t0.getTime()) / 1000;
-    const ran = prompt + completion > 0;
+    const ran = prompt + completion > 0 || fallbackLines.length > 0;
     const inferenceUsd = round6(inference);
+    const fallbackUsd = round6(fallback);
     const hostUsd = ran ? round6((seconds / 3600) * d.hostUsdPerHour) : 0;
-    const costUsd = round6(inferenceUsd + hostUsd);
+    const costUsd = round6(inferenceUsd + fallbackUsd + hostUsd);
     // The renter pays the tokens to the network; the fee is the rest of 2x cost.
     const feeUsd = ran ? round6(MARKUP * costUsd - inferenceUsd) : 0;
     let charged = false;
@@ -378,7 +425,7 @@ export function createMarketerService(d: MarketerDeps) {
       if (await admin(m.coinpay_sub)) {
         chargeError = "house account: fee not charged";
       } else {
-        const c = await d.charge(m.coinpay_sub, { idem_key: `mkt:${m.id}:run:${run.id}`, kind: KIND, cost_usd: feeUsd, meta: { marketer: m.id, run: run.id, c0mpute_user: m.user_id, cost_usd: costUsd, model } });
+        const c = await d.charge(m.coinpay_sub, { idem_key: `mkt:${m.id}:run:${run.id}`, kind: KIND, cost_usd: feeUsd, meta: { marketer: m.id, run: run.id, c0mpute_user: m.user_id, cost_usd: costUsd, fallback_usd: fallbackUsd, model } });
         if ("error" in c) chargeError = c.error;
         else if (!c.charged) chargeError = c.reason;
         else charged = true;
@@ -397,7 +444,7 @@ export function createMarketerService(d: MarketerDeps) {
       cards.length ? `${cards.length} hand-off card(s) to post yourself: ${cards.map((p) => NETWORK_LABEL[p.network as HandoffNetwork]).join(", ")}.` : "",
       earlier.length ? `Last 14 days on earlier posts: ${likes} likes, ${reposts} reposts, ${replies} replies.` : "",
       ran
-        ? `This run: ${prompt + completion} tokens on ${model ?? "?"} (${usd(inferenceUsd)} network price${priceOf ? "" : ", price unavailable so not marked up"}), ${Math.round(seconds)} s of server time (${usd(hostUsd)}). Cost ${usd(costUsd)}; you paid ${usd(paid)} (2x cost${charged ? "" : chargeError ? `; fee not charged: ${chargeError}` : ""}).`
+        ? `This run: ${prompt + completion} tokens on the c0mpute network${prompt + completion ? ` (${model ?? "?"}, ${usd(inferenceUsd)} network price${priceOf ? "" : ", price unavailable so not marked up"})` : ""}${fallbackLines.length ? `, ${fallbackLines.join("; ")}` : ""}, ${Math.round(seconds)} s of server time (${usd(hostUsd)}). Cost ${usd(costUsd)}; you paid ${usd(paid)} (2x cost${charged ? "" : chargeError ? `; fee not charged: ${chargeError}` : ""}).`
         : "Nothing ran, nothing charged.",
       `Total so far: ${usd(m.spent_usd + paid)} of your ${usd(m.cap_usd)} cap.`,
     ].filter(Boolean);
@@ -409,6 +456,8 @@ export function createMarketerService(d: MarketerDeps) {
       prompt_tokens: prompt,
       completion_tokens: completion,
       inference_usd: inferenceUsd,
+      fallback_usd: fallbackUsd,
+      fallback: fallbackLines.length ? fallbackLines.join("\n") : null,
       host_seconds: Math.round(seconds),
       host_usd: hostUsd,
       cost_usd: costUsd,

@@ -1,0 +1,11 @@
+// Local to remote to local: read here, transform on the network, write here.
+const { readFileSync, writeFileSync } = await import("node:fs")
+const log = readFileSync("data/access.log", "utf8")
+const r = await net.exec("awk '{print $9}' | sort | uniq -c | sort -nr", { stdin: log })
+writeFileSync("data/status-counts.txt", r.stdout)
+console.log(readFileSync("data/status-counts.txt", "utf8").trimEnd())
+
+// And back again: the network's answer piped into a local command.
+const top = await net.exec("echo 'local shell sees this'", {})
+const local = await net.exec("tr a-z A-Z", { backend: "local", stdin: top.stdout })
+console.log(local.stdout.trim(), `(${local.backend})`)

@@ -532,6 +532,44 @@ impl Supervisor {
                 });
                 continue;
             }
+            // Authorized hash cracking (crack.run, DIP 0038): opt-in, off by
+            // default. Subscribe only when the role is enabled, docker works
+            // and the runner image is present (`c0mpute crack setup`); the
+            // container runs with no network, offline hashes only.
+            if workload_type == crate::crack::WORKLOAD_RUN {
+                let net = net.clone();
+                let store = self.store.clone();
+                let cache_root = cache_root.clone();
+                let config = self.config.clone();
+                tokio::spawn(async move {
+                    if !crate::crack::ready(&config.crack) {
+                        info!(
+                            workload_type = crate::crack::WORKLOAD_RUN,
+                            reason = %crate::crack::blocked_reason(&config.crack).unwrap_or_default(),
+                            "not subscribing to crack.run"
+                        );
+                        return;
+                    }
+                    let runner_tx = crate::crack::spawn_crack_runner(
+                        net.clone(),
+                        store,
+                        cache_root,
+                        config.crack.clone(),
+                        load.clone(),
+                    );
+                    info!(workload_type = crate::crack::WORKLOAD_RUN, "subscribing to job topic (crack)");
+                    dispatch::run_worker_subscriber_with_load(
+                        net,
+                        crate::crack::WORKLOAD_RUN.to_string(),
+                        capabilities::tags_from_config(&config),
+                        Some(runner_tx),
+                        None,
+                        Some(config.pricing.clone()),
+                        Some(load),
+                    );
+                });
+                continue;
+            }
             // Embeddings: provision fastembed in the background (never blocks
             // the worker), subscribe once a model answers. Same shape as TTS.
             if workload_type == crate::embed::WORKLOAD {
@@ -905,6 +943,9 @@ impl Supervisor {
             // Rented desktops: browsers reach them through this gateway
             // (WebSocket -> libp2p stream to the rent host).
             app = app.merge(crate::desktop::router(self.libp2p.clone()));
+            // Browser sessions: the c0mpute.com/browse viewer's CDP bridge
+            // (WebSocket -> libp2p stream to the rent host, DIP 0041).
+            app = app.merge(crate::browse::router(self.libp2p.clone()));
             if let Some(h) = &hosting {
                 let mut r = h.router();
                 if let Some(g) = &x402 {
@@ -1054,6 +1095,9 @@ impl Supervisor {
                 // files its gateway serves and, with the hosting role, for
                 // the copies it holds. Off unless labelers are configured.
                 moderation: crate::moderation::Gate::from_config(&self.config),
+                // The gateway listens only after this returns: never make it
+                // wait for the held-sites check (an hour on a big disk).
+                restore_in_background: true,
                 ..Default::default()
             },
         )

@@ -1,0 +1,16 @@
+// A small data pipeline: local CSV, transform on the network with Python, JSON back, a file written here.
+const { readFileSync, writeFileSync } = await import("node:fs")
+const csv = readFileSync("data/sales.csv", "utf8")
+const py = `
+import csv, json, sys, statistics
+rows = list(csv.DictReader(sys.stdin))
+by = {}
+for r in rows:
+    by.setdefault(r["region"], []).append(float(r["amount"]))
+print(json.dumps({k: {"orders": len(v), "total": round(sum(v), 2), "median": statistics.median(v)} for k, v in sorted(by.items())}))
+`
+const r = await net.exec(`python3 -c ${$.quote(py)}`, { image: "python", stdin: csv })
+const report = JSON.parse(r.stdout)
+writeFileSync("data/sales-report.json", JSON.stringify(report, null, 2) + "\n")
+for (const [region, s] of Object.entries(report)) console.log(`${region.padEnd(6)} ${String(s.orders).padStart(3)} orders  total ${s.total.toFixed(2).padStart(9)}  median ${s.median}`)
+console.log("wrote data/sales-report.json")

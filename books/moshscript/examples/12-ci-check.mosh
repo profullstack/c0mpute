@@ -1,0 +1,21 @@
+// run: moshscript {file} data/project
+// run: moshscript {file} data/project-broken
+// A CI gate: ship a small project to clean containers, run its checks there, exit non-zero on a failure.
+const { execFileSync } = await import("node:child_process")
+const dir = argv[0] ?? "."
+const tarball = execFileSync("tar", ["-C", dir, "-czf", "-", "."]).toString("base64")
+const unpack = "base64 -d | tar -xzf - && "
+const checks = [
+  ["node syntax", "node", unpack + "for f in *.js; do node --check $f || exit 1; done && echo ok"],
+  ["unit tests", "node", unpack + "node --test > t.log 2>&1; s=$?; grep -E '^# (pass|fail) ' t.log | tr '\\n' ' '; exit $s"],
+  ["shell lint", "alpine", unpack + "for f in *.sh; do sh -n $f || exit 1; done && echo ok"],
+  ["json valid", "python", unpack + "python3 -m json.tool package.json >/dev/null && echo ok"],
+]
+const runs = await Promise.all(checks.map(([, image, cmd]) => net.exec(cmd, { image, stdin: tarball })))
+let failed = 0
+checks.forEach(([name], i) => {
+  const r = runs[i]
+  if (!r.ok) failed++
+  console.log(`${r.ok ? "PASS" : "FAIL"}  ${name.padEnd(12)} ${(r.stdout + r.stderr).trim().split("\n").pop()}`)
+})
+if (failed) { console.log(`${failed} check(s) failed`); process.exitCode = 1 }

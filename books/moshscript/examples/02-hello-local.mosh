@@ -1,0 +1,4 @@
+// run: moshscript --local {file}
+// The same script, but every $(...) runs on this machine (free, no account).
+const where = $(uname -sm)
+say(`hello from ${where}`)

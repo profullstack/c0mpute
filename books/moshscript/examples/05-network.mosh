@@ -1,0 +1,10 @@
+#!/usr/bin/env moshscript
+// $(cmd) runs cmd on a c0mpute node and returns its stdout, trailing newlines removed.
+const kernel = $(uname -sr)
+const cpus = $(nproc)
+const mem = $(free -m | awk '/Mem:/ {print $2}')
+console.log(`node: ${kernel}, ${cpus} cpu, ${mem} MiB`)
+
+// Everything about the last run is on $.last.
+const { code, ok, duration_ms, cost_usd, backend, host } = $.last
+console.log({ code, ok, duration_ms, cost_usd, backend, host: host.slice(-8) })

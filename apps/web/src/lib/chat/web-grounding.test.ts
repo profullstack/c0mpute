@@ -181,6 +181,23 @@ describe("grounded run opener", () => {
     expect(out).toContain("About $5,500");
   });
 
+  test("Infernet's route headers reach a resumable turn as a `: route` comment", async () => {
+    const info = { v: 1, route: "c0mpute", worker: "12D3KooWDoacXZDg9aUaxVbAqxqgDjK5cGiTbjM1nir3YSxTG5NF" };
+    const routed = (async () =>
+      new Response(sseAnswer, { headers: { "content-type": "text/event-stream", "x-infernet-route-info": JSON.stringify(info) } })) as never;
+    const open = chatRunOpener(() => routed, { ground: async () => g });
+    for (const body of [{}, { web: true }]) {
+      const out = await read(await open(req(body), new AbortController().signal));
+      expect(out).toContain(`: route ${JSON.stringify(info)}\n\n`);
+      expect(out.indexOf(": route")).toBeLessThan(out.indexOf("About $5,500"));
+      expect(out.trim().endsWith("[DONE]")).toBe(true);
+    }
+    const plain = (async () =>
+      new Response(sseAnswer, { headers: { "content-type": "text/event-stream", "x-infernet-worker": "12D3KooWabc", "x-infernet-model": "qwen2.5:0.5b" } })) as never;
+    const out = await read(await chatRunOpener(() => plain)(req({}), new AbortController().signal));
+    expect(out.startsWith(`: route ${JSON.stringify({ model: "qwen2.5:0.5b", worker: "12D3KooWabc" })}\n\n`)).toBe(true);
+  });
+
   test("a network that refuses the turn ends the stream with a readable error", async () => {
     const down = (async () => Response.json({ error: { message: "Network is busy. Run a node or wait." } }, { status: 503 })) as never;
     const open = chatRunOpener(() => down, { ground: async () => g });

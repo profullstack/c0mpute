@@ -1,0 +1,6 @@
+// Crunch a log on the network, then ask for a reading of the numbers.
+const { readFileSync } = await import("node:fs")
+const log = readFileSync("data/access.log", "utf8")
+const stats = await net.exec(`awk '{print $9, $7}' | sort | uniq -c | sort -nr | head -8`, { stdin: log })
+console.log(stats.stdout.trimEnd())
+console.log(await ai(`Top status/path pairs from an access log (count, status, path):\n${stats.stdout}\nTwo short sentences: what stands out, and what would you check first?`))

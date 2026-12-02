@@ -11,8 +11,10 @@ export type SavedDesktop = {
   w: string;
   /** Access token, 64 hex. */
   a: string;
-  /** VNC password. */
+  /** VNC password (a rented Mac: the macOS password). */
   p: string;
+  /** A rented Mac's macOS user (Apple Remote Desktop auth needs user + password). */
+  u?: string;
   /** Expiry, unix seconds. */
   e: number;
   /** Screen size WxH. */
@@ -46,14 +48,15 @@ export function asDesktop(v: unknown): SavedDesktop | null {
   if (!v || typeof v !== "object") return null;
   const o = v as Record<string, unknown>;
   if (o.v !== undefined && o.v !== 1) return null;
-  const { id, w, a, p, e, r } = o;
+  const { id, w, a, p, e, r, u } = o;
   if (typeof id !== "string" || !/^rent_[A-Za-z0-9_-]{6,34}$/.test(id)) return null;
   if (typeof w !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{30,80}$/.test(w)) return null;
   if (typeof a !== "string" || !HEX64.test(a)) return null;
-  if (typeof p !== "string" || p.length < 1 || p.length > 8) return null;
+  if (typeof p !== "string" || p.length < 1 || p.length > 64) return null;
+  if (u !== undefined && (typeof u !== "string" || !/^[a-z_][a-z0-9_-]{0,31}$/.test(u))) return null;
   if (typeof e !== "number" || !Number.isFinite(e)) return null;
   const res = typeof r === "string" && /^\d{3,4}x\d{3,4}$/.test(r) ? r : "1280x800";
-  return { id, w, a, p, e, r: res };
+  return { id, w, a, p, e, r: res, ...(typeof u === "string" ? { u } : {}) };
 }
 
 /** Parse a share link, a bare fragment ("#d=..." or "d=...") or the base64 itself. */
@@ -70,8 +73,8 @@ export function parseLink(input: string): SavedDesktop | null {
 }
 
 export function shareLink(d: SavedDesktop, base = "https://c0mpute.com/desktop"): string {
-  const { id, w, a, p, e, r } = d;
-  return `${base}#d=${b64urlEncode(JSON.stringify({ v: 1, id, w, a, p, e, r }))}`;
+  const { id, w, a, p, e, r, u } = d;
+  return `${base}#d=${b64urlEncode(JSON.stringify({ v: 1, id, w, a, p, e, r, ...(u ? { u } : {}) }))}`;
 }
 
 /** Add or replace by id; newest first; drop ones that ended over a week ago. */

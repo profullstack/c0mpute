@@ -1,0 +1,54 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md and dips/0046-dbml-on-the-network.md.
+#
+# First-party, compiled into the c0mpute binary, ON by default. The engine is
+# dbml.db (github.com/profullstack/dbml.db, MIT; parsing and SQL conversion by
+# @dbml/core, Apache-2.0, Holistics): packages/dbml-engine, bundled into one
+# JavaScript file (runner/dbml-runner.mjs.zst, rebuilt with
+# `bun run --cwd packages/dbml-engine build`) that the binary carries and runs
+# with the box's own node 18+ or bun. Node code:
+# node/crates/c0mpute-core/src/dbml.rs (runner) and
+# node/crates/c0mpute-cli/src/dbml_agent.rs (signed long poll of
+# POST /api/v1/nodes/dbml).
+#
+# c0mpute.com sells the calls: $0.001 per successful call from the buyer's
+# balance (the first 10 a day free), charged through Infernet with this node
+# as provider, so the node keeps 95% and the house 5%. Deterministic jobs:
+# c0mpute.com re-runs every answer from a new node and 1 in 10 after that.
+#
+# Turn off:  [dbml] enabled = false   (or C0MPUTE_DBML=0)
+
+[module]
+id          = "dbml"
+name        = "dbml — database schemas as a service"
+version     = "0.3.142"
+kind        = "workload"
+category    = "data"
+status      = "available"
+builtin     = true
+description = "Validate, review and convert database schemas (DBML <-> SQL for postgres, mysql, mssql, oracle, snowflake, schema.rb) and scaffold clean-room migrations, for c0mpute.com buyers at $0.001 a call. On by default on every node with node or bun; deterministic, so answers are checked by re-running them."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://c0mpute.com/docs#dbml"
+source      = "https://github.com/profullstack/dbml.db"
+keywords    = ["dbml", "database", "schema", "sql", "ddl", "migrations", "review", "lint", "mcp", "clean-room"]
+
+[module.requirements]
+c0mpute      = ">=0.3.138"
+os           = ["linux", "darwin"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["cpu", "node:>=18|bun"]
+
+[module.workloads]
+"dbml.call" = { command = "validate|parse|summary|review|format|dbml-to-sql|sql-to-dbml|scaffold", validation = "rerun" }
+
+[module.dispatch]
+mode = "in-process"
+
+[module.surfaces]
+cli = "c0mpute dbml validate|parse|summary|review|format|to-sql|from-sql|scaffold|rules|syntax"
+api = "POST https://c0mpute.com/api/v1/dbml/<op>; GET /api/v1/dbml/price"
+mcp = "https://c0mpute.com/api/mcp (validate_dbml, review_dbml, dbml_to_sql, sql_to_dbml, scaffold_dbml, ...)"
+
+[module.config.defaults]
+enabled  = true
+max_jobs = 8

@@ -1,0 +1,5 @@
+#!/usr/bin/env moshscript
+// run: chmod +x {file} && ./{file}
+// hello.mosh: your first moshscript. $(...) runs on a c0mpute node.
+const where = $(uname -sm)
+say(`hello from ${where}`)

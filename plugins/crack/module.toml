@@ -1,0 +1,89 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md and dips/0038-security-workloads.md.
+#
+# Containerized password-recovery / hash-auditing workload. One job cracks one
+# submitted hash list under one attack (wordlist + rules, or a mask) with
+# hashcat (GPU or CPU) or John the Ripper (CPU fallback), and returns the
+# recovered `hash:plain` pairs plus a report. The runner lives at
+# plugins/crack/runner (Dockerfile + runner.py) and is published as the image
+# below; the node's crack runner (node/crates/c0mpute-core/src/crack.rs)
+# invokes it per job and reads files, never stdout.
+#
+# DISTRIBUTED, how: the network distributes many such jobs across many nodes
+# through the ordinary auction, the same way `render` and `video` do. A single
+# keyspace split across several workers (Hashtopolis-style --skip/--limit
+# shards) is v2 — see the DIP.
+#
+# ACCEPTABLE USE — enforced, not advisory (see the DIP for the full rationale):
+#   * Operator opt-in, OFF by default (`c0mpute crack on`, `[crack] enabled`).
+#   * Every job MUST carry a signed `authorization` block (assertion +
+#     scope + the buyer's DID); the worker refuses a job without it and writes
+#     the assertion and the submitting DID to `<data>/crack/audit.jsonl`.
+#   * OFFLINE HASHES ONLY. There is no online/network attack mode. The runner
+#     container has NO outbound network at all (`--network none`): it cannot
+#     reach anything to attack. This is a tool for cracking hashes you are
+#     authorized to crack (pentest engagements, your own password audits,
+#     CTFs, recovering your own credentials) — never for breaking into other
+#     people's systems, and never for license/DRM/paywall circumvention.
+#
+# Pinning: hashcat and John are installed at the reviewed versions in the
+# Dockerfile (ARG HASHCAT_VERSION / JOHN_COMMIT), carried as image labels and
+# checked by a unit test in crack.rs. The image is pulled at a reviewed tag
+# and, if the registry will not serve it, built locally from this public repo
+# (like the crowdgpt runner), so a node with a GPU never needs a registry
+# account.
+
+[module]
+id          = "crack"
+name        = "Crack — password recovery & hash auditing (hashcat / John)"
+version     = "0.3.142"
+kind        = "workload"
+category    = "security"
+status      = "available"
+builtin     = true
+description = "Authorized offline password recovery and hash-strength auditing with hashcat (GPU or CPU) and John the Ripper (CPU). Opt-in, off by default; every job carries a signed authorization assertion and runs with no network. For pentest engagements, internal password audits, CTFs and recovering your own credentials — not for unauthorized access or DRM circumvention."
+author      = "Profullstack"
+license     = "MIT"
+keywords    = ["crack", "hashcat", "john", "jtr", "password", "hash", "audit", "pentest", "security", "ctf", "recovery", "gpu"]
+
+[module.requirements]
+c0mpute      = ">=0.3.100"
+os           = ["linux"]
+arch         = ["x86_64"]
+capabilities = ["container"]
+hardware     = "GPU path: NVIDIA GPU + docker with the NVIDIA container runtime (hashcat OpenCL/CUDA). CPU path: any Linux x86_64 with docker; much slower, fine for fast hashes, masks and small wordlists."
+
+# One job = one attack against one hash list. `validation = "schema"`: the
+# runner checks its own output (cracked.txt + report.json) against the job;
+# the node verifies the result file is non-empty and within the size cap.
+[module.workloads]
+"crack.run" = { command = "run", validation = "schema" }
+
+# Attack recipes the image ships with. `rules` and `wordlists` name files the
+# image bakes in or caches; a job picks one by name — never arbitrary
+# buyer-supplied code. `hash_modes` documents the common hashcat -m values the
+# runner accepts (hashcat supports the full list; these are the hinted ones).
+[module.attacks]
+wordlist = { description = "Dictionary attack: a named wordlist, optionally with a named ruleset", rules = ["best64", "d3ad0ne", "dive", "none"] }
+mask     = { description = "Brute-force / mask attack (hashcat ?a?l?u?d?s charsets)" }
+
+[module.wordlists]
+rockyou     = { description = "rockyou.txt (14M, the standard audit baseline)", approx_lines = 14344392 }
+"top10k"    = { description = "10k most common passwords (fast smoke test)", approx_lines = 10000 }
+
+[module.engines]
+hashcat = { version = "6.2.6", backends = ["gpu", "cpu"], url = "https://hashcat.net/hashcat/", license = "MIT" }
+john    = { commit = "bleeding-jumbo", backends = ["cpu"], url = "https://github.com/openwall/john", license = "GPL-2.0-or-later-with-OpenSSL-exception", isolation = "separate process in the runner image; never linked or imported" }
+
+[module.dispatch]
+mode  = "container"
+# Pulled at this reviewed tag; built locally from plugins/crack/runner if the
+# registry will not serve it (see crack.rs setup()). Digest-pinned once CI has
+# published the image (see the DIP, Future work).
+image = "ghcr.io/profullstack/c0mpute-crack-runner:stable"
+
+[module.surfaces]
+cli = "c0mpute crack"
+
+[module.config.defaults]
+backend        = "gpu"
+time_limit_secs = 3600

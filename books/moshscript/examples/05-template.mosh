@@ -1,0 +1,10 @@
+// $`...` is the safe way to put values into a command: each ${value} is shell-quoted.
+const name = "Robert'); rm -rf / #"
+console.log($`printf 'hello, %s\n' ${name}`)
+
+// An array becomes several quoted words.
+const files = ["a b.txt", "c.txt"]
+console.log($`printf '[%s]\n' ${files}`)
+
+// $.quote shows the quoting it applies.
+console.log($.quote(name))

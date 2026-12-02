@@ -1,11 +1,13 @@
 import Link from "next/link";
 import { CodeBlock } from "@/components/CodeBlock";
+import { LaneMenu } from "@/components/market-lane-menu";
 import { getNodesPayload, priceLabel } from "@/lib/nodes";
 import { DYNAMIC_IDLE_SHARE, MARKET_FEE_PCT, UNDERCUT, OPERATOR_SHARE_PCT, splitPrice } from "@/lib/market";
+import { MarketGuide } from "./guide";
 
 export const metadata = {
   title: "market — c0mpute",
-  description: `Rent GPU and CPU time from the c0mpute nodes online right now. When market settlement launches, the node operator keeps ${OPERATOR_SHARE_PCT}% of every market job and c0mpute takes a ${MARKET_FEE_PCT}% market fee; direct protocol deals pay 0%.`,
+  description: `Buy and sell humans, agents, compute, hosting, doofboxes and our agency. Rent GPU and CPU time from the c0mpute nodes online right now. When market settlement launches, the node operator keeps ${OPERATOR_SHARE_PCT}% of every market job and c0mpute takes a ${MARKET_FEE_PCT}% market fee; direct protocol deals pay 0%.`,
   alternates: { canonical: "https://c0mpute.com/market" },
 };
 
@@ -32,6 +34,10 @@ export default async function MarketPage() {
           // rent compute from the nodes online now · operators will keep {OPERATOR_SHARE_PCT}% of market jobs
         </p>
       </header>
+
+      <LaneMenu />
+
+      <MarketGuide />
 
       <section className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ the split ]</h2>
@@ -120,7 +126,7 @@ export default async function MarketPage() {
         </p>
       </section>
 
-      <section className="space-y-3 text-sm leading-7">
+      <section id="rent" className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ rent ]</h2>
         <p>
           <strong className="text-[var(--color-fg)]">GPU inference.</strong> Paid
@@ -137,6 +143,39 @@ export default async function MarketPage() {
         </p>
         <CodeBlock>{`$ curl -fsSL https://c0mpute.com/install.sh | sh
 $ c0mpute transcode submit input.mov --preset hls --max-price 1.25`}</CodeBlock>
+        <p>
+          <strong className="text-[var(--color-fg)]">Rent-a-shell and rent-a-desktop.</strong>{" "}
+          A Linux shell you SSH into, or a Linux desktop in your browser, on a
+          node in this list. $5/day (1-30 days), paid from your c0mpute balance
+          after you sign in with CoinPay. <Link href="/rent/shell">rent a shell</Link> ·{" "}
+          <Link href="/rent/desktop">rent a desktop</Link>
+        </p>
+        <CodeBlock>{`$ c0mpute rent shell --days 1 --ssh-key ~/.ssh/id_ed25519.pub
+$ c0mpute rent desktop --days 1`}</CodeBlock>
+        <p>
+          <strong className="text-[var(--color-fg)]">Rent-a-dbadmin.</strong>{" "}
+          An AI Postgres DBA: a read-only health check of your database on a
+          daily or weekly schedule, with ranked findings and the exact SQL to
+          fix each one. Billed at usage (tokens at the network price, probe time
+          at the exec price) plus a 5% fee, about a cent a check.{" "}
+          <Link href="/rent/dbadmin">rent a dbadmin</Link>
+        </p>
+        <p>
+          More on the market: <Link href="/rent/marketer">rent-a-marketer</Link> ·{" "}
+          <Link href="/rent/builder">rent-a-builder</Link> ·{" "}
+          <Link href="/doofbox">doofbox</Link> (own a refurbished GPU box that
+          earns here; you keep 95%).
+        </p>
+        <p>
+          <strong className="text-[var(--color-fg)]">Database schemas (dbml).</strong>{" "}
+          Validate, review and convert schemas (DBML to SQL and back) and
+          scaffold clean-room migrations, served by every node that runs the
+          default <code>dbml</code> role. $0.001 per successful call from your
+          balance, the first 10 a day free; the node keeps 95%. API, MCP and
+          CLI: <Link href="/docs#dbml">docs</Link> · <a href="/api/v1/dbml/price">/api/v1/dbml/price</a>
+        </p>
+        <CodeBlock>{`$ c0mpute dbml review schema.dbml
+$ c0mpute dbml scaffold schema.sql --out ./clone   # DBML + review + SQLite migrations`}</CodeBlock>
       </section>
 
       <section className="space-y-3 text-sm leading-7">

@@ -1,0 +1,5 @@
+dist/
+build/
+examples/data/nohome/
+examples/data/sales-report.json
+examples/data/status-counts.txt

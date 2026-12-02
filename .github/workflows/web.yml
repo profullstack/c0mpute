@@ -67,3 +67,15 @@ jobs:
         if: steps.changes.outputs.web == 'true' && !cancelled()
         working-directory: apps/web
         run: bun test
+      # The dbml engine every node carries (DIP 0045): its own tests, run against
+      # the source and the committed runner bundle, under node and bun, so a
+      # bundle that no longer matches the source fails here.
+      - uses: actions/setup-node@v4
+        if: steps.changes.outputs.web == 'true' && !cancelled()
+        with:
+          node-version: "24"
+      - name: Test the dbml engine and its runner bundle
+        if: steps.changes.outputs.web == 'true' && !cancelled()
+        run: |
+          zstd -q -d -f plugins/dbml/runner/dbml-runner.mjs.zst -o plugins/dbml/runner/dbml-runner.mjs
+          node --test packages/dbml-engine/test/*.test.js

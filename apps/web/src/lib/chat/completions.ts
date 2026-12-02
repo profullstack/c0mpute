@@ -228,7 +228,7 @@ export async function streamChatText(
     const ms = started ? (opts.idleMs ?? STEP_IDLE_MS) : (opts.firstByteMs ?? STEP_FIRST_BYTE_MS);
     const why = started
       ? `the node stopped answering (nothing for ${Math.round(ms / 1000)} s); try again`
-      : `no node started on this within ${Math.round(ms / 60_000)} min; the network is busy, try again in a minute`;
+      : `no node started on this within ${ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`}; the network is busy, try again in a minute`;
     timer = setTimeout(() => idle.abort(new DOMException(why, "TimeoutError")), ms);
   };
   const reason = (e: unknown) => (idle.signal.aborted && idle.signal.reason instanceof Error ? idle.signal.reason : e);
@@ -364,6 +364,58 @@ export function infernetRouteHeaders(h: Headers): Record<string, string> {
     if (v && v.length <= 2048) out[name] = v;
   }
   return out;
+}
+
+/**
+ * Infernet's route headers as one `: route {...}` SSE comment, for a stream
+ * whose headers do not reach the caller (a resumable run answers with its own
+ * headers): the route-info JSON when Infernet sent it, else the plain
+ * x-infernet-* values. Null when there is nothing to say.
+ */
+export function routeCommentFromHeaders(h: Headers): string | null {
+  const info = h.get("x-infernet-route-info");
+  const fromInfo = info ? routeJson(info) : null;
+  if (fromInfo) return `: route ${fromInfo}\n\n`;
+  const out: Record<string, string> = {};
+  for (const [key, name] of [
+    ["route", "x-infernet-route"],
+    ["provider", "x-infernet-provider"],
+    ["model", "x-infernet-model"],
+    ["job", "x-infernet-job"],
+    ["worker", "x-infernet-worker"],
+    ["source", "x-infernet-source"],
+  ] as const) {
+    const v = h.get(name);
+    if (v && v.length <= 2048) out[key] = v;
+  }
+  return Object.keys(out).length ? `: route ${JSON.stringify(out)}\n\n` : null;
+}
+
+/** `body` with a `: route` comment (from `h`) in front, or `body` itself when there is none. */
+export function withRouteComment(body: ReadableStream<Uint8Array>, h: Headers): ReadableStream<Uint8Array> {
+  const comment = routeCommentFromHeaders(h);
+  if (!comment) return body;
+  const reader = body.getReader();
+  let sent = false;
+  return new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      if (!sent) {
+        sent = true;
+        ctrl.enqueue(new TextEncoder().encode(comment));
+        return;
+      }
+      try {
+        const { done, value } = await reader.read();
+        if (done) ctrl.close();
+        else if (value) ctrl.enqueue(value);
+      } catch (e) {
+        ctrl.error(e);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
 }
 
 export async function listModels(upstream: Upstream): Promise<string[]> {

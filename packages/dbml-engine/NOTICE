@@ -1,0 +1,10 @@
+c0mpute dbml engine (packages/dbml-engine), ported from dbml.db
+Copyright (c) 2026 Profullstack, Inc. (MIT)
+
+This product depends on @dbml/core (https://github.com/holistics/dbml),
+Copyright (c) Holistics Software, licensed under the Apache License, Version 2.0.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+@dbml/core is used unmodified as an npm dependency and is bundled, unmodified,
+into plugins/dbml/runner/dbml-runner.mjs.zst. DBML and dbdiagram are projects of
+Holistics; this engine is not affiliated with or endorsed by Holistics.

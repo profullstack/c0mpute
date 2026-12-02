@@ -1,0 +1,7 @@
+// Check several URLs from a node (not from your own network), then have ai() write the summary.
+const urls = ["https://c0mpute.com/api/v1/exec/price", "https://moshcoding.com", "https://example.com", "https://httpbin.org/status/503"]
+const probe = (u) => `wget -S -q -T 8 -O /dev/null ${$.quote(u)} 2>&1 | grep -o 'HTTP/[0-9.]* [0-9][0-9][0-9]' | tail -1 | cut -d' ' -f2 | grep . || echo "no answer"`
+const runs = await Promise.all(urls.map((u) => net.exec(probe(u), { network: true })))
+const table = urls.map((u, i) => `${runs[i].stdout.trim().padEnd(9)} ${u}`).join("\n")
+console.log(table)
+console.log(await ai(`HTTP status per URL, checked just now:\n${table}\nWrite one line for an on-call channel: what is down, if anything.`))

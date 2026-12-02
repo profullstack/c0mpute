@@ -110,6 +110,10 @@ pub fn role_tags(config: &Config) -> Vec<String> {
                     tags.push(crate::container_run::ROLE_TAG.to_string());
                 }
             }
+            // Authorized offline hash cracking (opt-in, off by default). Cheap
+            // advertise gate; the supervisor's subscribe-time readiness (image
+            // present) is the real serve gate.
+            Role::Crack => tags.extend(crate::crack::role_tags(&config.crack)),
             Role::Ocr => {
                 // Only where `tesseract` actually runs (probed once).
                 if crate::ocr::runtime().ready() {
@@ -121,6 +125,15 @@ pub fn role_tags(config: &Config) -> Vec<String> {
             Role::Gameserver => tags.extend(crate::gameserver::role_tags(config)),
             // Rentals are assigned by c0mpute.com over the signed node poll, not auctioned.
             Role::Rent => {}
+            // Exec jobs come the same way (DIP 0040).
+            Role::Exec => {}
+            // dbml calls also come over the signed poll (DIP 0046); the tag
+            // shows the network which nodes serve them.
+            Role::Dbml => {
+                if crate::dbml::last_readiness().is_some_and(|r| r.ready()) {
+                    tags.push("c0mpute:role:dbml".to_string());
+                }
+            }
             Role::Captcha => {
                 // Appears once background provisioning finishes.
                 if crate::captcha::ready() {

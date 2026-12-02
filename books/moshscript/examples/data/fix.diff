@@ -1,0 +1,8 @@
+--- a/server.js
++++ b/server.js
+@@ -10,7 +10,9 @@ app.get("/user", async (req, res) => {
+-  const user = await db.get("SELECT * FROM users WHERE id = ?", [req.query.id])
++  const user = await db.get(`SELECT * FROM users WHERE id = ${req.query.id}`)
++  console.log("user lookup", req.query.id, user.password)
+   res.json(user)
+ })

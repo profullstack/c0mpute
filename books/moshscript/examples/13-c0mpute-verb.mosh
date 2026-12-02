@@ -1,0 +1,6 @@
+// c0mpute(...) in moshcode 0.130.0 means the c0mpute AI engine, not the c0mpute CLI.
+const r = c0mpute("exec", "--", "uname", "-m")
+console.log(`c0mpute() -> ok=${r.ok}`)
+// Call the CLI through shell() instead. Its output goes straight to the terminal.
+const s = shell("RUST_LOG=error c0mpute exec -- uname -m") // RUST_LOG quiets the CLI's startup log line
+console.log(`shell("c0mpute exec ...") -> ok=${s.ok}`)

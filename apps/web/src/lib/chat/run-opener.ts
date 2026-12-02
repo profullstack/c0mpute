@@ -2,7 +2,7 @@
 // first time (from the completions route) or after a restart (recovery).
 
 import { billingSubject } from "./billed-subject";
-import { forwardChat, parseChatRequest, type ChatMessage, type ChatRequest, type Upstream } from "./completions";
+import { forwardChat, parseChatRequest, withRouteComment, type ChatMessage, type ChatRequest, type Upstream } from "./completions";
 import type { Router } from "@/lib/router";
 import { pluginChatResponse } from "./plugin-http";
 import { pinRoutedModel, routeRequest, routedChat } from "./routed";
@@ -116,7 +116,7 @@ async function openAnswer(
   if (router && route) {
     try {
       const res = await routedChat({ router, upstream, req: { ...parsed, messages, stream: true }, route, signal });
-      if (res.ok && res.body && (res.headers.get("content-type") ?? "").includes("event-stream")) return res.body;
+      if (res.ok && res.body && (res.headers.get("content-type") ?? "").includes("event-stream")) return withRouteComment(res.body, res.headers);
       await res.body?.cancel().catch(() => {});
     } catch (e) {
       if (signal.aborted) throw e;
@@ -132,5 +132,8 @@ async function openAnswer(
     } catch {}
     throw new Error(message);
   }
-  return up.body;
+  // A run answers with its own headers, so Infernet's route headers would be
+  // lost: they travel as a `: route` comment (`c0mpute chat --debug` prints
+  // served_by from it).
+  return up.body ? withRouteComment(up.body, up.headers) : null;
 }

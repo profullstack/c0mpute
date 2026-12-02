@@ -92,6 +92,14 @@ pub struct Config {
     /// c0mpute.com sells by the day, run here behind the egress guard.
     #[serde(default)]
     pub rent: crate::rent::RentConfig,
+    /// Exec on the network (`exec` role, opt-in; DIP 0040): one shell command
+    /// per job, c0mpute.com sells it per execution, run here in a sandbox.
+    #[serde(default)]
+    pub exec: crate::exec::ExecConfig,
+    /// dbml on the network (`dbml` role, on by default; DIP 0046): schema
+    /// validate/review/convert calls c0mpute.com sells per call.
+    #[serde(default)]
+    pub dbml: crate::dbml::DbmlConfig,
     /// Money movement (hosting settlement; ads billing later). Off unless
     /// `enabled = true` and the rail's key is in the environment.
     #[serde(default)]
@@ -105,6 +113,16 @@ pub struct Config {
     /// idle-only; preempted by paid work.
     #[serde(default)]
     pub mine: crate::mine::MineConfig,
+    /// Serve authorized offline password-recovery / hash-audit jobs (`crack`
+    /// plugin). Off by default; every job carries a signed authorization
+    /// assertion and runs with no network.
+    #[serde(default)]
+    pub crack: crate::crack::CrackConfig,
+    /// Serve authorized reverse-engineering jobs with rea-agents (`rea`
+    /// plugin). Off by default; every job carries a signed authorization
+    /// assertion; the model is this node's own inference.
+    #[serde(default)]
+    pub rea: crate::rea::ReaConfig,
     /// Charge AI training crawlers for hosted files over x402, settled by
     /// CoinPay to the operator's wallet (`x402` plugin). Off by default.
     #[serde(default)]
@@ -458,6 +476,7 @@ pub fn default_roles() -> Vec<Role> {
         Role::Render,
         Role::Inference,
         Role::Mailbox,
+        Role::Dbml,
     ]
 }
 
@@ -961,9 +980,13 @@ impl Default for Config {
             apps: AppsConfig::default(),
             containers: Default::default(),
             rent: Default::default(),
+            exec: Default::default(),
+            dbml: Default::default(),
             payments: Default::default(),
             crowdgpt: Default::default(),
             mine: Default::default(),
+            crack: Default::default(),
+            rea: Default::default(),
             x402: Default::default(),
             moderation: Default::default(),
             threatcrush: Default::default(),
@@ -1152,7 +1175,7 @@ pub fn default_config_path() -> PathBuf {
 
 /// An on/off switch from the environment: `0`/`false`/`no`/`off` is off,
 /// anything else set is on, unset keeps `configured`.
-fn env_switch(name: &str, configured: bool) -> bool {
+pub(crate) fn env_switch(name: &str, configured: bool) -> bool {
     auto_install_enabled_with(configured, std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
 }
 
@@ -1463,6 +1486,16 @@ mod tests {
         assert!(cfg.roles.contains(&Role::Storage), "still stores for the network");
         assert!(!cfg.lists_on_d1sks());
         assert!(Config::default().lists_on_d1sks());
+    }
+
+    #[test]
+    fn exec_is_opt_in() {
+        let config = Config::default();
+        assert!(!config.roles.contains(&Role::Exec), "exec runs strangers' commands");
+        let parsed: Config = toml::from_str("roles = [\"exec\"]\n[exec]\nmax_jobs = 3\n").unwrap();
+        assert!(parsed.roles.contains(&Role::Exec));
+        assert_eq!(parsed.exec.max_jobs, 3);
+        assert_eq!(Config::default().exec.max_jobs, 2);
     }
 
     #[test]

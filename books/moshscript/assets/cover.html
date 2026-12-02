@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- Cover source: pure type and CSS, no image. Render with scripts/cover.sh (1024x1536 = 6x9 at 2:3). -->
+<html>
+<head>
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;700&display=block" rel="stylesheet">
+<style>
+  html, body { margin: 0; width: 1024px; height: 1536px; overflow: hidden; background: #070806; }
+  .cover { position: relative; width: 1024px; height: 1536px; color: #ecf3e2; font-family: 'Space Grotesk', sans-serif;
+    background:
+      radial-gradient(ellipse 75% 45% at 85% 78%, rgba(166,255,26,.15), transparent 70%),
+      radial-gradient(ellipse 60% 35% at 0% 0%, rgba(166,255,26,.07), transparent 70%),
+      #070806; }
+  .top { position: absolute; top: 104px; left: 84px; right: 84px; }
+  .kicker { font-family: 'JetBrains Mono', monospace; font-size: 24px; letter-spacing: .3em; color: #a6ff1a; text-transform: uppercase; display: flex; align-items: center; gap: 18px; }
+  .kicker::after { content: ''; flex: 1; height: 2px; background: linear-gradient(to right, #a6ff1a, transparent); }
+  .prompt { font-family: 'JetBrains Mono', monospace; font-size: 30px; color: #6f7766; margin-top: 64px; }
+  .prompt b { color: #a6ff1a; font-weight: 400; }
+  h1 { margin: 26px 0 0; font-weight: 700; letter-spacing: -.05em; line-height: .9; font-size: 178px; }
+  h1 span { color: #a6ff1a; text-shadow: 0 0 44px rgba(166,255,26,.35); }
+  .sub { margin-top: 46px; font-size: 46px; line-height: 1.16; font-weight: 500; color: #d8dfcf; max-width: 840px; }
+  .sub em { font-style: normal; color: #a6ff1a; }
+  .code { position: absolute; left: 84px; right: 84px; top: 900px; padding: 34px 38px; border: 2px solid #1f2619; border-radius: 14px;
+    background: #0c0f09; font-family: 'JetBrains Mono', monospace; font-size: 27px; line-height: 1.75; color: #9aa38f; }
+  .code .k { color: #c792ea; } .code .f { color: #a6ff1a; } .code .s { color: #f6c177; } .code .c { color: #4d5545; }
+  .bottom { position: absolute; left: 84px; right: 84px; bottom: 84px; display: flex; justify-content: space-between; align-items: flex-end; font-family: 'JetBrains Mono', monospace; }
+  .brand { font-size: 44px; font-weight: 700; color: #a6ff1a; }
+  .tag { font-size: 21px; color: #6f7766; text-align: right; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <div class="cover">
+    <div class="top">
+      <div class="kicker">the definitive guide · 2026</div>
+      <div class="prompt">$ <b>moshscript deploy.mosh</b></div>
+      <h1>mosh<span>script</span></h1>
+      <div class="sub">the first programming language with a <em>built-in distributed AI engine</em></div>
+    </div>
+    <div class="code">
+      <div><span class="c">#!/usr/bin/env moshscript</span></div>
+      <div><span class="k">const</span> where = <span class="f">$(</span>uname -sm<span class="f">)</span> <span class="c">// on a c0mpute node</span></div>
+      <div><span class="k">const</span> runs = <span class="k">await</span> Promise.all(hosts.map(<span class="f">net.exec</span>))</div>
+      <div><span class="k">if</span> (!$.last.ok) process.exitCode = $.last.code</div>
+      <div>say(<span class="k">await</span> <span class="f">ai</span>(<span class="s">`summarize ${log}`</span>))</div>
+    </div>
+    <div class="bottom">
+      <div class="brand">moshscript.com</div>
+      <div class="tag">$(cmd) on the network · ai()<br>herds · recipes · reference</div>
+    </div>
+  </div>
+</body>
+</html>

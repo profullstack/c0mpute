@@ -18,8 +18,12 @@ export function accessToken(rentalId: string, password: string): string {
   return createHash("sha256").update(`c0mpute-desktop-access:${rentalId}:${password}`).digest("hex");
 }
 
-/** The c0mpute.com/desktop link: everything after `#` stays in the browser. */
-export function desktopLink(p: { id: string; host: string; password: string; expiresAt: string }, base = DESKTOP_APP_URL): string {
+/**
+ * The c0mpute.com/desktop link: everything after `#` stays in the browser.
+ * `user` is set for a rented Mac (DIP 0044): macOS Screen Sharing signs in
+ * with a user and password (Apple Remote Desktop auth, which noVNC speaks).
+ */
+export function desktopLink(p: { id: string; host: string; password: string; expiresAt: string; user?: string }, base = DESKTOP_APP_URL): string {
   const payload = {
     v: 1,
     id: p.id,
@@ -28,6 +32,7 @@ export function desktopLink(p: { id: string; host: string; password: string; exp
     p: p.password,
     e: Math.floor(Date.parse(p.expiresAt) / 1000),
     r: DESKTOP_RESOLUTION,
+    ...(p.user ? { u: p.user } : {}),
   };
   return `${base}#d=${Buffer.from(JSON.stringify(payload)).toString("base64url")}`;
 }

@@ -1,0 +1,3 @@
+# The uncompressed runner (built by `bun run --cwd packages/dbml-engine build`);
+# only the .zst the binary embeds is committed.
+dbml-runner.mjs

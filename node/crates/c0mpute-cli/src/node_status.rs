@@ -236,6 +236,16 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
             Some(r) => gated(role, r.reason.unwrap_or_default()),
             None => gated(role, "starting: the worker checks docker, the egress guard and the images, then polls c0mpute.com"),
         },
+        Role::Dbml => match c0mpute_core::dbml::last_readiness() {
+            Some(r) if r.ready() => serving(role, Some(format!("dbml engine {} on {}", r.engine.unwrap_or_default(), r.runtime.unwrap_or_default()))),
+            Some(r) => gated(role, r.reason.unwrap_or_default()),
+            None => gated(role, "starting: the worker unpacks the dbml runner and starts it with node or bun, then polls c0mpute.com"),
+        },
+        Role::Exec => match crate::exec_agent::last_readiness() {
+            Some(r) if r.ready() => serving(role, Some(format!("{}{}", r.images.join(" + "), if r.network { ", network jobs too" } else { ", no network jobs (egress guard not in)" }))),
+            Some(r) => gated(role, r.reason.unwrap_or_default()),
+            None => gated(role, "starting: the worker checks docker and pulls the exec images, then polls c0mpute.com"),
+        },
         Role::Containers => {
             let rt = tokio::task::spawn_blocking(|| c0mpute_core::container_run::runtime().clone()).await.unwrap_or_default();
             if rt.ready() {
@@ -249,6 +259,10 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
         Role::Hosting if !cfg.hosting_enabled() => gated(role, "turned off (--no-hosting, [hosting] enabled = false or C0MPUTE_HOSTING=0)"),
         Role::LiveStream if !cfg.live_enabled() => gated(role, LIVE_OFF),
         Role::LiveStream => serving(role, Some("relaying live streams; $0.01 per GB served of paid streams".into())),
+        Role::Crack => match c0mpute_core::crack::blocked_reason(&cfg.crack) {
+            Some(why) => gated(role, why),
+            None => serving(role, Some("hashcat (+ John on CPU); authorized jobs only".into())),
+        },
         _ => serving(role, None),
     }
 }

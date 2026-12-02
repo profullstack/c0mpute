@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.131"
+version = "0.3.142"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/profullstack/c0mpute"
@@ -48,6 +48,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 jmespath = { version = "0.5", default-features = false }
 quick-xml = "0.37"
 axum = { version = "0.8", features = ["ws"] }
+# CDP client for browser sessions (c0mpute-core browse.rs); the version axum's ws already uses.
+tokio-tungstenite = "0.29"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "compression-br", "fs"] }
 bytes = "1"

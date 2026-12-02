@@ -87,6 +87,9 @@ describe("videos", () => {
   test("progress line: stage, place in line, worker, ETA", () => {
     expect(describeVideoProgress({ stage: "queued", queue_position: 3 })).toBe("queued for a c0mpute worker (#3 in line), it starts when one is free");
     expect(describeVideoProgress({ stage: "rendering", detail: "step 12/30", worker: "12D3KooW", eta_s: 600 })).toBe("rendering · step 12/30 · worker 12D3KooW · about 10 min left");
+    expect(describeVideoProgress({ stage: "shot 1 of 6: queued", note: "No GPU online can run wan2.2-ti2v-5b; rendering on wan2.1-t2v-1.3b instead (1 node online)." })).toBe(
+      "No GPU online can run wan2.2-ti2v-5b; rendering on wan2.1-t2v-1.3b instead (1 node online). · shot 1 of 6: queued"
+    );
     expect(describeVideoProgress({})).toContain("queued");
   });
 

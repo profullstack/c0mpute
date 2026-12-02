@@ -9,15 +9,24 @@
 //! `exit on|off` set what a worker says it would do (guard and middle by
 //! default, exit only when the operator opts in), and `status` / `relays`
 //! show that and the verified descriptors a running worker has heard.
-//! Nothing is relayed yet.
+//! `carry on` is the experimental opt-in to forward circuit cells.
+//!
+//! `start` runs the EXPERIMENTAL loopback SOCKS5 client in the foreground
+//! (`c0mpute_core::scallion_client`): every connection is a stream through
+//! a three-hop circuit, names are resolved at the exit, and with no eligible
+//! path a connection is refused, never made directly. `status` shows it and
+//! `stop` stops it. Not a VPN, no anonymity claim.
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use c0mpute_core::Config;
+use c0mpute_core::scallion_client::{self as client, CLIENT_NOTE, ClientRun};
 use c0mpute_core::scallion_node::{self as node, NOT_CARRYING, RELAYS_PATH, ScallionEnv};
 use c0mpute_net::scallion_clients::{ClientMode, current_readiness, implemented_pieces};
 use c0mpute_net::scallion_participation::Participation;
+use c0mpute_net::scallion_socks::{DEFAULT_SOCKS_PORT, require_loopback};
 use clap::{Subcommand, ValueEnum};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -73,7 +82,8 @@ pub enum ScallionCmd {
         json: bool,
     },
     /// Which relay roles this node advertises (guard, middle, exit) and why,
-    /// plus what a running worker reports. Nothing is relayed yet.
+    /// what a running worker reports, and the SOCKS5 client's circuits and
+    /// streams when `c0mpute scallion start` is running.
     Status {
         /// Print machine-readable status.
         #[arg(long)]
@@ -103,6 +113,23 @@ pub enum ScallionCmd {
         #[arg(value_enum)]
         state: OnOff,
     },
+    /// Run the EXPERIMENTAL Scallion SOCKS5 client in the foreground, on
+    /// loopback only. Each connection goes through a three-hop circuit; the
+    /// exit resolves names (use socks5h / --socks5-hostname so the app does
+    /// not resolve them itself). With no eligible path a connection is
+    /// refused, never made directly. Unreviewed; not a VPN; no anonymity
+    /// claim. Stop with Ctrl-C or `c0mpute scallion stop`.
+    Start {
+        /// Loopback port to listen on.
+        #[arg(long, default_value_t = DEFAULT_SOCKS_PORT)]
+        port: u16,
+        /// Loopback address to listen on (127.0.0.1 or ::1). Anything else
+        /// is refused.
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
+    },
+    /// Stop a running `c0mpute scallion start`.
+    Stop,
     /// List the relays a running worker has heard advertise, with the roles
     /// in their verified descriptors. A list of advertisements: no circuit
     /// is built through them.
@@ -143,6 +170,56 @@ fn exit_on(cfg: &mut Config, ports: Option<Vec<u16>>) -> Result<Participation> {
     cfg.scallion.exit = true;
     cfg.scallion.exit_ports = checked.exit_ports().to_vec();
     Ok(checked)
+}
+
+/// The SOCKS5 listen address, refused unless it is loopback.
+fn socks_listen(bind: IpAddr, port: u16) -> Result<SocketAddr> {
+    let addr = SocketAddr::new(bind, port);
+    require_loopback(&addr)?;
+    Ok(addr)
+}
+
+/// The client section of `scallion status`, as text.
+fn print_client_status(status: Option<&serde_json::Value>) {
+    println!("Scallion SOCKS5 client (experimental, not production-ready)");
+    let Some(s) = status else {
+        println!("  not running (`c0mpute scallion start` runs it in the foreground)");
+        return;
+    };
+    println!(
+        "  running: socks5h://{} (pid {})",
+        s["listen"].as_str().unwrap_or("?"),
+        s["pid"]
+    );
+    println!(
+        "  relays heard: {} ({} exits)",
+        s["relays_known"].as_u64().unwrap_or(0),
+        s["exits_known"].as_u64().unwrap_or(0)
+    );
+    let socks = &s["socks"];
+    println!(
+        "  streams: {} open (max {}), {} opened, {} refused, {} with no eligible path",
+        socks["streams"].as_u64().unwrap_or(0),
+        socks["max_streams"].as_u64().unwrap_or(0),
+        socks["streams_opened"].as_u64().unwrap_or(0),
+        socks["streams_refused"].as_u64().unwrap_or(0),
+        socks["no_path"].as_u64().unwrap_or(0)
+    );
+    let circuits = socks["circuits"].as_array().cloned().unwrap_or_default();
+    println!("  circuits: {}", circuits.len());
+    for c in &circuits {
+        let path: Vec<&str> = c["path"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
+        println!(
+            "    #{}: {} hops, {} streams, exit ports {}",
+            c["id"],
+            c["hops"],
+            c["streams"],
+            list_of(&c["exit_ports"])
+        );
+        for (role, peer) in ["guard ", "middle", "exit  "].iter().zip(&path) {
+            println!("      {role} {peer}");
+        }
+    }
 }
 
 fn resolved_for(cfg: &Config) -> node::Resolved {
@@ -192,14 +269,19 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
                 for piece in implemented_pieces() {
                     println!("  + {piece}");
                 }
+                println!("Not production-ready. No anonymity claim.");
             }
         }
         ScallionCmd::Status { json, gateway } => {
             let cfg = Config::load_or_default(config_path)?;
             let resolved = resolved_for(&cfg);
             let worker = fetch_relays(&gateway).await;
+            let socks_client = client::read_status(&client::client_dir());
             if json {
                 let mut out = node::status_json(&resolved);
+                out["socks_client"] = socks_client.unwrap_or_else(|| {
+                    serde_json::json!({ "running": false, "production_ready": false, "note": CLIENT_NOTE })
+                });
                 out["config_path"] = serde_json::json!(config_path);
                 out["config"] = serde_json::to_value(&cfg.scallion)?;
                 out["worker"] = match &worker {
@@ -254,6 +336,38 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
                 ),
             }
             println!("{NOT_CARRYING}");
+            println!();
+            print_client_status(socks_client.as_ref());
+            println!("{CLIENT_NOTE}");
+        }
+        ScallionCmd::Start { port, bind } => {
+            let listen = socks_listen(bind, port)?;
+            println!("{CLIENT_NOTE}");
+            let run = ClientRun::start(&client::client_dir(), listen).await?;
+            let addr = run.local_addr();
+            println!("Scallion SOCKS5 client listening on {addr} (loopback only).");
+            println!("  Use remote DNS: socks5h://{addr}, e.g. `curl --socks5-hostname {addr} https://example.com/`.");
+            println!("  (`curl --socks5`, without -hostname, resolves names locally before using the proxy.)");
+            println!("  Relay descriptors arrive in capability ads about once a minute. Until a guard, a middle and an");
+            println!("  exit allowing the port are known, connections are refused: there is no direct fallback.");
+            println!("  `c0mpute scallion status` shows circuits and streams; stop with Ctrl-C or `c0mpute scallion stop`.");
+            run.run_until_stopped().await?;
+            println!("Scallion SOCKS5 client stopped.");
+        }
+        ScallionCmd::Stop => {
+            let dir = client::client_dir();
+            if client::request_stop(&dir)? {
+                for _ in 0..50 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if client::read_status(&dir).is_none() {
+                        println!("Scallion SOCKS5 client stopped.");
+                        return Ok(());
+                    }
+                }
+                println!("asked the Scallion SOCKS5 client to stop; it has not exited yet (check `c0mpute scallion status`).");
+            } else {
+                println!("no Scallion SOCKS5 client is running.");
+            }
         }
         ScallionCmd::Relay { state } => {
             let mut cfg = Config::load_or_default(config_path)?;
@@ -414,6 +528,10 @@ mod tests {
             vec!["scallion", "relays", "--json"],
             vec!["scallion", "carry", "on"],
             vec!["scallion", "carry", "off"],
+            vec!["scallion", "start"],
+            vec!["scallion", "start", "--port", "9050"],
+            vec!["scallion", "start", "--bind", "::1"],
+            vec!["scallion", "stop"],
         ] {
             assert!(TestRoot::try_parse_from(args.clone()).is_ok(), "{args:?}");
         }
@@ -449,5 +567,21 @@ mod tests {
         fresh.scallion.exit_ports = vec![];
         assert!(exit_on(&mut fresh, None).is_err());
         assert!(!fresh.scallion.exit, "a refused opt-in leaves exit off");
+    }
+
+    #[test]
+    fn the_socks_client_binds_loopback_only() {
+        assert_eq!(socks_listen(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9150).unwrap().to_string(), "127.0.0.1:9150");
+        assert!(socks_listen("::1".parse().unwrap(), 9150).is_ok());
+        for bind in ["0.0.0.0", "::", "192.168.1.5", "10.1.2.3"] {
+            assert!(socks_listen(bind.parse().unwrap(), 9150).is_err(), "{bind}");
+        }
+        match TestRoot::try_parse_from(["scallion", "start"]).unwrap().command {
+            ScallionCmd::Start { port, bind } => {
+                assert_eq!(port, DEFAULT_SOCKS_PORT);
+                assert!(bind.is_loopback());
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

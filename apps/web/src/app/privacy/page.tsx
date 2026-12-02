@@ -41,6 +41,22 @@ export default function PrivacyPage() {
         </p>
       </Block>
 
+      <Block title="free book emails">
+        <p>
+          When you ask for a free book we keep your email address, which book,
+          which page you asked from, when you consented, whether you also asked
+          for updates, when you opened the emailed link, and how many times you
+          downloaded. Nothing else: no IP address, no name. Every email has an
+          unsubscribe link, and we never sell or share the list.
+        </p>
+        <p>
+          If a colleague invites you, we keep your address and theirs to send
+          that one invite and to stop repeats. The invite has a link that blocks
+          any future invite to your address. You are not added to any list
+          unless you ask for the book yourself.
+        </p>
+      </Block>
+
       <Block title="cookies">
         <p>
           c0mpute.com uses session cookies only when you sign in to the

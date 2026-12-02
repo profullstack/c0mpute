@@ -118,6 +118,7 @@ async fn transform_step_round_trips_through_the_bridge() {
             "captcha.solve",
             "blender.render-frame",
             "infernet.inference",
+            "crack.run",
             "container.run"
         ])
     );
