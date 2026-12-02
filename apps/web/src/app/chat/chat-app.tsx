@@ -504,7 +504,17 @@ export function ChatApp({ error }: { error: string | null }) {
   // "/" autocomplete: the highlighted row, and whether Escape closed the list.
   const [pick, setPick] = useState(0);
   const [pickClosed, setPickClosed] = useState(false);
-  const suggestions = pickClosed ? [] : completeCommands(input, SUGGESTIONS);
+  // Slash commands from installed store plugins (/last30days, ...): the server expands them.
+  const [storeCmds, setStoreCmds] = useState<{ name: string; usage: string; description: string; pack?: string }[]>([]);
+  const refreshStoreCmds = useCallback(() => {
+    fetch("/api/v1/store/installed")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { data?: { name: string; commands: string[]; command_names: string[] }[] } | null) =>
+        setStoreCmds((j?.data ?? []).flatMap((p) => p.command_names.map((n, i) => ({ name: n, usage: p.commands[i] ?? `/${n}`, description: `plugin ${p.name}` })))),
+      )
+      .catch(() => {});
+  }, []);
+  const suggestions = pickClosed ? [] : completeCommands(input, storeCmds.length ? [...SUGGESTIONS, ...storeCmds] : SUGGESTIONS);
   const [busy, setBusy] = useState(false);
   // Lines sent while busy (an answer, its plugin tool calls, or a generation):
   // they go out in order once the work in front of them finishes. Stop ends
@@ -551,6 +561,7 @@ export function ChatApp({ error }: { error: string | null }) {
       .then((r) => (r.ok ? r.json() : null))
       .then(setMe)
       .catch(() => setMe(null));
+    refreshStoreCmds();
     fetch("/api/v1/models")
       .then((r) => (r.ok ? r.json() : { data: [] }))
       // Router entries ("auto", "auto:high", ...) have their own options above.
@@ -1464,7 +1475,7 @@ export function ChatApp({ error }: { error: string | null }) {
     }
     const id = convo.id;
     const pluginCmd = parsePluginCommand(text);
-    if (pluginCmd) {
+    if (pluginCmd && pluginCmd.kind !== "store") {
       await runPlugin(convo, text, pluginCmd);
       return;
     }
@@ -1507,8 +1518,11 @@ export function ChatApp({ error }: { error: string | null }) {
       await makeVideo(convo, text, video);
       return;
     }
-    // Any other line starting with "/" is answered here, never sent to the model.
-    const slash = slashCommand(text);
+    // Any other line starting with "/" is answered here, never sent to the model,
+    // except store commands and installed store plugins' commands (the server answers those).
+    const slashName = (/^\/([a-z0-9][a-z0-9._:-]*)/i.exec(text.trim())?.[1] ?? "").toLowerCase();
+    const toServer = pluginCmd?.kind === "store" || (!!slashName && storeCmds.some((c) => c.name === slashName));
+    const slash = toServer ? null : slashCommand(text);
     if (slash) {
       addTurn(convo, text, { role: "assistant", content: slashReplyText(slash) });
       return;
@@ -1528,6 +1542,7 @@ export function ChatApp({ error }: { error: string | null }) {
       return next;
     });
     await streamTurn(id, convo.model, history);
+    if (pluginCmd?.kind === "store") refreshStoreCmds();
   }
 
   /**

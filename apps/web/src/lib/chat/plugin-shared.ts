@@ -1,6 +1,8 @@
 // Client-safe half of chat plugins: the `/plugin` command and the stream event
 // shape. No Node imports: chat-app.tsx bundles this for the browser.
 
+import { isStoreLine, STORE_HELP } from "../store/commands";
+
 export type PluginCommand =
   | { kind: "add"; target: string }
   | { kind: "ls" }
@@ -11,7 +13,9 @@ export type PluginCommand =
   | { kind: "rename"; slug: string; title: string }
   /** The key itself is asked for in a prompt, never typed into the chat (the transcript is saved). */
   | { kind: "key"; slug: string; clear: boolean }
-  | { kind: "help"; error?: string };
+  | { kind: "help"; error?: string }
+  /** A plugin-store command (lib/store/commands.ts): sent to the server, which answers it. */
+  | { kind: "store" };
 
 const SLUGISH = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
@@ -20,6 +24,7 @@ const SLUGISH = /^[a-z0-9][a-z0-9-]{0,31}$/;
  * `/plugin on|off <slug>`, `/plugin connect <slug>`; `/plugins` = ls.
  */
 export function parsePluginCommand(text: string): PluginCommand | null {
+  if (isStoreLine(text)) return { kind: "store" };
   const m = /^\/plugins?(?:\s+([\s\S]*))?$/i.exec(String(text ?? "").trim());
   if (!m) return null;
   const words = (m[1] ?? "").trim().split(/\s+/).filter(Boolean);
@@ -66,6 +71,9 @@ export const PLUGIN_HELP = [
   "/plugin rename <name> <t>  change the label it shows",
   "/plugin paper|live <name>  brokerage plugins: paper trading (the default) or your live account",
   "/plugin rm <name>          remove it",
+  "",
+  "plugin store (skills, commands, MCP servers; scanned before install):",
+  STORE_HELP,
 ].join("\n");
 
 /** One event of a plugin-assisted chat turn, as the SSE stream carries it. */

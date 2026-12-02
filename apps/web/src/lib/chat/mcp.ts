@@ -31,6 +31,8 @@ import { DBML_TOOL_NAMES, DBML_TOOLS, dbmlTool, type DbmlMcpDeps } from "../dbml
 import type { MarketerService } from "../marketer/service";
 import { TOOLS_ADMIN_MCP, TOOLS_ADMIN_NAMES, toolsAdminMcp } from "../tools/mcp";
 import type { Caller, ServiceDeps } from "../tools/service";
+import { STORE_TOOL_NAMES, STORE_TOOLS, storeTool } from "../store/mcp";
+import type { ServiceCtx as StoreCtx } from "../store/service";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const site = () => (process.env.C0MPUTE_SITE_URL || "https://c0mpute.com").replace(/\/$/, "");
@@ -152,6 +154,8 @@ export type McpCtx = {
   dbml?: DbmlMcpDeps;
   /** c0mpute tools (lib/tools): tools_catalog, tools_run, connections_*. */
   tools?: { caller: Caller; deps: ServiceDeps };
+  /** The plugin store (lib/store): store_search, store_install, store_list_installed. */
+  store?: StoreCtx;
 };
 
 export const CONVO_TOOLS = [
@@ -209,7 +213,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
       return null;
     }
     case "tools/list":
-      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : [])] });
+      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
     case "tools/call": {
       const name = params.name as string;
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -231,6 +235,11 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
           if (!c) return ok(id, text(`no conversation ${cid} on this account`, true));
           const lines = c.messages.map((m) => `${m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : m.role}: ${m.content}`);
           return ok(id, text(`# ${c.title} (${c.id}, model ${c.model})\n\n${lines.join("\n\n")}`));
+        }
+        if (STORE_TOOL_NAMES.has(name)) {
+          if (!ctx.store) return fail(id, -32602, `unknown tool: ${name}`);
+          const r = await storeTool(name, args, ctx.store);
+          return ok(id, text(r.text, r.isError));
         }
         if (TOOLS_ADMIN_NAMES.has(name)) {
           if (!ctx.tools) return fail(id, -32602, `unknown tool: ${name}`);

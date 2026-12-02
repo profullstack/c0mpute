@@ -917,6 +917,31 @@ enum PluginCmd {
         /// The chat plugin, e.g. moomoo.
         name: String,
     },
+    /// Plugin store (c0mpute.com/store): add, list, remove or update a
+    /// marketplace of agent skills / commands / MCP servers. Everything is
+    /// pinned to a commit and scanned before it is listed.
+    ///
+    /// Examples:
+    ///   c0mpute plugin marketplace add mvanhorn/last30days-skill
+    ///   c0mpute plugin marketplace list
+    Marketplace {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Search the c0mpute plugin store.
+    Search {
+        #[arg(trailing_var_arg = true)]
+        query: Vec<String>,
+    },
+    /// One store plugin: signals, security scan, install command.
+    Info { name: String },
+    /// Store plugins on your account (the same as /plugin … in chat):
+    ///   c0mpute plugin store install last30days [--force]
+    ///   c0mpute plugin store list | uninstall <name> | env <name>
+    Store {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2324,6 +2349,10 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Storage { cmd } => storage::run(cmd, &config_path).await,
         Cmd::Plugin { cmd: PluginCmd::Live { name, confirm } } => chat_plugins::set_mode(&name, true, confirm).await,
         Cmd::Plugin { cmd: PluginCmd::Paper { name } } => chat_plugins::set_mode(&name, false, false).await,
+        Cmd::Plugin { cmd: PluginCmd::Marketplace { args } } => chat_plugins::store_command(&[vec!["marketplace".to_string()], args].concat()).await,
+        Cmd::Plugin { cmd: PluginCmd::Search { query } } => chat_plugins::store_command(&[vec!["search".to_string()], query].concat()).await,
+        Cmd::Plugin { cmd: PluginCmd::Info { name } } => chat_plugins::store_command(&["info".to_string(), name]).await,
+        Cmd::Plugin { cmd: PluginCmd::Store { args } } => chat_plugins::store_command(&args).await,
         Cmd::Plugin { cmd } => run_plugin(cmd),
         Cmd::Install { target, unverified } => run_plugin(PluginCmd::Install { target, unverified }),
 
@@ -6340,7 +6369,9 @@ fn run_plugin(cmd: PluginCmd) -> Result<()> {
             println!("[stub] uninstall {id}");
             Ok(())
         }
-        PluginCmd::Live { .. } | PluginCmd::Paper { .. } => unreachable!("chat plugin modes are dispatched in run_app"),
+        PluginCmd::Live { .. } | PluginCmd::Paper { .. } | PluginCmd::Marketplace { .. } | PluginCmd::Search { .. } | PluginCmd::Info { .. } | PluginCmd::Store { .. } => {
+            unreachable!("chat plugin modes and store commands are dispatched in run_app")
+        }
     }
 }
 

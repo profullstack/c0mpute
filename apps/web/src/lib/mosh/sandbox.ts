@@ -15,7 +15,7 @@
 import { getQuickJS, type QuickJSContext, type QuickJSHandle, type QuickJSRuntime, type QuickJSWASMModule } from "quickjs-emscripten";
 import { rewriteSubstitutions } from "./rewrite";
 
-export type ExecOpts = { image?: string; max_usd?: number; timeout_secs?: number; stdin?: string; network?: boolean };
+export type ExecOpts = { image?: string; max_usd?: number; timeout_secs?: number; stdin?: string; network?: boolean; env?: Record<string, string> };
 /** What `$.last` / `net.exec()` give the script. */
 export type ExecOutcome = { ok: boolean; code: number | null; stdout: string; stderr: string; cost_usd: number; duration_ms: number | null; host: string | null; image: string; timed_out: boolean };
 export type HostExec = (cmd: string, opts: ExecOpts) => Promise<ExecOutcome>;
