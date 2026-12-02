@@ -9,6 +9,8 @@ import { chatRunOpener } from "./run-opener";
 import { createRunManager, type RunManager } from "./runs";
 import { routerEnabled } from "./routed";
 import { cloudSql, dbConfigured, env, infernetFor, modelRouter } from "./server";
+import { moshEnabled } from "../mosh/chat";
+import { chatMosh } from "../mosh/server";
 
 const g = globalThis as unknown as { __c0RunManager?: RunManager };
 
@@ -19,7 +21,11 @@ export function runManager(): RunManager {
   const key = convoKey(pluginKey(env("C0MPUTE_CHAT_KEY")), pluginKey(env("C0MPUTE_PLUGIN_KEY")));
   const durable = !!key && dbConfigured();
   g.__c0RunManager = createRunManager({
-    opener: chatRunOpener((subject) => infernetFor(subject), { router: () => (routerEnabled(env) ? modelRouter() : null) }),
+    opener: chatRunOpener((subject) => infernetFor(subject), {
+      router: () => (routerEnabled(env) ? modelRouter() : null),
+      // moshscript in chat (lib/mosh): on unless C0MPUTE_CHAT_MOSH=off.
+      mosh: (user) => (moshEnabled(env) ? chatMosh(user) : null),
+    }),
     sql: durable ? cloudSql : null,
     key,
   });

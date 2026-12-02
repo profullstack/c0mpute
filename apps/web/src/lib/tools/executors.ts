@@ -6,6 +6,8 @@
 import { PROVIDERS, connectionHeaders, headerAllowed, type ProviderId } from "./providers";
 import type { ConnectionMeta } from "./store";
 import { checkUrl, safeFetch, ToolNetError, type SafeFetchOpts } from "./net";
+import type { MoshDeps } from "../mosh/chat";
+import { execOpts, runMoshscript } from "../mosh/sandbox";
 
 export class ToolError extends Error {
   constructor(
@@ -26,6 +28,8 @@ export type ExecCtx = {
   net?: Pick<SafeFetchOpts, "fetch" | "lookup">;
   env: (name: string) => string;
   signal?: AbortSignal;
+  /** moshscript runners billed to the calling person (mosh.*); absent: the caller may not run code. */
+  mosh?: MoshDeps;
 };
 
 type Args = Record<string, unknown>;
@@ -394,11 +398,38 @@ const instant: Record<string, Exec> = {
   },
 };
 
+const moshOf = (ctx: ExecCtx): MoshDeps => {
+  if (!ctx.mosh) throw new ToolError("mosh tools run code on your c0mpute balance: use a full c0k_ key or the signed-in session (app-held OAuth keys cannot), and connect CoinPay at https://c0mpute.com/account", 402, "payment_required");
+  return ctx.mosh;
+};
+
+const mosh: Record<string, Exec> = {
+  async run(a, ctx) {
+    const m = moshOf(ctx);
+    const cmd = s(a.cmd, "cmd", 64 * 1024);
+    try {
+      return await m.exec(cmd, execOpts({ image: a.image, stdin: a.stdin, timeout_secs: a.timeout_secs, max_usd: a.max_usd }));
+    } catch (e) {
+      throw new ToolError(e instanceof Error ? e.message : String(e), /balance|CoinPay|top up/i.test(String(e)) ? 402 : 502, "exec_failed");
+    }
+  },
+  async script(a, ctx) {
+    const m = moshOf(ctx);
+    const r = await runMoshscript(s(a.script, "script", 64 * 1024), {
+      exec: m.exec,
+      ai: m.ai,
+      argv: Array.isArray(a.argv) ? a.argv.slice(0, 32).map(String) : [],
+      signal: ctx.signal,
+    });
+    return { ok: r.ok, output: r.output, error: r.error, cost_usd: r.cost_usd, calls: r.calls };
+  },
+};
+
 /** The executor for a tool name, or undefined. */
 export function executorFor(name: string): Exec | undefined {
   if (name === "http.request") return httpRequest;
   if (instant[name]) return instant[name];
   const [provider, action] = name.split(".");
-  const table: Record<string, Record<string, Exec>> = { github, slack, notion, google };
+  const table: Record<string, Record<string, Exec>> = { github, slack, notion, google, mosh };
   return table[provider]?.[action];
 }

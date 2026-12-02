@@ -12,6 +12,7 @@ import { chargeCall, planPayment, type BalanceReader, type Charger } from "./bil
 import { needsRefresh, refreshTokens } from "./oauth";
 import type { Lookup } from "./net";
 import { newId, type Connection, type OAuthSecret, type ToolStore } from "./store";
+import type { MoshDeps } from "../mosh/chat";
 
 type Env = (name: string) => string;
 
@@ -24,6 +25,8 @@ export type Caller = {
   connections: boolean;
   /** Already paid for this call (x402). */
   prepaid?: boolean;
+  /** The signed-in person's c0mpute user id (tools that bill through another service need it: mosh.*). */
+  user_id?: string;
 };
 
 export type ServiceDeps = {
@@ -35,6 +38,8 @@ export type ServiceDeps = {
   lookup?: Lookup;
   now?: () => number;
   freePerDay?: number;
+  /** moshscript runners for a person (lib/mosh/server.ts), for the mosh.* tools. */
+  mosh?: (user: { id: string; coinpay_sub: string | null }) => MoshDeps;
 };
 
 export type CallInput = { tool: string; args?: Record<string, unknown>; connection_id?: string | null; via: string; session?: string; signal?: AbortSignal };
@@ -154,10 +159,13 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
       secret = await openCredential(deps, caller.owner, conn);
     }
 
-    // Payment, decided before anything runs.
+    // Payment, decided before anything runs. A $0 tool bills itself (mosh.*: the
+    // exec service charges each run), so it neither costs nor uses a free call.
     const plan = caller.prepaid
       ? ({ kind: "x402" } as const)
-      : await planPayment({ owner: caller.owner, subject: caller.subject, price: t.price_usd, free: deps.store, balance: deps.balance, now: now(), freePerDay: deps.freePerDay });
+      : t.price_usd === 0
+        ? ({ kind: "self" } as const)
+        : await planPayment({ owner: caller.owner, subject: caller.subject, price: t.price_usd, free: deps.store, balance: deps.balance, now: now(), freePerDay: deps.freePerDay });
     if (plan.kind === "refused") return fail(402, "payment_required", plan.reason, { balance_usd: plan.balance_usd });
     if (plan.kind === "free") freeDay = plan.day;
 
@@ -183,7 +191,16 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
     // Run it.
     let result: unknown;
     try {
-      result = await exec(runArgs, { secret: secret ?? undefined, provider: conn?.provider, meta: conn?.meta, env: deps.env, signal: input.signal, net: { fetch: deps.fetch, lookup: deps.lookup } });
+      result = await exec(runArgs, {
+        secret: secret ?? undefined,
+        provider: conn?.provider,
+        meta: conn?.meta,
+        env: deps.env,
+        signal: input.signal,
+        net: { fetch: deps.fetch, lookup: deps.lookup },
+        // Only a person's full key or session (never an app-held OAuth key or an x402 payer) runs code on their balance.
+        mosh: caller.user_id && caller.connections && !caller.prepaid && deps.mosh ? deps.mosh({ id: caller.user_id, coinpay_sub: caller.subject }) : undefined,
+      });
     } catch (e) {
       if (freeDay) await deps.store.untakeFree(caller.owner, freeDay).catch(() => {});
       if (e instanceof ToolError && e.code === "auth" && conn) await deps.store.setStatus(caller.owner, conn.id, "error").catch(() => {});

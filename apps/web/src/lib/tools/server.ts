@@ -7,6 +7,7 @@ import type { Charger } from "./billing";
 import { connectionsKey } from "./crypto";
 import type { Caller, ServiceDeps } from "./service";
 import { createToolStore, type ToolStore } from "./store";
+import { moshDepsFor } from "../mosh/server";
 
 const charge: Charger = async (subject, body) => {
   try {
@@ -40,6 +41,7 @@ export function toolDeps(): ServiceDeps {
       const n = Number(b?.total_spendable_usd ?? b?.balance_usd);
       return b && Number.isFinite(n) ? n : null;
     },
+    mosh: (user) => moshDepsFor(user),
   };
 }
 
@@ -53,5 +55,5 @@ export const ownerOf = (u: { id: string; coinpay_sub?: string | null }) => u.coi
  * because that sign-in is exactly the person connecting their MCP client.
  */
 export function callerFor(u: { id: string; coinpay_sub?: string | null; token_kind?: string }, o: { mcp?: boolean } = {}): Caller {
-  return { owner: ownerOf(u), subject: u.coinpay_sub || null, connections: o.mcp === true || u.token_kind !== "oauth" };
+  return { owner: ownerOf(u), subject: u.coinpay_sub || null, connections: o.mcp === true || u.token_kind !== "oauth", user_id: u.id };
 }
