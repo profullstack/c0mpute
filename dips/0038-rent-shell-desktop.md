@@ -4,25 +4,26 @@ Status: live (2026-11-30)
 
 ## What
 
-c0mpute.com sells two boxes by the day, $5/day each, 1 to 30 days:
+c0mpute.com sells three boxes by the day, 1 to 30 days:
 
-- **shell**: Alpine Linux + OpenSSH, log in as `c0` with the buyer's public key. 1 vCPU, 1 GiB.
-- **desktop**: Debian + Xfce with VNC, reached over the c0mpute network (see "Desktop access" below). 2 vCPU, 4 GiB.
+- **shell** ($5/day): Alpine Linux + OpenSSH, log in as `c0` with the buyer's public key. 1 vCPU, 1 GiB.
+- **desktop** ($5/day): Debian + Xfce with VNC, reached over the c0mpute network (see "Desktop access" below). 2 vCPU, 4 GiB.
+- **w3bs** ($1/day, added 2026-12-02): a W3BS OS box. See "W3BS OS boxes" below.
 
-Surfaces: web `/rent`, `/rent/shell`, `/rent/desktop`; API `/api/v1/rentals` (+ `/<id>`, `/<id>/extend`, `/<id>/stop`);
-CLI `c0mpute rent shell|desktop|list|show|extend|stop`; MCP `rent_box`, `list_rentals`, `rental_status`, `extend_rental`, `stop_rental`.
+Surfaces: web `/rent`, `/rent/shell`, `/rent/desktop`, `/rent/w3bs`; API `/api/v1/rentals` (+ `/<id>`, `/<id>/extend`, `/<id>/stop`);
+CLI `c0mpute rent shell|desktop|w3bs|list|show|extend|stop`; MCP `rent_box`, `list_rentals`, `rental_status`, `extend_rental`, `stop_rental`.
 
 ## Money
 
 Paid from the buyer's compute balance, bound to their CoinPay sub (never an email), through Infernet's
-`usage-charge` with house kinds `rent.shell` / `rent.desktop` (provider `house`: our hardware, house revenue).
+`usage-charge` with house kinds `rent.shell` / `rent.desktop` / `rent.w3bs` (provider `house`: our hardware, house revenue).
 
 - Nothing is charged until the host reports the box running. A box that never starts costs nothing.
 - The days are then charged in chunks of at most 10 ($50 is Infernet's cap for one charge), each with an
   idempotency key `rent:<id>:start:<n>`, so a repeated poll never charges twice. If the balance covers only some
   chunks, the rental runs for the days paid.
 - Extensions are charged at once (`rent:<id>:x<days_paid>:<n>`). Stopping early refunds nothing.
-- Creating a rental needs at least $5 on the balance. No subscriptions or auto-renewals (CoinPay is crypto top-ups).
+- Creating a rental needs one day's price on the balance ($5; $1 for a W3BS OS box). No subscriptions or auto-renewals (CoinPay is crypto top-ups).
 
 ## Dispatch: why not the gameserver auction
 
@@ -57,6 +58,18 @@ Expiry: s6-overlay must be PID 1, so the gameserver `timeout` entrypoint does no
 fatal: can only run as pid 1"). The container's CMD instead waits while `now < /etc/c0mpute-expires`; s6 stops
 the container when it ends. The node writes that root-owned file with `docker cp`, which is also how an
 extension lands, so a box ends at its expiry even with the node offline. The sweep removes anything past it.
+
+## W3BS OS boxes
+
+Kind `w3bs` (`Kind::W3bs`) is a shell on a different image: `w3bs.org/os:shell` (`rent::W3BS_IMAGE`), which is
+linuxserver's openssh-server at the same digest the shell uses plus W3BS OS (zsh login shell, the w3bs CLI, node,
+git, `/etc/w3bs-os-release`). It takes the shell's exact contract: PUID/PGID 1000, `USER_NAME=c0`, `PUBLIC_KEY`,
+no password login, no sudo, sshd on 2222 published on a public port, the same eight capabilities, pids 512, 1 vCPU,
+1 GiB and the same expiry CMD. So it needs an SSH key, reports a public `host:port`, and is offered by default
+wherever shells are (`[rent] kinds` default). A host that cannot pull the image simply does not report the kind.
+
+Price: $1/day (`W3BS_PRICE_USD_PER_DAY`), stored on the rental as `price_usd_per_day` like a Mac's, so charges and
+extensions use it (each charge chunk stays within the $50 cap). Charged as `rent.w3bs`.
 
 ## Not done
 

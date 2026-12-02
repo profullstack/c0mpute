@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { CodeBlock } from "@/components/CodeBlock";
-import { BROWSER_PRICE_USD_PER_MINUTE, PRICE_USD_PER_DAY } from "@/lib/rentals/service";
+import { BROWSER_PRICE_USD_PER_MINUTE, PRICE_USD_PER_DAY, W3BS_PRICE_USD_PER_DAY } from "@/lib/rentals/service";
 
 // The plain-language part of /market (2026-11-30): how buying works, what you can
 // buy, and how we resell on demand. Prices come from the constants the product
@@ -10,6 +10,7 @@ const BUY: { what: string; price: string; how: string; href: string }[] = [
   { what: "AI chat and the OpenAI-compatible API", price: "per request; 10 free a day", how: "c0mpute chat", href: "/chat" },
   { what: "Rent-a-shell (SSH, your key)", price: `$${PRICE_USD_PER_DAY}/day`, how: "c0mpute rent shell", href: "/rent/shell" },
   { what: "Rent-a-desktop (Linux, in your browser)", price: `$${PRICE_USD_PER_DAY}/day`, how: "c0mpute rent desktop", href: "/rent/desktop" },
+  { what: "Rent-a-W3BS-OS box (SSH into W3BS OS)", price: `$${W3BS_PRICE_USD_PER_DAY}/day`, how: "c0mpute rent w3bs", href: "/rent/w3bs" },
   { what: "Rent-a-mac (macOS VM, Apple silicon)", price: "2x our cost per day", how: "c0mpute rent mac", href: "/rent" },
   { what: "Remote browser", price: `$${BROWSER_PRICE_USD_PER_MINUTE}/minute`, how: "c0mpute.com/rent/browser", href: "/rent/browser" },
   { what: "GPU and CPU jobs (transcode, images, video, training)", price: "sealed-bid auction under your price cap", how: "c0mpute <job> submit --max-price", href: "#rent" },

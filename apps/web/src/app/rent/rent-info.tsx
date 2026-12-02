@@ -13,23 +13,24 @@ export function Aup() {
 }
 
 /** How to rent from the terminal or an agent. */
-export function OtherWays({ kind }: { kind?: "shell" | "desktop" }) {
+export function OtherWays({ kind }: { kind?: "shell" | "desktop" | "w3bs" }) {
   const k = kind ?? "shell";
+  const ssh = k === "shell" || k === "w3bs";
   return (
     <section className="text-sm leading-7 max-w-3xl space-y-2">
       <h2 className="font-bold">from the terminal, an agent or the API</h2>
       <pre className="text-xs overflow-x-auto p-3 border border-[var(--color-rule)]">{`c0mpute login                      # CoinPay sign-in
-c0mpute rent ${k} --days 1${k === "shell" ? "         # uses ~/.ssh/id_ed25519.pub" : ""}
+c0mpute rent ${k} --days 1${ssh ? (k === "w3bs" ? "          # uses ~/.ssh/id_ed25519.pub" : "         # uses ~/.ssh/id_ed25519.pub") : ""}
 c0mpute rent list | extend <id> --days 2 | stop <id>`}</pre>
       <p>
-        API: <code>POST /api/v1/rentals {`{kind: "${k}", days${k === "shell" ? ', ssh_key' : ""}}`}</code>, then <code>GET /api/v1/rentals/&lt;id&gt;</code> until it is running.
+        API: <code>POST /api/v1/rentals {`{kind: "${k}", days${ssh ? ', ssh_key' : ""}}`}</code>, then <code>GET /api/v1/rentals/&lt;id&gt;</code> until it is running.
         MCP (<code>https://c0mpute.com/api/mcp</code>): <code>rent_box</code>, <code>rental_status</code>, <code>extend_rental</code>, <code>stop_rental</code>.
       </p>
     </section>
   );
 }
 
-export function KindCard({ kind, price = PRICE_USD_PER_DAY, note }: { kind: "shell" | "desktop" | "mac"; price?: number; note?: string }) {
+export function KindCard({ kind, price = PRICE_USD_PER_DAY, note }: { kind: "shell" | "desktop" | "mac" | "w3bs"; price?: number; note?: string }) {
   const k = KIND_INFO[kind];
   return (
     <li className="gallery-card subgrid-card squircle">
@@ -45,7 +46,7 @@ export function KindCard({ kind, price = PRICE_USD_PER_DAY, note }: { kind: "she
           <strong className="accent">${price}/day</strong> · {note ?? `1-${MAX_DAYS} days`}
         </span>
         <Link href={`/rent/${kind}`}>
-          <span aria-hidden="true">→ </span>rent a {kind}
+          <span aria-hidden="true">→ </span>rent a {kind === "w3bs" ? "W3BS OS box" : kind}
         </Link>
       </p>
     </li>
