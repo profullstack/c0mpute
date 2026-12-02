@@ -35,6 +35,12 @@ export type FleetAction = NodeAction | AccountAction;
 export const COMMAND_TTL_MS = 24 * 3_600_000;
 /** A node counts as online when an aggregator heard it this recently. */
 export const ONLINE_S = 180;
+/**
+ * An offline node with no sign of life for this long is archived: hidden from
+ * the fleet list and skipped by `all`/`tag` selections (explicit ids still
+ * reach it, so it can be unlinked). It comes back by itself when it reports.
+ */
+export const ARCHIVE_AFTER_MS = 48 * 3_600_000;
 export const MAX_BULK = 500;
 
 export const isNodeAction = (a: string): a is NodeAction => (NODE_ACTIONS as readonly string[]).includes(a);
@@ -233,9 +239,14 @@ export type FleetNode = {
   /** What the node last reported (settings, models served, disk, a failed update); null before its first report. */
   node_state: NodeState | null;
   state_at: string | null;
+  /** Last sign of life: board last-seen, else its last report, else when it was linked. */
+  last_active_at: string;
+  /** Offline for ARCHIVE_AFTER_MS (or never came up): hidden unless asked for. */
+  archived: boolean;
 };
 
-export type FleetTotals = { nodes: number; online: number; verified: number; jobs_24h: number; earned_usd: { h24: number; d30: number; all: number } };
+/** Over the nodes not archived; `archived` counts the hidden ones. */
+export type FleetTotals = { nodes: number; online: number; verified: number; archived: number; jobs_24h: number; earned_usd: { h24: number; d30: number; all: number } };
 
 type Totals = Map<string, { jobs: number; paid_usd: number }>;
 
@@ -249,7 +260,11 @@ export function buildFleet(o: {
   pending?: Map<string, number>;
   paused?: Map<string, boolean>;
   states?: Map<string, { state: NodeState; at: string }>;
+  now?: number;
+  /** Archive stale nodes. Off when the board could not be read: every node would look offline. */
+  archive?: boolean;
 }): { nodes: FleetNode[]; totals: FleetTotals } {
+  const now = o.now ?? Date.now();
   const meta = new Map(o.meta.map((m) => [m.node, m]));
   const board = new Map(o.board.map((n) => [n.id, n]));
   const round = (n: number) => Math.round(n * 1e6) / 1e6;
@@ -257,6 +272,13 @@ export function buildFleet(o: {
     const m = meta.get(c.node);
     const b = board.get(c.node);
     const seen = b ? Number(b.last_seen_s) : null;
+    const online = !!b && (seen == null || seen <= ONLINE_S);
+    const stateAt = o.states?.get(c.node)?.at ?? null;
+    const linkedAt = m?.verified_at ?? c.created_at;
+    const lastActive =
+      seen != null && Number.isFinite(seen)
+        ? now - seen * 1000
+        : Math.max(...[stateAt, linkedAt].map((t) => (t ? Date.parse(t) : NaN)).filter((t) => Number.isFinite(t)), 0);
     const jobs24 = b?.jobs_24h ? Number(b.jobs_24h.jobs) || 0 : (o.t24.get(c.node)?.jobs ?? 0);
     return {
       node: c.node,
@@ -265,7 +287,7 @@ export function buildFleet(o: {
       tags: m?.tags ?? [],
       verified: !!m,
       via: m ? m.via : c.via,
-      online: !!b && (seen == null || seen <= ONLINE_S),
+      online,
       last_seen_s: seen,
       version: b?.version ?? (m?.info?.version as string) ?? null,
       class: b?.class ?? c.class ?? null,
@@ -279,30 +301,37 @@ export function buildFleet(o: {
       // The node's own word beats the last pause/resume command we saw finish.
       paused: o.states?.get(c.node)?.state.paused ?? o.paused?.get(c.node) ?? null,
       pending_commands: o.pending?.get(c.node) ?? 0,
-      linked_at: m?.verified_at ?? c.created_at,
+      linked_at: linkedAt,
       node_state: o.states?.get(c.node)?.state ?? null,
-      state_at: o.states?.get(c.node)?.at ?? null,
+      state_at: stateAt,
+      last_active_at: new Date(lastActive).toISOString(),
+      archived: o.archive !== false && !online && now - lastActive > ARCHIVE_AFTER_MS,
     };
   });
-  const sum = (f: (n: FleetNode) => number) => round(nodes.reduce((s, n) => s + f(n), 0));
+  const live = nodes.filter((n) => !n.archived);
+  const sum = (f: (n: FleetNode) => number) => round(live.reduce((s, n) => s + f(n), 0));
   return {
     nodes,
     totals: {
-      nodes: nodes.length,
-      online: nodes.filter((n) => n.online).length,
-      verified: nodes.filter((n) => n.verified).length,
-      jobs_24h: nodes.reduce((s, n) => s + n.jobs_24h, 0),
+      nodes: live.length,
+      online: live.filter((n) => n.online).length,
+      verified: live.filter((n) => n.verified).length,
+      archived: nodes.length - live.length,
+      jobs_24h: live.reduce((s, n) => s + n.jobs_24h, 0),
       earned_usd: { h24: sum((n) => n.earned_usd.h24), d30: sum((n) => n.earned_usd.d30), all: sum((n) => n.earned_usd.all) },
     },
   };
 }
 
-/** Pick nodes by explicit ids (8-char board id or full peer id), by tag, or all. */
+/** The nodes to show: archived ones only when asked for. */
+export const visibleNodes = (nodes: FleetNode[], includeArchived = false) => (includeArchived ? nodes : nodes.filter((n) => !n.archived));
+
+/** Pick nodes by explicit ids (8-char board id or full peer id), by tag, or all. `all` and `tag` skip archived nodes. */
 export function selectNodes(nodes: FleetNode[], sel: { nodes?: unknown; tag?: unknown; all?: unknown }): FleetNode[] | string {
-  if (sel.all === true) return nodes;
+  if (sel.all === true) return nodes.filter((n) => !n.archived);
   if (typeof sel.tag === "string" && sel.tag) {
     const t = sel.tag.toLowerCase();
-    return nodes.filter((n) => n.tags.includes(t));
+    return nodes.filter((n) => !n.archived && n.tags.includes(t));
   }
   const list = Array.isArray(sel.nodes) ? sel.nodes : typeof sel.nodes === "string" ? sel.nodes.split(",") : null;
   if (!list || list.length === 0) return "say which nodes: nodes [ids], tag, or all: true";
