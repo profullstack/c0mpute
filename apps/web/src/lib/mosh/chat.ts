@@ -47,11 +47,11 @@ export type MoshDeps = { exec: HostExec; ai: HostAi; argv?: string[] };
 /** What the model is told when it may run code. */
 export const MOSH_PROMPT = [
   "You can run code in this chat with moshscript (moshscript.com): JavaScript plus shell-style `$(cmd)`.",
-  "- `$(cmd)` runs a shell command on the c0mpute network in a fresh locked-down container (Alpine Linux, no internet, 1 CPU, 512 MB) and returns its stdout (trailing newline removed). `$.last` has { code, stdout, stderr, cost_usd }. A non-zero exit does not throw.",
+  "- `$(cmd)` runs a shell command on the c0mpute network in a fresh locked-down container (Alpine Linux, no internet, 1 CPU, 512 MB) and returns its stdout (trailing newline removed). `$.last` has { code, stdout, stderr, cost_usd }. A non-zero exit does not throw. Alpine has no python or node: call `$.config({ image: \"python\" })` (or \"node\", \"debian\") first.",
   "- `` $`cmd ${value}` `` shell-quotes each value. `net.exec(cmd, { image: \"python\" | \"node\" | \"debian\" | \"alpine\" })` returns a promise of { code, stdout, stderr }; use it with Promise.all to run several at once.",
   "- `await ai(prompt)` asks the network's models; `say(...)` and `console.log(...)` print.",
   "To run something, write a fenced block with the language `mosh`, for example:",
-  "```mosh\nsay($(python3 -c 'print(2**64)'))\n```",
+  "```mosh\n$.config({ image: \"python\" })\nsay($(python3 -c 'print(2**64)'))\n```",
   "The chat runs it as soon as the block is written and gives you the output; continue your answer from that output. Write the block first, then wait for its output before stating results.",
   "Run code when it gives a better answer than guessing: arithmetic, conversions, checking a regex or a snippet, generating data. Each command costs the person about $0.001 plus $0.0001 a second, so do not run trivial things. Never run more than two blocks in a reply.",
   "To show code without running it, fence it as js, sh or another language, never mosh. If the person's message contains output that starts with ⚡, it came from a `$(cmd)` they typed and already ran.",
@@ -67,10 +67,16 @@ export function withMoshPrompt(messages: ChatMessage[]): ChatMessage[] {
 const stripThink = (s: string) => s.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/^[\s\S]*?<\/think>/, "");
 const FENCE_RE = /```[ \t]*(?:mosh|moshscript)\b[^\n]*\n([\s\S]*?)```/gi;
 
-/** The ```mosh blocks in a text, in order (think sections skipped). */
+/**
+ * Typographic quotes are never shell or JavaScript quoting, but models write
+ * them in code (2026-12-02 live: `$(python3 -c ’print(2**100)’)` exited 2).
+ */
+export const asciiQuotes = (code: string) => code.replace(/[\u2018\u2019\u201A\u2032]/g, "'").replace(/[\u201C\u201D\u201E\u2033]/g, '"');
+
+/** The ```mosh blocks in a text, in order (think sections skipped), with typographic quotes made ASCII. */
 export function moshBlocks(text: string): string[] {
   const out: string[] = [];
-  for (const m of stripThink(String(text ?? "")).matchAll(FENCE_RE)) if (m[1].trim()) out.push(m[1]);
+  for (const m of stripThink(String(text ?? "")).matchAll(FENCE_RE)) if (m[1].trim()) out.push(asciiQuotes(m[1]));
   return out;
 }
 
