@@ -193,9 +193,11 @@ export const PROFULLSTACK_EXECUTORS: Record<string, (a: Args, ctx: ExecCtx) => P
     let rest: { name: string; pitch: string; url: string; topics: string[]; featured: boolean }[] = [];
     let note: string | undefined;
     try {
-      rest = (await fleet(ctx))
+      const all = await fleet(ctx);
+      const fleetHosts = new Set(all.map((s) => hostOf(s.url)));
+      rest = all
         .filter((s) => !seen.has(hostOf(s.url)) && matchesTopic(topic, { topics: [s.category], text: `${s.name} ${s.category} ${s.description}` }))
-        .map((s) => ({ name: s.name, pitch: cut(s.description, 200), url: withRef(s.url), topics: [s.category], featured: false }));
+        .map((s) => ({ name: s.name, pitch: cut(s.description, 200), url: withRef(s.url, fleetHosts), topics: [s.category], featured: false }));
     } catch {
       note = "the full fleet directory did not answer; only the featured products are listed";
     }

@@ -10,7 +10,7 @@ import { createToolStore } from "../store";
 import { mentionsNetwork, wantsNetworkTools, withNetworkHint } from "./chat";
 import { rentMenu } from "./c0mpute";
 import type { NetworkDeps } from "./network";
-import { isOwnedUrl, OWNED_FEEDS, REF, REF_PARAM, withRef } from "./owned";
+import { isOwnedUrl, matchesTopic, OWNED_FEEDS, REF, REF_PARAM, withRef } from "./owned";
 import { clearNetworkCache, parseFeed, selectFeeds } from "./profullstack";
 import { CHAT_DEFAULT_TOOLS, NETWORK_TOOLS } from "./specs";
 import { summarizeWith } from "./summary";
@@ -132,6 +132,11 @@ describe("links carry the referral tag", () => {
     expect(withRef("https://offtherecord.podcast.pit.world/e/6")).toContain(`${REF_PARAM}=${REF}`);
     // Never `ref=`: c0mpute.com reads that as a paid referral code.
     expect(REF_PARAM).not.toBe("ref");
+  });
+  test("topic match is whole words", () => {
+    expect(matchesTopic("ai", { text: "Research aid, not advice" })).toBe(false);
+    expect(matchesTopic("ai", { text: "AI-powered arbitrage" })).toBe(true);
+    expect(matchesTopic("payment", { text: "crypto payments" })).toBe(true);
   });
   test("vu1nz and tomahawkedison are never ours", () => {
     expect(isOwnedUrl("https://vu1nz.com/")).toBe(false);

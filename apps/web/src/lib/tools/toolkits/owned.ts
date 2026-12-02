@@ -226,5 +226,6 @@ export function matchesTopic(topic: string | undefined, fields: { topics?: strin
   const t = (topic ?? "").trim().toLowerCase();
   if (!t) return true;
   if (fields.topics?.some((x) => x === t || x.startsWith(t) || t.startsWith(x))) return true;
-  return new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(fields.text);
+  // Whole words only ("ai" must not match "aid"); a plural is fine.
+  return new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}s?\\b`, "i").test(fields.text);
 }
