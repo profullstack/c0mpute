@@ -160,6 +160,9 @@ export function commandText(cmd: string, o: ExecOutcome | null, error: string | 
   const lines = [narrate(cmd, o, error)];
   if (o?.stdout.trim()) lines.push(o.stdout.trimEnd());
   if (o && o.code !== 0 && o.stderr.trim()) lines.push(`stderr: ${o.stderr.trimEnd()}`);
+  // Say so when it printed nothing: a bare ⚡ line read as "no result" (2026-12-02,
+  // `$(ls -Srt)` in the container's empty /work).
+  if (o && !o.stdout.trim() && !(o.code !== 0 && o.stderr.trim())) lines.push(`(no output, exit ${o.code ?? "?"}; commands run in a fresh empty container on the network, not on your machine)`);
   return cut(lines.join("\n"), max);
 }
 
