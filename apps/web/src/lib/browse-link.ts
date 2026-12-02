@@ -111,11 +111,19 @@ export type KeyLike = {
  * remote browser runs on Linux, so on a Mac the Command key is sent as
  * Control (Cmd+A selects all, Cmd+Z undoes).
  */
-export function keyAction(e: KeyLike, down: boolean, mac = false): { send: Record<string, unknown>[] } | "input" | "paste" {
+export function keyAction(
+  e: KeyLike,
+  down: boolean,
+  mac = false,
+): { send: Record<string, unknown>[]; clip?: "copy" | "cut" } | "input" | "paste" {
   if (e.isComposing || e.keyCode === 229 || e.key === "Unidentified" || e.key === "Process" || e.key === "Dead") return "input";
   const ctrl = e.ctrlKey || (mac && e.metaKey);
   const meta = e.metaKey && !mac;
   if (down && ctrl && !e.altKey && e.key.toLowerCase() === "v") return "paste";
+  // Copy and cut still go to the remote page (cut has to delete there), but the
+  // viewer also puts the remote selection on the person's own clipboard: the
+  // remote clipboard is the node's, which nobody can paste from.
+  const clip = down && ctrl && !e.altKey && !e.shiftKey ? ({ c: "copy", x: "cut" } as const)[e.key.toLowerCase() as "c" | "x"] : undefined;
   const mods = (e.altKey ? 1 : 0) | (ctrl ? 2 : 0) | (meta ? 4 : 0) | (e.shiftKey ? 8 : 0);
   const base = { key: e.key, code: e.code, windowsVirtualKeyCode: e.keyCode, nativeVirtualKeyCode: e.keyCode, modifiers: mods, location: e.location ?? 0 };
   if (!down) return { send: [{ type: "keyUp", ...base }] };
@@ -124,8 +132,28 @@ export function keyAction(e: KeyLike, down: boolean, mac = false): { send: Recor
   const printable = e.key.length === 1 && (!ctrl || altGr) && !meta;
   const text = printable ? e.key : e.key === "Enter" ? "\r" : undefined;
   if (text) return { send: [{ type: "keyDown", ...base, text, unmodifiedText: text }] };
-  return { send: [{ type: "rawKeyDown", ...base }] };
+  return { send: [{ type: "rawKeyDown", ...base }], ...(clip ? { clip } : {}) };
 }
+
+/**
+ * Runtime.evaluate expression for the remote page's selected text: the
+ * selection inside a focused text field (window.getSelection() does not see
+ * it), otherwise the document selection. Descends into same-origin iframes
+ * that hold focus.
+ */
+export const SELECTION_EXPRESSION = `(() => {
+  let doc = document;
+  for (let i = 0; i < 5; i++) {
+    const a = doc.activeElement;
+    if (a && a.tagName === "IFRAME") { try { if (a.contentDocument) { doc = a.contentDocument; continue; } } catch (e) {} }
+    if (a && (a.tagName === "TEXTAREA" || (a.tagName === "INPUT" && typeof a.selectionStart === "number")) && a.selectionEnd > a.selectionStart) {
+      return String(a.value).slice(a.selectionStart, a.selectionEnd);
+    }
+    break;
+  }
+  const s = doc.getSelection ? doc.getSelection() : null;
+  return s ? String(s) : "";
+})()`;
 
 /**
  * Map a point on the displayed frame to page CSS pixels. The frame is drawn
