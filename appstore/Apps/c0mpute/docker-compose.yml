@@ -1,0 +1,62 @@
+name: c0mpute
+services:
+  c0mpute:
+    image: ghcr.io/profullstack/c0mpute-worker:latest
+    container_name: c0mpute
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: /DATA/AppData/c0mpute/data
+        target: /data
+    ports:
+      - target: 8080
+        published: "8737"
+        protocol: tcp
+      - target: 46337
+        published: "46337"
+        protocol: tcp
+    environment:
+      C0MPUTE_REF: casaos
+    x-casaos:
+      ports:
+        - container: "8080"
+          description:
+            en_us: Status page
+        - container: "46337"
+          description:
+            en_us: Peer-to-peer port (optional, lets other nodes dial you)
+      volumes:
+        - container: /data
+          description:
+            en_us: Node identity, config, models and storage shards
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: c0mpute
+  author: Profullstack
+  developer: Profullstack
+  category: Network
+  description:
+    en_us: >-
+      Turn your always-on box into a c0mpute node. It picks up jobs from the
+      peer-to-peer c0mpute network (chat inference, speech, transcription,
+      image and video generation, storage, site hosting) and you keep 95% of
+      what buyers pay. No port forwarding needed. Set your payout address and
+      nickname on the status page. Paid demand is early: live per-job numbers
+      are public on c0mpute.com/nodes. First start downloads a few GB.
+  tagline:
+    en_us: Rent your idle CPU, GPU and disk to the c0mpute network
+  icon: https://c0mpute.com/icon-512.png
+  thumbnail: https://c0mpute.com/icon-512.png
+  screenshot_link:
+    - https://raw.githubusercontent.com/profullstack/c0mpute/master/docker/worker/status-page.png
+  tips:
+    before_install:
+      en_us: >-
+        The first start downloads a few GB of models and runtimes. Open the
+        status page afterwards to set a payout address.
+  title:
+    en_us: c0mpute node
+  index: /
+  port_map: "8737"

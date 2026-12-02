@@ -518,8 +518,11 @@ fn c0mpute_home() -> Option<std::path::PathBuf> {
 
 /// An env var, else a one-line file under the c0mpute home, sanitized.
 fn handle_setting(env: &str, file: &str) -> Option<String> {
+    // A set-but-empty variable (Unraid and CasaOS pass blank template fields
+    // through as `NAME=`) must not hide the file the status page writes.
     let raw = std::env::var(env)
         .ok()
+        .filter(|v| !v.trim().is_empty())
         .or_else(|| std::fs::read_to_string(c0mpute_home()?.join(file)).ok())?;
     sanitize_ref(&raw)
 }
