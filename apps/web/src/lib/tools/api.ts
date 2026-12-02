@@ -7,6 +7,7 @@ import { ToolNetError } from "./net";
 import { PROVIDERS, providerStatus, PROVIDER_IDS } from "./providers";
 import { ToolStoreError } from "./store";
 import { ConnectionsKeyError } from "./crypto";
+import { TOOLKITS } from "./toolkits/specs";
 
 export const apiError = (status: number, code: string, message: string, extra: Record<string, unknown> = {}) =>
   new Response(JSON.stringify({ error: { code, message, status, ...extra } }), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -32,12 +33,14 @@ export function catalogDoc(tools: ToolSpec[], available?: Set<string>) {
   return {
     object: "list",
     data: tools.map((t) => ({ ...publicTool(t, env), ...(available ? { available: available.has(t.name) } : {}) })),
+    toolkits: TOOLKITS,
     providers: PROVIDER_IDS.map((id) => providerStatus(PROVIDERS[id], env)),
     pricing: {
       currency: "USD",
       free_calls_per_day: FREE_CALLS_PER_DAY,
       linked_account_call: CONNECTION_PRICE_USD,
       instant_tools: "our cost plus 20%",
+      network_tools: "free: c0mpute.models, c0mpute.rent_menu, c0mpute.status and every profullstack.* tool cost nothing, need no key and never use the daily free calls; c0mpute.ask is billed like a chat turn",
       instant_cost_basis: INSTANT_COST_USD,
       charged_when: "the call succeeds; failed and firewall-blocked-before-run calls are free",
       billing: "your c0mpute compute balance (Infernet usage-charge tools.call), or x402 per call for instant tools without an account",

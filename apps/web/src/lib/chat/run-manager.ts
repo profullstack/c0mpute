@@ -11,6 +11,8 @@ import { routerEnabled } from "./routed";
 import { cloudSql, dbConfigured, env, infernetFor, modelRouter } from "./server";
 import { moshEnabled } from "../mosh/chat";
 import { chatMosh } from "../mosh/server";
+import { callerFor } from "../tools/server";
+import { networkToolsChat } from "../tools/toolkits/chat";
 
 const g = globalThis as unknown as { __c0RunManager?: RunManager };
 
@@ -25,6 +27,8 @@ export function runManager(): RunManager {
       router: () => (routerEnabled(env) ? modelRouter() : null),
       // moshscript in chat (lib/mosh): on unless C0MPUTE_CHAT_MOSH=off.
       mosh: (user) => (moshEnabled(env) ? chatMosh(user) : null),
+      // c0mpute + Profullstack network tools for turns about our own properties.
+      network: async (o) => (await networkToolsChat({ raw: o.body, req: o.req, env, upstream: o.upstream, caller: callerFor(o.user), signal: o.signal }))?.body ?? null,
     }),
     sql: durable ? cloudSql : null,
     key,

@@ -9,8 +9,9 @@
 // are free (billing.ts). Nothing is charged for a call that fails.
 
 import { oauthEnabled, PROVIDERS, type ProviderId } from "./providers";
+import { NETWORK_TOOLS, TOOLKIT_RANK } from "./toolkits/specs";
 
-export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh" | "crawl";
+export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh" | "crawl" | "c0mpute" | "profullstack";
 export type JsonSchema = Record<string, unknown>;
 
 export type ToolSpec = {
@@ -25,6 +26,8 @@ export type ToolSpec = {
   tags: string[];
   /** Changes something outside c0mpute (firewall: fail-closed by default). */
   mutating: boolean;
+  /** Free: $0, never counts against the daily free calls, needs no account (rate-limited per key or IP). */
+  free?: boolean;
 };
 
 export const CONNECTION_PRICE_USD = 0.001;
@@ -62,7 +65,7 @@ const instant = (provider: ToolProvider, action: string, description: string, pa
 
 const REPO = { owner: str("Repository owner (user or organization)."), repo: str("Repository name.") };
 
-export const TOOLS: ToolSpec[] = [
+const BASE_TOOLS: ToolSpec[] = [
   // ── GitHub ──
   conn("github", "list_repos", "List repositories the linked GitHub account can access, most recently updated first.", obj({
     visibility: str("all, public or private (default all).", { enum: ["all", "public", "private"] }),
@@ -154,6 +157,17 @@ export const TOOLS: ToolSpec[] = [
   instant("captcha", "solve", "Read an image captcha (text, with an optional charset) or answer a math captcha question on the c0mpute network. Token captchas (reCAPTCHA, hCaptcha, Turnstile) are not solved.", obj({ image_url: str("Public URL of the captcha image."), image_base64: str("Or: the image as base64."), question: str("Or: a math question such as `What is 3 + 4?`."), charset: str("digits, letters, alnum (optional).") }), INSTANT_COST_USD.captcha, ["captcha"]),
 ];
 
+/** Catalog order: the c0mpute toolkit, then the Profullstack network toolkit, then every provider alphabetically (stable within one). */
+export function orderTools(tools: ToolSpec[]): ToolSpec[] {
+  const rank = (t: ToolSpec) => TOOLKIT_RANK[t.provider] ?? 100;
+  return tools
+    .map((t, i) => ({ t, i }))
+    .sort((a, b) => rank(a.t) - rank(b.t) || (rank(a.t) < 100 ? 0 : a.t.provider.localeCompare(b.t.provider)) || a.i - b.i)
+    .map((x) => x.t);
+}
+
+export const TOOLS: ToolSpec[] = orderTools([...NETWORK_TOOLS, ...BASE_TOOLS]);
+
 const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 export const toolByName = (name: string): ToolSpec | undefined => BY_NAME.get(name);
 
@@ -209,6 +223,7 @@ export function publicTool(t: ToolSpec, env: Env) {
     price_usd: t.price_usd,
     tags: t.tags,
     mutating: t.mutating,
+    free: !!t.free,
     status: toolEnabled(t, env) ? "available" : "coming soon",
   };
 }

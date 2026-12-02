@@ -4,6 +4,7 @@ import { pageOg } from "@/lib/og";
 import { env } from "@/lib/chat/server";
 import { CONNECTION_PRICE_USD, FREE_CALLS_PER_DAY, publicTool, TOOLS } from "@/lib/tools/catalog";
 import { PROVIDERS, PROVIDER_IDS, providerStatus } from "@/lib/tools/providers";
+import { TOOLKITS } from "@/lib/tools/toolkits/specs";
 
 const title = "c0mpute tools: real tools your agent can use, run on our server";
 const description =
@@ -19,11 +20,13 @@ export const metadata: Metadata = {
 export const dynamic = "force-dynamic";
 
 const usd = (n: number) => `$${n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
+const priceOf = (t: { free: boolean; price_usd: number; tags: string[] }) => (t.free ? "free" : t.tags.includes("billed-as-chat") ? "as chat" : usd(t.price_usd));
+const NETWORK = new Set<string>(TOOLKITS.map((k) => k.id));
 
 export default function ToolsPage() {
   const tools = TOOLS.map((t) => publicTool(t, env));
   const providers = PROVIDER_IDS.map((id) => providerStatus(PROVIDERS[id], env));
-  const groups = [...new Set(tools.map((t) => t.provider))];
+  const groups = [...new Set(tools.map((t) => t.provider))].filter((g) => !NETWORK.has(g));
   return (
     <div className="max-w-4xl mx-auto px-6 py-16 space-y-10">
       <header className="space-y-3">
@@ -44,6 +47,36 @@ export default function ToolsPage() {
           </a>
         </p>
       </header>
+
+      {TOOLKITS.map((k) => (
+        <section key={k.id} className="space-y-3" id={k.id}>
+          <h2 className="text-lg font-bold accent">{k.title}</h2>
+          <p className="text-sm leading-6">{k.description}</p>
+          <table className="w-full text-sm">
+            <tbody>
+              {tools
+                .filter((t) => t.provider === k.id)
+                .map((t) => (
+                  <tr key={t.name} className="border-t border-[var(--color-rule)] align-top">
+                    <td className="py-1 pr-3 whitespace-nowrap">
+                      <code>{t.name}</code>
+                    </td>
+                    <td className="py-1 pr-3">{t.description}</td>
+                    <td className="py-1 whitespace-nowrap accent">{priceOf(t)}</td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+          {k.id === "profullstack" && (
+            <>
+              <p className="comment">// no key needed</p>
+              <CodeBlock>{`curl https://c0mpute.com/v1/tools/execute -H "content-type: application/json" \\
+  -d '{"tool":"profullstack.latest","args":{"product":"ThreatCrush","limit":5}}'
+# in c0mpute chat these are on by default: ask "what's new on the ThreatCrush blog?"`}</CodeBlock>
+            </>
+          )}
+        </section>
+      ))}
 
       <section className="space-y-3">
         <h2 className="text-lg font-bold accent">quickstart</h2>
@@ -74,6 +107,7 @@ c0mpute tools run github.list_repos`}</CodeBlock>
       <section className="space-y-3">
         <h2 className="text-lg font-bold accent">pricing</h2>
         <ul className="list-disc pl-6 text-sm leading-6">
+          <li>The c0mpute and Profullstack network tools are free (c0mpute.ask is billed like a chat turn) and do not count against the daily free calls.</li>
           <li>The first {FREE_CALLS_PER_DAY} successful tool calls a day are free, per account.</li>
           <li>A linked-account call (GitHub, Slack, Notion, Google, http.request): {usd(CONNECTION_PRICE_USD)}.</li>
           <li>Instant tools: our cost plus 20% (prices below).</li>
@@ -86,7 +120,7 @@ c0mpute tools run github.list_repos`}</CodeBlock>
       </section>
 
       <section className="space-y-3" id="catalog">
-        <h2 className="text-lg font-bold accent">catalog</h2>
+        <h2 className="text-lg font-bold accent">providers</h2>
         {groups.map((g) => (
           <div key={g} className="space-y-1">
             <h3 className="font-bold">{g}</h3>
@@ -104,7 +138,7 @@ c0mpute tools run github.list_repos`}</CodeBlock>
                         {t.status !== "available" && <span className="text-[var(--color-dim)]"> (coming soon)</span>}
                       </td>
                       <td className="py-1 pr-3 whitespace-nowrap text-[var(--color-dim)]">{t.needs_connection ? "linked account" : "instant"}</td>
-                      <td className="py-1 whitespace-nowrap">{usd(t.price_usd)}</td>
+                      <td className="py-1 whitespace-nowrap">{priceOf(t)}</td>
                     </tr>
                   ))}
               </tbody>

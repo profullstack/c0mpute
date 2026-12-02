@@ -62,8 +62,9 @@ describe("tool catalog", () => {
       expect(t.name).toMatch(/^[a-z0-9]+\.[a-z0-9_]+$/);
       expect(t.name.startsWith(`${t.provider}.`)).toBe(true);
       expect((t.parameters as { type: string }).type).toBe("object");
-      if (t.tags.includes("exec")) {
-        // mosh.*: $0 here because the exec service bills every run itself (kind exec.run).
+      if (t.tags.includes("exec") || t.free || t.tags.includes("billed-as-chat")) {
+        // mosh.*: $0 here because the exec service bills every run itself (kind exec.run);
+        // network tools are free (or, c0mpute.ask, billed like a chat turn).
         expect(t.price_usd).toBe(0);
       } else {
         expect(t.price_usd).toBeGreaterThan(0);
