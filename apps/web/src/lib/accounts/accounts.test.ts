@@ -4,7 +4,7 @@ import { createPublicKey, generateKeyPairSync, sign, verify, type KeyObject } fr
 import { createStore, CoinpayTakenError, NoDidError, type Sql, type User } from "../chat/store";
 import { rateLimit } from "../chat/server";
 import { createEarningsStore } from "../earnings/store";
-import { handleCallback, readSaved } from "./coinpay-callback";
+import { coinpayFinisher, handleCallback, readSaved, type SavedOAuth } from "./coinpay-callback";
 import { buildFleet, commandMessage, createFleetService, publicKeyB64, runAction, selectNodes, signingKey } from "./fleet";
 import { createLinkService, type Linker } from "./link";
 import { checkNodeRequest } from "./node-auth";
@@ -133,45 +133,134 @@ describe("binding CoinPay by sub, never by email", () => {
   });
 });
 
-describe("CoinPay callback (OAuth 2.1 code + PKCE + state)", () => {
-  const deps = (users: ReturnType<typeof createStore>, over: Partial<Parameters<typeof handleCallback>[2]> = {}) => ({
-    users,
-    exchange: async (_code: string, verifier: string) => (verifier === "right-verifier" ? "access-token" : Promise.reject(new Error("invalid_grant: PKCE verification failed"))),
-    userinfo: async () => ({ sub: "sub-cb", did: DID, name: "CB" }),
-    current: null as User | null,
+describe("CoinPay callback (OAuth 2.1 code + PKCE + state, OIDC nonce + id_token)", () => {
+  const BASE = "https://coinpayportal.com";
+  const CLIENT = { clientId: "c0-client", clientSecret: "s3cret", redirectUri: `${SITE}/api/auth/coinpay/callback`, base: BASE };
+  const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const jwt = (claims: Record<string, unknown>) => `${b64({ alg: "HS256", typ: "JWT" })}.${b64(claims)}.sig`;
+  const goodClaims = (over: Record<string, unknown> = {}) => ({
+    iss: BASE,
+    sub: "sub-cb",
+    aud: CLIENT.clientId,
+    exp: Math.floor(Date.now() / 1000) + 600,
+    iat: Math.floor(Date.now() / 1000),
+    nonce: "n1",
     ...over,
   });
 
-  test("state mismatch, missing state and missing cookie are refused before any token exchange", async () => {
+  /** A fake CoinPay: token endpoint checks the PKCE verifier and hands out `claims` as the id_token. */
+  function fakeCoinpay(opts: { claims?: Record<string, unknown>; userinfo?: Record<string, unknown> } = {}) {
+    const calls = { token: 0, userinfo: 0 };
+    const f = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === `${BASE}/api/oauth/token`) {
+        calls.token++;
+        const body = new URLSearchParams(String(init?.body));
+        if (body.get("code_verifier") !== "right-verifier" || body.get("client_id") !== CLIENT.clientId)
+          return Response.json({ error: "invalid_grant", error_description: "PKCE verification failed" }, { status: 400 });
+        return Response.json({ access_token: "at", refresh_token: "rt", expires_in: 3600, scope: "openid profile did", id_token: jwt(opts.claims ?? goodClaims()) });
+      }
+      if (url === `${BASE}/api/oauth/userinfo`) {
+        calls.userinfo++;
+        return Response.json(opts.userinfo ?? { sub: "sub-cb", did: DID, name: "CB", email: "victim@example.com", email_verified: false });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+    return { f, calls };
+  }
+
+  const deps = (users: ReturnType<typeof createStore>, over: Partial<Parameters<typeof handleCallback>[2]> = {}, coin = fakeCoinpay()) => ({
+    users,
+    finish: coinpayFinisher(CLIENT, coin.f),
+    current: null as User | null,
+    ...over,
+  });
+  const saved = (over: Partial<SavedOAuth> = {}): SavedOAuth => ({ state: "s", verifier: "right-verifier", nonce: "n1", ...over });
+  const cb = (q = "?code=c&state=s") => new URL(`${SITE}/api/auth/coinpay/callback${q}`);
+
+  test("state mismatch, missing state/nonce and missing cookie never reach the token endpoint", async () => {
     const { users } = await setup();
-    let exchanged = 0;
-    const d = deps(users, { exchange: async () => (exchanged++, "t") });
-    for (const [q, saved] of [
-      ["?code=c&state=evil", { state: "good", verifier: "right-verifier" }],
-      ["?code=c", { state: "good", verifier: "right-verifier" }],
+    const coin = fakeCoinpay();
+    const d = deps(users, {}, coin);
+    for (const [q, s] of [
+      ["?code=c&state=evil", saved({ state: "good" })],
+      ["?code=c", saved({ state: "good" })],
       ["?code=c&state=good", {}],
-      ["?state=good", { state: "good", verifier: "right-verifier" }],
+      ["?code=c&state=good", saved({ state: "good", nonce: undefined })],
+      ["?code=c&state=", saved({ state: "" })],
+      ["?state=good", saved({ state: "good" })],
     ] as const) {
-      const r = await handleCallback(new URL(`${SITE}/api/auth/coinpay/callback${q}`), saved, d);
+      const r = await handleCallback(cb(q), s, d);
       expect(r.user).toBeNull();
       expect(r.redirect).toContain("error=state");
     }
-    expect(exchanged).toBe(0);
+    expect(coin.calls.token).toBe(0);
+    expect(coin.calls.userinfo).toBe(0);
+  });
+
+  test("bad nonce, iss, aud, exp, missing id_token or a userinfo sub mismatch: sign-in error, no session, no account", async () => {
+    const { users, sql } = await setup();
+    const past = Math.floor(Date.now() / 1000) - 3600;
+    const cases: Array<Parameters<typeof fakeCoinpay>[0]> = [
+      { claims: goodClaims({ nonce: "other-nonce" }) },
+      { claims: goodClaims({ nonce: undefined }) },
+      { claims: goodClaims({ iss: "https://evil.example" }) },
+      { claims: goodClaims({ aud: "someone-else" }) },
+      { claims: goodClaims({ aud: ["someone-else", "another"] }) },
+      { claims: goodClaims({ exp: past }) },
+      { claims: goodClaims({ sub: "" }) },
+      { userinfo: { sub: "sub-attacker", did: DID, name: "X" } },
+    ];
+    for (const c of cases) {
+      const r = await handleCallback(cb(), saved(), deps(users, {}, fakeCoinpay(c)));
+      expect(r.user).toBeNull();
+      expect(r.redirect).toContain("error=signin");
+    }
+    // a token endpoint that grants no openid (no id_token) is refused too
+    const noId = (async (input: string | URL | Request) =>
+      String(input).endsWith("/token") ? Response.json({ access_token: "at" }) : Response.json({ sub: "sub-cb", did: DID })) as typeof fetch;
+    const r = await handleCallback(cb(), saved(), { users, finish: coinpayFinisher(CLIENT, noId), current: null });
+    expect(r.user).toBeNull();
+    expect(r.redirect).toContain("error=signin");
+    await users.init();
+    expect(await sql.all(`SELECT id FROM chat_users`)).toHaveLength(0);
   });
 
   test("the stored verifier is what is exchanged; a verifier mismatch signs nobody in", async () => {
     const { users } = await setup();
-    const bad = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), { state: "s", verifier: "wrong-verifier" }, deps(users));
+    const bad = await handleCallback(cb(), saved({ verifier: "wrong-verifier" }), deps(users));
     expect(bad.user).toBeNull();
     expect(bad.redirect).toContain("error=signin");
-    const good = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), { state: "s", verifier: "right-verifier", next: "/dashboard/nodes" }, deps(users));
+    const good = await handleCallback(cb(), saved({ next: "/dashboard/nodes" }), deps(users));
     expect(good.user?.coinpay_sub).toBe("sub-cb");
     expect(good.redirect).toBe("/dashboard/nodes");
   });
 
+  test("success binds by sub: the same sub signs into the same account every time", async () => {
+    const { users } = await setup();
+    const a = await handleCallback(cb(), saved(), deps(users));
+    const b = await handleCallback(cb(), saved(), deps(users));
+    expect(a.user?.coinpay_sub).toBe("sub-cb");
+    expect(b.user?.id).toBe(a.user!.id);
+  });
+
+  test("an existing user's email on a new CoinPay sub does not get that account", async () => {
+    const { users } = await setup();
+    const victim = await handleCallback(cb(), saved(), deps(users));
+    expect(victim.user?.coinpay_sub).toBe("sub-cb");
+    const attacker = fakeCoinpay({
+      claims: goodClaims({ sub: "sub-attacker", email: "victim@example.com" }),
+      userinfo: { sub: "sub-attacker", did: "did:key:z6MkAttacker", name: "A", email: "victim@example.com", email_verified: false },
+    });
+    const r = await handleCallback(cb(), saved(), deps(users, {}, attacker));
+    expect(r.user?.coinpay_sub).toBe("sub-attacker");
+    expect(r.user?.id).not.toBe(victim.user!.id);
+    expect((await users.userById(victim.user!.id))?.coinpay_sub).toBe("sub-cb");
+  });
+
   test("no DID: a friendly error, no account", async () => {
     const { users } = await setup();
-    const r = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), { state: "s", verifier: "right-verifier" }, deps(users, { userinfo: async () => ({ sub: "nodid" }) }));
+    const r = await handleCallback(cb(), saved(), deps(users, {}, fakeCoinpay({ claims: goodClaims({ sub: "nodid" }), userinfo: { sub: "nodid" } })));
     expect(r.redirect).toContain("error=no_did");
     expect(r.user).toBeNull();
   });
@@ -179,14 +268,14 @@ describe("CoinPay callback (OAuth 2.1 code + PKCE + state)", () => {
   test("link mode attaches to the signed-in account and starts no new session; taken subs refused", async () => {
     const { users } = await setup();
     const me = await users.createLocalUser("me");
-    const r = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), { state: "s", verifier: "right-verifier", link: true, next: "/account" }, deps(users, { current: me }));
+    const r = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), saved({ link: true, next: "/account" }), deps(users, { current: me }));
     expect(r.user).toBeNull();
     expect(r.redirect).toBe("/account?connected=coinpay");
     expect((await users.userById(me.id))?.coinpay_sub).toBe("sub-cb");
     const other = await users.createLocalUser("other");
-    const r2 = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), { state: "s", verifier: "right-verifier", link: true }, deps(users, { current: other }));
+    const r2 = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), saved({ link: true }), deps(users, { current: other }));
     expect(r2.redirect).toContain("error=coinpay_taken");
-    const r3 = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), { state: "s", verifier: "right-verifier", link: true }, deps(users, { current: null }));
+    const r3 = await handleCallback(new URL(`${SITE}/cb?code=c&state=s`), saved({ link: true }), deps(users, { current: null }));
     expect(r3.redirect).toContain("error=session");
   });
 
