@@ -99,7 +99,9 @@ async function postJson(deps: ScanDeps, url: string, body: unknown, headers: Rec
       });
       const json = (await r.json().catch(() => null)) as Record<string, unknown> | null;
       if ((r.status === 429 || r.status >= 500) && attempt < 2) {
-        await new Promise((res) => setTimeout(res, 500 * (attempt + 1) * (r.status === 429 ? 4 : 1)));
+        const after = Number(r.headers.get("retry-after"));
+        const wait = r.status === 429 ? Math.min(65, Number.isFinite(after) && after > 0 ? after : 30) * 1000 : 500 * (attempt + 1);
+        await new Promise((res) => setTimeout(res, deps.fetch ? 1 : wait));
         continue;
       }
       return { status: r.status, json };
@@ -174,6 +176,54 @@ export function verdictOf(findings: Finding[], unscanned: number, stdio: number)
   return { verdict, reasons };
 }
 
+const BATCH_BYTES = 200 * 1024;
+const BATCH_LINES = 18_000;
+
+export type CodeBatch = { language: string | undefined; filename: string; content: string; parts: { file: string; start: number }[] };
+
+/** Group files by language into scanner-sized requests; `start` is each file's first line in the batch. */
+export function codeBatches(files: string[], read: (f: string) => string, lang: (f: string) => string | undefined): CodeBatch[] {
+  const out: CodeBatch[] = [];
+  const open = new Map<string, CodeBatch & { bytes: number; lines: number }>();
+  for (const file of files) {
+    const src = read(file);
+    if (!src.trim() || Buffer.byteLength(src) > CODE_MAX_BYTES) continue;
+    const language = lang(file);
+    const key = language ?? "other";
+    const lines = src.split("\n").length;
+    let b = open.get(key);
+    if (b && (b.bytes + Buffer.byteLength(src) + 1 > BATCH_BYTES || b.lines + lines > BATCH_LINES)) {
+      out.push(b);
+      b = undefined;
+    }
+    if (!b) {
+      b = { language, filename: file.split("/").pop() ?? file, content: "", parts: [], bytes: 0, lines: 0 };
+      open.set(key, b);
+    }
+    b.parts.push({ file, start: b.lines + 1 });
+    b.content += (b.content ? "\n" : "") + src.replace(/\n$/, "");
+    b.lines += src.replace(/\n$/, "").split("\n").length;
+    b.bytes += Buffer.byteLength(src) + 1;
+  }
+  for (const b of open.values()) out.push(b);
+  return out.map(({ language, filename, content, parts }) => ({ language, filename, content, parts }));
+}
+
+/** At most 18 code-scanner requests a minute from this process (the scanner allows 20 per IP). */
+const sent: number[] = [];
+async function codeLimiter(deps: ScanDeps) {
+  if (deps.fetch) return; // tests: no pacing
+  for (;;) {
+    const now = Date.now();
+    while (sent.length && now - sent[0] > 60_000) sent.shift();
+    if (sent.length < 18) {
+      sent.push(now);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 60_000 - (now - sent[0]) + 50));
+  }
+}
+
 export async function scanPlugin(p: PluginBuild, deps: ScanDeps): Promise<ScanReport> {
   const findings: Finding[] = [];
   const unscanned: { file: string; reason: string }[] = [];
@@ -184,24 +234,23 @@ export async function scanPlugin(p: PluginBuild, deps: ScanDeps): Promise<ScanRe
   const instr = instructionFiles(p);
   const n = deps.concurrency ?? 6;
 
-  await pool(code, n, async (file) => {
-    const src = text(p.files.get(file));
-    if (!src.trim()) return;
-    if (Buffer.byteLength(src) > CODE_MAX_BYTES) {
-      unscanned.push({ file, reason: "over the scanner's 256 KB limit" });
-      return;
-    }
-    const lang = languageOf(file);
-    const r = await postJson(deps, deps.codeUrl ?? CODE_SCAN_URL, { content: src, filename: file.split("/").pop(), ...(lang ? { language: lang } : {}) });
+  // The code scanner allows 20 requests a minute per IP, so files of one
+  // language are scanned together (up to ~200 KB a request) and each finding's
+  // line is mapped back to its own file.
+  for (const batch of codeBatches(code, (file) => text(p.files.get(file)), languageOf)) {
+    await codeLimiter(deps);
+    const r = await postJson(deps, deps.codeUrl ?? CODE_SCAN_URL, { content: batch.content, filename: batch.filename, ...(batch.language ? { language: batch.language } : {}) });
     if (r.status !== 200 || !r.json || !Array.isArray(r.json.findings)) {
-      unscanned.push({ file, reason: `code scanner answered ${r.status || "nothing"}` });
-      return;
+      for (const part of batch.parts) unscanned.push({ file: part.file, reason: `code scanner answered ${r.status || "nothing"}` });
+      continue;
     }
     for (const raw of r.json.findings as Record<string, unknown>[]) {
       const sev = String(raw.severity ?? "info") as Severity;
+      const at = Number.isInteger(raw.line) ? Number(raw.line) : null;
+      const part = at === null ? batch.parts[0] : ([...batch.parts].reverse().find((x) => x.start <= at) ?? batch.parts[0]);
       add({
-        file,
-        line: Number.isInteger(raw.line) ? Number(raw.line) : null,
+        file: part.file,
+        line: at === null ? null : at - part.start + 1,
         rule: String(raw.ruleId ?? raw.rule ?? "finding").slice(0, 80),
         severity: SEV.has(sev) ? sev : "info",
         title: String(raw.title ?? "").slice(0, 160),
@@ -211,7 +260,8 @@ export async function scanPlugin(p: PluginBuild, deps: ScanDeps): Promise<ScanRe
         excerpt: typeof raw.excerpt === "string" ? raw.excerpt.slice(0, 200) : undefined,
       });
     }
-  });
+  }
+  for (const file of code) if (Buffer.byteLength(text(p.files.get(file))) > CODE_MAX_BYTES) unscanned.push({ file, reason: "over the scanner's 256 KB limit" });
 
   const fwJobs: { file: string; part: string; offset: number }[] = [];
   for (const file of instr) {

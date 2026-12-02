@@ -6,7 +6,7 @@ import { parsePluginCommand } from "../chat/plugin-shared";
 import { parseYaml, splitFrontMatter } from "./frontmatter";
 import { buildPlugin, parseMarketplaceJson, readMarketplace, type FileTree } from "./manifest";
 import { readTar, readTarGz, safePath, sha256, writeTarGz } from "./tar";
-import { chunks, scanPlugin, verdictOf, type Finding } from "./scan";
+import { chunks, codeBatches, scanPlugin, verdictOf, type Finding } from "./scan";
 import { createStoreDb, type StoreDb } from "./db";
 import { ingestMarketplace, parseMarketplaceInput } from "./ingest";
 import { isStoreLine, parseStoreCommand } from "./commands";
@@ -212,6 +212,23 @@ describe("scan gating", () => {
     expect(verdictOf([f({ severity: "high", category: "code" })], 0, 0).verdict).toBe("pass");
     expect(verdictOf([], 2, 0).verdict).toBe("warn");
     expect(verdictOf([], 0, 1).verdict).toBe("warn");
+  });
+  test("code files are batched per language and findings map back to their file and line", async () => {
+    const src: Record<string, string> = { "a.py": "x = 1\ny = 2\n", "b.py": "import os\neval(input())\n", "c.js": "eval(x)\n" };
+    const b = codeBatches(Object.keys(src), (f) => src[f], (f) => (f.endsWith(".py") ? "python" : "javascript"));
+    expect(b).toHaveLength(2);
+    expect(b[0].parts).toEqual([{ file: "a.py", start: 1 }, { file: "b.py", start: 3 }]);
+    const files = tree({ ".claude-plugin/plugin.json": "{}", "skills/s/SKILL.md": "---\nname: s\ndescription: d\n---\n", "skills/s/scripts/a.py": src["a.py"], "skills/s/scripts/b.py": src["b.py"] });
+    const p = buildPlugin(files, ".", { ...readMarketplace(files, "o/s").plugins[0], name: "s" });
+    const fake = (async (url: string, init: RequestInit) => {
+      if (String(url).includes("firewall")) return Response.json({ verdict: "allow" });
+      const c = JSON.parse(String(init.body)).content as string;
+      const line = c.split("\n").findIndex((l) => l.startsWith("eval")) + 1;
+      return Response.json({ findings: line ? [{ ruleId: "py-eval", severity: "critical", line, title: "eval", category: "code" }] : [] });
+    }) as unknown as typeof fetch;
+    const r = await scanPlugin(p, { fetch: fake, firewallKey: "k" });
+    expect(r.findings.find((x) => x.rule === "py-eval")).toMatchObject({ file: "skills/s/scripts/b.py", line: 2 });
+    expect(r.verdict).toBe("warn");
   });
   test("long markdown is chunked for the firewall", () => {
     const parts = chunks(`${"a".repeat(20_000)}\n\n${"b".repeat(20_000)}`, 24_000);
