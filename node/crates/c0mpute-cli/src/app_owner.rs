@@ -53,6 +53,29 @@ pub fn unlock() -> Result<std::result::Result<chat::ChatKey, NoAccount>> {
     }
 }
 
+/// [`unlock`] that asks for the password at most once per process: for
+/// commands that open the identity more than once (`c0mpute db create`
+/// looks the app up, then deploys it).
+pub fn unlock_remembered() -> Result<std::result::Result<chat::ChatKey, NoAccount>> {
+    static PASSWORD: std::sync::OnceLock<zeroize::Zeroizing<String>> = std::sync::OnceLock::new();
+    if let Some(pw) = PASSWORD.get() {
+        let path = chat::key_file_path()?;
+        return Ok(Ok(chat::decrypt_keyfile(&chat::load_keyfile(&path)?, pw)?));
+    }
+    match owner::unlock_from_env()? {
+        Err(NoAccount::Locked) if std::io::stdin().is_terminal() => {
+            let pw = zeroize::Zeroizing::new(rpassword::prompt_password(
+                "c0mpute identity password (signs your apps): ",
+            )?);
+            let path = chat::key_file_path()?;
+            let key = chat::decrypt_keyfile(&chat::load_keyfile(&path)?, &pw)?;
+            let _ = PASSWORD.set(pw);
+            Ok(Ok(key))
+        }
+        other => Ok(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
