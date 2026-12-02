@@ -15,6 +15,7 @@ import {
   moshStream,
   MOSH_PROMPT,
   narrate,
+  onlyRuns,
   runUserTurn,
   TurnBudget,
   withMoshPrompt,
@@ -421,5 +422,100 @@ describe("mosh.* catalog tools", () => {
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.status).toBe(402);
     expect(net.runs).toHaveLength(0);
+  });
+});
+
+describe("a message that is only commands", () => {
+  test("onlyRuns: bare $(cmd), several, a mosh block or a shebang script; any words make it a question", () => {
+    expect(onlyRuns("$(ls -Srt)")).toBe(true);
+    expect(onlyRuns("  $(uname -m)\n$(echo hi)  ")).toBe(true);
+    expect(onlyRuns("```mosh\nsay(1)\n```")).toBe(true);
+    expect(onlyRuns("#!/usr/bin/env moshscript\nsay(1)")).toBe(true);
+    expect(onlyRuns("what arch is $(uname -m)?")).toBe(false);
+    expect(onlyRuns("hello")).toBe(false);
+    expect(onlyRuns("`$(ls)`")).toBe(false);
+    expect(onlyRuns("\\$(ls)")).toBe(false);
+  });
+
+  test("stream: the command output is the answer and no model is asked", async () => {
+    const net = fakeNet();
+    let opened = 0;
+    const s = moshStream({
+      messages: [{ role: "user", content: "$(uname -m)" }],
+      deps: net.deps,
+      modelRuns: true,
+      events: true,
+      open: async () => {
+        opened++;
+        return sseOf(["a made-up answer"]);
+      },
+    });
+    const data = dataLines(await readAll(s));
+    expect(opened).toBe(0);
+    expect(data[data.length - 1]).toBe("[DONE]");
+    const chunks = data.filter((d) => d !== "[DONE]").map((d) => JSON.parse(d));
+    const answer = chunks.map((c) => c.choices?.[0]?.delta?.content ?? "").join("");
+    expect(answer).toContain("⚡ $(uname -m) → c0mpute network");
+    expect(answer).toContain("x86_64");
+    expect(answer).not.toContain("made-up");
+    expect(chunks.filter((c) => c.choices?.[0]?.finish_reason)).toHaveLength(1);
+    expect(chunks.filter((c) => c.object === PLUGIN_EVENT_OBJECT).map((c) => c.event.type)).toEqual(["tool_call", "tool_result"]);
+  });
+
+  test("stream: a command that printed nothing answers (no output), not a model's guess", async () => {
+    const net = fakeNet();
+    const deps: MoshDeps = { ...net.deps, exec: async () => outcome("") };
+    let opened = 0;
+    const s = moshStream({
+      messages: [{ role: "user", content: "$(ls -Srt)" }],
+      deps,
+      modelRuns: true,
+      events: false,
+      open: async () => {
+        opened++;
+        return sseOf(["guess"]);
+      },
+    });
+    const chunks = dataLines(await readAll(s))
+      .filter((d) => d !== "[DONE]")
+      .map((d) => JSON.parse(d));
+    const answer = chunks.map((c) => c.choices?.[0]?.delta?.content ?? "").join("");
+    expect(opened).toBe(0);
+    expect(answer).toContain("(no output, exit 0");
+    expect(answer).not.toContain("guess");
+  });
+
+  test("non-stream: the same, with the events", async () => {
+    const net = fakeNet();
+    let asked = 0;
+    const r = await moshChatText({
+      messages: [{ role: "user", content: "$(echo hi)" }],
+      deps: net.deps,
+      modelRuns: true,
+      complete: async () => {
+        asked++;
+        return { text: "guess", model: "m" };
+      },
+    });
+    expect(asked).toBe(0);
+    expect(r.model).toBe("moshscript");
+    expect(r.text).toContain("hi");
+    expect(r.events.map((e) => e.type)).toEqual(["tool_call", "tool_result"]);
+  });
+
+  test("words around a command still go to the model", async () => {
+    const net = fakeNet();
+    let asked = 0;
+    const r = await moshChatText({
+      messages: [{ role: "user", content: "explain $(uname -m)" }],
+      deps: net.deps,
+      modelRuns: false,
+      complete: async () => {
+        asked++;
+        return { text: "it is a 64-bit PC", model: "m" };
+      },
+    });
+    expect(asked).toBe(1);
+    expect(r.text).toBe("it is a 64-bit PC");
   });
 });
