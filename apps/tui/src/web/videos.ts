@@ -58,6 +58,20 @@ export function parseVideoRequest(body: unknown, opts: { adultModel?: string } =
 }
 
 /**
+ * The body forwarded to the network. Infernet treats any `model` as the
+ * caller's explicit choice and answers 503 when no GPU online runs it; it falls
+ * back (5B > A14B > 1.3B, with a note) only when `model` is absent. So the
+ * model is sent only when the caller named one, or for an adult clip (its
+ * LoRAs are 5B-only, so it must never silently change).
+ */
+export function upstreamVideoBody(req: VideoRequest, raw: unknown): Omit<VideoRequest, "model"> & { model?: string } {
+  const named = (raw as Record<string, unknown> | null)?.model !== undefined;
+  if (named || req.adult) return req;
+  const { model: _default, ...rest } = req;
+  return rest;
+}
+
+/**
  * `Prefer: wait=N` -> seconds to hold the request open, clamped to
  * [0, min(MAX_WAIT_S, cap)]. No header: 0 (answer 202 at once). `cap` is how
  * long the proxy in front of this app holds a request (C0MPUTE_VIDEO_MAX_HOLD_S).
@@ -127,9 +141,12 @@ export function parseVideoCommand(text: string): VideoCommand | string | null {
  * was /porn AND 18+ mode is on. /video never sends adult, so a general clip is
  * checked by the general rules. The key is present only when true.
  */
-export function videoRequestBody(cmd: VideoCommand, adultMode: boolean): { prompt: string; model: string; seconds?: number; vertical?: true; adult?: true } {
+export function videoRequestBody(cmd: VideoCommand, adultMode: boolean): { prompt: string; model?: string; seconds?: number; vertical?: true; adult?: true } {
   const adult = cmd.adult === true && adultMode;
-  const body: { prompt: string; model: string; seconds?: number; vertical?: true; adult?: true } = { prompt: cmd.prompt, model: cmd.model };
+  // The default model is left out: the network then falls back to a model a GPU
+  // online can run (with a note) instead of refusing a model nobody chose.
+  const body: { prompt: string; model?: string; seconds?: number; vertical?: true; adult?: true } = { prompt: cmd.prompt };
+  if (cmd.model !== DEFAULT_VIDEO_MODEL) body.model = cmd.model;
   if (cmd.seconds !== undefined) body.seconds = cmd.seconds;
   if (cmd.vertical) body.vertical = true;
   if (adult) body.adult = true;
