@@ -118,6 +118,46 @@ pub(crate) fn add_body(target: &str) -> Value {
     }
 }
 
+/// A `/plugin …` line the plugin store answers (c0mpute.com lib/store/commands.ts
+/// isStoreLine): those go to the server, the chat-plugin verbs stay local.
+pub(crate) fn is_store_line(line: &str) -> bool {
+    let mut w = line.split_whitespace();
+    if !matches!(w.next(), Some("/plugin") | Some("/plugins")) {
+        return false;
+    }
+    let Some(verb) = w.next().map(str::to_lowercase) else { return false };
+    let arg = w.next().unwrap_or("");
+    match verb.as_str() {
+        "install" | "i" => !(arg.starts_with("https://") || arg.starts_with("http://")),
+        "marketplace" | "marketplaces" | "market" | "uninstall" | "list" | "search" | "find" | "info" | "show" | "env" | "store" => true,
+        _ => false,
+    }
+}
+
+/// `c0mpute plugin marketplace|search|info|store …`: the store's answer to
+/// the same `/plugin …` line the chat takes (POST /api/v1/store/command).
+pub async fn store_command(words: &[String]) -> Result<()> {
+    if words.is_empty() {
+        bail!("usage: c0mpute plugin store install <name> [--force] | uninstall <name> | list | search <q> | info <name> | marketplace add|list|remove|update");
+    }
+    let line = format!("/plugin {}", words.join(" "));
+    let res = client()?
+        .post(format!("{}/api/v1/store/command", base_url(None)))
+        .bearer_auth(require_key()?)
+        .timeout(Duration::from_secs(330))
+        .json(&json!({ "line": line }))
+        .send()
+        .await?;
+    let status = res.status();
+    let text = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(api_error(status, &text));
+    }
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    println!("{}", v["text"].as_str().unwrap_or(""));
+    Ok(())
+}
+
 fn valid_slug(s: &str) -> bool {
     !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
@@ -363,6 +403,18 @@ mod tests {
         assert!(edit_request(&["key"]).unwrap().is_err());
         assert!(edit_request(&["key", "Bad_Slug"]).unwrap().is_err());
         assert!(edit_request(&["on", "acme"]).is_none());
+    }
+
+    #[test]
+    fn store_lines_go_to_the_server() {
+        assert!(is_store_line("/plugin marketplace add mvanhorn/last30days-skill"));
+        assert!(is_store_line("/plugin install last30days"));
+        assert!(is_store_line("/plugin list"));
+        assert!(is_store_line("/plugin search research"));
+        assert!(!is_store_line("/plugin install https://x.dev/mcp"));
+        assert!(!is_store_line("/plugin ls"));
+        assert!(!is_store_line("/plugin add threatcrush"));
+        assert!(!is_store_line("/plugin"));
     }
 
     #[test]

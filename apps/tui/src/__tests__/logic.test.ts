@@ -72,7 +72,9 @@ describe("commands", () => {
     expect(parseLine("/new")).toEqual({ kind: "new" });
     expect(parseLine("/help")).toEqual({ kind: "help" });
     expect(parseLine("/image")).toEqual({ kind: "error", message: "usage: /image <what to draw>" });
-    expect(parseLine("/frobnicate")?.kind).toBe("error");
+    // Unknown names go to the server: installed store plugins add their own slash commands.
+    expect(parseLine("/last30days AI video")).toEqual({ kind: "chat", text: "/last30days AI video" });
+    expect(parseLine("/plugin install last30days")).toEqual({ kind: "chat", text: "/plugin install last30days" });
     expect(parseLine("   ")).toBeNull();
   });
 

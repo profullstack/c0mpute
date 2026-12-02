@@ -52,6 +52,8 @@ export const HELP_COMMANDS: [string, string][] = [
   ["/connect hosting [node]", "link or pick the node that publishes your sites"],
   // Prompt commands from commands/*.md (/analyze, the finance pack): the server expands them.
   ...commandRows(),
+  ["/plugin search|install|list|info <name>", "the c0mpute plugin store (skills, commands, MCP servers; scanned); /plugin marketplace add <owner/repo>"],
+  ["/<plugin command> …", "a command from a store plugin you installed (e.g. /last30days <topic>)"],
   ["/model [id]", "pick the model (no id: open the picker)"],
   ["/models", "list the live models"],
   ["/new", "start a new conversation"],
@@ -122,7 +124,9 @@ export function parseLine(input: string): Command | null {
       case "promo":
         return { kind: "error", message: "usage: /promo <url> [pixar|anime|claymation|flat|watercolor|comic|cinematic] [vertical]" };
       default:
-        return { kind: "error", message: `unknown command /${name}; /help lists them` };
+        // `/plugin …` (the plugin store) and the slash commands of installed
+        // store plugins (/last30days …) are answered or expanded by the server.
+        return { kind: "chat", text };
     }
   }
   return { kind: "chat", text };

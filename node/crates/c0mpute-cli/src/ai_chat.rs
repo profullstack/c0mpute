@@ -1078,7 +1078,8 @@ async fn repl(url: &str, key: &str, a: &Args, mut convo: Convo) -> Result<()> {
                 models(url).await?;
                 continue;
             }
-            _ if line == "/plugins" || line == "/plugin" || line.starts_with("/plugin ") || line.starts_with("/plugins ") => {
+            // Plugin-store lines (/plugin install|list|search|marketplace …) go to the server like a message.
+            _ if !crate::chat_plugins::is_store_line(line) && (line == "/plugins" || line == "/plugin" || line.starts_with("/plugin ") || line.starts_with("/plugins ")) => {
                 let words: Vec<String> = line.split_whitespace().skip(1).map(str::to_string).collect();
                 if let Err(e) = repl_plugin(&mut input, words).await {
                     eprintln!("error: {e:#}");
