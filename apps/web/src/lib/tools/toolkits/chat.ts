@@ -58,8 +58,16 @@ function lastUserText(messages: ChatMessage[]): string {
   return "";
 }
 
-/** Should this request get the network tools by default? */
-export function wantsNetworkTools(raw: Record<string, unknown> | null, req: ChatRequest, env: (n: string) => string): boolean {
+/** Words that ask for what the network tools know (posts, episodes, products, prices, books). */
+const INTENT = /\b(blog|blogs|post|posts|article|articles|podcast|podcasts|episode|episodes|news|latest|new|newest|recent|update|updates|announce\w*|release|releases|book|books|product|products|price|prices|pricing|cost|rent|rental|menu|what is|what's|whats|tell me about|summari[sz]e|summary|link|links|status|models?)\b/i;
+
+/**
+ * Should this request get the network tools by default? A person with chat
+ * plugins on keeps their plugin turn unless the message also asks for what the
+ * network tools know ("what's new on the ThreatCrush blog"), so "open an
+ * issue on the threatcrush repo" still goes to their GitHub plugin.
+ */
+export function wantsNetworkTools(raw: Record<string, unknown> | null, req: ChatRequest, env: (n: string) => string, o: { withPlugins?: boolean } = {}): boolean {
   if (/^(0|off|false|no)$/i.test(env("C0MPUTE_CHAT_NETWORK_TOOLS"))) return false;
   if (!raw || raw.network_tools === false || raw.c0mpute_tools !== undefined || req.tooling) return false;
   if (typeof raw.model === "string" && raw.model.startsWith("expert:")) return false;
@@ -68,7 +76,8 @@ export function wantsNetworkTools(raw: Record<string, unknown> | null, req: Chat
   const text = lastUserText(req.messages).slice(-4000);
   // moshscript in the person's own message ($(cmd), a mosh block or script) runs on its own path.
   if (text.includes("$(") || /```mosh|#!\/usr\/bin\/env moshscript/.test(text)) return false;
-  return mentionsNetwork(text);
+  if (!mentionsNetwork(text)) return false;
+  return !o.withPlugins || INTENT.test(text);
 }
 
 export const NETWORK_HINT =
@@ -97,8 +106,10 @@ export async function networkToolsChat(a: {
   upstream: Upstream;
   caller: import("../service").Caller;
   signal?: AbortSignal;
+  /** The person has chat plugins on (a stricter gate: see wantsNetworkTools). */
+  withPlugins?: boolean;
 }): Promise<Response | null> {
-  if (!wantsNetworkTools(a.raw, a.req, a.env)) return null;
+  if (!wantsNetworkTools(a.raw, a.req, a.env, { withPlugins: a.withPlugins })) return null;
   const { toolModels } = await import("../../chat/tools-http");
   try {
     await toolModels(a.upstream, a.req, a.raw?.model);
