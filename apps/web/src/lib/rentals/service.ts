@@ -102,8 +102,8 @@ export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs
   },
   browser: {
     title: "Remote browser",
-    blurb: "A headless TronBrowser on a c0mpute node you watch and drive from any device, share as a live view, or drive from code over CDP.",
-    specs: "1 vCPU, 2 GiB RAM, Chromium (TronBrowser headless), CDP over the c0mpute network",
+    blurb: "TronBrowser running on a c0mpute node: watch and drive it from any device, share it as a live view, or drive it from code over CDP.",
+    specs: "1 vCPU, 2 GiB RAM, TronBrowser 3.23 (tronbrowser.dev build, Chromium engine), CDP over the c0mpute network",
   },
 };
 
@@ -131,6 +131,8 @@ export type RentalsDeps = {
   houseFeeRate?: () => number;
   /** Peer ids allowed to host (C0MPUTE_RENT_HOSTS). */
   hosts: () => string[];
+  /** The hosts that take browser sessions (default: every host). */
+  browserHosts?: () => string[];
   /** Profullstack's own accounts (by CoinPay sub): house boxes, never charged. */
   isAdmin?: (subject: string) => Promise<boolean>;
   /** The Mac host's daily cost in USD (C0MPUTE_RENT_MAC_HOST_USD_PER_DAY); a Mac is 2x this a day. */
@@ -596,6 +598,7 @@ export function createRentalsService(d: RentalsDeps) {
         for (const p of await d.store.withStatus(["pending"])) {
           if (free <= 0) break;
           if (!state.kinds.includes(p.kind)) continue;
+          if (p.kind === "browser" && d.browserHosts && !d.browserHosts().includes(peer)) continue;
           if (p.kind === "mac" && macFree <= 0) continue;
           const until = p.kind === "browser" ? t.getTime() + BROWSER_START_GRACE_MS : t.getTime() + p.days * DAY_MS;
           const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until) }, ["pending"]);

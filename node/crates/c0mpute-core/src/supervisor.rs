@@ -226,6 +226,10 @@ impl Supervisor {
         // flight, and is stopped the moment one is. Watches the default
         // config file so `c0mpute crowdgpt on|off` applies without a restart.
         crate::crowdgpt::spawn_governor(config::default_config_path(), self.config.crowdgpt.clone(), None);
+        // Idle mining (mine plugin): same idle-governor shape as crowdgpt, but
+        // it earns the operator (house pool + ledger, 5% fee). Off unless the
+        // operator turned it on; preempted the moment paid work arrives.
+        crate::mine::spawn_governor(config::default_config_path(), self.config.mine.clone(), None);
         for workload_type in dispatch::workload_types_from_roles(&self.config.roles) {
             // Game servers: pull the pinned images, then subscribe to both
             // start and stop offers and run the expiry reaper.
@@ -526,6 +530,44 @@ impl Supervisor {
                         capabilities::tags_from_config(&config),
                         Some(runner_tx),
                         Some(crate::render::offer_filter()),
+                        Some(config.pricing.clone()),
+                        Some(load),
+                    );
+                });
+                continue;
+            }
+            // Authorized hash cracking (crack.run, DIP 0038): opt-in, off by
+            // default. Subscribe only when the role is enabled, docker works
+            // and the runner image is present (`c0mpute crack setup`); the
+            // container runs with no network, offline hashes only.
+            if workload_type == crate::crack::WORKLOAD_RUN {
+                let net = net.clone();
+                let store = self.store.clone();
+                let cache_root = cache_root.clone();
+                let config = self.config.clone();
+                tokio::spawn(async move {
+                    if !crate::crack::ready(&config.crack) {
+                        info!(
+                            workload_type = crate::crack::WORKLOAD_RUN,
+                            reason = %crate::crack::blocked_reason(&config.crack).unwrap_or_default(),
+                            "not subscribing to crack.run"
+                        );
+                        return;
+                    }
+                    let runner_tx = crate::crack::spawn_crack_runner(
+                        net.clone(),
+                        store,
+                        cache_root,
+                        config.crack.clone(),
+                        load.clone(),
+                    );
+                    info!(workload_type = crate::crack::WORKLOAD_RUN, "subscribing to job topic (crack)");
+                    dispatch::run_worker_subscriber_with_load(
+                        net,
+                        crate::crack::WORKLOAD_RUN.to_string(),
+                        capabilities::tags_from_config(&config),
+                        Some(runner_tx),
+                        None,
                         Some(config.pricing.clone()),
                         Some(load),
                     );

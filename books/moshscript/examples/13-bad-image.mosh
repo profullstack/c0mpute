@@ -1,0 +1,8 @@
+// Options are checked by the network before anything runs (and nothing is charged).
+for (const opts of [{ image: "ubuntu" }, { timeout: 0.5 }, { maxUsd: 6 }]) {
+  try {
+    $.run("echo hi", opts)
+  } catch (e) {
+    console.log(JSON.stringify(opts).padEnd(18), e.message.replace("moshscript: network exec refused ", ""))
+  }
+}

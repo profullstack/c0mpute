@@ -20,7 +20,7 @@
     },
     "apps/desktop": {
       "name": "@c0mpute/desktop",
-      "version": "0.3.135",
+      "version": "0.3.138",
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@types/bun": "latest",
@@ -36,7 +36,7 @@
     },
     "apps/tui": {
       "name": "@c0mpute/tui",
-      "version": "0.3.135",
+      "version": "0.3.138",
       "bin": {
         "c0mpute-tui": "./src/index.ts",
       },
@@ -50,7 +50,7 @@
     },
     "apps/web": {
       "name": "c0mpute",
-      "version": "0.3.135",
+      "version": "0.3.138",
       "dependencies": {
         "@c0mpute/dbml-engine": "workspace:*",
         "@c0mpute/shared": "workspace:*",
@@ -86,21 +86,21 @@
     },
     "packages/captcha": {
       "name": "@profullstack/c0mpute-captcha",
-      "version": "0.3.135",
+      "version": "0.3.138",
       "bin": {
         "c0mpute-captcha": "./bin/c0mpute-captcha.js",
       },
     },
     "packages/dbml-engine": {
       "name": "@c0mpute/dbml-engine",
-      "version": "0.3.135",
+      "version": "0.3.138",
       "dependencies": {
         "@dbml/core": "13.1.0",
       },
     },
     "packages/sealed": {
       "name": "@profullstack/c0mpute-sealed",
-      "version": "0.3.135",
+      "version": "0.3.138",
       "dependencies": {
         "@noble/curves": "^1.9.7",
         "@noble/hashes": "^1.8.0",
@@ -108,13 +108,14 @@
     },
     "packages/shared": {
       "name": "@c0mpute/shared",
-      "version": "0.3.135",
+      "version": "0.3.138",
       "devDependencies": {
         "typescript": "^7.0.2",
       },
     },
   },
   "overrides": {
+    "cross-spawn": "^7.1.2",
     "socket.io-parser": "^4.2.7",
     "source-map-js": "^1.2.2",
     "ws": "^8.22.0",
@@ -612,7 +613,7 @@
 
     "cross-dirname": ["cross-dirname@0.1.0", "", {}, "sha512-+R08/oI0nl3vfPcqftZRpytksBXDzOUveBq/NBVx0sUp1axwzPQrKinNx5yd5sxPu8j1wIy8AfnVQ+5eFdha6Q=="],
 
-    "cross-spawn": ["cross-spawn@7.0.6", "", { "dependencies": { "path-key": "^3.1.0", "shebang-command": "^2.0.0", "which": "^2.0.1" } }, "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA=="],
+    "cross-spawn": ["cross-spawn@7.1.2", "", { "dependencies": { "path-key": "^3.1.0", "shebang-command": "^2.0.0", "which": "^2.0.1" } }, "sha512-8BPK2r+sKWC8sDinRwLwrFMq2lXTBBwzYYEB9LiCznfMurOi4FOvQflq3XOLGG+HPdMSVpe+k/s96+AtDEOgPg=="],
 
     "csstype": ["csstype@3.2.3", "", {}, "sha512-z1HGKcYy2xA8AGQfwrn0PAy+PB7X/GSj3UVJW9qKyn43xWa+gl5nXmU4qqLMRzWVLFC8KusUX8T/0kCiOYpAIQ=="],
 

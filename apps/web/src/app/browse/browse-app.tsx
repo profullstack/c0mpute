@@ -2,7 +2,7 @@
 
 // c0mpute.com/browse: watch and drive a remote browser (DIP 0041).
 // A WebSocket to a gateway's /browse/v1/ws bridge carries Chrome DevTools
-// Protocol JSON to a TronBrowser headless session on a c0mpute node. The
+// Protocol JSON to a TronBrowser session on a c0mpute node. The
 // page is a CDP screencast (Page.startScreencast) drawn into an <img>; input
 // goes back as Input.dispatchMouseEvent / dispatchKeyEvent / insertText.
 // The link (after #) holds the session and its token and never reaches a server.
@@ -40,59 +40,276 @@ function save(key: string, value: unknown) {
   }
 }
 
+type RentalView = {
+  id: string;
+  kind: string;
+  status: string;
+  error: string | null;
+  expires_at: string | null;
+  minutes?: number;
+  max_cost_usd?: number;
+  browser?: { link: string };
+};
+type ApiError = { message?: string; code?: string; top_up_url?: string };
+type Phase =
+  | { k: "idle" }
+  | { k: "confirm"; url: string }
+  | { k: "creating"; url: string }
+  | { k: "waiting"; url: string; id: string; status: string; since: number }
+  | { k: "error"; url: string | null; message: string; topUp?: string; signIn?: boolean };
+
+/** Session minutes started from the address bar, and what that can cost at most. */
+export const QUICK_MINUTES = 30;
+const PER_MINUTE = 0.005;
+const QUICK_MAX_USD = Math.round(QUICK_MINUTES * PER_MINUTE * 100) / 100;
+/** Give up waiting for a host after this (the rental is stopped, nothing charged). */
+const WAIT_MS = 4 * 60_000;
+
+const STATUS_TEXT: Record<string, string> = {
+  pending: "waiting for a free host on the c0mpute network...",
+  starting: "a host took it: starting the browser...",
+  running: "connected, opening the page...",
+};
+
+function signInUrl(url: string | null) {
+  // The sign-in route keeps `next` only up to 512 characters.
+  const withUrl = url ? `/browse?u=${encodeURIComponent(url)}` : "/browse";
+  const next = withUrl.length <= 500 ? withUrl : "/browse";
+  return `/api/auth/coinpay/login?next=${encodeURIComponent(next)}`;
+}
+
 export default function BrowseApp() {
   const [session, setSession] = useState<BrowseSession | null>(null);
+  const [startUrl, setStartUrl] = useState<string | undefined>(undefined);
   const [saved, setSaved] = useState<BrowseSession[]>([]);
   const [gateway, setGateway] = useState(DEFAULT_BROWSE_GATEWAY);
+  const [address, setAddress] = useState("");
   const [paste, setPaste] = useState("");
   const [bad, setBad] = useState(false);
+  const [showPaste, setShowPaste] = useState(false);
+  // undefined: checking; null: signed out; array: signed in.
+  const [rentals, setRentals] = useState<RentalView[] | null | undefined>(undefined);
+  const [phase, setPhase] = useState<Phase>({ k: "idle" });
+
+  const loadRentals = useCallback(async () => {
+    try {
+      const r = await fetch("/api/v1/rentals", { cache: "no-store" });
+      if (r.status === 401) return setRentals(null), null;
+      if (!r.ok) return setRentals([]), [];
+      const list = ((await r.json()) as { data: RentalView[] }).data;
+      setRentals(list);
+      return list;
+    } catch {
+      setRentals([]);
+      return [];
+    }
+  }, []);
+
+  const open = useCallback((s: BrowseSession, url?: string) => {
+    window.history.replaceState(null, "", `/browse#b=${btoa(JSON.stringify({ v: 1, ...s })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`);
+    const list = load<BrowseSession[]>(BROWSE_STORE_NAME, []).filter((x) => x.id !== s.id || x.m !== s.m);
+    list.unshift(s);
+    save(BROWSE_STORE_NAME, list.slice(0, 20));
+    setStartUrl(url);
+    setSession(s);
+  }, []);
 
   useEffect(() => {
     setSaved(load<BrowseSession[]>(BROWSE_STORE_NAME, []));
     setGateway(load<string>(BROWSE_GATEWAY_PREF, DEFAULT_BROWSE_GATEWAY));
     const s = parseBrowseLink(window.location.hash);
-    if (s) {
-      setSession(s);
-      const list = load<BrowseSession[]>(BROWSE_STORE_NAME, []).filter((x) => x.id !== s.id || x.m !== s.m);
-      list.unshift(s);
-      save(BROWSE_STORE_NAME, list.slice(0, 20));
+    if (s) return open(s);
+    // Back from sign-in with the address the person typed.
+    const u = new URLSearchParams(window.location.search).get("u");
+    const url = u ? urlFromBar(u) : null;
+    if (url) {
+      setAddress(url);
+      window.history.replaceState(null, "", "/browse");
     }
-  }, []);
+    loadRentals().then((list) => {
+      if (url && list) setPhase({ k: "confirm", url });
+    });
+  }, [open, loadRentals]);
 
-  const open = (s: BrowseSession) => {
-    window.history.replaceState(null, "", `#b=${btoa(JSON.stringify({ v: 1, ...s })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`);
-    setSession(s);
+  const running = (rentals ?? []).find((r) => r.kind === "browser" && r.status === "running" && r.browser?.link);
+
+  const go = (raw: string) => {
+    const url = urlFromBar(raw);
+    if (!url) return setPhase({ k: "error", url: null, message: "Type a web address (example.com) or something to search for." });
+    if (rentals === null) {
+      window.location.href = signInUrl(url);
+      return;
+    }
+    if (running) {
+      const s = parseBrowseLink(running.browser!.link);
+      if (s) return open(s, url);
+    }
+    setPhase({ k: "confirm", url });
   };
 
-  if (session) return <Viewer session={session} gateway={gateway} onClose={() => (window.history.replaceState(null, "", "/browse"), setSession(null))} />;
+  const start = async (url: string) => {
+    setPhase({ k: "creating", url });
+    let r: Response;
+    try {
+      r = await fetch("/api/v1/rentals", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "browser", minutes: QUICK_MINUTES }) });
+    } catch {
+      return setPhase({ k: "error", url, message: "Could not reach c0mpute.com. Check your connection and try again." });
+    }
+    const j = (await r.json().catch(() => ({}))) as { rental?: RentalView; error?: ApiError };
+    if (r.status === 401) return setPhase({ k: "error", url, message: "You are signed out.", signIn: true });
+    if (!r.ok || !j.rental) {
+      const e = j.error ?? {};
+      if (e.code === "no_account") return setPhase({ k: "error", url, message: "Sessions are paid from your c0mpute balance: connect CoinPay first.", signIn: true });
+      return setPhase({ k: "error", url, message: e.message ?? `c0mpute.com answered ${r.status}`, topUp: e.top_up_url });
+    }
+    setPhase({ k: "waiting", url, id: j.rental.id, status: j.rental.status, since: Date.now() });
+  };
 
+  // Follow a starting session until it runs, fails or takes too long.
+  useEffect(() => {
+    if (phase.k !== "waiting") return;
+    let stop = false;
+    const tick = async () => {
+      if (stop) return;
+      if (Date.now() - phase.since > WAIT_MS) {
+        await fetch(`/api/v1/rentals/${phase.id}/stop`, { method: "POST" }).catch(() => {});
+        return setPhase({ k: "error", url: phase.url, message: "No host started the browser within 4 minutes, so it was cancelled. Nothing was charged. Try again in a minute." });
+      }
+      try {
+        const r = await fetch(`/api/v1/rentals/${phase.id}`, { cache: "no-store" });
+        const j = (await r.json().catch(() => ({}))) as { rental?: RentalView; error?: ApiError };
+        const v = j.rental;
+        if (!r.ok || !v) {
+          if (r.status >= 500) return void setTimeout(tick, 3000);
+          return setPhase({ k: "error", url: phase.url, message: j.error?.message ?? `c0mpute.com answered ${r.status}` });
+        }
+        if (v.status === "running" && v.browser?.link) {
+          const s = parseBrowseLink(v.browser.link);
+          if (s) return open(s, phase.url);
+        }
+        if (v.status === "failed" || v.status === "stopped" || v.status === "expired") {
+          return setPhase({ k: "error", url: phase.url, message: v.error ?? `The session ${v.status} before it started. Nothing was charged.` });
+        }
+        if (v.status !== phase.status) setPhase({ ...phase, status: v.status });
+      } catch {
+        /* a blip: try again */
+      }
+      setTimeout(tick, 2000);
+    };
+    const t = setTimeout(tick, 1500);
+    return () => {
+      stop = true;
+      clearTimeout(t);
+    };
+  }, [phase, open]);
+
+  if (session)
+    return (
+      <Viewer
+        session={session}
+        gateway={gateway}
+        initialUrl={startUrl}
+        onClose={() => {
+          window.history.replaceState(null, "", "/browse");
+          setSession(null);
+          setStartUrl(undefined);
+          setPhase({ k: "idle" });
+          loadRentals();
+        }}
+      />
+    );
+
+  const busy = phase.k === "creating" || phase.k === "waiting";
   return (
     <main className="bw-home">
-      <header className="bw-section">
+      <header className="bw-section bw-hero">
         <h1 className="accent">c0mpute browse</h1>
-        <p>Watch and drive a remote browser running on the c0mpute network: TronBrowser headless on a c0mpute node, streamed to this page over the Chrome DevTools Protocol. Works on a phone.</p>
-        <p>
-          <a href="/rent/browser">Start a session →</a> <span className="bw-dim">($0.005 a minute from your c0mpute balance, billed in 5-minute blocks, nothing if it never starts)</span>
-        </p>
-      </header>
-      <section className="bw-section">
-        <h2>open a link</h2>
+        <p className="bw-dim">A real browser on a c0mpute node, on your screen. Type an address to start.</p>
         <form
-          className="bw-row"
+          className="bw-go"
           onSubmit={(e) => {
             e.preventDefault();
-            const s = parseBrowseLink(paste);
-            setBad(!s);
-            if (s) open(s);
+            go(address);
           }}
         >
-          <input className="bw-input" value={paste} onChange={(e) => setPaste(e.target.value)} placeholder="https://c0mpute.com/browse#b=..." aria-label="session link" />
-          <button className="bw-btn" type="submit">
-            open
+          <input
+            className="bw-input bw-big"
+            value={address}
+            onChange={(e) => setAddress(e.target.value)}
+            placeholder="search or type a URL"
+            aria-label="address"
+            inputMode="url"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            autoFocus
+            disabled={busy}
+          />
+          <button className="bw-btn" type="submit" disabled={busy}>
+            go
           </button>
         </form>
-        {bad && <p className="bw-warn">That is not a c0mpute browse link.</p>}
-      </section>
+        {rentals === undefined && <p className="bw-dim">checking your account...</p>}
+        {rentals === null && phase.k === "idle" && (
+          <p className="bw-dim">
+            You will sign in with CoinPay first (sessions are paid from your c0mpute balance), then come straight back here with your address.
+          </p>
+        )}
+        {running && phase.k === "idle" && (
+          <p className="bw-dim">
+            Your session {running.id} is running until {running.expires_at?.slice(11, 16)} UTC: the address opens there, at no extra start cost.
+          </p>
+        )}
+        {phase.k === "confirm" && (
+          <div className="bw-panel" role="dialog" aria-label="start a session">
+            <p>
+              Open <strong>{phase.url}</strong> in a new remote browser session: up to {QUICK_MINUTES} minutes, at most <strong className="accent">${QUICK_MAX_USD.toFixed(2)}</strong> from your c0mpute balance
+              ($0.005 a minute, billed in 5-minute blocks only once it is up; stop it sooner and pay less).
+            </p>
+            <p className="bw-row">
+              <button className="bw-btn" onClick={() => start(phase.url)} autoFocus>
+                start for up to ${QUICK_MAX_USD.toFixed(2)}
+              </button>
+              <button className="bw-btn bw-quiet" onClick={() => setPhase({ k: "idle" })}>
+                cancel
+              </button>
+            </p>
+          </div>
+        )}
+        {busy && (
+          <div className="bw-panel" aria-live="polite">
+            <ol className="bw-steps">
+              <li className="bw-done">session requested</li>
+              <li className={phase.k === "waiting" && phase.status !== "pending" ? "bw-done" : "bw-now"}>{phase.k === "creating" ? "asking c0mpute.com..." : STATUS_TEXT.pending}</li>
+              <li className={phase.k === "waiting" && phase.status === "starting" ? "bw-now" : ""}>{STATUS_TEXT.starting}</li>
+              <li>connect and open {phase.url}</li>
+            </ol>
+            <p className="bw-dim">Usually under a minute. Nothing is charged until the browser is up.</p>
+          </div>
+        )}
+        {phase.k === "error" && (
+          <div className="bw-panel bw-err" role="alert">
+            <p>{phase.message}</p>
+            <p className="bw-row">
+              {phase.topUp && (
+                <a className="bw-btn" href={phase.topUp}>
+                  top up your balance
+                </a>
+              )}
+              {phase.signIn && (
+                <a className="bw-btn" href={signInUrl(phase.url)}>
+                  sign in with CoinPay
+                </a>
+              )}
+              {phase.url && !phase.signIn && (
+                <button className="bw-btn bw-quiet" onClick={() => go(phase.url!)}>
+                  try again
+                </button>
+              )}
+            </p>
+          </div>
+        )}
+      </header>
       {saved.length > 0 && (
         <section className="bw-section">
           <h2>recent on this device</h2>
@@ -117,11 +334,34 @@ export default function BrowseApp() {
           </ul>
         </section>
       )}
+      <section className="bw-section">
+        <button className="bw-link bw-dim" onClick={() => setShowPaste((v) => !v)} aria-expanded={showPaste}>
+          have a session link someone shared? open it
+        </button>
+        {showPaste && (
+          <form
+            className="bw-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const s = parseBrowseLink(paste);
+              setBad(!s);
+              if (s) open(s);
+            }}
+          >
+            <input className="bw-input" value={paste} onChange={(e) => setPaste(e.target.value)} placeholder="https://c0mpute.com/browse#b=..." aria-label="session link" />
+            <button className="bw-btn" type="submit">
+              open
+            </button>
+          </form>
+        )}
+        {bad && <p className="bw-warn">That is not a c0mpute browse link (it should contain #b=).</p>}
+      </section>
       <section className="bw-section bw-dim">
-        <h2>how it travels</h2>
+        <h2>how it works</h2>
         <p>
-          This page talks TLS to a gateway, and the gateway reaches the node over an encrypted libp2p stream. The gateway relays the CDP messages (so it could read them); for an end-to-end path from code, use <code>c0mpute rent cdp &lt;id&gt;</code>. A watch-only link cannot click, type or
-          navigate: the node itself refuses everything but the screencast.
+          The browser runs on a c0mpute node and streams to this page over the Chrome DevTools Protocol; your clicks and keys go back the same way. This page talks TLS to a gateway, and the gateway
+          reaches the node over an encrypted libp2p stream (the gateway relays the messages, so it could read them; <code>c0mpute rent cdp &lt;id&gt;</code> is end to end). A watch-only link cannot
+          click, type or navigate: the node itself refuses everything but the screencast. More: <a href="/rent/browser">sessions, pricing, CLI and API</a>.
         </p>
         <label className="bw-row">
           gateway{" "}
@@ -139,7 +379,7 @@ export default function BrowseApp() {
   );
 }
 
-function Viewer({ session, gateway, onClose }: { session: BrowseSession; gateway: string; onClose: () => void }) {
+function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSession; gateway: string; initialUrl?: string; onClose: () => void }) {
   const control = session.m === "control";
   const ws = useRef<WebSocket | null>(null);
   const nextId = useRef(1);
@@ -148,6 +388,8 @@ function Viewer({ session, gateway, onClose }: { session: BrowseSession; gateway
   const meta = useRef<Meta>({ deviceWidth: 1280, deviceHeight: 800 });
   const img = useRef<HTMLImageElement | null>(null);
   const keys = useRef<HTMLInputElement | null>(null);
+  const openedInitial = useRef(false);
+  const retries = useRef(0);
   const [status, setStatus] = useState("reaching the gateway...");
   const [live, setLive] = useState(false);
   const [tabs, setTabs] = useState<Tab[]>([]);
@@ -179,7 +421,12 @@ function Viewer({ session, gateway, onClose }: { session: BrowseSession; gateway
       sessionId.current = r.sessionId;
       setCurrent(targetId);
       if (control) send("Target.activateTarget", { targetId }, false);
-      await send("Page.enable");
+      const answered = await Promise.race([send("Page.enable").then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 8000))]);
+      if (!answered) {
+        setStatus(control ? "this tab is not answering: open a new tab (+) to continue" : "this tab is not answering");
+        return;
+      }
+      setStatus("");
       const box = img.current?.parentElement?.getBoundingClientRect();
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       await send("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: Math.round((box?.width ?? 1280) * dpr), maxHeight: Math.round((box?.height ?? 800) * dpr), everyNthFrame: 1 });
@@ -204,7 +451,16 @@ function Viewer({ session, gateway, onClose }: { session: BrowseSession; gateway
     };
     s.onclose = (e) => {
       setLive(false);
-      if (!closedByUs) setStatus(e.reason || "the session closed (it may have ended)");
+      if (closedByUs) return;
+      // A browser that is still starting (or a host that is briefly busy):
+      // retry a few times on its own before asking the person to.
+      if (!greeted && retries.current < 6 && /not answering yet|stream closed|timed out|could not reach|gateway busy/i.test(e.reason || "")) {
+        retries.current += 1;
+        setStatus(`the browser is still starting, retrying (${retries.current} of 6)...`);
+        setTimeout(() => setAttempt((a) => a + 1), 3000);
+        return;
+      }
+      setStatus(e.reason || "the session closed (it may have ended)");
     };
     s.onmessage = async (ev) => {
       const data = typeof ev.data === "string" ? ev.data : "";
@@ -213,9 +469,22 @@ function Viewer({ session, gateway, onClose }: { session: BrowseSession; gateway
         if (!data.startsWith("ok ")) return setStatus(`unexpected answer: ${data.slice(0, 80)}`);
         setStatus("");
         setLive(true);
+        retries.current = 0;
         await send("Target.setDiscoverTargets", { discover: true }, false);
         const t = (await send("Target.getTargets", {}, false)) as { targetInfos?: { targetId: string; type: string; title: string; url: string }[] };
         const pages = (t.targetInfos ?? []).filter((x) => x.type === "page").map((x) => ({ targetId: x.targetId, title: x.title, url: x.url }));
+        // Opened with an address (from the /browse address bar): a fresh tab
+        // straight to it; blank tabs are closed (the first one can be wedged).
+        if (control && initialUrl && !openedInitial.current) {
+          openedInitial.current = true;
+          const c = (await send("Target.createTarget", { url: initialUrl }, false)) as { targetId?: string };
+          for (const p of pages) if (p.url === "about:blank") send("Target.closeTarget", { targetId: p.targetId }, false);
+          if (c.targetId) {
+            setTabs([...pages.filter((p) => p.url !== "about:blank"), { targetId: c.targetId, title: "", url: initialUrl }]);
+            attach(c.targetId);
+          } else setStatus("the browser did not open the page");
+          return;
+        }
         const used = pages.find((p) => p.url !== "about:blank");
         if (used || !control) {
           setTabs(pages);
@@ -282,7 +551,7 @@ function Viewer({ session, gateway, onClose }: { session: BrowseSession; gateway
       sessionId.current = null;
       pending.current.clear();
     };
-  }, [gateway, session, attempt, send, attach, control]);
+  }, [gateway, session, attempt, send, attach, control, initialUrl]);
 
   // A tab closed under us: move to another.
   useEffect(() => {

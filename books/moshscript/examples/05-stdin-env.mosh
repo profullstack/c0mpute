@@ -1,0 +1,9 @@
+// stdin and env travel with the job. Neither is pasted into the command text.
+const csv = "name,score\nada,92\nlinus,87\ngrace,99\n"
+const r = await net.exec("sort -t, -k2 -nr | head -n 2", { stdin: csv.split("\n").slice(1).join("\n") })
+console.log(r.stdout.trim())
+
+const g = await net.exec('echo "token is ${#API_TOKEN} chars, region $REGION"', {
+  env: { API_TOKEN: "not-a-real-token", REGION: "eu" },
+})
+console.log(g.stdout.trim())

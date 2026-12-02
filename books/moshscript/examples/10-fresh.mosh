@@ -1,0 +1,5 @@
+// Every run is a fresh container: nothing one run writes is there for the next.
+$(echo secret > /work/note.txt && ls /work)
+console.log("first run wrote:", $.last.stdout.trim())
+$(ls /work/note.txt)
+console.log("second run sees:", $.last.code === 0 ? "the file" : `nothing (exit ${$.last.code})`)

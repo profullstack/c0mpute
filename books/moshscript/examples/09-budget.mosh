@@ -1,0 +1,12 @@
+// Stop a batch before it passes a budget. The price is the same formula c0mpute.com bills with:
+// $0.001 + $0.0001 per started second of the run time the host reports, never more than the cap.
+const price = (r, cap) => Math.min(cap, 0.001 + 0.0001 * Math.max(1, Math.ceil(r.duration_ms / 1000)))
+const budget = 0.005
+const cap = 0.002 // per job: at most 10 seconds each
+let spent = 0
+for (const cmd of ["date -u +%F", "uname -r", "id -un", "echo four", "echo five", "echo six"]) {
+  if (spent + cap > budget) { console.log(`stopping: $${spent.toFixed(4)} spent, the next job could pass $${budget}`); break }
+  const r = await net.exec(cmd, { maxUsd: cap })
+  spent += price(r, cap)
+  console.log(`${cmd.padEnd(12)} ${r.stdout.trim().padEnd(18)} billed $${r.cost_usd}, list $${price(r, cap).toFixed(4)}, total $${spent.toFixed(4)}`)
+}

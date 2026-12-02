@@ -1075,6 +1075,21 @@ impl Drop for Session {
     }
 }
 
+/// The exit (or a hop on the way) ended a stream before it connected, with
+/// this reason. [`Session::open_stream`] returns it inside the
+/// `anyhow::Error`, so a caller can map it (`err.downcast_ref`), for example
+/// to a SOCKS reply code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamRefused(pub EndReason);
+
+impl std::fmt::Display for StreamRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the Scallion exit ended the stream: {}", self.0)
+    }
+}
+
+impl std::error::Error for StreamRefused {}
+
 /// One TCP stream through a circuit's exit.
 pub struct ScallionStream {
     id: StreamId,
@@ -1121,6 +1136,75 @@ impl ScallionStream {
         if let Some(cmds) = self.cmds.take() {
             let _ = cmds.send(SessionCmd::End { stream: self.id }).await;
         }
+    }
+
+    /// Split into a reading and a writing half, so both directions can move
+    /// at once. The stream ends when both halves are dropped.
+    pub fn split(mut self) -> (ScallionReader, ScallionWriter) {
+        let end = Arc::new(EndOnDrop { id: self.id, cmds: self.cmds.take() });
+        let (_, closed) = mpsc::channel(1);
+        let rx = std::mem::replace(&mut self.rx, closed);
+        let reader = ScallionReader { rx, consumed: self.consumed, end: end.clone() };
+        let writer = ScallionWriter { credits: self.credits.clone(), end };
+        (reader, writer)
+    }
+}
+
+/// Ends a split stream once its last half is dropped.
+struct EndOnDrop {
+    id: StreamId,
+    cmds: Option<mpsc::Sender<SessionCmd>>,
+}
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        if let Some(cmds) = self.cmds.take() {
+            let _ = cmds.try_send(SessionCmd::End { stream: self.id });
+        }
+    }
+}
+
+/// The reading half of a [`ScallionStream`].
+pub struct ScallionReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    consumed: u32,
+    end: Arc<EndOnDrop>,
+}
+
+impl ScallionReader {
+    /// The next bytes from the destination; `None` once the stream ended.
+    pub async fn read(&mut self) -> Option<Vec<u8>> {
+        let data = self.rx.recv().await?;
+        self.consumed += 1;
+        if self.consumed >= SENDME_EVERY {
+            self.consumed = 0;
+            if let Some(cmds) = &self.end.cmds {
+                let _ = cmds.send(SessionCmd::SendMe { stream: self.end.id }).await;
+            }
+        }
+        Some(data)
+    }
+}
+
+/// The writing half of a [`ScallionStream`].
+pub struct ScallionWriter {
+    credits: Arc<Semaphore>,
+    end: Arc<EndOnDrop>,
+}
+
+impl ScallionWriter {
+    /// Send bytes, waiting for window when the exit has not acknowledged
+    /// enough of what was sent.
+    pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+        let cmds = self.end.cmds.as_ref().ok_or_else(|| anyhow!("Scallion stream is closed"))?;
+        for chunk in data.chunks(MAX_STREAM_DATA) {
+            let permit = self.credits.acquire().await.map_err(|_| anyhow!("Scallion stream is closed"))?;
+            permit.forget();
+            cmds.send(SessionCmd::Data { stream: self.end.id, data: chunk.to_vec() })
+                .await
+                .map_err(|_| anyhow!("the Scallion circuit is closed"))?;
+        }
+        Ok(())
     }
 }
 
@@ -1290,7 +1374,7 @@ impl Driver {
                 if let Some(mut state) = self.streams.remove(&id)
                     && let Some((reply, _)) = state.opening.take()
                 {
-                    let _ = reply.send(Err(anyhow!("the Scallion exit ended the stream: {reason}")));
+                    let _ = reply.send(Err(anyhow::Error::new(StreamRefused(reason))));
                 }
                 true
             }
@@ -1317,4 +1401,4 @@ impl Driver {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

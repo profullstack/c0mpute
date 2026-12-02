@@ -592,6 +592,24 @@ async fn start_container(d: &Desired, state: &State, cfg: &RentConfig) -> std::r
         if !running(&name).await {
             bail!("the container stopped right after it started");
         }
+        // A browser is "running" only once its DevTools endpoint answers:
+        // reported earlier, the first viewer connects to a browser that is
+        // still starting (slow on a busy host) and is refused.
+        if d.kind == Kind::Browser {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                if crate::browse::cdp_url(port).await.is_ok() {
+                    break;
+                }
+                if !running(&name).await {
+                    bail!("the browser exited while starting");
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    bail!("the browser did not answer on its DevTools port within 2 minutes");
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
         Ok(())
     }
     .await;

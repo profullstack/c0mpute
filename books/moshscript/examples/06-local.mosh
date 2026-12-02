@@ -1,0 +1,5 @@
+// run: moshscript --local {file}
+// run: moshscript --exec auto {file}
+// --local runs every $(...) here with sh -c. --exec auto uses the network when it can.
+const where = $(uname -n)
+console.log(`ran on ${$.last.backend}${$.last.host ? " " + $.last.host.slice(-8) : ""}, cost $${$.last.cost_usd}`)

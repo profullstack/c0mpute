@@ -1,0 +1,6 @@
+// Fetch a page on a node with network on, strip it to text there, summarize it with ai().
+const url = argv[0] ?? "https://c0mpute.com/api/v1/exec/price"
+const page = await net.exec(`wget -q -T 10 -O- ${$.quote(url)} | head -c 4000`, { network: true })
+if (!page.ok) throw new Error(`fetch failed: exit ${page.code} ${page.stderr.trim()}`)
+console.log(`fetched ${page.stdout.length} bytes from ${url}`)
+console.log(await ai(`This is the response from ${url}:\n${page.stdout}\nIn two sentences, what does it tell a developer?`))

@@ -1,0 +1,14 @@
+---
+title: "moshscript"
+subtitle: "The definitive guide to the first programming language with a built-in distributed AI engine"
+author: "Profullstack, Inc."
+date: "2026"
+lang: en-US
+rights: "© 2026 Profullstack, Inc. Text licensed CC BY-SA 4.0; example code MIT."
+publisher: "Profullstack, Inc."
+description: "moshscript is JavaScript with a shell's command substitution that runs on the c0mpute network and an ai() call that asks the network's models. This book covers install, the language, $(cmd) on the network, ai(), pricing, the security model, agent herds, a cookbook of real scripts, troubleshooting and a reference. Every example was run and shows its real output."
+identifier:
+  - scheme: URI
+    text: https://moshscript.com/book
+cover-image: assets/cover.jpg
+---

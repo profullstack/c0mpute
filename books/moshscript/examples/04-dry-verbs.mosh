@@ -1,0 +1,8 @@
+// run: moshscript --dry-run {file}
+// CLI verbs are `moshcode <verb> ...args`. --dry-run narrates them and runs nothing.
+install("claude")
+mcp("install", "https://mcp.sentry.dev/mcp")
+notify("deploy finished")
+const reply = await ask("ship it?")
+c0mpute("exec", "--", "uname", "-m")
+say(`ask() returns null in a dry run: ${reply}`)

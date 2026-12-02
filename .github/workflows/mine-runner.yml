@@ -1,0 +1,104 @@
+# Build and publish the `mine` runner image (plugins/mine/runner).
+#
+# The image holds XMRig (GPL-3.0, unmodified) at the tag pinned by ARG
+# XMRIG_VERSION in the Dockerfile, which must equal XMRIG_VERSION in
+# node/crates/c0mpute-core/src/mine.rs (a unit test keeps them equal). See
+# dips/0039-mining.md. XMRig is AV-flagged (cryptojackers abuse it); it runs
+# only in this labelled container when the operator opts in.
+#
+# Visibility: the package must be PUBLIC for outside operators to pull it.
+# Until then `c0mpute mine setup` builds the same image from source.
+name: mine runner
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "plugins/mine/runner/**"
+      - ".github/workflows/mine-runner.yml"
+  pull_request:
+    paths:
+      - "plugins/mine/runner/**"
+      - ".github/workflows/mine-runner.yml"
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/profullstack/c0mpute-mine-runner
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Entrypoint parses and the pin is consistent
+        run: |
+          set -eu
+          sh -n plugins/mine/runner/c0mpute-mine-run
+          shellcheck -s sh plugins/mine/runner/c0mpute-mine-run || true
+          pin=$(sed -n 's/^ARG XMRIG_VERSION=//p' plugins/mine/runner/Dockerfile | head -1)
+          grep -q "XMRIG_VERSION: &str = \"$pin\"" node/crates/c0mpute-core/src/mine.rs
+          grep -q 'c0mpute-mine-runner' plugins/mine/module.toml
+          echo "pinned XMRig: $pin"
+
+  build:
+    needs: contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags
+        id: tags
+        run: |
+          set -eu
+          pin=$(sed -n 's/^ARG XMRIG_VERSION=//p' plugins/mine/runner/Dockerfile | head -1)
+          echo "pin=${pin}" >> "$GITHUB_OUTPUT"
+          echo "tags=${IMAGE}:xmrig-${pin},${IMAGE}:stable,${IMAGE}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Build (and push from master)
+        uses: docker/build-push-action@v6
+        with:
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          context: plugins/mine/runner
+          file: plugins/mine/runner/Dockerfile
+          load: ${{ github.event_name == 'pull_request' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Selftest — XMRig present at the pin, non-root, no pool = no mining
+        run: |
+          set -eu
+          ref="${IMAGE}:${GITHUB_SHA}"
+          [ "${{ github.event_name }}" = "pull_request" ] || docker pull "$ref"
+          test "$(docker image inspect --format '{{ .Config.User }}' "$ref")" = "65534:65534"
+          label=$(docker image inspect --format '{{ index .Config.Labels "org.c0mpute.mine.xmrig" }}' "$ref")
+          test "$label" = "${{ steps.tags.outputs.pin }}"
+          ver=$(docker run --rm --entrypoint xmrig "$ref" --version | head -1)
+          echo "$ver" | grep -q "${{ steps.tags.outputs.pin }}"
+          # Without a pool the entrypoint refuses to start (no accidental mining).
+          set +e
+          out=$(docker run --rm --network none --user "$(id -u):$(id -g)" "$ref" 2>&1); code=$?
+          set -e
+          test "$code" != "0"
+          echo "no-pool refusal OK (exit $code)"
+      - name: Can a stranger pull it?
+        if: github.event_name != 'pull_request'
+        run: |
+          set -u
+          export DOCKER_CONFIG="$(mktemp -d)"
+          if docker manifest inspect "${IMAGE}:${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "Anonymous pull: OK (package is public)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::ghcr package c0mpute-mine-runner is not public yet; an org admin must set it Public once. Until then nodes build it from source (c0mpute mine setup)."
+          fi

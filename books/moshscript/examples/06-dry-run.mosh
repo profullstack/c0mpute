@@ -1,0 +1,6 @@
+// run: moshscript --dry-run {file}
+// run: moshscript --dry-run --exec-max-usd 0.05 {file}
+// --dry-run prints where each command would run and its price cap, and runs nothing.
+const v = $(python3 -V)
+const all = await Promise.all(["a", "b"].map((x) => net.exec(`echo ${x}`, { image: "node" })))
+console.log(`$() returns ${JSON.stringify(v)} in a dry run; net.exec gives dryRun=${all[0].dryRun}`)

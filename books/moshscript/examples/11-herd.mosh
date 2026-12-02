@@ -1,0 +1,20 @@
+// Two agents at once, on this machine: start them, give each a task, wait for both, read the answers.
+const names = ["book-a", "book-b"]
+const tasks = {
+  "book-a": "In one short sentence: what does `uname -sm` print? Reply with the sentence only.",
+  "book-b": "In one short sentence: what is a shebang line? Reply with the sentence only.",
+}
+
+for (const name of names) herdStart("claude", { name, cwd: process.cwd() })
+await herdWait(names, { states: ["idle"], timeout: 60000 }) // both are at their prompt
+
+for (const name of names) herdPrompt(name, tasks[name])
+sleep(5000) // give them a moment to start before waiting for them to finish
+const results = await herdWait(names, { states: ["idle", "done"], timeout: 180000 })
+console.log(results.map((r) => `${r.name}: ${r.state}`).join(", "))
+
+for (const name of names) {
+  const answer = herdRead(name, { lines: 60 }).split("\n").filter((l) => l.trim().startsWith("●")).pop()
+  console.log(`${name} answered: ${answer ? answer.trim().slice(1).trim() : "(nothing on screen yet)"}`)
+  herdKill(name)
+}

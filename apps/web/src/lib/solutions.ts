@@ -578,6 +578,7 @@ for (const r of runs) console.log(r.stdout.trim(), r.code)`,
     links: [
       { href: "/api/v1/exec/price", label: "price card (JSON)" },
       { href: "https://moshscript.com", label: "moshscript" },
+      { href: "https://moshscript.com/book", label: "free book: moshscript" },
       { href: `${REPO}/dips/0040-exec-on-the-network.md`, label: "DIP 0040" },
     ],
   },
@@ -666,7 +667,7 @@ builder_status { "id": "<id>" }`,
     label: "c0mpute remote browser",
     desc: "a TronBrowser you watch, share and script, $0.005/minute",
     summary:
-      "Distributed browsing: start a headless TronBrowser (Chromium) on a c0mpute node and watch and drive it live from a phone or any browser at c0mpute.com/browse, hand out a watch-only link, or drive it from code over the Chrome DevTools Protocol. $0.005 a minute from your c0mpute balance, billed in 5-minute blocks while it runs, up to the cap you set. Its DevTools port is never on the internet: you reach it over the c0mpute network.",
+      "Distributed browsing: start TronBrowser (the tronbrowser.dev build, with its new-tab page, extensions and pit.world search) on a c0mpute node and watch and drive it live from a phone or any browser at c0mpute.com/browse, hand out a watch-only link, or drive it from code over the Chrome DevTools Protocol. $0.005 a minute from your c0mpute balance, billed in 5-minute blocks while it runs, up to the cap you set. Its DevTools port is never on the internet: you reach it over the c0mpute network.",
     install: INSTALL,
     example: `c0mpute rent browser --minutes 30`,
     result:

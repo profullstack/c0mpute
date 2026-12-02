@@ -1,0 +1,5 @@
+// run: moshscript --dry-run {file}
+// ask() blocks until a person answers at app.moshcode.sh. In a dry run it returns null.
+const plan = await ask("staging is green. ship to prod? reply with a time or 'no'")
+if (plan && plan !== "no") say(`shipping at ${plan}`)
+else say(`not shipping (answer: ${plan})`)

@@ -1,0 +1,5 @@
+// The *Read() commands return data instead of printing tables.
+const items = await newsRead({ limit: 3 })
+for (const i of items) console.log(`- ${new URL(i.link).hostname}: ${i.title.slice(0, 60)}`)
+const btc = await cryptoRead("quote", "BTC/USD")
+console.log(btc ? `BTC/USD keys: ${Object.keys(btc).slice(0, 6).join(", ")}` : "no quote (null)")

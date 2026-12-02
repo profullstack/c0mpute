@@ -7,7 +7,7 @@ export const dynamic = "force-dynamic";
 
 export const metadata = {
   title: `remote browser: a TronBrowser you watch, drive and script on c0mpute, $${BROWSER_PRICE_USD_PER_MINUTE}/minute`,
-  description: `A headless TronBrowser on a c0mpute node: watch and drive it from your phone or any browser, share a watch-only live view, or drive it from code over the Chrome DevTools Protocol (Puppeteer, Playwright, MCP). $${BROWSER_PRICE_USD_PER_MINUTE} a minute from your c0mpute balance.`,
+  description: `TronBrowser on a c0mpute node: watch and drive it from your phone or any browser, share a watch-only live view, or drive it from code over the Chrome DevTools Protocol (Puppeteer, Playwright, MCP). $${BROWSER_PRICE_USD_PER_MINUTE} a minute from your c0mpute balance.`,
   alternates: { canonical: "https://c0mpute.com/rent/browser" },
 };
 
@@ -16,9 +16,9 @@ export default function RentBrowserPage() {
     <div className="max-w-3xl mx-auto px-4 sm:px-6 py-12 sm:py-16 space-y-8">
       <header className="space-y-3">
         <h1 className="text-2xl font-bold accent">remote browser</h1>
-        <p className="comment">// distributed browsing: TronBrowser headless on the c0mpute network</p>
+        <p className="comment">// distributed browsing: TronBrowser on the c0mpute network</p>
         <p className="text-sm leading-7">
-          A Chromium browser (TronBrowser headless) on a c0mpute node. Watch and drive it live from any device in the <a href="/browse">c0mpute browse</a> viewer (tabs, address bar, back and forward,
+          TronBrowser on a c0mpute node: the tronbrowser.dev build (3.23) with its new-tab page, extensions and pit.world search, on its Chromium engine. The page streams to you; the toolbar you see is the viewer's, not TronBrowser's own. Watch and drive it live from any device in the <a href="/browse">c0mpute browse</a> viewer (tabs, address bar, back and forward,
           touch and keyboard), hand someone a watch-only link, or drive it from code: <code>c0mpute rent cdp &lt;id&gt;</code> serves it as a local Chrome DevTools endpoint for Puppeteer or Playwright, and
           the MCP tools let an AI agent browse with it. Its DevTools port is never on the internet; you reach it over the c0mpute network. 1 vCPU, 2 GiB RAM, behind the same egress guard as every
           rental.

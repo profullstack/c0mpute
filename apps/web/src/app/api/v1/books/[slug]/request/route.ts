@@ -1,5 +1,6 @@
 import { clientIp, json, rateLimit } from "@/lib/chat/server";
 import { bookBySlug } from "@/lib/books/catalog";
+import { bookPreflight, withBookCors } from "@/lib/books/cors";
 import { checkForm } from "@/lib/books/guard";
 import { normEmail, validEmail } from "@/lib/books/invites";
 import { downloadMail } from "@/lib/books/mail";
@@ -15,9 +16,18 @@ type Ctx = { params: Promise<{ slug: string }> };
  * Emails a 7-day download link to the address; opening it confirms the address.
  * The answer is the same "check your inbox" whether or not the address was new,
  * already emailed a moment ago, or the request looked like a bot, so the form
- * says nothing about who is on the list.
+ * says nothing about who is on the list. Brand sites listed in lib/books/cors.ts
+ * may post here cross-origin; `source` then names their page (e.g.
+ * "moshscript.com/book").
  */
-export async function POST(req: Request, { params }: Ctx) {
+export async function POST(req: Request, ctx: Ctx) {
+  return withBookCors(req, await handle(req, ctx));
+}
+
+/** The CORS preflight for brand sites (lib/books/cors.ts). */
+export const OPTIONS = bookPreflight;
+
+async function handle(req: Request, { params }: Ctx) {
   const { slug } = await params;
   const book = bookBySlug(slug);
   if (!book) return json({ error: "no such book" }, 404);

@@ -1,0 +1,6 @@
+// $.config sets defaults for the rest of the script. Per-call options still win.
+$.config({ image: "python", maxUsd: 0.02 })
+console.log($(python3 -c 'print(sum(range(10**6)))'))
+console.log($.last.image.split("@")[0])
+const r = await net.exec("cat /etc/debian_version", { image: "debian" })
+console.log(r.image.split("@")[0], r.stdout.trim())

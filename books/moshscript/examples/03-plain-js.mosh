@@ -1,0 +1,12 @@
+// run: moshscript {file} alpha beta
+// Nothing here is special syntax: a .mosh file is JavaScript.
+class Counter {
+  #n = 0
+  add(k = 1) { this.#n += k; return this }
+  get value() { return this.#n }
+}
+const c = new Counter().add().add(41)
+const words = argv.map((w) => w.toUpperCase())
+const { readFileSync } = await import("node:fs")
+const lines = readFileSync("data/servers.txt", "utf8").trim().split("\n")
+console.log({ answer: c.value, words, servers: lines.length, node: process.version.split(".")[0] })

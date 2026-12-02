@@ -1,0 +1,8 @@
+// net.exec returns a promise, so many commands can run at the same time.
+const words = ["mosh", "pit", "riot", "herd", "node", "c0mpute"]
+const t0 = Date.now()
+const results = await Promise.all(
+  words.map((w) => net.exec(`printf %s ${$.quote(w)} | sha256sum | cut -c1-12`)),
+)
+words.forEach((w, i) => console.log(w.padEnd(8), results[i].stdout.trim()))
+console.log(`${words.length} runs in ${((Date.now() - t0) / 1000).toFixed(1)}s wall`)

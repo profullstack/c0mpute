@@ -28,10 +28,14 @@ use async_trait::async_trait;
 use c0mpute_proto::{ChunkRequest, Hash};
 use futures::StreamExt;
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, autonat, dcutr, gossipsub, identify, identity, kad, mdns,
+    Multiaddr, PeerId, StreamProtocol, autonat, connection_limits, dcutr, gossipsub, identify,
+    identity, kad, mdns,
     multiaddr::Protocol, ping, relay, request_response,
     core::transport::ListenerId,
-    swarm::{NetworkBehaviour, SwarmEvent},
+    swarm::{
+        ConnectionId, NetworkBehaviour, SwarmEvent,
+        dial_opts::{DialOpts, PeerCondition},
+    },
 };
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -274,6 +278,68 @@ impl RpcHandler for DirectHandler {
 }
 const IDENTIFY_PROTOCOL: &str = "/c0mpute/id/1.0.0";
 
+/// Most connections kept open to one peer. One direct connection is the
+/// norm; a relayed one beside it while DCUtR upgrades, and a simultaneous
+/// dial from each side, still fit. Without a cap a worker that re-dialed its
+/// buyer after every job held 1010 sockets to the infernet gateway and ran out
+/// of file descriptors (Vast 3060, 2026-12-01).
+pub const MAX_CONNECTIONS_PER_PEER: u32 = 4;
+/// Most established connections in total.
+pub const MAX_CONNECTIONS_TOTAL: u32 = 4096;
+/// Most connections being set up at once, each way.
+pub const MAX_PENDING_CONNECTIONS: u32 = 256;
+
+fn connection_limits() -> connection_limits::ConnectionLimits {
+    connection_limits::ConnectionLimits::default()
+        .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER))
+        .with_max_established(Some(MAX_CONNECTIONS_TOTAL))
+        .with_max_pending_incoming(Some(MAX_PENDING_CONNECTIONS))
+        .with_max_pending_outgoing(Some(MAX_PENDING_CONNECTIONS))
+}
+
+/// What [`Libp2pNetwork::dial`] does with an address.
+#[derive(Debug, PartialEq, Eq)]
+enum DialPlan {
+    /// Already connected well enough: dial nothing.
+    Skip,
+    /// Dial it; `Some(peer)` when the address names the peer, so the swarm
+    /// does not start a second dial to a peer it is already dialing.
+    Dial(Option<PeerId>),
+}
+
+/// The peer an address ends in (`.../p2p/<peer>`, also after `/p2p-circuit`).
+fn addr_peer(addr: &Multiaddr) -> Option<PeerId> {
+    match addr.iter().last() {
+        Some(Protocol::P2p(peer)) => Some(peer),
+        _ => None,
+    }
+}
+
+/// Decide a dial to `addr` given the connections open to the peer it names
+/// (connection id -> relayed). A peer we already hold a direct connection to
+/// is not dialed again, nor is a relayed address to a peer we are connected
+/// to at all; only a direct address to a peer reached through a relay is
+/// worth a second connection. Before this every finished job dialed each of
+/// the buyer's addresses, opening two more connections to a buyer it was
+/// already connected to; nothing ever closed them (gossipsub and Kad keep
+/// every connection busy), so they piled up at ~250/hour.
+fn dial_plan(addr: &Multiaddr, open: Option<&HashMap<ConnectionId, bool>>) -> DialPlan {
+    let Some(peer) = addr_peer(addr) else {
+        return DialPlan::Dial(None);
+    };
+    let open = open.filter(|o| !o.is_empty());
+    let Some(open) = open else {
+        return DialPlan::Dial(Some(peer));
+    };
+    let has_direct = open.values().any(|relayed| !relayed);
+    let addr_relayed = addr.iter().any(|p| matches!(p, Protocol::P2pCircuit));
+    if has_direct || addr_relayed {
+        DialPlan::Skip
+    } else {
+        DialPlan::Dial(Some(peer))
+    }
+}
+
 /// What the swarm task accepts from the public API.
 enum Cmd {
     Listen {
@@ -293,6 +359,11 @@ enum Cmd {
     IsConnected {
         peer: PeerId,
         reply: oneshot::Sender<bool>,
+    },
+    /// How many connections are open to `peer`.
+    ConnectionCount {
+        peer: PeerId,
+        reply: oneshot::Sender<usize>,
     },
     PeerAddrs {
         peer: PeerId,
@@ -862,6 +933,18 @@ impl Libp2pNetwork {
         rx.await.unwrap_or(false)
     }
 
+    /// Open connections to `peer` (0 when the swarm task is gone).
+    pub async fn connection_count(&self, peer: PeerId) -> usize {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(Cmd::ConnectionCount { peer, reply: tx }).await.is_err() {
+            return 0;
+        }
+        rx.await.unwrap_or(0)
+    }
+
+    /// Dial `addr`. An address ending in `/p2p/<peer>` is not dialed when a
+    /// connection to that peer already serves (see [`dial_plan`]), so callers
+    /// may "make sure we can reach X" as often as they like.
     pub async fn dial(&self, addr: Multiaddr) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -905,6 +988,9 @@ impl Network for Libp2pNetwork {
 
 #[derive(NetworkBehaviour)]
 struct C0mputeBehaviour {
+    /// Caps connections per peer and in total ([`connection_limits`]), so one
+    /// peer can never take the whole file-descriptor table.
+    limits: connection_limits::Behaviour,
     kad: kad::Behaviour<kad::store::MemoryStore>,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
@@ -1053,6 +1139,8 @@ struct SwarmTask {
     /// Shared with the relay server's reservation gate: true while we hold
     /// a confirmed external address.
     relay_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Open connections per peer: connection id -> relayed.
+    conns: HashMap<PeerId, HashMap<ConnectionId, bool>>,
 }
 
 /// How long a relay that refused or dropped our reservation is left alone.
@@ -1167,6 +1255,7 @@ impl SwarmTask {
                     },
                 );
                 Ok(C0mputeBehaviour {
+                    limits: connection_limits::Behaviour::new(connection_limits()),
                     stream: libp2p_stream::Behaviour::new(),
                     kad,
                     identify,
@@ -1207,6 +1296,7 @@ impl SwarmTask {
             declared_public: false,
             last_public: None,
             relay_ready,
+            conns: HashMap::new(),
         })
     }
 
@@ -1252,8 +1342,25 @@ impl SwarmTask {
                 let _ = reply.send(r);
             }
             Cmd::Dial { addr, reply } => {
-                let r = self.swarm.lock().await.dial(addr).map_err(Into::into);
+                let r = match dial_plan(&addr, addr_peer(&addr).and_then(|p| self.conns.get(&p))) {
+                    DialPlan::Skip => Ok(()),
+                    DialPlan::Dial(None) => self.swarm.lock().await.dial(addr).map_err(Into::into),
+                    DialPlan::Dial(Some(peer)) => {
+                        let opts = DialOpts::peer_id(peer)
+                            .addresses(vec![addr])
+                            .condition(PeerCondition::NotDialing)
+                            .build();
+                        match self.swarm.lock().await.dial(opts) {
+                            // A dial to it is already under way.
+                            Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => Ok(()),
+                            r => r.map_err(Into::into),
+                        }
+                    }
+                };
                 let _ = reply.send(r);
+            }
+            Cmd::ConnectionCount { peer, reply } => {
+                let _ = reply.send(self.conns.get(&peer).map_or(0, |c| c.len()));
             }
             Cmd::AddAddress { peer, addr } => {
                 self.swarm.lock().await.behaviour_mut().kad.add_address(&peer, addr);
@@ -1420,8 +1527,10 @@ impl SwarmTask {
             SwarmEvent::NewListenAddr { address, .. } => {
                 info!(%address, "listening");
             }
-            SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } => {
-                debug!(%peer_id, "connection established");
+            SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                let open = self.conns.entry(peer_id).or_default();
+                open.insert(connection_id, endpoint.is_relayed());
+                debug!(%peer_id, open = open.len(), relayed = endpoint.is_relayed(), "connection established");
                 self.note_addrs(peer_id, [endpoint.get_remote_address().clone()]);
             }
             SwarmEvent::Behaviour(C0mputeBehaviourEvent::Identify(identify::Event::Received {
@@ -1687,11 +1796,16 @@ impl SwarmTask {
                     debug!(%peer_id, "mDNS peer expired");
                 }
             }
-            SwarmEvent::ConnectionClosed {
-                peer_id,
-                num_established: 0,
-                ..
-            } => {
+            SwarmEvent::ConnectionClosed { peer_id, connection_id, num_established, .. } => {
+                if let Some(open) = self.conns.get_mut(&peer_id) {
+                    open.remove(&connection_id);
+                    if open.is_empty() {
+                        self.conns.remove(&peer_id);
+                    }
+                }
+                if num_established > 0 {
+                    return;
+                }
                 self.slow_peers.remove(&peer_id);
                 self.swarm
                     .lock()
@@ -1953,6 +2067,92 @@ mod tests {
             .await
             .expect("fetch should succeed");
         assert_eq!(bytes, payload);
+    }
+
+    #[test]
+    fn dial_plan_skips_a_peer_already_connected_directly() {
+        let peer = PeerId::random();
+        let direct: Multiaddr = format!("/ip4/23.95.228.174/tcp/31352/p2p/{peer}").parse().unwrap();
+        let other: Multiaddr = format!("/ip4/23.95.228.174/tcp/8443/p2p/{peer}").parse().unwrap();
+        let relay = PeerId::random();
+        let circuit: Multiaddr =
+            format!("/ip4/1.2.3.4/tcp/7777/p2p/{relay}/p2p-circuit/p2p/{peer}").parse().unwrap();
+        // Nothing open: dial, by peer so a second dial in flight is not doubled.
+        assert_eq!(dial_plan(&direct, None), DialPlan::Dial(Some(peer)));
+        assert_eq!(dial_plan(&direct, Some(&HashMap::new())), DialPlan::Dial(Some(peer)));
+        // A direct connection is open: neither of its addresses is dialed again.
+        let open_direct = HashMap::from([(ConnectionId::new_unchecked(1), false)]);
+        assert_eq!(dial_plan(&direct, Some(&open_direct)), DialPlan::Skip);
+        assert_eq!(dial_plan(&other, Some(&open_direct)), DialPlan::Skip);
+        assert_eq!(dial_plan(&circuit, Some(&open_direct)), DialPlan::Skip);
+        // Only a relayed one: a direct address is still worth trying, another
+        // relayed one is not.
+        let open_relayed = HashMap::from([(ConnectionId::new_unchecked(2), true)]);
+        assert_eq!(dial_plan(&direct, Some(&open_relayed)), DialPlan::Dial(Some(peer)));
+        assert_eq!(dial_plan(&circuit, Some(&open_relayed)), DialPlan::Skip);
+        // An address without a peer id cannot be matched: dialed as given.
+        let bare: Multiaddr = "/ip4/23.95.228.174/tcp/31352".parse().unwrap();
+        assert_eq!(dial_plan(&bare, Some(&open_direct)), DialPlan::Dial(None));
+    }
+
+    /// Dialing a connected peer again and again (what every finished job did
+    /// to its buyer) keeps one connection, not one per dial.
+    #[tokio::test]
+    async fn repeated_dials_to_a_connected_peer_open_no_new_connections() {
+        let net_a = Libp2pNetwork::spawn(
+            NetworkConfig::for_dir(tempdir("redial-a")).with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()]),
+        )
+        .await
+        .unwrap();
+        let a_full = wait_for_listen(&net_a)
+            .await
+            .with(libp2p::multiaddr::Protocol::P2p(net_a.peer_id()));
+        let net_b = Libp2pNetwork::spawn(
+            NetworkConfig::for_dir(tempdir("redial-b")).with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()]),
+        )
+        .await
+        .unwrap();
+        net_b.dial(a_full.clone()).await.unwrap();
+        for _ in 0..50 {
+            if net_b.connection_count(net_a.peer_id()).await > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(net_b.connection_count(net_a.peer_id()).await, 1);
+        for _ in 0..20 {
+            net_b.dial(a_full.clone()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(net_b.connection_count(net_a.peer_id()).await, 1);
+        assert_eq!(net_a.connection_count(net_b.peer_id()).await, 1);
+    }
+
+    /// The per-peer cap holds even against a peer that dials without asking
+    /// whether it is connected (an older worker, or a raw swarm dial).
+    #[tokio::test]
+    async fn a_peer_cannot_open_more_than_the_per_peer_cap() {
+        let net_a = Libp2pNetwork::spawn(
+            NetworkConfig::for_dir(tempdir("cap-a")).with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()]),
+        )
+        .await
+        .unwrap();
+        let a_addr = wait_for_listen(&net_a).await;
+        let net_b = Libp2pNetwork::spawn(
+            NetworkConfig::for_dir(tempdir("cap-b")).with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()]),
+        )
+        .await
+        .unwrap();
+        // A bare address carries no peer id, so each of these really dials.
+        for _ in 0..(MAX_CONNECTIONS_PER_PEER * 3) {
+            let _ = net_b.dial(a_addr.clone()).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let n = net_a.connection_count(net_b.peer_id()).await;
+        assert!(n >= 1 && n <= MAX_CONNECTIONS_PER_PEER as usize, "A holds {n} connections to B");
+        let n = net_b.connection_count(net_a.peer_id()).await;
+        assert!(n >= 1 && n <= MAX_CONNECTIONS_PER_PEER as usize, "B holds {n} connections to A");
     }
 
     async fn wait_for_listen(net: &Libp2pNetwork) -> Multiaddr {

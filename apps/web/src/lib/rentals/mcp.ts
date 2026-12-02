@@ -55,7 +55,7 @@ export const RENTAL_TOOLS = [
   },
   {
     name: "start_browser",
-    description: `Start a remote browser (TronBrowser headless, Chromium) on a c0mpute node, paid from this account's c0mpute balance: ${BROWSER_PRICE}, nothing if it never starts. minutes (5-${BROWSER_MAX_MINUTES}, default 30) is the spend cap. Tell the person the price and pass confirm_charge: true. Poll rental_status until "running": it returns a live-view link the person can open on any device (browser.link to drive, browser.view_link to share watch-only). Then drive it with browser_navigate, browser_screenshot, browser_click, browser_type, browser_text; stop_rental ends it.`,
+    description: `Start a remote TronBrowser (the tronbrowser.dev build, Chromium engine) on a c0mpute node, paid from this account's c0mpute balance: ${BROWSER_PRICE}, nothing if it never starts. minutes (5-${BROWSER_MAX_MINUTES}, default 30) is the spend cap. Tell the person the price and pass confirm_charge: true. Poll rental_status until "running": it returns a live-view link the person can open on any device (browser.link to drive, browser.view_link to share watch-only). Then drive it with browser_navigate, browser_screenshot, browser_click, browser_type, browser_text; stop_rental ends it.`,
     inputSchema: {
       type: "object",
       properties: {

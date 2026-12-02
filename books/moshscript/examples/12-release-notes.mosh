@@ -1,0 +1,5 @@
+// Turn commit subjects into release notes. The log is read here; the writing happens on the network.
+const { readFileSync } = await import("node:fs")
+const log = readFileSync("data/commits.txt", "utf8")
+const notes = await ai(`Write release notes for these commits as three to five bullets for users, plain language, no commit hashes:\n${log}`)
+console.log(notes)

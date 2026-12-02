@@ -1,0 +1,4 @@
+// Command output in, a short reading of it out.
+const df = $(df -h / /work /tmp)
+const note = await ai(`Here is df -h output from a container:\n${df}\nIn two short sentences: which filesystem has the most room, and is any of them close to full?`)
+console.log(note)

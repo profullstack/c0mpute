@@ -1,0 +1,7 @@
+// A request the network refuses throws, so catch it where you can do something about it.
+try {
+  $.run("echo hi", { maxUsd: 0.0005 })
+} catch (e) {
+  console.log("refused:", e.message)
+}
+console.log("the script carries on")

@@ -1,0 +1,4 @@
+// run: moshscript {file}
+// run(file) runs another .mosh file as its own process, start to finish, then returns { ok, code }.
+const r = run("02-hello-local.mosh", "--local")
+say(`the included script exited ${r.code}`)

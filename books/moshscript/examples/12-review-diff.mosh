@@ -1,0 +1,7 @@
+// run: moshscript {file} data/fix.diff
+// Read a diff here, ask ai() for a review, and print it. Pass a file, or it reads `git diff`.
+const { readFileSync } = await import("node:fs")
+const { execFileSync } = await import("node:child_process")
+const diff = argv[0] ? readFileSync(argv[0], "utf8") : execFileSync("git", ["diff"]).toString()
+if (!diff.trim()) { console.log("nothing to review"); process.exit(0) }
+console.log(await ai(`Review this diff. List at most three concrete problems, one line each, most serious first. If it is fine, say so in one line.\n\n${diff}`))

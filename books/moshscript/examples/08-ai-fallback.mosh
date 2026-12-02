@@ -1,0 +1,15 @@
+// c0mpute first, then a local engine: the order this book recommends for every script.
+async function think(prompt, { engines = ["c0mpute", "claude", "codex"] } = {}) {
+  for (const engine of engines) {
+    try {
+      return { engine, text: await ai(prompt, { engine }) }
+    } catch (e) {
+      console.log(`  ${engine} failed: ${String(e.message).slice(0, 80)}`)
+    }
+  }
+  throw new Error("no engine answered")
+}
+const first = await think("Reply with exactly: ok")
+console.log(first)
+const second = await think("Reply with exactly: ok", { engines: ["nope-engine", "claude"] })
+console.log(second)

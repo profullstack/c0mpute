@@ -857,7 +857,13 @@ async fn finish_and_send_receipt(
     crate::job_control::done(&accept.job_id, &receipt);
     // Reach back to the buyer first: it can fetch the result only over a
     // connection, and it usually cannot dial our random, firewalled port.
-    if receipt.output_hash.is_some() {
+    // Already connected (the usual case: the accept came over a connection):
+    // nothing to dial, and no 1.5 s wait before the receipt.
+    let connected = match accept.buyer_peer_id.parse::<c0mpute_net::PeerId>() {
+        Ok(buyer) => net.is_connected(buyer).await,
+        Err(_) => false,
+    };
+    if receipt.output_hash.is_some() && !connected {
         let addrs =
             crate::reachability::dialable_buyer_addrs(&accept.buyer_addrs, &accept.buyer_peer_id);
         if !addrs.is_empty() {

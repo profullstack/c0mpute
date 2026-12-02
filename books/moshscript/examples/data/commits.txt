@@ -1,0 +1,5 @@
+feat(moshscript): $(cmd) runs on the c0mpute network, ai() on c0mpute
+feat(agents c0mpute): auto-compaction, classified failures, verify-on-stop
+fix(c0agent): a pasted block is one message, not one turn per line
+ci: move workflow inputs out of run scripts (expression injection)
+app.moshcode.sh: its own sitemap.xml and robots Sitemap line

@@ -24,6 +24,7 @@ export const CATEGORIES = [
   "media",
   "data",
   "infrastructure",
+  "security",
   "applications",
   "other",
 ] as const;
@@ -35,6 +36,7 @@ export const CATEGORY_LABELS: Record<Category, string> = {
   media: "media",
   data: "data / web",
   infrastructure: "infrastructure",
+  security: "security",
   applications: "services / applications",
   other: "uncategorized",
 };
@@ -44,6 +46,8 @@ export const CATEGORY_BLURBS: Record<Category, string> = {
   media: "video, audio, rendering, streaming, publishing",
   data: "crawling, storage, hosting",
   infrastructure: "long-running capacity and generic execution",
+  security:
+    "authorized password auditing, reverse engineering, threat intelligence",
   applications:
     "higher-level products built on c0mpute — not protocol dependencies",
   other: "no category declared in module.toml",
