@@ -10,6 +10,10 @@ import {
   bareRunArgs,
   callMoshTool,
   commandOnlyTurn,
+  connectCommand,
+  connectionOf,
+  connectReply,
+  matchNode,
   findSubstitutions,
   isShebangScript,
   moshBlocks,
@@ -22,6 +26,7 @@ import {
   TurnBudget,
   withMoshPrompt,
   type MoshDeps,
+  type ShellDeps,
 } from "./chat";
 import { prepareSource, runMoshscript, type ExecOpts, type ExecOutcome } from "./sandbox";
 
