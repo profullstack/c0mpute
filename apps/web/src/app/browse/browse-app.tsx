@@ -594,10 +594,8 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
         send("Runtime.evaluate", { expression: SELECT_HOOK }).catch(() => {});
       }
       const box = img.current?.parentElement?.getBoundingClientRect();
-      // Frames at CSS-pixel size, JPEG 60: every frame crosses node -> gateway -> here and
-      // the next waits for its ack, so bytes are latency. At devicePixelRatio 2 a frame
-      // was 4x the pixels for a sharpness nobody notices on a remote page.
-      await send("Page.startScreencast", { format: "jpeg", quality: 60, maxWidth: Math.round(box?.width ?? 1280), maxHeight: Math.round(box?.height ?? 800), everyNthFrame: 1 });
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      await send("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: Math.round((box?.width ?? 1280) * dpr), maxHeight: Math.round((box?.height ?? 800) * dpr), everyNthFrame: 1 });
     },
     [send, control],
   );
