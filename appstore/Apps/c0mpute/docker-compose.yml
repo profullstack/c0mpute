@@ -16,7 +16,7 @@ services:
         published: "46337"
         protocol: tcp
     environment:
-      C0MPUTE_REF: casaos
+      C0MPUTE_REF: store-casaos
     x-casaos:
       ports:
         - container: "8080"
