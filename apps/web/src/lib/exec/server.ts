@@ -28,9 +28,13 @@ const charge: Charger = async (subject, body) => {
 /** Our own exec hosts by peer id (not a secret); default: the rental host (vienna). */
 export const DEFAULT_EXEC_HOSTS = DEFAULT_RENT_HOSTS;
 
-let _svc: ExecService | null = null;
+// One service per process, on globalThis: its host registry (who polled
+// lately) and waiters live in memory, and Next loads this module more than once
+// (route bundles vs the chat run manager), so a module-level singleton gave the
+// chat runs an empty registry and every run answered "no exec host is online".
+const G = globalThis as typeof globalThis & { __c0ExecService?: ExecService };
 export const execService = () =>
-  (_svc ??= createExecService({
+  (G.__c0ExecService ??= createExecService({
     store: createExecStore(cloudSql),
     charge,
     balance: async (sub) => {
