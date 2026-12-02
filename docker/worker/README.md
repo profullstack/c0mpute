@@ -110,3 +110,18 @@ for GPU nodes.
 docker build -t c0mpute-worker docker/worker
 docker build --build-arg C0MPUTE_VERSION=0.3.99 -t c0mpute-worker docker/worker
 ```
+
+## Web page screenshots (optional)
+
+The image does not ship Chromium, so it does not serve `crawl.screenshot` by
+default (Chromium adds about 300 MB). Build with it:
+
+```sh
+docker build --build-arg WITH_CHROMIUM=1 -t c0mpute-worker docker/worker
+```
+
+Docker's default seccomp profile stops Chromium's own sandbox from starting,
+so inside a container the worker runs it with `--no-sandbox` and logs that;
+the container is the boundary. Everything else about the job (fresh profile,
+public-addresses-only proxy, time and size caps) is the same as on a host.
+See docs/node-safety.md, "Web page screenshots".

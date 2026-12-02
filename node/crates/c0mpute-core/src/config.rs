@@ -168,7 +168,7 @@ pub struct Config {
     pub seeding: crate::seeding_node::SeedingConfig,
     /// Jobs at once per role, overriding what the node's resource budget
     /// derives (`crate::budget`): `[capacity] diffusion = 2`, `tts = 8`.
-    /// Keys: transcode, tts, stt, workflow, crawl, video, diffusion, music,
+    /// Keys: transcode, tts, stt, workflow, crawl, screenshot, video, diffusion, music,
     /// ocr, gameserver, embed, captcha, render, containers, webhook.
     /// `C0MPUTE_<ROLE>_CONCURRENCY` wins over it; 0 = derive. Inference has
     /// its own (`[inference] concurrency`, `C0MPUTE_INFERENCE_CONCURRENCY`).

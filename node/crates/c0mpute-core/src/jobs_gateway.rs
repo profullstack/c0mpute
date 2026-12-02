@@ -4,7 +4,8 @@
 //! `POST /v1/jobs` runs one auction for the named workload, waits for the
 //! winner's receipt, fetches the result by the receipt's hash from the
 //! winner, checks the bytes against that hash, and answers with the result.
-//! Accepts `workflow.step`, `crawl.fetch`, `ocr.extract` (input by hash),
+//! Accepts `workflow.step`, `crawl.fetch`, `crawl.screenshot` (the image
+//! comes back base64 in `result.output.image_base64`), `ocr.extract` (input by hash),
 //! `embed.text`, `captcha.solve` (images inline), `blender.render-frame` (input pieces by hash; the bridge
 //! fetches and checks the frames and returns them base64-encoded) and
 //! `infernet.inference` (chat completions), and `container.run` (DIP 0033:
@@ -61,6 +62,7 @@ const MAX_PREFER_PEERS: usize = 4;
 enum Workload {
     WorkflowStep,
     CrawlFetch,
+    CrawlScreenshot,
     OcrExtract,
     EmbedText,
     CaptchaSolve,
@@ -73,6 +75,7 @@ impl Workload {
     const ALL: &'static [Workload] = &[
         Workload::WorkflowStep,
         Workload::CrawlFetch,
+        Workload::CrawlScreenshot,
         Workload::OcrExtract,
         Workload::EmbedText,
         Workload::CaptchaSolve,
@@ -88,6 +91,7 @@ impl Workload {
         match self {
             Workload::WorkflowStep => workflow::WORKLOAD,
             Workload::CrawlFetch => crate::crawl::WORKLOAD,
+            Workload::CrawlScreenshot => crate::screenshot::WORKLOAD,
             Workload::OcrExtract => crate::ocr::WORKLOAD,
             Workload::EmbedText => crate::embed::WORKLOAD,
             Workload::CaptchaSolve => crate::captcha::WORKLOAD,
@@ -102,6 +106,7 @@ impl Workload {
         match self {
             Workload::WorkflowStep => Ok(()),
             Workload::CrawlFetch => crate::crawl::parse_spec(spec).map(|_| ()),
+            Workload::CrawlScreenshot => crate::screenshot::parse_spec(spec).map(|_| ()),
             Workload::OcrExtract => crate::ocr::parse_spec(spec).map(|_| ()),
             Workload::EmbedText => crate::embed::parse_spec(spec).map(|_| ()),
             Workload::CaptchaSolve => crate::captcha::parse_spec(spec).map(|_| ()),
@@ -114,6 +119,7 @@ impl Workload {
         match self {
             Workload::WorkflowStep => vec![workflow::ROLE_TAG.to_string()],
             Workload::CrawlFetch => vec![crate::crawl::ROLE_TAG.to_string()],
+            Workload::CrawlScreenshot => crate::screenshot::required_capabilities(),
             Workload::OcrExtract => vec![crate::ocr::ROLE_TAG.to_string()],
             Workload::EmbedText => {
                 let model = crate::embed::parse_spec(spec)
@@ -133,6 +139,7 @@ impl Workload {
     fn max_result_bytes(self) -> usize {
         match self {
             Workload::WorkflowStep | Workload::CrawlFetch => workflow::MAX_RESULT_BYTES,
+            Workload::CrawlScreenshot => crate::screenshot::MAX_RESULT_BYTES,
             Workload::OcrExtract => crate::ocr::MAX_RESULT_BYTES,
             Workload::EmbedText => crate::embed::MAX_RESULT_BYTES,
             Workload::CaptchaSolve => crate::captcha::MAX_RESULT_BYTES,
@@ -147,6 +154,8 @@ impl Workload {
                 value.get("v").and_then(Value::as_u64) == Some(1)
                     && value.get("ok").is_some_and(Value::is_boolean)
             }
+            Workload::CrawlScreenshot => crate::screenshot::parse_spec(spec)
+                .is_ok_and(|parsed| crate::screenshot::valid_result(&parsed, value)),
             Workload::OcrExtract => crate::ocr::valid_result(value),
             Workload::EmbedText => crate::embed::parse_spec(spec).is_ok_and(|(s, model)| {
                 crate::embed::validate_result(value, s.texts.len(), model).is_ok()

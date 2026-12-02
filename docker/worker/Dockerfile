@@ -13,6 +13,10 @@
 FROM debian:bookworm-slim
 
 ARG C0MPUTE_VERSION=latest
+# 1 = add Debian's chromium so the node serves crawl.screenshot (~300 MB more;
+# off by default). In a container Chromium runs with --no-sandbox: the
+# container is the boundary (docs/node-safety.md, "Web page screenshots").
+ARG WITH_CHROMIUM=0
 
 # ffmpeg: transcode role. python3-venv: tts/stt roles build their venvs at
 # first start. git, unzip, xz and zstd: the coinpay and infernet installers. tini: PID 1.
@@ -20,6 +24,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl git unzip xz-utils zstd procps tini \
       python3 python3-venv ffmpeg \
+ && if [ "${WITH_CHROMIUM}" = "1" ]; then \
+      apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-color-emoji; \
+    fi \
  && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1000 c0mpute \

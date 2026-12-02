@@ -37,6 +37,11 @@ const MAX_CONCURRENT_VIDEO_JOBS: usize = 2;
 const MAX_CONCURRENT_OCR_JOBS: usize = 4;
 const MAX_CONCURRENT_EMBED_JOBS: usize = 8;
 const MAX_CONCURRENT_CAPTCHA_JOBS: usize = 16;
+/// Screenshots in flight (each holds a worker's browser for a few seconds and
+/// an image of up to 8 MiB here).
+const MAX_CONCURRENT_SCREENSHOT_JOBS: usize = 16;
+/// A screenshot is done in under a minute; a winner silent for two is benched.
+const SCREENSHOT_RECEIPT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Clone)]
 struct GatewayState {
@@ -62,6 +67,8 @@ struct GatewayState {
     embed_slots: Arc<Semaphore>,
     /// Captcha jobs in flight (each a few KiB and a second or two of CPU).
     captcha_slots: Arc<Semaphore>,
+    /// Screenshot jobs in flight.
+    screenshot_slots: Arc<Semaphore>,
     /// Warm, pinned sessions this node is holding (see `speech_session`).
     sessions: crate::speech_session::SessionStore,
     /// Workers that won and did not deliver, benched for a while.
@@ -360,6 +367,7 @@ pub fn router_with(
         ocr_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_OCR_JOBS)),
         embed_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_EMBED_JOBS)),
         captcha_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CAPTCHA_JOBS)),
+        screenshot_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SCREENSHOT_JOBS)),
         sessions: crate::speech_session::SessionStore::new(),
         progress: crate::job_progress::ProgressBoard::default(),
         results,
@@ -391,6 +399,7 @@ pub fn router_with(
         )
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/captcha", post(captcha_solve))
+        .route("/v1/screenshot", post(screenshot))
         // Warm, pinned sessions: open once per call, then say a sentence at a
         // time with no auction and no model reload in the way.
         .route("/v1/sessions", post(open_session).get(list_sessions))
@@ -807,6 +816,8 @@ fn receipt_timeout_for(workload: &str, spec: &serde_json::Value) -> Duration {
         IMAGE_RECEIPT_TIMEOUT
     } else if workload == crate::music::WORKLOAD_TXT2MUSIC {
         music_timeout(spec)
+    } else if workload == crate::screenshot::WORKLOAD {
+        SCREENSHOT_RECEIPT_TIMEOUT
     } else {
         Duration::from_secs(15 * 60)
     }
@@ -2191,6 +2202,120 @@ async fn captcha_solve(
             captcha::unsupported_kind_message(other),
         )),
     }
+}
+
+/// `POST /v1/screenshot`: a screenshot of one public page, taken by a
+/// worker's headless Chromium (`crawl.screenshot`).
+///
+/// Body: `{url, width?, height?, full_page?, format?: png|jpeg|webp,
+/// quality?, wait_ms?, timeout_ms?, user_agent?, ignore_robots?}`.
+/// Answers JSON `{v, ok: true, url, final_url, status, title, format, mime,
+/// width, height, full_page, size, sha256, image_base64, load_event, timing,
+/// bytes_transferred, browser, duration_ms, job_id, worker_peer_id}`; with
+/// `Accept: image/*` (or `"response": "image"`) the image bytes themselves,
+/// with the page facts in `x-c0mpute-*` headers. A page the worker could not
+/// shoot (robots.txt, refused address, navigation error) is a 422 with
+/// `{ok: false, error}`.
+async fn screenshot(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Json(mut req): Json<serde_json::Value>,
+) -> ApiResult<Response> {
+    use crate::screenshot as shot;
+    authenticate(&state, &headers)?;
+    let want_image = req.get("response").and_then(|v| v.as_str()) == Some("image")
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.starts_with("image/"));
+    let Some(obj) = req.as_object_mut() else {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "body must be a JSON object".into()));
+    };
+    obj.remove("response");
+    obj.insert("v".into(), serde_json::json!(1));
+    if let Some(f) = obj.get("format").and_then(|f| f.as_str()) {
+        let parsed = shot::Format::parse(f).ok_or_else(|| {
+            ApiError(StatusCode::BAD_REQUEST, "format must be png, jpeg or webp".into())
+        })?;
+        obj.insert("format".into(), serde_json::json!(parsed.name()));
+    }
+    let parsed = shot::parse_spec(&req).map_err(|m| ApiError(StatusCode::BAD_REQUEST, m))?;
+    let _slot = state.screenshot_slots.clone().acquire_owned().await.map_err(|_| {
+        ApiError(StatusCode::SERVICE_UNAVAILABLE, "screenshot queue is unavailable".into())
+    })?;
+    // The URL is sealed to the winner (DIP-0032); only sizes and the format
+    // ride the gossip offer.
+    let check = parsed.clone();
+    let (outcome, bytes) = run_checked_job(
+        &state,
+        shot::WORKLOAD,
+        req,
+        shot::required_capabilities(),
+        shot::MAX_RESULT_BYTES,
+        &move |bytes| {
+            serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| shot::valid_result(&check, &v))
+        },
+    )
+    .await?;
+    let result: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "worker returned invalid JSON".into()))?;
+    let job_id = outcome.job_id.clone();
+    let worker = outcome.accepted_bid.bidder_peer_id.clone();
+    if result["ok"] != serde_json::json!(true) {
+        let body = serde_json::json!({
+            "v": 1,
+            "ok": false,
+            "error": result["error"],
+            "duration_ms": result["duration_ms"],
+            "job_id": job_id,
+            "worker_peer_id": worker,
+        });
+        let mut response = (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response();
+        set_job_headers(response.headers_mut(), &job_id, &worker);
+        return Ok(response);
+    }
+    let out = &result["output"];
+    if want_image {
+        let image = shot::result_image(&parsed, &result).map_err(|e| {
+            ApiError(StatusCode::BAD_GATEWAY, format!("worker image failed checks: {e:#}"))
+        })?;
+        let mut response = (StatusCode::OK, image).into_response();
+        let h = response.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(parsed.format.mime()));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        let facts = [
+            ("x-c0mpute-final-url", out["final_url"].as_str().unwrap_or("").to_string()),
+            ("x-c0mpute-status", out["status"].as_u64().map(|s| s.to_string()).unwrap_or_default()),
+            ("x-c0mpute-sha256", out["sha256"].as_str().unwrap_or("").to_string()),
+            // Header-safe: ASCII printable only, cut at 200.
+            (
+                "x-c0mpute-title",
+                out["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| *c == ' ' || c.is_ascii_graphic())
+                    .take(200)
+                    .collect(),
+            ),
+        ];
+        for (name, value) in facts {
+            if let Ok(v) = HeaderValue::from_str(&value) {
+                h.insert(name, v);
+            }
+        }
+        set_job_headers(response.headers_mut(), &job_id, &worker);
+        return Ok(response);
+    }
+    let mut body = out.clone();
+    body["v"] = serde_json::json!(1);
+    body["ok"] = serde_json::json!(true);
+    body["duration_ms"] = result["duration_ms"].clone();
+    body["job_id"] = serde_json::json!(job_id);
+    body["worker_peer_id"] = serde_json::json!(worker);
+    let mut response = Json(body).into_response();
+    set_job_headers(response.headers_mut(), &job_id, &worker);
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]

@@ -110,7 +110,7 @@ async fn run(spec: &Value, allow: fn(IpAddr) -> bool) -> std::result::Result<Val
 
 /// Fetch and apply the site's robots.txt. A missing or unreadable file
 /// allows everything, as the robots convention says.
-async fn robots_allows(url: &reqwest::Url, allow: fn(IpAddr) -> bool) -> bool {
+pub(crate) async fn robots_allows(url: &reqwest::Url, allow: fn(IpAddr) -> bool) -> bool {
     let Ok(robots_url) = url.join("/robots.txt") else {
         return true;
     };

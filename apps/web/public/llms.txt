@@ -35,7 +35,7 @@
 - [c0mpute hosting](https://c0mpute.com/solutions/hosting): publish a folder as a website held by network nodes (`c0mpute hosting publish ./public --name my-site`), custom domains, private sealed sites, publish from chat with `/push hosting <name>`.
 - [c0mpute chat API](https://c0mpute.com/solutions/chat-api): OpenAI-compatible `POST https://c0mpute.com/v1/chat/completions` with a `c0k_` key; streaming, tool calling, JSON output; works with the OpenAI SDKs.
 - [Infernet chat](https://c0mpute.com/solutions/infernet-chat): chat with open models in the browser (c0mpute.com/chat) or the terminal (`c0mpute chat "prompt"`).
-- [c0mpute jobs](https://c0mpute.com/solutions/jobs): batch work as sealed-bid auctions under your price cap: transcoding, distributed scraping (`crawl.fetch`), workflow steps.
+- [c0mpute jobs](https://c0mpute.com/solutions/jobs): batch work as sealed-bid auctions under your price cap: transcoding, distributed scraping (`crawl.fetch`), page screenshots from a worker's headless Chromium (`crawl.screenshot`; tool `crawl.screenshot` on POST https://c0mpute.com/v1/tools/execute, docs https://c0mpute.com/docs#screenshot), workflow steps.
 - [c0mpute music](https://c0mpute.com/solutions/music): songs (`/music <style>`, with a `lyrics:` line for vocals) and albums (`/album <idea>`) rendered with ACE-Step 1.5.
 - [c0mpute speech](https://c0mpute.com/solutions/speech): text to speech and speech to text through a local bridge (`c0mpute speech serve`: `/v1/tts`, `/v1/stt`, `/v1/voices`).
 - [c0mpute images](https://c0mpute.com/solutions/images): pictures from a prompt on CPU workers (`/image <prompt>`, about two minutes).

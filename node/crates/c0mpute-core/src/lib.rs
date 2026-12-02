@@ -64,6 +64,7 @@ pub mod podcast;
 pub mod pricing;
 pub mod reachability;
 pub mod render;
+pub mod screenshot;
 pub mod gpu;
 pub mod inference;
 pub mod inference_auto;

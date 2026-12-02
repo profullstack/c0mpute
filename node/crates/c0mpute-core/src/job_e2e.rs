@@ -534,6 +534,7 @@ fn public_keys(workload: &str) -> &'static [&'static str] {
         "embed.text" => &["v", "model"],
         "ocr.extract" => &["v", "format", "lang"],
         "crawl.fetch" => &["v", "timeout_ms"],
+        "crawl.screenshot" => &["v", "width", "height", "full_page", "format", "timeout_ms"],
         "blender.render-frame" => &[
             "v",
             "frame_start",
@@ -1465,6 +1466,10 @@ mod tests {
             (
                 "crawl.fetch",
                 json!({"v": 1, "url": "https://SECRET-1.example/", "headers": {"cookie": "SECRET-1"}}),
+            ),
+            (
+                "crawl.screenshot",
+                json!({"v": 1, "url": "https://SECRET-1.example/", "user_agent": "SECRET-1", "width": 1440, "format": "png"}),
             ),
             (
                 "blender.render-frame",

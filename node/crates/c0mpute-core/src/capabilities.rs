@@ -101,7 +101,14 @@ pub fn role_tags(config: &Config) -> Vec<String> {
             Role::Gateway => tags.push("c0mpute:role:gateway".to_string()),
             Role::Verifier => tags.push("c0mpute:role:verifier".to_string()),
             Role::WorkflowStep => tags.push(crate::workflow::ROLE_TAG.to_string()),
-            Role::Crawl => tags.push(crate::crawl::ROLE_TAG.to_string()),
+            Role::Crawl => {
+                tags.push(crate::crawl::ROLE_TAG.to_string());
+                // Screenshots only where a headless Chromium launched with
+                // its sandbox (probed once at start; nothing until then).
+                if crate::screenshot::probed().is_some_and(|rt| rt.ready()) {
+                    tags.push(crate::screenshot::ROLE_TAG.to_string());
+                }
+            }
             Role::Hosting => tags.push(crate::hosting::ROLE_TAG.to_string()),
             Role::Apps => tags.push(crate::apps::ROLE_TAG.to_string()),
             Role::Containers => {

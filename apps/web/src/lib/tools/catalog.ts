@@ -10,7 +10,7 @@
 
 import { oauthEnabled, PROVIDERS, type ProviderId } from "./providers";
 
-export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh";
+export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh" | "crawl";
 export type JsonSchema = Record<string, unknown>;
 
 export type ToolSpec = {
@@ -29,7 +29,8 @@ export type ToolSpec = {
 
 export const CONNECTION_PRICE_USD = 0.001;
 /** Instant tools: our measured cost per call plus 20%. */
-export const INSTANT_COST_USD = { lookup: 0.001, read: 0.002, captcha: 0.003 } as const;
+/** screenshot: a worker's headless Chromium for a few seconds (crawl.screenshot on the c0mpute network). */
+export const INSTANT_COST_USD = { lookup: 0.001, read: 0.002, captcha: 0.003, screenshot: 0.004 } as const;
 const plus20 = (x: number) => Math.round(x * 1.2 * 1e6) / 1e6;
 export const FREE_CALLS_PER_DAY = 25;
 
@@ -139,6 +140,17 @@ export const TOOLS: ToolSpec[] = [
     tags: ["compute", "exec"],
     mutating: false,
   },
+  instant("crawl", "screenshot", "Screenshot a public web page with a c0mpute worker's headless Chromium (public addresses only, robots.txt honoured). Returns final_url, HTTP status, title, timing and the image as base64 (PNG, JPEG or WebP).", obj({
+    url: str("Public http(s) URL."),
+    width: int("Viewport width in CSS px (default 1440).", 320, 3840),
+    height: int("Viewport height in CSS px (default 900).", 240, 4320),
+    full_page: { type: "boolean", description: "Capture the whole page (up to 16384 px tall)." },
+    format: str("png (default), jpeg or webp.", { enum: ["png", "jpeg", "webp"] }),
+    quality: int("JPEG/WebP quality (default 80).", 1, 100),
+    wait_ms: int("Extra settle time after load, ms (default 500).", 0, 10000),
+    user_agent: str("User-Agent to send instead of the browser's own."),
+    include_image: { type: "boolean", description: "Return image_base64 (default true; false = page facts only)." },
+  }, ["url"]), INSTANT_COST_USD.screenshot, ["web", "screenshot"]),
   instant("captcha", "solve", "Read an image captcha (text, with an optional charset) or answer a math captcha question on the c0mpute network. Token captchas (reCAPTCHA, hCaptcha, Turnstile) are not solved.", obj({ image_url: str("Public URL of the captcha image."), image_base64: str("Or: the image as base64."), question: str("Or: a math question such as `What is 3 + 4?`."), charset: str("digits, letters, alnum (optional).") }), INSTANT_COST_USD.captcha, ["captcha"]),
 ];
 
@@ -151,6 +163,7 @@ type Env = (name: string) => string;
 export function toolEnabled(t: ToolSpec, env: Env): boolean {
   if (t.provider === "google") return oauthEnabled(PROVIDERS.google, env);
   if (t.provider === "captcha") return !!env("C0MPUTE_CAPTCHA_URL");
+  if (t.provider === "crawl") return !!(env("C0MPUTE_SCREENSHOT_URL") || env("C0MPUTE_CAPTCHA_URL"));
   return true;
 }
 

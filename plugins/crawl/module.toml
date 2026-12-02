@@ -1,9 +1,26 @@
 # c0mpute plugin manifest. See dips/0006-module-model.md.
 #
-# Built into the c0mpute binary as the in-process `crawl.fetch` workload
-# (static HTTP fetch, robots-aware). CLI: `c0mpute crawl fetch <url>`.
-# JS-rendered pages (a Playwright/Chromium `crawl.render` workload) are not
-# implemented yet and are deliberately not declared here.
+# Built into the c0mpute binary as two in-process workloads:
+#
+# - `crawl.fetch`: static HTTP fetch, robots-aware (node/crates/c0mpute-core/
+#   src/crawl.rs). CLI: `c0mpute crawl fetch <url>`.
+# - `crawl.screenshot`: a PNG, JPEG or WebP screenshot of one public page
+#   from the worker's own headless Chromium (src/screenshot.rs). The node
+#   installs nothing: it advertises c0mpute:crawl:screenshot only where a
+#   Chromium (chromium, chromium-browser, google-chrome, chrome-headless-shell
+#   on PATH, C0MPUTE_CHROMIUM, or a Playwright download) launched headless
+#   with its sandbox, probed once at start. Every job gets a fresh profile and
+#   a cleared environment, and all browser traffic goes through a per-job
+#   loopback proxy that connects only to public addresses (re-checked on every
+#   redirect and subresource), ports 80/443/1024+. Downloads denied, dialogs
+#   dismissed, 60 s / 64 MiB / 8 MiB-image caps. robots.txt Disallow honoured
+#   for the page's path unless the buyer owns the site (`ignore_robots`).
+#   CLI: `c0mpute crawl screenshot <url> -o out.png`; gateway:
+#   `POST /v1/screenshot` on `c0mpute speech serve`; c0mpute.com tool
+#   `crawl.screenshot` (POST /v1/tools/execute, MCP `crawl_screenshot`).
+#
+# Interacting with pages (clicks, forms, a `crawl.render` DOM dump) is not
+# implemented.
 
 [module]
 id          = "crawl"
@@ -13,19 +30,20 @@ kind        = "workload"
 category    = "data"
 status      = "available"
 builtin     = true
-description = "Decentralized web fetching pool. Static page fetches, robots-aware."
+description = "Decentralized web fetching pool. Static page fetches and headless-Chromium screenshots of public pages, robots-aware."
 author      = "Profullstack"
 license     = "MIT"
-keywords    = ["crawl", "scrape", "fetch", "crawlproof"]
+keywords    = ["crawl", "scrape", "fetch", "screenshot", "chromium", "crawlproof"]
 
 [module.requirements]
 c0mpute      = ">=0.1.0"
 os           = ["linux", "darwin"]
 arch         = ["x86_64", "aarch64"]
-capabilities = ["network:egress"]
+capabilities = ["network:egress", "bin:chromium?"]
 
 [module.workloads]
-"crawl.fetch" = { command = "fetch", validation = "result_schema" }
+"crawl.fetch"      = { command = "fetch", validation = "result_schema" }
+"crawl.screenshot" = { command = "screenshot", validation = "result_schema_and_image_header" }
 
 [module.dispatch]
 mode = "in-process"
@@ -37,3 +55,7 @@ cli = "c0mpute crawl"
 respect_robots = true
 user_agent     = "c0mpute-crawl/0.0 (+https://c0mpute.com/plugins/crawl)"
 concurrency    = 8
+screenshot_width       = 1440
+screenshot_height      = 900
+screenshot_timeout_ms  = 30000
+screenshot_max_image_mib = 8
