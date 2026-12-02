@@ -32,9 +32,15 @@ export async function pkce() {
   return { verifier, challenge };
 }
 
-export function authorizeUrl({ clientId, redirectUri, challenge, state, scope = SCOPE }) {
+/**
+ * The authorization request. via "coinpay" starts at CoinPay sign-in (c0mpute is
+ * a CoinPay OAuth client) and comes back to the same consent page, so the
+ * extension still ends with a c0mpute key bound to the CoinPay account's `sub`.
+ */
+export function authorizeUrl({ clientId, redirectUri, challenge, state, scope = SCOPE, via = "c0mpute" }) {
   const q = new URLSearchParams({ response_type: "code", client_id: clientId, redirect_uri: redirectUri, code_challenge: challenge, code_challenge_method: "S256", state, scope });
-  return `${SITE}/oauth/authorize?${q}`;
+  const path = `/oauth/authorize?${q}`;
+  return via === "coinpay" ? `${SITE}/api/auth/coinpay/login?next=${encodeURIComponent(path)}` : `${SITE}${path}`;
 }
 
 /** The code from the redirect the authorization server sent back, after checking state. */
@@ -124,14 +130,14 @@ async function oauthClient(redirectUri) {
   return j.client_id;
 }
 
-export async function signInOAuth() {
+export async function signInOAuth(via = "c0mpute") {
   const identity = globalThis.chrome?.identity;
   if (!identity?.launchWebAuthFlow) throw new Error("this browser has no chrome.identity: use the CLI code sign-in");
   const redirectUri = identity.getRedirectURL("oauth");
   const clientId = await oauthClient(redirectUri);
   const { verifier, challenge } = await pkce();
   const state = randomString(16);
-  const back = await identity.launchWebAuthFlow({ url: authorizeUrl({ clientId, redirectUri, challenge, state }), interactive: true });
+  const back = await identity.launchWebAuthFlow({ url: authorizeUrl({ clientId, redirectUri, challenge, state, via }), interactive: true });
   const code = codeFromRedirect(back, state);
   const r = await fetch(`${SITE}/api/oauth/token`, {
     method: "POST",

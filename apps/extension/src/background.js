@@ -2,6 +2,9 @@
 // so it asks the service worker, which keeps going and stores the key.
 import { pollDeviceLogin, signInOAuth, startDeviceLogin } from "./c0mpute.js";
 
+// The app lives in the side panel: the toolbar button opens it.
+chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+
 let device = null; // the code sign-in in progress: {user_code, verification_uri_complete, expires_at, error?}
 
 async function runDevice() {
@@ -23,7 +26,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   (async () => {
     try {
       if (msg?.type === "signin-oauth") {
-        await signInOAuth();
+        await signInOAuth(msg.via === "coinpay" ? "coinpay" : "c0mpute");
         chrome.runtime.sendMessage({ type: "signed-in" }).catch(() => {});
         return reply({ ok: true });
       }

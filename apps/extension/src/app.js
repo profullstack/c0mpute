@@ -31,11 +31,13 @@ function showDevice(d) {
     : `<p>Approve this code at c0mpute.com (a tab opened):</p><p class="code">${esc(d.user_code)}</p><p><a class="btn" target="_blank" href="${esc(d.verification_uri_complete)}">open the approval page</a></p><p class="dim">This popup can close; sign-in finishes in the background.</p>`;
 }
 
-$("oauth").onclick = async () => {
+const oauth = (via) => async () => {
   status("signing in…");
-  const r = await chrome.runtime.sendMessage({ type: "signin-oauth" });
+  const r = await chrome.runtime.sendMessage({ type: "signin-oauth", via });
   if (!r?.ok) status(r?.error || "sign-in failed", true);
 };
+$("oauth").onclick = oauth("c0mpute");
+$("coinpay").onclick = oauth("coinpay");
 $("device").onclick = async () => {
   status("");
   const r = await chrome.runtime.sendMessage({ type: "signin-device" });
@@ -169,3 +171,10 @@ async function render() {
 }
 
 render();
+
+// Live: the fleet and sessions refresh every 30 s while the panel is on screen.
+setInterval(async () => {
+  if (document.visibilityState !== "visible" || !(await getAuth())) return;
+  if ((await getMode()) === "operator") loadOperator();
+  else if (!$("answer").textContent.startsWith("thinking")) loadUser();
+}, 30_000);
