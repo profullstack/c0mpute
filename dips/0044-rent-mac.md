@@ -87,7 +87,10 @@ passes `{username, password}`. The same change lets the app take the 16-characte
 
 ### Preparing a Mac host
 
-1. Apple silicon Mac, current macOS, the c0mpute node, `brew install lume` (or the release pkg).
+1. Apple silicon Mac, current macOS, the c0mpute node, then `c0mpute rent host enable mac` (step 4 below): it
+   installs Lume when it is missing (the `lume` plugin, `c0mpute install lume`, which runs Lume's installer with
+   `--no-background-service`: the node drives the CLI, and `lume serve` would take port 7777) and pins its path in
+   `[rent.mac] binary`, since `~/.local/bin` is usually not on a worker's PATH. A Homebrew `lume` is used as is.
 2. `lume create c0mpute-mac-base --os macos --ipsw latest`, then in the VM: an admin account `admin` with
    passwordless sudo (`/etc/sudoers.d/admin`), Remote Login on with the host's key
    (`ssh-keygen -t ed25519 -N '' -f "<data dir>/rent/mac_ed25519"`, the `.pub` in `~admin/.ssh/authorized_keys`),
