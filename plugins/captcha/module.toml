@@ -22,7 +22,7 @@
 [module]
 id          = "captcha"
 name        = "Captcha — image, slider, audio and math solving"
-version     = "0.3.151"
+version     = "0.3.152"
 kind        = "workload"
 category    = "ai"
 status      = "available"
