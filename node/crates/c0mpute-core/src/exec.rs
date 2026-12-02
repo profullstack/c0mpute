@@ -14,6 +14,13 @@
 //! pids/CPU/memory limits, no mounts, no published ports. stdin is piped in,
 //! stdout and stderr are read separately up to a cap, and the deadline kills
 //! and removes the container.
+//!
+//! Workspaces (app dev containers, `app.exec`): a job may name a `workspace`.
+//! It then gets one docker NAMED volume, `c0ws-<workspace>`, mounted at
+//! `/workspace` (its working directory and HOME) in place of the tmpfs
+//! `/work`, so files persist between commands. Never a host path. The volume
+//! is measured before each run and a job is refused while it is over
+//! `[exec] max_workspace_mb`; `workspace_reset` deletes it first.
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -40,6 +47,14 @@ pub const STDOUT_CAP: usize = 1024 * 1024;
 pub const STDERR_CAP: usize = 256 * 1024;
 /// Exit code reported for a job the deadline killed.
 pub const TIMEOUT_EXIT: i64 = 137;
+/// Docker volume name prefix for workspaces (`c0ws-<workspace>`).
+pub const WORKSPACE_PREFIX: &str = "c0ws-";
+/// Label on every workspace volume.
+pub const WORKSPACE_LABEL: &str = "c0mpute.exec.workspace";
+/// Where a workspace is mounted in the container.
+pub const WORKSPACE_DIR: &str = "/workspace";
+/// Default most a workspace may hold before jobs on it are refused.
+pub const DEFAULT_MAX_WORKSPACE_MB: u64 = 2048;
 
 /// Prices (USD), as published at `GET /api/v1/exec/price`.
 pub const PRICE_PER_EXEC_USD: f64 = 0.001;
@@ -49,7 +64,7 @@ pub const MAX_MAX_USD: f64 = 5.0;
 
 /// The images an exec job may name, digest-pinned multi-arch indexes (both
 /// sides know this list; DIP 0040).
-pub const IMAGES: [(&str, &str); 4] = [
+pub const IMAGES: [(&str, &str); 5] = [
     (
         "alpine",
         "alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc",
@@ -65,6 +80,12 @@ pub const IMAGES: [(&str, &str); 4] = [
     (
         "debian",
         "debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    ),
+    // Alpine with git: c0mpute.com clones an app's repo into its dev
+    // workspace with it (`app.exec`, network + workspace).
+    (
+        "git",
+        "alpine/git:v2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26",
     ),
 ];
 
@@ -92,6 +113,8 @@ pub struct ExecConfig {
     pub site: Option<String>,
     /// Jobs running here at once.
     pub max_jobs: u32,
+    /// Most a workspace volume may hold (MiB) before jobs on it are refused.
+    pub max_workspace_mb: u64,
 }
 
 impl Default for ExecConfig {
@@ -99,6 +122,7 @@ impl Default for ExecConfig {
         Self {
             site: None,
             max_jobs: 2,
+            max_workspace_mb: DEFAULT_MAX_WORKSPACE_MB,
         }
     }
 }
@@ -128,6 +152,12 @@ pub struct Job {
     pub memory_mb: Option<u64>,
     #[serde(default)]
     pub network: bool,
+    /// A persistent workspace (docker volume `c0ws-<name>` at /workspace).
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Delete the workspace before this run (start it empty).
+    #[serde(default)]
+    pub workspace_reset: bool,
 }
 
 /// One result as the host reports it (`results[]` in the poll state).
@@ -146,6 +176,9 @@ pub struct ExecResult {
     pub timed_out: bool,
     pub oom_killed: bool,
     pub error: Option<String>,
+    /// Workspace usage (KiB) measured before the run (workspace jobs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_kb: Option<u64>,
 }
 
 impl ExecResult {
@@ -167,6 +200,21 @@ pub fn valid_id(id: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     })
+}
+
+/// A workspace name: `^[a-z0-9][a-z0-9-]{2,62}$`.
+pub fn valid_workspace(w: &str) -> bool {
+    let b = w.as_bytes();
+    (3..=63).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// The docker volume of a workspace.
+pub fn workspace_volume(w: &str) -> String {
+    format!("{WORKSPACE_PREFIX}{w}")
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`, at most 256 bytes.
@@ -215,6 +263,13 @@ pub fn validate(job: &Job) -> Result<&'static str, String> {
             return Err(format!("environment variable {k} contains a NUL byte"));
         }
     }
+    if let Some(w) = &job.workspace {
+        if !valid_workspace(w) {
+            return Err("bad workspace name".into());
+        }
+    } else if job.workspace_reset {
+        return Err("workspace_reset needs a workspace".into());
+    }
     if !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&job.timeout_secs) {
         return Err(format!(
             "timeout must be {MIN_TIMEOUT_SECS}-{MAX_TIMEOUT_SECS} s"
@@ -227,7 +282,7 @@ pub fn validate(job: &Job) -> Result<&'static str, String> {
         .find(|full| *full == job.image)
         .ok_or_else(|| {
             format!(
-                "image {:?} is not offered (alpine, python, node, debian)",
+                "image {:?} is not offered (alpine, python, node, debian, git)",
                 job.image
             )
         })
@@ -252,15 +307,28 @@ pub fn create_argv(job: &Job, network_name: Option<&str>) -> Vec<String> {
     } else {
         "none"
     };
+    // A workspace job gets its named volume (validated name, never a host
+    // path) where the others get a tmpfs.
+    let (work_flag, work_val, dir) = match job.workspace.as_deref().filter(|w| valid_workspace(w)) {
+        Some(w) => (
+            "--mount",
+            format!(
+                "type=volume,src={},dst={WORKSPACE_DIR}",
+                workspace_volume(w)
+            ),
+            WORKSPACE_DIR,
+        ),
+        None => ("--tmpfs", "/work:rw,size=256m,exec".into(), "/work"),
+    };
     for (flag, v) in [
         ("--network", net.to_string()),
         ("--cap-drop", "ALL".into()),
         ("--security-opt", "no-new-privileges".into()),
         ("--read-only", String::new()),
         ("--tmpfs", "/tmp:rw,size=64m".into()),
-        ("--tmpfs", "/work:rw,size=256m,exec".into()),
-        ("-w", "/work".into()),
-        ("-e", "HOME=/work".into()),
+        (work_flag, work_val),
+        ("-w", dir.into()),
+        ("-e", format!("HOME={dir}")),
         ("--pids-limit", "256".into()),
         ("--cpus", "1".into()),
         ("--memory", "512m".into()),
@@ -370,14 +438,91 @@ async fn inspect(name: &str) -> Option<(i64, bool, bool, String)> {
     ))
 }
 
-/// Run one job. `network_ok`: this host's egress guard is in, so a job may
-/// have the guarded apps bridge. Always removes its container.
+/// Run one job with the default workspace cap. See [`run_with`].
 pub async fn run(job: &Job, network_ok: bool) -> ExecResult {
+    run_with(job, network_ok, DEFAULT_MAX_WORKSPACE_MB).await
+}
+
+/// Make sure a workspace volume exists (labelled), after a reset if asked,
+/// and return its usage in KiB.
+async fn prepare_workspace(w: &str, reset: bool) -> Result<u64, String> {
+    let vol = workspace_volume(w);
+    if reset {
+        docker(&sv(&["volume", "rm", "-f", &vol]), Duration::from_secs(120)).await?;
+    }
+    let exists = docker(&sv(&["volume", "inspect", "--format", "{{.Name}}", &vol]), Duration::from_secs(30))
+        .await
+        .is_ok();
+    if !exists {
+        docker(
+            &sv(&["volume", "create", "--label", &format!("{WORKSPACE_LABEL}=1"), &vol]),
+            Duration::from_secs(60),
+        )
+        .await?;
+    }
+    let out = docker(&du_argv(w), Duration::from_secs(120)).await?;
+    out.split_whitespace()
+        .next()
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or_else(|| format!("could not read the workspace size ({out:?})"))
+}
+
+/// `docker run` argv measuring a workspace: read-only, no network, no capabilities.
+pub fn du_argv(w: &str) -> Vec<String> {
+    sv(&[
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--read-only",
+        "--log-driver",
+        "none",
+        "--mount",
+        &format!("type=volume,src={},dst=/w,readonly", workspace_volume(w)),
+        "--entrypoint",
+        "",
+        DEFAULT_IMAGE,
+        "du",
+        "-sk",
+        "/w",
+    ])
+}
+
+/// Run one job. `network_ok`: this host's egress guard is in, so a job may
+/// have the guarded apps bridge. `max_workspace_mb`: a workspace job is
+/// refused while its volume holds more. Always removes its container.
+pub async fn run_with(job: &Job, network_ok: bool, max_workspace_mb: u64) -> ExecResult {
     if let Err(e) = validate(job) {
         return ExecResult::refused(&job.id, e);
     }
     if job.network && !network_ok {
         return ExecResult::refused(&job.id, "network jobs are not available on this host");
+    }
+    let mut workspace_kb = None;
+    if let Some(w) = &job.workspace {
+        match prepare_workspace(w, job.workspace_reset).await {
+            Ok(kb) => {
+                if kb > max_workspace_mb.saturating_mul(1024) {
+                    return ExecResult {
+                        workspace_kb: Some(kb),
+                        ..ExecResult::refused(
+                            &job.id,
+                            format!(
+                                "workspace is over {max_workspace_mb} MiB; run again with reset to start it empty"
+                            ),
+                        )
+                    };
+                }
+                workspace_kb = Some(kb);
+            }
+            Err(e) => {
+                return ExecResult::refused(&job.id, format!("could not prepare the workspace: {e}"));
+            }
+        }
     }
     let name = container_name(&job.id);
     // A leftover with this name (a repeated job id) is never reused.
@@ -385,10 +530,14 @@ pub async fn run(job: &Job, network_ok: bool) -> ExecResult {
     let net = job.network.then_some(crate::apps::runtime::APPS_NETWORK);
     if let Err(e) = docker(&create_argv(job, net), Duration::from_secs(600)).await {
         remove(&name).await;
-        return ExecResult::refused(&job.id, format!("could not create the container: {e}"));
+        return ExecResult {
+            workspace_kb,
+            ..ExecResult::refused(&job.id, format!("could not create the container: {e}"))
+        };
     }
-    let r = attach(job, &name).await;
+    let mut r = attach(job, &name).await;
     remove(&name).await;
+    r.workspace_kb = workspace_kb;
     r
 }
 
@@ -602,7 +751,57 @@ mod tests {
             cpus: Some(1.0),
             memory_mb: Some(512),
             network: false,
+            workspace: None,
+            workspace_reset: false,
         }
+    }
+
+    #[test]
+    fn workspace_names() {
+        assert!(valid_workspace("app-26aeaf7a28bf26e5a54c"));
+        assert!(valid_workspace("abc"));
+        assert!(valid_workspace(&"a".repeat(63)));
+        assert!(!valid_workspace(&"a".repeat(64)));
+        assert!(!valid_workspace("ab"));
+        assert!(!valid_workspace("-abc"));
+        assert!(!valid_workspace("App-1"));
+        assert!(!valid_workspace("a/b/c"));
+        assert!(!valid_workspace("../etc"));
+        assert!(!valid_workspace("abc,dst=/"));
+        let mut j = job();
+        j.workspace = Some("../../etc".into());
+        assert!(validate(&j).unwrap_err().contains("workspace"));
+        j.workspace = None;
+        j.workspace_reset = true;
+        assert!(validate(&j).unwrap_err().contains("workspace"));
+        j.workspace = Some("app-abc".into());
+        assert!(validate(&j).is_ok());
+    }
+
+    #[test]
+    fn workspace_argv_mounts_only_the_named_volume() {
+        let mut j = job();
+        j.workspace = Some("app-abc123".into());
+        let a = create_argv(&j, None);
+        let has = |pair: &[&str]| {
+            a.windows(pair.len())
+                .any(|w| w.iter().zip(pair).all(|(x, y)| x == y))
+        };
+        assert!(has(&["--mount", "type=volume,src=c0ws-app-abc123,dst=/workspace"]));
+        assert!(has(&["-w", "/workspace"]));
+        assert!(has(&["-e", "HOME=/workspace"]));
+        assert!(has(&["--network", "none"]));
+        assert!(has(&["--cap-drop", "ALL"]));
+        assert!(a.contains(&"--read-only".to_string()));
+        assert!(!a.iter().any(|x| x.starts_with("/work:")));
+        assert_eq!(a.iter().filter(|x| *x == "--mount").count(), 1);
+        for forbidden in ["-v", "--volume", "--privileged", "--cap-add"] {
+            assert!(!a.contains(&forbidden.to_string()), "{forbidden}");
+        }
+        let d = du_argv("app-abc123");
+        assert!(d.contains(&"type=volume,src=c0ws-app-abc123,dst=/w,readonly".to_string()));
+        assert!(d.windows(2).any(|w| w[0] == "--network" && w[1] == "none"));
+        assert_eq!(&d[d.len() - 3..], &["du".to_string(), "-sk".into(), "/w".into()]);
     }
 
     #[test]
@@ -772,6 +971,10 @@ mod tests {
     fn serde_matches_the_dip() {
         let j: Job = serde_json::from_value(serde_json::json!({"id":"exec_abcdef","cmd":"uname -sm","image":IMAGES[0].1,"stdin":"","env":{},"timeout_secs":60,"cpus":1,"memory_mb":512,"network":false})).unwrap();
         assert_eq!(j.cmd, "uname -sm");
+        assert!(j.workspace.is_none() && !j.workspace_reset);
+        let j: Job = serde_json::from_value(serde_json::json!({"id":"exec_abcdef","cmd":"ls","image":IMAGES[0].1,"workspace":"app-abc","workspace_reset":true})).unwrap();
+        assert_eq!(j.workspace.as_deref(), Some("app-abc"));
+        assert!(j.workspace_reset);
         let j: Job = serde_json::from_value(
             serde_json::json!({"id":"exec_abcdef","cmd":"x","image":IMAGES[0].1}),
         )
@@ -795,6 +998,12 @@ mod tests {
         }
         assert_eq!(v["started"], false);
         assert_eq!(v["error"], "nope");
+        assert!(v.get("workspace_kb").is_none(), "only on workspace jobs");
+        let r = ExecResult {
+            workspace_kb: Some(12),
+            ..ExecResult::refused("exec_abcdef", "x")
+        };
+        assert_eq!(serde_json::to_value(r).unwrap()["workspace_kb"], 12);
     }
 
     #[test]
@@ -812,6 +1021,7 @@ mod tests {
         let c: ExecConfig = toml::from_str("").unwrap();
         assert_eq!(c.max_jobs, 2);
         assert!(c.site.is_none());
+        assert_eq!(c.max_workspace_mb, DEFAULT_MAX_WORKSPACE_MB);
     }
 
     /// Real docker: `cargo test -p c0mpute-core exec::tests::docker_smoke -- --ignored --nocapture`.

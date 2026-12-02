@@ -22,6 +22,7 @@
 //! c0mpute.com/coinpay, c0mpute.com/infernet.
 
 mod app_owner;
+mod app_tools_cli;
 mod apps_mcp;
 mod autoscale;
 mod container_cli;
@@ -355,6 +356,9 @@ enum Cmd {
     /// the network from a container image. Three copies, one primary,
     /// state snapshotted to the standbys, failover with no coordinator;
     /// every gateway serves it at /a/<app_id>/ and on custom domains.
+    /// `c0mpute app exec|call` run commands in an app's dev container and
+    /// send requests into it (CoinPay sign-in: `c0mpute app login`).
+    #[command(alias = "app")]
     Apps {
         #[command(subcommand)]
         cmd: AppsCmd,
@@ -1265,6 +1269,89 @@ enum AppsCmd {
         #[command(subcommand)]
         cmd: AppsGuardCmd,
     },
+    /// Run a command in an app's dev container (tool app.exec via c0mpute.com).
+    ///
+    /// The container is the app's runtime image with a persistent
+    /// /workspace (the app's source is cloned into /workspace/src on first
+    /// use). Only the app's owner and the CoinPay accounts it allows may run
+    /// commands; billed per run from your c0mpute balance. Needs a CoinPay
+    /// token: `c0mpute app login` (or COINPAY_ACCESS_TOKEN). Exits with the
+    /// command's exit code.
+    ///
+    ///   c0mpute app exec api -- uname -a
+    ///   c0mpute app exec api --cwd src -- npm test
+    ///   c0mpute app exec api --network -- sh -c 'npm ci'
+    #[command(verbatim_doc_comment)]
+    Exec {
+        /// App id or name.
+        app: String,
+        /// Working directory inside /workspace.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Environment variable for this command (KEY=VALUE, repeatable).
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// Send this file as the command's stdin.
+        #[arg(long)]
+        stdin_file: Option<std::path::PathBuf>,
+        /// Seconds before the command is killed.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Let the command reach the public internet (guarded egress).
+        #[arg(long)]
+        network: bool,
+        /// Delete the workspace first (start it empty, source cloned again).
+        #[arg(long)]
+        reset: bool,
+        /// Runtime image: alpine, python, node, debian or git.
+        #[arg(long)]
+        image: Option<String>,
+        /// CoinPay access token (else COINPAY_ACCESS_TOKEN, else `c0mpute app login`).
+        #[arg(long, env = "C0MPUTE_COINPAY_TOKEN", hide_env_values = true)]
+        coinpay_token: Option<String>,
+        /// Print the whole JSON answer.
+        #[arg(long)]
+        json: bool,
+        /// The command and its arguments (after --).
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Send one HTTP request into an app (tool app.call via c0mpute.com).
+    ///
+    /// The app sees your CoinPay identity in signed X-C0mpute-* headers.
+    ///
+    ///   c0mpute app call api GET /healthz
+    ///   c0mpute app call api POST /v1/items --data '{"name":"x"}'
+    ///   c0mpute app call api POST /upload --data @body.json -H 'x-app-tenant: t1'
+    #[command(verbatim_doc_comment)]
+    Call {
+        /// App id or name.
+        app: String,
+        /// GET, POST, PUT, PATCH or DELETE.
+        method: String,
+        /// Path inside the app, starting with /.
+        path: String,
+        /// Request body (a string, JSON, or @file).
+        #[arg(long, short = 'd')]
+        data: Option<String>,
+        /// Header 'name: value' (content-type, accept, x-app-*; repeatable).
+        #[arg(long = "header", short = 'H')]
+        headers: Vec<String>,
+        /// Query parameter key=value (repeatable).
+        #[arg(long)]
+        query: Vec<String>,
+        /// Seconds to wait for the app (at most 60).
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// CoinPay access token (else COINPAY_ACCESS_TOKEN, else `c0mpute app login`).
+        #[arg(long, env = "C0MPUTE_COINPAY_TOKEN", hide_env_values = true)]
+        coinpay_token: Option<String>,
+        /// Print the whole JSON answer.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign in with CoinPay for app exec/call (saves a short-lived token here).
+    Login,
 }
 
 #[derive(Subcommand, Debug)]
@@ -5332,6 +5419,23 @@ fn print_hosts_change(out: &c0mpute_core::apps::deploy::HostsOutcome) {
 async fn run_apps(cmd: AppsCmd) -> Result<()> {
     use c0mpute_core::apps::deploy;
     match cmd {
+        AppsCmd::Exec { app, cwd, env, stdin_file, timeout, network, reset, image, coinpay_token, json, cmd } => {
+            return app_tools_cli::exec(
+                app_tools_cli::ExecArgs { app, cmd, cwd, env, stdin_file, timeout, network, reset, image },
+                json,
+                coinpay_token.as_deref(),
+            )
+            .await;
+        }
+        AppsCmd::Call { app, method, path, data, headers, query, timeout, coinpay_token, json } => {
+            return app_tools_cli::call(
+                app_tools_cli::CallArgs { app, method, path, data, headers, query, timeout },
+                json,
+                coinpay_token.as_deref(),
+            )
+            .await;
+        }
+        AppsCmd::Login => return app_tools_cli::login().await,
         AppsCmd::Deploy {
             dir,
             name,

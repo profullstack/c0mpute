@@ -69,7 +69,7 @@ pub fn request_body(a: &ExecArgs, stdin: &str) -> Result<Value> {
         env.insert(k.to_string(), json!(v));
     }
     if exec::resolve_image(&a.image).is_none() {
-        bail!("--image {:?}: one of alpine, python, node, debian", a.image);
+        bail!("--image {:?}: one of alpine, python, node, debian, git", a.image);
     }
     if !(a.max_usd > 0.0 && a.max_usd <= MAX_MAX_USD) {
         bail!("--max-usd must be more than 0 and at most {MAX_MAX_USD}");

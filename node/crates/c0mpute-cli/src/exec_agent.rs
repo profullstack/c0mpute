@@ -113,6 +113,8 @@ pub fn poll_state(r: &Readiness, max_jobs: usize, sh: &Shared) -> Value {
         "ready": r.ready(),
         "reason": r.reason,
         "network": r.network,
+        // Workspace jobs (app dev containers: a named volume per app).
+        "workspaces": true,
         "free": free,
         "version": env!("CARGO_PKG_VERSION"),
         "images": r.images,
@@ -125,6 +127,7 @@ struct Agent {
     site: String,
     peer_id: String,
     max_jobs: usize,
+    max_workspace_mb: u64,
     shared: Arc<Mutex<Shared>>,
     done: Arc<Notify>,
     slots: Arc<Semaphore>,
@@ -197,16 +200,17 @@ impl Agent {
                 continue;
             }
             sh.active.insert(id.clone());
-            let (shared, done, slots, network_ok) = (
+            let (shared, done, slots, network_ok, max_ws) = (
                 self.shared.clone(),
                 self.done.clone(),
                 self.slots.clone(),
                 ready.network,
+                self.max_workspace_mb,
             );
             tokio::spawn(async move {
                 // More jobs than slots (a stale `free`): wait for one here.
                 let _permit = slots.acquire_owned().await;
-                let r = exec::run(&job, network_ok).await;
+                let r = exec::run_with(&job, network_ok, max_ws).await;
                 debug!(id = r.id, started = r.started, exit = ?r.exit_code, ms = r.duration_ms, "exec: job done");
                 if let Ok(mut sh) = shared.lock() {
                     sh.active.remove(&r.id);
@@ -250,6 +254,7 @@ async fn run(cfg: c0mpute_core::Config) -> Result<()> {
         site: site(&cfg),
         peer_id,
         max_jobs,
+        max_workspace_mb: cfg.exec.max_workspace_mb.max(1),
         shared: Arc::new(Mutex::new(Shared::default())),
         done: Arc::new(Notify::new()),
         slots: Arc::new(Semaphore::new(max_jobs)),
@@ -318,6 +323,7 @@ mod tests {
         assert_eq!(v["ready"], true);
         assert_eq!(v["free"], 1);
         assert_eq!(v["network"], false);
+        assert_eq!(v["workspaces"], true);
         assert_eq!(v["images"], json!(["alpine"]));
         assert_eq!(v["results"].as_array().unwrap().len(), MAX_RESULTS_PER_POLL);
         assert_eq!(v["results"][0]["started"], false);
@@ -349,6 +355,7 @@ mod tests {
             site: "https://example.invalid".into(),
             peer_id: "p".into(),
             max_jobs: 2,
+            max_workspace_mb: 2048,
             shared: Arc::new(Mutex::new(Shared::default())),
             done: Arc::new(Notify::new()),
             slots: Arc::new(Semaphore::new(2)),
@@ -358,13 +365,14 @@ mod tests {
             {"id": "exec_badimg1", "cmd": "id", "image": "ubuntu:latest"},
             {"id": "exec_network1", "cmd": "id", "image": img, "network": true},
             {"id": "exec_toolong", "cmd": "id", "image": img, "timeout_secs": 601},
+            {"id": "exec_badwspc", "cmd": "id", "image": img, "workspace": "../etc"},
             {"id": "bad id", "cmd": "id", "image": img},
             {"id": "exec_malformed", "cmd": 5}
         ], "ack": []});
         agent.answer(&v, &ready());
         let sh = agent.shared.lock().unwrap();
         assert!(sh.active.is_empty());
-        assert_eq!(sh.results.len(), 5);
+        assert_eq!(sh.results.len(), 6);
         assert!(sh.results.iter().all(|r| !r.started && r.error.is_some()));
     }
 }

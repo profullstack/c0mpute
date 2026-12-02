@@ -130,6 +130,22 @@ after `sh -c`, never through a host shell):
 | python | `python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89` |
 | node   | `node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a`     |
 | debian | `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
+| git    | `alpine/git:v2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26` |
+
+### Workspaces (app dev containers, `app.exec`)
+
+A job may carry `workspace` (`^[a-z0-9][a-z0-9-]{2,62}$`, c0mpute.com sends
+`app-<app id>`) and `workspace_reset`. The host then mounts one docker NAMED
+volume, `c0ws-<workspace>` (labelled `c0mpute.exec.workspace=1`, never a host
+path), at `/workspace` in place of the tmpfs `/work`; it is the working
+directory and `HOME`. Everything else in the sandbox is unchanged. Before the
+run the host deletes the volume if `workspace_reset`, then measures it with a
+read-only, network-less helper container (`du -sk`) and refuses the job
+(nothing ran, not billed) while it holds more than `[exec] max_workspace_mb`
+(default 2048). The result carries `workspace_kb` (usage before the run).
+Hosts that support this report `"workspaces": true` in their poll state;
+c0mpute.com sends workspace jobs only to them. Each command is a fresh
+container on the volume, so an idle workspace costs only its disk.
 
 Limits: command 64 KiB, stdin 1 MiB, at most 32 env vars (`[A-Za-z_][A-Za-z0-9_]*`
 keys, 4 KiB values), timeout 1-600 s. `[exec] max_jobs` (default 2) runs at
