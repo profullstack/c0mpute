@@ -436,17 +436,21 @@ export function createFleetService(deps: { sql: Sql; accounts: AccountStore; sit
       return id;
     },
 
-    /** Commands for the node with this peer id, signed, marked delivered. The caller checked the node's signature. */
-    async forNode(peerId: string) {
+    /**
+     * Commands for the node with this peer id, signed, marked delivered. The caller checked the node's signature.
+     * Workspace requests (`workspace.*`, lib/workspace) go only to the workspace poll, once each.
+     */
+    async forNode(peerId: string, o: { workspace?: boolean } = {}) {
       await init();
       const now = iso();
       await sql.run(`UPDATE fleet_commands SET status = 'expired' WHERE peer_id = ? AND status IN ('queued', 'delivered') AND expires_at < ?`, [peerId, now]);
       const owner = await accounts.verifiedOwner(nodeKey(peerId)?.node ?? "");
       // A node that left the account (unlinked, or linked elsewhere) gets nothing queued under the old one.
       if (!owner || owner.peer_id !== peerId) return { account_id: null, commands: [] };
+      const which = o.workspace ? `action LIKE 'workspace.%' AND status = 'queued'` : `action NOT LIKE 'workspace.%' AND status IN ('queued', 'delivered')`;
       const rows = (
         await sql.all(
-          `SELECT * FROM fleet_commands WHERE peer_id = ? AND user_id = ? AND status IN ('queued', 'delivered') ORDER BY created_at LIMIT 20`,
+          `SELECT * FROM fleet_commands WHERE peer_id = ? AND user_id = ? AND ${which} ORDER BY created_at LIMIT 20`,
           [peerId, owner.user_id],
         )
       ).map(toCommand);
