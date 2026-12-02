@@ -100,6 +100,7 @@ pub mod video;
 pub mod video_cpu;
 pub mod webhook;
 pub mod workflow;
+pub mod workspace;
 pub mod threatcrush;
 pub mod x402;
 pub mod moderation;

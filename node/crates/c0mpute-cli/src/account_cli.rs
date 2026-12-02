@@ -657,7 +657,7 @@ pub enum TokenCmd {
     Revoke { id: String },
 }
 
-async fn api(method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
+pub(crate) async fn api(method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
     let url = base_url(None);
     let key = require_key().map_err(|_| anyhow!("not signed in: run `c0mpute login`"))?;
     let mut req = client()?.request(method, format!("{url}{path}")).bearer_auth(key).timeout(Duration::from_secs(30));
