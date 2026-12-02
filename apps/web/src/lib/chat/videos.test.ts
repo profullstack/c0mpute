@@ -113,8 +113,11 @@ describe("default model falls back upstream", () => {
     expect(upstreamVideoBody(parseVideoRequest(raw) as never, raw)).toEqual({ prompt: "a paper boat" });
   });
   test("keeps a named model and an adult clip's model", () => {
-    const raw = { prompt: "x", model: "wan2.2-ti2v-5b" };
-    expect(upstreamVideoBody(parseVideoRequest(raw) as never, raw)).toEqual({ prompt: "x", model: "wan2.2-ti2v-5b" });
+    const raw = { prompt: "x", model: "wan2.1-t2v-1.3b" };
+    expect(upstreamVideoBody(parseVideoRequest(raw) as never, raw)).toEqual({ prompt: "x", model: "wan2.1-t2v-1.3b" });
+    // An old client naming the default still falls back.
+    const old = { prompt: "x", model: "wan2.2-ti2v-5b" };
+    expect(upstreamVideoBody(parseVideoRequest(old) as never, old)).toEqual({ prompt: "x" });
     const adult = { prompt: "x", adult: true };
     expect(upstreamVideoBody(parseVideoRequest(adult) as never, adult)).toEqual({ prompt: "x", model: "wan2.2-ti2v-5b", adult: true });
     const cmd = parseVideoCommand("/video --model wan2.1-t2v-1.3b waves") as { prompt: string; model: string };

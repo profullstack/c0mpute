@@ -65,7 +65,10 @@ export function parseVideoRequest(body: unknown, opts: { adultModel?: string } =
  * LoRAs are 5B-only, so it must never silently change).
  */
 export function upstreamVideoBody(req: VideoRequest, raw: unknown): Omit<VideoRequest, "model"> & { model?: string } {
-  const named = (raw as Record<string, unknown> | null)?.model !== undefined;
+  // Naming the default counts as no choice: chat tabs and TUIs from before this
+  // fix, and API callers copying the documented default, all send it.
+  const sent = (raw as Record<string, unknown> | null)?.model;
+  const named = sent !== undefined && sent !== null && sent !== DEFAULT_VIDEO_MODEL;
   if (named || req.adult) return req;
   const { model: _default, ...rest } = req;
   return rest;
