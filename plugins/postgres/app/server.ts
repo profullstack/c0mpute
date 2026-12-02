@@ -7,6 +7,9 @@
 //   GET    /health                              200 when Postgres answers (no auth; the app probe)
 //   GET    /v1/info                             version, pgvector, size, connections, collections
 //   POST   /v1/sql             {query, params?} -> {rows, count}   (params bind as $1..$n)
+//          {query, params?, readOnly: true, maxRows?, timeoutMs?} -> {rows, count, truncated}:
+//          one statement, run as the read-only role c0mpute_ro in a READ ONLY transaction
+//          (for agent layers such as agent.database.pit.world; see docs/postgres.md)
 //   GET    /v1/collections                      -> [{name, dim, metric, count}]
 //   POST   /v1/collections/:name {dim, metric?} create (metric cosine|l2|ip, HNSW index)
 //   DELETE /v1/collections/:name                drop
@@ -19,13 +22,16 @@
 // Vectors are sent to Postgres as pgvector text ('[1,2,3]'), never as JS arrays: Bun's SQL client
 // stringifies arrays as `1,2,3`, which pgvector rejects.
 import { SQL } from 'bun';
-import { timingSafeEqual, createHash } from 'node:crypto';
+import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 
 const PORT = Number(process.env.PORT || 8080);
 const TOKEN = process.env.DB_TOKEN || '';
 const MAX_ITEMS = 1000;
 const MAX_K = 100;
 const MAX_DIM = 16000;
+const RO_ROLE = 'c0mpute_ro';
+const RO_MAX_ROWS = 10000;
+const STATEMENT_LIMIT_MS = Number(process.env.PG_STATEMENT_TIMEOUT_MS || 12000);
 
 export const db = new SQL({
   hostname: '127.0.0.1',
@@ -36,6 +42,143 @@ export const db = new SQL({
   max: Number(process.env.API_POOL || 10),
   idleTimeout: 30,
 });
+
+// The read-only door. A login role that can read every table (pg_read_all_data) and nothing else:
+// no write grants, not a superuser, read-only by default, so COPY TO PROGRAM, pg_read_file,
+// lo_export and SET ROLE are closed even if a statement got past the checks below. Its password
+// is new on every start and never leaves this process.
+let ro: SQL | null = null;
+async function ensureReadOnlyRole(): Promise<void> {
+  const password = randomBytes(24).toString('hex');
+  await db.unsafe(`DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${RO_ROLE}') THEN CREATE ROLE ${RO_ROLE} LOGIN; END IF;
+  END $$`);
+  await db.unsafe(`ALTER ROLE ${RO_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`);
+  await db.unsafe(`GRANT pg_read_all_data TO ${RO_ROLE}`);
+  await db.unsafe(`ALTER ROLE ${RO_ROLE} SET default_transaction_read_only = on`);
+  await db.unsafe(`ALTER ROLE ${RO_ROLE} SET statement_timeout = '${STATEMENT_LIMIT_MS}ms'`);
+  const pool = new SQL({
+    hostname: '127.0.0.1',
+    port: 5432,
+    username: RO_ROLE,
+    password,
+    database: process.env.POSTGRES_DB || 'postgres',
+    max: Number(process.env.API_RO_POOL || 4),
+    idleTimeout: 30,
+  });
+  await pool`SELECT 1`;
+  ro = pool;
+}
+
+/**
+ * How many SQL statements `sql` holds, skipping string literals ('...', E'...' with backslash
+ * escapes), quoted identifiers, -- and nested /* *\/ comments and $tag$ bodies. Used to refuse
+ * "SELECT 1; COMMIT; DROP ..." in read-only mode: without params Bun sends the simple query
+ * protocol, which runs every statement in the string.
+ */
+export function statementCount(sql: string): number {
+  let count = 0;
+  let content = false;
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const c = sql[i];
+    const next = sql[i + 1];
+    if (c === '-' && next === '-') {
+      while (i < n && sql[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && next === '*') {
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') { depth++; i += 2; }
+        else if (sql[i] === '*' && sql[i + 1] === '/') { depth--; i += 2; }
+        else i++;
+      }
+      continue;
+    }
+    if (c === "'") {
+      const escapes = i > 0 && /[eE]/.test(sql[i - 1]) && !/[A-Za-z0-9_]/.test(sql[i - 2] ?? '');
+      i++;
+      while (i < n) {
+        if (escapes && sql[i] === '\\') { i += 2; continue; }
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") { i += 2; continue; }
+          break;
+        }
+        i++;
+      }
+      i++;
+      content = true;
+      continue;
+    }
+    if (c === '"') {
+      i++;
+      while (i < n) {
+        if (sql[i] === '"') {
+          if (sql[i + 1] === '"') { i += 2; continue; }
+          break;
+        }
+        i++;
+      }
+      i++;
+      content = true;
+      continue;
+    }
+    if (c === '$') {
+      const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (tag && !/[A-Za-z0-9_]/.test(sql[i - 1] ?? '')) {
+        const end = sql.indexOf(tag[0], i + tag[0].length);
+        i = end < 0 ? n : end + tag[0].length;
+        content = true;
+        continue;
+      }
+    }
+    if (c === ';') {
+      if (content) count++;
+      content = false;
+      i++;
+      continue;
+    }
+    if (!/\s/.test(c)) content = true;
+    i++;
+  }
+  if (content) count++;
+  return count;
+}
+
+// Transaction and session control has no place in a single read-only statement.
+const CONTROL = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(begin|start|commit|end|rollback|abort|savepoint|release|prepare|set|reset|discard|lock|listen|notify|load|vacuum|checkpoint)\b/i;
+
+function intIn(v: unknown, name: string, min: number, max: number, dflt: number): number {
+  if (v === undefined) return dflt;
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new HttpError(400, `${name} must be a number`);
+  return Math.min(max, Math.max(min, Math.trunc(v)));
+}
+
+async function readOnlySql(b: any, params: unknown[] | undefined): Promise<Response> {
+  if (!ro) throw new HttpError(503, 'read-only mode is not available on this database (role setup failed; see logs)');
+  const maxRows = intIn(b.maxRows, 'maxRows', 1, RO_MAX_ROWS, 1000);
+  const timeoutMs = intIn(b.timeoutMs, 'timeoutMs', 1, STATEMENT_LIMIT_MS, STATEMENT_LIMIT_MS);
+  const q: string = b.query;
+  if (statementCount(q) !== 1) throw new HttpError(400, 'readOnly takes exactly one SQL statement');
+  if (CONTROL.test(q)) throw new HttpError(400, 'readOnly does not take transaction or session control statements');
+  const started = performance.now();
+  const rows = await ro.begin(async (tx) => {
+    await tx.unsafe('SET TRANSACTION READ ONLY');
+    await tx`SELECT set_config('statement_timeout', ${String(timeoutMs)}, true)`;
+    return params && params.length ? await tx.unsafe(q, params) : await tx.unsafe(q);
+  });
+  const all = [...rows];
+  return json({
+    rows: all.slice(0, maxRows),
+    count: rows.count ?? all.length,
+    command: rows.command ?? null,
+    ms: Math.round(performance.now() - started),
+    truncated: all.length > maxRows,
+  });
+}
 
 const METRICS = {
   cosine: { ops: 'vector_cosine_ops', op: '<=>' },
@@ -88,6 +231,13 @@ async function readJson(req: Request): Promise<any> {
 
 async function ensureSchema() {
   await db.unsafe(`CREATE EXTENSION IF NOT EXISTS vector`);
+  // PostGIS ships in the image; a database restored from an older image may lack the files, so a
+  // failure here is logged, not fatal (the capability simply is not advertised).
+  try {
+    await db.unsafe(`CREATE EXTENSION IF NOT EXISTS postgis`);
+  } catch (e) {
+    console.error(`postgis unavailable: ${(e as Error).message}`);
+  }
   await db.unsafe(`CREATE TABLE IF NOT EXISTS c0mpute_collections (
     name text PRIMARY KEY, dim int NOT NULL, metric text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`);
 }
@@ -141,7 +291,10 @@ async function route(req: Request): Promise<Response> {
       current_setting('max_connections')::int AS max_connections,
       current_setting('shared_buffers') AS shared_buffers`;
     const collections = await db`SELECT name, dim, metric FROM c0mpute_collections ORDER BY name`;
-    return json({ ...v, collections });
+    const extensions = await db`SELECT extname AS name, extversion AS version FROM pg_extension ORDER BY extname`;
+    const postgis = extensions.find((e: any) => e.name === 'postgis')?.version ?? null;
+    const capabilities = [...(ro ? ['readOnly'] : []), ...(postgis ? ['postgis'] : [])];
+    return json({ ...v, postgis, extensions: [...extensions], capabilities, collections });
   }
 
   if (path === '/v1/sql' && method === 'POST') {
@@ -149,6 +302,8 @@ async function route(req: Request): Promise<Response> {
     if (typeof b.query !== 'string' || !b.query.trim()) throw new HttpError(400, 'query (string) is required');
     const params = b.params === undefined ? undefined : b.params;
     if (params !== undefined && !Array.isArray(params)) throw new HttpError(400, 'params must be an array');
+    if (b.readOnly !== undefined && typeof b.readOnly !== 'boolean') throw new HttpError(400, 'readOnly must be a boolean');
+    if (b.readOnly === true) return readOnlySql(b, params);
     const started = performance.now();
     const rows = params && params.length ? await db.unsafe(b.query, params) : await db.unsafe(b.query);
     return json({ rows: [...rows], count: rows.count ?? rows.length, command: rows.command ?? null, ms: Math.round(performance.now() - started) });
@@ -254,6 +409,11 @@ export async function handle(req: Request): Promise<Response> {
 
 if (import.meta.main) {
   await ensureSchema();
+  try {
+    await ensureReadOnlyRole();
+  } catch (e) {
+    console.error(`read-only role unavailable: ${(e as Error).message}`);
+  }
   Bun.serve({ port: PORT, hostname: '0.0.0.0', maxRequestBodySize: 8 * 1024 * 1024, fetch: handle });
   console.log(`c0mpute db API on :${PORT}`);
 }
