@@ -42,7 +42,17 @@ export function moshEnabled(env: Env): boolean {
   return !/^(off|0|false|no)$/i.test(env("C0MPUTE_CHAT_MOSH").trim());
 }
 
-export type MoshDeps = { exec: HostExec; ai: HostAi; argv?: string[] };
+export type MoshDeps = {
+  exec: HostExec;
+  ai: HostAi;
+  argv?: string[];
+  /**
+   * The person's own node (`/connect shell <node>`): runs the `$(cmd)` THEY type,
+   * nothing else. Never the model's code (a ```mosh block, a tool call): text the
+   * model read (a web page, a document) must not become a shell on their machine.
+   */
+  ownerExec?: HostExec;
+};
 
 /** What the model is told when it may run code. */
 export const MOSH_PROMPT = [
@@ -138,6 +148,11 @@ const money = (x: number) => (x === 0 ? "$0" : `$${x < 0.01 ? x.toFixed(4) : x.t
 /** moshscript's own narration line: ⚡ $(cmd) → c0mpute network @host · 0.9s · $0.0011. */
 export function narrate(cmd: string, o: ExecOutcome | null, error: string | null): string {
   if (!o) return `⚡ $(${short(cmd)}) → failed: ${error ?? "nothing ran"}`;
+  if (o.owner) {
+    const secs = o.duration_ms != null ? ` · ${(o.duration_ms / 1000).toFixed(1)}s` : "";
+    const code = o.code === 0 ? "" : o.timed_out ? " · timed out" : ` · exit ${o.code}`;
+    return `⚡ $(${short(cmd)}) → your node ${o.owner}${secs}${code}`;
+  }
   const host = o.host ? ` @${o.host.slice(-8)}` : "";
   const secs = o.duration_ms != null ? ` · ${(o.duration_ms / 1000).toFixed(1)}s` : "";
   const code = o.code === 0 ? "" : o.timed_out ? " · timed out" : ` · exit ${o.code}`;
@@ -162,7 +177,8 @@ export function commandText(cmd: string, o: ExecOutcome | null, error: string | 
   if (o && o.code !== 0 && o.stderr.trim()) lines.push(`stderr: ${o.stderr.trimEnd()}`);
   // Say so when it printed nothing: a bare ⚡ line read as "no result" (2026-12-02,
   // `$(ls -Srt)` in the container's empty /work).
-  if (o && !o.stdout.trim() && !(o.code !== 0 && o.stderr.trim())) lines.push(`(no output, exit ${o.code ?? "?"}; commands run in a fresh empty container on the network, not on your machine)`);
+  if (o && !o.stdout.trim() && !(o.code !== 0 && o.stderr.trim()))
+    lines.push(o.owner ? `(no output, exit ${o.code ?? "?"})` : `(no output, exit ${o.code ?? "?"}; commands run in a fresh empty container on the network, not on your machine; /connect shell <node> runs them on one of your own nodes)`);
   return cut(lines.join("\n"), max);
 }
 
@@ -201,16 +217,16 @@ let seq = 0;
 const callId = () => `mosh_${Date.now().toString(36)}${(seq++).toString(36)}`;
 
 /** Run one command inside the turn budget, with its tool events. */
-export async function runCommand(t: MoshTurnOpts, cmd: string, opts: ExecOpts = {}): Promise<{ text: string; stdout: string | null; ok: boolean }> {
+export async function runCommand(t: MoshTurnOpts, cmd: string, opts: ExecOpts = {}, via?: HostExec): Promise<{ text: string; stdout: string | null; ok: boolean }> {
   const id = callId();
   t.emit({ type: "tool_call", id, plugin: MOSH_SLUG, tool: "$", arguments: { cmd, ...(opts.image ? { image: opts.image } : {}) } });
-  t.status?.(`running $(${short(cmd)}) on the c0mpute network…`);
+  t.status?.(`running $(${short(cmd)}) ${via ? "on your node" : "on the c0mpute network"}…`);
   let o: ExecOutcome | null = null;
   let error: string | null = null;
   if (!t.budget.take(opts.max_usd ?? DEFAULT_EXEC_MAX_USD)) error = `this turn's run budget is used up (${t.budget.maxCalls} runs, $${t.budget.maxUsd})`;
   else {
     try {
-      o = await t.deps.exec(cmd, opts);
+      o = await (via ?? t.deps.exec)(cmd, opts);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -328,7 +344,8 @@ export async function runUserTurn(messages: ChatMessage[], t: MoshTurnOpts): Pro
   }
   if (!isShebangScript(text)) {
     const subs = findSubstitutions(text);
-    const results = await Promise.all(subs.map((s) => runCommand(t, s.cmd)));
+    // The person's own $(cmd): on their node when they picked one (/connect shell).
+    const results = await Promise.all(subs.map((s) => runCommand(t, s.cmd, {}, t.deps.ownerExec)));
     // Replace from the end so earlier offsets stay valid.
     for (let i = subs.length - 1; i >= 0; i--) {
       const r = results[i];
