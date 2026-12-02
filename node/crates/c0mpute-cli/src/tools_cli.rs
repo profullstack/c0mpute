@@ -6,6 +6,11 @@
 //! c0mpute connections add github --token github_pat_... [--label work]
 //! c0mpute connections add slack                        # asks for the token (not echoed in history)
 //! c0mpute connections add http --base-url https://api.example.com/v1 --header x-api-key --token ...
+//! c0mpute connections add jira --field site=acme --field email=me@acme.com   # asks for the API token
+//! c0mpute connections add shopify --field shop=acme    # also: gitlab, discord, telegram, linear, confluence,
+//!                                                      # asana, trello (--field key=...), clickup, airtable, hubspot,
+//!                                                      # zendesk (subdomain, email), intercom, cloudflare, vercel,
+//!                                                      # sentry, pagerduty, mailchimp, supabase, todoist, figma
 //! c0mpute connections add google                       # OAuth: prints the sign-in link (when enabled)
 //! c0mpute connections remove conn_abc123
 //! c0mpute tools                                        # the catalog with prices (what you can run marked)
@@ -30,10 +35,14 @@ pub enum ConnectionsCmd {
         #[arg(long)]
         site: Option<String>,
     },
-    /// Link an account: github, slack, notion or http with a token; google
-    /// (and the others, when enabled) with an OAuth sign-in link.
+    /// Link an account with a token (github, gitlab, slack, discord, telegram,
+    /// notion, linear, jira, confluence, asana, trello, clickup, airtable,
+    /// hubspot, shopify, zendesk, intercom, cloudflare, vercel, sentry,
+    /// pagerduty, mailchimp, supabase, todoist, figma, http); google,
+    /// microsoft, salesforce, dropbox, zoom, x, linkedin and box with an
+    /// OAuth sign-in link (when enabled).
     Add {
-        /// github, slack, notion, http or google.
+        /// The provider id (`c0mpute connections --json` lists them).
         provider: String,
         /// The token. Omit it to be asked (or pipe it on stdin), so it stays out of shell history.
         #[arg(long)]
@@ -46,6 +55,11 @@ pub enum ConnectionsCmd {
         /// http only: the header the token goes in (default Authorization: Bearer).
         #[arg(long)]
         header: Option<String>,
+        /// An extra value the provider needs, as key=value (repeatable):
+        /// jira/confluence site=acme email=me@acme.com, shopify shop=acme,
+        /// zendesk subdomain=acme email=..., trello key=..., vercel team_id=..., sentry region=de.
+        #[arg(long = "field", value_name = "KEY=VALUE")]
+        fields: Vec<String>,
         /// Sign in with OAuth instead of a token (prints the link).
         #[arg(long)]
         oauth: bool,
@@ -105,6 +119,23 @@ pub enum ToolsCmd {
         #[arg(long)]
         site: Option<String>,
     },
+}
+
+/// Providers that connect only with an OAuth sign-in.
+pub const OAUTH_ONLY: &[&str] = &["google", "microsoft", "salesforce", "dropbox", "zoom", "x", "linkedin", "box"];
+
+/// `key=value` pairs from `--field` into a JSON object.
+pub fn parse_fields(raw: &[String]) -> Result<Value> {
+    let mut m = serde_json::Map::new();
+    for f in raw {
+        let (k, v) = f.split_once('=').ok_or_else(|| anyhow!("--field takes key=value, e.g. --field site=acme"))?;
+        let k = k.trim();
+        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            bail!("--field key must be letters, digits or _ (got {k:?})");
+        }
+        m.insert(k.to_string(), json!(v.trim()));
+    }
+    Ok(Value::Object(m))
 }
 
 /// The POST body for a token connection.
@@ -216,11 +247,12 @@ pub async fn connections(cmd: Option<ConnectionsCmd>) -> Result<()> {
             }
             Ok(())
         }
-        ConnectionsCmd::Add { provider, token, label, base_url: base, header, oauth, site } => {
+        ConnectionsCmd::Add { provider, token, label, base_url: base, header, fields, oauth, site } => {
             let site = base_url(site.as_deref());
             let key = require_key()?;
             let provider = provider.to_ascii_lowercase();
-            if oauth || (provider == "google" && token.is_none()) {
+            let fields = parse_fields(&fields)?;
+            if oauth || (OAUTH_ONLY.contains(&provider.as_str()) && token.is_none()) {
                 let (status, text) = send(http.get(format!("{site}/api/v1/connections/oauth/start?provider={provider}&format=json")), Some(key)).await?;
                 if !status.is_success() {
                     return Err(api_error(status, &text));
@@ -234,7 +266,10 @@ pub async fn connections(cmd: Option<ConnectionsCmd>) -> Result<()> {
                 Some(t) => t,
                 None => read_secret(&format!("{provider} token"))?,
             };
-            let body = add_body(&provider, &token, label.as_deref(), base.as_deref(), header.as_deref());
+            let mut body = add_body(&provider, &token, label.as_deref(), base.as_deref(), header.as_deref());
+            if fields.as_object().is_some_and(|m| !m.is_empty()) {
+                body["fields"] = fields;
+            }
             let (status, text) = send(http.post(format!("{site}/api/v1/connections")).json(&body), Some(key)).await?;
             if !status.is_success() {
                 return Err(api_error(status, &text));
@@ -358,6 +393,16 @@ mod tests {
             add_body("http", "k", Some("api"), Some("https://api.example.com/v1"), Some("x-api-key")),
             json!({"provider":"http","token":"k","label":"api","base_url":"https://api.example.com/v1","header":"x-api-key"})
         );
+    }
+
+    #[test]
+    fn fields_parse_key_value_pairs() {
+        assert_eq!(parse_fields(&["site=acme".into(), "email=me@acme.com".into()]).unwrap(), json!({"site":"acme","email":"me@acme.com"}));
+        assert_eq!(parse_fields(&[]).unwrap(), json!({}));
+        assert!(parse_fields(&["nokey".into()]).is_err());
+        assert!(parse_fields(&["bad key=x".into()]).is_err());
+        assert!(OAUTH_ONLY.contains(&"microsoft"));
+        assert!(!OAUTH_ONLY.contains(&"jira"));
     }
 
     #[test]

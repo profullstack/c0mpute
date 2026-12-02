@@ -8,7 +8,8 @@
 // plus 20%. The first FREE_CALLS_PER_DAY successful calls a day per account
 // are free (billing.ts). Nothing is charged for a call that fails.
 
-import { oauthEnabled, PROVIDERS, type ProviderId } from "./providers";
+import { oauthEnabled, PROVIDERS, type Provider, type ProviderId } from "./providers";
+import { moduleToolDefs } from "./providers/run";
 import { NETWORK_TOOLS, TOOLKIT_RANK } from "./toolkits/specs";
 
 export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh" | "crawl" | "c0mpute" | "profullstack";
@@ -154,6 +155,8 @@ const BASE_TOOLS: ToolSpec[] = [
     user_agent: str("User-Agent to send instead of the browser's own."),
     include_image: { type: "boolean", description: "Return image_base64 (default true; false = page facts only)." },
   }, ["url"]), INSTANT_COST_USD.screenshot, ["web", "screenshot"]),
+  // ── third-party providers in lib/tools/providers/ (gitlab, jira, shopify, ... and more github/slack/notion/google) ──
+  ...moduleToolDefs().map((d) => conn(d.provider as ProviderId, d.action.action, d.action.description, d.action.params, d.action.write, d.tags)),
   instant("captcha", "solve", "Read an image captcha (text, with an optional charset) or answer a math captcha question on the c0mpute network. Token captchas (reCAPTCHA, hCaptcha, Turnstile) are not solved.", obj({ image_url: str("Public URL of the captcha image."), image_base64: str("Or: the image as base64."), question: str("Or: a math question such as `What is 3 + 4?`."), charset: str("digits, letters, alnum (optional).") }), INSTANT_COST_USD.captcha, ["captcha"]),
 ];
 
@@ -175,7 +178,9 @@ type Env = (name: string) => string;
 
 /** Whether the server can run this tool at all (google needs OAuth configured; captcha needs a solver gateway). */
 export function toolEnabled(t: ToolSpec, env: Env): boolean {
-  if (t.provider === "google") return oauthEnabled(PROVIDERS.google, env);
+  // OAuth-only providers (google, microsoft, salesforce, ...) run once their client id and secret are set.
+  const p = (PROVIDERS as Record<string, Provider | undefined>)[t.provider];
+  if (p && t.needs_connection && !p.token && p.oauth) return oauthEnabled(p, env);
   if (t.provider === "captcha") return !!env("C0MPUTE_CAPTCHA_URL");
   if (t.provider === "crawl") return !!(env("C0MPUTE_SCREENSHOT_URL") || env("C0MPUTE_CAPTCHA_URL"));
   return true;

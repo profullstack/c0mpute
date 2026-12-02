@@ -80,7 +80,7 @@ export async function handleSessionRpc(msg: Rpc, ctx: SessionCtx): Promise<objec
 export const TOOLS_ADMIN_MCP = [
   {
     name: "tools_catalog",
-    description: "The c0mpute tool catalog: tools c0mpute runs server-side (GitHub, Slack, Notion, Google, http.request, and keyless instant tools), with prices and whether you can run each now. Filter by `tools` patterns (github.*), `provider` or `tag`.",
+    description: "The c0mpute tool catalog: tools c0mpute runs server-side (GitHub, GitLab, Slack, Discord, Telegram, Notion, Linear, Jira, Confluence, Asana, Trello, ClickUp, Airtable, HubSpot, Shopify, Zendesk, Intercom, Cloudflare, Vercel, Sentry, PagerDuty, Mailchimp, Supabase, Todoist, Figma, Google, Microsoft 365 and more, http.request, and keyless instant tools), with prices and whether you can run each now. Filter by `tools` patterns (github.*), `provider` or `tag`.",
     inputSchema: { type: "object", properties: { tools: { type: "string", description: "Comma list of patterns, e.g. github.*,nichedb.search" }, provider: { type: "string" }, tag: { type: "string" } } },
     annotations: { title: "c0mpute tool catalog", readOnlyHint: true, openWorldHint: false },
   },
@@ -98,8 +98,8 @@ export const TOOLS_ADMIN_MCP = [
   },
   {
     name: "connections_add",
-    description: "Link an account with a token: provider github (personal access token), slack (bot token), notion (integration token) or http (base_url + token, optional header). The token is checked with the provider, then sealed; it is never shown again.",
-    inputSchema: { type: "object", properties: { provider: { type: "string", enum: ["github", "slack", "notion", "http"] }, token: { type: "string" }, label: { type: "string" }, base_url: { type: "string" }, header: { type: "string" } }, required: ["provider", "token"] },
+    description: "Link an account with a token: github (personal access token), slack (bot token), notion (integration token), gitlab, discord, telegram, linear, jira, confluence, asana, trello, clickup, airtable, hubspot, shopify, zendesk, intercom, cloudflare, vercel, sentry, pagerduty, mailchimp, supabase, todoist, figma, or http (base_url + token, optional header). Some need extra fields (jira/confluence: site + email; shopify: shop; zendesk: subdomain + email; trello: key); connections_list shows each provider's fields. The token is checked with the provider, then sealed; it is never shown again.",
+    inputSchema: { type: "object", properties: { provider: { type: "string", enum: PROVIDER_IDS.filter((id) => !!PROVIDERS[id].token) }, token: { type: "string" }, label: { type: "string" }, fields: { type: "object", description: "Extra values the provider needs, e.g. { site: \"acme\", email: \"me@acme.com\" }.", additionalProperties: { type: "string" } }, base_url: { type: "string" }, header: { type: "string" } }, required: ["provider", "token"] },
     annotations: { title: "Link an account", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
   {
@@ -132,7 +132,7 @@ export async function toolsAdminMcp(name: string, args: Record<string, unknown>,
     }
     if (name === "connections_add") {
       if (!caller.connections) return { text: "this sign-in cannot link accounts", isError: true };
-      const c = await createTokenConnection(deps.store, caller.owner, args, (p, s) => verifyToken(p, s));
+      const c = await createTokenConnection(deps.store, caller.owner, args, (p, s, m) => verifyToken(p, s, fetch, m));
       return { text: JSON.stringify(publicConnection(c)) };
     }
     if (name === "connections_remove") {

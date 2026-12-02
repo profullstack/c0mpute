@@ -42,7 +42,15 @@ export function authorizeUrl(provider: ProviderId, env: Env, site: string, p: { 
   return u.href;
 }
 
-export type TokenSet = { secret: OAuthSecret; expires_at?: number; scopes: string[]; account?: string };
+export type TokenSet = { secret: OAuthSecret; expires_at?: number; scopes: string[]; account?: string; fields?: Record<string, string> };
+
+/** Providers whose API host is per account learn it from the token answer (Salesforce: instance_url). */
+function instanceFields(provider: ProviderId, body: Record<string, unknown>): Record<string, string> | undefined {
+  if (provider !== "salesforce" || typeof body.instance_url !== "string") return undefined;
+  const m = /^https:\/\/([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)\.my\.salesforce\.com\/?$/i.exec(body.instance_url);
+  if (!m) throw new OAuthError("Salesforce returned an instance URL outside *.my.salesforce.com", 502);
+  return { instance: m[1].toLowerCase() };
+}
 
 function readTokens(provider: ProviderId, body: Record<string, unknown>, prev?: OAuthSecret): TokenSet {
   // Slack's v2 exchange puts the bot token at the top level (access_token) and a user token under authed_user.
@@ -58,6 +66,7 @@ function readTokens(provider: ProviderId, body: Record<string, unknown>, prev?: 
     expires_at: Number.isFinite(expires) && expires > 0 ? Date.now() + expires * 1000 : undefined,
     scopes: scope.split(/[\s,]+/).filter(Boolean),
     account: team ?? ws,
+    ...(instanceFields(provider, body) ? { fields: instanceFields(provider, body) } : {}),
   };
 }
 
@@ -68,7 +77,7 @@ async function tokenCall(provider: ProviderId, env: Env, params: Record<string, 
   const secret = env(spec.clientSecretEnv);
   const headers: Record<string, string> = { accept: "application/json", "content-type": "application/x-www-form-urlencoded" };
   const form = new URLSearchParams(params);
-  if (provider === "notion") headers.authorization = `Basic ${Buffer.from(`${id}:${secret}`).toString("base64")}`;
+  if (provider === "notion" || spec.tokenAuth === "basic") headers.authorization = `Basic ${Buffer.from(`${id}:${secret}`).toString("base64")}`;
   else {
     form.set("client_id", id);
     form.set("client_secret", secret);

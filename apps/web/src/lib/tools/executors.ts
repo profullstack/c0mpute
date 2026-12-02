@@ -10,15 +10,9 @@ import type { MoshDeps } from "../mosh/chat";
 import { execOpts, runMoshscript } from "../mosh/sandbox";
 import type { NetworkDeps, NetworkUser } from "./toolkits/network";
 
-export class ToolError extends Error {
-  constructor(
-    message: string,
-    public status = 400,
-    public code = "tool_error",
-  ) {
-    super(message);
-  }
-}
+import { ToolError } from "./errors";
+import { moduleExecutor } from "./providers/run";
+export { ToolError };
 
 export type ExecCtx = {
   /** The credential (token, or OAuth access token). Absent for instant tools. */
@@ -259,7 +253,9 @@ export function connectionBase(provider: ProviderId, meta: ConnectionMeta = {}):
     return meta.base_url;
   }
   if (provider === "google") return "https://www.googleapis.com";
-  return PROVIDERS[provider].apiBase as string;
+  const p = PROVIDERS[provider];
+  if (p.base) return p.base(meta);
+  return p.apiBase as string;
 }
 
 /** Build the target URL: base + path (+ query), refusing anything that would leave the base. */
@@ -493,5 +489,5 @@ export function executorFor(name: string): Exec | undefined {
   if (instant[name]) return instant[name];
   const [provider, action] = name.split(".");
   const table: Record<string, Record<string, Exec>> = { github, slack, notion, google, mosh };
-  return table[provider]?.[action];
+  return table[provider]?.[action] ?? moduleExecutor(name);
 }
