@@ -272,6 +272,14 @@ struct Inner {
     /// loads only the parts requests touch).
     parts: RwLock<HashMap<String, Arc<ManifestPart>>>,
     replicating: RwLock<HashSet<String>>,
+    /// Copies being fetched right now and not in the catalog yet, with the
+    /// groups being fetched (`None`: the whole site), keyed by pin id.
+    /// Chunks are stored once per node however many sites use them, and a
+    /// fetch skips a chunk that is already here, so garbage collection must
+    /// count these as live: deleting a shared chunk another site let go of
+    /// would leave the copy under way with a hole. See [`Inflight`].
+    inflight: std::sync::Mutex<HashMap<u64, (SiteRecord, Option<BTreeSet<u32>>)>>,
+    inflight_next: std::sync::atomic::AtomicU64,
     /// Sites whose copy keeps failing: (record seq, failures in a row, not
     /// before). See [`retry_wait`].
     retry_at: std::sync::Mutex<HashMap<String, (u64, u32, Instant)>>,
@@ -549,6 +557,8 @@ impl Hosting {
             manifests: RwLock::new(HashMap::new()),
             parts: RwLock::new(HashMap::new()),
             replicating: RwLock::new(HashSet::new()),
+            inflight: std::sync::Mutex::new(HashMap::new()),
+            inflight_next: std::sync::atomic::AtomicU64::new(0),
             retry_at: std::sync::Mutex::new(HashMap::new()),
             turn: AtomicUsize::new(0),
             stopped: std::sync::atomic::AtomicBool::new(false),
@@ -1668,6 +1678,7 @@ impl Hosting {
         if manifest.total_bytes() != rec.size || manifest.name() != rec.name {
             bail!("manifest does not match its record");
         }
+        let _inflight = self.pin_inflight(rec, None);
         let holders = self.0.map.read().await.fetch_sources(&rec.site_id);
         // Part by part for a parted manifest (its chunk list never sits in
         // memory whole), many chunks in flight; the root goes in last,
@@ -1803,6 +1814,7 @@ impl Hosting {
             bail!("manifest does not match its record");
         }
         let layout = self.layout(rec).await?;
+        let _inflight = self.pin_inflight(rec, Some(groups.iter().copied().collect()));
         // A newer version of a site this node holds: switch to it now,
         // holding every group whose chunks are already here, then fetch the
         // rest group by group. Waiting for every planned group of the new
@@ -2053,26 +2065,42 @@ impl Hosting {
         Ok(())
     }
 
-    /// The chunks (data and manifest) a held site needs kept.
-    async fn live_chunks_of(&self, rec: &SiteRecord, groups: Option<&BTreeSet<u32>>, live: &mut HashSet<String>) {
+    /// Keep `rec`'s chunks (the given groups, or all of them) live for
+    /// garbage collection until the returned guard drops.
+    fn pin_inflight(&self, rec: &SiteRecord, groups: Option<BTreeSet<u32>>) -> Inflight {
+        let id = self.0.inflight_next.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (rec.clone(), groups));
+        Inflight(self.clone(), id)
+    }
+
+    /// The chunks (data and manifest) a held site needs kept. False when
+    /// they cannot all be named (manifest or layout unreadable): the caller
+    /// must then delete nothing, since any chunk may be one of them.
+    async fn live_chunks_of(&self, rec: &SiteRecord, groups: Option<&BTreeSet<u32>>, live: &mut HashSet<String>) -> bool {
         live.insert(rec.manifest.clone());
         let Ok(m) = self.manifest(rec).await else {
-            return;
+            return false;
         };
         match groups {
             Some(gs) => {
                 if let Manifest::Parted(r) = &*m {
                     live.extend(r.parts.iter().map(|p| p.hash.clone()));
                 }
-                if let Ok(layout) = self.layout(rec).await {
-                    for g in gs {
-                        live.extend(layout.group(*g).iter().map(|h| h.to_hex()));
-                    }
+                let Ok(layout) = self.layout(rec).await else {
+                    return false;
+                };
+                for g in gs {
+                    live.extend(layout.group(*g).iter().map(|h| h.to_hex()));
                 }
             }
             // Whole: every chunk, parts included.
             None => live.extend(self.chunk_set(&rec.site_id, &m).await),
         }
+        true
     }
 
     /// Delete chunks of `old` that no held site (and not `keep`) still uses.
@@ -2088,8 +2116,22 @@ impl Hosting {
             let cat = self.0.catalog.read().await;
             (cat.sites.values().cloned().collect(), cat.stripes.clone())
         };
-        for r in held {
-            self.live_chunks_of(&r, stripes.get(&r.site_id), &mut live).await;
+        // Copies under way count too: their fetch skipped every chunk that
+        // was already here, shared with `old` or not.
+        let inflight: Vec<(SiteRecord, Option<BTreeSet<u32>>)> =
+            self.0.inflight.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        let mut complete = true;
+        for r in &held {
+            complete &= self.live_chunks_of(r, stripes.get(&r.site_id), &mut live).await;
+        }
+        for (r, gs) in &inflight {
+            complete &= self.live_chunks_of(r, gs.as_ref(), &mut live).await;
+        }
+        if !complete {
+            // Deleting on a partial view could take a chunk another site
+            // still uses; leaving garbage is the safe side.
+            warn!(site = %old.site_id, "hosting: garbage collection skipped, a site's chunk list is unreadable");
+            return;
         }
         let doomed = self.chunk_set(&old.site_id, &old_manifest).await;
         for h in doomed.into_iter().chain([old.manifest.clone()]) {
@@ -4108,6 +4150,16 @@ async fn with_absolute_meta(resp: Response, page_url: Option<&str>) -> Response 
 /// Bytes admitted for a copy that is still being fetched (see [`Hosting::admit`]).
 struct Reserved(Hosting, u64);
 
+/// A copy under way, kept live for garbage collection until dropped (after
+/// the copy is in the catalog, or failed). See [`Inner::inflight`].
+struct Inflight(Hosting, u64);
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        self.0.0.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
+
 impl Drop for Reserved {
     fn drop(&mut self) {
         self.0.0.reserving.fetch_sub(self.1, Ordering::Relaxed);
@@ -4183,6 +4235,79 @@ mod tests {
         assert!(!answer_passes(true, true), "the chunk was read from us while we asked for it");
         assert!(!answer_passes(false, false));
         assert!(!answer_passes(false, true));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn garbage_collection_keeps_chunks_a_copy_under_way_shares() {
+        // Two owners publish the same file. This node holds A, and is
+        // fetching B, whose fetch skipped the shared chunks because A's copy
+        // already put them here. A is let go meanwhile: its garbage
+        // collection must not take the chunks B is counting on.
+        unsafe { std::env::set_var("C0MPUTE_DISABLE_MDNS", "1") };
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ChunkStore::open(tmp.path().join("store")).await.unwrap().with_min_free_bytes(0);
+        let net = Arc::new(
+            Libp2pNetwork::spawn(
+                c0mpute_net::NetworkConfig::for_dir(tmp.path().join("id"))
+                    .with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()]),
+            )
+            .await
+            .unwrap(),
+        );
+        let h = Hosting::start(
+            net,
+            store.clone(),
+            Options {
+                hosts: true,
+                disk_override: Some((1 << 40, 2 << 40)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let shared: Vec<u8> = (0..(site::FILE_CHUNK_BYTES + 4097)).map(|i| (i % 253) as u8).collect();
+        let build = |name: &str, own: &[u8]| {
+            let d = tmp.path().join(format!("src-{name}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("shared.bin"), &shared).unwrap();
+            std::fs::write(d.join("own.txt"), own).unwrap();
+            let built = site::build_from_dir(&d, name).unwrap();
+            let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+            let rec = SiteRecord::sign(&kp, name, &built.manifest_hash(), 1, built.manifest.total_bytes(), vec![]).unwrap();
+            (built, rec)
+        };
+        let (a, rec_a) = build("a", b"only in a");
+        let (b, rec_b) = build("b", b"only in b");
+        let chunks = |built: &site::BuiltSite, path: &str| -> Vec<Hash> {
+            built.manifest.files[path].chunks.iter().map(|c| Hash::from_hex(c).unwrap()).collect()
+        };
+        let shared_chunks = chunks(&a, "shared.bin");
+        assert_eq!(shared_chunks.len(), 2);
+        assert_eq!(shared_chunks, chunks(&b, "shared.bin"), "same bytes, same chunks: stored once");
+        let only_a = chunks(&a, "own.txt");
+
+        h.publish_site(&a, rec_a.clone()).await.unwrap();
+        // B under way: its manifest is here, its shared chunks were skipped.
+        store.put(&b.stored().root).await.unwrap();
+        let pin = h.pin_inflight(&rec_b, None);
+
+        // A is let go (what drop_site does once its grace is over).
+        h.0.catalog.write().await.sites.remove(&rec_a.site_id);
+        h.collect_garbage(&rec_a, None).await;
+        for c in &shared_chunks {
+            assert!(store.has(c).await, "a chunk the copy under way shares was deleted");
+        }
+        for c in &only_a {
+            assert!(!store.has(c).await, "A's own chunks are garbage");
+        }
+
+        // Once nothing holds or fetches them, the shared chunks go too.
+        drop(pin);
+        h.collect_garbage(&rec_a, None).await;
+        for c in &shared_chunks {
+            assert!(!store.has(c).await, "unused chunks are collected");
+        }
     }
 
     #[tokio::test]
