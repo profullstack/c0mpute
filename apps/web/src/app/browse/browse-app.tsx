@@ -337,6 +337,7 @@ export default function BrowseApp() {
           </ul>
         </section>
       )}
+      <Plugins signedIn={rentals === undefined ? undefined : rentals !== null} />
       <section className="bw-section">
         <button className="bw-link bw-dim" onClick={() => setShowPaste((v) => !v)} aria-expanded={showPaste}>
           have a session link someone shared? open it
@@ -382,6 +383,103 @@ export default function BrowseApp() {
   );
 }
 
+type StoreExt = { slug: string; name: string; summary: string; version: string | null; icon_url: string | null; store_url: string; bundled: boolean };
+type Prefs = { on: string[]; off: string[]; enabled: string[] };
+
+/**
+ * The plugins a session starts with: TronBrowser store extensions
+ * (tronbrowser.dev/store). MarkSyncr and CoinPay Wallet are built in and on
+ * unless switched off; saved on the account, used from the next session.
+ */
+function Plugins({ signedIn }: { signedIn: boolean | undefined }) {
+  const [store, setStore] = useState<StoreExt[] | null>(null);
+  const [storeErr, setStoreErr] = useState<string | null>(null);
+  const [prefs, setPrefs] = useState<Prefs | null>(null);
+  const [max, setMax] = useState(12);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    fetch("/api/v1/rentals/extensions", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((j: { store?: StoreExt[]; store_error?: string | null; mine?: Prefs | null; max?: number }) => {
+        setStore(j.store ?? []);
+        setStoreErr(j.store_error ?? null);
+        if (j.mine) setPrefs(j.mine);
+        if (j.max) setMax(j.max);
+      })
+      .catch(() => setStoreErr("could not load the TronBrowser store"));
+  }, [signedIn]);
+
+  const isOn = (x: StoreExt) => (x.bundled ? !(prefs?.off ?? []).includes(x.slug) : (prefs?.on ?? []).includes(x.slug));
+  const toggle = async (x: StoreExt) => {
+    if (!signedIn) {
+      window.location.href = "/api/auth/coinpay/login?next=%2Fbrowse";
+      return;
+    }
+    const cur = prefs ?? { on: [], off: [], enabled: [] };
+    const on = x.bundled ? cur.on : isOn(x) ? cur.on.filter((s) => s !== x.slug) : [...cur.on, x.slug];
+    const off = !x.bundled ? cur.off : isOn(x) ? [...cur.off, x.slug] : cur.off.filter((s) => s !== x.slug);
+    if (on.length > max) return setMsg(`at most ${max} store plugins`);
+    setBusy(true);
+    setMsg("");
+    try {
+      const r = await fetch("/api/v1/rentals/extensions", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ on, off }) });
+      const j = (await r.json().catch(() => ({}))) as { mine?: Prefs; error?: { message?: string } };
+      if (!r.ok || !j.mine) return setMsg(j.error?.message ?? `c0mpute.com answered ${r.status}`);
+      setPrefs(j.mine);
+      setMsg("saved: your next session starts with these");
+    } catch {
+      setMsg("could not save; try again");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="bw-section" aria-labelledby="bw-plugins">
+      <h2 id="bw-plugins">plugins</h2>
+      <p className="bw-dim">
+        Extensions from the <a href="https://tronbrowser.dev/store/">TronBrowser store</a> your sessions start with. MarkSyncr (bookmark sync) and CoinPay Wallet are built in. Changes apply to your next session
+        {signedIn === false ? "; sign in to choose" : ""}.
+      </p>
+      {storeErr && <p className="bw-warn">{storeErr}</p>}
+      {store === null && !storeErr && <p className="bw-dim">loading the store...</p>}
+      {store && (
+        <ul className="bw-list bw-plugins">
+          {store.map((x) => (
+            <li key={x.slug} className="bw-card bw-plugin">
+              {x.icon_url ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img className="bw-plugin-icon" src={x.icon_url} alt="" width={28} height={28} />
+              ) : (
+                <span className="bw-plugin-icon" aria-hidden="true" />
+              )}
+              <span className="bw-plugin-text">
+                <a href={x.store_url}>{x.name}</a> {x.bundled && <span className="bw-dim">(built in)</span>}
+                <br />
+                <span className="bw-dim">{x.summary}</span>
+              </span>
+              <label className="bw-switch">
+                <input type="checkbox" checked={signedIn ? isOn(x) : x.bundled} disabled={busy || signedIn === undefined} onChange={() => toggle(x)} aria-label={`${x.name} in new sessions`} />
+                {(signedIn ? isOn(x) : x.bundled) ? "on" : "off"}
+              </label>
+            </li>
+          ))}
+        </ul>
+      )}
+      {msg && (
+        <p className="bw-dim" role="status">
+          {msg}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** tronbrowser.dev's own sign-in for the browser's built-in TronBrowser features (CoinPay OAuth), run inside the session. */
+const TRONBROWSER_SIGN_IN = "https://tronbrowser.dev/api/auth/ext-login?redirect=" + encodeURIComponent("https://tronbrowser.dev/ext-callback.html?src=tb");
+
 function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSession; gateway: string; initialUrl?: string; onClose: () => void }) {
   const control = session.m === "control";
   const ws = useRef<WebSocket | null>(null);
@@ -403,14 +501,19 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   const [copied, setCopied] = useState("");
   // The hidden input that carries keys to the remote page has focus.
   const [typing, setTyping] = useState(false);
+  // Extensions loaded in the remote browser (its toolbar is not in the screencast, so they are listed here).
+  const [exts, setExts] = useState<{ id: string; name: string; popup: string | null }[] | null>(null);
+  const [extOpen, setExtOpen] = useState(false);
 
-  const send = useCallback((method: string, params: Record<string, unknown> = {}, onPage = true) => {
+  // onPage: true sends to the attached tab, false to the browser, a string to that CDP session.
+  const send = useCallback((method: string, params: Record<string, unknown> = {}, onPage: boolean | string = true) => {
     const s = ws.current;
     if (!s || s.readyState !== WebSocket.OPEN) return Promise.resolve({} as Record<string, unknown>);
     const id = nextId.current++;
     return new Promise<Record<string, unknown>>((res) => {
       pending.current.set(id, res);
-      s.send(JSON.stringify({ id, method, params, ...(onPage && sessionId.current ? { sessionId: sessionId.current } : {}) }));
+      const sid = typeof onPage === "string" ? onPage : onPage ? sessionId.current : null;
+      s.send(JSON.stringify({ id, method, params, ...(sid ? { sessionId: sid } : {}) }));
     });
   }, []);
 
@@ -710,6 +813,47 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
     };
   }, [control, live, pasteLocal]);
 
+  const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms))]);
+  /** Find the extensions running in the remote browser: attach to each extension worker and read its manifest. */
+  const loadExtensions = async () => {
+    setExtOpen(true);
+    setExts(null);
+    const t = (await send("Target.getTargets", {}, false)) as { targetInfos?: { targetId: string; type: string; url: string }[] };
+    const cands = (t.targetInfos ?? []).filter((x) => /worker|background_page/.test(x.type) && (!x.url || x.url.startsWith("chrome-extension://")));
+    const found = new Map<string, { id: string; name: string; popup: string | null }>();
+    await Promise.all(
+      cands.map(async (c) => {
+        const a = (await within(send("Target.attachToTarget", { targetId: c.targetId, flatten: true }, false), 4000)) as { sessionId?: string } | null;
+        if (!a?.sessionId) return;
+        const r = (await within(
+          send(
+            "Runtime.evaluate",
+            {
+              expression:
+                "(() => { const m = globalThis.chrome?.runtime?.getManifest?.(); return m ? JSON.stringify({ id: chrome.runtime.id, name: m.name, popup: (m.action || m.browser_action || {}).default_popup || null }) : null })()",
+              returnByValue: true,
+            },
+            a.sessionId,
+          ),
+          4000,
+        )) as { result?: { value?: string | null } } | null;
+        send("Target.detachFromTarget", { sessionId: a.sessionId }, false);
+        try {
+          const v = r?.result?.value ? (JSON.parse(r.result.value) as { id: string; name: string; popup: string | null }) : null;
+          if (v?.id) found.set(v.id, v);
+        } catch {
+          /* not an extension */
+        }
+      }),
+    );
+    setExts([...found.values()].sort((x, y) => x.name.localeCompare(y.name)));
+  };
+  const openTab = async (url: string) => {
+    setExtOpen(false);
+    const c = (await send("Target.createTarget", { url }, false)) as { targetId?: string };
+    if (c.targetId) attach(c.targetId);
+  };
+
   const navigate = async (to: string) => {
     const url = urlFromBar(to);
     if (!url) return;
@@ -796,6 +940,36 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           spellCheck={false}
         />
         {control && (
+          <button
+            type="button"
+            className="bw-nav"
+            aria-label="sign in to TronBrowser"
+            title="sign in to TronBrowser (with CoinPay) in this browser"
+            onClick={async () => {
+              const c = (await send("Target.createTarget", { url: TRONBROWSER_SIGN_IN }, false)) as { targetId?: string };
+              if (c.targetId) attach(c.targetId);
+            }}
+          >
+            ⚿
+          </button>
+        )}
+        {control && (
+          <button
+            type="button"
+            className="bw-nav"
+            aria-label="plugin store"
+            title="TronBrowser plugin store (install into this session)"
+            onClick={() => openTab("https://tronbrowser.dev/store/")}
+          >
+            ⧉
+          </button>
+        )}
+        {control && (
+          <button type="button" className="bw-nav" aria-label="extensions" title="extensions in this browser" aria-expanded={extOpen} onClick={() => (extOpen ? setExtOpen(false) : loadExtensions())}>
+            🧩
+          </button>
+        )}
+        {control && (
           <button type="button" className="bw-nav" aria-label="keyboard" onClick={() => keys.current?.focus()}>
             ⌨
           </button>
@@ -840,6 +1014,32 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           ✕
         </button>
       </form>
+      {extOpen && (
+        <div className="bw-ext" role="menu" aria-label="extensions">
+          {exts === null && <p className="bw-dim">looking for extensions...</p>}
+          {exts?.length === 0 && <p className="bw-dim">no extensions are running in this browser</p>}
+          {exts?.map((x) => (
+            <div key={x.id} className="bw-ext-row">
+              <span>{x.name}</span>
+              {x.popup ? (
+                <button className="bw-btn" role="menuitem" onClick={() => openTab(`chrome-extension://${x.id}/${x.popup!.replace(/^\//, "")}`)}>
+                  open
+                </button>
+              ) : (
+                <span className="bw-dim">runs in the background</span>
+              )}
+            </div>
+          ))}
+          <p className="bw-row">
+            <button className="bw-btn bw-quiet" role="menuitem" onClick={() => openTab("chrome://extensions/")}>
+              manage extensions
+            </button>
+            <button className="bw-btn bw-quiet" role="menuitem" onClick={() => openTab("https://tronbrowser.dev/store/")}>
+              plugin store
+            </button>
+          </p>
+        </div>
+      )}
       {!control && <p className="bw-banner">watching only: this link cannot click, type or navigate</p>}
       {copied && <p className="bw-banner">{copied} copied</p>}
       <div

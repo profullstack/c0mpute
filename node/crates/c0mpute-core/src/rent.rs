@@ -188,6 +188,22 @@ pub struct Desired {
     pub ssh_key: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// Browser sessions: TronBrowser store plugins (slugs) the container
+    /// fetches at start (TRON_EXTENSIONS), and built-in ones it leaves out
+    /// (TRON_EXTENSIONS_OFF).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions_off: Vec<String>,
+}
+
+/// Store plugins one browser session may fetch.
+pub const MAX_EXTENSIONS: usize = 12;
+
+/// A TronBrowser store slug: lowercase letters, digits and dashes, 1-64
+/// (same rule as c0mpute.com, apps/web/src/lib/rentals/extensions.ts).
+pub fn valid_extension(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -226,6 +242,15 @@ pub fn refuse(d: &Desired, cfg: &RentConfig, now: u64) -> Option<String> {
     }
     if d.expires > now + u64::from(MAX_DAYS) * 86_400 + 86_400 {
         return Some("expiry is more than 30 days out".into());
+    }
+    if d.kind != Kind::Browser && !(d.extensions.is_empty() && d.extensions_off.is_empty()) {
+        return Some("plugins are for browser sessions only".into());
+    }
+    if d.extensions.len() > MAX_EXTENSIONS || d.extensions_off.len() > MAX_EXTENSIONS {
+        return Some(format!("at most {MAX_EXTENSIONS} plugins"));
+    }
+    if !d.extensions.iter().chain(&d.extensions_off).all(|s| valid_extension(s)) {
+        return Some("a plugin is not a TronBrowser store slug".into());
     }
     match d.kind {
         Kind::Shell if !d.ssh_key.as_deref().is_some_and(valid_ssh_key) => Some("a shell needs one valid SSH public key".into()),
@@ -309,7 +334,15 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
             env.push(("VNC_RESOLUTION".into(), crate::desktop::DEFAULT_RESOLUTION.into()));
             env.push(("VNC_VIEW_ONLY".into(), "false".into()));
         }
-        Kind::Browser => env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into())),
+        Kind::Browser => {
+            env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into()));
+            if !d.extensions.is_empty() {
+                env.push(("TRON_EXTENSIONS".into(), d.extensions.join(",")));
+            }
+            if !d.extensions_off.is_empty() {
+                env.push(("TRON_EXTENSIONS_OFF".into(), d.extensions_off.join(",")));
+            }
+        }
         // Never a container (rent_mac runs it).
         Kind::Mac => {}
     }
@@ -739,7 +772,7 @@ mod tests {
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop";
 
     fn shell(id: &str, exp: u64) -> Desired {
-        Desired { id: id.into(), kind: Kind::Shell, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: None }
+        Desired { id: id.into(), kind: Kind::Shell, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: None, extensions: vec![], extensions_off: vec![] }
     }
 
     #[test]
@@ -757,13 +790,13 @@ mod tests {
         assert!(Kind::Shell.image().contains("@sha256:") && Kind::Desktop.image().contains("@sha256:"));
         // The CMD waits on the expiry file, so the box ends itself at expiry.
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
-        let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()) };
+        let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] };
         let a = create_argv(&d, 28002);
         let j = a.join(" ");
         assert!(j.contains("--shm-size 1g") && j.contains("-p 127.0.0.1:28002:5901/tcp") && j.contains("VNC_PW=Correct-Horse-9") && j.contains("--memory 4096m"));
         assert!(!a.iter().any(|x| x == "--cap-add"), "the desktop keeps no capabilities");
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
-        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()) };
+        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] };
         let a = create_argv(&b, 28003);
         let j = a.join(" ");
         assert!(j.contains("-p 127.0.0.1:28003:9222/tcp") && j.contains("--shm-size 1g") && j.contains("--memory 2048m") && j.contains("TRON_WINDOW=1280,800"), "{j}");
@@ -772,6 +805,18 @@ mod tests {
         assert!(a.contains(&Kind::Browser.image().to_string()) && Kind::Browser.image().contains("@sha256:"));
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
         assert!(refuse(&Desired { password: None, ..b.clone() }, &RentConfig::default(), 1).is_some(), "a browser needs its secret");
+        // Plugins: store slugs to fetch and built-ins to drop travel as env, and only valid slugs.
+        assert!(!j.contains("TRON_EXTENSIONS"), "no plugins: no env");
+        let p = Desired { extensions: vec!["defpromo".into(), "b1dz-sync".into()], extensions_off: vec!["marksyncr".into()], ..b.clone() };
+        let pj = create_argv(&p, 28003).join(" ");
+        assert!(pj.contains("TRON_EXTENSIONS=defpromo,b1dz-sync") && pj.contains("TRON_EXTENSIONS_OFF=marksyncr"), "{pj}");
+        let soon = 2_000_000_000 - 3_600;
+        assert_eq!(refuse(&p, &RentConfig::default(), soon), None);
+        for bad in ["UPPER", "-x", "a b", "../x", "a,b", ""] {
+            assert!(refuse(&Desired { extensions: vec![bad.into()], ..b.clone() }, &RentConfig::default(), soon).is_some(), "{bad:?}");
+        }
+        assert!(refuse(&Desired { extensions: (0..13).map(|i| format!("x{i}")).collect(), ..b.clone() }, &RentConfig::default(), soon).is_some());
+        assert!(refuse(&Desired { kind: Kind::Desktop, extensions: vec!["defpromo".into()], ..b.clone() }, &RentConfig::default(), soon).is_some());
         assert_eq!(Kind::parse("browser"), Some(Kind::Browser));
     }
 
@@ -866,7 +911,7 @@ mod tests {
     }
 
     fn mac(id: &str, exp: u64) -> Desired {
-        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()) }
+        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] }
     }
 
     #[test]
