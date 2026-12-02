@@ -72,6 +72,12 @@ describe("moshBlocks / isShebangScript", () => {
     const t = "<think>```mosh\nsay(1)\n```</think>\n```js\nsay(2)\n```\n```mosh\nsay(3)\n```\n```moshscript\nsay(4)\n```";
     expect(moshBlocks(t).map((b) => b.trim())).toEqual(["say(3)", "say(4)"]);
   });
+  test("typographic quotes in a block become ASCII", () => {
+    expect(moshBlocks("```mosh\nsay($(python3 -c \u2019print(1)\u2019), \u201Cx\u201D)\n```")).toEqual([`say($(python3 -c 'print(1)'), "x")\n`]);
+  });
+  test("the prompt's example picks an image that has python", () => {
+    expect(MOSH_PROMPT).toContain('$.config({ image: "python" })');
+  });
   test("a shebang message is a script", () => {
     expect(isShebangScript("#!/usr/bin/env moshscript\nsay($(uname -m))")).toBe(true);
     expect(isShebangScript("#!/bin/sh\necho hi")).toBe(false);
