@@ -271,6 +271,12 @@ describe("chat default", () => {
     expect(wantsNetworkTools({}, req(`${q} $(date)`), noEnv)).toBe(false);
     expect(wantsNetworkTools({}, req(q), (n) => (n === "C0MPUTE_CHAT_NETWORK_TOOLS" ? "off" : ""))).toBe(false);
   });
+  test("with chat plugins on, only when the message also asks for posts, products, prices...", () => {
+    expect(wantsNetworkTools({}, req("what's new on the ThreatCrush blog?"), noEnv, { withPlugins: true })).toBe(true);
+    expect(wantsNetworkTools({}, req("summarize the latest p0dcasters episode about AI"), noEnv, { withPlugins: true })).toBe(true);
+    expect(wantsNetworkTools({}, req("open an issue on the threatcrush repo about the login bug"), noEnv, { withPlugins: true })).toBe(false);
+    expect(wantsNetworkTools({}, req("open an issue on the threatcrush repo about the login bug"), noEnv)).toBe(true);
+  });
   test("the hint joins the caller's system prompt instead of replacing it", () => {
     const out = withNetworkHint([{ role: "system", content: "be brief" }, { role: "user", content: "hi" }]);
     expect(out).toHaveLength(2);
