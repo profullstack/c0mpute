@@ -487,6 +487,17 @@ function Plugins({ signedIn }: { signedIn: boolean | undefined }) {
 // hosts the browser can read everything in it.
 const C0MPUTE_SIGN_IN = "https://c0mpute.com/signin?next=%2Faccount";
 
+// Screencast JPEG quality, and the lower one a slow link drops to.
+const CAST_QUALITY = 50;
+const CAST_QUALITY_SLOW = 40;
+// How much staler than the best frame the typical frame may arrive before the link counts as slow.
+const SLOW_LAG_MS = 250;
+// Pointer moves are coalesced: at most one per MOVE_MS, always the latest position.
+const MOVE_MS = 16;
+
+/** The parts of a pointer event a mouse event to the remote page needs. */
+type MouseLike = { clientX: number; clientY: number; altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; button?: number };
+
 function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSession; gateway: string; initialUrl?: string; onClose: () => void }) {
   const control = session.m === "control";
   const ws = useRef<WebSocket | null>(null);
@@ -495,6 +506,10 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   const sessionId = useRef<string | null>(null);
   const meta = useRef<Meta>({ deviceWidth: 1280, deviceHeight: 800 });
   const img = useRef<HTMLImageElement | null>(null);
+  const castSize = useRef({ maxWidth: 1280, maxHeight: 800 });
+  const castQuality = useRef(CAST_QUALITY);
+  const frameAges = useRef<number[]>([]);
+  const bestAge = useRef(Infinity);
   const keys = useRef<HTMLInputElement | null>(null);
   const openedInitial = useRef(false);
   const retries = useRef(0);
@@ -594,11 +609,37 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
         send("Runtime.evaluate", { expression: SELECT_HOOK }).catch(() => {});
       }
       const box = img.current?.parentElement?.getBoundingClientRect();
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      await send("Page.startScreencast", { format: "jpeg", quality: 70, maxWidth: Math.round((box?.width ?? 1280) * dpr), maxHeight: Math.round((box?.height ?? 800) * dpr), everyNthFrame: 1 });
+      // Frames at CSS size (never 2x) and quality 50: roughly a third of the bytes of 2x/70,
+      // which is most of what a frame costs to cross the network.
+      const dpr = Math.min(1, window.devicePixelRatio || 1);
+      castSize.current = { maxWidth: Math.round((box?.width ?? 1280) * dpr), maxHeight: Math.round((box?.height ?? 800) * dpr) };
+      castQuality.current = CAST_QUALITY;
+      frameAges.current = [];
+      bestAge.current = Infinity;
+      await send("Page.startScreencast", { format: "jpeg", quality: CAST_QUALITY, ...castSize.current, everyNthFrame: 1 });
     },
     [send, control],
   );
+
+  // A slow link restarts the screencast at a lower quality so frames get smaller. Slow
+  // means frames arrive stale: how long after capture (metadata.timestamp) a frame shows
+  // up, minus the best seen so far (that cancels clock skew and the fixed path delay).
+  // Staleness, not the gap between frames, because a quiet page sends few frames anyway.
+  const noteFrame = useCallback((captured?: number) => {
+    if (castQuality.current <= CAST_QUALITY_SLOW || typeof captured !== "number") return;
+    const age = Date.now() - captured * 1000;
+    const f = frameAges.current;
+    f.push(age);
+    if (f.length > 9) f.shift();
+    if (f.length < 9) return;
+    const best = Math.min(...f, bestAge.current);
+    bestAge.current = best;
+    const lags = f.map((a) => a - best).sort((a, b) => a - b);
+    if (lags[4] <= SLOW_LAG_MS) return;
+    castQuality.current = CAST_QUALITY_SLOW;
+    send("Page.stopScreencast").catch(() => {});
+    send("Page.startScreencast", { format: "jpeg", quality: CAST_QUALITY_SLOW, ...castSize.current, everyNthFrame: 1 }).catch(() => {});
+  }, [send]);
 
   useEffect(() => {
     let closedByUs = false;
@@ -688,6 +729,9 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           const md = p.metadata as Meta | undefined;
           if (md) meta.current = { deviceWidth: md.deviceWidth, deviceHeight: md.deviceHeight };
           if (img.current) img.current.src = `data:image/jpeg;base64,${p.data}`;
+          noteFrame((md as { timestamp?: number } | undefined)?.timestamp);
+          // Newer hosts ack every frame themselves and drop this ack; older hosts
+          // need it before Chrome sends the next frame.
           s.send(JSON.stringify({ id: nextId.current++, method: "Page.screencastFrameAck", params: { sessionId: p.sessionId }, sessionId: m.sessionId }));
           break;
         }
@@ -717,7 +761,7 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
       sessionId.current = null;
       pending.current.clear();
     };
-  }, [gateway, session, attempt, send, attach, control, initialUrl]);
+  }, [gateway, session, attempt, send, attach, control, initialUrl, noteFrame]);
 
   // A tab closed under us: move to another.
   useEffect(() => {
@@ -754,7 +798,7 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
     setMenu({ ...m, left, top, maxHeight });
   };
 
-  const mouse = (type: string, e: React.PointerEvent | React.MouseEvent, extra: Record<string, unknown> = {}) => {
+  const mouse = (type: string, e: MouseLike, extra: Record<string, unknown> = {}) => {
     if (!control) return;
     const pt = point(e);
     if (!pt) return;
@@ -762,7 +806,27 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
     send("Input.dispatchMouseEvent", { type, x: pt.x, y: pt.y, modifiers: modifiers(e), button: type === "mouseMoved" ? "none" : button, clickCount: type === "mouseMoved" ? 0 : 1, ...extra });
   };
 
+  // Pointer moves: at most one per MOVE_MS, always the newest position (a move
+  // that comes early waits, and any later one replaces it).
   const lastMove = useRef(0);
+  const pendingMove = useRef<MouseLike | null>(null);
+  const moveTimer = useRef<number | null>(null);
+  const flushMove = () => {
+    if (moveTimer.current !== null) window.clearTimeout(moveTimer.current);
+    moveTimer.current = null;
+    const m = pendingMove.current;
+    pendingMove.current = null;
+    if (!m) return;
+    lastMove.current = performance.now();
+    mouse("mouseMoved", m);
+  };
+  const queueMove = (e: React.PointerEvent) => {
+    pendingMove.current = { clientX: e.clientX, clientY: e.clientY, altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey };
+    if (moveTimer.current !== null) return;
+    const wait = lastMove.current + MOVE_MS - performance.now();
+    if (wait <= 0) flushMove();
+    else moveTimer.current = window.setTimeout(flushMove, wait);
+  };
   const mac = useRef(false);
   useEffect(() => {
     mac.current = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -1099,22 +1163,19 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
               return;
             }
             (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+            flushMove();
             mouse("mousePressed", e);
             focusKeys();
           }}
           onPointerUp={(e) => {
+            flushMove();
             mouse("mouseReleased", e);
             if (control) refreshSelection();
             // iOS opens the keyboard only for a focus inside the gesture's end.
             focusKeys();
             if (control && e.button === 0) void openSelect(e.clientX, e.clientY);
           }}
-          onPointerMove={(e) => {
-            const now = performance.now();
-            if (now - lastMove.current < 40) return;
-            lastMove.current = now;
-            mouse("mouseMoved", e);
-          }}
+          onPointerMove={queueMove}
         />
         {menu && (
           <div

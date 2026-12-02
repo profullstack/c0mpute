@@ -78,6 +78,22 @@ travels inside TLS, never in a URL; links keep it after `#`
 (`https://c0mpute.com/browse#b=<base64url {v,id,w,a,m,vt?,e}>`). The gateway can read the CDP it relays;
 `c0mpute rent cdp` is end to end (Noise to the host's key).
 
+### Latency
+
+Chrome sends the next `Page.screencastFrame` only after the previous one is acked, so a viewer that acks gets at
+most one frame per round trip viewer, gateway, host (about 5 fps from the US to a Vienna host). The host therefore
+acks every frame itself the moment Chrome sends it (`relay_cdp`), and keeps only the newest unsent frame per tab:
+a frame still waiting to be written to the stream when a newer one arrives is dropped, never queued. Other CDP
+messages are never dropped and keep their order, and go out ahead of a waiting frame. The client's own
+`Page.screencastFrameAck` is answered by the host with an empty result and not passed to Chrome (no double ack);
+the viewer keeps sending it so it still works with older hosts, and the host works with older viewers. Reading
+the client's messages (input) never waits behind a frame being written. Agents that screencast through
+`c0mpute rent cdp` get the same newest-frame behaviour (a recording on a slow link has fewer frames, not older ones).
+
+The viewer asks for small frames: JPEG quality 50 at the viewport's CSS size (no 2x), and drops to 40 when
+frames arrive more than 250 ms staler than the best it has seen (from the frame's capture timestamp). Pointer
+moves go out at most every 16 ms, coalesced so the newest position wins.
+
 ## Scallion egress: not offered yet
 
 Sessions can ask for `egress: "scallion"`. Today that is refused (409 `scallion_unavailable`) instead of silently
