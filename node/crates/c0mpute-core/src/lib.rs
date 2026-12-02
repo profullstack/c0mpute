@@ -121,8 +121,11 @@ use tracing::info;
 /// once per message ("Send Queue full" for a stuck peer, which the swarm now
 /// disconnects; "GRAFT: ignoring request from direct peer" when an mDNS
 /// neighbour is explicit on our side only, answered with a PRUNE), and they
-/// buried every other line of the worker log and TUI. `RUST_LOG` still wins.
-pub const DEFAULT_FILTER: &str = "info,c0mpute=debug,libp2p_gossipsub=error";
+/// buried every other line of the worker log and TUI. `libp2p_mdns` is held
+/// at `error` for the same reason: it WARNs once per excluded address every
+/// discovery cycle ("TxtRecordTooLong" for our long relay-circuit multiaddrs,
+/// which are not LAN-reachable anyway), flooding the log. `RUST_LOG` still wins.
+pub const DEFAULT_FILTER: &str = "info,c0mpute=debug,libp2p_gossipsub=error,libp2p_mdns=error";
 
 /// Convenience: install a default `tracing-subscriber` for the binary.
 pub fn init_tracing() -> Result<()> {
