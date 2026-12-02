@@ -810,12 +810,13 @@ mod tests {
         let p = Desired { extensions: vec!["defpromo".into(), "b1dz-sync".into()], extensions_off: vec!["marksyncr".into()], ..b.clone() };
         let pj = create_argv(&p, 28003).join(" ");
         assert!(pj.contains("TRON_EXTENSIONS=defpromo,b1dz-sync") && pj.contains("TRON_EXTENSIONS_OFF=marksyncr"), "{pj}");
-        assert!(refuse(&p, &RentConfig::default(), 1).is_none());
+        let soon = 2_000_000_000 - 3_600;
+        assert_eq!(refuse(&p, &RentConfig::default(), soon), None);
         for bad in ["UPPER", "-x", "a b", "../x", "a,b", ""] {
-            assert!(refuse(&Desired { extensions: vec![bad.into()], ..b.clone() }, &RentConfig::default(), 1).is_some(), "{bad:?}");
+            assert!(refuse(&Desired { extensions: vec![bad.into()], ..b.clone() }, &RentConfig::default(), soon).is_some(), "{bad:?}");
         }
-        assert!(refuse(&Desired { extensions: (0..13).map(|i| format!("x{i}")).collect(), ..b.clone() }, &RentConfig::default(), 1).is_some());
-        assert!(refuse(&Desired { kind: Kind::Desktop, extensions: vec!["defpromo".into()], ..b.clone() }, &RentConfig::default(), 1).is_some());
+        assert!(refuse(&Desired { extensions: (0..13).map(|i| format!("x{i}")).collect(), ..b.clone() }, &RentConfig::default(), soon).is_some());
+        assert!(refuse(&Desired { kind: Kind::Desktop, extensions: vec!["defpromo".into()], ..b.clone() }, &RentConfig::default(), soon).is_some());
         assert_eq!(Kind::parse("browser"), Some(Kind::Browser));
     }
 
