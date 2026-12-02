@@ -1,0 +1,52 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# Optional, off unless you install it. torlink (npm `@profullstack/torlink`, CLI
+# `torlnk`) is a BitTorrent client with an HTTP add-API and a file server. This
+# turns a node into a seedbox its operator manages from BitTorrented
+# (https://bittorrented.com/seedboxes), and whose downloads they can share as a
+# station on nixamp (https://nixamp.com). Its source lives upstream; this
+# directory is the marketplace wrapper.
+#
+# `c0mpute plugin install torlink`:
+#   1. downloads BitTorrented's installer (bittorrented.com/torlink/install.sh)
+#      to a file and runs it as the current user: Node via mise if needed, the
+#      torlink CLI, its add-API (:9161) and file server (:9160) under systemd
+#      --user with a watchdog and an hourly self-update, and the two firewall
+#      ports when passwordless sudo allows,
+#   2. prints a connect code: paste it into BitTorrented and the node is a
+#      seedbox on that account, with no SSH,
+#   3. prints the nixamp command that shares the same folder.
+# The access token is made on the node and never leaves it except in that code.
+# Nothing is downloaded or seeded until the operator adds a torrent, and the
+# c0mpute config is not changed.
+
+[module]
+id          = "torlink"
+name        = "torlink — a seedbox on your node, managed from BitTorrented"
+version     = "0.3.164"
+kind        = "service"
+category    = "media"
+status      = "available"
+description = "Optional: install torlink on a node and connect it to BitTorrented as a seedbox you manage from the browser, with no SSH. Share its downloads as a nixamp station. Needs Node 22+ (installed for you)."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://bittorrented.com/seedboxes"
+source      = "https://github.com/profullstack/media-streamer"
+keywords    = ["torrent", "bittorrent", "seedbox", "torlink", "bittorrented", "nixamp", "files"]
+
+[module.requirements]
+c0mpute      = ">=0.3.107"
+os           = ["linux"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["network:ingress"]
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "torlnk"
+# Standalone CLI on PATH; run it as `torlnk <args>`.
+
+[module.surfaces]
+cli = "torlnk"
+
+[module.config.defaults]
+enabled = false
