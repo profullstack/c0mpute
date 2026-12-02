@@ -1,4 +1,4 @@
-# c0mpute db: PostgreSQL 17 + pgvector as a c0mpute app (see dips/0047-postgres-on-c0mpute.md).
+# c0mpute db: PostgreSQL 17 + pgvector + PostGIS as a c0mpute app (see dips/0047-postgres-on-c0mpute.md).
 #
 # Deployed by `c0mpute db create <name>` (or by hand: `c0mpute apps deploy plugins/postgres/app
 # --name <name> --port 8080 --health /health --state /data`). Postgres listens on 127.0.0.1 only;
@@ -8,6 +8,13 @@ FROM oven/bun:1.2.23-debian AS bun
 
 FROM pgvector/pgvector:0.8.0-pg17
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+# GIS: PostGIS (geometry/geography, GeoJSON), pgRouting (routes over road graphs) and H3 (hexagonal
+# grid, with h3_postgis bindings), from the PGDG apt repo the postgres image already uses.
+# cube, earthdistance, pg_trgm, fuzzystrmatch and btree_gist ship with postgres itself (contrib).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      postgresql-17-postgis-3 postgresql-17-postgis-3-scripts postgresql-17-pgrouting postgresql-17-h3 \
+ && rm -rf /var/lib/apt/lists/*
 COPY entrypoint.sh server.ts /app/
 # Explicit modes: COPY keeps the build context's (often 0600), and everything runs as postgres.
 RUN chmod 0755 /app /app/entrypoint.sh && chmod 0644 /app/server.ts

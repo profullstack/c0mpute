@@ -1,4 +1,4 @@
-// c0mpute db HTTP API: PostgreSQL 17 + pgvector behind one Bearer token.
+// c0mpute db HTTP API: PostgreSQL 17 + pgvector + PostGIS behind one Bearer token.
 //
 // The c0mpute app gateway carries HTTP only (700 KiB request, 5 MiB response, 15 s), so this is the
 // door to the database until the TCP endpoint lands (dips/0047, phase 2). Postgres itself listens on
@@ -86,8 +86,25 @@ async function readJson(req: Request): Promise<any> {
   }
 }
 
+/**
+ * Extensions every database has, created at each start so databases made before an extension
+ * was added get it on their next redeploy. Order matters: pgrouting and h3_postgis need postgis.
+ * A missing one is logged and skipped rather than keeping the database down.
+ */
+export const EXTENSIONS = [
+  'vector', 'postgis', 'postgis_topology', 'pgrouting', 'h3', 'h3_postgis',
+  'cube', 'earthdistance', 'pg_trgm', 'fuzzystrmatch', 'btree_gist',
+];
+
 async function ensureSchema() {
   await db.unsafe(`CREATE EXTENSION IF NOT EXISTS vector`);
+  for (const ext of EXTENSIONS.slice(1)) {
+    try {
+      await db.unsafe(`CREATE EXTENSION IF NOT EXISTS ${ext} CASCADE`);
+    } catch (e) {
+      console.error(`extension ${ext} not available: ${(e as Error).message}`);
+    }
+  }
   await db.unsafe(`CREATE TABLE IF NOT EXISTS c0mpute_collections (
     name text PRIMARY KEY, dim int NOT NULL, metric text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`);
 }
@@ -125,7 +142,7 @@ async function route(req: Request): Promise<Response> {
   if (path === '/health' || path === '/') {
     try {
       await db`SELECT 1`;
-      return json({ ok: true, service: 'c0mpute-db', engine: 'postgres+pgvector' });
+      return json({ ok: true, service: 'c0mpute-db', engine: 'postgres+pgvector+postgis' });
     } catch (e) {
       return json({ ok: false, error: String((e as Error).message || e) }, 503);
     }
@@ -136,6 +153,8 @@ async function route(req: Request): Promise<Response> {
   if (path === '/v1/info' && method === 'GET') {
     const [v] = await db`SELECT version() AS version, current_setting('server_version') AS server_version,
       (SELECT extversion FROM pg_extension WHERE extname = 'vector') AS pgvector,
+      (SELECT extversion FROM pg_extension WHERE extname = 'postgis') AS postgis,
+      (SELECT jsonb_object_agg(extname, extversion) FROM pg_extension WHERE extname <> 'plpgsql') AS extensions,
       pg_database_size(current_database())::bigint AS size_bytes,
       (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database())::int AS connections,
       current_setting('max_connections')::int AS max_connections,

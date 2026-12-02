@@ -1,6 +1,6 @@
 # c0mpute plugin manifest. See dips/0006-module-model.md and dips/0047-postgres-on-c0mpute.md.
 #
-# Managed PostgreSQL 17 + pgvector as a c0mpute app: `c0mpute db create <name>` builds app/
+# Managed PostgreSQL 17 + pgvector + PostGIS (pgRouting, H3) as a c0mpute app: `c0mpute db create <name>` builds app/
 # (pgvector/pgvector:0.8.0-pg17 + a Bun HTTP API, server.ts) and deploys it with three copies,
 # state in /data snapshotted to the standbys, and failover. Priced only by the app meter
 # (apps/usage.rs: CPU-seconds, RAM GiB-hours, disk GiB-months, egress GiB); no flat fee.
@@ -11,19 +11,19 @@
 
 [module]
 id          = "postgres"
-name        = "c0mpute db — PostgreSQL + pgvector"
+name        = "c0mpute db — PostgreSQL + pgvector + PostGIS"
 version     = "0.3.158"
 kind        = "workload"
 category    = "data"
 status      = "partial"
 status_note = "Phase 1 of DIP 0047: runs today as a c0mpute app (three copies when three app nodes have room, snapshot failover with up to --snapshot-secs of writes at risk, 1 GiB data cap) behind an HTTP SQL and vector API. Not built yet: a postgres:// TCP endpoint, streaming replicas, health-based failover, charging the usage meter, autoscaling."
 builtin     = true
-description = "Managed PostgreSQL 17 with pgvector on the c0mpute network: three copies, failover, an HTTP SQL and vector API, RAG commands, priced by CPU, RAM, disk and egress used. No flat fee."
+description = "Managed PostgreSQL 17 with pgvector and GIS (PostGIS, pgRouting, H3, earthdistance) on the c0mpute network: three copies, failover, an HTTP SQL and vector API, RAG commands, priced by CPU, RAM, disk and egress used. No flat fee."
 author      = "Profullstack"
 license     = "MIT"
 homepage    = "https://c0mpute.com/docs#postgres"
 source      = "https://github.com/profullstack/c0mpute/tree/master/plugins/postgres"
-keywords    = ["postgres", "postgresql", "pgvector", "vector", "database", "rag", "embeddings", "dbaas"]
+keywords    = ["postgres", "postgresql", "pgvector", "vector", "database", "rag", "embeddings", "dbaas", "postgis", "gis", "gps", "geospatial", "pgrouting", "h3"]
 
 [module.requirements]
 c0mpute      = ">=0.3.152"

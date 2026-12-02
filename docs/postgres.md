@@ -1,4 +1,4 @@
-# c0mpute db: PostgreSQL + pgvector
+# c0mpute db: PostgreSQL + pgvector + PostGIS
 
 A Postgres 17 database with pgvector, run by the network the way
 [apps](apps.md) are: three copies on three nodes, one primary, failover when
@@ -58,6 +58,22 @@ curl ... -d '{"vector":[0.1,0.2,0.3],"k":5,"filter":{"lang":"en"}}' "$DB/v1/coll
 Collections are ordinary tables (`vec_<name>`: `id`, `embedding vector(n)`,
 `text`, `metadata jsonb`) with an HNSW index, so plain SQL works on them too.
 Pass vectors to `/v1/sql` as text and cast: `$1::vector` with `"[0.1,0.2]"`.
+
+## GIS and GPS
+
+Every database has PostGIS 3.7, pgRouting, H3, cube + earthdistance, pg_trgm, fuzzystrmatch and
+btree_gist next to pgvector, created for you (`GET /v1/info` lists them). For example, sites near a
+phone's GPS fix:
+
+```sh
+c0mpute db sql notes "CREATE TABLE sites (id serial PRIMARY KEY, name text, geo geography(Point, 4326))"
+c0mpute db sql notes "CREATE INDEX ON sites USING gist (geo)"
+c0mpute db sql notes "INSERT INTO sites (name, geo) VALUES (\$1, ST_MakePoint(\$2, \$3)::geography)" --param Austin --param=-97.7431 --param 30.2672
+c0mpute db sql notes "SELECT name, ST_Distance(geo, ST_MakePoint(-97.74, 30.27)::geography) AS m FROM sites WHERE ST_DWithin(geo, ST_MakePoint(-97.74, 30.27)::geography, 5000) ORDER BY m"
+```
+
+`ST_AsGeoJSON(geo)` gives GeoJSON for maps; `h3_lat_lng_to_cell(point(lng, lat), 9)` buckets points
+into hexagons; `pgr_dijkstra(...)` routes over an edge table.
 
 ## What it costs
 

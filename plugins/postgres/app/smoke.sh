@@ -18,6 +18,13 @@ check() { # check <expected-status> <jq-ish grep> <curl args...>
 check 200 '"ok":true' "$B/health"
 check 401 'Bearer' "$B/v1/info"
 check 200 '"pgvector":"0.8' "${H[@]}" "$B/v1/info"
+check 200 '"postgis":"3.' "${H[@]}" "$B/v1/info"
+# GIS: geography distance (Austin -> Dallas, about 293 km), GeoJSON, H3 cell, pgRouting, earthdistance
+check 200 '"km":"29' "${H[@]}" -d '{"query":"SELECT round((ST_Distance(ST_MakePoint(-97.7431,30.2672)::geography, ST_MakePoint(-96.7970,32.7767)::geography)/1000)::numeric) AS km"}' "$B/v1/sql"
+check 200 'Point' "${H[@]}" -d '{"query":"SELECT ST_AsGeoJSON(ST_SetSRID(ST_MakePoint(-97.7431,30.2672),4326)) AS g"}' "$B/v1/sql"
+check 200 '"cell":"89' "${H[@]}" -d '{"query":"SELECT h3_lat_lng_to_cell(point(-97.7431,30.2672), 9)::text AS cell"}' "$B/v1/sql"
+check 200 '"cost":3' "${H[@]}" -d '{"query":"SELECT max(agg_cost) AS cost FROM pgr_dijkstra($$SELECT * FROM (VALUES (1,1,2,1.0::float8,1.0::float8),(2,2,3,2.0,2.0),(3,1,3,5.0,5.0)) AS e(id,source,target,cost,reverse_cost)$$, 1, 3)"}' "$B/v1/sql"
+check 200 '"mi":' "${H[@]}" -d '{"query":"SELECT round((point(-97.7431,30.2672) <@> point(-96.7970,32.7767))::numeric) AS mi"}' "$B/v1/sql"
 check 200 '"command":"CREATE TABLE"' "${H[@]}" -d '{"query":"CREATE TABLE IF NOT EXISTS notes (id serial primary key, body text)"}' "$B/v1/sql"
 check 200 '"count":1' "${H[@]}" -d '{"query":"INSERT INTO notes (body) VALUES ($1)","params":["hello"]}' "$B/v1/sql"
 check 200 '"body":"hello"' "${H[@]}" -d '{"query":"SELECT body FROM notes WHERE body = $1","params":["hello"]}' "$B/v1/sql"
