@@ -476,14 +476,21 @@ pub async fn wait_until_up(
             .and_then(|n| n.apps.get(&rec.app_id))
             .map(|a| a.seq == rec.seq)
             .unwrap_or(false);
+        let elsewhere = image_elsewhere(apps, h, site).await;
         let image_copies = match (h, site) {
-            (Some(h), Some(s)) => format!(", image {}/3 copies", h.holders(&s.site_id).await.len()),
+            (Some(h), Some(s)) => format!(
+                ", image {}/3 copies ({} besides this machine)",
+                h.holders(&s.site_id).await.len(),
+                elsewhere.unwrap_or(0)
+            ),
             _ => String::new(),
         };
+        let with_secrets = info.holder_states.iter().filter(|s| s.has_secrets).count();
         let line = format!(
-            "  holders {}/{}, primary {}{}{}",
+            "  holders {}/{} ({} with the secrets), primary {}{}{}",
             info.holders.len(),
             rec.replicas,
+            with_secrets,
             info.primary.as_deref().map(short).unwrap_or("none yet"),
             if info.healthy && current {
                 " (healthy)"
@@ -496,9 +503,15 @@ pub async fn wait_until_up(
             eprintln!("{line}");
             last = line;
         }
-        let done = info.healthy && current && info.holders.len() >= rec.replicas as usize;
-        if done || (info.healthy && current && started.elapsed() > wait / 2) {
+        // Done once it answers with every copy in place, every holder has the
+        // secrets and the image lives on a node other than this one (the CLI
+        // exits; until then holders fetch it from here only).
+        let complete = info.holders.len() >= rec.replicas as usize
+            && with_secrets >= info.holders.len()
+            && elsewhere.is_none_or(|n| n > 0);
+        if info.healthy && current && (complete || started.elapsed() > wait / 2) {
             eprintln!("up: /a/{}/ on any gateway", rec.app_id);
+            finish_handoff(apps, h, site, rec).await;
             return true;
         }
     }
@@ -506,7 +519,125 @@ pub async fn wait_until_up(
         "still converging after {} s; the network keeps going without this machine",
         wait.as_secs()
     );
+    finish_handoff(apps, h, site, rec).await;
     false
+}
+
+/// Nodes other than this one holding the image site: `None` for an image
+/// pulled from a registry (nothing to hand over).
+async fn image_elsewhere(apps: &Apps, h: Option<&Hosting>, site: Option<&site::SiteRecord>) -> Option<usize> {
+    let (h, s) = (h?, site?);
+    Some(h.holders(&s.site_id).await.iter().filter(|p| *p != apps.peer_id()).count())
+}
+
+/// What still depends on this machine after the CLI exits, as warnings.
+fn handoff_problems(states: &[super::HolderState], image_elsewhere: Option<usize>, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if states.is_empty() {
+        out.push("no node holds the app yet".to_string());
+    }
+    let lacking: Vec<&str> = states
+        .iter()
+        .filter(|s| !s.has_secrets)
+        .map(|s| short(&s.peer))
+        .collect();
+    if !lacking.is_empty() {
+        out.push(format!(
+            "holder(s) {} have not received the secrets yet; they cannot run {name} until they do (`c0mpute apps reseal {name}` hands them over again)",
+            lacking.join(", ")
+        ));
+    }
+    if image_elsewhere == Some(0) {
+        out.push("no node besides this machine holds the image yet: holders that have not loaded it can only fetch it from here".to_string());
+    }
+    out
+}
+
+/// Before the CLI exits: one last seal (straight to each holder) to every
+/// holder still lacking the secrets, then say loudly what still depends on
+/// this machine. Never a silent success: an app whose only holder never got
+/// its secrets or image stayed down for an hour this way.
+pub async fn finish_handoff(apps: &Apps, h: Option<&Hosting>, site: Option<&site::SiteRecord>, rec: &AppRecord) -> Vec<String> {
+    let sealed = apps.seal_now(&rec.app_id).await;
+    if !sealed.is_empty() {
+        eprintln!("  sealing the secrets to {} holder(s) that lack them ...", sealed.len());
+        // Give the holders a few announcements to say they have them.
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            apps.tick().await;
+            if apps.holder_states(rec).await.iter().all(|s| s.has_secrets) {
+                break;
+            }
+        }
+    }
+    let states = apps.holder_states(rec).await;
+    let problems = handoff_problems(&states, image_elsewhere(apps, h, site).await, &rec.name);
+    if !problems.is_empty() {
+        eprintln!("WARNING: {} ({}) still depends on this machine:", rec.name, rec.app_id);
+        for p in &problems {
+            eprintln!("WARNING:   {p}");
+        }
+        eprintln!(
+            "WARNING: a c0mpute worker running on this machine keeps handing over the secrets and the image \
+             (it reads {}); without one, run `c0mpute apps reseal {}` later or deploy again",
+            owner_dir().display(),
+            rec.name
+        );
+    }
+    problems
+}
+
+/// What `apps reseal` did.
+#[derive(Clone, Debug)]
+pub struct ResealOutcome {
+    pub app_id: String,
+    pub holders: Vec<super::HolderState>,
+    /// Holders it sealed to.
+    pub sealed: Vec<String>,
+}
+
+/// Owner only: push the current secrets to every holder of the app that
+/// lacks them, now, from this machine (its owner file, or the identity's
+/// derived app key). For a holder that lost or never got them; no redeploy,
+/// no new version.
+pub async fn reseal(app: &str, key: KeyChoice, wait: Duration, unlock: Unlock<'_>) -> Result<ResealOutcome> {
+    let named = site::valid_name(app) && !super::record::valid_app_id(app);
+    let st = if named { load_owner(app) } else { OwnerState::default() };
+    let legacy = if named { load_legacy(app) } else { OwnerState::default() };
+    let (owner, id) = owner::resolve(app, key, st.record.as_ref(), legacy.record.as_ref(), AppOwner::machine()?, unlock)?;
+    let (_sup, _h, apps) = owner_node(&owner).await?;
+    let rec = newest(apps.lookup_record(&id).await.into_iter().chain(st.record.clone()).chain(legacy.record.clone()), &id)
+        .with_context(|| format!("no record for {app} ({id}) on the network or on this machine"))?;
+    require_owner(&rec, &owner)?;
+    let Some(want) = rec.secrets_hash.clone() else {
+        bail!("{} ({id}) has no sealed secrets: nothing to hand over", rec.name);
+    };
+    let file = if legacy.record.as_ref().is_some_and(|r| r.app_id == id) { &legacy } else { &st };
+    let secrets = secrets_for(&rec, file, &owner).with_context(|| {
+        format!(
+            "the secrets {} runs with (hash {}…) are not on this machine: run this where they were set, or set them here and deploy",
+            rec.name,
+            &want[..12.min(want.len())]
+        )
+    })?;
+    apps.publish_record(rec.clone()).await?;
+    apps.own_secrets(&rec.app_id, secrets).await;
+    let started = Instant::now();
+    let mut sealed: Vec<String> = Vec::new();
+    loop {
+        apps.tick().await;
+        for p in apps.seal_now(&rec.app_id).await {
+            if !sealed.contains(&p) {
+                eprintln!("  sealing to {p}");
+                sealed.push(p);
+            }
+        }
+        let states = apps.holder_states(&rec).await;
+        if (!states.is_empty() && states.iter().all(|s| s.has_secrets)) || started.elapsed() >= wait {
+            return Ok(ResealOutcome { app_id: rec.app_id.clone(), holders: states, sealed });
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 fn short(p: &str) -> &str {
@@ -1132,6 +1263,34 @@ mod tests {
         sp.state_path = None;
         let rec = AppRecord::sign(&a.keypair, sp, 1).unwrap();
         assert_eq!(secrets_for(&rec, &st, &a), None);
+    }
+
+    #[test]
+    fn a_deploy_never_exits_silently_while_holders_depend_on_this_machine() {
+        use super::super::{HolderState, placement::AppRole};
+        let h = |peer: &str, has_secrets: bool| HolderState {
+            peer: peer.into(),
+            seq: 1,
+            role: AppRole::Standby,
+            epoch: 0,
+            ready: true,
+            has_secrets,
+            healthy: false,
+            current: true,
+        };
+        // All good: holders have the secrets, the image lives elsewhere too.
+        assert!(handoff_problems(&[h("12D3KooWaaaaaaaa", true)], Some(2), "api").is_empty());
+        // A registry image has nothing to hand over.
+        assert!(handoff_problems(&[h("12D3KooWaaaaaaaa", true)], None, "api").is_empty());
+        // The incident: the only holder lacks the secrets and only this
+        // machine has the image.
+        let p = handoff_problems(&[h("12D3KooWJxgFtvuX", false)], Some(0), "api");
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p[0].contains("JxgFtvuX") && p[0].contains("apps reseal api"));
+        assert!(p[1].contains("image"));
+        // Nobody holds it at all.
+        let p = handoff_problems(&[], Some(0), "api");
+        assert!(p.iter().any(|m| m.contains("no node holds")));
     }
 
     #[test]
