@@ -4,7 +4,7 @@ import { bookPreflight, withBookCors } from "@/lib/books/cors";
 import { checkForm } from "@/lib/books/guard";
 import { normEmail, validEmail } from "@/lib/books/invites";
 import { downloadMail } from "@/lib/books/mail";
-import { bookMailer, bookSite, bookStore, mailConfigured } from "@/lib/books/server";
+import { bookMailer, bookSite, bookStore, mailConfigured, notifyOwner } from "@/lib/books/server";
 
 export const dynamic = "force-dynamic";
 
@@ -51,9 +51,13 @@ async function handle(req: Request, { params }: Ctx) {
   if (!mailConfigured()) return json({ error: "Email is not available right now. Please try again later." }, 503);
 
   try {
-    const r = await bookStore().request({ email, book: book.slug, source: String(body.source ?? ""), updates: body.updates === true });
+    const source = String(body.source ?? "");
+    const updates = body.updates === true;
+    const r = await bookStore().request({ email, book: book.slug, source, updates });
     if (r.send && r.token && r.unsubToken) {
       await bookMailer()(downloadMail({ to: email, book, site: bookSite(), token: r.token, unsubToken: r.unsubToken }));
+      // "New subscriber" to the owner; never throws, so it cannot fail the reader's request.
+      await notifyOwner({ book, email, isNew: r.isNew, source, updates });
     }
   } catch (e) {
     console.error("books: request failed", e);

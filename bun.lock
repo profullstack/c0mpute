@@ -20,7 +20,7 @@
     },
     "apps/desktop": {
       "name": "@c0mpute/desktop",
-      "version": "0.3.138",
+      "version": "0.3.146",
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@types/bun": "latest",
@@ -36,7 +36,7 @@
     },
     "apps/tui": {
       "name": "@c0mpute/tui",
-      "version": "0.3.138",
+      "version": "0.3.146",
       "bin": {
         "c0mpute-tui": "./src/index.ts",
       },
@@ -50,7 +50,7 @@
     },
     "apps/web": {
       "name": "c0mpute",
-      "version": "0.3.138",
+      "version": "0.3.146",
       "dependencies": {
         "@c0mpute/dbml-engine": "workspace:*",
         "@c0mpute/shared": "workspace:*",
@@ -62,6 +62,7 @@
         "@profullstack/coinpay-onboard": "^0.5.1",
         "@profullstack/cross-promo": "^0.2.0",
         "@profullstack/footer": "latest",
+        "@profullstack/gated-digital-assets": "^0.1.0",
         "@profullstack/modern-css": "0.2.0",
         "@profullstack/x402-gateway": "^0.20.0",
         "@simplewebauthn/browser": "14.0.0",
@@ -86,21 +87,21 @@
     },
     "packages/captcha": {
       "name": "@profullstack/c0mpute-captcha",
-      "version": "0.3.138",
+      "version": "0.3.146",
       "bin": {
         "c0mpute-captcha": "./bin/c0mpute-captcha.js",
       },
     },
     "packages/dbml-engine": {
       "name": "@c0mpute/dbml-engine",
-      "version": "0.3.138",
+      "version": "0.3.146",
       "dependencies": {
         "@dbml/core": "13.1.0",
       },
     },
     "packages/sealed": {
       "name": "@profullstack/c0mpute-sealed",
-      "version": "0.3.138",
+      "version": "0.3.146",
       "dependencies": {
         "@noble/curves": "^1.9.7",
         "@noble/hashes": "^1.8.0",
@@ -108,7 +109,7 @@
     },
     "packages/shared": {
       "name": "@c0mpute/shared",
-      "version": "0.3.138",
+      "version": "0.3.146",
       "devDependencies": {
         "typescript": "^7.0.2",
       },
@@ -374,6 +375,8 @@
     "@profullstack/cross-promo": ["@profullstack/cross-promo@0.2.0", "", { "bin": { "cross-promo": "bin/cross-promo.js" } }, "sha512-+9o0utY0e10bhuwZ6bZp5wnsgnINBgwluMOkO5lDNfiMYrhLzUgeqQLdrmOuCxl4KysOBF14QIYNwZbPlNxa2w=="],
 
     "@profullstack/footer": ["@profullstack/footer@0.7.0", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-Xvisf7+VTTy7VsX7UTY0VijybHr+Cx3hxlnNT0ExOHq6i1sUxQ1yM1wjYQJumP86oan93vgBODR6DQ0uZKINoA=="],
+
+    "@profullstack/gated-digital-assets": ["@profullstack/gated-digital-assets@0.1.0", "", {}, "sha512-cGyCHDLUQo8JT7KCNPQYUfPaWkje7rmp0omPTRalTlOMQXBdI0+dqf0IeM52C9TzBd+Jgz82MOPThYPxhjx9mg=="],
 
     "@profullstack/hqtui": ["@profullstack/hqtui@0.12.0", "", { "bin": { "hqtui": "bin/hqtui.mjs" } }, "sha512-THxKKus56d44HeBpb9Kx7LENG9fAgqrl84tgyfv5ZHztJ2sSSRvjGeyD9G2dXNG8fY7s7CLyoz+00wQ63mQfHQ=="],
 
