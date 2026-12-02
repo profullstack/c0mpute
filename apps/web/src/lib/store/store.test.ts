@@ -218,6 +218,11 @@ describe("scan gating", () => {
     const b = codeBatches(Object.keys(src), (f) => src[f], (f) => (f.endsWith(".py") ? "python" : "javascript"));
     expect(b).toHaveLength(2);
     expect(b[0].parts).toEqual([{ file: "a.py", start: 1 }, { file: "b.py", start: 3 }]);
+    const big = Array.from({ length: 30_000 }, (_, i) => `v${i} = ${i}  # padding padding padding`).join("\n");
+    const pieces = codeBatches(["big.py"], () => big, () => "python");
+    expect(pieces.length).toBeGreaterThan(1);
+    expect(pieces.every((x) => Buffer.byteLength(x.content) <= 200 * 1024)).toBe(true);
+    expect(pieces[1].parts[0].base).toBe(pieces[0].content.split("\n").length);
     const files = tree({ ".claude-plugin/plugin.json": "{}", "skills/s/SKILL.md": "---\nname: s\ndescription: d\n---\n", "skills/s/scripts/a.py": src["a.py"], "skills/s/scripts/b.py": src["b.py"] });
     const p = buildPlugin(files, ".", { ...readMarketplace(files, "o/s").plugins[0], name: "s" });
     const fake = (async (url: string, init: RequestInit) => {

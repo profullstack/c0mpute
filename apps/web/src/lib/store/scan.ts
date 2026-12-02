@@ -62,7 +62,6 @@ export type ScanDeps = {
 
 export const CODE_SCAN_URL = "https://threatcrush.com/api/scan/code";
 export const FIREWALL_URL = "https://threatcrush.com/api/v1/firewall/check";
-const CODE_MAX_BYTES = 256 * 1024;
 const FW_CHUNK = 24_000;
 const MAX_FINDINGS = 300;
 
@@ -179,7 +178,8 @@ export function verdictOf(findings: Finding[], unscanned: number, stdio: number)
 const BATCH_BYTES = 200 * 1024;
 const BATCH_LINES = 18_000;
 
-export type CodeBatch = { language: string | undefined; filename: string; content: string; parts: { file: string; start: number }[] };
+/** `base`: lines of the file before this piece (a file over the scanner's cap goes in pieces). */
+export type CodeBatch = { language: string | undefined; filename: string; content: string; parts: { file: string; start: number; base?: number }[] };
 
 /** Group files by language into scanner-sized requests; `start` is each file's first line in the batch. */
 export function codeBatches(files: string[], read: (f: string) => string, lang: (f: string) => string | undefined): CodeBatch[] {
@@ -187,8 +187,22 @@ export function codeBatches(files: string[], read: (f: string) => string, lang: 
   const open = new Map<string, CodeBatch & { bytes: number; lines: number }>();
   for (const file of files) {
     const src = read(file);
-    if (!src.trim() || Buffer.byteLength(src) > CODE_MAX_BYTES) continue;
+    if (!src.trim()) continue;
     const language = lang(file);
+    if (Buffer.byteLength(src) > BATCH_BYTES) {
+      // Too big for one request: its own requests, split on line boundaries.
+      const all = src.split("\n");
+      let i = 0;
+      while (i < all.length) {
+        let bytes = 0;
+        let j = i;
+        while (j < all.length && j - i < BATCH_LINES && bytes + Buffer.byteLength(all[j]) + 1 <= BATCH_BYTES) bytes += Buffer.byteLength(all[j++]) + 1;
+        if (j === i) j = i + 1; // one line over the cap: send it alone (the scanner may refuse it)
+        out.push({ language, filename: file.split("/").pop() ?? file, content: all.slice(i, j).join("\n"), parts: [{ file, start: 1, base: i }] });
+        i = j;
+      }
+      continue;
+    }
     const key = language ?? "other";
     const lines = src.split("\n").length;
     let b = open.get(key);
@@ -250,7 +264,7 @@ export async function scanPlugin(p: PluginBuild, deps: ScanDeps): Promise<ScanRe
       const part = at === null ? batch.parts[0] : ([...batch.parts].reverse().find((x) => x.start <= at) ?? batch.parts[0]);
       add({
         file: part.file,
-        line: at === null ? null : at - part.start + 1,
+        line: at === null ? null : at - part.start + 1 + (part.base ?? 0),
         rule: String(raw.ruleId ?? raw.rule ?? "finding").slice(0, 80),
         severity: SEV.has(sev) ? sev : "info",
         title: String(raw.title ?? "").slice(0, 160),
@@ -261,7 +275,11 @@ export async function scanPlugin(p: PluginBuild, deps: ScanDeps): Promise<ScanRe
       });
     }
   }
-  for (const file of code) if (Buffer.byteLength(text(p.files.get(file))) > CODE_MAX_BYTES) unscanned.push({ file, reason: "over the scanner's 256 KB limit" });
+  const seenUnscanned = new Set<string>();
+  for (let i = unscanned.length - 1; i >= 0; i--) {
+    if (seenUnscanned.has(unscanned[i].file)) unscanned.splice(i, 1);
+    else seenUnscanned.add(unscanned[i].file);
+  }
 
   const fwJobs: { file: string; part: string; offset: number }[] = [];
   for (const file of instr) {
