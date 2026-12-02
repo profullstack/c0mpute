@@ -85,6 +85,48 @@ export function modifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boole
   return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 }
 
+export type KeyLike = {
+  key: string;
+  code: string;
+  keyCode: number;
+  location?: number;
+  isComposing?: boolean;
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+};
+
+/**
+ * What to do with one local key event in the viewer:
+ * - `{ send: [...] }`: CDP Input.dispatchKeyEvent params to send, in order
+ *   (the viewer prevents the local default);
+ * - `"input"`: leave it to the hidden input's input event (IME and phone
+ *   keyboards, whose keydown carries no usable key), sent as insertText;
+ * - `"paste"`: leave it to the local paste event (the remote clipboard is
+ *   the node's, not the person's), sent as insertText.
+ *
+ * Printable keys go as `keyDown` with text, so the page sees real keydown,
+ * keypress and input events (search-as-you-type, shortcuts, games). The
+ * remote browser runs on Linux, so on a Mac the Command key is sent as
+ * Control (Cmd+A selects all, Cmd+Z undoes).
+ */
+export function keyAction(e: KeyLike, down: boolean, mac = false): { send: Record<string, unknown>[] } | "input" | "paste" {
+  if (e.isComposing || e.keyCode === 229 || e.key === "Unidentified" || e.key === "Process" || e.key === "Dead") return "input";
+  const ctrl = e.ctrlKey || (mac && e.metaKey);
+  const meta = e.metaKey && !mac;
+  if (down && ctrl && !e.altKey && e.key.toLowerCase() === "v") return "paste";
+  const mods = (e.altKey ? 1 : 0) | (ctrl ? 2 : 0) | (meta ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  const base = { key: e.key, code: e.code, windowsVirtualKeyCode: e.keyCode, nativeVirtualKeyCode: e.keyCode, modifiers: mods, location: e.location ?? 0 };
+  if (!down) return { send: [{ type: "keyUp", ...base }] };
+  // AltGr reports Ctrl+Alt with the produced character as the key.
+  const altGr = e.ctrlKey && e.altKey && !mac;
+  const printable = e.key.length === 1 && (!ctrl || altGr) && !meta;
+  const text = printable ? e.key : e.key === "Enter" ? "\r" : undefined;
+  if (text) return { send: [{ type: "keyDown", ...base, text, unmodifiedText: text }] };
+  return { send: [{ type: "rawKeyDown", ...base }] };
+}
+
 /**
  * Map a point on the displayed frame to page CSS pixels. The frame is drawn
  * with object-fit: contain, so letterboxing is taken out.

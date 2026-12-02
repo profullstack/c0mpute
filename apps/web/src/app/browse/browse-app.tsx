@@ -14,6 +14,8 @@ import {
   type BrowseSession,
   bridgeWsUrl,
   DEFAULT_BROWSE_GATEWAY,
+  keyAction,
+  type KeyLike,
   modifiers,
   parseBrowseLink,
   toPage,
@@ -398,6 +400,8 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   const [editing, setEditing] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [copied, setCopied] = useState("");
+  // The hidden input that carries keys to the remote page has focus.
+  const [typing, setTyping] = useState(false);
 
   const send = useCallback((method: string, params: Record<string, unknown> = {}, onPage = true) => {
     const s = ws.current;
@@ -580,22 +584,47 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   };
 
   const lastMove = useRef(0);
+  const mac = useRef(false);
+  useEffect(() => {
+    mac.current = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  }, []);
+  /** Send one key to the remote page. True when it was taken (the local default should not run). */
+  const sendKey = useCallback(
+    (e: KeyLike, down: boolean) => {
+      if (!control) return false;
+      const a = keyAction(e, down, mac.current);
+      if (a === "input" || a === "paste") return false;
+      for (const p of a.send) send("Input.dispatchKeyEvent", p);
+      return true;
+    },
+    [control, send],
+  );
   const onKey = (e: React.KeyboardEvent, down: boolean) => {
-    if (!control) return;
-    // Printable characters go through insertText (on the input event) so phone keyboards work too.
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) return;
-    e.preventDefault();
-    send("Input.dispatchKeyEvent", {
-      type: down ? "rawKeyDown" : "keyUp",
-      key: e.key,
-      code: e.code,
-      windowsVirtualKeyCode: e.keyCode,
-      nativeVirtualKeyCode: e.keyCode,
-      modifiers: modifiers(e),
-      ...(down && e.key === "Enter" ? { text: "\r" } : {}),
-    });
-    if (down && e.key === "Enter") send("Input.dispatchKeyEvent", { type: "char", key: "Enter", text: "\r" });
+    if (sendKey(e.nativeEvent, down)) e.preventDefault();
   };
+  const focusKeys = () => {
+    if (control) keys.current?.focus({ preventScroll: true });
+  };
+
+  // Keys typed while nothing on this page has focus (after a click on the
+  // frame's margin, a closed menu, a returning tab) still go to the remote
+  // page: take focus back and send them.
+  useEffect(() => {
+    if (!control || !live) return;
+    const onDoc = (e: KeyboardEvent) => {
+      const a = document.activeElement;
+      if (a && a !== document.body && a !== img.current?.parentElement) return;
+      if (e.type === "keydown") focusKeys();
+      if (sendKey(e, e.type === "keydown")) e.preventDefault();
+    };
+    document.addEventListener("keydown", onDoc);
+    document.addEventListener("keyup", onDoc);
+    return () => {
+      document.removeEventListener("keydown", onDoc);
+      document.removeEventListener("keyup", onDoc);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [control, live, sendKey]);
 
   const navigate = async (to: string) => {
     const url = urlFromBar(to);
@@ -699,8 +728,14 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
       {!control && <p className="bw-banner">watching only: this link cannot click, type or navigate</p>}
       {copied && <p className="bw-banner">{copied} copied</p>}
       <div
-        className="bw-screen"
+        className={`bw-screen${control && live ? (typing ? " bw-typing" : " bw-idle") : ""}`}
         onContextMenu={(e) => e.preventDefault()}
+        // A press on the frame must not take focus from the hidden input that
+        // carries keys (an <img> is not focusable, so the browser's default
+        // would blur it right after we focused it, and typing went nowhere).
+        onMouseDown={(e) => {
+          if (control) e.preventDefault();
+        }}
         onWheel={(e) => {
           if (!control) return;
           const pt = point(e);
@@ -716,9 +751,13 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           onPointerDown={(e) => {
             (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
             mouse("mousePressed", e);
-            keys.current?.focus({ preventScroll: true });
+            focusKeys();
           }}
-          onPointerUp={(e) => mouse("mouseReleased", e)}
+          onPointerUp={(e) => {
+            mouse("mouseReleased", e);
+            // iOS opens the keyboard only for a focus inside the gesture's end.
+            focusKeys();
+          }}
           onPointerMove={(e) => {
             const now = performance.now();
             if (now - lastMove.current < 40) return;
@@ -726,6 +765,11 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
             mouse("mouseMoved", e);
           }}
         />
+        {control && live && !typing && (
+          <p className="bw-hint" aria-hidden="true">
+            click the page to type
+          </p>
+        )}
         {!live && (
           <div className="bw-overlay">
             <p>{status || "connecting..."}</p>
@@ -743,10 +787,24 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
         autoCorrect="off"
         autoComplete="off"
         spellCheck={false}
+        onFocus={() => setTyping(true)}
+        onBlur={() => setTyping(false)}
         onKeyDown={(e) => onKey(e, true)}
         onKeyUp={(e) => onKey(e, false)}
-        onInput={(e) => {
+        onPaste={(e) => {
+          e.preventDefault();
+          const text = e.clipboardData.getData("text/plain");
+          if (control && text) send("Input.insertText", { text });
+        }}
+        onCompositionEnd={(e) => {
           const el = e.currentTarget;
+          if (control && el.value) send("Input.insertText", { text: el.value });
+          el.value = "";
+        }}
+        onInput={(e) => {
+          // Phone keyboards and IME (their keydown carries no usable key).
+          const el = e.currentTarget;
+          if ((e.nativeEvent as InputEvent).isComposing) return;
           if (control && el.value) send("Input.insertText", { text: el.value });
           el.value = "";
         }}
