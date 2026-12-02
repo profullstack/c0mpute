@@ -399,6 +399,8 @@ mod tests {
             site: "https://example.invalid".into(),
             peer_id: "p".into(),
             max_jobs: 2,
+            owner_exec: false,
+            owner_dir: std::env::temp_dir(),
             shared: Arc::new(Mutex::new(Shared::default())),
             done: Arc::new(Notify::new()),
             slots: Arc::new(Semaphore::new(2)),
@@ -409,12 +411,23 @@ mod tests {
             {"id": "exec_network1", "cmd": "id", "image": img, "network": true},
             {"id": "exec_toolong", "cmd": "id", "image": img, "timeout_secs": 601},
             {"id": "bad id", "cmd": "id", "image": img},
-            {"id": "exec_malformed", "cmd": 5}
+            {"id": "exec_malformed", "cmd": 5},
+            // [shell] owner_exec is off here: an owner command never runs.
+            {"id": "exec_owneroff", "cmd": "id", "image": img, "owner": true}
         ], "ack": []});
         agent.answer(&v, &ready());
         let sh = agent.shared.lock().unwrap();
         assert!(sh.active.is_empty());
-        assert_eq!(sh.results.len(), 5);
+        assert_eq!(sh.results.len(), 6);
         assert!(sh.results.iter().all(|r| !r.started && r.error.is_some()));
+        let owner = sh.results.iter().find(|r| r.id == "exec_owneroff").unwrap();
+        assert!(owner.error.as_deref().unwrap().contains("owner_exec"));
+    }
+
+    #[test]
+    fn poll_state_says_owner_exec() {
+        let sh = Shared::default();
+        assert_eq!(poll_state(&ready(), 2, &sh, true)["owner_exec"], true);
+        assert_eq!(poll_state(&ready(), 2, &sh, false)["owner_exec"], false);
     }
 }
