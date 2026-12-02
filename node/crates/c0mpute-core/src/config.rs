@@ -995,6 +995,7 @@ impl Default for Config {
             containers: Default::default(),
             rent: Default::default(),
             exec: Default::default(),
+            shell: Default::default(),
             dbml: Default::default(),
             payments: Default::default(),
             crowdgpt: Default::default(),
