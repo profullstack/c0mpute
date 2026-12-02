@@ -40,13 +40,94 @@ const UPSERT_MAX_ITEMS: usize = 250;
 /// Files bigger than this are skipped.
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "md", "mdx", "markdown", "rst", "adoc", "org", "html", "htm", "xml", "json", "jsonl", "yaml", "yml", "toml",
-    "ini", "cfg", "conf", "csv", "tsv", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "kts",
-    "scala", "rb", "php", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "swift", "m", "mm", "sh", "bash", "zsh",
-    "fish", "ps1", "sql", "graphql", "proto", "css", "scss", "sass", "less", "vue", "svelte", "astro", "lua", "ex",
-    "exs", "erl", "hs", "ml", "clj", "dart", "r", "jl", "zig", "nim", "tf", "hcl", "dockerfile", "makefile", "gradle",
+    "txt",
+    "md",
+    "mdx",
+    "markdown",
+    "rst",
+    "adoc",
+    "org",
+    "html",
+    "htm",
+    "xml",
+    "json",
+    "jsonl",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "csv",
+    "tsv",
+    "rs",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "py",
+    "go",
+    "java",
+    "kt",
+    "kts",
+    "scala",
+    "rb",
+    "php",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "cxx",
+    "hpp",
+    "hh",
+    "cs",
+    "swift",
+    "m",
+    "mm",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "sql",
+    "graphql",
+    "proto",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "vue",
+    "svelte",
+    "astro",
+    "lua",
+    "ex",
+    "exs",
+    "erl",
+    "hs",
+    "ml",
+    "clj",
+    "dart",
+    "r",
+    "jl",
+    "zig",
+    "nim",
+    "tf",
+    "hcl",
+    "dockerfile",
+    "makefile",
+    "gradle",
 ];
-const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "vendor", "__pycache__", "venv"];
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "vendor",
+    "__pycache__",
+    "venv",
+];
 
 #[derive(Subcommand, Debug)]
 pub enum RagCmd {
@@ -144,7 +225,7 @@ pub struct AskArgs {
 /// boundary that fits: paragraphs, then lines, then words, then characters.
 /// Concatenated they give back `text` exactly.
 fn units(text: &str, max: usize) -> Vec<&str> {
-    fn hard_split(s: &str, max: usize, out: &mut Vec<&str>) {
+    fn hard_split<'a>(s: &'a str, max: usize, out: &mut Vec<&'a str>) {
         let mut start = 0;
         let mut n = 0;
         for (i, _) in s.char_indices() {
@@ -190,7 +271,10 @@ fn tail(s: &str, n: usize) -> &str {
     if n == 0 || count == 0 {
         return "";
     }
-    let start = s.char_indices().nth(count.saturating_sub(n)).map_or(0, |(i, _)| i);
+    let start = s
+        .char_indices()
+        .nth(count.saturating_sub(n))
+        .map_or(0, |(i, _)| i);
     let t = &s[start..];
     if start == 0 {
         return t;
@@ -299,8 +383,15 @@ pub fn upsert_bodies(items: &[Vec<u8>], max_items: usize, max_bytes: usize) -> V
 // ------------------------------------------------------------------ files
 
 fn is_text_name(p: &Path) -> bool {
-    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(name.as_str(), "dockerfile" | "makefile" | "readme" | "license" | "changelog") {
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "dockerfile" | "makefile" | "readme" | "license" | "changelog"
+    ) {
         return true;
     }
     p.extension()
@@ -379,7 +470,13 @@ impl Net {
         let sup = c0mpute_core::Supervisor::boot_buyer(c0mpute_core::Config::default()).await?;
         // Any token: the bridge's HTTP side is never mounted here.
         let token: String = std::iter::repeat_n('x', 32).collect();
-        let bridge = c0mpute_core::jobs_gateway::JobsBridge::new(sup.libp2p, sup.store, token, max_price, Vec::new())?;
+        let bridge = c0mpute_core::jobs_gateway::JobsBridge::new(
+            sup.libp2p,
+            sup.store,
+            token,
+            max_price,
+            Vec::new(),
+        )?;
         // Let the swarm reach peers before the first auction.
         tokio::time::sleep(Duration::from_secs(5)).await;
         Ok(Self { bridge, spent: 0.0 })
@@ -396,17 +493,26 @@ impl Net {
         self.spent += r["price"].as_f64().unwrap_or(0.0);
         let res = r.get("result").unwrap_or(&r);
         if res["ok"] == json!(false) {
-            bail!("the embedding worker failed: {}", res["error"].as_str().unwrap_or("?"));
+            bail!(
+                "the embedding worker failed: {}",
+                res["error"].as_str().unwrap_or("?")
+            );
         }
-        let vectors: Vec<Vec<f32>> =
-            serde_json::from_value(res["vectors"].clone()).context("embedding result has no vectors")?;
+        let vectors: Vec<Vec<f32>> = serde_json::from_value(res["vectors"].clone())
+            .context("embedding result has no vectors")?;
         if vectors.len() != texts.len() {
             bail!("{} vectors for {} texts", vectors.len(), texts.len());
         }
         Ok(vectors)
     }
 
-    async fn answer(&mut self, model: Option<&str>, messages: &[Value], max_tokens: u32, timeout: Duration) -> Result<String> {
+    async fn answer(
+        &mut self,
+        model: Option<&str>,
+        messages: &[Value],
+        max_tokens: u32,
+        timeout: Duration,
+    ) -> Result<String> {
         let mut spec = json!({"v": 1, "messages": messages, "max_tokens": max_tokens.clamp(1, inference::MAX_TOKENS)});
         if let Some(m) = model {
             spec["model"] = json!(m);
@@ -420,7 +526,10 @@ impl Net {
         self.spent += r["price"].as_f64().unwrap_or(0.0);
         let v = r.get("result").unwrap_or(&r);
         if v["ok"] != json!(true) {
-            bail!("the worker could not answer: {}", v["error"].as_str().unwrap_or("?"));
+            bail!(
+                "the worker could not answer: {}",
+                v["error"].as_str().unwrap_or("?")
+            );
         }
         Ok(v["text"].as_str().unwrap_or_default().to_string())
     }
@@ -428,7 +537,12 @@ impl Net {
 
 /// An answer through c0mpute.com with the signed-in key (`c0mpute chat`'s
 /// default route), non-streaming.
-async fn answer_signed_in(key: &str, model: Option<&str>, messages: &[Value], max_tokens: u32) -> Result<String> {
+async fn answer_signed_in(
+    key: &str,
+    model: Option<&str>,
+    messages: &[Value],
+    max_tokens: u32,
+) -> Result<String> {
     let url = crate::ai_chat::base_url(None);
     let mut body = json!({"messages": messages, "stream": false, "max_tokens": max_tokens});
     if let Some(m) = model {
@@ -459,9 +573,13 @@ async fn answer_signed_in(key: &str, model: Option<&str>, messages: &[Value], ma
 fn check_collection(name: &str) -> Result<()> {
     let ok = name.len() <= 41
         && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
     if !ok {
-        bail!("collection names are lowercase letters, digits and _, starting with a letter, at most 41 characters");
+        bail!(
+            "collection names are lowercase letters, digits and _, starting with a letter, at most 41 characters"
+        );
     }
     Ok(())
 }
@@ -469,7 +587,10 @@ fn check_collection(name: &str) -> Result<()> {
 fn resolve_model(name: &str) -> Result<&'static embed::Model> {
     embed::resolve_model(Some(name)).with_context(|| {
         let known: Vec<&str> = embed::MODELS.iter().map(|m| m.slug).collect();
-        format!("unknown embedding model {name}; known: {}", known.join(", "))
+        format!(
+            "unknown embedding model {name}; known: {}",
+            known.join(", ")
+        )
     })
 }
 
@@ -482,7 +603,11 @@ fn now_secs() -> u64 {
 
 /// The embedding model a collection was built with: `--embed-model`, else
 /// what its chunks record, else the known model with the collection's dims.
-async fn collection_model(conn: &DbConn, collection: &str, flag: Option<&str>) -> Result<&'static embed::Model> {
+async fn collection_model(
+    conn: &DbConn,
+    collection: &str,
+    flag: Option<&str>,
+) -> Result<&'static embed::Model> {
     if let Some(m) = flag {
         return resolve_model(m);
     }
@@ -496,7 +621,10 @@ async fn collection_model(conn: &DbConn, collection: &str, flag: Option<&str>) -
             }
         }
         Err(e) if format!("{e:#}").contains("does not exist") => {
-            bail!("{} has no collection {collection} (c0mpute rag ingest first)", conn.base)
+            bail!(
+                "{} has no collection {collection} (c0mpute rag ingest first)",
+                conn.base
+            )
         }
         Err(e) => return Err(e),
     }
@@ -547,7 +675,13 @@ fn sources_of(v: &Value) -> Vec<Source> {
 pub fn rag_messages(question: &str, sources: &[Source]) -> Vec<Value> {
     let mut ctx = String::new();
     for (i, s) in sources.iter().enumerate() {
-        ctx.push_str(&format!("[{}] {}#{}\n{}\n\n", i + 1, s.path, s.chunk, s.text.trim()));
+        ctx.push_str(&format!(
+            "[{}] {}#{}\n{}\n\n",
+            i + 1,
+            s.path,
+            s.chunk,
+            s.text.trim()
+        ));
     }
     vec![
         json!({"role": "system", "content":
@@ -560,7 +694,13 @@ pub fn rag_messages(question: &str, sources: &[Source]) -> Vec<Value> {
 
 fn print_sources(sources: &[Source]) {
     for (i, s) in sources.iter().enumerate() {
-        println!("[{}] {}#{}  (distance {:.4})", i + 1, s.path, s.chunk, s.distance);
+        println!(
+            "[{}] {}#{}  (distance {:.4})",
+            i + 1,
+            s.path,
+            s.chunk,
+            s.distance
+        );
     }
 }
 
@@ -577,7 +717,19 @@ pub async fn run(cmd: RagCmd) -> Result<()> {
             overlap,
             max_price,
             gateway,
-        } => ingest(db, paths, collection, model, chunk_chars, overlap, max_price, gateway).await,
+        } => {
+            ingest(
+                db,
+                paths,
+                collection,
+                model,
+                chunk_chars,
+                overlap,
+                max_price,
+                gateway,
+            )
+            .await
+        }
         RagCmd::Ask(a) => ask(a).await,
         RagCmd::Search {
             db,
@@ -687,7 +839,10 @@ async fn ingest(
                 .await?;
             upserted += v["upserted"].as_u64().unwrap_or(0) as usize;
         }
-        eprintln!("  embedded {embedded}/{}  upserted {upserted}", chunks.len());
+        eprintln!(
+            "  embedded {embedded}/{}  upserted {upserted}",
+            chunks.len()
+        );
     }
     // Chunks a file no longer has (it got shorter since the last ingest).
     let mut pruned = 0u64;
@@ -743,7 +898,13 @@ async fn ask(a: AskArgs) -> Result<()> {
     }
     if a.no_llm {
         for (i, s) in sources.iter().enumerate() {
-            println!("[{}] {}#{}  (distance {:.4})", i + 1, s.path, s.chunk, s.distance);
+            println!(
+                "[{}] {}#{}  (distance {:.4})",
+                i + 1,
+                s.path,
+                s.chunk,
+                s.distance
+            );
             let preview: String = s.text.chars().take(300).collect();
             println!("    {}", preview.replace('\n', "\n    "));
             println!();
@@ -753,7 +914,9 @@ async fn ask(a: AskArgs) -> Result<()> {
     let messages = rag_messages(&a.question, &sources);
     let key = crate::ai_chat::api_key();
     let answer = match key {
-        Some(k) if !a.p2p => answer_signed_in(&k, a.model.as_deref(), &messages, a.max_tokens).await?,
+        Some(k) if !a.p2p => {
+            answer_signed_in(&k, a.model.as_deref(), &messages, a.max_tokens).await?
+        }
         _ => {
             net.answer(
                 a.model.as_deref(),
@@ -789,7 +952,11 @@ mod tests {
         let b = para("bravo", 100);
         let text = format!("{a}\n\n{b}\n");
         let chunks = chunk_text(&text, 1000, 0);
-        assert_eq!(chunks, vec![a.clone(), b.clone()], "cut at the paragraph boundary");
+        assert_eq!(
+            chunks,
+            vec![a.clone(), b.clone()],
+            "cut at the paragraph boundary"
+        );
         // Everything fits in one chunk.
         assert_eq!(chunk_text(&text, 5000, 200), vec![text.trim().to_string()]);
     }
@@ -808,12 +975,19 @@ mod tests {
             let chunks = chunk_text(&text, max, overlap);
             assert!(chunks.len() > 2);
             for c in &chunks {
-                assert!(c.chars().count() <= max, "chunk of {} > {max}", c.chars().count());
+                assert!(
+                    c.chars().count() <= max,
+                    "chunk of {} > {max}",
+                    c.chars().count()
+                );
                 assert!(!c.trim().is_empty());
             }
             let joined = chunks.join(" ");
             for i in 0..40 {
-                assert!(joined.contains(&format!("line {i} ")), "line {i} lost (max {max})");
+                assert!(
+                    joined.contains(&format!("line {i} ")),
+                    "line {i} lost (max {max})"
+                );
             }
             assert!(joined.matches('x').count() >= 950);
         }
@@ -821,7 +995,9 @@ mod tests {
 
     #[test]
     fn chunks_overlap_by_the_tail_of_the_previous_one() {
-        let text: String = (0..200).map(|i| format!("sentence number {i}.\n")).collect();
+        let text: String = (0..200)
+            .map(|i| format!("sentence number {i}.\n"))
+            .collect();
         let chunks = chunk_text(&text, 300, 60);
         assert!(chunks.len() > 5);
         for w in chunks.windows(2) {
@@ -829,8 +1005,14 @@ mod tests {
             let head: String = w[1].chars().take(20).collect();
             assert!(w[0].contains(&head), "{head:?} not in the previous chunk");
             // ...from its last stretch: the overlap is (part of) its tail.
-            let end: String = w[0].chars().skip(w[0].chars().count().saturating_sub(80)).collect();
-            assert!(end.contains(w[1].lines().next().unwrap()), "overlap comes from the end");
+            let end: String = w[0]
+                .chars()
+                .skip(w[0].chars().count().saturating_sub(80))
+                .collect();
+            assert!(
+                end.contains(w[1].lines().next().unwrap()),
+                "overlap comes from the end"
+            );
         }
         // No overlap: chunks are disjoint and in order.
         let plain = chunk_text(&text, 300, 0);
@@ -942,15 +1124,28 @@ mod tests {
             .map(|f| f.strip_prefix(p).unwrap().display().to_string())
             .collect();
         assert_eq!(rel, vec!["bin.txt", "docs/a.md", "docs/sub/b.rs"]);
-        assert!(read_text(&p.join("bin.txt")).is_none(), "NUL bytes mean binary");
+        assert!(
+            read_text(&p.join("bin.txt")).is_none(),
+            "NUL bytes mean binary"
+        );
         assert_eq!(read_text(&p.join("docs/a.md")).as_deref(), Some("# a"));
     }
 
     #[test]
     fn prompt_numbers_the_sources() {
         let s = vec![
-            Source { path: "a.md".into(), chunk: "0".into(), text: "Alpha.".into(), distance: 0.1 },
-            Source { path: "b.md".into(), chunk: "3".into(), text: "Bravo.".into(), distance: 0.2 },
+            Source {
+                path: "a.md".into(),
+                chunk: "0".into(),
+                text: "Alpha.".into(),
+                distance: 0.1,
+            },
+            Source {
+                path: "b.md".into(),
+                chunk: "3".into(),
+                text: "Bravo.".into(),
+                distance: 0.2,
+            },
         ];
         let m = rag_messages("what?", &s);
         assert_eq!(m.len(), 2);
@@ -969,7 +1164,13 @@ mod tests {
             {"id": "y", "text": "u", "metadata": {}, "distance": "0.5"}
         ]});
         let s = sources_of(&v);
-        assert_eq!((s[0].path.as_str(), s[0].chunk.as_str(), s[0].distance), ("a.md", "2", 0.25));
-        assert_eq!((s[1].path.as_str(), s[1].chunk.as_str(), s[1].distance), ("?", "y", 0.5));
+        assert_eq!(
+            (s[0].path.as_str(), s[0].chunk.as_str(), s[0].distance),
+            ("a.md", "2", 0.25)
+        );
+        assert_eq!(
+            (s[1].path.as_str(), s[1].chunk.as_str(), s[1].distance),
+            ("?", "y", 0.5)
+        );
     }
 }

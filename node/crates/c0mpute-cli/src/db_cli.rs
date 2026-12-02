@@ -258,7 +258,10 @@ fn write_template(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.join("entrypoint.sh"), std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(
+            dir.join("entrypoint.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
     }
     Ok(())
 }
@@ -312,7 +315,9 @@ impl DbConn {
     /// `name` created from this machine (token from its secrets), or a base
     /// URL with `C0MPUTE_DB_TOKEN` set.
     pub fn open(name: &str, gateway: &str) -> Result<Self> {
-        let env_token = std::env::var("C0MPUTE_DB_TOKEN").ok().filter(|t| !t.is_empty());
+        let env_token = std::env::var("C0MPUTE_DB_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty());
         if name.starts_with("http://") || name.starts_with("https://") {
             let token = env_token.context("set C0MPUTE_DB_TOKEN to use a database by URL")?;
             return Ok(Self {
@@ -352,17 +357,28 @@ impl DbConn {
                 .unwrap_or_else(|| text.chars().take(400).collect());
             bail!("{what}: HTTP {}: {msg}", status.as_u16());
         }
-        serde_json::from_str(&text).with_context(|| format!("{what}: not JSON: {}", text.chars().take(200).collect::<String>()))
+        serde_json::from_str(&text).with_context(|| {
+            format!(
+                "{what}: not JSON: {}",
+                text.chars().take(200).collect::<String>()
+            )
+        })
     }
 
     pub async fn get(&self, path: &str) -> Result<Value> {
-        self.send(self.http.get(format!("{}{path}", self.base)), &format!("GET {path}"))
-            .await
+        self.send(
+            self.http.get(format!("{}{path}", self.base)),
+            &format!("GET {path}"),
+        )
+        .await
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        self.send(self.http.post(format!("{}{path}", self.base)).json(body), &format!("POST {path}"))
-            .await
+        self.send(
+            self.http.post(format!("{}{path}", self.base)).json(body),
+            &format!("POST {path}"),
+        )
+        .await
     }
 
     /// POST with an already serialized JSON body (the caller sized it).
@@ -405,7 +421,13 @@ fn millicpus(cpus: f64) -> Result<u32> {
 
 /// Build the template and deploy it as `name`, setting any missing secret
 /// first. Returns the app id.
-async fn deploy_db(name: &str, res: Resources, gateway: &str, wait: Duration, key: KeyArg) -> Result<String> {
+async fn deploy_db(
+    name: &str,
+    res: Resources,
+    gateway: &str,
+    wait: Duration,
+    key: KeyArg,
+) -> Result<String> {
     if !c0mpute_core::hosting::site::valid_name(name) || name.len() > 59 {
         bail!("database names are 1-59 of a-z, 0-9 and '-'");
     }
@@ -419,13 +441,17 @@ async fn deploy_db(name: &str, res: Resources, gateway: &str, wait: Duration, ke
         // here would lock the API out of its own PGDATA.
         let id = deploy::app_id_of(name, &app_owner::unlock_remembered);
         match gateway_app(gateway, &id).await {
-            Ok(Some(v)) if v["record"]["deleted"] != json!(true) && !v["record"].is_null() => bail!(
-                "{name} ({id}) is live, but this machine does not have its {PASSWORD_KEY}: it was created \
+            Ok(Some(v)) if v["record"]["deleted"] != json!(true) && !v["record"].is_null() => {
+                bail!(
+                    "{name} ({id}) is live, but this machine does not have its {PASSWORD_KEY}: it was created \
                  on another machine. Copy both secrets here first (`c0mpute apps secrets set {name} \
                  {PASSWORD_KEY}=... {TOKEN_KEY}=...`), then run this again"
-            ),
+                )
+            }
             Ok(_) => {}
-            Err(e) => eprintln!("note: could not check {gateway} for an existing {name} ({e:#}); creating it"),
+            Err(e) => eprintln!(
+                "note: could not check {gateway} for an existing {name} ({e:#}); creating it"
+            ),
         }
     }
     for (k, v) in &missing {
@@ -433,7 +459,10 @@ async fn deploy_db(name: &str, res: Resources, gateway: &str, wait: Duration, ke
     }
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|(k, _)| *k).collect();
-        eprintln!("generated {} (kept on this machine, sealed to the holders)", names.join(", "));
+        eprintln!(
+            "generated {} (kept on this machine, sealed to the holders)",
+            names.join(", ")
+        );
     }
 
     let build = registry_dir().join("build").join(name);
@@ -498,7 +527,10 @@ impl<'de> Deserialize<'de> for OrderedRow {
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a row object")
             }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> std::result::Result<OrderedRow, A::Error> {
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> std::result::Result<OrderedRow, A::Error> {
                 let mut out = Vec::new();
                 while let Some((k, v)) = m.next_entry::<String, Value>()? {
                     out.push((k, v));
@@ -546,7 +578,12 @@ pub fn render_table(rows: &[OrderedRow]) -> String {
         .iter()
         .map(|r| {
             cols.iter()
-                .map(|c| r.0.iter().find(|(k, _)| k == c).map(|(_, v)| cell(v)).unwrap_or_default())
+                .map(|c| {
+                    r.0.iter()
+                        .find(|(k, _)| k == c)
+                        .map(|(_, v)| cell(v))
+                        .unwrap_or_default()
+                })
                 .collect()
         })
         .collect();
@@ -574,7 +611,13 @@ pub fn render_table(rows: &[OrderedRow]) -> String {
     let mut out = String::new();
     out.push_str(&line(cols.clone()));
     out.push('\n');
-    out.push_str(&widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("-+-"));
+    out.push_str(
+        &widths
+            .iter()
+            .map(|w| "-".repeat(*w))
+            .collect::<Vec<_>>()
+            .join("-+-"),
+    );
     out.push('\n');
     for r in &cells {
         out.push_str(&line(r.iter().map(String::as_str).collect()));
@@ -672,7 +715,11 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                         "{}/{} copies  {}",
                         l["app"]["holders"].as_array().map_or(0, Vec::len),
                         e.replicas,
-                        if l["app"]["healthy"] == json!(true) { "healthy" } else { "down" }
+                        if l["app"]["healthy"] == json!(true) {
+                            "healthy"
+                        } else {
+                            "down"
+                        }
                     ),
                     None => "unknown to the gateway".into(),
                 };
@@ -686,8 +733,13 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             }
             Ok(())
         }
-        DbCmd::Status { name, gateway, json } => {
-            let id = app_id_here(&name).unwrap_or_else(|| deploy::app_id_of(&name, &app_owner::unlock));
+        DbCmd::Status {
+            name,
+            gateway,
+            json,
+        } => {
+            let id =
+                app_id_here(&name).unwrap_or_else(|| deploy::app_id_of(&name, &app_owner::unlock));
             let live = gateway_app(&gateway, &id).await?;
             let conn = DbConn::open(&name, &gateway).ok();
             let info = match &conn {
@@ -712,7 +764,11 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             println!("  url        {}/", base_url(&gateway, &id));
             println!(
                 "  health     {}",
-                if app["healthy"] == json!(true) { "healthy" } else { "down" }
+                if app["healthy"] == json!(true) {
+                    "healthy"
+                } else {
+                    "down"
+                }
             );
             println!(
                 "  copies     {}/{}  primary {}  epoch {}",
@@ -724,7 +780,10 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             println!(
                 "  resources  {} MiB, {} cpu, snapshot every {} s",
                 rec["memory_mb"],
-                rec["millicpus"].as_u64().map(|m| cpus_text(m as u32)).unwrap_or_default(),
+                rec["millicpus"]
+                    .as_u64()
+                    .map(|m| cpus_text(m as u32))
+                    .unwrap_or_default(),
                 rec["snapshot_secs"]
             );
             if let Some(s) = app["snapshot"].as_object() {
@@ -758,7 +817,9 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                     }
                 }
                 Some(Err(e)) => println!("  postgres   unreachable: {e:#}"),
-                None => println!("  postgres   (no token here: c0mpute db url {name} on the machine that created it)"),
+                None => println!(
+                    "  postgres   (no token here: c0mpute db url {name} on the machine that created it)"
+                ),
             }
             Ok(())
         }
@@ -798,7 +859,11 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                     "{name}: replicas {} -> {}{}",
                     out.before.replicas,
                     out.after.replicas,
-                    if out.up { "" } else { " (not confirmed up yet)" }
+                    if out.up {
+                        ""
+                    } else {
+                        " (not confirmed up yet)"
+                    }
                 );
                 return Ok(());
             }
@@ -830,7 +895,9 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
         }
         DbCmd::Destroy { name, yes, key } => {
             if !yes {
-                bail!("this deletes database {name} and all its data everywhere; pass --yes to confirm");
+                bail!(
+                    "this deletes database {name} and all its data everywhere; pass --yes to confirm"
+                );
             }
             let id = deploy::destroy(&name, key.into(), &app_owner::unlock).await?;
             let _ = std::fs::remove_file(entry_path(&registry_dir(), &name));
@@ -853,19 +920,36 @@ mod tests {
         };
         let none = BTreeMap::new();
         let got = missing_secrets(&none, &mut gen_);
-        assert_eq!(got, vec![(PASSWORD_KEY, "new1".to_string()), (TOKEN_KEY, "new2".to_string())]);
+        assert_eq!(
+            got,
+            vec![
+                (PASSWORD_KEY, "new1".to_string()),
+                (TOKEN_KEY, "new2".to_string())
+            ]
+        );
 
         let mut have = BTreeMap::new();
         have.insert(PASSWORD_KEY.to_string(), "old-password".to_string());
         have.insert("OTHER".to_string(), "x".to_string());
         let got = missing_secrets(&have, &mut gen_);
-        assert_eq!(got, vec![(TOKEN_KEY, "new3".to_string())], "the password is never replaced");
+        assert_eq!(
+            got,
+            vec![(TOKEN_KEY, "new3".to_string())],
+            "the password is never replaced"
+        );
 
         have.insert(TOKEN_KEY.to_string(), "old-token".to_string());
-        assert!(missing_secrets(&have, &mut gen_).is_empty(), "a redeploy generates nothing");
+        assert!(
+            missing_secrets(&have, &mut gen_).is_empty(),
+            "a redeploy generates nothing"
+        );
 
         have.insert(TOKEN_KEY.to_string(), String::new());
-        assert_eq!(missing_secrets(&have, &mut gen_).len(), 1, "an empty value counts as missing");
+        assert_eq!(
+            missing_secrets(&have, &mut gen_).len(),
+            1,
+            "an empty value counts as missing"
+        );
     }
 
     #[test]
@@ -874,9 +958,14 @@ mod tests {
         let b = random_secret();
         assert_ne!(a, b);
         assert_eq!(a.len(), 43);
-        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&a).unwrap();
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&a)
+            .unwrap();
         assert_eq!(raw.len(), 32);
-        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
     }
 
     #[test]
@@ -892,7 +981,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join("entrypoint.sh")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.path().join("entrypoint.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o111, 0o111);
         }
     }
@@ -912,9 +1004,19 @@ mod tests {
             hosts: vec![],
         };
         save_entry_in(dir.path(), &e).unwrap();
-        save_entry_in(dir.path(), &DbEntry { name: "a-db".into(), ..e.clone() }).unwrap();
+        save_entry_in(
+            dir.path(),
+            &DbEntry {
+                name: "a-db".into(),
+                ..e.clone()
+            },
+        )
+        .unwrap();
         assert_eq!(load_entry_in(dir.path(), "notes"), Some(e));
-        let names: Vec<String> = list_entries_in(dir.path()).into_iter().map(|e| e.name).collect();
+        let names: Vec<String> = list_entries_in(dir.path())
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
         assert_eq!(names, vec!["a-db", "notes"]);
         assert_eq!(load_entry_in(dir.path(), "missing"), None);
     }
@@ -925,7 +1027,14 @@ mod tests {
             r#"{"rows":[{"zeta":1,"alpha":"x","n":null},{"zeta":22,"alpha":"long value","n":true}],"count":2,"command":"SELECT","ms":3}"#,
         )
         .unwrap();
-        assert_eq!(a.rows[0].0.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["zeta", "alpha", "n"]);
+        assert_eq!(
+            a.rows[0]
+                .0
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            ["zeta", "alpha", "n"]
+        );
         let t = render_table(&a.rows);
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines[0], "zeta | alpha      | n");
