@@ -15,6 +15,9 @@ export const BUILTIN_COMMANDS: [string, string][] = [
   ["/promo <url> [pixar|anime|claymation|flat] [vertical]", "a promo video with narration and music"],
   ["/push hosting <name> | ls | rm <name>", "publish this chat's files as a site on the c0mpute network"],
   ["/connect hosting [node]", "link or pick the node that publishes your sites"],
+  ["/connect list", "your nodes (online, last seen, workspace), the apps on them and your hosting sites"],
+  ["/files <node> ls|cat|put|rm|mv|mkdir <path>", "files in your workspace on one of your nodes (a devvm/Kata VM there, never its host)"],
+  ["/run <node> <command>", "run a command in your workspace VM on one of your nodes, output streamed here"],
   ["/plugin add <url|name> | ls | on|off|rm | key | rename <name>", "give the model tools from any remote MCP server (chat plugins)"],
   ["/help", "this list"],
 ];
