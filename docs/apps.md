@@ -262,21 +262,22 @@ so a VM runtime added later is used from the next start (running apps move to
 it as they are restarted or fail over). To add one on Linux (needs `/dev/kvm`):
 
 ```sh
-# 1. Install Kata Containers 3.x: unpack the release's kata-static tarball
-#    (https://github.com/kata-containers/kata-containers/releases) at /, which
-#    puts everything under /opt/kata, then put its shim on PATH:
-sudo ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
-# 2. Register it with docker: merge into /etc/docker/daemon.json
-#      { "runtimes": { "kata": { "runtimeType": "io.containerd.kata.v2" } } }
-#    and reload (a reload, not a restart: running containers keep running)
-sudo systemctl reload docker
-# 3. Check: a different kernel answers inside
-docker run --rm --runtime kata alpine uname -r
+sudo sh scripts/install-kata.sh   # or: curl -fsSL https://raw.githubusercontent.com/profullstack/c0mpute/master/scripts/install-kata.sh | sudo sh
 ```
 
-Each VM costs some memory on top of the app's own limit (the guest kernel and
-agent, about 100-200 MiB); lower Kata's `default_memory` in
-`/opt/kata/share/defaults/kata-containers/configuration.toml` on small hosts.
+It installs Kata Containers 4.4.0 (sha256-pinned static release) in
+`/opt/kata`, links its runtime-rs shim
+(`/opt/kata/runtime-rs/bin/containerd-shim-kata-v2`) onto PATH, writes
+`/etc/kata-containers/runtime-rs/configuration.toml`, merges
+`{"runtimes": {"kata": {"runtimeType": "io.containerd.kata.v2", ...}}}` into
+`/etc/docker/daemon.json` (other keys kept, backup beside it), **reloads**
+docker (running containers keep running) and boots a throwaway container to
+prove a separate kernel answers. If that check fails it takes the runtime back
+out of docker. It refuses to run when it would leave docker's disk under 21 GB
+free (`KATA_MIN_FREE_GB`); the release unpacks to about 2.3 GB.
+
+Each VM costs memory on top of the app's own limit (guest kernel and agent).
+The script sets Kata's `default_memory` to 512 MiB (`KATA_DEFAULT_MEMORY_MB`).
 gVisor (`runsc`) is not counted as a VM runtime.
 
 **devvm is not the app runtime.** The installer also puts
