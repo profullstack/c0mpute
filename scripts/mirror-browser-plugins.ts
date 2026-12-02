@@ -30,10 +30,29 @@ const publish = process.argv.includes("--publish");
 
 type Listing = Record<string, unknown> & { slug: string; status?: string; version?: { version?: string; bundleUrl?: string | null } | null; installUrl?: string | null };
 
-async function get(url: string, accept?: string): Promise<Response> {
-  const r = await fetch(url, { headers: accept ? { accept } : {}, signal: AbortSignal.timeout(60_000), redirect: "follow" });
-  if (!r.ok) throw new Error(`${url}: ${r.status}`);
-  return r;
+// Download URLs come from the store's listings, so only https to these hosts
+// (the store and GitHub's release hosts), checked again on every redirect.
+const ALLOWED_HOSTS = new Set(["tronbrowser.dev", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]);
+function allowed(raw: string): URL {
+  const u = new URL(raw);
+  if (u.protocol !== "https:" || !ALLOWED_HOSTS.has(u.hostname) || u.username || u.password || (u.port && u.port !== "443")) {
+    throw new Error(`refusing ${u.protocol}//${u.hostname}: not an allowed plugin host`);
+  }
+  return u;
+}
+
+async function get(raw: string, accept?: string): Promise<Response> {
+  let url = allowed(raw);
+  for (let hop = 0; hop < 5; hop++) {
+    const r = await fetch(url.href, { headers: accept ? { accept } : {}, signal: AbortSignal.timeout(60_000), redirect: "manual" });
+    if (r.status >= 300 && r.status < 400 && r.headers.get("location")) {
+      url = allowed(new URL(r.headers.get("location")!, url).href);
+      continue;
+    }
+    if (!r.ok) throw new Error(`${url.hostname}${url.pathname}: ${r.status}`);
+    return r;
+  }
+  throw new Error(`${raw}: too many redirects`);
 }
 
 const list = ((await (await get(`${UPSTREAM}/api/store/extensions?limit=100`, "application/json")).json()) as { extensions?: Listing[] }).extensions ?? [];
