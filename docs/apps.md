@@ -132,7 +132,10 @@ NODE_ENV = "production"
 | Placement | Every `apps` node gossips what it holds every 10 s on `c0mpute/apps/v1`. Every node computes the same holders by rendezvous hashing over the live nodes with room. Holders keep their copy, the shortfall is filled, and the surplus lowest-ranked standby lets go. |
 | Primary | **Stateful app** (`state` set): one holder runs the container. A live holder claiming primary keeps it (sticky). When two claim it, the higher `(epoch, rank)` wins and the other stops. With no claimant for 35 s, the ready holder with the newest snapshot promotes itself at `epoch + 1`. **Stateless app** (no `state`): there is nothing to diverge, so every holder that has the image, the secrets and the egress guard runs it at once (all `replicas` copies serve). Every held copy already reserves its `memory_mb`, so this needs no extra room. |
 | State | Every `snapshot_secs` the primary pauses the container, copies the state directory out (crash-consistent), unpauses, and stores it as AES-256-GCM pieces of 1 MiB under the app key. Pieces are convergent, so unchanged pieces are the same chunks and standbys pull only what changed. On failover the new primary restores the newest snapshot. **Recovery point = one snapshot interval.** |
-| Secrets | Secret env plus the app key travel sealed to each holder's X25519 key (`Seal` gossip): from the owner's CLI at deploy (holders accept a seal only from the owner's peer or another holder), then from any holder to newcomers, so the owner can go offline. The record carries only their blake3. |
+| Secrets | Secret env plus the app key travel sealed to each holder's X25519 key, as `Seal` gossip and straight to the holder over the `apps.seal` RPC (a holder outside the sender's gossip mesh still gets them). Every holder announces whether it has the secrets its record names; whoever has them seals them to every holder that says it lacks them, new or old: the owner's CLI while it runs, every holder that has them, and the c0mpute worker on the machine the app was deployed from (it reads `<data_dir>/apps/owner/*.json`), so a holder that missed them heals without a redeploy and the owner's CLI can exit. A holder takes a seal from anyone, because what opens must hash to the record's signed `secrets_hash`, which covers the 32-byte app key: only someone who already has the secrets can produce it. The record carries only their blake3. `c0mpute apps reseal <app>` (owner) pushes them to every holder now. |
+| Updates | A worker that re-executes (an update or a restart) within the node TTL keeps the apps it ran as primary: their containers are adopted, not killed, so a release does not restart every app on every node. A redeploy whose image or secrets have not reached a holder yet leaves the old version running there, probed and snapshotted, until the new one can start. |
+| Health | A primary that passed a health probe and then fails 6 in a row (about 30 s) hands over when a standby could run the current version now (image loaded, secrets in hand): it stops, says it is not ready for a few TTLs, and the standby is elected at `epoch + 1` with the usual fencing. An app that never comes up healthy (a broken version) is not moved around. |
+| Redundancy | `apps status`, `apps ls` and `apps deploy` warn when fewer nodes can hold the app than its `replicas` (its host list, intersected with live apps nodes that have room and accept its owner: a node at its `[apps] max_apps` cap has no room), when holders lack the secrets, and when only one holder can run it (no failover). `apps status` lists each holder with its version, image and secrets. |
 | Serving | Gateways forward over the `apps.http` libp2p RPC, so NAT'd holders work. A stateful app's requests go to its primary. A stateless app's requests are spread over every holder running the current version and passing its health probe, the others kept as failover. It is **sticky per visitor**, since an app with no `state` may still keep sessions in memory: the first request picks a holder by rendezvous hash of the visitor's address, the gateway sets a `c0mpute_app_aff` cookie (HttpOnly, SameSite=Lax, scoped to the app's path, one day) naming it, and later requests stay there while it serves the app. If it stops, the visitor moves once and the cookie is reset. The app never sees that cookie. Different visitors land on different holders. Failover: a holder that no longer runs the app is skipped, and one that cannot be reached is skipped for idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE), never for POST or PATCH, which may already have reached the app. Requests up to 700 KiB, responses up to 5 MiB, 15 s upstream timeout, no websockets. The app sees `X-Forwarded-For/Host/Proto` and `X-Forwarded-Prefix: /a/<id>`. |
 | Sandbox | `--cap-drop ALL` (plus CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER, NET_BIND_SERVICE), `no-new-privileges`, memory/CPU/pid limits, 64 MiB tmpfs `/tmp`, published on loopback only, no restart policy (the supervisor decides what runs). |
 | Network | On a root worker the container joins the `c0mpute-apps` network behind an egress guard: it reaches the public internet but not private, loopback, link-local (cloud metadata) or CGNAT addresses, and not the host. A non-root worker uses the same guard only when root installed it and attests it (see *Non-root workers* below); otherwise it runs no apps. |
@@ -169,8 +172,23 @@ signed by another key. It prints the host list before and after, then waits
   command also seals them when it holds them (the app was deployed from there).
   If none of the current holders stays on the list and this machine does not
   hold the secrets, a new host cannot run an app that needs secrets until a
-  `c0mpute apps deploy` from the machine that has them; the command says so
-  and still publishes.
+  `c0mpute apps reseal` (or deploy) from the machine that has them, or that
+  machine's worker hands them over; the command says so and still publishes.
+  It seals to every holder that lacks them, existing ones included.
+
+## When a holder lacks its secrets or image
+
+`apps deploy` and `apps hosts` do not exit quietly while holders still depend
+on the machine they run on: before exiting they seal the secrets straight to
+every holder still lacking them, then print a `WARNING:` for each holder that
+has not got them and when no node besides this machine holds the image yet.
+The c0mpute worker on that machine keeps handing both over after the CLI exits
+(it reads the owner files and keeps a copy of the image site). Without one:
+
+```sh
+c0mpute apps status api        # each holder: version, image loaded, secrets yes/NO
+c0mpute apps reseal api        # owner: seal the current secrets to every holder lacking them
+```
 
 The MCP server (`c0mpute apps mcp`) has the same thing as `apps_hosts`.
 

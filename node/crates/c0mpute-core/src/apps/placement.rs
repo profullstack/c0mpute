@@ -251,6 +251,91 @@ pub fn affine(app_id: &str, key: &str, peers: &[String]) -> Vec<String> {
     v.into_iter().rev().map(|(_, p)| p).collect()
 }
 
+/// How much redundancy an app really has in the (allowlist-scoped) view.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Redundancy {
+    /// Copies the record asks for.
+    pub replicas: usize,
+    /// Live nodes holding a copy.
+    pub holders: usize,
+    /// Holders on the current version with the image loaded and the secrets
+    /// (or an app that needs none): each could run it right now.
+    pub runnable: usize,
+    /// Holders without the current secrets: they cannot be elected until one
+    /// is sealed to them.
+    pub missing_secrets: usize,
+    /// Nodes that hold it or could take a copy (hosting, accept the owner,
+    /// room for its memory): the most copies placement can reach.
+    pub eligible: usize,
+}
+
+impl Redundancy {
+    /// What an operator should hear about this app, worst first. Empty when
+    /// it has the copies it asked for.
+    pub fn warnings(&self, hosts_listed: usize) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.missing_secrets > 0 {
+            w.push(format!(
+                "{} holder(s) lack the current secrets and cannot run the app until a holder or the owner seals them (`c0mpute apps reseal <app>` from the owner's machine)",
+                self.missing_secrets
+            ));
+        }
+        if self.eligible < self.replicas {
+            let scope = if hosts_listed > 0 {
+                format!("of the {hosts_listed} peer(s) on its host list, ")
+            } else {
+                String::new()
+            };
+            w.push(format!(
+                "only {} node(s) can hold this app ({scope}live apps nodes with room that accept its owner); it asks for {} copies",
+                self.eligible, self.replicas
+            ));
+        }
+        if self.runnable <= 1 && self.replicas > 1 {
+            w.push(match self.runnable {
+                0 => "no holder can run the app right now (image or secrets missing): it is down until one can".to_string(),
+                _ => "runs on one holder that can run it: no failover if that node goes down".to_string(),
+            });
+        }
+        w
+    }
+}
+
+/// [`Redundancy`] of `app_id` (version `seq`) in `nodes` (already scoped to
+/// the app's host list).
+pub fn redundancy(
+    app_id: &str,
+    owner: &str,
+    seq: u64,
+    replicas: usize,
+    memory_mb: u32,
+    needs_secrets: bool,
+    nodes: &HashMap<String, NodeView>,
+) -> Redundancy {
+    let mut r = Redundancy {
+        replicas,
+        ..Default::default()
+    };
+    for n in nodes.values() {
+        match n.apps.get(app_id) {
+            Some(a) => {
+                r.holders += 1;
+                r.eligible += 1;
+                let secrets_ok = a.has_secrets || !needs_secrets;
+                if !secrets_ok {
+                    r.missing_secrets += 1;
+                }
+                if a.seq == seq && a.ready && secrets_ok {
+                    r.runnable += 1;
+                }
+            }
+            None if n.hosts && n.accepts(owner) && n.free_mb >= memory_mb => r.eligible += 1,
+            None => {}
+        }
+    }
+    r
+}
+
 /// The newest snapshot any live holder has, and who has it.
 pub fn newest_snapshot(
     app_id: &str,
@@ -491,6 +576,54 @@ mod tests {
             .has_secrets = false;
         assert_eq!(primary("a", true, &nodes), Primary::None);
         assert!(matches!(primary("a", false, &nodes), Primary::Elect { .. }));
+    }
+
+    #[test]
+    fn redundancy_counts_what_can_really_run_and_warns() {
+        let mut nodes = view(4);
+        // peer0 at its max_apps cap (announces no room), peer3 not hosting.
+        nodes.get_mut("peer0").unwrap().free_mb = 0;
+        nodes.get_mut("peer3").unwrap().hosts = false;
+        let mut lacking = held("a", AppRole::Standby, 2, None, true);
+        lacking.has_secrets = false;
+        nodes.get_mut("peer1").unwrap().apps.insert("a".into(), lacking);
+        let r = redundancy("a", "o", 1, 3, 256, true, &nodes);
+        assert_eq!(
+            r,
+            Redundancy {
+                replicas: 3,
+                holders: 1,
+                runnable: 0,
+                missing_secrets: 1,
+                eligible: 2,
+            },
+            "peer1 holds (no secrets), peer2 could take a copy, peer0 is full, peer3 does not host"
+        );
+        let w = r.warnings(0);
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].contains("lack the current secrets"));
+        assert!(w[1].contains("only 2 node(s)"));
+        assert!(w[2].contains("no holder can run"));
+        // The same app without secrets to seal: one runnable copy, no failover.
+        let r = redundancy("a", "o", 1, 3, 256, false, &nodes);
+        assert_eq!((r.runnable, r.missing_secrets), (1, 0));
+        let w = r.warnings(2);
+        assert!(w.iter().any(|m| m.contains("one holder")), "{w:?}");
+        assert!(w.iter().any(|m| m.contains("of the 2 peer(s) on its host list")), "{w:?}");
+        // A holder on an older version or without its image does not count.
+        nodes.get_mut("peer1").unwrap().apps.get_mut("a").unwrap().seq = 0;
+        assert_eq!(redundancy("a", "o", 1, 3, 256, false, &nodes).runnable, 0);
+        // Enough copies, all able to run: nothing to say.
+        let mut nodes = view(3);
+        for p in ["peer0", "peer1", "peer2"] {
+            nodes.get_mut(p).unwrap().apps.insert("a".into(), held("a", AppRole::Standby, 1, None, true));
+        }
+        let r = redundancy("a", "o", 1, 3, 256, true, &nodes);
+        assert_eq!((r.holders, r.runnable, r.eligible), (3, 3, 3));
+        assert!(r.warnings(0).is_empty());
+        // A single-copy app the owner asked for is not nagged about failover.
+        let r = redundancy("a", "o", 1, 1, 256, true, &nodes);
+        assert!(r.warnings(0).is_empty());
     }
 
     #[test]

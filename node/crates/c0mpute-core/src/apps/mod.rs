@@ -65,6 +65,14 @@ pub const ROLE_TAG: &str = "c0mpute:role:apps";
 pub const RPC_HTTP: &str = "apps.http";
 pub const RPC_LOGS: &str = "apps.logs";
 pub const RPC_RECORD: &str = "apps.record";
+/// Sealed secrets handed straight to one holder (the same payload as the
+/// [`AppsMsg::Seal`] gossip, which a node outside the holder's mesh may
+/// never get through).
+pub const RPC_SEAL: &str = "apps.seal";
+/// A primary that was healthy and then failed this many health probes in a
+/// row (one per tick, ~30 s by default) hands the app to a standby that can
+/// run it, instead of staying primary over a hung app forever.
+pub const HEALTH_FAILOVER_PROBES: u32 = 6;
 /// Apps per announcement, so one message stays well under gossipsub's limit.
 const APPS_PER_MESSAGE: usize = 100;
 /// `[apps] max_disk_mb` when the operator sets none: the 1 GiB of state an
@@ -148,11 +156,17 @@ struct Local {
     epoch: u64,
     #[serde(skip)]
     ready_seq: Option<u64>,
+    /// The opened secrets. Kept when a newer record names other ones (the
+    /// running old version still needs its key and env) until the new ones
+    /// arrive; [`Local::has_secrets`] compares against the current record.
     secrets: Option<AppSecrets>,
     snapshot: Option<SnapRef>,
     /// The epoch this node's state volume was last live under as primary.
     volume_epoch: Option<u64>,
-    #[serde(skip)]
+    /// The version the container this node runs was started on. Persisted so
+    /// a worker that re-executes (an update) adopts the running container
+    /// instead of killing every app it runs.
+    #[serde(default)]
     running_seq: Option<u64>,
     #[serde(skip)]
     host_port: Option<u16>,
@@ -170,6 +184,16 @@ struct Local {
     state_bytes: u64,
     #[serde(skip)]
     disk_checked: Option<Instant>,
+    /// Health probes failed in a row while running (see
+    /// [`HEALTH_FAILOVER_PROBES`]), and whether it passed one since it started.
+    #[serde(skip)]
+    unhealthy: u32,
+    #[serde(skip)]
+    was_healthy: bool,
+    /// Stepped down for failing its health probes: not electable (announced
+    /// not ready) until this passes, so a standby takes over.
+    #[serde(skip)]
+    cooloff_until: Option<Instant>,
     /// Why this node last stopped the app itself (over its disk limit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -193,8 +217,15 @@ impl Local {
             failures: 0,
             state_bytes: 0,
             disk_checked: None,
+            unhealthy: 0,
+            was_healthy: false,
+            cooloff_until: None,
             error: None,
         }
+    }
+
+    fn cooling_off(&self) -> bool {
+        self.cooloff_until.is_some_and(|t| Instant::now() < t)
     }
 
     fn ready(&self) -> bool {
@@ -218,7 +249,7 @@ impl Local {
             snapshot: self.snapshot.clone(),
             healthy: self.healthy,
             has_secrets: self.has_secrets(),
-            ready: self.ready(),
+            ready: self.ready() && !self.cooling_off(),
         }
     }
 }
@@ -266,6 +297,18 @@ struct Inner {
     local: RwLock<HashMap<String, Local>>,
     /// Owner side: secrets this machine hands to the holders of its apps.
     owned: RwLock<HashMap<String, AppSecrets>>,
+    /// `<data_dir>/apps/owner`, read by a worker on the machine apps were
+    /// deployed from: it hands their secrets to holders that lack them (and
+    /// keeps a copy of their images) after the deploying CLI has exited.
+    owner_dir: Option<PathBuf>,
+    /// Secrets read from `owner_dir` (never persisted elsewhere).
+    owner_files: RwLock<HashMap<String, AppSecrets>>,
+    owner_checked: std::sync::Mutex<Option<Instant>>,
+    /// Image sites (site id, manifest) this node already keeps for its owner.
+    seeded: std::sync::Mutex<HashSet<(String, String)>>,
+    /// [`ALIVE_FILE`]: touched every tick, read at start to tell a quick
+    /// re-exec (adopt the running apps) from a cold start.
+    alive_path: Option<PathBuf>,
     sealed_to: RwLock<HashMap<(String, String), Instant>>,
     /// Apps this node let go as surplus, and when: it does not take them back
     /// for a few TTLs, so a late announcement cannot make copies flap.
@@ -292,6 +335,10 @@ pub struct Options {
     pub max_memory_mb: u32,
     /// Where this node keeps its app state (records, secrets, X25519 key).
     pub dir: Option<PathBuf>,
+    /// The owner files (`<data_dir>/apps/owner`) of apps deployed from this
+    /// machine: their secrets are handed to holders that lack them, and their
+    /// images kept, while this node runs. A worker sets it; a CLI does not.
+    pub owner_dir: Option<PathBuf>,
     /// Run only apps signed by these owner keys (hex ed25519); empty = anyone's.
     pub owners: Vec<String>,
     /// `[apps] egress_guard`, `require_egress_guard` and `max_disk_mb`.
@@ -320,6 +367,7 @@ impl Default for Options {
             max_apps: 4,
             max_memory_mb: 2048,
             dir: None,
+            owner_dir: None,
             owners: Vec::new(),
             egress_guard: None,
             require_egress_guard: None,
@@ -353,6 +401,15 @@ pub struct AppInfo {
     /// limit), when it holds a copy and did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Each holder: version, role, image loaded, secrets in hand, health.
+    #[serde(default)]
+    pub holder_states: Vec<HolderState>,
+    /// How many copies could really run it, and how many nodes could hold it.
+    #[serde(default)]
+    pub redundancy: placement::Redundancy,
+    /// What is wrong with its redundancy, worst first (empty: nothing).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The apps service: one per node. Cheap to clone.
@@ -406,6 +463,131 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     std::fs::rename(tmp, path)
 }
 
+/// Seal `secrets` for the holder whose X25519 key is `to_pub`: the
+/// ciphertext of an [`AppsMsg::Seal`].
+fn seal_for(my: &crypto::KeyPair, to_pub: &str, app_id: &str, secrets: &AppSecrets) -> Option<String> {
+    let k = crypto::session_key(&my.secret, to_pub, &snapshot::seal_session(app_id, &secrets.hash())).ok()?;
+    crypto::seal(&k, &secrets.to_bytes()).ok()
+}
+
+/// Open a sealed secrets message: `None` unless it opens with this node's
+/// key and what is inside hashes to `secrets_hash`.
+fn open_sealed(
+    secret: &x25519_dalek::StaticSecret,
+    app_id: &str,
+    secrets_hash: &str,
+    from_pub: &str,
+    ct: &str,
+) -> Option<AppSecrets> {
+    let key = crypto::session_key(secret, from_pub, &snapshot::seal_session(app_id, secrets_hash)).ok()?;
+    let plain = crypto::open(&key, ct).ok()?;
+    let secrets = serde_json::from_slice::<AppSecrets>(&plain).ok()?;
+    (secrets.hash() == secrets_hash).then_some(secrets)
+}
+
+/// The (record, secrets) of every owner file in `dir` whose record verifies
+/// (`<name>.json`, and `<name>.machine.json` a `--move` left behind).
+fn read_owner_files(dir: &std::path::Path) -> Vec<(AppRecord, Option<AppSecrets>)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten().take(1000) {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(b) = std::fs::read(&p) else { continue };
+        let Ok(st) = serde_json::from_slice::<deploy::OwnerState>(&b) else {
+            continue;
+        };
+        if let Some(rec) = st.record.filter(|r| r.verify()) {
+            out.push((rec, st.secrets));
+        }
+    }
+    out
+}
+
+/// Holders other than `me` that announce they lack the current secrets and
+/// are not ahead of this node's record (`seq`): who to seal to. A holder
+/// still on an older version is included; it takes the seal once its record
+/// catches up (the seal is checked against the newest record it knows).
+fn holders_lacking(app_id: &str, seq: u64, me: &str, view: &HashMap<String, NodeView>) -> Vec<String> {
+    let mut v: Vec<String> = view
+        .iter()
+        .filter(|(p, n)| *p != me && n.apps.get(app_id).is_some_and(|h| !h.has_secrets && h.seq <= seq))
+        .map(|(p, _)| p.clone())
+        .collect();
+    v.sort();
+    v
+}
+
+/// One holder of an app, for `apps status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderState {
+    pub peer: String,
+    pub seq: u64,
+    pub role: AppRole,
+    pub epoch: u64,
+    /// Image of its version loaded.
+    pub ready: bool,
+    /// Has the secrets its record names (or the app needs none).
+    pub has_secrets: bool,
+    pub healthy: bool,
+    /// On the record's current version.
+    pub current: bool,
+}
+
+fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<HolderState> {
+    placement::holders(&rec.app_id, view)
+        .into_iter()
+        .filter_map(|p| {
+            let a = view.get(&p)?.apps.get(&rec.app_id)?;
+            Some(HolderState {
+                seq: a.seq,
+                role: a.role,
+                epoch: a.epoch,
+                ready: a.ready,
+                has_secrets: a.has_secrets || !rec.needs_secrets(),
+                healthy: a.healthy,
+                current: a.seq == rec.seq,
+                peer: p,
+            })
+        })
+        .collect()
+}
+
+/// Should a primary hand over for its health? Only one that passed a probe
+/// since it started and has failed [`HEALTH_FAILOVER_PROBES`] in a row since:
+/// an app that never comes up healthy (a broken version) fails the same way
+/// on every holder, and moving it around would only add restores.
+fn failover_due(was_healthy: bool, unhealthy: u32) -> bool {
+    was_healthy && unhealthy >= HEALTH_FAILOVER_PROBES
+}
+
+/// Is there a live holder other than `me` that could run version `seq` now:
+/// image loaded, secrets in hand (or none needed), and announcing ready (a
+/// holder cooling off after its own hand-over does not)?
+fn standby_can_take_over(app_id: &str, seq: u64, needs_secrets: bool, me: &str, view: &HashMap<String, NodeView>) -> bool {
+    view.iter().any(|(p, n)| {
+        p != me
+            && n.apps
+                .get(app_id)
+                .is_some_and(|a| a.seq == seq && a.ready && (a.has_secrets || !needs_secrets))
+    })
+}
+
+/// Written every supervision tick: when this node last ran its apps.
+const ALIVE_FILE: &str = "apps.alive";
+
+/// Did this node's apps run (tick) within the node TTL? Then the network
+/// still counts its primary claims, and a restarted worker keeps them.
+fn resume_fresh(alive: Option<&str>, now: u64, ttl: Duration) -> bool {
+    alive
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|t| t <= now && now - t < ttl.as_secs())
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -425,10 +607,25 @@ impl Apps {
             .unwrap_or_default();
         let me = net.peer_id().to_base58();
         let mut local = persisted.local;
-        // Never resume as primary: the network may have moved on. A node that
-        // is still the best choice is re-elected after warmup.
+        // Resume as primary only straight after a re-exec (an update, a
+        // restart): the last tick was within the node TTL, so the network
+        // still counts this node's claim and nobody took over. Its running
+        // containers are then adopted ([`Self::sweep_orphans`]) instead of
+        // killed: every release used to stop every app on every node, and an
+        // app whose image or secrets could not be fetched again stayed down.
+        // Otherwise the network may have moved on: a node that is still the
+        // best choice is re-elected after warmup.
+        let alive_path = opts.dir.as_ref().map(|d| d.join(ALIVE_FILE));
+        let fresh = resume_fresh(
+            alive_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).as_deref(),
+            now_secs(),
+            opts.timing.node_ttl,
+        );
         for l in local.values_mut() {
-            l.role = AppRole::Standby;
+            if !(fresh && l.role == AppRole::Primary && l.running_seq.is_some()) {
+                l.role = AppRole::Standby;
+                l.running_seq = None;
+            }
         }
         let records = persisted
             .records
@@ -516,6 +713,11 @@ impl Apps {
             nodes: RwLock::new(HashMap::new()),
             local: RwLock::new(if hosts { local } else { HashMap::new() }),
             owned: RwLock::new(persisted.owned),
+            owner_dir: opts.owner_dir,
+            owner_files: RwLock::new(HashMap::new()),
+            owner_checked: std::sync::Mutex::new(None),
+            seeded: Default::default(),
+            alive_path,
             sealed_to: RwLock::new(HashMap::new()),
             released: RwLock::new(HashMap::new()),
             state_path,
@@ -529,6 +731,7 @@ impl Apps {
         net.register_rpc(RPC_HTTP, Arc::new(HttpHandler(a.clone())));
         net.register_rpc(RPC_LOGS, Arc::new(LogsHandler(a.clone())));
         net.register_rpc(RPC_RECORD, Arc::new(RecordHandler(a.clone())));
+        net.register_rpc(RPC_SEAL, Arc::new(SealHandler(a.clone())));
         a.spawn_gossip_reader();
         a.spawn_announcer();
         a.spawn_supervisor();
@@ -712,61 +915,52 @@ impl Apps {
         }
     }
 
-    async fn open_seal(
-        &self,
-        src: &str,
-        app_id: &str,
-        secrets_hash: &str,
-        from_pub: &str,
-        ct: &str,
-    ) {
+    /// Take sealed secrets for an app this node holds. True when they were
+    /// new here.
+    ///
+    /// Any sender is accepted: what is opened must hash to the record's
+    /// `secrets_hash`, which the owner signed, and the hash covers the random
+    /// (or identity-derived) 32-byte app key, so only someone who already has
+    /// the secrets can produce bytes that match. Restricting senders to the
+    /// owner's CLI and current holders is what left an app down when the CLI
+    /// had exited and its one holder had lost them: the owner's own worker,
+    /// a former holder or a holder seen late could not hand them over.
+    async fn open_seal(&self, src: &str, app_id: &str, secrets_hash: &str, from_pub: &str, ct: &str) -> bool {
         let Some(rec) = self.0.records.read().await.get(app_id).cloned() else {
-            return;
+            return false;
         };
         if rec.secrets_hash.as_deref() != Some(secrets_hash) {
-            return;
+            return false;
         }
-        // Only the owner or a node that holds the app may hand out secrets.
-        let from_owner = rec.owner_peer().as_deref() == Some(src);
-        if !from_owner && !rec.allows(src) {
-            return;
-        }
-        let from_holder = self
+        let already = self
             .0
-            .nodes
+            .local
             .read()
             .await
-            .get(src)
-            .map(|(n, _)| n.apps.contains_key(app_id))
-            .unwrap_or(false);
-        if !from_owner && !from_holder {
-            return;
+            .get(app_id)
+            .map(|l| l.secrets.as_ref().is_some_and(|s| s.hash() == secrets_hash));
+        // Not held here, or held with these very secrets: nothing to open.
+        if already != Some(false) {
+            return false;
         }
-        let Ok(key) = crypto::session_key(
-            &self.0.x25519.secret,
-            from_pub,
-            &snapshot::seal_session(app_id, secrets_hash),
-        ) else {
-            return;
+        let Some(secrets) = open_sealed(&self.0.x25519.secret, app_id, secrets_hash, from_pub, ct) else {
+            return false;
         };
-        let Ok(plain) = crypto::open(&key, ct) else {
-            return;
-        };
-        let Ok(secrets) = serde_json::from_slice::<AppSecrets>(&plain) else {
-            return;
-        };
-        if secrets.hash() != secrets_hash {
-            return;
-        }
         let mut local = self.0.local.write().await;
-        if let Some(l) = local.get_mut(app_id)
-            && !l.has_secrets()
-        {
-            l.secrets = Some(secrets);
-            info!(app = %app_id, from = %src, "apps: secrets received");
-        }
+        let took = match local.get_mut(app_id) {
+            Some(l) if !l.secrets.as_ref().is_some_and(|s| s.hash() == secrets_hash) => {
+                l.secrets = Some(secrets);
+                info!(app = %app_id, from = %src, "apps: secrets received");
+                true
+            }
+            _ => false,
+        };
         drop(local);
-        self.persist().await;
+        if took {
+            self.persist().await;
+            self.announce().await;
+        }
+        took
     }
 
     fn spawn_announcer(&self) {
@@ -931,17 +1125,69 @@ impl Apps {
         });
     }
 
-    /// Remove app containers this node no longer holds (after a crash).
+    /// Remove app containers this node no longer holds (after a crash), and
+    /// adopt the ones it ran as primary right before a quick re-exec (see
+    /// [`Self::start`]): same container, same port, no outage.
     async fn sweep_orphans(&self) {
-        let held: HashSet<String> = self.0.local.read().await.keys().cloned().collect();
-        for id in runtime::labelled().await {
-            if !held.contains(&id) {
-                let _ = runtime::remove(&id).await;
-            } else {
-                // Held, but this process did not start it: stop it until the
-                // network says this node is primary again.
-                let _ = runtime::remove(&id).await;
+        let adoptable: HashMap<String, (u16, u64)> = self
+            .0
+            .local
+            .read()
+            .await
+            .iter()
+            .filter(|(_, l)| l.role == AppRole::Primary)
+            .filter_map(|(id, l)| l.running_seq.map(|s| (id.clone(), (l.rec.port, s))))
+            .collect();
+        let labelled: HashSet<String> = runtime::labelled().await.into_iter().collect();
+        for id in &labelled {
+            let adopted = match adoptable.get(id) {
+                Some((port, seq)) if runtime::running(id).await => match runtime::host_port(id, *port).await {
+                    Ok(host_port) => {
+                        let image = self.0.local.read().await.get(id).map(|l| l.rec.image_ref().to_string());
+                        let image_here = match image {
+                            Some(i) => runtime::image_present(&i).await,
+                            None => false,
+                        };
+                        let mut local = self.0.local.write().await;
+                        if let Some(l) = local.get_mut(id) {
+                            l.host_port = Some(host_port);
+                            l.healthy = true;
+                            l.was_healthy = true;
+                            // The image is loaded (a container runs on it);
+                            // fetching it again would leave the app
+                            // unsupervised until that finished.
+                            if image_here && *seq == l.rec.seq {
+                                l.ready_seq = Some(l.rec.seq);
+                            }
+                            info!(app = %id, epoch = l.epoch, port = host_port, "apps: adopted the running container after a restart");
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if !adopted {
+                // Not held, or held but this process cannot vouch for it:
+                // stop it until the network says this node is primary again.
+                let _ = runtime::remove(id).await;
             }
+        }
+        // A claim with no container behind it is dropped.
+        let mut local = self.0.local.write().await;
+        for (id, l) in local.iter_mut() {
+            if l.role == AppRole::Primary && l.host_port.is_none() {
+                debug!(app = %id, "apps: was primary, but its container is gone; standby");
+                l.role = AppRole::Standby;
+                l.running_seq = None;
+            }
+        }
+    }
+
+    /// Note that this node's apps ran now ([`ALIVE_FILE`]).
+    fn touch_alive(&self) {
+        if let Some(p) = &self.0.alive_path {
+            let _ = std::fs::write(p, now_secs().to_string());
         }
     }
 
@@ -1005,6 +1251,10 @@ impl Apps {
     /// One supervision pass over every known app.
     pub async fn tick(&self) {
         self.check_guard().await;
+        if self.0.hosts {
+            self.touch_alive();
+        }
+        self.load_owner_files().await;
         let records: Vec<AppRecord> = self.0.records.read().await.values().cloned().collect();
         let view = self.live_view().await;
         let mut changed = false;
@@ -1019,6 +1269,82 @@ impl Apps {
             self.announce().await;
             self.persist().await;
         }
+    }
+
+    /// Read the owner files of apps deployed from this machine (every
+    /// [`Timing::records_every`]): their records join the known ones, their
+    /// secrets are handed to holders that lack them ([`Self::seal_to_holders`]),
+    /// and their images are kept here ([`Self::seed_image`]). This is what
+    /// keeps an app whole after the deploying CLI exits: before, only that
+    /// process held the image and the secrets, and a holder that missed them
+    /// while it ran could not get them without another deploy.
+    async fn load_owner_files(&self) {
+        let Some(dir) = self.0.owner_dir.clone() else {
+            return;
+        };
+        {
+            let mut last = self.0.owner_checked.lock().expect("owner_checked");
+            if last.is_some_and(|t| t.elapsed() < self.0.timing.records_every) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let found = tokio::task::spawn_blocking(move || read_owner_files(&dir)).await.unwrap_or_default();
+        let mut secrets = HashMap::new();
+        for (rec, s) in found {
+            let id = rec.app_id.clone();
+            if rec.deleted {
+                continue;
+            }
+            // The newest record wins; a stale owner file never rolls an app back.
+            self.apply_record(rec.clone()).await;
+            let live = self.record(&id).await.unwrap_or(rec);
+            if live.deleted {
+                continue;
+            }
+            if let Some(s) = s
+                && live.secrets_hash.as_deref() == Some(s.hash().as_str())
+            {
+                secrets.insert(id, s);
+            }
+            self.seed_image(&live);
+        }
+        *self.0.owner_files.write().await = secrets;
+    }
+
+    /// Keep a copy of an owned app's image site on this node, so holders can
+    /// fetch it after the CLI that published it has exited ("no holders").
+    fn seed_image(&self, rec: &AppRecord) {
+        let (Some(hosting), ImageSource::Site { site_id, manifest, .. }) = (self.0.hosting.clone(), &rec.image) else {
+            return;
+        };
+        let key = (site_id.clone(), manifest.clone());
+        if !self.0.seeded.lock().expect("seeded").insert(key.clone()) {
+            return;
+        }
+        let a = self.clone();
+        let app = rec.app_id.clone();
+        tokio::spawn(async move {
+            let ok = match a.site_record(&hosting, &key.0).await {
+                Some(site) if site.manifest == key.1 => match hosting.replicate(&site).await {
+                    Ok(()) => {
+                        hosting.announce_holding().await;
+                        info!(app = %app, site = %key.0, "apps: keeping the image of an app deployed from here");
+                        true
+                    }
+                    Err(e) => {
+                        warn!(app = %app, site = %key.0, err = %e, "apps: cannot keep the image of an app deployed from here");
+                        false
+                    }
+                },
+                _ => false,
+            };
+            if !ok {
+                // Try again on a later pass, not every minute.
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                a.0.seeded.lock().expect("seeded").remove(&key);
+            }
+        });
     }
 
     /// Bring this node's part of one app in line with the view. True when
@@ -1069,14 +1395,12 @@ impl Apps {
             if let Some(l) = local.get_mut(&id)
                 && l.rec.seq < rec.seq
             {
+                // The secrets are kept even when the new record names other
+                // ones: the old version may still be running on them (its
+                // snapshots need the key) until the new ones are sealed here.
+                // `has_secrets` is false meanwhile, so the new version never
+                // starts on them and holders that have them seal them here.
                 l.rec = rec.clone();
-                if l.secrets
-                    .as_ref()
-                    .map(|s| Some(s.hash()) != rec.secrets_hash)
-                    .unwrap_or(false)
-                {
-                    l.secrets = None;
-                }
                 changed = true;
             }
         }
@@ -1092,7 +1416,7 @@ impl Apps {
             self.drop_app(&id).await;
             return true;
         }
-        let (busy, ready, role, running_seq, snap_due, host_port) = {
+        let (busy, ready, role, running_seq, snap_due, host_port, has_secrets) = {
             let local = self.0.local.read().await;
             let Some(l) = local.get(&id) else {
                 return changed;
@@ -1108,9 +1432,34 @@ impl Apps {
                 l.running_seq,
                 snap_due,
                 l.host_port,
+                l.has_secrets(),
             )
         };
         if busy {
+            return changed;
+        }
+        // Running an older version while the new one cannot start here yet
+        // (its image is still loading, or its secrets have not arrived):
+        // keep the old one running, probed and snapshotted. It used to be
+        // left unsupervised (no health checks, no snapshots) and then killed
+        // by the first restart attempt, so a redeploy whose image or secrets
+        // never arrived took a working app down.
+        let old_running = role == AppRole::Primary && running_seq.is_some_and(|s| s != rec.seq);
+        let new_blocked = !ready || (rec.needs_secrets() && !has_secrets);
+        if old_running && new_blocked {
+            if !ready {
+                self.spawn_prepare(id.clone());
+            }
+            if let Some(port) = host_port {
+                changed |= self.keep_running(&id, rec, port, snap_due).await;
+            }
+            if rec.state_path.is_some()
+                && let Primary::Running { peer, epoch } = placement::primary(&id, rec.needs_secrets(), view)
+                && peer != self.0.me
+            {
+                // Fenced by a higher epoch elsewhere: the usual step-down.
+                changed |= self.step_down(&id, epoch).await;
+            }
             return changed;
         }
         if !ready {
@@ -1123,40 +1472,26 @@ impl Apps {
         match placement::primary(&id, rec.needs_secrets(), view) {
             Primary::Running { peer, .. } if peer == self.0.me => {
                 // Primary: keep it running the current version, healthy, snapshotted.
-                if running_seq != Some(rec.seq) {
+                if running_seq == Some(rec.seq) {
+                    if self.health_failover_due(&id, rec, view).await {
+                        changed |= self.hand_over_unhealthy(&id).await;
+                    } else if let Some(port) = host_port {
+                        changed |= self.keep_running(&id, rec, port, snap_due).await;
+                    }
+                } else if rec.needs_secrets() && !has_secrets {
+                    // Nothing to start it with: wait for a holder (or the
+                    // owner's machine) to seal the secrets here.
+                } else if self.behind_snapshot(rec, view).await {
                     // (Re)start from the newest state any live holder has;
                     // pull it first when that is not this node.
-                    if self.behind_snapshot(rec, view).await {
-                        self.maybe_fetch_snapshot(rec, view).await;
-                    } else {
-                        self.spawn_start(id, placement::newest_snapshot(&rec.app_id, view));
-                    }
-                } else if let Some(port) = host_port {
-                    changed |= self.keep_running(&id, rec, port, snap_due).await;
+                    self.maybe_fetch_snapshot(rec, view).await;
+                } else {
+                    self.spawn_start(id, placement::newest_snapshot(&rec.app_id, view));
                 }
             }
             Primary::Running { epoch, .. } => {
                 // Someone else runs it. If this node thought it did, step down.
-                // (The guard must be gone before any await that takes `local`
-                // again: tokio's RwLock is not reentrant.)
-                let stepped_down = {
-                    let mut local = self.0.local.write().await;
-                    match local.get_mut(&id) {
-                        Some(l) if l.role == AppRole::Primary => {
-                            warn!(app = %id, epoch, "apps: another primary wins; stepping down");
-                            l.role = AppRole::Standby;
-                            l.running_seq = None;
-                            l.healthy = false;
-                            l.volume_epoch = None;
-                            true
-                        }
-                        _ => false,
-                    }
-                };
-                if stepped_down {
-                    changed = true;
-                    let _ = runtime::remove(&id).await;
-                }
+                changed |= self.step_down(&id, epoch).await;
                 self.maybe_fetch_snapshot(rec, view).await;
             }
             Primary::Elect { peer, epoch } if peer == self.0.me => {
@@ -1179,6 +1514,78 @@ impl Apps {
             }
         }
         changed
+    }
+
+    /// Another primary wins (a higher epoch): stop running the app here.
+    /// True when this node thought it was primary.
+    async fn step_down(&self, id: &str, epoch: u64) -> bool {
+        // (The guard must be gone before any await that takes `local` again:
+        // tokio's RwLock is not reentrant.)
+        let stepped_down = {
+            let mut local = self.0.local.write().await;
+            match local.get_mut(id) {
+                Some(l) if l.role == AppRole::Primary => {
+                    warn!(app = %id, epoch, "apps: another primary wins; stepping down");
+                    l.role = AppRole::Standby;
+                    l.running_seq = None;
+                    l.host_port = None;
+                    l.healthy = false;
+                    l.volume_epoch = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if stepped_down {
+            let _ = runtime::remove(id).await;
+        }
+        stepped_down
+    }
+
+    /// The primary has failed [`HEALTH_FAILOVER_PROBES`] health probes in a
+    /// row after passing one, and a standby could run the current version
+    /// now (image loaded, secrets in hand, not cooling off itself).
+    async fn health_failover_due(&self, id: &str, rec: &AppRecord, view: &HashMap<String, NodeView>) -> bool {
+        let due = self
+            .0
+            .local
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|l| failover_due(l.was_healthy, l.unhealthy));
+        due && standby_can_take_over(id, rec.seq, rec.needs_secrets(), &self.0.me, view)
+    }
+
+    /// Give the primary role up over a failing health probe: the container
+    /// goes, this copy is announced not ready for a few TTLs so it is not
+    /// re-elected, and the best standby is elected at `epoch + 1` (the usual
+    /// failover, with the usual epoch fencing). Its state volume stays, as
+    /// on disk, but is not started from again (the new primary's snapshots
+    /// supersede it).
+    async fn hand_over_unhealthy(&self, id: &str) -> bool {
+        {
+            let mut local = self.0.local.write().await;
+            let Some(l) = local.get_mut(id) else {
+                return false;
+            };
+            if l.busy || l.role != AppRole::Primary {
+                return false;
+            }
+            warn!(app = %id, probes = l.unhealthy, epoch = l.epoch, "apps: failing its health checks while a standby is ready; handing over");
+            l.error = Some(format!("handed over at {}: failed {} health checks in a row", now_secs(), l.unhealthy));
+            l.role = AppRole::Standby;
+            l.running_seq = None;
+            l.host_port = None;
+            l.healthy = false;
+            l.unhealthy = 0;
+            l.was_healthy = false;
+            l.volume_epoch = None;
+            l.cooloff_until = Some(Instant::now() + self.0.timing.node_ttl * 4);
+        }
+        let _ = runtime::remove(id).await;
+        self.persist().await;
+        self.announce().await;
+        true
     }
 
     /// A stateless app (no `state` path): there is no state to diverge, so
@@ -1259,6 +1666,12 @@ impl Apps {
                 changed = true;
             }
             l.healthy = ok;
+            if ok {
+                l.unhealthy = 0;
+                l.was_healthy = true;
+            } else if alive {
+                l.unhealthy = l.unhealthy.saturating_add(1);
+            }
             if !alive {
                 warn!(app = %id, "apps: container stopped; restarting");
                 l.running_seq = None;
@@ -1826,62 +2239,90 @@ impl Apps {
         Ok(())
     }
 
-    /// Seal secrets to holders that lack them: the owner for every holder,
-    /// a holder for the others (rate-limited per peer).
+    /// The current secrets of `rec` this node can hand out: the ones an
+    /// owner's CLI holds, the owner files of apps deployed from this machine
+    /// (a worker), or its own copy as a holder, whichever matches the hash.
+    async fn secrets_source(&self, rec: &AppRecord) -> Option<AppSecrets> {
+        let hash = rec.secrets_hash.as_deref()?;
+        let owned = self.0.owned.read().await.get(&rec.app_id).cloned();
+        let files = self.0.owner_files.read().await.get(&rec.app_id).cloned();
+        let held = self.0.local.read().await.get(&rec.app_id).and_then(|l| l.secrets.clone());
+        [owned, files, held].into_iter().flatten().find(|s| s.hash() == hash)
+    }
+
+    /// Seal secrets to every holder that announces it lacks the current ones
+    /// (rate-limited per peer): from the owner's CLI, the owner's machine
+    /// (its worker reads the owner files), and every holder that has them.
+    /// Sent both as gossip and straight to the holder over [`RPC_SEAL`], so a
+    /// holder outside this node's gossip mesh still gets them.
     async fn seal_to_holders(&self, rec: &AppRecord, view: &HashMap<String, NodeView>) {
         let Some(hash) = rec.secrets_hash.clone() else {
             return;
         };
-        let secrets = match self.0.owned.read().await.get(&rec.app_id).cloned() {
-            Some(s) => Some(s),
-            None => self
-                .0
-                .local
-                .read()
-                .await
-                .get(&rec.app_id)
-                .and_then(|l| l.secrets.clone()),
-        };
-        let Some(secrets) = secrets.filter(|s| s.hash() == hash) else {
+        let Some(secrets) = self.secrets_source(rec).await else {
             return;
         };
-        for (peer, n) in view {
-            if *peer == self.0.me {
-                continue;
-            }
-            let Some(h) = n.apps.get(&rec.app_id) else {
-                continue;
-            };
-            if h.has_secrets || h.seq != rec.seq {
-                continue;
-            }
+        for peer in holders_lacking(&rec.app_id, rec.seq, &self.0.me, view) {
+            let Some(n) = view.get(&peer) else { continue };
             let key = (rec.app_id.clone(), peer.clone());
             if let Some(at) = self.0.sealed_to.read().await.get(&key)
                 && at.elapsed() < Duration::from_secs(30)
             {
                 continue;
             }
-            let Ok(k) = crypto::session_key(
-                &self.0.x25519.secret,
-                &n.x25519,
-                &snapshot::seal_session(&rec.app_id, &hash),
-            ) else {
-                continue;
-            };
-            let Ok(ct) = crypto::seal(&k, &secrets.to_bytes()) else {
+            let Some(ct) = seal_for(&self.0.x25519, &n.x25519, &rec.app_id, &secrets) else {
                 continue;
             };
             self.0.sealed_to.write().await.insert(key, Instant::now());
             debug!(app = %rec.app_id, to = %peer, "apps: sealing secrets");
-            self.publish(&AppsMsg::Seal {
+            let msg = AppsMsg::Seal {
                 app_id: rec.app_id.clone(),
                 secrets_hash: hash.clone(),
                 to: peer.clone(),
                 from_pub: self.0.x25519.public_hex.clone(),
                 ct,
-            })
-            .await;
+            };
+            self.publish(&msg).await;
+            if let (Ok(pid), Ok(body)) = (peer.parse::<c0mpute_net::PeerId>(), serde_json::to_vec(&msg)) {
+                let net = self.0.net.clone();
+                let app = rec.app_id.clone();
+                tokio::spawn(async move {
+                    match tokio::time::timeout(Duration::from_secs(20), net.rpc(pid, RPC_SEAL, body)).await {
+                        Ok(Ok(r)) => debug!(app = %app, to = %pid, answer = %String::from_utf8_lossy(&r), "apps: secrets handed over"),
+                        Ok(Err(e)) => debug!(app = %app, to = %pid, err = %e, "apps: direct seal failed (gossip carries it too)"),
+                        Err(_) => debug!(app = %app, to = %pid, "apps: direct seal timed out (gossip carries it too)"),
+                    }
+                });
+            }
         }
+    }
+
+    /// Owner side (`c0mpute apps reseal`, and before a deploy gives up):
+    /// seal the current secrets to every holder lacking them right now,
+    /// ignoring the per-peer rate limit. Returns the holders sealed to.
+    pub async fn seal_now(&self, app_id: &str) -> Vec<String> {
+        let Some(rec) = self.record(app_id).await else {
+            return Vec::new();
+        };
+        let view = scoped(&rec, &self.live_view().await);
+        let lacking = holders_lacking(app_id, rec.seq, &self.0.me, &view);
+        {
+            let mut sealed = self.0.sealed_to.write().await;
+            for p in &lacking {
+                sealed.remove(&(app_id.to_string(), p.clone()));
+            }
+        }
+        if self.secrets_source(&rec).await.is_none() {
+            return Vec::new();
+        }
+        self.seal_to_holders(&rec, &view).await;
+        lacking
+    }
+
+    /// Per-holder state of an app, as the live view says.
+    pub async fn holder_states(&self, rec: &AppRecord) -> Vec<HolderState> {
+        let view = scoped(rec, &self.live_view().await);
+        holder_states(rec, &view)
     }
 
     // ── queries ──────────────────────────────────────────────────────────
@@ -1929,7 +2370,27 @@ impl Apps {
             ),
             _ => (None, 0, false),
         };
+        let redundancy = placement::redundancy(
+            &rec.app_id,
+            &rec.owner,
+            rec.seq,
+            rec.replicas as usize,
+            rec.memory_mb,
+            rec.needs_secrets(),
+            view,
+        );
+        let mut warnings = redundancy.warnings(rec.hosts.len());
+        let unseen = rec.hosts.iter().filter(|h| !view.contains_key(*h)).count();
+        if unseen > 0 {
+            warnings.push(format!(
+                "{unseen} of the {} peer(s) on its host list are not live apps nodes right now",
+                rec.hosts.len()
+            ));
+        }
         AppInfo {
+            holder_states: holder_states(rec, view),
+            redundancy,
+            warnings,
             app_id: rec.app_id.clone(),
             name: rec.name.clone(),
             owner: rec.owner.clone(),
@@ -2379,6 +2840,37 @@ impl RpcHandler for LogsHandler {
     }
 }
 
+/// [`RPC_SEAL`]: an [`AppsMsg::Seal`] handed straight to this holder.
+struct SealHandler(Apps);
+
+#[async_trait::async_trait]
+impl RpcHandler for SealHandler {
+    async fn handle(
+        &self,
+        peer: c0mpute_net::PeerId,
+        body: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let Ok(AppsMsg::Seal {
+            app_id,
+            secrets_hash,
+            to,
+            from_pub,
+            ct,
+        }) = serde_json::from_slice::<AppsMsg>(&body)
+        else {
+            return Err("not a seal".into());
+        };
+        if to != self.0.0.me {
+            return Err("sealed to another node".into());
+        }
+        let took = self
+            .0
+            .open_seal(&peer.to_base58(), &app_id, &secrets_hash, &from_pub, &ct)
+            .await;
+        Ok(if took { b"taken".to_vec() } else { b"not taken".to_vec() })
+    }
+}
+
 struct RecordHandler(Apps);
 
 #[async_trait::async_trait]
@@ -2391,5 +2883,204 @@ impl RpcHandler for RecordHandler {
         let id = String::from_utf8(body).map_err(|_| "bad id".to_string())?;
         let rec = self.0.record(id.trim()).await.ok_or("unknown app")?;
         serde_json::to_vec(&rec).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn held(seq: u64, ready: bool, has_secrets: bool) -> HeldApp {
+        HeldApp {
+            app_id: "a".into(),
+            seq,
+            role: AppRole::Standby,
+            epoch: 1,
+            snapshot: None,
+            healthy: false,
+            has_secrets,
+            ready,
+        }
+    }
+
+    fn view(apps: &[(&str, HeldApp)]) -> HashMap<String, NodeView> {
+        apps.iter()
+            .map(|(p, h)| {
+                let mut n = NodeView {
+                    free_mb: 1024,
+                    x25519: "00".repeat(32),
+                    hosts: true,
+                    ..Default::default()
+                };
+                n.apps.insert("a".into(), h.clone());
+                (p.to_string(), n)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_quick_reexec_resumes_and_a_cold_start_does_not() {
+        let ttl = Duration::from_secs(35);
+        assert!(resume_fresh(Some("1000"), 1010, ttl), "ten seconds ago: the claim still stands");
+        assert!(resume_fresh(Some("1000\n"), 1000, ttl));
+        assert!(!resume_fresh(Some("1000"), 1035, ttl), "a TTL ago: the network may have moved on");
+        assert!(!resume_fresh(Some("2000"), 1000, ttl), "a clock that went back is not trusted");
+        assert!(!resume_fresh(Some("garbage"), 1000, ttl));
+        assert!(!resume_fresh(None, 1000, ttl), "never ran: cold start");
+    }
+
+    #[test]
+    fn running_seq_survives_a_restart_on_disk() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let rec = AppRecord::sign(&kp, record::tests::spec("api"), 3).unwrap();
+        let mut l = Local::new(rec);
+        l.role = AppRole::Primary;
+        l.epoch = 4;
+        l.running_seq = Some(3);
+        let back: Local = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert_eq!((back.role, back.epoch, back.running_seq), (AppRole::Primary, 4, Some(3)));
+        // An apps.json written before this field existed still loads.
+        let mut v = serde_json::to_value(&l).unwrap();
+        v.as_object_mut().unwrap().remove("running_seq");
+        let old: Local = serde_json::from_value(v).unwrap();
+        assert_eq!(old.running_seq, None);
+    }
+
+    #[test]
+    fn health_failover_needs_a_once_healthy_primary_and_a_ready_standby() {
+        assert!(!failover_due(false, 100), "never healthy (a broken version): it would fail anywhere");
+        assert!(!failover_due(true, HEALTH_FAILOVER_PROBES - 1));
+        assert!(failover_due(true, HEALTH_FAILOVER_PROBES));
+        let v = view(&[("me", held(5, true, true)), ("b", held(5, true, false)), ("c", held(4, true, true))]);
+        assert!(
+            !standby_can_take_over("a", 5, true, "me", &v),
+            "b lacks the secrets and c is on an older version"
+        );
+        assert!(standby_can_take_over("a", 5, false, "me", &v), "an app with no secrets: b can run it");
+        let v = view(&[("me", held(5, true, true)), ("b", held(5, true, true))]);
+        assert!(standby_can_take_over("a", 5, true, "me", &v));
+        // A standby still loading the image (or cooling off: announced not ready) cannot.
+        let v = view(&[("me", held(5, true, true)), ("b", held(5, false, true))]);
+        assert!(!standby_can_take_over("a", 5, true, "me", &v));
+        // Itself never counts.
+        let v = view(&[("me", held(5, true, true))]);
+        assert!(!standby_can_take_over("a", 5, true, "me", &v));
+    }
+
+    #[test]
+    fn a_cooling_off_holder_is_not_electable() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let rec = AppRecord::sign(&kp, record::tests::spec("api"), 1).unwrap();
+        let mut l = Local::new(rec);
+        l.ready_seq = Some(1);
+        assert!(l.held().ready);
+        l.cooloff_until = Some(Instant::now() + Duration::from_secs(60));
+        assert!(!l.held().ready, "announced not ready, so placement elects a standby");
+        assert!(l.ready(), "its own image is still loaded");
+        l.cooloff_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(l.held().ready);
+    }
+
+    #[test]
+    fn every_holder_lacking_the_secrets_is_sealed_to_not_only_new_ones() {
+        let v = view(&[
+            ("me", held(5, true, false)),
+            ("old-holder", held(5, true, false)),
+            ("behind", held(4, true, false)),
+            ("ahead", held(6, true, false)),
+            ("fine", held(5, true, true)),
+        ]);
+        assert_eq!(
+            holders_lacking("a", 5, "me", &v),
+            vec!["behind".to_string(), "old-holder".into()],
+            "a holder that has them, one on a newer record, and this node itself are skipped"
+        );
+        assert!(holders_lacking("other", 5, "me", &v).is_empty());
+    }
+
+    #[test]
+    fn a_new_record_keeps_the_old_secrets_but_does_not_count_them() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let old = AppSecrets::generate(BTreeMap::new());
+        let new = AppSecrets::generate(BTreeMap::from([("K".to_string(), "v".to_string())]));
+        let mut sp = record::tests::spec("api");
+        sp.secrets_hash = Some(old.hash());
+        let mut l = Local::new(AppRecord::sign(&kp, sp.clone(), 1).unwrap());
+        l.secrets = Some(old.clone());
+        assert!(l.has_secrets());
+        sp.secrets_hash = Some(new.hash());
+        l.rec = AppRecord::sign(&kp, sp, 2).unwrap();
+        assert!(!l.has_secrets(), "the new version never starts on the old secrets");
+        assert!(!l.held().has_secrets, "and holders that have the new ones seal them here");
+        l.secrets = Some(new);
+        assert!(l.has_secrets());
+    }
+
+    #[test]
+    fn sealed_secrets_open_from_any_sender_only_when_they_match_the_hash() {
+        let holder = crypto::keypair();
+        let owner_worker = crypto::keypair();
+        let s = AppSecrets::generate(BTreeMap::from([("DB".to_string(), "x".to_string())]));
+        let ct = seal_for(&owner_worker, &holder.public_hex, "app1", &s).unwrap();
+        // The holder opens it with its key, whoever sent it.
+        let got = open_sealed(&holder.secret, "app1", &s.hash(), &owner_worker.public_hex, &ct).unwrap();
+        assert_eq!(got, s);
+        // Claimed under another hash (another record's), it does not open.
+        let other = AppSecrets::generate(BTreeMap::new());
+        assert!(open_sealed(&holder.secret, "app1", &other.hash(), &owner_worker.public_hex, &ct).is_none());
+        // Secrets that do not match the hash they are sealed under are refused
+        // even when they open: the hash is what the owner signed.
+        let k = crypto::session_key(&owner_worker.secret, &holder.public_hex, &snapshot::seal_session("app1", &s.hash())).unwrap();
+        let forged = crypto::seal(&k, &other.to_bytes()).unwrap();
+        assert!(open_sealed(&holder.secret, "app1", &s.hash(), &owner_worker.public_hex, &forged).is_none());
+        // Sealed to someone else: this holder cannot open it.
+        let stranger = crypto::keypair();
+        let ct2 = seal_for(&owner_worker, &stranger.public_hex, "app1", &s).unwrap();
+        assert!(open_sealed(&holder.secret, "app1", &s.hash(), &owner_worker.public_hex, &ct2).is_none());
+    }
+
+    #[test]
+    fn owner_files_give_their_records_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let s = AppSecrets::generate(BTreeMap::new());
+        let mut sp = record::tests::spec("api");
+        sp.secrets_hash = Some(s.hash());
+        let rec = AppRecord::sign(&kp, sp, 7).unwrap();
+        let st = deploy::OwnerState { secrets: Some(s.clone()), record: Some(rec.clone()) };
+        std::fs::write(dir.path().join("api.json"), serde_json::to_vec(&st).unwrap()).unwrap();
+        // A record that does not verify, a file that is not an owner file, and
+        // one with secrets but no record are all skipped.
+        let mut forged = rec.clone();
+        forged.port = 1;
+        let bad = deploy::OwnerState { secrets: Some(s.clone()), record: Some(forged) };
+        std::fs::write(dir.path().join("bad.json"), serde_json::to_vec(&bad).unwrap()).unwrap();
+        std::fs::write(dir.path().join("x.json"), b"not json").unwrap();
+        std::fs::write(dir.path().join("y.txt"), serde_json::to_vec(&st).unwrap()).unwrap();
+        let only_secrets = deploy::OwnerState { secrets: Some(s.clone()), record: None };
+        std::fs::write(dir.path().join("z.json"), serde_json::to_vec(&only_secrets).unwrap()).unwrap();
+        let got = read_owner_files(dir.path());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, rec);
+        assert_eq!(got[0].1.as_ref(), Some(&s));
+        assert!(read_owner_files(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn holder_states_say_who_can_run_the_app() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let rec = AppRecord::sign(&kp, record::tests::spec("api"), 5).unwrap();
+        let mut v = view(&[("p1", held(5, true, false)), ("p2", held(4, false, true))]);
+        for n in v.values_mut() {
+            let h = n.apps.remove("a").unwrap();
+            n.apps.insert(rec.app_id.clone(), HeldApp { app_id: rec.app_id.clone(), ..h });
+        }
+        let st = holder_states(&rec, &v);
+        assert_eq!(st.len(), 2);
+        let p1 = st.iter().find(|s| s.peer == "p1").unwrap();
+        assert!(p1.current && p1.ready && !p1.has_secrets);
+        let p2 = st.iter().find(|s| s.peer == "p2").unwrap();
+        assert!(!p2.current && !p2.ready && p2.has_secrets);
     }
 }
