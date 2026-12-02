@@ -205,6 +205,81 @@ fn find_devvm() -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join("devvm")).find(|p| p.is_file())
 }
 
+/// The devvm layer every workspace VM is made with (`--layers c0mpute`).
+pub const DEVVM_LAYER: &str = "c0mpute";
+
+/// Its script, `~/.config/devvm/layers/c0mpute.sh`, which devvm runs once on top
+/// of base when it builds the layer's image. devvm 0.1.0's Ubuntu 26.04 base has
+/// no jq (Ubuntu's jq update left it automatic and base's purge of the server
+/// extras autoremoved it; fixed upstream in devvmhq/devvm 97cc14b7, unreleased
+/// on 2026-12-02), and devvm's own post-boot sync.sh needs it, so every VM made
+/// with `--layers none` failed setup: "sync.sh: line 197: jq: command not found".
+/// Harmless once a fixed base ships. Changing it makes devvm rebuild the image.
+pub const DEVVM_LAYER_SCRIPT: &str = r#"#!/bin/bash
+# c0mpute: the devvm layer c0mpute workspaces are made with (written by the
+# c0mpute worker; edits are overwritten). devvm 0.1.0's base lacks jq, which
+# devvm's own sync.sh needs; install it and mark it manual so nothing removes it.
+set -euo pipefail
+if ! command -v jq >/dev/null 2>&1; then
+  sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends jq
+fi
+sudo apt-mark manual jq libjq1 >/dev/null
+jq --version
+"#;
+
+/// devvm's layers folder: `$XDG_CONFIG_HOME/devvm/layers`, else `~/.config/devvm/layers`.
+fn devvm_layers_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("devvm").join("layers"))
+}
+
+/// Write the c0mpute layer (script, and an empty allowlist beside it) into
+/// `dir` unless it is already there as is. Returns whether anything changed.
+pub fn ensure_devvm_layer_in(dir: &Path) -> std::io::Result<bool> {
+    std::fs::create_dir_all(dir)?;
+    let script = dir.join(format!("{DEVVM_LAYER}.sh"));
+    let mut changed = false;
+    if std::fs::read_to_string(&script).ok().as_deref() != Some(DEVVM_LAYER_SCRIPT) {
+        std::fs::write(&script, DEVVM_LAYER_SCRIPT)?;
+        changed = true;
+    }
+    let policy = dir.join(format!("{DEVVM_LAYER}.policy"));
+    if !policy.exists() {
+        std::fs::write(&policy, "# Hosts VMs with the c0mpute layer reach on the allowlist tier (none).\n")?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// The host name in `devvm host`'s output: a line that is only a name (what
+/// it is documented to print), or the `ssh NAME` in devvm 0.1.0's sentence
+/// "Connect with ssh devvm-website, or with Remote-SSH: ...". 0.1.0 ends with
+/// "The project folder in the VM is ...", so the last line is not the name.
+pub fn parse_devvm_host(out: &str) -> Option<String> {
+    let ok = |n: &str| !n.is_empty() && n.len() <= 253 && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if let Some(bare) = lines.iter().rev().find(|l| ok(l)) {
+        return Some((*bare).to_string());
+    }
+    for l in &lines {
+        let mut words = l.split_whitespace();
+        while let Some(w) = words.next() {
+            if w == "ssh" {
+                if let Some(n) = words.next().map(|n| n.trim_end_matches([',', '.', ';', ':'])) {
+                    if ok(n) {
+                        return Some(n.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Can this process open /dev/kvm (Linux)? devvm and Kata both need it.
 fn kvm_usable() -> bool {
     if cfg!(target_os = "macos") {
@@ -737,21 +812,24 @@ impl Workspace {
                 // so `--disk 8` failed every first run on a real node (2026-12-02:
                 // "disk is 100 GiB, and a disk can't shrink to 8 GiB"). `disk_mb`
                 // caps the owner's folder, which is what the VM mounts.
-                let sized: [&str; 14] = ["--tools", "none", "--agents", "none", "--layers", "none", "--ports", "none", "--network", net, "--cpus", &cpus, "--memory", &mem];
+                // The c0mpute layer (jq; see DEVVM_LAYER_SCRIPT), not "none": devvm 0.1.0's
+                // bare base cannot finish its own setup.
+                let sized: [&str; 14] = ["--tools", "none", "--agents", "none", "--layers", DEVVM_LAYER, "--ports", "none", "--network", net, "--cpus", &cpus, "--memory", &mem];
                 let create: Vec<&str> = [common, &sized[..]].concat();
                 let host_args: Vec<&str> = [&["host"][..], common, &["--ssh-config"][..]].concat();
                 let host = match devvm_in(bin, dir, &host_args, Duration::from_secs(600)).await {
                     Ok(h) => h,
                     Err(_) => {
+                        let layers = devvm_layers_dir().ok_or("no HOME for devvm's layers folder")?;
+                        ensure_devvm_layer_in(&layers).map_err(|e| format!("write devvm layer {DEVVM_LAYER}: {e}"))?;
                         devvm_in(bin, dir, &create, Duration::from_secs(1800)).await?;
                         devvm_in(bin, dir, &host_args, Duration::from_secs(600)).await?
                     }
                 };
-                let name = host.lines().map(str::trim).filter(|l| !l.is_empty()).next_back().unwrap_or("").to_string();
-                if name.is_empty() || name.contains(char::is_whitespace) {
-                    return Err(format!("devvm host gave no host name ({host:?})"));
+                match parse_devvm_host(&host) {
+                    Some(name) => Ok(Some(name)),
+                    None => Err(format!("devvm host gave no host name ({host:?})")),
                 }
-                Ok(Some(name))
             }
         }
     }
@@ -824,6 +902,31 @@ pub fn audit(entry: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devvm_host_name_from_bare_line_or_0_1_0_sentence() {
+        // devvm 0.1.0, as dev2 printed it on 2026-12-02.
+        let v010 = "Connect with ssh devvm-wsprobe, or with Remote-SSH: Connect to Host in VS Code.\nThe project folder in the VM is /home/x/wsprobe.\n";
+        assert_eq!(parse_devvm_host(v010).as_deref(), Some("devvm-wsprobe"));
+        assert_eq!(parse_devvm_host("devvm-website\n").as_deref(), Some("devvm-website"));
+        assert_eq!(parse_devvm_host("starting...\n\ndevvm-a.b_c\n").as_deref(), Some("devvm-a.b_c"));
+        assert_eq!(parse_devvm_host(""), None);
+        assert_eq!(parse_devvm_host("Connect with ssh $(rm -rf /), or ..."), None, "never a name with shell characters");
+    }
+
+    #[test]
+    fn devvm_layer_is_written_once_and_kept() {
+        let dir = std::env::temp_dir().join(format!("c0-devvm-layers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ensure_devvm_layer_in(&dir).unwrap(), "first write");
+        assert!(!ensure_devvm_layer_in(&dir).unwrap(), "unchanged: devvm keeps its built image");
+        let script = std::fs::read_to_string(dir.join("c0mpute.sh")).unwrap();
+        assert!(script.contains("apt-mark manual jq") && script.starts_with("#!/bin/bash"));
+        std::fs::write(dir.join("c0mpute.sh"), "edited").unwrap();
+        assert!(ensure_devvm_layer_in(&dir).unwrap(), "an edited script is put back");
+        assert!(dir.join("c0mpute.policy").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn cfg() -> WorkspaceConfig {
         WorkspaceConfig::default()
