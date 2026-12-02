@@ -22,9 +22,11 @@ const HOST = "12D3KooWRBhwfeP2Y7TCx1SM6s8rWoXGvYUiYqfGNs6S1ujzBn7m";
 const DAY = 86_400_000;
 const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 
-function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boolean; macLeasing?: boolean; macCost?: string } = {}) {
+const PEER = "12D3KooWPeerMacPeerMacPeerMacPeerMacPeerMacPeerMac1";
+
+function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boolean; macLeasing?: boolean; macCost?: string; linked?: Record<string, string> } = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
-  const charges: { subject: string; idem_key: string; kind: string; cost_usd: number }[] = [];
+  const charges: { subject: string; idem_key: string; kind: string; cost_usd: number; provider?: string; meta?: Record<string, unknown> }[] = [];
   const seen = new Set<string>();
   let funds = opts.fundsFor ?? 1_000;
   const charge: Charger = async (subject, body) => {
@@ -44,6 +46,7 @@ function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boole
     isAdmin: async () => opts.admin === true,
     macLeasing: () => opts.macLeasing === true,
     macHostUsdPerDay: () => opts.macCost,
+    peerOwner: async (peer) => opts.linked?.[peer] ?? null,
     topUpUrl: "https://c0mpute.com/checkout",
     now: () => new Date(t),
   });
@@ -232,6 +235,44 @@ describe("rentals", () => {
     expect(charges.at(-1)).toMatchObject({ kind: "rent.mac", cost_usd: 12, idem_key: `rent:${r.id}:x9:0` });
     // A second Mac host poll while this one is leased hands out nothing more.
     expect((await svc.hostPoll(HOST, parseHostState({ ...MAC, rentals: [{ id: r.id, status: "running" }] })!)).rentals).toHaveLength(1);
+  });
+
+  test("a peer's Mac: linked nodes host Macs only, and the Mac's owner is credited", async () => {
+    const err = async (p: Promise<unknown>) => p.then(() => null, (e: RentalError) => [e.status, e.code]);
+    const MAC = { ready: true, kinds: ["mac"], free: 1, mac_free: 1, rentals: [] };
+    // Not linked to an account: refused.
+    const lone = setup({ macLeasing: true });
+    expect(await err(lone.svc.hostPoll(PEER, parseHostState(MAC)!))).toEqual([403, "not_a_host"]);
+    const { svc, charges } = setup({ macLeasing: true, linked: { [PEER]: "u_owner" } });
+    // Linked but offering Linux boxes: refused (a peer hosts Macs only).
+    expect(await err(svc.hostPoll(PEER, parseHostState({ ready: true, kinds: ["shell"], free: 4, mac_free: 0, rentals: [] })!))).toEqual([403, "not_a_host"]);
+    // Linked, offering a Mac: it counts toward availability.
+    await svc.hostPoll(PEER, parseHostState(MAC)!);
+    expect(await svc.macStatus()).toMatchObject({ available: true, hosts: 1, free: 1 });
+    const shell = await svc.create(buyer, { kind: "shell", ssh_key: KEY });
+    const r = await svc.create(buyer, { kind: "mac", days: 5, accept_apple_sla: true });
+    const got = await svc.hostPoll(PEER, parseHostState({ ...MAC, kinds: ["mac", "shell"] })!);
+    expect(got.rentals.map((x) => x.id)).toEqual([r.id]);
+    expect((await svc.get(buyer, shell.id)).status).toBe("pending");
+    await svc.hostPoll(PEER, parseHostState({ ...MAC, mac_free: 0, rentals: [{ id: r.id, status: "running" }] })!);
+    // $12/day in chunks, as a node charge: the Mac's owner earns it minus the house fee.
+    expect(charges.map((c) => [c.kind, c.provider, c.cost_usd])).toEqual([
+      ["rent.mac.peer", `c0mpute:${PEER}`, 48],
+      ["rent.mac.peer", `c0mpute:${PEER}`, 12],
+    ]);
+    // (Read the split before toMatchObject: bun's asymmetric matchers can write into the received object.)
+    const m0 = { ...(charges[0]!.meta as { host: string; peer_mac: boolean; operator_usd: number; house_fee_usd: number }) };
+    expect(typeof m0.operator_usd).toBe("number");
+    expect(m0.house_fee_usd).toBeGreaterThan(0);
+    expect(Math.round((m0.operator_usd + m0.house_fee_usd) * 1e6)).toBe(48_000_000);
+    expect([m0.host, m0.peer_mac]).toEqual([PEER, true]);
+    // A house Mac keeps the house kind.
+    const house = setup({ macLeasing: true });
+    await house.svc.hostPoll(HOST, parseHostState(MAC)!);
+    const h = await house.svc.create(buyer, { kind: "mac", days: 1, accept_apple_sla: true });
+    await house.svc.hostPoll(HOST, parseHostState(MAC)!);
+    await house.svc.hostPoll(HOST, parseHostState({ ...MAC, mac_free: 0, rentals: [{ id: h.id, status: "running" }] })!);
+    expect(house.charges.map((c) => [c.kind, c.provider ?? "house"])).toEqual([["rent.mac", "house"]]);
   });
 
   test("MCP tools need confirm_charge before spending", async () => {

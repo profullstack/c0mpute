@@ -3,6 +3,8 @@
 
 import { balanceFor, cloudSql, env, infernet, json, siteUrl } from "../chat/server";
 import { houseFeeRate } from "../billing/house-fee";
+import { accountStore } from "../accounts/server";
+import { nodeKey } from "../earnings/store";
 import { createRentalsService, parseHosts, RentalError, type Charger, type RentalsService } from "./service";
 import { createRentalsStore } from "./store";
 
@@ -10,7 +12,7 @@ const charge: Charger = async (subject, body) => {
   try {
     const r = await infernet(
       "/api/v1/billing/usage-charge",
-      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, provider: "house" }), signal: AbortSignal.timeout(15_000) },
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider: "house", ...body }), signal: AbortSignal.timeout(15_000) },
       { subject },
     );
     const data = ((await r.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
@@ -42,6 +44,12 @@ export const rentalsService = () =>
     },
     // Our own rental hosts by peer id (not a secret); C0MPUTE_RENT_HOSTS replaces the list.
     hosts: () => parseHosts(env("C0MPUTE_RENT_HOSTS") || DEFAULT_RENT_HOSTS),
+    // Peer Macs: the account the node is linked to (`c0mpute node link`), so its owner is credited.
+    peerOwner: async (peer) => {
+      const k = nodeKey(peer);
+      const owner = k ? await accountStore().verifiedOwner(k.node) : null;
+      return owner && owner.peer_id === peer ? owner.user_id : null;
+    },
     // Which of those take browser sessions (C0MPUTE_BROWSER_HOSTS replaces the list).
     browserHosts: () => parseHosts(env("C0MPUTE_BROWSER_HOSTS") || DEFAULT_BROWSER_HOSTS),
     // Our own accounts (C0MPUTE_ADMIN_SUBS or an Infernet admin) run house boxes, uncharged.

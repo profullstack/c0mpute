@@ -95,7 +95,24 @@ passes `{username, password}`. The same change lets the app take the 16-characte
 3. Load the VM network guard (`rent_mac::pf_rules`): pass DNS to the host, block the host, private ranges,
    link-local and outbound mail (25, 465, 587) from `192.168.64.0/24` on `bridge100`; then
    `[rent.mac] isolated = true`.
-4. Config: `roles = ["rent"]`, `[rent] kinds = ["mac"]`. Add the node's peer id to `C0MPUTE_RENT_HOSTS`.
+4. `c0mpute rent host enable mac` (Apple hardware check; sets `roles = ["rent"]`, `[rent] kinds = ["mac"]`),
+   `c0mpute rent host status` until it says ready, then restart the worker. A house Mac: add its peer id to
+   `C0MPUTE_RENT_HOSTS`. A peer's Mac: `c0mpute node link` instead (see "Peer Macs").
+
+## Peer Macs (2026-11-30)
+
+Anyone's Apple silicon Mac can host, not only ours (Anthony: "let preshy rent his macbook out").
+
+- c0mpute.com accepts a rental-host poll from a node that is not in `C0MPUTE_RENT_HOSTS` only when it offers
+  `mac` and is linked to an account (`c0mpute node link`, the fleet link's verified owner). Such a node is handed
+  Macs and nothing else (its reported kinds are cut to `mac`); Linux boxes stay on our own nodes.
+- Money: a Mac rental on a peer's node is charged as Infernet node kind **`rent.mac.peer`** with provider
+  `c0mpute:<peer id>`: the Mac's owner is credited the day price minus the house fee, through the same
+  provider-earnings path as other node work (meta carries `operator_usd` / `house_fee_usd`). A Mac in
+  `C0MPUTE_RENT_HOSTS` keeps house kind `rent.mac`.
+- Everything else is unchanged: one VM per Mac, whole days, sole use, `accept_apple_sla`, and nothing sold until
+  `C0MPUTE_RENT_MAC_APPLE_NOTICE` is set. The peer's Mac is the lessor's hardware for the license's purposes; the
+  notice gate stays ours.
 
 ## Not done
 
