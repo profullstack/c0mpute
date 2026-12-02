@@ -452,8 +452,16 @@ pub async fn install() -> Result<()> {
 
     // Weights, pinned to a repo commit; hf verifies each file's hash. The
     // 5 Hz LM (3.8 GB) is skipped: jobs run DiT-only.
-    let mut download = Command::new(venv_dir().join("bin/hf"));
+    // Run hf through the venv's python, not venv/bin/hf: a console script's
+    // shebang hard-codes the path the venv was built at, so a venv built as
+    // root and handed to a non-root worker (or moved to another disk) fails
+    // every retry with EACCES / ENOENT on the stale interpreter.
+    let mut download = Command::new(&py);
     download
+        .args([
+            "-c",
+            "import sys; from huggingface_hub.cli.hf import main; sys.argv[0] = 'hf'; sys.exit(main())",
+        ])
         .args(["download", WEIGHTS_REPO, "--revision", WEIGHTS_REVISION, "--local-dir"])
         .arg(checkpoints_dir())
         .args(["--exclude", "acestep-5Hz-lm-*/*"])
