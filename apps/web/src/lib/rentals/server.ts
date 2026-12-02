@@ -7,18 +7,9 @@ import { accountStore } from "../accounts/server";
 import { nodeKey } from "../earnings/store";
 import { charge } from "./charge";
 import { createRentalsService, parseHosts, RentalError, type RentalsService } from "./service";
-
-export { charge };
 import { createRentalsStore } from "./store";
 
-    const dd = (data.data && typeof data.data === "object" ? data.data : data) as Record<string, unknown>;
-    const bal = Number(dd.balance_usd);
-    const balance_usd = Number.isFinite(bal) ? bal : null;
-    return dd.charged === true ? { charged: true, balance_usd } : { charged: false, reason: String(dd.reason ?? "insufficient_balance"), balance_usd };
-  } catch (e) {
-    return { error: e instanceof Error ? e.message : String(e) };
-  }
-};
+export { charge };
 
 /** vienna (seed.vienna, node AmaKBdpB): /mnt/vdb disk, public :28000-28199. */
 export const DEFAULT_RENT_HOSTS = "12D3KooWK9tFibPXoRih5r66qatAQL59vj5SWD53PJTLAmaKBdpB,12D3KooWS4GCJ6c46n3yN6vKTAmQ2Faqx1Yufvkhob6bJxgFtvuX";

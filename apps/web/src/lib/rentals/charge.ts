@@ -14,3 +14,11 @@ export const charge: Charger = async (subject, body) => {
     );
     const data = ((await r.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
     if (r.status >= 400) return { error: String(data.error ?? `billing answered ${r.status}`) };
+    const dd = (data.data && typeof data.data === "object" ? data.data : data) as Record<string, unknown>;
+    const bal = Number(dd.balance_usd);
+    const balance_usd = Number.isFinite(bal) ? bal : null;
+    return dd.charged === true ? { charged: true, balance_usd } : { charged: false, reason: String(dd.reason ?? "insufficient_balance"), balance_usd };
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+};
