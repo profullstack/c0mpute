@@ -510,12 +510,17 @@ fn base_args(headless_shell: bool, no_sandbox: bool, profile: &Path) -> Vec<Stri
 
 /// A cleared environment: the page's browser sees none of the worker's
 /// variables (tokens, keys), and writes only into the job's profile.
+///
+/// No TMPDIR: Chromium puts its SingletonSocket in a temp directory, and a
+/// Unix socket path may be at most 107 bytes. With TMPDIR inside the profile
+/// (~/.local/share/c0mpute/screenshot-profiles/<uuid>/...) the browser died at
+/// start ("Socket path too long", then "Failed sending zygote boot message")
+/// on every real worker; it now uses the system temp directory.
 fn browser_env(profile: &Path) -> Vec<(String, String)> {
     let mut env = vec![
         ("HOME".to_string(), profile.display().to_string()),
         ("XDG_CONFIG_HOME".to_string(), profile.join(".config").display().to_string()),
         ("XDG_CACHE_HOME".to_string(), profile.join(".cache").display().to_string()),
-        ("TMPDIR".to_string(), profile.display().to_string()),
         ("LANG".to_string(), "en_US.UTF-8".to_string()),
     ];
     if let Ok(path) = std::env::var("PATH") {
@@ -1372,6 +1377,13 @@ mod tests {
         assert!(parse_spec(&json!({"v":1,"url":"https://example.com/","timeout_ms":100})).is_err());
         assert!(parse_spec(&json!({"v":1,"url":"https://example.com/","user_agent":"bad\nua"})).is_err());
         assert!(parse_spec(&json!({"v":1,"url":"https://example.com/","user_agent":"MyBot/1.0"})).is_ok());
+    }
+
+    #[test]
+    fn browser_env_has_no_long_tmpdir() {
+        let env = browser_env(Path::new("/a/very/long/profile/path"));
+        assert!(env.iter().all(|(k, _)| k != "TMPDIR"));
+        assert!(env.iter().any(|(k, v)| k == "HOME" && v == "/a/very/long/profile/path"));
     }
 
     #[test]
