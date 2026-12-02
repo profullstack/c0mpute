@@ -29,6 +29,51 @@ clients that send `plugin_events: true` (web, CLI), and as answer text with a
 `⚡ $(cmd) → c0mpute network @host · 0.9s · $0.0011` line for the rest (TUI,
 plain API). Progress is a `: status {"state":"mosh",…}` comment.
 
+## /connect: run your $(cmd) on one of your own machines
+
+A c0mpute admin can point the chat's `$(cmd)` at one of their own fleet nodes
+(a dev VM, a seed box) instead of the empty sandbox:
+
+```
+/connect seed.vienna          # a node label, its leading part, node id or peer id
+$(df -h / && uptime)          # runs on seed.vienna, output inline
+$(journalctl -u c0mpute-worker -n 20 --no-pager)
+/disconnect                   # back to the network sandbox
+```
+
+`/connect` answers at once (no model) and runs `whoami; hostname` there, so
+you see the user and machine before you type anything. The connection is the
+conversation's last `/connect` (until a `/disconnect`), so it works the same in
+the web chat, the TUI, `c0mpute chat` and the API. `/connect hosting [node]`
+is still the web chat's hosting picker.
+
+What has to hold for a command to run:
+
+- **You are a site admin** (`C0MPUTE_ADMIN_SUBS` or the balance service's admin
+  flag), checked on every command.
+- **The node is yours:** verified to your account with `c0mpute node link`.
+- **Its operator turned it on there**, in the node's own `config.toml`
+  (nothing the site sends can):
+
+  ```toml
+  [fleet]
+  shell = true
+  shell_user = "anthony"   # required when the node runs as root; never root
+  ```
+
+  or `C0MPUTE_FLEET_SHELL=1` / `C0MPUTE_FLEET_SHELL_USER=anthony`. Needs
+  c0mpute v0.3.150+. With it on the node polls every 2 s (not 60), so a
+  command answers in a few seconds.
+- Each command is a **signed fleet command** (the site's fleet key, checked by
+  the node against the key it pinned when it linked), expires after 2 minutes,
+  runs as `sh -lc` (as `shell_user` via `runuser` when the node is root) with a
+  60 s limit and 64 KB of output per stream, and lands in the account's fleet
+  audit log (the command, never its output).
+
+Only the commands **you type** go to the node. The model's ` ```mosh ` blocks
+keep running in the sandbox, and the model is told so: to run something on
+your machine it tells you the `$(cmd)` to type.
+
 ## The language in chat
 
 The same as `moshscript file.mosh` (the `$(…)` rewrite is vendored from moshcode
