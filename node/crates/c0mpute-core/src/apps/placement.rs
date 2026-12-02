@@ -239,6 +239,18 @@ pub fn rotated(peers: &[String], turn: usize) -> Vec<String> {
     peers[r..].iter().chain(peers[..r].iter()).cloned().collect()
 }
 
+/// `peers` in rendezvous order for one visitor (`key`: their address): the
+/// same visitor always starts on the same holder, different visitors spread
+/// over all of them, and a holder leaving moves only its own visitors.
+pub fn affine(app_id: &str, key: &str, peers: &[String]) -> Vec<String> {
+    let mut v: Vec<(String, String)> = peers
+        .iter()
+        .map(|p| (Hash::of(format!("{app_id}\n{key}\n{p}").as_bytes()).to_hex(), p.clone()))
+        .collect();
+    v.sort();
+    v.into_iter().rev().map(|(_, p)| p).collect()
+}
+
 /// The newest snapshot any live holder has, and who has it.
 pub fn newest_snapshot(
     app_id: &str,
@@ -258,6 +270,7 @@ pub fn newest_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn node(free: u32) -> NodeView {
         NodeView {
@@ -329,6 +342,27 @@ mod tests {
         assert_eq!(firsts, ["a", "b", "c", "a", "b", "c"]);
         assert_eq!(rotated(&p, 1), vec!["b", "c", "a"]);
         assert!(rotated(&[], 7).is_empty());
+    }
+
+    #[test]
+    fn affine_is_stable_per_visitor_and_spreads_visitors() {
+        let p: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let first = affine("app1", "203.0.113.9", &p);
+        assert_eq!(first.len(), 3);
+        assert_eq!(first, affine("app1", "203.0.113.9", &p), "same visitor, same order");
+        let firsts: HashSet<String> = (0..60)
+            .map(|i| affine("app1", &format!("198.51.100.{i}"), &p)[0].clone())
+            .collect();
+        assert_eq!(firsts.len(), 3, "visitors land on every holder");
+        // A holder leaving moves only the visitors it had.
+        let without_c: Vec<String> = vec!["a".into(), "b".into()];
+        for i in 0..60 {
+            let k = format!("198.51.100.{i}");
+            let before = affine("app1", &k, &p)[0].clone();
+            if before != "c" {
+                assert_eq!(affine("app1", &k, &without_c)[0], before);
+            }
+        }
     }
 
     #[test]

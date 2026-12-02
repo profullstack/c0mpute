@@ -1947,8 +1947,7 @@ impl Apps {
         if rec.state_path.is_none() {
             let serving = placement::serving(&rec.app_id, rec.seq, &view);
             if !serving.is_empty() {
-                let turn = self.0.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return self.forward_round_robin(&req, &placement::rotated(&serving, turn)).await;
+                return self.forward_sticky(req, &rec.app_id, &serving).await;
             }
         }
         let Some(peer) = placement::primary(&rec.app_id, rec.needs_secrets(), &view)
@@ -1983,10 +1982,10 @@ impl Apps {
     /// the view was gossiped) is always skipped; a holder that cannot be
     /// reached is skipped only for methods safe to repeat, since a request
     /// that failed in transit may still have reached the app.
-    async fn forward_round_robin(&self, req: &proxy::HttpReq, order: &[String]) -> Response {
+    async fn forward_round_robin(&self, req: &proxy::HttpReq, order: &[String]) -> (Response, Option<String>) {
         let retry_on_error = proxy::idempotent(&req.method);
         let Ok(body) = serde_json::to_vec(req) else {
-            return (StatusCode::BAD_REQUEST, "bad request").into_response();
+            return ((StatusCode::BAD_REQUEST, "bad request").into_response(), None);
         };
         for peer in order {
             let resp = if *peer == self.0.me {
@@ -1999,23 +1998,54 @@ impl Apps {
                     Ok(b) => match serde_json::from_slice::<proxy::HttpResp>(&b) {
                         Ok(r) => r,
                         Err(_) if retry_on_error => continue,
-                        Err(_) => return proxy::unavailable("the app sent a malformed answer"),
+                        Err(_) => return (proxy::unavailable("the app sent a malformed answer"), None),
                     },
                     Err(e) => {
                         debug!(app = %req.app_id, %peer, err = %e, "apps: forward failed");
                         if retry_on_error {
                             continue;
                         }
-                        return proxy::unavailable("the app's holder did not answer");
+                        return (proxy::unavailable("the app's holder did not answer"), None);
                     }
                 }
             };
             if proxy::not_serving(&resp) {
                 continue;
             }
-            return proxy::into_response(resp);
+            return (proxy::into_response(resp), Some(peer.clone()));
         }
-        proxy::unavailable("no holder of this app answered")
+        (proxy::unavailable("no holder of this app answered"), None)
+    }
+
+    /// Sticky round robin over the holders serving a stateless app. Such an
+    /// app keeps no state on disk, but may well keep sessions in memory, so
+    /// a visitor stays on one holder: the one their affinity cookie names
+    /// while it still serves the app, else the first in their rendezvous
+    /// order (by address), so different visitors spread over every holder.
+    /// The cookie is (re)set whenever another holder answers. With no
+    /// address to go by, requests rotate.
+    async fn forward_sticky(&self, mut req: proxy::HttpReq, app_id: &str, serving: &[String]) -> Response {
+        let pinned = proxy::cookie(&req, proxy::AFFINITY_COOKIE).filter(|p| serving.contains(p));
+        proxy::strip_cookie(&mut req, proxy::AFFINITY_COOKIE);
+        let key = proxy::client_key(&req);
+        let mut order = if key.is_empty() {
+            let turn = self.0.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            placement::rotated(serving, turn)
+        } else {
+            placement::affine(app_id, &key, serving)
+        };
+        if let Some(p) = &pinned {
+            order.retain(|x| x != p);
+            order.insert(0, p.clone());
+        }
+        let (mut resp, answered) = self.forward_round_robin(&req, &order).await;
+        if let Some(peer) = answered
+            && pinned.as_deref() != Some(peer.as_str())
+            && let Ok(v) = header::HeaderValue::from_str(&proxy::affinity_set_cookie(&req, &peer))
+        {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+        resp
     }
 
     async fn serve_local(&self, req: &proxy::HttpReq) -> proxy::HttpResp {
