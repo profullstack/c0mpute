@@ -8,6 +8,7 @@ import type { ConnectionMeta } from "./store";
 import { checkUrl, safeFetch, ToolNetError, type SafeFetchOpts } from "./net";
 import type { MoshDeps } from "../mosh/chat";
 import { execOpts, runMoshscript } from "../mosh/sandbox";
+import type { NetworkDeps, NetworkUser } from "./toolkits/network";
 
 export class ToolError extends Error {
   constructor(
@@ -30,6 +31,10 @@ export type ExecCtx = {
   signal?: AbortSignal;
   /** moshscript runners billed to the calling person (mosh.*); absent: the caller may not run code. */
   mosh?: MoshDeps;
+  /** The network toolkits' server hooks (toolkits/network.ts). */
+  network?: NetworkDeps;
+  /** The signed-in person a billed network tool (c0mpute.ask) charges; absent for keyless, x402 and app-held keys. */
+  user?: NetworkUser;
 };
 
 type Args = Record<string, unknown>;

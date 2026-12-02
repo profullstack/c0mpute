@@ -8,6 +8,7 @@ import { connectionsKey } from "./crypto";
 import type { Caller, ServiceDeps } from "./service";
 import { createToolStore, type ToolStore } from "./store";
 import { moshDepsFor } from "../mosh/server";
+import { networkDeps } from "./toolkits/server";
 
 const charge: Charger = async (subject, body) => {
   try {
@@ -42,6 +43,7 @@ export function toolDeps(): ServiceDeps {
       return b && Number.isFinite(n) ? n : null;
     },
     mosh: (user) => moshDepsFor(user),
+    network: networkDeps,
   };
 }
 

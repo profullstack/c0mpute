@@ -32,6 +32,12 @@ export type OpenerDeps = {
    * may run code too (it may only when they can pay). Null: off for them.
    */
   mosh?: (user: { id: string; coinpay_sub: string | null }) => { deps: MoshDeps; modelRuns: boolean } | null;
+  /**
+   * Network tools by default (lib/tools/toolkits/chat.ts): a turn about c0mpute
+   * or one of Profullstack's properties answers through the c0mpute and
+   * profullstack toolkits. Null: not for this turn, go on as usual.
+   */
+  network?: (o: { body: Record<string, unknown>; req: ChatRequest; upstream: Upstream; user: { id: string; coinpay_sub: string | null }; signal: AbortSignal }) => Promise<ReadableStream<Uint8Array> | null>;
 };
 
 /** A plugin turn offers the mosh tools only to someone who can pay for a run. */
@@ -63,6 +69,10 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
       }
       const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal, mosh: pluginMosh(moshFor(opts, req, cont)) });
       return res.body;
+    }
+    if (!cont && opts.network) {
+      const s = await opts.network({ body: req.body, req: { ...parsed, stream: true }, upstream, user: { id: req.userId, coinpay_sub: req.coinpaySub }, signal }).catch(() => null);
+      if (s) return s;
     }
     const messages = cont ? continuationMessages(parsed.messages, cont.partial) : parsed.messages;
     const web = req.body.web === true;

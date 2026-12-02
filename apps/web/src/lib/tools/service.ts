@@ -13,6 +13,8 @@ import { needsRefresh, refreshTokens } from "./oauth";
 import type { Lookup } from "./net";
 import { newId, type Connection, type OAuthSecret, type ToolStore } from "./store";
 import type { MoshDeps } from "../mosh/chat";
+import type { NetworkDeps } from "./toolkits/network";
+import { TOOLKIT_EXECUTORS } from "./toolkits";
 
 type Env = (name: string) => string;
 
@@ -40,6 +42,8 @@ export type ServiceDeps = {
   freePerDay?: number;
   /** moshscript runners for a person (lib/mosh/server.ts), for the mosh.* tools. */
   mosh?: (user: { id: string; coinpay_sub: string | null }) => MoshDeps;
+  /** The network toolkits' server hooks (c0mpute.*, profullstack.*). */
+  network?: () => NetworkDeps;
 };
 
 export type CallInput = { tool: string; args?: Record<string, unknown>; connection_id?: string | null; via: string; session?: string; signal?: AbortSignal };
@@ -147,7 +151,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
     if (!t) return fail(404, "unknown_tool", `unknown tool "${input.tool}" (GET https://c0mpute.com/v1/tools lists them)`);
     if (!toolEnabled(t, deps.env)) return fail(501, "coming_soon", `${t.name} is coming soon on this server`);
     args = validateArgs(t, args);
-    const exec = executorFor(t.name);
+    const exec = executorFor(t.name) ?? TOOLKIT_EXECUTORS[t.name];
     if (!exec) return fail(501, "coming_soon", `${t.name} has no executor`);
 
     // Linked account.
@@ -200,6 +204,8 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
         net: { fetch: deps.fetch, lookup: deps.lookup },
         // Only a person's full key or session (never an app-held OAuth key or an x402 payer) runs code on their balance.
         mosh: caller.user_id && caller.connections && !caller.prepaid && deps.mosh ? deps.mosh({ id: caller.user_id, coinpay_sub: caller.subject }) : undefined,
+        network: deps.network?.(),
+        user: caller.user_id && caller.connections && !caller.prepaid ? { id: caller.user_id, coinpay_sub: caller.subject } : undefined,
       });
     } catch (e) {
       if (freeDay) await deps.store.untakeFree(caller.owner, freeDay).catch(() => {});

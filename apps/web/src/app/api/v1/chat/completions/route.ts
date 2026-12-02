@@ -14,6 +14,7 @@ import { expertChatResponse } from "@/lib/experts/server";
 import { billingSubject } from "@/lib/chat/billed-subject";
 import { parseServerTools, serverToolsChatResponse } from "@/lib/tools/http";
 import { callerFor } from "@/lib/tools/server";
+import { networkToolsChat } from "@/lib/tools/toolkits/chat";
 import { moshChatText, moshEnabled, moshStream } from "@/lib/mosh/chat";
 import { chatMosh } from "@/lib/mosh/server";
 
@@ -120,6 +121,15 @@ async function handle(req: Request): Promise<Response> {
   // runs the tool loop; each model step is billed like a normal turn.
   const approvals = Array.isArray(raw?.approvals) ? raw.approvals : [];
   const withPlugins = !appKey && raw?.plugins !== false && (approvals.length > 0 || (await hasEnabledPlugins(user.id)));
+
+  // Network tools by default (lib/tools/toolkits/chat.ts): a question about
+  // c0mpute or one of Profullstack's properties gets the c0mpute and
+  // profullstack toolkits, on a tool-capable model. Plugin turns, resumable
+  // runs (handled in the run opener) and moshscript keep their own paths.
+  if (!withPlugins && !(!appKey && raw?.resumable === true && parsed.stream) && !(mosh && raw?.mosh === true)) {
+    const nt = await networkToolsChat({ raw, req: parsed, env, upstream: infernetFor(billingSubject(user)), caller: callerFor(user), signal: req.signal });
+    if (nt) return nt;
+  }
 
   if (!appKey && raw?.resumable === true && parsed.stream && raw) {
     try {

@@ -16,6 +16,10 @@ const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers
  *   200 { ok: true, call_id, tool, result, cost_usd, free, free_left, connection_id, verdict, duration_ms }
  *   4xx/5xx { ok: false, call_id, tool, code, error, ... }   (402: free calls used and no balance)
  *
+ * Free tools (`free: true` in the catalog: c0mpute.models/rent_menu/status and
+ * profullstack.*) run with or without a key, cost nothing and never use the
+ * daily free calls; keyless callers are rate-limited per IP.
+ *
  * Without an account: instant tools can be paid per call with x402 (USDC via
  * CoinPay). No Authorization -> 402 with the offer; retry with X-PAYMENT.
  */
@@ -27,6 +31,16 @@ export async function POST(req: Request) {
   const connectionId = typeof body.connection_id === "string" ? body.connection_id : null;
 
   const user = await currentUser(req, { scope: "inference" });
+  if (!user && !bearer(req)) {
+    // Free network tools (c0mpute.models, profullstack.*): no account, no payment; rate-limited per IP.
+    const ft = toolByName(body.tool);
+    if (ft?.free) {
+      const rl = rateLimit(`tools-free:${clientIp(req)}`, Number(env("C0MPUTE_FREE_TOOLS_RPH")) > 0 ? Number(env("C0MPUTE_FREE_TOOLS_RPH")) : 120);
+      if (!rl.ok) return json({ error: { code: "slow_down", message: "too many free tool calls this hour from this address; send a c0k_ key for more" } }, 429, { "retry-after": String(rl.retryAfter), ...CORS });
+      const r = await executeTool(toolDeps(), { owner: "anon:free", subject: null, connections: false }, { tool: ft.name, args: args as Record<string, unknown>, via: "free", signal: req.signal });
+      return json(r, r.ok ? 200 : r.status, CORS);
+    }
+  }
   if (!user) {
     const t = toolByName(body.tool);
     const cfg = x402Config(env);
