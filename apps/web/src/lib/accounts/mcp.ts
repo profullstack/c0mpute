@@ -18,7 +18,7 @@ export type FleetMcpDeps = {
 const sel = {
   nodes: { type: "array", items: { type: "string" }, description: "Node ids (8-char board id or full peer id)" },
   tag: { type: "string", description: "Every node with this tag, e.g. rack-a" },
-  all: { type: "boolean", description: "Every node on the account" },
+  all: { type: "boolean", description: "Every node on the account that is not archived (offline 48h)" },
 };
 
 export const FLEET_TOOLS = [
@@ -30,8 +30,8 @@ export const FLEET_TOOLS = [
   },
   {
     name: "fleet_list",
-    description: "Every node on the account with status, last seen, version, hardware, models/jobs, earnings and queued commands, plus fleet totals. Optional tag filter.",
-    inputSchema: { type: "object", properties: { tag: { type: "string" } } },
+    description: "Every node on the account with status, last seen, version, hardware, models/jobs, earnings and queued commands, plus fleet totals. Optional tag filter. Nodes offline 48h are archived and left out unless archived: true.",
+    inputSchema: { type: "object", properties: { tag: { type: "string" }, archived: { type: "boolean", description: "Include archived nodes (offline 48h)" } } },
     annotations: { title: "Fleet", readOnlyHint: true, openWorldHint: false },
   },
   {
@@ -135,7 +135,8 @@ export async function fleetTool(name: string, args: Record<string, unknown>, use
   }
   const f = await deps.fleet(userId);
   const tag = typeof args.tag === "string" && args.tag ? args.tag.toLowerCase() : null;
-  const nodes = tag ? f.nodes.filter((n) => n.tags.includes(tag)) : f.nodes;
+  const shown = args.archived === true ? f.nodes : f.nodes.filter((n) => !n.archived);
+  const nodes = tag ? shown.filter((n) => n.tags.includes(tag)) : shown;
   if (name === "list_my_nodes" || name === "fleet_list") {
     if (!nodes.length) return { text: tag ? `no nodes tagged ${tag}` : "no nodes on this account yet; call link_node for how to add one" };
     return {
@@ -146,6 +147,7 @@ export async function fleetTool(name: string, args: Record<string, unknown>, use
           label: n.label,
           online: n.online,
           last_seen_s: n.last_seen_s,
+          archived: n.archived,
           verified: n.verified,
           tags: n.tags,
           version: n.version,

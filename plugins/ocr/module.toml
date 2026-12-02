@@ -19,7 +19,7 @@
 [module]
 id          = "ocr"
 name        = "OCR — document text extraction"
-version     = "0.3.158"
+version     = "0.3.159"
 kind        = "workload"
 category    = "ai"
 status      = "available"

@@ -26,8 +26,9 @@ type Node = {
     update_error: { version: string; error: string } | null;
   } | null;
   state_at: string | null;
+  archived?: boolean;
 };
-type Fleet = { nodes: Node[]; totals: { nodes: number; online: number; verified: number; jobs_24h: number; earned_usd: { h24: number; d30: number; all: number } }; payouts_ready: boolean };
+type Fleet = { nodes: Node[]; totals: { nodes: number; online: number; verified: number; archived?: number; jobs_24h: number; earned_usd: { h24: number; d30: number; all: number } }; payouts_ready: boolean };
 type Audit = { log: { id: string; node: string | null; action: string; actor: string; outcome: string; at: string }[] };
 type SortKey = "node" | "online" | "version" | "jobs_24h" | "h24" | "d30" | "all";
 
@@ -58,12 +59,13 @@ export function FleetPanel() {
   const [msg, setMsg] = useState<string | null>(null);
   const [audit, setAudit] = useState<Audit | null>(null);
   const [busy, setBusy] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
 
   const load = useCallback(async () => {
-    const r = await fetch("/api/v1/fleet");
+    const r = await fetch(showArchived ? "/api/v1/fleet?archived=1" : "/api/v1/fleet");
     if (r.status === 401) return setFleet(null);
     if (r.ok) setFleet(await r.json());
-  }, []);
+  }, [showArchived]);
   useEffect(() => {
     load();
     const t = setInterval(load, 30_000);
@@ -140,6 +142,14 @@ export function FleetPanel() {
         <p className="text-[var(--color-dim)]">
           {fleet.totals.nodes} nodes · {fleet.totals.online} online · {fleet.totals.verified} verified · {fleet.totals.jobs_24h} jobs 24h · earned 24h {usd(fleet.totals.earned_usd.h24)} · 30d{" "}
           {usd(fleet.totals.earned_usd.d30)} · all {usd(fleet.totals.earned_usd.all)}
+          {fleet.totals.archived ? (
+            <>
+              {" · "}
+              <button type="button" className="underline" title="Offline for 48h or never came up; they come back by themselves when they report" onClick={() => setShowArchived((v) => !v)}>
+                {showArchived ? "hide" : "show"} {fleet.totals.archived} archived
+              </button>
+            </>
+          ) : null}
         </p>
       </div>
       {!fleet.payouts_ready && (
@@ -277,7 +287,7 @@ export function FleetPanel() {
                       )}
                     </td>
                     <td className="px-2 whitespace-nowrap">
-                      <span className={n.online ? "accent" : "text-[var(--color-dim)]"}>{n.online ? "● online" : "○ offline"}</span>
+                      <span className={n.online ? "accent" : "text-[var(--color-dim)]"}>{n.online ? "● online" : n.archived ? "○ archived" : "○ offline"}</span>
                       <span className="text-[var(--color-dim)]"> {ago(n.last_seen_s)}</span>
                       {n.paused && <span className="ml-1 text-[var(--color-warn)]">paused</span>}
                       {n.pending_commands > 0 && <span className="ml-1 text-[var(--color-dim)]">({n.pending_commands} queued)</span>}

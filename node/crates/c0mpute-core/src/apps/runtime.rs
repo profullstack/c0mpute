@@ -239,14 +239,106 @@ pub fn network_for(guarded: bool, required: bool) -> std::result::Result<Option<
     }
 }
 
-/// Where and how tightly an app's container is created.
+/// How an app is kept apart from the node that runs it (`[apps] isolation`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Isolation {
+    /// A VM per app when docker has a VM runtime ([`VM_RUNTIMES`]), else a
+    /// plain container.
+    #[default]
+    Auto,
+    /// A VM per app, always: with no VM runtime this node runs no apps.
+    Vm,
+    /// A plain container sharing this host's kernel (docker's default runtime).
+    Container,
+}
+
+impl Isolation {
+    /// `[apps] isolation`: "auto" (or blank), "vm" or "container", and
+    /// whether the value was understood. Anything else is read as "vm": a
+    /// typo never weakens what the operator meant.
+    pub fn parse(value: &str) -> (Self, bool) {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => (Self::Auto, true),
+            "vm" | "kvm" | "microvm" => (Self::Vm, true),
+            "container" | "runc" | "none" => (Self::Container, true),
+            _ => (Self::Vm, false),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vm => "vm",
+            Self::Container => "container",
+        }
+    }
+}
+
+/// Docker runtimes that run each container in its own KVM virtual machine
+/// (Kata Containers, as its installers name them), best first. A VM puts a
+/// guest kernel between the app and this host's kernel, so a kernel exploit
+/// inside the app no longer owns the node; the container flags below still
+/// apply inside it.
+pub const VM_RUNTIMES: &[&str] = &["kata", "kata-qemu", "kata-runtime", "kata-clh", "kata-fc"];
+
+/// The VM runtime to use from the runtimes docker has: `preferred` when the
+/// operator named one (`[apps] vm_runtime`) and docker has it, else the first
+/// of [`VM_RUNTIMES`] docker has, else any other `kata*` runtime.
+pub fn pick_vm_runtime(available: &[String], preferred: &str) -> Option<String> {
+    let preferred = preferred.trim();
+    if !preferred.is_empty() {
+        return available.iter().find(|r| *r == preferred).cloned();
+    }
+    VM_RUNTIMES
+        .iter()
+        .find(|want| available.iter().any(|r| r == *want))
+        .map(|r| r.to_string())
+        .or_else(|| available.iter().filter(|r| r.starts_with("kata")).min().cloned())
+}
+
+/// The `docker create --runtime` for an app, from the isolation asked for and
+/// the VM runtime found (if any): `None` is docker's default runtime. An error
+/// when a VM is required and there is none, so nothing starts.
+pub fn runtime_for(isolation: Isolation, vm: Option<&str>) -> std::result::Result<Option<String>, String> {
+    match (isolation, vm) {
+        (Isolation::Container, _) => Ok(None),
+        (_, Some(vm)) => Ok(Some(vm.to_string())),
+        (Isolation::Auto, None) => Ok(None),
+        (Isolation::Vm, None) => Err(
+            "[apps] isolation = \"vm\" and docker has no VM runtime (Kata Containers), so this node runs no apps; install one (docs/apps.md) or set [apps] vm_runtime to the runtime's name in docker's daemon.json".into(),
+        ),
+    }
+}
+
+/// The runtimes docker has registered (`docker info` .Runtimes), by name.
+/// Asked at each app start, not once: installing Kata and reloading docker
+/// takes effect without restarting the node.
+pub async fn docker_runtimes() -> Vec<String> {
+    let Ok(out) = docker(&s(&["info", "--format", "{{json .Runtimes}}"]), None, Duration::from_secs(20)).await else {
+        return Vec::new();
+    };
+    parse_runtimes(&String::from_utf8_lossy(&out))
+}
+
+pub fn parse_runtimes(json: &str) -> Vec<String> {
+    let mut names: Vec<String> = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json.trim())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Where and how tightly an app's container is created.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CreateOpts {
     /// The docker network to join; `None` is docker's default bridge.
     pub network: Option<&'static str>,
     /// A hard quota on the container's writable layer, MiB, where the
     /// storage driver has one ([`quota_supported`]).
     pub layer_quota_mb: Option<u64>,
+    /// The docker runtime (`--runtime`): a VM runtime from [`runtime_for`],
+    /// or `None` for docker's default.
+    pub runtime: Option<String>,
 }
 
 /// The `docker create` argv for an app. Pure, so it is tested without docker.
@@ -274,6 +366,10 @@ pub fn create_args(rec: &AppRecord, secret_env: &BTreeMap<String, String>, opts:
         "--cap-drop".into(),
         "ALL".into(),
     ];
+    if let Some(runtime) = &opts.runtime {
+        a.push("--runtime".into());
+        a.push(runtime.clone());
+    }
     // What ordinary images need to drop privileges and bind low ports, and
     // nothing that reaches the host.
     for cap in [
@@ -329,7 +425,7 @@ pub async fn create(rec: &AppRecord, secret_env: &BTreeMap<String, String>, opts
         // The quota was detected, not promised: a daemon that refuses it
         // still runs the app, and the disk watchdog stays the limit.
         let _ = remove(&rec.app_id).await;
-        let without = CreateOpts { layer_quota_mb: None, ..*opts };
+        let without = CreateOpts { layer_quota_mb: None, ..opts.clone() };
         return docker(&create_args(rec, secret_env, &without), None, Duration::from_secs(60)).await.map(|_| ());
     }
     made.map(|_| ())
@@ -760,7 +856,7 @@ mod tests {
         let pair = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         assert_eq!(a[0], "create");
         // Without the guard: docker's default bridge, as before, and no quota flag.
-        assert!(!a.iter().any(|x| x == "--network" || x == "--storage-opt"));
+        assert!(!a.iter().any(|x| x == "--network" || x == "--storage-opt" || x == "--runtime"));
         assert!(pair("--memory", "256m") && pair("--memory-swap", "256m"));
         assert!(pair("--cpus", "0.500"));
         assert!(pair("--cap-drop", "ALL"));
@@ -784,10 +880,53 @@ mod tests {
     }
 
     #[test]
+    fn a_vm_runtime_wraps_the_same_locked_down_container() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let rec = AppRecord::sign(&kp, spec("demo"), 1).unwrap();
+        let opts = CreateOpts { network: Some(APPS_NETWORK), layer_quota_mb: None, runtime: Some("kata".into()) };
+        let a = create_args(&rec, &BTreeMap::new(), &opts);
+        let pair = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(pair("--runtime", "kata"));
+        assert_eq!(a.iter().filter(|x| *x == "--runtime").count(), 1);
+        // Still capped, guarded and published on loopback only.
+        assert!(pair("--cap-drop", "ALL") && pair("--memory", "256m"));
+        assert!(pair("--network", "c0mpute-apps") && pair("--publish", "127.0.0.1::8080"));
+        assert_eq!(a.last().unwrap(), rec.image_ref());
+    }
+
+    #[test]
+    fn vm_runtimes_are_found_and_chosen() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let found = parse_runtimes(r#"{"io.containerd.runc.v2":{"path":"runc"},"kata-qemu":{"runtimeType":"io.containerd.kata-qemu.v2"},"runc":{"path":"runc"}}"#);
+        assert_eq!(found, names(&["io.containerd.runc.v2", "kata-qemu", "runc"]));
+        assert_eq!(pick_vm_runtime(&found, ""), Some("kata-qemu".into()));
+        assert_eq!(pick_vm_runtime(&names(&["kata-fc", "kata"]), ""), Some("kata".into()), "best first");
+        assert_eq!(pick_vm_runtime(&names(&["kata-stratovirt"]), ""), Some("kata-stratovirt".into()));
+        assert_eq!(pick_vm_runtime(&names(&["runc", "runsc"]), ""), None, "gVisor is not a VM");
+        // A named runtime is used only when docker has it.
+        assert_eq!(pick_vm_runtime(&found, "kata-clh"), None);
+        assert_eq!(pick_vm_runtime(&names(&["kata", "kata-clh"]), "kata-clh"), Some("kata-clh".into()));
+        assert!(parse_runtimes("").is_empty() && parse_runtimes("null").is_empty());
+    }
+
+    #[test]
+    fn isolation_decides_the_runtime_and_fails_closed() {
+        assert_eq!(Isolation::parse(""), (Isolation::Auto, true));
+        assert_eq!(Isolation::parse(" VM "), (Isolation::Vm, true));
+        assert_eq!(Isolation::parse("container"), (Isolation::Container, true));
+        assert_eq!(Isolation::parse("vmm"), (Isolation::Vm, false), "a typo is read as the strict choice");
+        assert_eq!(runtime_for(Isolation::Auto, Some("kata")), Ok(Some("kata".into())));
+        assert_eq!(runtime_for(Isolation::Auto, None), Ok(None));
+        assert_eq!(runtime_for(Isolation::Vm, Some("kata")), Ok(Some("kata".into())));
+        assert!(runtime_for(Isolation::Vm, None).is_err());
+        assert_eq!(runtime_for(Isolation::Container, Some("kata")), Ok(None));
+    }
+
+    #[test]
     fn guarded_apps_join_the_apps_network_and_stay_published_on_loopback() {
         let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
         let rec = AppRecord::sign(&kp, spec("demo"), 1).unwrap();
-        let opts = CreateOpts { network: Some(APPS_NETWORK), layer_quota_mb: Some(2048) };
+        let opts = CreateOpts { network: Some(APPS_NETWORK), layer_quota_mb: Some(2048), runtime: None };
         let a = create_args(&rec, &BTreeMap::new(), &opts);
         let pair = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(pair("--network", "c0mpute-apps"));

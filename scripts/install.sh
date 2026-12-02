@@ -22,6 +22,10 @@
 #                   with no terminal, installed only as root or with
 #                   passwordless sudo. The answer is kept for re-runs.
 #   --no-tui        Skip the c0mpute-tui terminal UI
+#   --no-devvm      Skip devvm (https://devvm.dev): a KVM virtual machine per
+#                   project folder, for running agents and untrusted builds off
+#                   the host. On by default where the machine can run VMs (Linux
+#                   with /dev/kvm, Apple silicon); later: c0mpute install devvm
 #   --desktop       Also install the desktop app (Linux AppImage; chat, agent,
 #                   node manager, hosting) as ~/.local/bin/c0mpute-desktop
 #   --worker        Add Docker / FFmpeg readiness checks
@@ -71,6 +75,7 @@ COINPAY_INSTALL_URL="${COINPAY_INSTALL_URL:-https://c0mpute.com/plugins/coinpay/
 INFERNET_INSTALL_URL="${INFERNET_INSTALL_URL:-https://c0mpute.com/plugins/infernet/install.sh}"
 TRANSCODE_INSTALL_URL="${TRANSCODE_INSTALL_URL:-https://c0mpute.com/plugins/transcode/install.sh}"
 THREATCRUSH_INSTALL_URL_C0="${THREATCRUSH_PLUGIN_URL:-https://c0mpute.com/plugins/threatcrush/install.sh}"
+DEVVM_PLUGIN_URL="${DEVVM_PLUGIN_URL:-https://c0mpute.com/plugins/devvm/install.sh}"
 
 # Last release WITHOUT the signed extras (c0mpute-plugins.tar.gz,
 # c0mpute-tui.tar.gz, AppImage .minisig). Only a release this old may fall back
@@ -88,6 +93,7 @@ INSTALL_COINPAY=1
 INSTALL_INFERNET=1
 INSTALL_TRANSCODE=1
 INSTALL_TUI=1
+INSTALL_DEVVM="${C0MPUTE_DEVVM:-1}"
 # ask | 1 | 0 (C0MPUTE_THREATCRUSH_INSTALL, --threatcrush / --no-threatcrush)
 INSTALL_THREATCRUSH="${C0MPUTE_THREATCRUSH_INSTALL:-ask}"
 INSTALL_DESKTOP="${C0MPUTE_DESKTOP:-0}"
@@ -113,13 +119,14 @@ fi
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --minimal)      INSTALL_COINPAY=0; INSTALL_INFERNET=0; INSTALL_TRANSCODE=0; INSTALL_TUI=0; INSTALL_THREATCRUSH=0 ;;
+    --minimal)      INSTALL_COINPAY=0; INSTALL_INFERNET=0; INSTALL_TRANSCODE=0; INSTALL_TUI=0; INSTALL_THREATCRUSH=0; INSTALL_DEVVM=0 ;;
     --threatcrush)    INSTALL_THREATCRUSH=1 ;;
     --no-threatcrush) INSTALL_THREATCRUSH=0 ;;
     --no-coinpay)   INSTALL_COINPAY=0 ;;
     --no-infernet)  INSTALL_INFERNET=0 ;;
     --no-transcode) INSTALL_TRANSCODE=0 ;;
     --no-tui)       INSTALL_TUI=0 ;;
+    --no-devvm)     INSTALL_DEVVM=0 ;;
     --desktop)      INSTALL_DESKTOP=1 ;;
     --no-start)     NO_START=1 ;;
     --worker)       WORKER_MODE=1 ;;
@@ -709,6 +716,17 @@ threatcrush_step() {
   printf 'on\n' > "$choice_file"
   if ! run_plugin_installer threatcrush "$THREATCRUSH_INSTALL_URL_C0"; then
     warn "threatcrush install failed (continuing without it; retry: c0mpute install threatcrush)"
+    return 1
+  fi
+}
+
+# devvm (https://devvm.dev): a KVM VM per project folder, so agents and
+# untrusted builds run in a VM instead of on the node. The plugin installer
+# skips machines that cannot run VMs and asks before anything needs sudo
+# (QEMU, the kvm group), unless sudo would not ask. Optional: never aborts.
+devvm_step() {
+  if ! run_plugin_installer devvm "$DEVVM_PLUGIN_URL"; then
+    warn "devvm install failed (continuing without it; retry: c0mpute install devvm)"
     return 1
   fi
 }
@@ -1424,6 +1442,10 @@ main() {
   # ThreatCrush scanner (on by default, asked once; needs sudo). Optional:
   # never aborts the install.
   if [ "$INSTALL_THREATCRUSH" != 0 ]; then threatcrush_step || true; fi
+
+  # devvm: a VM per project for agents and untrusted builds (on by default
+  # where the machine can run VMs). Optional: never aborts the install.
+  if [ "$INSTALL_DEVVM" -eq 1 ]; then devvm_step || true; fi
 
   # c0mpute-tui: Bun + hqtui terminal UI launched by `c0mpute tui`. bun (a
   # pinned, checksummed release) is only installed for it.
