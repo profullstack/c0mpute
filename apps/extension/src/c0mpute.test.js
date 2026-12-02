@@ -15,6 +15,16 @@ describe("c0mpute extension helpers", () => {
     expect(Object.fromEntries(u.searchParams)).toMatchObject({ response_type: "code", client_id: "c1", code_challenge: "ch", code_challenge_method: "S256", state: "st", scope: "mcp" });
   });
 
+  test("CoinPay sign-in starts at CoinPay and returns to the same authorize request", () => {
+    const u = new URL(authorizeUrl({ clientId: "c0c_abcdefghijklmnopqrstuv", redirectUri: "https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/oauth", challenge: "x".repeat(43), state: "s".repeat(22), via: "coinpay" }));
+    expect(u.origin + u.pathname).toBe("https://c0mpute.com/api/auth/coinpay/login");
+    const next = u.searchParams.get("next");
+    expect(next.startsWith("/oauth/authorize?")).toBe(true);
+    // c0mpute keeps `next` only up to 512 characters (safeNext).
+    expect(next.length).toBeLessThanOrEqual(512);
+    expect(new URLSearchParams(next.split("?")[1]).get("code_challenge_method")).toBe("S256");
+  });
+
   test("the redirect is checked for state and errors", () => {
     expect(codeFromRedirect("https://abc.chromiumapp.org/oauth?code=xyz&state=st", "st")).toBe("xyz");
     expect(() => codeFromRedirect("https://abc.chromiumapp.org/oauth?code=xyz&state=other", "st")).toThrow("state");

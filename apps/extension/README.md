@@ -1,6 +1,6 @@
 # c0mpute browser extension
 
-Your c0mpute account in the browser toolbar, for TronBrowser and any Chromium
+The c0mpute network in your browser's side panel (click the toolbar icon), for TronBrowser and any Chromium
 browser. Two modes:
 
 - **user**: ask models on the c0mpute network, see your remote browser sessions
@@ -11,7 +11,7 @@ browser. Two modes:
 
 ## Sign in
 
-- **Sign in with c0mpute**: OAuth 2.1. The extension registers itself
+- **Sign in with c0mpute** or **Sign in with CoinPay**: OAuth 2.1 (CoinPay starts at coinpayportal.com and comes back to c0mpute consent). The extension registers itself
   (dynamic client registration), then runs the authorization code flow with PKCE
   S256 through `chrome.identity`. You sign in at c0mpute.com (CoinPay, passkey or
   password). The key it gets is scoped to the c0mpute MCP endpoint and nothing else.
