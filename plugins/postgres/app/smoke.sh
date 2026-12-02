@@ -28,6 +28,8 @@ check 200 '"upserted":3' "${H[@]}" -d '{"items":[
   {"id":"c","vector":[0,0,1],"text":"the sky is blue","metadata":{"kind":"sky"}}]}' "$B/v1/collections/smoke/upsert"
 check 200 '"id":"a"' "${H[@]}" -d '{"vector":[1,0,0],"k":2}' "$B/v1/collections/smoke/query"
 check 200 '"metadata":{"kind":"sky"}' "${H[@]}" -d '{"vector":[1,0,0],"k":1,"filter":{"kind":"sky"}}' "$B/v1/collections/smoke/query"
+# metadata is stored as a jsonb object (not a JSON string), so ->> and @> on its keys work
+check 200 '"t":"object"' "${H[@]}" -d '{"query":"SELECT jsonb_typeof(metadata) AS t, metadata->>'"'"'kind'"'"' AS kind FROM vec_smoke WHERE id = $1","params":["a"]}' "$B/v1/sql"
 check 400 'dimensions' "${H[@]}" -d '{"vector":[1,0],"k":1}' "$B/v1/collections/smoke/query"
 check 200 '"name":"smoke"' "${H[@]}" "$B/v1/collections"
 check 200 '"deleted":1' "${H[@]}" -d '{"ids":["c"]}' "$B/v1/collections/smoke/delete"

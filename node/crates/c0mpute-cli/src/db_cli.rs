@@ -320,7 +320,8 @@ impl DbConn {
             .iter()
             .find_map(|k| std::env::var(k).ok().filter(|t| !t.is_empty()));
         if name.starts_with("http://") || name.starts_with("https://") {
-            let token = env_token.context("set C0MPUTE_DB_TOKEN (or DB_TOKEN) to use a database by URL")?;
+            let token =
+                env_token.context("set C0MPUTE_DB_TOKEN (or DB_TOKEN) to use a database by URL")?;
             return Ok(Self {
                 base: name.trim_end_matches('/').to_string(),
                 token,
