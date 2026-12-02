@@ -665,6 +665,44 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
 }
 
 /// `c0mpute rent host enable|disable|status`: this machine's `rent` role.
+/// Make sure the Mac's VM tool is installed, installing Lume (the `lume`
+/// plugin, from this release's signed plugins archive) when it is missing, and
+/// pin its absolute path in `[rent.mac] binary`: Lume lands in ~/.local/bin,
+/// which a launchd or systemd worker's PATH usually lacks. Tart is the
+/// operator's own choice (see DIP 0044), so it is never installed for them.
+fn ensure_vm_tool(mac: &mut c0mpute_core::rent_mac::MacConfig) -> Result<()> {
+    use c0mpute_core::rent_mac::Runtime;
+    if let Some(b) = mac.binary.as_deref() {
+        if std::path::Path::new(b).is_file() {
+            return Ok(());
+        }
+        println!("[rent.mac] binary {b:?} is missing; looking for {} again", mac.runtime.binary());
+    }
+    let find = || find_on_path(mac.runtime.binary()).or_else(|| local_bin(mac.runtime.binary()));
+    let found = match find() {
+        Some(p) => Some(p),
+        None if mac.runtime == Runtime::Lume => {
+            println!("lume (the macOS VM tool) is not installed; installing it");
+            crate::install_plugin("lume", false).context("installing lume failed; retry with `c0mpute install lume`")?;
+            find()
+        }
+        None => bail!("{} is not installed (runtime = \"tart\" is yours to install: brew install cirruslabs/cli/tart)", mac.runtime.binary()),
+    };
+    let Some(p) = found else { bail!("{} is still not found after installing it", mac.runtime.binary()) };
+    println!("VM tool: {}", p.display());
+    mac.binary = Some(p.display().to_string());
+    Ok(())
+}
+
+fn find_on_path(bin: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(bin)).find(|p| p.is_file())
+}
+
+fn local_bin(bin: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/bin").join(bin);
+    p.is_file().then_some(p)
+}
+
 async fn host_cmd(cmd: HostCmd) -> Result<()> {
     use c0mpute_core::config;
     use c0mpute_core::rent::Kind;
@@ -681,6 +719,7 @@ async fn host_cmd(cmd: HostCmd) -> Result<()> {
                 // Apple SLA 3A(iii): the lessee has the Mac to themselves, so a Mac host runs only this.
                 cfg.roles = vec![Role::Rent];
                 cfg.rent.kinds = vec![Kind::Mac];
+                ensure_vm_tool(&mut cfg.rent.mac)?;
                 cfg.save(&path)?;
                 println!("{model}: rent role on, kind mac only (saved to {})", path.display());
                 println!("this node: {peer}");
