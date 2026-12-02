@@ -226,6 +226,10 @@ impl Supervisor {
         // flight, and is stopped the moment one is. Watches the default
         // config file so `c0mpute crowdgpt on|off` applies without a restart.
         crate::crowdgpt::spawn_governor(config::default_config_path(), self.config.crowdgpt.clone(), None);
+        // Idle mining (mine plugin): same idle-governor shape as crowdgpt, but
+        // it earns the operator (house pool + ledger, 5% fee). Off unless the
+        // operator turned it on; preempted the moment paid work arrives.
+        crate::mine::spawn_governor(config::default_config_path(), self.config.mine.clone(), None);
         for workload_type in dispatch::workload_types_from_roles(&self.config.roles) {
             // Game servers: pull the pinned images, then subscribe to both
             // start and stop offers and run the expiry reaper.

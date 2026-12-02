@@ -36,6 +36,7 @@ mod chat_push;
 mod money;
 mod crack;
 mod crowdgpt;
+mod mine;
 mod dm_cli;
 use dm_cli::run_chat;
 mod gameserver;
@@ -298,6 +299,13 @@ enum Cmd {
     Crack {
         #[command(subcommand)]
         cmd: crack::CrackCmd,
+    },
+    /// Mine crypto on this node's idle GPU/CPU to the c0mpute house pool,
+    /// settled through the earnings ledger minus the 5% house fee. Opt-in,
+    /// off by default, idle-only: `c0mpute mine on|off|status|setup`.
+    Mine {
+        #[command(subcommand)]
+        cmd: mine::MineCmd,
     },
     /// This node at a glance: the worker, auto-update, bench, idle donation
     /// (same as `c0mpute worker status`).
@@ -2259,6 +2267,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Video { cmd } => run_video(cmd).await,
         Cmd::Crowdgpt { cmd } => crowdgpt::run(cmd, &config_path).await,
         Cmd::Crack { cmd } => crack::run(cmd, &config_path).await,
+        Cmd::Mine { cmd } => mine::run(cmd, &config_path).await,
         Cmd::Status { json } => run_worker(WorkerCmd::Status { json }, &config_path).await,
         Cmd::Speech { cmd } => {
             let cfg = Config::load_or_default(&config_path)?;
