@@ -610,6 +610,17 @@ fn try_launch(bin: &Path, headless_shell: bool, no_sandbox: bool) -> Result<()> 
     std::fs::create_dir_all(&profile).context("create the probe profile")?;
     let out = profile.join("probe.png");
     let mut cmd = std::process::Command::new(bin);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: close_fds_from is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                close_fds_from(3);
+                Ok(())
+            });
+        }
+    }
     cmd.args(base_args(headless_shell, no_sandbox, &profile))
         .arg(format!("--screenshot={}", out.display()))
         .arg("--window-size=320,240")
@@ -678,6 +689,31 @@ fn kill_group(pid: u32) {
 
 #[cfg(not(unix))]
 fn kill_group(_pid: u32) {}
+
+/// Close every inherited (not close-on-exec) descriptor from `first` up, in
+/// a forked child before exec.
+///
+/// The worker keeps its lock file open across its own re-exec (fd 3, not
+/// close-on-exec). Chromium's zygote treats fds from 3 up as its own mapped
+/// descriptors; with the lock file sitting on 3 the sandboxed zygote died at
+/// boot ("Failed sending zygote boot message: Broken pipe") on every worker,
+/// while the same command worked from a shell. A browser must also never hold
+/// the worker's lock. Close-on-exec descriptors (std's own exec-error pipe)
+/// are left alone: exec closes them.
+///
+/// Async-signal-safe: only fcntl and close.
+#[cfg(unix)]
+fn close_fds_from(first: libc::c_int) {
+    for fd in first..65_536 {
+        // SAFETY: fcntl/close on a descriptor number; EBADF for ones not open.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::close(fd);
+            }
+        }
+    }
+}
 
 /// Kills the browser's process group when dropped (job done, timed out or
 /// cancelled), and removes the profile.
@@ -951,8 +987,8 @@ mod cdp {
                 if r < 0 || w < 0 || libc::dup2(r, 3) < 0 || libc::dup2(w, 4) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                libc::close(r);
-                libc::close(w);
+                // Nothing else of the worker's (its lock file) reaches the browser.
+                super::close_fds_from(5);
                 Ok(())
             });
         }
