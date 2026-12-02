@@ -15,6 +15,7 @@ import { checkPluginUrl, pluginGuard, PluginUrlError } from "./plugin-net";
 import { PluginError, type ChatPlugin, type PluginAuth, type PluginStoreDb, type PluginTokens } from "./plugin-store";
 import type { PluginEvent } from "./plugin-shared";
 import { applyPolicy, describeAction, DOCS_CATALOG, FINANCE_CATALOG, policyFor, redactLog } from "./plugin-policy";
+import { callMoshTool, MOSH_PLUGIN, MOSH_SLUG, runUserTurn, TurnBudget, type MoshDeps } from "../mosh/chat";
 import { env, json, pluginStore, siteUrl } from "./server";
 
 export const CALLBACK_PATH = "/api/v1/chat/plugins/callback";
@@ -545,12 +546,18 @@ export async function runPluginChat(opts: {
   net?: cp.NetOptions;
   /** Tests only: the money policy for a local URL. */
   policy?: typeof policyFor;
+  /**
+   * moshscript (lib/mosh/chat.ts): the person's own `$(cmd)` and scripts run
+   * first, and the model gets the built-in mosh__run / mosh__script tools.
+   * Null or absent: off.
+   */
+  mosh?: MoshDeps | null;
 }): Promise<PluginChatResult> {
   const store = opts.store ?? pluginStore();
   const net = withSignal(opts.net ?? NET, opts.signal);
   const policy = opts.policy ?? policyFor;
   const plugins = await livePlugins(opts.userId, store, opts.emit, net, policy);
-  if (!plugins.length) {
+  if (!plugins.length && !opts.mosh) {
     opts.status?.("asking a node…");
     const r = await streamChatText(opts.upstream, opts.req, { signal: opts.signal, onStatus: opts.status, onRoute: opts.route });
     return { text: r.text, model: r.model, stopped: "done" };
@@ -599,15 +606,23 @@ async function pluginTurn(
     model = r.model;
     return ctx ? stripLabels(r.text) : r.text;
   };
-  const callTool: cp.ToolLoopOptions["callTool"] = ctx
-    ? (plugin, tool, args) =>
-        plugin.slug === CONTEXT_SLUG
-          ? ctx.call(tool, (args ?? {}) as Record<string, unknown>)
-          : cp.callTool({ url: plugin.url, token: plugin.token }, tool, args, { ...net, timeoutMs: 60_000, modelTextLimit: cp.MODEL_TEXT_LIMIT })
-    : undefined;
+  // moshscript: built in unless one of the person's plugins is already called "mosh".
+  const mosh = opts.mosh && !plugins.some((p) => p.slug === MOSH_SLUG) ? { deps: opts.mosh, budget: new TurnBudget(), signal: opts.signal, status: opts.status } : null;
+  const callTool: cp.ToolLoopOptions["callTool"] =
+    ctx || mosh
+      ? (plugin, tool, args) =>
+          mosh && plugin.slug === MOSH_SLUG
+            ? callMoshTool(tool, (args ?? {}) as Record<string, unknown>, mosh)
+            : ctx && plugin.slug === CONTEXT_SLUG
+              ? ctx.call(tool, (args ?? {}) as Record<string, unknown>)
+              : cp.callTool({ url: plugin.url, token: plugin.token }, tool, args, { ...net, timeoutMs: 60_000, modelTextLimit: cp.MODEL_TEXT_LIMIT })
+      : undefined;
 
   // A call the person approved: resume as if the model had just asked for it.
   let messages: { role: string; content: string }[] = opts.req.messages.slice();
+  // The person's own `$(cmd)` and pasted scripts run before the model reads the
+  // turn (not when resuming an approved call: that turn already ran them).
+  if (mosh && !(opts.approvals ?? []).length) messages = await runUserTurn(opts.req.messages, { ...mosh, emit: opts.emit });
   let resume: cp.ToolLoopOptions["resume"];
   const approved = (opts.approvals ?? []).map((t) => readApproval(opts.userId, t)).find(Boolean);
   if (approved) {
@@ -635,7 +650,7 @@ async function pluginTurn(
 
   const r = await cp.runToolLoop({
     messages,
-    plugins: ctx ? [...plugins, contextPlugin] : plugins,
+    plugins: [...plugins, ...(ctx ? [contextPlugin] : []), ...(mosh ? [MOSH_PLUGIN] : [])],
     complete,
     ...(callTool ? { callTool } : {}),
     protocol: "prompt",
@@ -651,7 +666,7 @@ async function pluginTurn(
       } else if (e.type === "tool_result") {
         opts.emit({ type: "tool_result", id: e.id, plugin: e.plugin, tool: e.tool, ok: !e.isError, text: (e.text || "").slice(0, UI_TEXT) });
         // The built-in context tools are not a server that can fail or be switched off.
-        if (e.plugin !== CONTEXT_SLUG || !ctx) outcomes.push(noteOutcome(store, opts.userId, e.plugin, !e.isError, opts.emit));
+        if ((e.plugin !== CONTEXT_SLUG || !ctx) && (e.plugin !== MOSH_SLUG || !mosh)) outcomes.push(noteOutcome(store, opts.userId, e.plugin, !e.isError, opts.emit));
       } else if (e.type === "approval_needed") {
         const c = e.call;
         const url = plugins.find((p) => p.slug === c.plugin)?.url ?? "";

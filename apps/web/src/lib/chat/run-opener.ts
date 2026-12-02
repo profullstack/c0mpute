@@ -8,6 +8,7 @@ import { pluginChatResponse } from "./plugin-http";
 import { pinRoutedModel, routeRequest, routedChat } from "./routed";
 import { CONTINUE_PROMPT, type RunOpener } from "./runs";
 import { groundQuestion, groundedMessages, lastUserText, needsWeb, questionUrls, type Grounding } from "./web-grounding";
+import { moshStream, type MoshDeps } from "../mosh/chat";
 
 /** The messages for a continued answer: history, the partial answer, then "continue". */
 export function continuationMessages(messages: ChatMessage[], partial: string): ChatMessage[] {
@@ -26,7 +27,19 @@ export type OpenerDeps = {
   router?: () => Router | null;
   /** Web grounding (tests swap it). */
   ground?: (question: string, opts: { signal: AbortSignal; onStatus: (m: string) => void; namedOnly?: boolean }) => Promise<Grounding | null>;
+  /**
+   * moshscript for this person (lib/mosh): their runners and whether the model
+   * may run code too (it may only when they can pay). Null: off for them.
+   */
+  mosh?: (user: { id: string; coinpay_sub: string | null }) => { deps: MoshDeps; modelRuns: boolean } | null;
 };
+
+/** A plugin turn offers the mosh tools only to someone who can pay for a run. */
+const pluginMosh = (m: { deps: MoshDeps; modelRuns: boolean } | null) => (m?.modelRuns ? m.deps : null);
+
+/** moshscript is on for a run unless the request says `mosh: false`; never on a continued (recovered) answer. */
+const moshFor = (opts: OpenerDeps, req: { userId: string; coinpaySub: string | null; body: Record<string, unknown> }, cont: unknown) =>
+  !cont && req.body.mosh !== false && opts.mosh ? opts.mosh({ id: req.userId, coinpay_sub: req.coinpaySub }) : null;
 
 export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream, opts: OpenerDeps = {}): RunOpener {
   const ground = opts.ground ?? ((q, o) => groundQuestion(q, o));
@@ -48,7 +61,7 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
         const g = await ground(asked, { signal, onStatus: () => {}, namedOnly: true }).catch(() => null);
         if (g) pinned = { ...pinned, messages: groundedMessages(pinned.messages, g) };
       }
-      const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal });
+      const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal, mosh: pluginMosh(moshFor(opts, req, cont)) });
       return res.body;
     }
     const messages = cont ? continuationMessages(parsed.messages, cont.partial) : parsed.messages;
@@ -61,9 +74,26 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
     // The web chat asks for grounding (`web: true`); API clients keep the plain path.
     const question = lastUserText(parsed.messages);
     // A prompt command (/analyze, /runway...) works from the person's data and plugins, not a web search.
-    if (!web || parsed.command || !needsWeb(question)) return open(messages);
+    const plain = !web || parsed.command || !needsWeb(question);
+    const first = (msgs: ChatMessage[]) => (plain ? open(msgs) : Promise.resolve(groundedAnswer(msgs)));
 
-    // Stream at once: where the search is, then the sources, then the answer.
+    // moshscript: the person's $(cmd) and scripts run first; a ```mosh block the
+    // model writes runs and the answer goes on (later steps skip grounding).
+    const mosh = moshFor(opts, req, cont);
+    if (mosh) {
+      return moshStream({
+        messages,
+        open: (msgs, step) => (step === 0 ? first(msgs) : open(msgs)),
+        deps: mosh.deps,
+        modelRuns: mosh.modelRuns,
+        events: req.body.plugin_events === true,
+        signal,
+      });
+    }
+    return first(messages);
+
+    /** Stream at once: where the search is, then the sources, then the answer. */
+    function groundedAnswer(messages: ChatMessage[]): ReadableStream<Uint8Array> {
     let inner: ReadableStreamDefaultReader<Uint8Array> | null = null;
     return new ReadableStream<Uint8Array>({
       async start(ctrl) {
@@ -100,6 +130,7 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
         void inner?.cancel().catch(() => {});
       },
     });
+    }
   };
 }
 

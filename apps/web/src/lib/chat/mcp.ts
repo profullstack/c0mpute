@@ -11,6 +11,7 @@ import { CONVO_ID, type ConvoStore } from "./convo-store";
 import type { PushStore } from "./push";
 import { describeSteps, PLUGIN_TOOL_NAMES, PLUGIN_TOOLS, pluginTool, type PluginMcpDeps } from "./plugin-mcp";
 import type { PluginEvent } from "./plugin-shared";
+import { moshChatText, type MoshDeps } from "../mosh/chat";
 import { GALLERY_TOOL_NAMES, GALLERY_TOOLS, galleryTool } from "../gallery/mcp";
 import type { GalleryService } from "../gallery/service";
 import { REFERRAL_TOOL_NAMES, REFERRAL_TOOLS, referralTool } from "../referrals-mcp";
@@ -61,6 +62,11 @@ export const TOOLS = [
         max_tokens: { type: "number" },
         temperature: { type: "number" },
         plugins: { type: "boolean", description: "Use this account's chat plugins (default true when any is on; see chat_plugins_list)." },
+        mosh: {
+          type: "boolean",
+          description:
+            "moshscript (moshscript.com), default true: each `$(cmd)` in the prompt runs on the c0mpute network first and its output takes its place, a ```mosh block or a `#!/usr/bin/env moshscript` prompt runs as a script, and the model may run ```mosh blocks itself and continue from their output. Runs are billed to this account ($0.001 + $0.0001/s each). false: plain chat.",
+        },
         conversation: {
           type: "string",
           description:
@@ -116,8 +122,10 @@ export type McpCtx = {
   /** Chat plugins: the store plus the add/run functions (plugins.ts), when wired. */
   plugins?: PluginMcpDeps & {
     hasEnabled: (userId: string) => Promise<boolean>;
-    run: (o: { userId: string; upstream: Upstream; req: ChatRequest; emit: (e: PluginEvent) => void; signal?: AbortSignal }) => Promise<{ text: string }>;
+    run: (o: { userId: string; upstream: Upstream; req: ChatRequest; emit: (e: PluginEvent) => void; signal?: AbortSignal; mosh?: MoshDeps | null }) => Promise<{ text: string }>;
   };
+  /** moshscript for this person (lib/mosh), when wired: runners and whether the model may run code. */
+  mosh?: { deps: MoshDeps; modelRuns: boolean } | null;
   /** The HTTP request's signal: the client hanging up stops the call. */
   signal?: AbortSignal;
   /** The account's synced conversations (convo-store.ts), when wired. */
@@ -357,9 +365,23 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
           const stats = new StatsTracker(Date.now());
           if (ctx.plugins && args.plugins !== false && (await ctx.plugins.hasEnabled(ctx.user.id))) {
             const events: PluginEvent[] = [];
-            const r = await ctx.plugins.run({ userId: ctx.user.id, upstream: ctx.upstream, req, emit: (e) => events.push(e), signal });
+            const mosh = ctx.mosh?.modelRuns && args.mosh !== false ? ctx.mosh.deps : null;
+            const r = await ctx.plugins.run({ userId: ctx.user.id, upstream: ctx.upstream, req, emit: (e) => events.push(e), signal, mosh });
             answer = r.text;
             shown = r.text + describeSteps(events);
+          } else if (ctx.mosh && args.mosh !== false) {
+            const events: PluginEvent[] = [];
+            const r = await moshChatText({
+              messages: req.messages,
+              deps: ctx.mosh.deps,
+              modelRuns: ctx.mosh.modelRuns,
+              signal,
+              emit: (e) => events.push(e),
+              complete: (msgs) => chatText(ctx.upstream, { ...req, messages: msgs }, signal),
+            });
+            answer = r.text;
+            shown = r.text + describeSteps(events);
+            stats.model = r.model;
           } else {
             const r = await chatText(ctx.upstream, req, signal);
             answer = r.text;

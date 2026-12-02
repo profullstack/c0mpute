@@ -1,5 +1,5 @@
 import { withLiveStats } from "@/lib/chat/live-stats";
-import { forwardChat, infernetRouteHeaders, parseChatRequest } from "@/lib/chat/completions";
+import { chatText, forwardChat, infernetRouteHeaders, parseChatRequest } from "@/lib/chat/completions";
 import { hasEnabledPlugins } from "@/lib/chat/plugins";
 import { pluginChatResponse } from "@/lib/chat/plugin-http";
 import { runManager } from "@/lib/chat/run-manager";
@@ -14,6 +14,8 @@ import { expertChatResponse } from "@/lib/experts/server";
 import { billingSubject } from "@/lib/chat/billed-subject";
 import { parseServerTools, serverToolsChatResponse } from "@/lib/tools/http";
 import { callerFor } from "@/lib/tools/server";
+import { moshChatText, moshEnabled, moshStream } from "@/lib/mosh/chat";
+import { chatMosh } from "@/lib/mosh/server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -88,6 +90,8 @@ async function handle(req: Request): Promise<Response> {
   // An app-held (OAuth) key gets plain inference: never the person's chat
   // plugins (their connected tools) nor a stored, resumable run.
   const appKey = user.token_kind === "oauth";
+  // moshscript (lib/mosh): never for an app-held key (exec refuses those too).
+  const mosh = !appKey && moshEnabled(env) && raw?.mosh !== false ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }) : null;
 
   // An Expert (model "expert:<slug>"): the signed manifest applied to this
   // turn, behind the Experts trial / subscription gate (lib/experts).
@@ -131,7 +135,52 @@ async function handle(req: Request): Promise<Response> {
 
   if (withPlugins) {
     const pinned = routerEnabled(env) ? await pinRoutedModel(modelRouter(), parsed, raw) : parsed;
-    return pluginChatResponse({ userId: user.id, upstream: infernetFor(billingSubject(user)), req: pinned, approvals, events: raw?.plugin_events === true, signal: req.signal });
+    return pluginChatResponse({ userId: user.id, upstream: infernetFor(billingSubject(user)), req: pinned, approvals, events: raw?.plugin_events === true, signal: req.signal, mosh: mosh?.modelRuns ? mosh.deps : null });
+  }
+
+  // moshscript on the plain API: opt in with `mosh: true` (c0mpute's own chat
+  // clients use resumable runs, where it is on by default). The person's own
+  // $(cmd) and scripts run first; a ```mosh block the model writes runs and the
+  // answer goes on.
+  if (mosh && raw?.mosh === true) {
+    const upstream = infernetFor(billingSubject(user));
+    if (parsed.stream) {
+      const body = moshStream({
+        messages: parsed.messages,
+        deps: mosh.deps,
+        modelRuns: mosh.modelRuns,
+        events: raw?.plugin_events === true,
+        signal: req.signal,
+        open: async (msgs) => {
+          const up = await forwardChat(upstream, { ...parsed, messages: msgs, stream: true }, req.signal);
+          if (!up.ok || !(up.headers.get("content-type") ?? "").includes("event-stream")) {
+            await up.body?.cancel().catch(() => {});
+            throw new Error(`the c0mpute network is restarting or busy (upstream HTTP ${up.status}); try again in a minute`);
+          }
+          return up.body;
+        },
+      });
+      return new Response(body, { headers: { ...SSE_HEADERS, "x-c0mpute-mosh": mosh.modelRuns ? "on" : "user-only" } });
+    }
+    try {
+      const r = await moshChatText({
+        messages: parsed.messages,
+        deps: mosh.deps,
+        modelRuns: mosh.modelRuns,
+        signal: req.signal,
+        complete: (msgs) => chatText(upstream, { ...parsed, messages: msgs, stream: false }, req.signal),
+      });
+      return json({
+        id: `chatcmpl-mosh-${Date.now().toString(36)}`,
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model: r.model,
+        choices: [{ index: 0, message: { role: "assistant", content: r.text }, finish_reason: "stop" }],
+        ...(raw?.plugin_events === true ? { plugin_events: r.events } : {}),
+      });
+    } catch (e) {
+      return err(502, e instanceof Error ? e.message : String(e));
+    }
   }
 
   // Model router (DIP 0035): `model` "auto", "auto:<effort>" or absent picks

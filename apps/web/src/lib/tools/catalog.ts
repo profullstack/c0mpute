@@ -10,7 +10,7 @@
 
 import { oauthEnabled, PROVIDERS, type ProviderId } from "./providers";
 
-export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha";
+export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh";
 export type JsonSchema = Record<string, unknown>;
 
 export type ToolSpec = {
@@ -107,6 +107,38 @@ export const TOOLS: ToolSpec[] = [
   instant("r4ck", "search", "Search server offers for sale on r4ck.dev (VPS, cloud, bare metal, GPU) by a sentence like `2 vcpu 4gb under $10 in germany`; cheapest first.", obj({ q: str("What you need, in words."), kind: str("vps, gpu, dedicated, bare-metal, shared, managed, storage."), max_price: { type: "number", description: "Monthly USD ceiling." }, limit: int("How many (default 10).", 1, 50) }, ["q"]), INSTANT_COST_USD.lookup, ["hosting"]),
   instant("readm3", "read_url", "Read a public document (web page, PDF, Word, slides) as plain text via readm3.com.", obj({ url: str("Public http(s) URL."), max_chars: int("Cut the text at this many characters (default 20000).", 500, 100000) }, ["url"]), INSTANT_COST_USD.read, ["web"]),
   instant("web", "fetch", "Fetch a public web page and return its title and readable text (served by readm3.com).", obj({ url: str("Public http(s) URL."), max_chars: int("Cut the text at this many characters (default 12000).", 500, 100000) }, ["url"]), INSTANT_COST_USD.read, ["web"]),
+  // ── moshscript on the c0mpute network: billed per run by the exec service (kind exec.run), so the tool itself is $0 ──
+  {
+    name: "mosh.run",
+    provider: "mosh",
+    description:
+      "Run a shell command on the c0mpute network in a fresh locked-down container (no internet, 1 CPU, 512 MB) and get its stdout, stderr and exit code (what moshscript's $(cmd) does). Images: alpine (default), python, node, debian. Billed per run from your c0mpute balance: $0.001 plus $0.0001 a second, capped by max_usd.",
+    parameters: obj({
+      cmd: str("The shell command (sh -c)."),
+      image: str("Container image (default alpine).", { enum: ["alpine", "python", "node", "debian"] }),
+      stdin: str("Text piped to the command."),
+      timeout_secs: int("Wall-clock limit (default 60).", 1, 600),
+      max_usd: { type: "number", description: "Spend cap for this run (default 0.01, at most 5)." },
+    }, ["cmd"]),
+    needs_connection: false,
+    price_usd: 0,
+    tags: ["compute", "exec"],
+    mutating: false,
+  },
+  {
+    name: "mosh.script",
+    provider: "mosh",
+    description:
+      "Run a moshscript (moshscript.com): JavaScript where $(cmd) runs a shell command on the c0mpute network and returns its stdout, net.exec(cmd, { image }) does the same as a promise, await ai(prompt) asks the network's models and say()/console.log() print. The JavaScript runs in a sandbox; each command it runs is billed like mosh.run. Returns what it printed and every call it made.",
+    parameters: obj({
+      script: str("The moshscript source."),
+      argv: { type: "array", items: { type: "string" }, description: "The script's argv." },
+    }, ["script"]),
+    needs_connection: false,
+    price_usd: 0,
+    tags: ["compute", "exec"],
+    mutating: false,
+  },
   instant("captcha", "solve", "Read an image captcha (text, with an optional charset) or answer a math captcha question on the c0mpute network. Token captchas (reCAPTCHA, hCaptcha, Turnstile) are not solved.", obj({ image_url: str("Public URL of the captcha image."), image_base64: str("Or: the image as base64."), question: str("Or: a math question such as `What is 3 + 4?`."), charset: str("digits, letters, alnum (optional).") }), INSTANT_COST_USD.captcha, ["captcha"]),
 ];
 

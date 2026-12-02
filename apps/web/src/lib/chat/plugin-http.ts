@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import type { ChatRequest, Upstream } from "./completions";
 import { runPluginChat } from "./plugins";
+import type { MoshDeps } from "../mosh/chat";
 import { PLUGIN_EVENT_OBJECT, type PluginEvent } from "./plugin-shared";
 import { PluginError } from "./plugin-store";
 import { json } from "./server";
@@ -10,7 +11,18 @@ import { json } from "./server";
 /** A brake (step cap 429, capacity 503) keeps its status; anything else is an upstream failure. */
 const statusOf = (e: unknown) => (e instanceof PluginError && (e.status === 429 || e.status === 503) ? e.status : 502);
 
-export function pluginChatResponse(opts: { userId: string; upstream: Upstream; req: ChatRequest; approvals: unknown[]; events?: boolean; signal?: AbortSignal; /** Tests only. */ run?: typeof runPluginChat }) {
+export function pluginChatResponse(opts: {
+  userId: string;
+  upstream: Upstream;
+  req: ChatRequest;
+  approvals: unknown[];
+  events?: boolean;
+  signal?: AbortSignal;
+  /** moshscript runners for this person (lib/mosh); null: off. */
+  mosh?: MoshDeps | null;
+  /** Tests only. */
+  run?: typeof runPluginChat;
+}) {
   const run = opts.run ?? runPluginChat;
   const id = `chatcmpl-${randomBytes(12).toString("hex")}`;
   const created = Math.floor(Date.now() / 1000);
