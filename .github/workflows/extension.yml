@@ -1,0 +1,47 @@
+# The c0mpute browser extension (apps/extension): test on every change, and on
+# an `extension-vX.Y.Z` tag pack c0mpute-extension.zip onto a GitHub release.
+# The TronBrowser store (tronbrowser.dev/store, apps/extensions/house.json there)
+# syncs house extensions from that release asset every 30 minutes, and c0mpute's
+# own mirror (scripts/mirror-browser-plugins.ts) copies it onto c0mpute hosting.
+name: extension
+
+on:
+  pull_request:
+    paths:
+      - "apps/extension/**"
+      - ".github/workflows/extension.yml"
+  push:
+    branches: [master]
+    paths:
+      - "apps/extension/**"
+      - ".github/workflows/extension.yml"
+    tags: ["extension-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: test
+        working-directory: apps/extension
+        run: bun test
+      - name: manifest version matches the tag
+        if: startsWith(github.ref, 'refs/tags/extension-v')
+        working-directory: apps/extension
+        run: |
+          v=$(jq -r .version manifest.json)
+          [ "extension-v$v" = "${GITHUB_REF_NAME}" ] || { echo "manifest.json is $v, tag is ${GITHUB_REF_NAME}"; exit 1; }
+      - name: pack
+        working-directory: apps/extension
+        run: bash scripts/pack.sh
+      - name: release
+        if: startsWith(github.ref, 'refs/tags/extension-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "c0mpute browser extension ${GITHUB_REF_NAME#extension-v}" --notes "The c0mpute extension for TronBrowser and Chromium browsers: user and operator modes, sign in with c0mpute (OAuth 2.1) or a CLI code. Install from https://tronbrowser.dev/store/ or load this zip unpacked." --latest=false
+          gh release upload "$GITHUB_REF_NAME" apps/extension/dist/c0mpute-extension.zip --clobber
