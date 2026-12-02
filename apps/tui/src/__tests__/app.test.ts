@@ -223,11 +223,10 @@ describe("controller", () => {
     for (let i = 0; i < 100 && !body; i++) await new Promise((r) => setTimeout(r, 20));
     const sent = JSON.parse(body).messages.at(-1).content as string;
     // ls -Srt: smallest first; multi-line output goes out fenced.
-    // ls -Srt: smallest first, fenced (several lines). Order, not byte-exactness: runners differ.
+    // The listing, fenced (several lines). Not its order: with GNU ls the last sort flag wins,
+    // so -Srt sorts by mtime, and two files written in one tick tie (it flipped on CI).
     const fenced = /^\n```\n([\s\S]*?)\n```\n/.exec(sent)?.[1]?.split("\n") ?? [];
-    expect(fenced).toContain("tiny.txt");
-    expect(fenced).toContain("huge.bin");
-    expect(fenced.indexOf("tiny.txt")).toBeLessThan(fenced.indexOf("huge.bin"));
+    expect([...fenced].sort()).toEqual(["huge.bin", "tiny.txt"]);
     expect(sent).toContain("⚡ \\$(ls -Srt) → this machine (");
     // Nothing left that the server would run again on the network.
     expect(findSubstitutions(sent)).toEqual([]);
