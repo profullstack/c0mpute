@@ -20,5 +20,5 @@
   <Config Name="Nickname" Target="C0MPUTE_NAME" Default="" Mode="" Description="Public nickname on c0mpute.com/nodes (optional)." Type="Variable" Display="always" Required="false" Mask="false"></Config>
   <Config Name="Payout coin" Target="C0MPUTE_PAYOUT_COIN" Default="USDC" Mode="" Description="Coin for payouts (optional, can be set later on the status page)." Type="Variable" Display="always" Required="false" Mask="false">USDC</Config>
   <Config Name="Payout address" Target="C0MPUTE_PAYOUT_ADDRESS" Default="" Mode="" Description="Wallet address for earnings (optional, can be set later)." Type="Variable" Display="always" Required="false" Mask="false"></Config>
-  <Config Name="Referral" Target="C0MPUTE_REF" Default="unraid" Mode="" Description="Handle credited for bringing this node in." Type="Variable" Display="advanced" Required="false" Mask="false">unraid</Config>
+  <Config Name="Referral" Target="C0MPUTE_REF" Default="store-unraid" Mode="" Description="Install source shown on c0mpute.com/nodes (counts nodes per app store, no payout)." Type="Variable" Display="advanced" Required="false" Mask="false">store-unraid</Config>
 </Container>

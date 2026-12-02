@@ -15,4 +15,4 @@ services:
     ports:
       - "46337:46337"
     environment:
-      C0MPUTE_REF: umbrel
+      C0MPUTE_REF: store-umbrel
