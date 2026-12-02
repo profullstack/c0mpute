@@ -8,6 +8,14 @@ set -euo pipefail
 export POSTGRES_PASSWORD
 
 if [ "$(id -u)" = 0 ]; then
+  # An initdb cut off part way (container killed on first start) leaves PG_VERSION but no
+  # global/pg_control: Postgres then refuses to start forever. Such a directory holds no usable
+  # data, so move it aside (never delete) and initialize again.
+  if [ -f "$PGDATA/PG_VERSION" ] && [ ! -f "$PGDATA/global/pg_control" ]; then
+    aside="$PGDATA.incomplete-$(date -u +%Y%m%dT%H%M%SZ)"
+    echo "PGDATA has no global/pg_control (interrupted initdb); moving it to $aside" >&2
+    mv "$PGDATA" "$aside"
+  fi
   mkdir -p "$PGDATA"
   # The state volume can arrive owned by another uid with mode 0770 (and a restored snapshot keeps
   # whatever owner it was taken with); Postgres runs as the postgres user and must reach PGDATA.
