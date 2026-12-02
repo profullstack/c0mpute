@@ -286,7 +286,7 @@ function runPass(QJS: QuickJSWASMModule, code: string, o: { cache: Cached[]; see
     pre.value.dispose();
     setGlobal(ctx, "argv", o.argv);
     setGlobal(ctx, "env", {});
-    const body = `(async () => {\n${code}\n})().then(() => { __state.done = true; }, (e) => { __state.done = true; __state.error = String((e && (e.stack || e.message)) || e); });`;
+    const body = `(async () => {\n${code}\n})().then(() => { __state.done = true; }, (e) => { __state.done = true; __state.error = e && typeof e === "object" && "message" in e ? (e.name && e.name !== "Error" ? e.name + ": " : "") + e.message + (e.stack ? "\n" + e.stack : "") : String(e); });`;
     const r = ctx.evalCode(body, "script.mosh");
     let error: string | null = null;
     if (r.error) {
