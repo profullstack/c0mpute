@@ -63,6 +63,7 @@ mod rent_agent;
 mod rent_cli;
 mod temporal;
 mod text;
+mod tools_cli;
 mod train;
 mod webhook;
 
@@ -661,6 +662,24 @@ enum Cmd {
     Experts {
         #[command(subcommand)]
         cmd: Option<experts_cli::ExpertsCmd>,
+    },
+
+    /// Linked accounts for c0mpute tools (c0mpute.com/tools): GitHub, Slack,
+    /// Notion, any HTTPS API (token) and Google (OAuth, when enabled).
+    /// `c0mpute connections [list]`, `add <provider> [--token ..]`, `remove <id>`.
+    /// Credentials are sealed on the server and never shown again.
+    #[command(alias = "connection")]
+    Connections {
+        #[command(subcommand)]
+        cmd: Option<tools_cli::ConnectionsCmd>,
+    },
+
+    /// c0mpute tools: tools the server runs with your linked accounts, plus
+    /// keyless instant tools. `c0mpute tools [list]`, `run <tool> '<json>'`,
+    /// `usage`, `mcp`. Billed per successful call after the daily free calls.
+    Tools {
+        #[command(subcommand)]
+        cmd: Option<tools_cli::ToolsCmd>,
     },
 
     /// Ask a c0mpute Expert: `c0mpute ask security-analyst "question"`
@@ -2384,6 +2403,8 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Gallery { cmd } => gallery_cli::run(cmd).await,
         Cmd::Experts { cmd } => experts_cli::run(cmd).await,
         Cmd::Ask(a) => experts_cli::ask(a).await,
+        Cmd::Connections { cmd } => tools_cli::connections(cmd).await,
+        Cmd::Tools { cmd } => tools_cli::tools(cmd).await,
         Cmd::Autoscale(args) => autoscale::run(args).await,
         Cmd::Tui { args } => run_tui(&args),
         Cmd::Update { check, feed } => run_update(check, feed).await,

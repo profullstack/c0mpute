@@ -12,6 +12,8 @@ import { recordUsage } from "@/lib/leaderboard/server";
 import { expertSlugOf } from "@/lib/experts/chat";
 import { expertChatResponse } from "@/lib/experts/server";
 import { billingSubject } from "@/lib/chat/billed-subject";
+import { parseServerTools, serverToolsChatResponse } from "@/lib/tools/http";
+import { callerFor } from "@/lib/tools/server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -24,6 +26,11 @@ const err = (status: number, message: string, headers: Record<string, string> = 
  *   Authorization: Bearer c0k_...   (or the c0mpute.com session cookie)
  *   POST { model?, messages, stream?, temperature?, max_tokens?, tools?, tool_choice?, parallel_tool_calls?,
  *          response_format?, stream_options?, plugins?: false, approvals?: string[], plugin_events?: true }
+ *
+ * `c0mpute_tools`: ["github.*", "nichedb.search"] (or true): the server runs
+ * the tool loop with the person's linked accounts and the instant tools
+ * (lib/tools/http.ts); `c0mpute_tool_options: { max_steps, connections }`.
+ * The reply adds `x_c0mpute_tools` { steps, stopped, cost_usd, trace }.
  *
  * `tools`: OpenAI function calling. Replies carry message.tool_calls and
  * finish_reason "tool_calls" (streamed as delta.tool_calls); role "tool"
@@ -85,6 +92,14 @@ async function handle(req: Request): Promise<Response> {
   // An Expert (model "expert:<slug>"): the signed manifest applied to this
   // turn, behind the Experts trial / subscription gate (lib/experts).
   const expert = expertSlugOf(raw?.model);
+  // c0mpute tools (lib/tools): `c0mpute_tools` makes the server run the tool
+  // loop itself with the person's linked accounts and the instant tools.
+  const serverTools = parseServerTools(raw);
+  if (typeof serverTools === "string") return err(400, serverTools);
+  if (serverTools && expert) return err(400, "experts do not take c0mpute_tools; use a model id or auto");
+  if (serverTools) {
+    return serverToolsChatResponse({ caller: callerFor(user), opts: serverTools, req: parsed, rawModel: raw?.model, upstream: infernetFor(billingSubject(user)), signal: req.signal });
+  }
   if (expert) {
     if (parsed.tooling) return err(400, "experts do not take client tools; drop `tools` or use a model id");
     return expertChatResponse({ user, slug: expert, req: parsed, signal: req.signal });

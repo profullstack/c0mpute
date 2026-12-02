@@ -345,6 +345,13 @@ c0mpute node link   # the node signs a challenge with its identity key`}</pre>
       <AlertsCard />
 
       <ExpertsCard />
+      <section className={card}>
+        <h2 className="font-bold">Linked accounts (c0mpute tools)</h2>
+        <p>
+          Link GitHub, Slack, Notion or any HTTPS API so agents can use them through c0mpute tools, without ever seeing the credential.{" "}
+          <a href="/account/connections">manage linked accounts</a> · <a href="/tools">tool catalog</a>
+        </p>
+      </section>
 
       {/* keys */}
       <section className={card}>
