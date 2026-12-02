@@ -15,6 +15,7 @@ import {
   bridgeWsUrl,
   DEFAULT_BROWSE_GATEWAY,
   keyAction,
+  SELECTION_EXPRESSION,
   type KeyLike,
   modifiers,
   parseBrowseLink,
@@ -413,6 +414,50 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
     });
   }, []);
 
+  // The remote page's selected text, re-read after every pointer release and key
+  // release. The local copy/cut event has to set the clipboard synchronously, so
+  // it uses this cache; a fresh read follows and overwrites it when it differs.
+  const remoteSelection = useRef("");
+  const readSelection = useCallback(async (): Promise<string> => {
+    const r = (await send("Runtime.evaluate", { expression: SELECTION_EXPRESSION, returnByValue: true }).catch(() => ({}))) as {
+      result?: { value?: unknown };
+    };
+    const v = typeof r.result?.value === "string" ? r.result.value : "";
+    remoteSelection.current = v;
+    return v;
+  }, [send]);
+  const selectionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshSelection = useCallback(() => {
+    if (selectionTimer.current) clearTimeout(selectionTimer.current);
+    selectionTimer.current = setTimeout(() => void readSelection(), 120);
+  }, [readSelection]);
+  const flash = useCallback((what: string) => {
+    setCopied(what);
+    setTimeout(() => setCopied(""), 2500);
+  }, []);
+  /** Copy (or cut) the remote selection to this device's clipboard, from a fresh read. */
+  const copyRemote = useCallback(
+    async (label: "copied" | "cut") => {
+      const v = await readSelection();
+      if (!v) return false;
+      try {
+        await navigator.clipboard.writeText(v);
+        flash("selection");
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [readSelection, flash],
+  );
+  /** Paste this device's clipboard into the remote page. */
+  const pasteLocal = useCallback(
+    (text: string) => {
+      if (text) send("Input.insertText", { text });
+    },
+    [send],
+  );
+
   const attach = useCallback(
     async (targetId: string) => {
       if (sessionId.current) {
@@ -595,9 +640,16 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
       const a = keyAction(e, down, mac.current);
       if (a === "input" || a === "paste") return false;
       for (const p of a.send) send("Input.dispatchKeyEvent", p);
+      if (!down) refreshSelection();
+      if (a.clip) {
+        // Not prevented: the browser's own copy/cut event fires next and puts the
+        // cached selection on the clipboard; a fresh read then makes sure of it.
+        void copyRemote(a.clip === "cut" ? "cut" : "copied");
+        return false;
+      }
       return true;
     },
-    [control, send],
+    [control, send, refreshSelection, copyRemote],
   );
   const onKey = (e: React.KeyboardEvent, down: boolean) => {
     if (sendKey(e.nativeEvent, down)) e.preventDefault();
@@ -625,6 +677,38 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [control, live, sendKey]);
+
+  // Copy, cut and paste between this device and the remote page. Only while the
+  // remote page has the keyboard (the hidden input, the frame or nothing focused):
+  // the address bar keeps its own clipboard.
+  useEffect(() => {
+    if (!control || !live) return;
+    const driving = () => {
+      const a = document.activeElement;
+      return !a || a === document.body || a === keys.current || a === img.current?.parentElement;
+    };
+    const onCopy = (e: ClipboardEvent) => {
+      if (!driving() || !remoteSelection.current) return;
+      e.clipboardData?.setData("text/plain", remoteSelection.current);
+      e.preventDefault();
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      if (!driving() || e.target === keys.current) return; // the hidden input handles its own
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      if (text) {
+        e.preventDefault();
+        pasteLocal(text);
+      }
+    };
+    document.addEventListener("copy", onCopy);
+    document.addEventListener("cut", onCopy);
+    document.addEventListener("paste", onPaste);
+    return () => {
+      document.removeEventListener("copy", onCopy);
+      document.removeEventListener("cut", onCopy);
+      document.removeEventListener("paste", onPaste);
+    };
+  }, [control, live, pasteLocal]);
 
   const navigate = async (to: string) => {
     const url = urlFromBar(to);
@@ -716,6 +800,37 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
             ⌨
           </button>
         )}
+        {control && (
+          <button
+            type="button"
+            className="bw-nav"
+            aria-label="copy the remote selection to this device"
+            title="copy the selection (Ctrl/Cmd+C)"
+            onClick={async () => {
+              await copyRemote("copied");
+            }}
+          >
+            ⧉
+          </button>
+        )}
+        {control && (
+          <button
+            type="button"
+            className="bw-nav"
+            aria-label="paste from this device into the remote page"
+            title="paste (Ctrl/Cmd+V)"
+            onClick={async () => {
+              try {
+                pasteLocal(await navigator.clipboard.readText());
+              } catch {
+                // Clipboard read refused (no permission): Ctrl/Cmd+V into the focused keys input still works.
+                keys.current?.focus();
+              }
+            }}
+          >
+            📋
+          </button>
+        )}
         {viewLink && (
           <button type="button" className="bw-nav" aria-label="share a watch-only link" title="share a watch-only link" onClick={() => share(viewLink, "watch-only link")}>
             ⇪
@@ -755,6 +870,7 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           }}
           onPointerUp={(e) => {
             mouse("mouseReleased", e);
+            if (control) refreshSelection();
             // iOS opens the keyboard only for a focus inside the gesture's end.
             focusKeys();
           }}
