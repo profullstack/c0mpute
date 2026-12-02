@@ -82,7 +82,8 @@ describe("commands", () => {
   test("/connect hosting [node]", () => {
     expect(parseConnectCommand("/connect hosting")).toEqual({ target: "hosting", node: null });
     expect(parseConnectCommand("/connect hosting seed2")).toEqual({ target: "hosting", node: "seed2" });
-    expect(parseConnectCommand("/connect seed2")).toEqual({ target: "hosting", node: "seed2" });
+    // A bare /connect <node> is the server-side shell connect (lib/mosh/chat.ts), not hosting.
+    expect(parseConnectCommand("/connect seed2")).toBeNull();
     expect(parseConnectCommand("/connect hosting ../x")?.error).toBeTruthy();
   });
 });

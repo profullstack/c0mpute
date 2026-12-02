@@ -8,7 +8,7 @@ import { pluginChatResponse } from "./plugin-http";
 import { pinRoutedModel, routeRequest, routedChat } from "./routed";
 import { CONTINUE_PROMPT, type RunOpener } from "./runs";
 import { groundQuestion, groundedMessages, lastUserText, needsWeb, questionUrls, type Grounding } from "./web-grounding";
-import { commandOnlyTurn, moshStream, type MoshDeps } from "../mosh/chat";
+import { commandOnlyTurn, connectReply, moshStream, textAnswerStream, type MoshDeps } from "../mosh/chat";
 
 /** The messages for a continued answer: history, the partial answer, then "continue". */
 export function continuationMessages(messages: ChatMessage[], partial: string): ChatMessage[] {
@@ -58,6 +58,12 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
     if (!cont && opts.network) {
       const s = await opts.network({ body: req.body, req: { ...parsed, stream: true }, upstream, user: { id: req.userId, coinpay_sub: req.coinpaySub }, signal, withPlugins: req.withPlugins }).catch(() => null);
       if (s) return s;
+    }
+    // /connect <node> and /disconnect (lib/mosh/chat.ts) answer at once, no model, on every path.
+    if (!cont) {
+      const m = moshFor(opts, req, cont);
+      const direct = m ? await connectReply(parsed.messages, m.deps) : null;
+      if (direct !== null) return textAnswerStream(direct);
     }
     // A message that is only $(cmd) / mosh blocks runs straight on the exec
     // container and its output is the answer (lib/mosh onlyRuns): the plugin

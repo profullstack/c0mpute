@@ -42,7 +42,16 @@ export function moshEnabled(env: Env): boolean {
   return !/^(off|0|false|no)$/i.test(env("C0MPUTE_CHAT_MOSH").trim());
 }
 
-export type MoshDeps = { exec: HostExec; ai: HostAi; argv?: string[] };
+/** A remote shell on one of the person's own fleet nodes (`/connect <node>`; site admins only). */
+export type ShellTarget = { node: string; peer_id: string; label: string; online: boolean };
+export type ShellDeps = {
+  /** The node a `/connect` target names, or why it cannot be used. */
+  resolve: (target: string) => Promise<ShellTarget | string>;
+  /** One command on that node (throws with the reason when it did not run). */
+  run: (t: ShellTarget, cmd: string) => Promise<ExecOutcome>;
+};
+
+export type MoshDeps = { exec: HostExec; ai: HostAi; argv?: string[]; shell?: ShellDeps };
 
 /** What the model is told when it may run code. */
 export const MOSH_PROMPT = [
@@ -57,11 +66,99 @@ export const MOSH_PROMPT = [
   "To show code without running it, fence it as js, sh or another language, never mosh. If the person's message contains output that starts with ⚡, it came from a `$(cmd)` they typed and already ran.",
 ].join("\n");
 
-/** The house prompt (when the caller sent no system message) plus MOSH_PROMPT. */
-export function withMoshPrompt(messages: ChatMessage[]): ChatMessage[] {
+/** The house prompt (when the caller sent no system message) plus MOSH_PROMPT (and the /connect note). */
+export function withMoshPrompt(messages: ChatMessage[], connected: string | null = connectionOf(messages)): ChatMessage[] {
+  const text = connected
+    ? `${MOSH_PROMPT}\nThe person is connected to their own machine "${connected}" (/connect): the $(cmd) THEY type runs there and its output is in their message. Your mosh blocks still run in the network sandbox, never on "${connected}"; to run something there, tell them the exact $(cmd) to type.`
+    : MOSH_PROMPT;
   const i = messages.findIndex((m) => m.role === "system");
-  if (i < 0) return [{ role: "system", content: `${C0_SYSTEM_PROMPT}\n\n${MOSH_PROMPT}` }, ...messages];
-  return messages.map((m, j) => (j === i ? { ...m, content: `${m.content}\n\n${MOSH_PROMPT}` } : m));
+  if (i < 0) return [{ role: "system", content: `${C0_SYSTEM_PROMPT}\n\n${text}` }, ...messages];
+  return messages.map((m, j) => (j === i ? { ...m, content: `${m.content}\n\n${text}` } : m));
+}
+
+// ── /connect: the person's $(cmd) on one of their own nodes ─────────────────
+
+/** `/connect <node>` (not `/connect hosting …`, the web chat's hosting picker) or `/disconnect`. */
+export function connectCommand(text: string): { kind: "connect"; target: string } | { kind: "disconnect" } | null {
+  const t = String(text ?? "").trim();
+  if (/^\/disconnect$/i.test(t)) return { kind: "disconnect" };
+  const m = /^\/connect\s+(\S+)$/i.exec(t);
+  if (!m || m[1].toLowerCase() === "hosting") return null;
+  return { kind: "connect", target: m[1] };
+}
+
+/** The node the conversation is connected to: the person's last /connect, unless a /disconnect came after it. */
+export function connectionOf(messages: ChatMessage[]): string | null {
+  let at: string | null = null;
+  for (const m of messages) {
+    if (m.role !== "user") continue;
+    const c = connectCommand(m.content);
+    if (c) at = c.kind === "connect" ? c.target : null;
+  }
+  return at;
+}
+
+export type FleetNodeLike = { node: string; peer_id: string | null; label: string | null; verified: boolean; online: boolean };
+
+/** The one node a /connect target names: peer id, node id, label, or a label's leading part (`seed.vienna`). */
+export function matchNode(nodes: FleetNodeLike[], target: string): ShellTarget | string {
+  const t = target.trim().toLowerCase();
+  const label = (n: FleetNodeLike) => (n.label ?? "").toLowerCase();
+  const exact = nodes.filter((n) => n.peer_id?.toLowerCase() === t || n.node.toLowerCase() === t || label(n) === t);
+  const loose = exact.length
+    ? exact
+    : nodes.filter((n) => (label(n) && label(n).startsWith(`${t}.`)) || (t.length >= 6 && !!n.peer_id && (n.peer_id.toLowerCase().endsWith(t) || n.peer_id.toLowerCase().startsWith(t))));
+  const names = nodes.map((n) => n.label || n.node).slice(0, 20).join(", ") || "none linked";
+  if (!loose.length) return `no node "${target}" on your fleet (yours: ${names})`;
+  if (loose.length > 1) return `"${target}" matches ${loose.length} nodes (${loose.map((n) => n.label || n.node).join(", ")}); use its full name or peer id`;
+  const n = loose[0];
+  if (!n.verified || !n.peer_id) return `${n.label || n.node} is not verified to your account: run \`c0mpute node link\` on it first`;
+  return { node: n.node, peer_id: n.peer_id, label: n.label || n.node, online: n.online };
+}
+
+/**
+ * The answer to a `/connect` or `/disconnect` turn (no model involved), or
+ * null when the person's last message is neither. Connecting runs
+ * `whoami; hostname` there, so the person sees at once whether it works.
+ */
+export async function connectReply(messages: ChatMessage[], deps: MoshDeps): Promise<string | null> {
+  const last = messages[messages.length - 1];
+  if (!last || last.role !== "user") return null;
+  const c = connectCommand(last.content);
+  if (!c) return null;
+  if (c.kind === "disconnect") {
+    const was = connectionOf(messages.slice(0, -1));
+    return was ? `Disconnected from ${was}. $(cmd) runs in a fresh sandbox on the c0mpute network again.` : "Not connected to a node. /connect <node> runs your $(cmd) on one of your own nodes.";
+  }
+  if (!deps.shell) return "Only c0mpute admins can /connect to a node.";
+  const t = await deps.shell.resolve(c.target);
+  if (typeof t === "string") return `Could not connect to ${c.target}: ${t}.`;
+  let probe: string;
+  try {
+    const o = await deps.shell.run(t, "echo \"$(whoami)@$(hostname)\"");
+    probe = o.code === 0 ? `shell is up as ${o.stdout.trim()}` : `the probe exited ${o.code}: ${(o.stderr || o.stdout).trim().slice(0, 300)}`;
+  } catch (e) {
+    probe = `the node did not run the probe: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  return [
+    `Connected to ${t.label} (${t.peer_id.slice(-8)}, ${t.online ? "online" : "offline"}): ${probe}.`,
+    "Every $(cmd) you type now runs on that machine, as the shell user its operator set; /disconnect goes back to the network sandbox.",
+    "The node needs c0mpute v0.3.150 or later with `[fleet] shell = true` in its config.toml (and `shell_user` when it runs as root).",
+  ].join("\n");
+}
+
+/** A whole answer as an OpenAI-style SSE stream (a /connect reply). */
+export function textAnswerStream(text: string, model = "c0mpute"): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  const id = `chatcmpl-c0-${Date.now().toString(36)}`;
+  const created = Math.floor(Date.now() / 1000);
+  const chunk = (delta: Record<string, unknown>, finish: string | null) => `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+  return new ReadableStream({
+    start(c) {
+      c.enqueue(enc.encode(chunk({ role: "assistant", content: text }, null) + chunk({}, "stop") + "data: [DONE]\n\n"));
+      c.close();
+    },
+  });
 }
 
 const stripThink = (s: string) => s.replace(/<think>[\s\S]*?<\/think>/g, "").replace(/^[\s\S]*?<\/think>/, "");
@@ -138,6 +235,10 @@ const money = (x: number) => (x === 0 ? "$0" : `$${x < 0.01 ? x.toFixed(4) : x.t
 /** moshscript's own narration line: ⚡ $(cmd) → c0mpute network @host · 0.9s · $0.0011. */
 export function narrate(cmd: string, o: ExecOutcome | null, error: string | null): string {
   if (!o) return `⚡ $(${short(cmd)}) → failed: ${error ?? "nothing ran"}`;
+  if (o.image === "shell") {
+    const secs = o.duration_ms != null ? ` · ${(o.duration_ms / 1000).toFixed(1)}s` : "";
+    return `⚡ $(${short(cmd)}) → ${o.host ?? "your node"}${secs}${o.timed_out ? " · timed out" : o.code === 0 ? "" : ` · exit ${o.code}`}`;
+  }
   const host = o.host ? ` @${o.host.slice(-8)}` : "";
   const secs = o.duration_ms != null ? ` · ${(o.duration_ms / 1000).toFixed(1)}s` : "";
   const code = o.code === 0 ? "" : o.timed_out ? " · timed out" : ` · exit ${o.code}`;
@@ -162,7 +263,8 @@ export function commandText(cmd: string, o: ExecOutcome | null, error: string | 
   if (o && o.code !== 0 && o.stderr.trim()) lines.push(`stderr: ${o.stderr.trimEnd()}`);
   // Say so when it printed nothing: a bare ⚡ line read as "no result" (2026-12-02,
   // `$(ls -Srt)` in the container's empty /work).
-  if (o && !o.stdout.trim() && !(o.code !== 0 && o.stderr.trim())) lines.push(`(no output, exit ${o.code ?? "?"}; commands run in a fresh empty container on the network, not on your machine)`);
+  if (o && !o.stdout.trim() && !(o.code !== 0 && o.stderr.trim()))
+    lines.push(o.image === "shell" ? `(no output, exit ${o.code ?? "?"})` : `(no output, exit ${o.code ?? "?"}; commands run in a fresh empty container on the network, not on your machine: /connect <node> runs them on one of yours)`);
   return cut(lines.join("\n"), max);
 }
 
@@ -201,13 +303,21 @@ let seq = 0;
 const callId = () => `mosh_${Date.now().toString(36)}${(seq++).toString(36)}`;
 
 /** Run one command inside the turn budget, with its tool events. */
-export async function runCommand(t: MoshTurnOpts, cmd: string, opts: ExecOpts = {}): Promise<{ text: string; stdout: string | null; ok: boolean }> {
+export async function runCommand(t: MoshTurnOpts, cmd: string, opts: ExecOpts = {}, on?: ShellTarget | string): Promise<{ text: string; stdout: string | null; ok: boolean }> {
   const id = callId();
   t.emit({ type: "tool_call", id, plugin: MOSH_SLUG, tool: "$", arguments: { cmd, ...(opts.image ? { image: opts.image } : {}) } });
   t.status?.(`running $(${short(cmd)}) on the c0mpute network…`);
   let o: ExecOutcome | null = null;
   let error: string | null = null;
-  if (!t.budget.take(opts.max_usd ?? DEFAULT_EXEC_MAX_USD)) error = `this turn's run budget is used up (${t.budget.maxCalls} runs, $${t.budget.maxUsd})`;
+  if (typeof on === "string") error = on;
+  else if (on) {
+    t.status?.(`running $(${short(cmd)}) on ${on.label}…`);
+    try {
+      o = await t.deps.shell!.run(on, cmd);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+  } else if (!t.budget.take(opts.max_usd ?? DEFAULT_EXEC_MAX_USD)) error = `this turn's run budget is used up (${t.budget.maxCalls} runs, $${t.budget.maxUsd})`;
   else {
     try {
       o = await t.deps.exec(cmd, opts);
@@ -328,7 +438,13 @@ export async function runUserTurn(messages: ChatMessage[], t: MoshTurnOpts): Pro
   }
   if (!isShebangScript(text)) {
     const subs = findSubstitutions(text);
-    const results = await Promise.all(subs.map((s) => runCommand(t, s.cmd)));
+    // Connected (/connect <node>): the person's own $(cmd) runs on that node, in order.
+    const target = connectionOf(messages);
+    let on: ShellTarget | string | undefined;
+    if (target && subs.length) on = t.deps.shell ? await t.deps.shell.resolve(target) : "only c0mpute admins can /connect to a node";
+    const results: Awaited<ReturnType<typeof runCommand>>[] = [];
+    if (on) for (const s of subs) results.push(await runCommand(t, s.cmd, {}, on));
+    else results.push(...(await Promise.all(subs.map((s) => runCommand(t, s.cmd)))));
     // Replace from the end so earlier offsets stay valid.
     for (let i = subs.length - 1; i >= 0; i--) {
       const r = results[i];
@@ -431,6 +547,11 @@ export function moshStream(o: {
         visible.length = 0;
       };
       try {
+        const direct = await connectReply(o.messages, o.deps);
+        if (direct !== null) {
+          push(`${chunk(direct)}data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+          return;
+        }
         let msgs = await runUserTurn(o.messages, t);
         if (bare) {
           // Nothing but commands: the output is the answer, no model (see onlyRuns).
@@ -520,6 +641,8 @@ export async function moshChatText(o: {
 }): Promise<{ text: string; model: string; events: PluginEvent[] }> {
   const events: PluginEvent[] = [];
   const t: MoshTurnOpts = { deps: o.deps, budget: new TurnBudget(), signal: o.signal, emit: (e) => (events.push(e), o.emit?.(e)) };
+  const direct = await connectReply(o.messages, o.deps);
+  if (direct !== null) return { text: direct, model: "c0mpute", events };
   let msgs = await runUserTurn(o.messages, t);
   const last = o.messages[o.messages.length - 1];
   if (last?.role === "user" && onlyRuns(last.content)) {

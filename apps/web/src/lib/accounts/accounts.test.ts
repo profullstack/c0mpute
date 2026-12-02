@@ -347,6 +347,33 @@ describe("fleet commands", () => {
     expect(st.paused.get(n.peer.slice(-8))).toBe(true);
   });
 
+  test("shell: a signed command for one node, its output kept, waitResult sees it; the audit log keeps no output", async () => {
+    const env = await setup();
+    const u = await env.users.createLocalUser("admin");
+    const n = node();
+    const ch = await env.link.challenge({ kind: "user", userId: u.id, via: "key" }, n.peer);
+    await env.link.complete({ kind: "user", userId: u.id, via: "key" }, { challenge_id: ch.challenge_id, peer_id: n.peer, signature: n.sign(ch.message) });
+    const id = await env.fleet.enqueueShell(u.id, { node: n.peer.slice(-8), peer_id: n.peer }, "uname -a", 60);
+    const got = await env.fleet.forNode(n.peer);
+    const c = got.commands.find((x) => x.id === id)!;
+    expect(c.action).toBe("shell");
+    expect(JSON.parse(c.args)).toEqual({ cmd: "uname -a", timeout_secs: 60 });
+    // expires in minutes, not the day other commands get
+    expect(Date.parse(c.expires_at) - Date.now()).toBeLessThan(5 * 60_000);
+    const pub = createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(await env.fleet.publicKey(), "base64")]), format: "der", type: "spki" });
+    expect(verify(null, Buffer.from(commandMessage(c)), pub, Buffer.from(c.sig, "base64"))).toBe(true);
+    expect((await env.fleet.forNode(node().peer)).commands).toHaveLength(0);
+    const big = JSON.stringify({ code: 0, stdout: "x".repeat(10_000), stderr: "", duration_ms: 12, timed_out: false });
+    expect(await env.fleet.report(n.peer, id, true, big)).toBe(true);
+    const r = await env.fleet.waitResult(u.id, id, 1000, 10);
+    expect(r?.status).toBe("done");
+    expect(JSON.parse(r!.result!).stdout).toHaveLength(10_000);
+    const audit = JSON.stringify(await env.accounts.auditLog(u.id).catch(() => []));
+    expect(audit).not.toContain("xxxxxxxxxx");
+    // another account cannot read it
+    expect(await env.fleet.waitResult("someone-else", id, 10, 5)).toBeNull();
+  });
+
   test("pause then resume before the node polled: only resume is sent", async () => {
     const env = await setup();
     const u = await env.users.createLocalUser("op");

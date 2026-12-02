@@ -7,7 +7,9 @@ import { aiTextDeps } from "../ai/server";
 import { aiText } from "../ai/text";
 import { ExecError } from "../exec/service";
 import { execService } from "../exec/server";
-import type { MoshDeps } from "./chat";
+import { matchNode, type MoshDeps, type ShellDeps, type ShellTarget } from "./chat";
+import { balanceFor, env } from "../chat/server";
+import { fleetFor, fleetService } from "../accounts/server";
 import { DEFAULT_EXEC_MAX_USD, type ExecOutcome } from "./sandbox";
 import { storePluginExec } from "../store/server";
 
@@ -70,12 +72,58 @@ export async function aiForScript(user: MoshUser, prompt: string): Promise<strin
   return r.body.text;
 }
 
-/** The person's runners: everything bills to them. */
+/** A site admin: C0MPUTE_ADMIN_SUBS, or the balance service's admin flag (the same rule exec uses). */
+export async function isSiteAdmin(user: MoshUser): Promise<boolean> {
+  const sub = user.coinpay_sub;
+  if (!sub) return false;
+  if (env("C0MPUTE_ADMIN_SUBS").split(",").map((x) => x.trim()).includes(sub)) return true;
+  const b = (await balanceFor(sub).catch(() => null)) as { admin?: unknown } | null;
+  return b?.admin === true;
+}
+
+/** Seconds one remote shell command may run (the node clamps to 600). */
+export const SHELL_TIMEOUT_SECS = 60;
+
+/**
+ * /connect for a site admin: their own verified fleet nodes only, each
+ * command a signed fleet command (fleet.ts enqueueShell) the node runs only
+ * when its operator turned `[fleet] shell` on there.
+ */
+export function shellDepsFor(user: MoshUser): ShellDeps {
+  const admin = () => isSiteAdmin(user);
+  return {
+    async resolve(target) {
+      if (!(await admin())) return "only c0mpute admins can /connect to a node";
+      const { nodes } = await fleetFor(user.id);
+      return matchNode(nodes, target);
+    },
+    async run(t: ShellTarget, cmd) {
+      if (!(await admin())) throw new Error("only c0mpute admins can /connect to a node");
+      const fleet = fleetService();
+      const id = await fleet.enqueueShell(user.id, { node: t.node, peer_id: t.peer_id }, cmd, SHELL_TIMEOUT_SECS);
+      const r = await fleet.waitResult(user.id, id, (SHELL_TIMEOUT_SECS + 35) * 1000);
+      if (!r || r.status === "expired" || r.status === "queued" || r.status === "delivered") {
+        throw new Error(`${t.label} did not answer${t.online ? "" : " (it is offline)"}: it needs c0mpute v0.3.150+ running, linked to your account, with [fleet] shell = true`);
+      }
+      if (r.status !== "done") throw new Error(r.result || `the command ${r.status}`);
+      let o: { code?: number | null; stdout?: string; stderr?: string; duration_ms?: number; timed_out?: boolean } = {};
+      try {
+        o = JSON.parse(r.result ?? "{}");
+      } catch {
+        throw new Error(`unreadable result from ${t.label}`);
+      }
+      return { ok: o.code === 0, code: o.code ?? null, stdout: o.stdout ?? "", stderr: o.stderr ?? "", cost_usd: 0, duration_ms: o.duration_ms ?? null, host: t.label, image: "shell", timed_out: !!o.timed_out };
+    },
+  };
+}
+
+/** The person's runners: everything bills to them; /connect (admins) runs on their own nodes. */
 export function moshDepsFor(user: MoshUser): MoshDeps {
   return {
     // `c0plugin …` reaches the person's installed store plugins (lib/store/runner.ts).
     exec: storePluginExec(user, (cmd, opts) => execOnNetwork(user, cmd, opts)),
     ai: (prompt) => aiForScript(user, prompt),
+    shell: shellDepsFor(user),
   };
 }
 

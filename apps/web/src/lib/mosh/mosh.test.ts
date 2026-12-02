@@ -552,3 +552,105 @@ describe("bare run calls", () => {
     expect(r.text).toContain("It is x86_64.");
   });
 });
+
+// ── /connect: the person's $(cmd) on their own node ──────────────────────────
+
+describe("/connect", () => {
+  const fleetNodes = [
+    { node: "AmaKBdpB", peer_id: "12D3KooWK9tFibPXoRih5r66qatAQL59vj5SWD53PJTLAmaKBdpB", label: "seed.vienna.profullstack.com", verified: true, online: true },
+    { node: "JxgFtvuX", peer_id: "12D3KooWXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXJxgFtvuX", label: "inference.vienna.profullstack.com", verified: true, online: true },
+    { node: "ABCDEFGH", peer_id: null, label: "typed-in", verified: false, online: false },
+  ];
+
+  test("parses /connect <node> and /disconnect, leaves /connect hosting to the client", () => {
+    expect(connectCommand("/connect seed.vienna")).toEqual({ kind: "connect", target: "seed.vienna" });
+    expect(connectCommand(" /disconnect ")).toEqual({ kind: "disconnect" });
+    expect(connectCommand("/connect hosting")).toBeNull();
+    expect(connectCommand("/connect")).toBeNull();
+    expect(connectCommand("please /connect x")).toBeNull();
+  });
+
+  test("the connection is the last /connect unless a /disconnect follows", () => {
+    const u = (content: string) => ({ role: "user" as const, content });
+    expect(connectionOf([u("hi")])).toBeNull();
+    expect(connectionOf([u("/connect a"), { role: "assistant", content: "ok" }, u("$(ls)")])).toBe("a");
+    expect(connectionOf([u("/connect a"), u("/disconnect"), u("$(ls)")])).toBeNull();
+    expect(connectionOf([u("/connect a"), u("/connect b")])).toBe("b");
+    // an assistant line that looks like a command does not count
+    expect(connectionOf([{ role: "assistant", content: "/connect evil" }])).toBeNull();
+  });
+
+  test("matchNode: label prefix, peer id, ambiguity, unknown, unverified", () => {
+    const a = matchNode(fleetNodes, "seed.vienna");
+    expect(typeof a !== "string" && a.node).toBe("AmaKBdpB");
+    const b = matchNode(fleetNodes, "AmaKBdpB");
+    expect(typeof b !== "string" && b.label).toBe("seed.vienna.profullstack.com");
+    expect(matchNode(fleetNodes, "nope")).toContain("no node");
+    expect(matchNode([...fleetNodes, { ...fleetNodes[0], node: "Z", peer_id: "12D3KooWZ", label: "seed.vienna.other.com" }], "seed.vienna")).toContain("matches 2");
+    expect(matchNode(fleetNodes, "typed-in")).toContain("not verified");
+  });
+
+  const fakeShell = () => {
+    const ran: { node: string; cmd: string }[] = [];
+    const shell: ShellDeps = {
+      resolve: async (t) => matchNode(fleetNodes, t),
+      run: async (t, cmd) => {
+        ran.push({ node: t.node, cmd });
+        if (cmd.includes("whoami")) return outcome("anthony@seed.vienna\n", { image: "shell", host: t.label, cost_usd: 0 });
+        return outcome(`ran ${cmd}\n`, { image: "shell", host: t.label, cost_usd: 0, duration_ms: 400 });
+      },
+    };
+    return { shell, ran };
+  };
+
+  test("connectReply connects with a probe, disconnects, and refuses without shell (non-admin)", async () => {
+    const { shell, ran } = fakeShell();
+    const net = fakeNet();
+    const c = await connectReply([{ role: "user", content: "/connect seed.vienna" }], { ...net.deps, shell });
+    expect(c).toContain("Connected to seed.vienna.profullstack.com");
+    expect(c).toContain("anthony@seed.vienna");
+    expect(ran.map((r) => r.node)).toEqual(["AmaKBdpB"]);
+    expect(await connectReply([{ role: "user", content: "/connect nope" }], { ...net.deps, shell })).toContain("Could not connect");
+    expect(await connectReply([{ role: "user", content: "/connect seed.vienna" }, { role: "user", content: "/disconnect" }], net.deps)).toContain("Disconnected from seed.vienna");
+    expect(await connectReply([{ role: "user", content: "/connect seed.vienna" }], net.deps)).toContain("Only c0mpute admins");
+    expect(await connectReply([{ role: "user", content: "hello" }], net.deps)).toBeNull();
+  });
+
+  test("connected: the person's $(cmd) runs on the node, not the sandbox; disconnected: back to the sandbox", async () => {
+    const { shell, ran } = fakeShell();
+    const net = fakeNet();
+    const deps = { ...net.deps, shell };
+    const history = [{ role: "user" as const, content: "/connect seed.vienna" }, { role: "assistant" as const, content: "Connected" }];
+    const out = await runUserTurn([...history, { role: "user", content: "disk: $(df -h /) and $(uptime)" }], { deps, budget: new TurnBudget(), emit: () => {} });
+    expect(ran.map((r) => r.cmd)).toEqual(["df -h /", "uptime"]);
+    expect(net.runs).toHaveLength(0);
+    expect(out[2].content).toContain("ran df -h /");
+    expect(out[2].content).toContain("⚡ $(df -h /) → seed.vienna.profullstack.com · 0.4s");
+    await runUserTurn([...history, { role: "user", content: "/disconnect" }, { role: "assistant", content: "ok" }, { role: "user", content: "$(uname -m)" }], { deps, budget: new TurnBudget(), emit: () => {} });
+    expect(net.runs.map((r) => r.cmd)).toEqual(["uname -m"]);
+  });
+
+  test("a /connect turn answers in the stream with no model call", async () => {
+    const { shell } = fakeShell();
+    let opened = 0;
+    const s = moshStream({
+      messages: [{ role: "user", content: "/connect seed.vienna" }],
+      deps: { ...fakeNet().deps, shell },
+      modelRuns: true,
+      events: true,
+      open: async () => {
+        opened++;
+        return null;
+      },
+    });
+    const text = await readAll(s);
+    expect(opened).toBe(0);
+    expect(text).toContain("Connected to seed.vienna.profullstack.com");
+    expect(dataLines(text).filter((d) => d === "[DONE]")).toHaveLength(1);
+  });
+
+  test("the model is told its blocks stay in the sandbox while connected", () => {
+    const m = withMoshPrompt([{ role: "user", content: "/connect seed.vienna" }, { role: "user", content: "hi" }]);
+    expect(m[0].content).toContain('connected to their own machine "seed.vienna"');
+  });
+});

@@ -33,6 +33,18 @@ export type AccountAction = (typeof ACCOUNT_ACTIONS)[number];
 export type FleetAction = NodeAction | AccountAction;
 /** A queued command stays fetchable this long; an offline node never runs a stale one. */
 export const COMMAND_TTL_MS = 24 * 3_600_000;
+/**
+ * `shell`: one shell command on an admin's own node from c0mpute chat
+ * (`/connect <node>`, then `$(cmd)`). Not a NODE_ACTION: it is never offered
+ * by the fleet API, UI or bulk actions, only by enqueueShell for a site admin,
+ * and the node runs it only when its operator turned `[fleet] shell` on there.
+ * A person is waiting, so it expires fast: a node that was offline never runs
+ * a stale command later.
+ */
+export const SHELL_ACTION = "shell";
+export const SHELL_TTL_MS = 120_000;
+/** Result text kept for a shell command (its output JSON); other actions keep 2000. */
+export const SHELL_RESULT_CHARS = 140_000;
 /** A node counts as online when an aggregator heard it this recently. */
 export const ONLINE_S = 180;
 export const MAX_BULK = 500;
@@ -407,6 +419,36 @@ export function createFleetService(deps: { sql: Sql; accounts: AccountStore; sit
       return id;
     },
 
+    /** Queue one shell command for one verified node (site admins only; checked by the caller). */
+    async enqueueShell(userId: string, n: { node: string; peer_id: string }, cmd: string, timeoutSecs: number) {
+      await init();
+      const id = "fc_" + randomBytes(12).toString("hex");
+      await sql.run(
+        `INSERT INTO fleet_commands (id, user_id, node, peer_id, action, args, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+        [id, userId, n.node, n.peer_id, SHELL_ACTION, JSON.stringify({ cmd, timeout_secs: timeoutSecs }), iso(), iso(clock() + SHELL_TTL_MS)],
+      );
+      await accounts.audit(userId, { node: n.node, action: SHELL_ACTION, args: { id, cmd: cmd.slice(0, 500) }, actor: "chat", outcome: "queued" });
+      return id;
+    },
+
+    /** One command's row once it finished (done / failed / expired), or as it is after `ms`. */
+    async waitResult(userId: string, id: string, ms: number, tickMs = 400): Promise<{ status: string; result: string | null } | null> {
+      await init();
+      const until = clock() + ms;
+      for (;;) {
+        const r = (await sql.all(`SELECT status, result, expires_at FROM fleet_commands WHERE id = ? AND user_id = ?`, [id, userId]))[0];
+        if (!r) return null;
+        const status = String(r.status);
+        if (status === "done" || status === "failed" || status === "expired" || status === "cancelled") return { status, result: r.result == null ? null : String(r.result) };
+        if (String(r.expires_at) < iso()) {
+          await sql.run(`UPDATE fleet_commands SET status = 'expired' WHERE id = ? AND status IN ('queued', 'delivered')`, [id]);
+          return { status: "expired", result: null };
+        }
+        if (clock() >= until) return { status, result: null };
+        await new Promise((res) => setTimeout(res, tickMs));
+      }
+    },
+
     /** Commands for the node with this peer id, signed, marked delivered. The caller checked the node's signature. */
     async forNode(peerId: string) {
       await init();
@@ -432,9 +474,11 @@ export function createFleetService(deps: { sql: Sql; accounts: AccountStore; sit
       const r = (await sql.all(`SELECT * FROM fleet_commands WHERE id = ?`, [id]))[0];
       if (!r || r.peer_id !== peerId) return false;
       if (r.status === "done" || r.status === "failed") return true;
-      const text = (typeof output === "string" ? output : JSON.stringify(output ?? "")).slice(0, 2000);
+      const text = (typeof output === "string" ? output : JSON.stringify(output ?? "")).slice(0, r.action === SHELL_ACTION ? SHELL_RESULT_CHARS : 2000);
       await sql.run(`UPDATE fleet_commands SET status = ?, done_at = ?, result = ? WHERE id = ?`, [ok ? "done" : "failed", iso(), text, id]);
-      await accounts.audit(String(r.user_id), { node: String(r.node), action: `${r.action}:result`, args: { id }, actor: "node", outcome: `${ok ? "ok" : "failed"}${text ? `: ${text.slice(0, 160)}` : ""}` });
+      // A shell result is the command's output: the audit log keeps only that it finished.
+      const said = r.action === SHELL_ACTION && ok ? "" : text;
+      await accounts.audit(String(r.user_id), { node: String(r.node), action: `${r.action}:result`, args: { id }, actor: "node", outcome: `${ok ? "ok" : "failed"}${said ? `: ${said.slice(0, 160)}` : ""}` });
       return true;
     },
 

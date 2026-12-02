@@ -61,13 +61,18 @@ export function parsePushCommand(text: string): PushCommand | null {
   return { kind: "push", target: "hosting", name };
 }
 
-/** `/connect hosting [node]` (also `/connect [node]`). */
+/**
+ * `/connect hosting [node]` (and a bare `/connect`). `/connect <node>` on its
+ * own is not this: it goes to the server, which connects the chat's $(cmd) to
+ * that node (lib/mosh/chat.ts connectCommand).
+ */
 export type ConnectCommand = { target: Target; node: string | null; error?: string };
 
 export function parseConnectCommand(text: string): ConnectCommand | null {
   const m = /^\/connect(?:\s+([\s\S]*))?$/i.exec(String(text ?? "").trim());
   if (!m) return null;
   const words = (m[1] ?? "").trim().split(/\s+/).filter(Boolean);
+  if (words.length && words[0].toLowerCase() !== "hosting") return null;
   if (words[0]?.toLowerCase() === "hosting") words.shift();
   const node = words[0]?.toLowerCase() ?? null;
   if (node && !NODE_NAME.test(node)) return { target: "hosting", node: null, error: `"${words[0]}" is not a node name` };
