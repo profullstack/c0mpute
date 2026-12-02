@@ -382,8 +382,151 @@ async fn session(admit: Arc<Admit>, mut stream: P2pStream) -> Result<()> {
     res
 }
 
+// ── screencast flow control ─────────────────────────────────────────────
+//
+// Chrome sends the next `Page.screencastFrame` only after the previous one is
+// acked. When the viewer acks, the frame rate is capped at one frame per round
+// trip viewer <-> gateway <-> host (about 5 fps across an ocean). So the host
+// acks every frame itself the moment Chrome sends it, and keeps only the newest
+// unsent frame per tab: a frame still waiting when a newer one arrives is
+// dropped instead of queued, so the viewer always gets the latest picture.
+// Everything else Chrome sends keeps its order.
+
+/// Ids the host gives its own acks: high in the int32 range Chrome accepts,
+/// far from any client's counter.
+const HOST_ACK_ID_BASE: i64 = 2_000_000_000;
+/// Acks Chrome has not answered yet that the host still remembers.
+const MAX_PENDING_HOST_ACKS: usize = 4096;
+/// Tabs with a frame waiting at once (a viewer watches one).
+const MAX_FRAME_TABS: usize = 16;
+
+/// Just enough of a CDP message to route it; the rest (a frame's base64) is skipped.
+#[derive(Deserialize)]
+struct Peek {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default, rename = "sessionId")]
+    session_id: Option<String>,
+    #[serde(default)]
+    params: Option<PeekParams>,
+}
+
+#[derive(Deserialize)]
+struct PeekParams {
+    #[serde(default, rename = "sessionId")]
+    session_id: Option<Value>,
+}
+
+/// What the host does with one message from Chrome.
+#[derive(Debug, PartialEq)]
+pub enum FromBrowser {
+    /// A screencast frame: send `ack` to Chrome now, relay only the newest frame of `tab`.
+    Frame { tab: String, ack: String },
+    /// Chrome's answer to one of the host's own acks: nobody asked, drop it.
+    HostAckReply,
+    /// Anything else: relay in order.
+    Relay,
+}
+
+/// The host's own screencast acks: makes them and recognises Chrome's answers.
+#[derive(Default)]
+pub struct HostAcks {
+    next: i64,
+    pending: std::collections::HashSet<i64>,
+}
+
+impl HostAcks {
+    pub fn classify(&mut self, msg: &[u8]) -> FromBrowser {
+        let Ok(p) = serde_json::from_slice::<Peek>(msg) else { return FromBrowser::Relay };
+        match (p.method.as_deref(), p.id) {
+            (Some("Page.screencastFrame"), _) => {
+                let Some(frame) = p.params.and_then(|x| x.session_id) else { return FromBrowser::Relay };
+                if !(HOST_ACK_ID_BASE..i64::from(i32::MAX)).contains(&self.next) {
+                    self.next = HOST_ACK_ID_BASE;
+                }
+                let id = self.next;
+                self.next += 1;
+                if self.pending.len() >= MAX_PENDING_HOST_ACKS {
+                    self.pending.clear();
+                }
+                self.pending.insert(id);
+                let mut ack = json!({"id": id, "method": "Page.screencastFrameAck", "params": {"sessionId": frame}});
+                if let Some(s) = &p.session_id {
+                    ack["sessionId"] = json!(s);
+                }
+                FromBrowser::Frame { tab: p.session_id.unwrap_or_default(), ack: ack.to_string() }
+            }
+            (None, Some(id)) if self.pending.remove(&id) => FromBrowser::HostAckReply,
+            _ => FromBrowser::Relay,
+        }
+    }
+}
+
+/// What the host does with one (already access-checked) message from the client.
+#[derive(Debug, PartialEq)]
+pub enum ToBrowser {
+    Forward,
+    /// The client's `Page.screencastFrameAck`: the host already acked that
+    /// frame, so Chrome must not see it twice. The reply (an empty result, when
+    /// the message had an id) goes back to the client so nothing waits on it.
+    /// Older hosts forward it, so clients keep sending it.
+    Swallow(Option<Vec<u8>>),
+}
+
+pub fn to_browser(msg: &[u8]) -> ToBrowser {
+    let Ok(p) = serde_json::from_slice::<Peek>(msg) else { return ToBrowser::Forward };
+    if p.method.as_deref() != Some("Page.screencastFrameAck") {
+        return ToBrowser::Forward;
+    }
+    ToBrowser::Swallow(p.id.map(|id| {
+        let mut r = json!({"id": id, "result": {}});
+        if let Some(s) = p.session_id {
+            r["sessionId"] = json!(s);
+        }
+        r.to_string().into_bytes()
+    }))
+}
+
+/// The newest unsent screencast frame of each tab ("latest frame wins").
+#[derive(Default)]
+pub struct LatestFrames {
+    frames: std::collections::VecDeque<(String, Vec<u8>)>,
+    /// Frames replaced before they were sent.
+    pub dropped: u64,
+}
+
+impl LatestFrames {
+    /// Keep `frame` as `tab`'s next frame; true when it replaced a stale one.
+    pub fn put(&mut self, tab: String, frame: Vec<u8>) -> bool {
+        if let Some(slot) = self.frames.iter_mut().find(|(t, _)| *t == tab) {
+            slot.1 = frame;
+            self.dropped += 1;
+            return true;
+        }
+        if self.frames.len() >= MAX_FRAME_TABS {
+            self.frames.pop_front();
+            self.dropped += 1;
+        }
+        self.frames.push_back((tab, frame));
+        false
+    }
+
+    /// The next frame to send, oldest tab first.
+    pub fn take(&mut self) -> Option<Vec<u8>> {
+        self.frames.pop_front().map(|(_, f)| f)
+    }
+}
+
 /// Carry CDP between a framed stream (the client) and Chrome's WebSocket,
 /// enforcing `access` on what the client sends. Ends when either side does.
+///
+/// Four tasks, so no direction waits on another: the client's messages are
+/// read and passed to Chrome without waiting behind a frame being written;
+/// Chrome's messages are read and frames acked at once; one writer sends the
+/// client everything else in order, and the newest frame whenever nothing else
+/// is waiting.
 pub async fn relay_cdp<S, W>(stream: S, ws: W, access: Access)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -391,32 +534,54 @@ where
         + futures::Sink<tokio_tungstenite::tungstenite::Message>
         + Unpin,
 {
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio_tungstenite::tungstenite::Message;
     let (mut sr, mut sw) = stream.split();
     let (mut wtx, mut wrx) = ws.split();
+    // To Chrome: the client's messages and the host's own acks.
+    let (btx, mut brx) = tokio::sync::mpsc::channel::<String>(64);
+    let btx2 = btx.clone();
+    // To the client, in order: everything but frames.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let tx2 = tx.clone();
-    // client -> browser
-    let up = async move {
-        while let Ok(Some(msg)) = read_frame(&mut sr).await {
-            match check(access, &msg) {
-                Ok(()) => {
-                    let Ok(text) = String::from_utf8(msg) else { break };
-                    if wtx.send(Message::Text(text.into())).await.is_err() {
-                        break;
-                    }
-                }
-                Err(reply) => {
-                    if tx2.send(reply).await.is_err() {
-                        break;
-                    }
-                }
+    // To the client, newest only: frames.
+    let frames = Mutex::new(LatestFrames::default());
+    let ready = tokio::sync::Notify::new();
+    let (frames_in, frames_out, ready_in, ready_out) = (&frames, &frames, &ready, &ready);
+    let take_frame = move || frames_out.lock().ok().and_then(|mut f| f.take());
+    let to_chrome = async move {
+        while let Some(t) = brx.recv().await {
+            if wtx.send(Message::Text(t.into())).await.is_err() {
+                break;
             }
         }
         let _ = wtx.close().await;
     };
-    // browser -> client
+    // client -> browser: never waits behind a frame being written.
+    let up = async move {
+        while let Ok(Some(msg)) = read_frame(&mut sr).await {
+            let reply = match check(access, &msg) {
+                Ok(()) => match to_browser(&msg) {
+                    ToBrowser::Forward => {
+                        let Ok(text) = String::from_utf8(msg) else { break };
+                        if btx2.send(text).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    ToBrowser::Swallow(reply) => reply,
+                },
+                Err(reply) => Some(reply),
+            };
+            let Some(r) = reply else { continue };
+            if tx2.send(r).await.is_err() {
+                break;
+            }
+        }
+    };
+    // browser -> client: frames acked at once and parked in the latest-only slot.
     let down = async move {
+        let mut acks = HostAcks::default();
         while let Some(Ok(m)) = wrx.next().await {
             let data = match m {
                 Message::Text(t) => t.as_str().as_bytes().to_vec(),
@@ -424,14 +589,46 @@ where
                 Message::Close(_) => break,
                 _ => continue,
             };
-            if data.is_empty() || tx.send(data).await.is_err() {
+            if data.is_empty() {
                 break;
+            }
+            match acks.classify(&data) {
+                FromBrowser::Frame { tab, ack } => {
+                    if btx.send(ack).await.is_err() {
+                        break;
+                    }
+                    if let Ok(mut f) = frames_in.lock() {
+                        f.put(tab, data);
+                    }
+                    ready_in.notify_one();
+                }
+                FromBrowser::HostAckReply => {}
+                FromBrowser::Relay => {
+                    if tx.send(data).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     };
+    // One writer: ordered messages first, else the newest frame.
     let writer = async move {
-        while let Some(m) = rx.recv().await {
-            if write_frame(&mut sw, &m).await.is_err() {
+        loop {
+            let next = match rx.try_recv() {
+                Ok(m) => m,
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => match take_frame() {
+                    Some(f) => f,
+                    None => tokio::select! {
+                        m = rx.recv() => match m {
+                            Some(m) => m,
+                            None => break,
+                        },
+                        _ = ready_out.notified() => continue,
+                    },
+                },
+            };
+            if write_frame(&mut sw, &next).await.is_err() {
                 break;
             }
         }
@@ -441,6 +638,7 @@ where
         _ = up => {},
         _ = down => {},
         _ = writer => {},
+        _ = to_chrome => {},
     }
 }
 
@@ -718,6 +916,122 @@ mod tests {
         let err: Value = serde_json::from_slice(&read_frame(&mut c).await.unwrap().unwrap()).unwrap();
         assert_eq!(err["id"], 2);
         assert!(err["error"].is_object(), "refused by the host, never sent to the browser");
+    }
+
+    fn frame_event(n: u64, tab: &str) -> Vec<u8> {
+        json!({"method": "Page.screencastFrame", "params": {"data": "x".repeat(64), "metadata": {"deviceWidth": 1280}, "sessionId": n}, "sessionId": tab}).to_string().into_bytes()
+    }
+
+    #[test]
+    fn host_acks_frames_and_swallows_the_answers() {
+        let mut a = HostAcks::default();
+        let FromBrowser::Frame { tab, ack } = a.classify(&frame_event(7, "T1")) else { panic!("not a frame") };
+        assert_eq!(tab, "T1");
+        let ack: Value = serde_json::from_str(&ack).unwrap();
+        assert_eq!(ack["method"], "Page.screencastFrameAck");
+        assert_eq!(ack["params"]["sessionId"], 7);
+        assert_eq!(ack["sessionId"], "T1");
+        let id = ack["id"].as_i64().unwrap();
+        assert!((HOST_ACK_ID_BASE..i32::MAX as i64).contains(&id), "an id Chrome accepts, away from client ids");
+        // Chrome's answer to that ack is dropped once; a client's response with another id is relayed.
+        let reply = json!({"id": id, "result": {}, "sessionId": "T1"}).to_string();
+        assert_eq!(a.classify(reply.as_bytes()), FromBrowser::HostAckReply);
+        assert_eq!(a.classify(reply.as_bytes()), FromBrowser::Relay, "only answers to acks the host sent");
+        assert_eq!(a.classify(br#"{"id":3,"result":{}}"#), FromBrowser::Relay);
+        assert_eq!(a.classify(br#"{"method":"Target.targetCreated","params":{"targetInfo":{}}}"#), FromBrowser::Relay);
+        assert_eq!(a.classify(b"not json"), FromBrowser::Relay);
+        // Every frame gets its own id.
+        let FromBrowser::Frame { ack: ack2, .. } = a.classify(&frame_event(8, "T1")) else { panic!() };
+        assert_ne!(serde_json::from_str::<Value>(&ack2).unwrap()["id"], json!(id));
+        // Ids wrap inside the range.
+        a.next = i32::MAX as i64;
+        let FromBrowser::Frame { ack: ack3, .. } = a.classify(&frame_event(9, "T1")) else { panic!() };
+        assert_eq!(serde_json::from_str::<Value>(&ack3).unwrap()["id"], json!(HOST_ACK_ID_BASE));
+    }
+
+    #[test]
+    fn the_clients_own_ack_never_reaches_chrome() {
+        let ToBrowser::Swallow(Some(r)) = to_browser(br#"{"id":41,"method":"Page.screencastFrameAck","params":{"sessionId":7},"sessionId":"T1"}"#) else {
+            panic!("forwarded")
+        };
+        let r: Value = serde_json::from_slice(&r).unwrap();
+        assert_eq!(r, json!({"id": 41, "result": {}, "sessionId": "T1"}));
+        assert_eq!(to_browser(br#"{"method":"Page.screencastFrameAck","params":{"sessionId":7}}"#), ToBrowser::Swallow(None));
+        assert_eq!(to_browser(br#"{"id":1,"method":"Input.dispatchMouseEvent","params":{}}"#), ToBrowser::Forward);
+        assert_eq!(to_browser(br#"{"id":2,"method":"Page.startScreencast","params":{}}"#), ToBrowser::Forward);
+    }
+
+    #[test]
+    fn latest_frame_wins() {
+        let mut f = LatestFrames::default();
+        assert!(f.take().is_none());
+        assert!(!f.put("T1".into(), b"one".to_vec()));
+        assert!(f.put("T1".into(), b"two".to_vec()), "a stale frame is replaced");
+        assert!(!f.put("T2".into(), b"other tab".to_vec()));
+        assert!(f.put("T1".into(), b"three".to_vec()));
+        assert_eq!(f.dropped, 2);
+        assert_eq!(f.take().unwrap(), b"three", "the newest frame of the first tab");
+        assert_eq!(f.take().unwrap(), b"other tab");
+        assert!(f.take().is_none());
+        for i in 0..MAX_FRAME_TABS + 2 {
+            f.put(format!("T{i}"), vec![b'x']);
+        }
+        assert_eq!(f.frames.len(), MAX_FRAME_TABS, "bounded");
+    }
+
+    #[tokio::test]
+    async fn relay_acks_frames_on_the_host() {
+        use tokio_tungstenite::tungstenite::Message;
+        // A fake Chrome: sends three frames at once, answers every command, and
+        // reports which frames were acked and what else it was sent.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let acked = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let acked2 = acked.clone();
+        tokio::spawn(async move {
+            let (tcp, _) = l.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for n in 1..=3 {
+                ws.send(Message::Text(String::from_utf8(frame_event(n, "T")).unwrap().into())).await.unwrap();
+            }
+            while let Some(Ok(m)) = ws.next().await {
+                let Message::Text(t) = m else { continue };
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                let id = v["id"].as_i64().unwrap_or(-1);
+                if v["method"] == "Page.screencastFrameAck" && id >= HOST_ACK_ID_BASE {
+                    acked2.lock().unwrap().push(v["params"]["sessionId"].as_u64().unwrap());
+                } else {
+                    seen_tx.send(v.clone()).unwrap();
+                }
+                let mut r = json!({"id": id, "result": {}});
+                if let Some(s) = v.get("sessionId") {
+                    r["sessionId"] = s.clone();
+                }
+                ws.send(Message::Text(r.to_string().into())).await.unwrap();
+            }
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/devtools/browser/x")).await.unwrap();
+        let (client, host) = tokio::io::duplex(1024 * 1024);
+        tokio::spawn(relay_cdp(Compat(host), ws, Access::Control));
+        let mut c = Compat(client);
+        // The client never acks, yet the newest frame arrives (older ones may be dropped).
+        let mut got = vec![];
+        while got.last() != Some(&3) {
+            let v: Value = serde_json::from_slice(&read_frame(&mut c).await.unwrap().unwrap()).unwrap();
+            assert_eq!(v["method"], "Page.screencastFrame", "only frames so far, never Chrome's answers to host acks: {v}");
+            got.push(v["params"]["sessionId"].as_u64().unwrap());
+        }
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "frames stay in order: {got:?}");
+        // An old-style client ack is answered by the host and never reaches Chrome.
+        write_frame(&mut c, br#"{"id":9,"method":"Page.screencastFrameAck","params":{"sessionId":3},"sessionId":"T"}"#).await.unwrap();
+        let r: Value = serde_json::from_slice(&read_frame(&mut c).await.unwrap().unwrap()).unwrap();
+        assert_eq!(r, json!({"id": 9, "result": {}, "sessionId": "T"}));
+        write_frame(&mut c, br#"{"id":10,"method":"Target.getTargets"}"#).await.unwrap();
+        let r: Value = serde_json::from_slice(&read_frame(&mut c).await.unwrap().unwrap()).unwrap();
+        assert_eq!(r["id"], 10, "commands still round-trip in order");
+        assert_eq!(seen.recv().await.unwrap()["method"], "Target.getTargets", "the client's ack was not forwarded");
+        assert_eq!(*acked.lock().unwrap(), vec![1, 2, 3], "every frame acked by the host");
     }
 
     /// Minimal tokio -> futures-io adapter (no tokio-util dependency).
