@@ -19,6 +19,8 @@ import { accessToken, desktopLink } from "./desktop";
 import { ACTIVE, type Rental, type RentalKind, type RentalsStore } from "./store";
 
 export const PRICE_USD_PER_DAY = 5;
+/** A W3BS OS box (an SSH box on the w3bs.org/os:shell image): $1/day. */
+export const W3BS_PRICE_USD_PER_DAY = 1;
 export const MAX_DAYS = 30;
 export const MAX_ACTIVE_PER_USER = 3;
 /** Days charged in one call: Infernet caps one usage charge at $50. */
@@ -28,7 +30,9 @@ const DAY_MS = 86_400_000;
 export const PENDING_TIMEOUT_MS = 30 * 60_000;
 /** A host that took a rental but never reported it running. */
 export const STARTING_TIMEOUT_MS = 15 * 60_000;
-export const KINDS: RentalKind[] = ["shell", "desktop", "browser", "mac"];
+export const KINDS: RentalKind[] = ["shell", "desktop", "browser", "mac", "w3bs"];
+/** Kinds reached over SSH with the renter's public key (a public host:port). */
+export const sshKind = (k: RentalKind) => k === "shell" || k === "w3bs";
 
 // Rent-a-mac (DIP 0044): a macOS VM on a dedicated Mac, by the day, at 2x our
 // cost. Our cost is the Mac host's daily cost (C0MPUTE_RENT_MAC_HOST_USD_PER_DAY).
@@ -99,6 +103,11 @@ export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs
     title: "Rent-a-mac",
     blurb: "A macOS VM on a dedicated Apple silicon Mac for building, testing and developer tools, on your phone or in any browser over the c0mpute network.",
     specs: "Apple silicon Mac, one renter per Mac, macOS Screen Sharing over the c0mpute network",
+  },
+  w3bs: {
+    title: "Rent-a-W3BS-OS box",
+    blurb: "A W3BS OS box you SSH into with your own key: zsh, the w3bs CLI, node and git, ready to install any package from w3bs.org/packages.",
+    specs: "1 vCPU, 1 GiB RAM, W3BS OS (zsh, w3bs CLI, node, git), OpenSSH",
   },
   browser: {
     title: "Remote browser",
@@ -403,10 +412,10 @@ export function createRentalsService(d: RentalsDeps) {
       const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
       if (!user.coinpay_sub) throw new RentalError(402, "no_account", "rentals are paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
       const kind = b.kind;
-      if (kind !== "shell" && kind !== "desktop" && kind !== "browser" && kind !== "mac") throw new RentalError(400, "bad_request", "kind: shell, desktop, mac or browser");
+      if (kind !== "shell" && kind !== "desktop" && kind !== "browser" && kind !== "mac" && kind !== "w3bs") throw new RentalError(400, "bad_request", "kind: shell, desktop, w3bs, mac or browser");
       const browser = kind === "browser";
       const mac = kind === "mac";
-      const price = mac ? macPrice() : PRICE_USD_PER_DAY;
+      const price = mac ? macPrice() : kind === "w3bs" ? W3BS_PRICE_USD_PER_DAY : PRICE_USD_PER_DAY;
       if (mac) {
         if (b.accept_apple_sla !== true) {
           throw new RentalError(400, "terms_required", `a rented Mac is for software development, building and testing only, and you must agree to Apple's macOS Software License Agreement (${APPLE_SLA_URL}): send accept_apple_sla: true`);
@@ -426,7 +435,7 @@ export function createRentalsService(d: RentalsDeps) {
       const days = browser ? 0 : b.days === undefined ? 1 : Number(b.days);
       if (!browser && (!Number.isInteger(days) || days < 1 || days > MAX_DAYS)) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
       let sshKey: string | null = null;
-      if (kind === "shell") {
+      if (sshKind(kind)) {
         if (!validSshKey(b.ssh_key)) throw new RentalError(400, "bad_request", "ssh_key: one OpenSSH public key line (ssh-ed25519 AAAA...)");
         sshKey = (b.ssh_key as string).trim();
       }

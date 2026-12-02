@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { BookCallout } from "@/components/book-callout";
-import { macPriceUsdPerDay, PRICE_USD_PER_DAY } from "@/lib/rentals/service";
+import { macPriceUsdPerDay, PRICE_USD_PER_DAY, W3BS_PRICE_USD_PER_DAY } from "@/lib/rentals/service";
 import { rentalsService } from "@/lib/rentals/server";
 import { RentPanel } from "./rent-panel";
 import { Aup, KindCard, OtherWays } from "./rent-info";
@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 
 export const metadata = {
   title: "rent a shell or a desktop by the day — c0mpute",
-  description: `Rent a Linux shell (SSH with your key) or a Linux desktop in your browser for $${PRICE_USD_PER_DAY} a day, paid from your c0mpute balance with CoinPay. Up in a minute or two, from the web, the CLI, the API or MCP.`,
+  description: `Rent a Linux shell (SSH with your key) or a Linux desktop in your browser for $${PRICE_USD_PER_DAY} a day, or a W3BS OS box for $${W3BS_PRICE_USD_PER_DAY} a day, paid from your c0mpute balance with CoinPay. Up in a minute or two, from the web, the CLI, the API or MCP.`,
   alternates: { canonical: "https://c0mpute.com/rent" },
 };
 
@@ -27,12 +27,17 @@ export default async function RentPage() {
           itself). You are charged when the box is up, never for one that did not start.
         </p>
         <p className="text-sm leading-7">
+          Or a <a href="/rent/w3bs">W3BS OS box</a> for <strong className="accent">${W3BS_PRICE_USD_PER_DAY} a day</strong>: SSH into{" "}
+          <a href="https://w3bs.org/os">W3BS OS</a> (zsh, the w3bs CLI, node, git) and install any package from w3bs.org/packages.
+        </p>
+        <p className="text-sm leading-7">
           Need just a browser? <a href="/rent/browser">A remote TronBrowser by the minute</a>: watch and drive it from any device, share a live view, or script it over CDP.
         </p>
       </header>
       <ul className="gallery-grid subgrid-cards" style={{ ["--card-rows" as string]: 4 }}>
         <KindCard kind="shell" />
         <KindCard kind="desktop" />
+        <KindCard kind="w3bs" price={W3BS_PRICE_USD_PER_DAY} />
         <KindCard kind="mac" price={mac.price_usd_per_day} note={mac.available ? "2x cost · a Mac is free" : "2x cost · waitlist"} />
         <li className="gallery-card subgrid-card squircle">
           <h2 className="font-bold text-base">
@@ -104,7 +109,7 @@ export default async function RentPage() {
         </li>
       </ul>
       <div className="max-w-3xl">
-        <RentPanel price={PRICE_USD_PER_DAY} next="/rent" />
+        <RentPanel price={PRICE_USD_PER_DAY} prices={{ w3bs: W3BS_PRICE_USD_PER_DAY }} next="/rent" />
       </div>
       <BookCallout source="rent" />
       <OtherWays />

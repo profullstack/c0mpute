@@ -3,7 +3,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { NotifyMe } from "@/components/notify-me";
 
-type Kind = "shell" | "desktop" | "browser" | "mac";
+type Kind = "shell" | "desktop" | "browser" | "mac" | "w3bs";
+/** SSH boxes: the renter gives a public key and gets an ssh command. */
+const sshKind = (k: Kind) => k === "shell" || k === "w3bs";
+const label = (k: Kind) => (k === "w3bs" ? "W3BS OS box" : k);
 type Rental = {
   id: string;
   kind: Kind;
@@ -33,11 +36,12 @@ const ACTIVE = ["pending", "starting", "running", "stopping"];
 const PER_MINUTE = 0.005;
 
 /**
- * Buy a shell, desktop, Mac or browser session and manage this account's
- * rentals. `available: false` (a Mac when none is free) shows the waitlist
- * instead of the buy button, and still lists the renter's own rentals.
+ * Buy a shell, desktop, W3BS OS box, Mac or browser session and manage this
+ * account's rentals. `available: false` (a Mac when none is free) shows the
+ * waitlist instead of the buy button, and still lists the renter's own
+ * rentals. `prices` overrides `price` per kind in the kind picker.
  */
-export function RentPanel(p: { kind?: Kind; price: number; next: string; available?: boolean }) {
+export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Record<Kind, number>>; next: string; available?: boolean }) {
   const [rentals, setRentals] = useState<Rental[] | null | undefined>(undefined);
   const [kind, setKind] = useState<Kind>(p.kind ?? "shell");
   const [days, setDays] = useState(1);
@@ -100,7 +104,8 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string; availab
       </section>
     );
 
-  const total = Math.round(days * p.price * 100) / 100;
+  const price = p.prices?.[kind] ?? p.price;
+  const total = Math.round(days * price * 100) / 100;
   const browser = kind === "browser";
   const mac = kind === "mac";
   const cap = Math.round(Math.ceil(minutes / 5) * 5 * PER_MINUTE * 1000) / 1000;
@@ -116,12 +121,12 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string; availab
         </section>
       ) : (
       <section className={card} id="buy">
-        <h2 className="font-bold">{browser ? "Start a remote browser" : `Rent a ${kind}`}</h2>
+        <h2 className="font-bold">{browser ? "Start a remote browser" : `Rent a ${label(kind)}`}</h2>
         {!p.kind && (
           <div className="flex gap-2 text-sm" role="radiogroup" aria-label="kind">
-            {(["shell", "desktop"] as const).map((k) => (
+            {(["shell", "desktop", "w3bs"] as const).map((k) => (
               <button key={k} type="button" role="radio" aria-checked={kind === k} className={kind === k ? btn : quiet} onClick={() => setKind(k)}>
-                {k}
+                {label(k)}
               </button>
             ))}
           </div>
@@ -149,7 +154,7 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string; availab
             </span>
           </label>
         )}
-        {kind === "shell" && (
+        {sshKind(kind) && (
           <label className="block text-sm space-y-1">
             <span>your SSH public key (the contents of ~/.ssh/id_ed25519.pub)</span>
             <textarea value={key} onChange={(e) => setKey(e.target.value)} rows={3} spellCheck={false} placeholder="ssh-ed25519 AAAA... you@laptop" className="w-full bg-transparent border border-[var(--color-rule)] px-2 py-1 font-mono text-xs" />
@@ -161,16 +166,16 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string; availab
           </p>
         ) : (
           <p className="text-sm">
-            <strong className="accent">${total}</strong> for {days} day{days === 1 ? "" : "s"} (${p.price}/day), charged from your balance once the box is up. Nothing is charged if it does not start.
+            <strong className="accent">${total}</strong> for {days} day{days === 1 ? "" : "s"} (${price}/day), charged from your balance once the box is up. Nothing is charged if it does not start.
           </p>
         )}
         <p>
           <button
             className={btn}
-            disabled={busy || (kind === "shell" && !key.trim()) || (mac && !sla)}
-            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : { kind, days, ...(kind === "shell" ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}) })}
+            disabled={busy || (sshKind(kind) && !key.trim()) || (mac && !sla)}
+            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : { kind, days, ...(sshKind(kind) ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}) })}
           >
-            {busy ? "working…" : browser ? `start a browser (up to $${cap})` : `rent ${kind} for $${total}`}
+            {busy ? "working…" : browser ? `start a browser (up to $${cap})` : `rent a ${label(kind)} for $${total}`}
           </button>
         </p>
         {err && (
@@ -192,7 +197,7 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string; availab
             <li key={r.id} className={card}>
               <p className="flex flex-wrap justify-between gap-2 text-sm">
                 <span>
-                  <strong>{r.kind}</strong> <code className="text-xs">{r.id}</code>
+                  <strong>{label(r.kind)}</strong> <code className="text-xs">{r.id}</code>
                 </span>
                 <span className={r.status === "running" ? "accent" : "text-[var(--color-dim)]"}>{r.status === "pending" || r.status === "starting" ? `${r.status}… (a minute or two)` : r.status}</span>
               </p>
@@ -215,7 +220,7 @@ export function RentPanel(p: { kind?: Kind; price: number; next: string; availab
                         From code: <code>c0mpute rent cdp {r.id}</code>, then Puppeteer or Playwright on <code>http://127.0.0.1:9222</code>. Anyone with the drive link can use it until it ends.
                       </p>
                     </>
-                  ) : r.kind === "shell" ? (
+                  ) : sshKind(r.kind) ? (
                     <pre className="text-xs overflow-x-auto p-2 border border-[var(--color-rule)]">{r.connect}</pre>
                   ) : (
                     <>

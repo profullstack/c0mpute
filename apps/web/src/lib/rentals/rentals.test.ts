@@ -109,6 +109,33 @@ describe("rentals", () => {
     expect(charges).toHaveLength(2);
   });
 
+  test("a W3BS OS box: an SSH box at $1/day, charged as rent.w3bs", async () => {
+    const { svc, charges } = setup();
+    const err = async (p: Promise<unknown>) => p.then(() => null, (e: RentalError) => [e.status, e.code]);
+    expect(await err(svc.create(buyer, { kind: "w3bs" }))).toEqual([400, "bad_request"]);
+    expect(await err(svc.create(buyer, { kind: "w3bs", ssh_key: "not a key" }))).toEqual([400, "bad_request"]);
+    // One day's price is enough balance: $1, where a shell needs $5.
+    const poor = setup({ balance: 2 });
+    expect((await poor.svc.create(buyer, { kind: "w3bs", ssh_key: KEY })).price_usd_per_day).toBe(1);
+    expect(await err(poor.svc.create(buyer, { kind: "shell", ssh_key: KEY }))).toEqual([402, "insufficient_balance"]);
+    const r = await svc.create(buyer, { kind: "w3bs", days: 12, ssh_key: KEY });
+    expect(r).toMatchObject({ kind: "w3bs", status: "pending", price_usd_per_day: 1 });
+    expect(r.password).toBeUndefined();
+    // A host that does not offer w3bs (old node, or the image is not pulled) never gets it.
+    expect((await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell", "desktop"], free: 4, rentals: [] })!)).rentals).toHaveLength(0);
+    const first = await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell", "desktop", "w3bs"], free: 4, rentals: [] })!);
+    expect(first.rentals[0]).toMatchObject({ id: r.id, kind: "w3bs", action: "run", ssh_key: KEY });
+    expect(first.rentals[0]!.password).toBeUndefined();
+    await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["w3bs"], free: 3, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28004" }] })!);
+    expect(charges.map((c) => [c.kind, c.cost_usd, c.idem_key])).toEqual([
+      ["rent.w3bs", 10, `rent:${r.id}:start:0`],
+      ["rent.w3bs", 2, `rent:${r.id}:start:1`],
+    ]);
+    expect(await svc.get(buyer, r.id)).toMatchObject({ status: "running", days_paid: 12, charged_usd: 12, connect: "ssh -p 28004 c0@203.0.113.9" });
+    await svc.extend(buyer, r.id, { days: 3 });
+    expect(charges.at(-1)).toMatchObject({ kind: "rent.w3bs", cost_usd: 3 });
+  });
+
   test("a box that never starts or fails costs nothing; a short balance buys fewer days", async () => {
     const a = setup();
     const r1 = await a.svc.create(buyer, { kind: "shell", ssh_key: KEY });

@@ -8,7 +8,7 @@ servers) lists two toolkits first, then every provider alphabetically:
      billed like a chat turn (the /api/v1/ai/text path: network token price; a paid fallback at 2x
      list price only when the network does not answer in time). Needs a key or a session.
    - `c0mpute.models {tools_only?}`: live models and which take tool calls.
-   - `c0mpute.rent_menu {item?}`: rent-an-ai, rent-a-gpu, rent-a-shell, rent-a-desktop, rent-a-mac,
+   - `c0mpute.rent_menu {item?}`: rent-an-ai, rent-a-gpu, rent-a-shell, rent-a-desktop, rent-a-w3bs, rent-a-mac,
      remote browser, rent-a-vps, rent-a-host, storage, exec. Prices come from the code
      (`lib/rentals/service.ts`) or say "see the page"; GPU capacity is never promised.
    - `c0mpute.status`: aggregator status plus nodes online.

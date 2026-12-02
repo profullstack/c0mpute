@@ -54,7 +54,8 @@ export const RENTALS_MIGRATIONS = [
   `ALTER TABLE rentals ADD COLUMN terms TEXT`,
 ];
 
-export type RentalKind = "shell" | "desktop" | "browser" | "mac";
+/** w3bs: a W3BS OS box, the shell contract on the w3bs.org/os:shell image. */
+export type RentalKind = "shell" | "desktop" | "browser" | "mac" | "w3bs";
 /**
  * pending: paid for nothing yet, waiting for a host. starting: handed to a
  * host. running: up and charged. stopping: the renter ended it, the host has

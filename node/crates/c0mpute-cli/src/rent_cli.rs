@@ -1,5 +1,5 @@
-//! `c0mpute rent shell|desktop|mac|browser|list|show|extend|stop|connect|cdp`:
-//! rent a Linux shell (SSH) or a browser desktop by the day (DIP 0038), a
+//! `c0mpute rent shell|desktop|w3bs|mac|browser|list|show|extend|stop|connect|cdp`:
+//! rent a Linux shell (SSH), a browser desktop or a W3BS OS box by the day (DIP 0038), a
 //! macOS VM on a dedicated Mac by the day for development (DIP 0044), or a
 //! remote browser by the minute (DIP 0041), `c0mpute rent marketer ...`:
 //! an AI marketer billed at 2x cost (DIP 0039), and `c0mpute rent builder ...`:
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::ai_chat::{api_error, base_url, client, require_key};
 
 #[derive(Parser, Debug)]
-#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH) or a desktop by the day, a remote browser by the minute, an AI marketer or an AI builder, paid from your c0mpute balance")]
+#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH), a desktop or a W3BS OS box by the day, a remote browser by the minute, an AI marketer or an AI builder, paid from your c0mpute balance")]
 struct RentCli {
     /// c0mpute site URL (default https://c0mpute.com, or $C0MPUTE_URL).
     #[arg(long, global = true)]
@@ -66,6 +66,19 @@ enum Sub {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Rent a W3BS OS box: SSH in with your public key to zsh, the w3bs CLI,
+    /// node and git; install any package from w3bs.org/packages ($1/day).
+    W3bs {
+        /// Days (1-30); charged when the box is up.
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+        /// Public key file (default ~/.ssh/id_ed25519.pub, then id_ecdsa.pub, id_rsa.pub).
+        #[arg(long)]
+        ssh_key: Option<String>,
+        /// Return at once instead of waiting for the box.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Rent a Mac: a macOS VM on a dedicated Mac for software development,
     /// building and testing, by the day (2x our cost; see c0mpute.com/rent/mac).
     Mac {
@@ -94,7 +107,8 @@ enum Sub {
     List,
     /// One rental with its connection details.
     Show { id: String },
-    /// Add days to a running rental ($5/day, charged now).
+    /// Add days to a running rental at its own day price (shell and desktop
+    /// $5/day, W3BS OS box $1/day, a Mac its listed price), charged now.
     Extend {
         id: String,
         #[arg(long, default_value_t = 1)]
@@ -469,6 +483,11 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "shell", "days": days, "ssh_key": key_text}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
+        Sub::W3bs { days, ssh_key, no_wait } => {
+            let key_text = read_ssh_key(ssh_key.as_deref())?;
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "w3bs", "days": days, "ssh_key": key_text}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
         Sub::Desktop { days, no_wait } => {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "desktop", "days": days}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
@@ -514,7 +533,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             }
             let rows = v["data"].as_array().cloned().unwrap_or_default();
             if rows.is_empty() {
-                println!("no rentals (`c0mpute rent shell` or `c0mpute rent desktop`)");
+                println!("no rentals (`c0mpute rent shell`, `c0mpute rent desktop` or `c0mpute rent w3bs`)");
             }
             for r in rows {
                 println!("{}", summary(&r));
@@ -713,7 +732,7 @@ async fn host_cmd(cmd: HostCmd) -> Result<()> {
     let peer = c0mpute_net::identity::load_or_create(&dir)?.public().to_peer_id().to_string();
     match cmd {
         HostCmd::Enable { kind } => {
-            let Some(k) = Kind::parse(kind.trim()) else { bail!("kind: shell, desktop, browser or mac") };
+            let Some(k) = Kind::parse(kind.trim()) else { bail!("kind: shell, desktop, w3bs, browser or mac") };
             if k == Kind::Mac {
                 let model = c0mpute_core::rent_mac::apple_hardware().map_err(|e| anyhow::anyhow!(e))?;
                 // Apple SLA 3A(iii): the lessee has the Mac to themselves, so a Mac host runs only this.
