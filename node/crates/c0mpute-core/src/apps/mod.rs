@@ -269,6 +269,8 @@ struct Inner {
     state_path: Option<PathBuf>,
     started: Instant,
     stopped: std::sync::atomic::AtomicBool,
+    /// Round-robin turn over the holders serving a stateless app.
+    turn: std::sync::atomic::AtomicUsize,
     /// What this node charges for the apps it runs (`[apps] price_*`).
     rates: usage::Rates,
     /// Use of the apps this node runs, for the hour in progress.
@@ -486,6 +488,7 @@ impl Apps {
             state_path,
             started: Instant::now(),
             stopped: std::sync::atomic::AtomicBool::new(false),
+            turn: std::sync::atomic::AtomicUsize::new(0),
         }));
         net.subscribe(TOPIC)
             .await
@@ -1081,6 +1084,9 @@ impl Apps {
             self.spawn_prepare(id);
             return changed;
         }
+        if rec.state_path.is_none() {
+            return self.step_stateless(rec, role, running_seq, host_port).await || changed;
+        }
         match placement::primary(&id, rec.needs_secrets(), view) {
             Primary::Running { peer, .. } if peer == self.0.me => {
                 // Primary: keep it running the current version, healthy, snapshotted.
@@ -1093,31 +1099,7 @@ impl Apps {
                         self.spawn_start(id, placement::newest_snapshot(&rec.app_id, view));
                     }
                 } else if let Some(port) = host_port {
-                    let ok = runtime::healthy(port, &rec.health_path).await;
-                    let alive = ok || runtime::running(&id).await;
-                    let mut disk_due = false;
-                    let mut local = self.0.local.write().await;
-                    if let Some(l) = local.get_mut(&id) {
-                        if l.healthy != ok {
-                            changed = true;
-                        }
-                        l.healthy = ok;
-                        if !alive {
-                            warn!(app = %id, "apps: container stopped; restarting");
-                            l.running_seq = None;
-                            l.failures += 1;
-                        } else if l.disk_checked.is_none_or(|t| t.elapsed() >= DISK_CHECK_EVERY) {
-                            l.disk_checked = Some(Instant::now());
-                            disk_due = true;
-                        }
-                    }
-                    drop(local);
-                    if disk_due {
-                        self.spawn_disk_check(id.clone());
-                    }
-                    if alive && snap_due {
-                        self.spawn_snapshot(id);
-                    }
+                    changed |= self.keep_running(&id, rec, port, snap_due).await;
                 }
             }
             Primary::Running { epoch, .. } => {
@@ -1162,6 +1144,103 @@ impl Apps {
             Primary::Elect { .. } | Primary::None => {
                 self.maybe_fetch_snapshot(rec, view).await;
             }
+        }
+        changed
+    }
+
+    /// A stateless app (no `state` path): there is no state to diverge, so
+    /// every holder that can runs it at once and gateways round-robin over
+    /// them ([`placement::serving`]) instead of electing one primary. A
+    /// holder without the guard or the secrets does not run it.
+    async fn step_stateless(
+        &self,
+        rec: &AppRecord,
+        role: AppRole,
+        running_seq: Option<u64>,
+        host_port: Option<u16>,
+    ) -> bool {
+        let id = rec.app_id.clone();
+        let has_secrets = self
+            .0
+            .local
+            .read()
+            .await
+            .get(&id)
+            .is_some_and(|l| l.has_secrets());
+        if self.guard_down() || !has_secrets {
+            let stopped = {
+                let mut local = self.0.local.write().await;
+                match local.get_mut(&id) {
+                    Some(l) if l.role == AppRole::Primary => {
+                        l.role = AppRole::Standby;
+                        l.running_seq = None;
+                        l.host_port = None;
+                        l.healthy = false;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if stopped {
+                let _ = runtime::remove(&id).await;
+            }
+            return stopped;
+        }
+        if role != AppRole::Primary {
+            if self.0.started.elapsed() < self.0.timing.warmup {
+                return false;
+            }
+            info!(app = %id, "apps: stateless; running it alongside the other holders");
+            {
+                let mut local = self.0.local.write().await;
+                if let Some(l) = local.get_mut(&id) {
+                    l.role = AppRole::Primary;
+                    l.epoch = l.epoch.max(1);
+                    l.running_seq = None;
+                }
+            }
+            self.announce().await;
+            return true;
+        }
+        if running_seq != Some(rec.seq) {
+            self.spawn_start(id, None);
+            return false;
+        }
+        match host_port {
+            Some(port) => self.keep_running(&id, rec, port, false).await,
+            None => false,
+        }
+    }
+
+    /// The app runs here: probe its health, restart it when the container
+    /// died, and schedule the disk check and (when due) a snapshot. True when
+    /// its announced health changed.
+    async fn keep_running(&self, id: &str, rec: &AppRecord, port: u16, snap_due: bool) -> bool {
+        let ok = runtime::healthy(port, &rec.health_path).await;
+        let alive = ok || runtime::running(id).await;
+        let mut changed = false;
+        let mut disk_due = false;
+        let mut local = self.0.local.write().await;
+        if let Some(l) = local.get_mut(id) {
+            if l.healthy != ok {
+                changed = true;
+            }
+            l.healthy = ok;
+            if !alive {
+                warn!(app = %id, "apps: container stopped; restarting");
+                l.running_seq = None;
+                l.failures += 1;
+            } else if l.disk_checked.is_none_or(|t| t.elapsed() >= DISK_CHECK_EVERY) {
+                l.disk_checked = Some(Instant::now());
+                disk_due = true;
+            }
+        }
+        drop(local);
+        if disk_due {
+            self.spawn_disk_check(id.to_string());
+        }
+        if alive && snap_due {
+            self.spawn_snapshot(id.to_string());
         }
         changed
     }
@@ -1858,12 +1937,20 @@ impl Apps {
 
     // ── serving ──────────────────────────────────────────────────────────
 
-    /// Forward one request to the app's primary (local or over libp2p).
+    /// Forward one request to the app: round-robin over every holder serving
+    /// a stateless app, else to its primary (local or over libp2p).
     pub async fn forward(&self, req: proxy::HttpReq) -> Response {
         let Some(rec) = self.lookup_record(&req.app_id).await.filter(|r| !r.deleted) else {
             return (StatusCode::NOT_FOUND, "no such app").into_response();
         };
         let view = scoped(&rec, &self.live_view().await);
+        if rec.state_path.is_none() {
+            let serving = placement::serving(&rec.app_id, rec.seq, &view);
+            if !serving.is_empty() {
+                let turn = self.0.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return self.forward_round_robin(&req, &placement::rotated(&serving, turn)).await;
+            }
+        }
         let Some(peer) = placement::primary(&rec.app_id, rec.needs_secrets(), &view)
             .peer()
             .map(str::to_string)
@@ -1891,6 +1978,46 @@ impl Apps {
         }
     }
 
+    /// Try `order` (round-robin first, the rest as failover) until one
+    /// answers. A holder that says it is not serving the app (stopped since
+    /// the view was gossiped) is always skipped; a holder that cannot be
+    /// reached is skipped only for methods safe to repeat, since a request
+    /// that failed in transit may still have reached the app.
+    async fn forward_round_robin(&self, req: &proxy::HttpReq, order: &[String]) -> Response {
+        let retry_on_error = proxy::idempotent(&req.method);
+        let Ok(body) = serde_json::to_vec(req) else {
+            return (StatusCode::BAD_REQUEST, "bad request").into_response();
+        };
+        for peer in order {
+            let resp = if *peer == self.0.me {
+                self.serve_local(req).await
+            } else {
+                let Ok(pid) = peer.parse::<c0mpute_net::PeerId>() else {
+                    continue;
+                };
+                match self.0.net.rpc(pid, RPC_HTTP, body.clone()).await {
+                    Ok(b) => match serde_json::from_slice::<proxy::HttpResp>(&b) {
+                        Ok(r) => r,
+                        Err(_) if retry_on_error => continue,
+                        Err(_) => return proxy::unavailable("the app sent a malformed answer"),
+                    },
+                    Err(e) => {
+                        debug!(app = %req.app_id, %peer, err = %e, "apps: forward failed");
+                        if retry_on_error {
+                            continue;
+                        }
+                        return proxy::unavailable("the app's holder did not answer");
+                    }
+                }
+            };
+            if proxy::not_serving(&resp) {
+                continue;
+            }
+            return proxy::into_response(resp);
+        }
+        proxy::unavailable("no holder of this app answered")
+    }
+
     async fn serve_local(&self, req: &proxy::HttpReq) -> proxy::HttpResp {
         let port = {
             let local = self.0.local.read().await;
@@ -1903,7 +2030,10 @@ impl Apps {
             Some(p) => proxy::forward_local(p, req).await,
             None => proxy::HttpResp {
                 status: 503,
-                headers: vec![("retry-after".into(), "10".into())],
+                headers: vec![
+                    ("retry-after".into(), "10".into()),
+                    (proxy::NOT_SERVING.into(), "1".into()),
+                ],
                 body: b"not the primary for this app".to_vec(),
             },
         }

@@ -56,11 +56,32 @@ mod serde_bytes_b64 {
     }
 }
 
+/// Set by a holder on its own 503 when it does not run the app (the request
+/// never reached a container), so a gateway round-robining over holders
+/// tries the next one. Dropped from container responses (an app cannot ask
+/// for its requests to be repeated elsewhere) and from what visitors see.
+pub const NOT_SERVING: &str = "x-c0mpute-not-serving";
+
+/// The holder answered that it does not run the app.
+pub fn not_serving(r: &HttpResp) -> bool {
+    r.status == 503 && r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(NOT_SERVING))
+}
+
+/// Methods a gateway may send to another holder after a failed attempt,
+/// which may still have reached the app (RFC 9110 idempotent methods).
+pub fn idempotent(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
+    )
+}
+
 /// Hop-by-hop and spoofable headers that never cross the proxy.
 fn dropped(name: &str) -> bool {
     matches!(
         name,
-        "connection"
+        NOT_SERVING
+            | "connection"
             | "keep-alive"
             | "proxy-connection"
             | "proxy-authenticate"
@@ -212,6 +233,37 @@ pub fn unavailable(msg: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_serving_marker_is_ours_alone() {
+        let ours = HttpResp {
+            status: 503,
+            headers: vec![(NOT_SERVING.into(), "1".into())],
+            body: vec![],
+        };
+        assert!(not_serving(&ours));
+        let app_503 = HttpResp {
+            status: 503,
+            headers: vec![],
+            body: vec![],
+        };
+        assert!(!not_serving(&app_503), "an app's own 503 is its answer");
+        // Never shown to a visitor, and an app cannot set it: container
+        // headers pass the same filter.
+        assert!(dropped(NOT_SERVING));
+        let resp = into_response(ours);
+        assert!(resp.headers().get(NOT_SERVING).is_none());
+    }
+
+    #[test]
+    fn only_idempotent_methods_are_retried_elsewhere() {
+        for m in ["GET", "head", "OPTIONS", "PUT", "DELETE"] {
+            assert!(idempotent(m), "{m}");
+        }
+        for m in ["POST", "PATCH", "CONNECT"] {
+            assert!(!idempotent(m), "{m}");
+        }
+    }
 
     #[test]
     fn wrap_strips_hop_by_hop_and_spoofed_forwarding() {
