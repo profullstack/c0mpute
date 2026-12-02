@@ -392,6 +392,35 @@ describe("fleet commands", () => {
     const k = signingKey(undefined);
     expect(Buffer.from(publicKeyB64(k), "base64").length).toBe(32);
   });
+
+  test("nodes offline 48h are archived: hidden from all/tag, still reachable by id, back when seen", () => {
+    const now = Date.parse("2026-12-02T12:00:00Z");
+    const ago = (h: number) => new Date(now - h * 3_600_000).toISOString();
+    const claim = (node: string, created_at: string) => ({ node, created_at, label: null, cost_usd_per_hour: null }) as never;
+    const meta = (node: string) => ({ node, peer_id: `peer${node}`, tags: ["rack"], verified_at: ago(24 * 20), via: "token", info: null });
+    const board = [{ id: "LIVELIVE", last_seen_s: 30 }, { id: "STALEBRD", last_seen_s: 72 * 3600 }, { id: "RECENTOF", last_seen_s: 3 * 3600 }] as never[];
+    const build = (archive = true) =>
+      buildFleet({
+        claims: [claim("LIVELIVE", ago(500)), claim("STALEBRD", ago(500)), claim("RECENTOF", ago(500)), claim("GHOSTOLD", ago(24 * 10)), claim("GHOSTNEW", ago(2))],
+        meta: [meta("LIVELIVE"), meta("STALEBRD"), meta("RECENTOF")],
+        board,
+        t24: new Map(),
+        t30: new Map(),
+        tAll: new Map(),
+        now,
+        archive,
+      });
+    const f = build();
+    const arch = Object.fromEntries(f.nodes.map((n) => [n.node, n.archived]));
+    expect(arch).toEqual({ LIVELIVE: false, STALEBRD: true, RECENTOF: false, GHOSTOLD: true, GHOSTNEW: false });
+    expect(f.totals.nodes).toBe(3);
+    expect(f.totals.archived).toBe(2);
+    expect((selectNodes(f.nodes, { all: true }) as { node: string }[]).map((n) => n.node)).not.toContain("GHOSTOLD");
+    expect((selectNodes(f.nodes, { tag: "rack" }) as { node: string }[]).map((n) => n.node)).toEqual(["LIVELIVE", "RECENTOF"]);
+    expect(selectNodes(f.nodes, { nodes: ["GHOSTOLD"] })).toHaveLength(1);
+    // Board unreadable: nothing gets archived.
+    expect(build(false).nodes.some((n) => n.archived)).toBe(false);
+  });
 });
 
 describe("passkeys (flow, with a stand-in authenticator check)", () => {

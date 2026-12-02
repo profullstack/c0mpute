@@ -33,7 +33,10 @@ export async function fleetView(
     d.fleet.state(userId),
   ]);
   const boardOk = !!board && board.source === "aggregator" && Array.isArray(board.nodes) && board.nodes.length > 0;
-  return { ...buildFleet({ claims, meta, board: board?.nodes ?? [], t24, t30, tAll, pending: state.pending, paused: state.paused, states: state.states }), boardOk };
+  return {
+    ...buildFleet({ claims, meta, board: board?.nodes ?? [], t24, t30, tAll, pending: state.pending, paused: state.paused, states: state.states, now, archive: boardOk }),
+    boardOk,
+  };
 }
 
 /** Earned in the last 24h, and the daily average of the 7 days before it. */

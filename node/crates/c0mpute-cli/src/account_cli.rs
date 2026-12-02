@@ -334,10 +334,13 @@ pub struct Target {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum FleetCmd {
-    /// Every node: status, last seen, version, hardware, jobs, earnings, tags.
+    /// Every node: status, last seen, version, hardware, jobs, earnings, tags. Nodes offline 48h are archived and hidden (`--archived` shows them).
     Ls {
         #[arg(long)]
         tag: Option<String>,
+        /// Include archived nodes (offline 48h, or never came up 48h after linking).
+        #[arg(long)]
+        archived: bool,
         #[arg(long)]
         json: bool,
     },
@@ -771,11 +774,14 @@ pub fn settings_line(st: &Value) -> Option<String> {
 pub async fn fleet(cmd: FleetCmd) -> Result<()> {
     use reqwest::Method;
     match cmd {
-        FleetCmd::Ls { tag, json } => {
-            let path = match &tag {
+        FleetCmd::Ls { tag, archived, json } => {
+            let mut path = match &tag {
                 Some(t) => format!("/api/v1/fleet?tag={}", urlencode(t)),
                 None => "/api/v1/fleet".into(),
             };
+            if archived {
+                path.push_str(if tag.is_some() { "&archived=1" } else { "?archived=1" });
+            }
             let v = api(Method::GET, &path, None).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
@@ -786,6 +792,9 @@ pub async fn fleet(cmd: FleetCmd) -> Result<()> {
                 "{} nodes, {} online, {} verified, {} jobs 24h; earned 24h {} 30d {} all {} (buyer-agreed, before the 5% fee)",
                 t["nodes"], t["online"], t["verified"], t["jobs_24h"], usd(&t["earned_usd"]["h24"]), usd(&t["earned_usd"]["d30"]), usd(&t["earned_usd"]["all"])
             );
+            if let Some(a) = t["archived"].as_u64().filter(|a| *a > 0 && !archived) {
+                println!("{a} archived (offline 48h) not shown: `c0mpute fleet ls --archived`");
+            }
             if v["payouts_ready"].as_bool() != Some(true) {
                 println!("payouts: connect CoinPay at {}/account to get paid", base_url(None));
             }
@@ -795,7 +804,7 @@ pub async fn fleet(cmd: FleetCmd) -> Result<()> {
             Ok(())
         }
         FleetCmd::Show { node, json } => {
-            let v = api(Method::GET, "/api/v1/fleet", None).await?;
+            let v = api(Method::GET, "/api/v1/fleet?archived=1", None).await?;
             let key = node.trim().chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>();
             let n = v["nodes"].as_array().and_then(|a| a.iter().find(|n| n["node"].as_str() == Some(key.as_str())).cloned()).ok_or_else(|| anyhow!("not one of your nodes: {node}"))?;
             println!("{}", if json { serde_json::to_string_pretty(&n)? } else { serde_json::to_string_pretty(&n)? });
