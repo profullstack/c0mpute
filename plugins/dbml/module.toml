@@ -20,7 +20,7 @@
 [module]
 id          = "dbml"
 name        = "dbml — database schemas as a service"
-version     = "0.3.145"
+version     = "0.3.146"
 kind        = "workload"
 category    = "data"
 status      = "available"
