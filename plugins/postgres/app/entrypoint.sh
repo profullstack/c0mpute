@@ -7,12 +7,17 @@ set -euo pipefail
 : "${DB_TOKEN:?DB_TOKEN is not set: c0mpute db create sets it as a sealed app secret}"
 export POSTGRES_PASSWORD
 
-mkdir -p "$PGDATA"
-# The state volume can arrive owned by another uid with mode 0770 (and a restored snapshot keeps
-# whatever owner it was taken with); Postgres drops to the postgres user and must reach PGDATA.
-chmod 0755 "$(dirname "$PGDATA")"
-chown -R postgres:postgres "$PGDATA"
-chmod 0700 "$PGDATA"
+if [ "$(id -u)" = 0 ]; then
+  mkdir -p "$PGDATA"
+  # The state volume can arrive owned by another uid with mode 0770 (and a restored snapshot keeps
+  # whatever owner it was taken with); Postgres runs as the postgres user and must reach PGDATA.
+  chmod 0755 "$(dirname "$PGDATA")"
+  chown -R postgres:postgres "$PGDATA"
+  chmod 0700 "$PGDATA"
+  # Then run everything as postgres. The c0mpute app runtime drops CAP_KILL, so a root shell could
+  # not even signal (or kill -0) a postgres-owned process: one uid for supervisor and children.
+  exec gosu postgres "$0" "$@"
+fi
 
 # Size Postgres from the container's memory limit (the app record's memory_mb), so a redeploy with
 # more memory is a vertical scale-up with no config change.

@@ -9,7 +9,8 @@ FROM oven/bun:1.2.23-debian AS bun
 FROM pgvector/pgvector:0.8.0-pg17
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 COPY entrypoint.sh server.ts /app/
-RUN chmod 0755 /app/entrypoint.sh
+# Explicit modes: COPY keeps the build context's (often 0600), and everything runs as postgres.
+RUN chmod 0755 /app /app/entrypoint.sh && chmod 0644 /app/server.ts
 ENV PGDATA=/data/pg \
     PORT=8080
 EXPOSE 8080
