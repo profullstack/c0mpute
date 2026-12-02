@@ -227,7 +227,8 @@ async fn an_account_owned_app_takes_secrets_and_logs_from_any_machine_with_the_i
 
     // The holders take the secrets sealed by the account peer.
     wait_for(
-        "two holders with the secrets and one healthy primary",
+        // Stateless (no state path): every holder runs it, so both serve.
+        "two holders with the secrets, both running it healthy",
         60,
         || {
             let hosts = hosts.clone();
@@ -244,7 +245,7 @@ async fn an_account_owned_app_takes_secrets_and_logs_from_any_machine_with_the_i
                         .iter()
                         .filter(|h| h.role == AppRole::Primary && h.healthy)
                         .count()
-                        == 1
+                        == 2
             }
         },
     )
