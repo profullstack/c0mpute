@@ -67,39 +67,80 @@ export function enabledSlugs(p: ExtensionPrefs): string[] {
 
 export type StoreExtension = { slug: string; name: string; summary: string; version: string | null; icon_url: string | null; homepage_url: string | null; store_url: string; bundled: boolean };
 
-let cache: { at: number; list: StoreExtension[] } | null = null;
+/**
+ * The plugins are hosted on the c0mpute network: scripts/mirror-browser-plugins.ts
+ * copies the TronBrowser store's live extensions into the c0mpute hosting site
+ * "browser-plugins" (three self-healing copies), served by every gateway at
+ * /s/<site_id>/. Its index.json is the catalog; tronbrowser.dev is only the
+ * fallback when the mirror cannot be read.
+ */
+export const PLUGINS_GATEWAY = "https://gateway.c0mpute.com";
+export const DEFAULT_PLUGINS_SITE = "SITE_ID_PENDING";
+export function pluginsSiteBase(site = process.env.C0MPUTE_BROWSER_PLUGINS_SITE || DEFAULT_PLUGINS_SITE, gateway = process.env.C0MPUTE_BROWSER_PLUGINS_GATEWAY || PLUGINS_GATEWAY): string | null {
+  return /^[0-9a-f]{20}$/.test(site) ? `${gateway.replace(/\/+$/, "")}/s/${site}/` : null;
+}
+
+/** A store listing (TronBrowser store API shape) with its download URLs made absolute. */
+export type Listing = Record<string, unknown> & { slug: string; version?: Record<string, unknown> | null };
+
+let cache: { at: number; list: Listing[]; from: string } | null = null;
 const TTL_MS = 10 * 60_000;
 
-/** The TronBrowser store's live listings (cached ten minutes; the last good copy on an error). */
-export async function storeExtensions(fetcher: typeof fetch = fetch, now = Date.now()): Promise<StoreExtension[]> {
-  if (cache && now - cache.at < TTL_MS) return cache.list;
+const absolute = (u: unknown, base: string): string | null => {
+  if (typeof u !== "string" || !u) return null;
   try {
-    const r = await fetcher(`${TRONBROWSER_STORE}/api/store/extensions?limit=100`, { signal: AbortSignal.timeout(8000), headers: { accept: "application/json" } });
-    if (!r.ok) throw new Error(`store answered ${r.status}`);
-    const j = (await r.json()) as { extensions?: Record<string, unknown>[] };
-    const list = (j.extensions ?? [])
-      .filter((x) => validSlug(x.slug) && (x.status === undefined || x.status === "live"))
-      .map((x): StoreExtension => {
-        const slug = String(x.slug);
-        const ver = (x.version ?? null) as { version?: unknown } | null;
-        const icon = typeof x.iconUrl === "string" && /^(https:|data:image\/)/.test(x.iconUrl) && x.iconUrl.length < 200_000 ? x.iconUrl : null;
-        const home = typeof x.homepageUrl === "string" && /^https:\/\//.test(x.homepageUrl) ? x.homepageUrl : null;
-        return {
-          slug,
-          name: String(x.name ?? slug).slice(0, 80),
-          summary: String(x.summary ?? "").slice(0, 300),
-          version: ver?.version ? String(ver.version) : null,
-          icon_url: icon,
-          homepage_url: home,
-          store_url: `${TRONBROWSER_STORE}/store/extension.html?slug=${encodeURIComponent(slug)}`,
-          bundled: bundled(slug),
-        };
-      })
-      .sort((a, b) => Number(b.bundled) - Number(a.bundled) || a.name.localeCompare(b.name));
-    cache = { at: now, list };
-    return list;
-  } catch (e) {
-    if (cache) return cache.list;
-    throw e;
+    const url = new URL(u, base);
+    return url.protocol === "https:" ? url.toString() : null;
+  } catch {
+    return null;
   }
+};
+
+/** Live listings: the c0mpute-hosted mirror first, tronbrowser.dev if it cannot be read (cached ten minutes; the last good copy on an error). */
+export async function storeListings(fetcher: typeof fetch = fetch, now = Date.now()): Promise<{ list: Listing[]; from: string }> {
+  if (cache && now - cache.at < TTL_MS) return cache;
+  const base = pluginsSiteBase();
+  const sources = [base ? `${base}index.json` : null, `${TRONBROWSER_STORE}/api/store/extensions?limit=100`].filter((x): x is string => !!x);
+  let last: unknown = null;
+  for (const src of sources) {
+    try {
+      const r = await fetcher(src, { signal: AbortSignal.timeout(8000), headers: { accept: "application/json" } });
+      if (!r.ok) throw new Error(`${new URL(src).host} answered ${r.status}`);
+      const j = (await r.json()) as { extensions?: Record<string, unknown>[] };
+      const list = (j.extensions ?? [])
+        .filter((x) => validSlug(x.slug) && (x.status === undefined || x.status === "live"))
+        .map((x): Listing => {
+          const v = (x.version && typeof x.version === "object" ? x.version : {}) as Record<string, unknown>;
+          return { ...x, slug: String(x.slug), version: { ...v, bundleUrl: absolute(v.bundleUrl, src) }, installUrl: absolute(x.installUrl, src) };
+        });
+      cache = { at: now, list, from: src };
+      return cache;
+    } catch (e) {
+      last = e;
+    }
+  }
+  if (cache) return cache;
+  throw last instanceof Error ? last : new Error(String(last));
+}
+
+/** The catalog as the /browse plugins panel shows it. */
+export async function storeExtensions(fetcher: typeof fetch = fetch, now = Date.now()): Promise<StoreExtension[]> {
+  const { list } = await storeListings(fetcher, now);
+  return list
+    .map((x): StoreExtension => {
+      const slug = x.slug;
+      const icon = typeof x.iconUrl === "string" && /^(https:|data:image\/)/.test(x.iconUrl) && x.iconUrl.length < 200_000 ? x.iconUrl : null;
+      const home = typeof x.homepageUrl === "string" && /^https:\/\//.test(x.homepageUrl) ? x.homepageUrl : null;
+      return {
+        slug,
+        name: String(x.name ?? slug).slice(0, 80),
+        summary: String(x.summary ?? "").slice(0, 300),
+        version: x.version?.version ? String(x.version.version) : null,
+        icon_url: icon,
+        homepage_url: home,
+        store_url: `${TRONBROWSER_STORE}/store/extension.html?slug=${encodeURIComponent(slug)}`,
+        bundled: bundled(slug),
+      };
+    })
+    .sort((a, b) => Number(b.bundled) - Number(a.bundled) || a.name.localeCompare(b.name));
 }

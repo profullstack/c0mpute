@@ -477,8 +477,10 @@ function Plugins({ signedIn }: { signedIn: boolean | undefined }) {
   );
 }
 
-/** tronbrowser.dev's own sign-in for the browser's built-in TronBrowser features (CoinPay OAuth), run inside the session. */
-const TRONBROWSER_SIGN_IN = "https://tronbrowser.dev/api/auth/ext-login?redirect=" + encodeURIComponent("https://tronbrowser.dev/ext-callback.html?src=tb");
+// Sign-in inside the session is c0mpute's own (CoinPay, passkey or password), done by the
+// person in the remote tab. We never plant their c0mpute session in it: the node that
+// hosts the browser can read everything in it.
+const C0MPUTE_SIGN_IN = "https://c0mpute.com/signin?next=%2Faccount";
 
 function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSession; gateway: string; initialUrl?: string; onClose: () => void }) {
   const control = session.m === "control";
@@ -943,12 +945,9 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           <button
             type="button"
             className="bw-nav"
-            aria-label="sign in to TronBrowser"
-            title="sign in to TronBrowser (with CoinPay) in this browser"
-            onClick={async () => {
-              const c = (await send("Target.createTarget", { url: TRONBROWSER_SIGN_IN }, false)) as { targetId?: string };
-              if (c.targetId) attach(c.targetId);
-            }}
+            aria-label="sign in with c0mpute"
+            title="sign in with your c0mpute account in this browser"
+            onClick={() => openTab(C0MPUTE_SIGN_IN)}
           >
             ⚿
           </button>

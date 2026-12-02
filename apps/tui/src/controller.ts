@@ -379,6 +379,8 @@ export class Controller {
         const m = this.state.models.data ?? [];
         return this.note(m.length ? `live models (${m.length}):\n${m.join("\n")}\n\n/model <id> picks one; m opens the picker` : `no models listed (${this.state.models.error ?? "none live"})`, text);
       }
+      case "extensions":
+        return this.extensions(text, cmd.action, cmd.slug);
       case "model":
         if (cmd.model === null) return this.openPicker();
         this.setModel(cmd.model);
@@ -672,6 +674,36 @@ export class Controller {
       }
       return base;
     });
+  }
+
+  /** /extensions: the browser plugins remote browser sessions start with (GET/PUT /api/v1/rentals/extensions). */
+  private async extensions(text: string, action: "list" | "on" | "off", slug?: string): Promise<void> {
+    if (this.needSignIn(text)) return;
+    const index = this.pushMsgs({ role: "user", content: text }, { role: "note", content: "…" });
+    const say = (content: string, error = false) => this.patchMsg(index, { content, error });
+    type Prefs = { on: string[]; off: string[]; enabled: string[] };
+    type Ext = { slug: string; name: string; summary: string; bundled: boolean };
+    const api = this.deps.api;
+    try {
+      const r = await api.json<{ store?: Ext[]; store_error?: string | null; mine?: Prefs | null }>("/api/v1/rentals/extensions");
+      if (r.status !== 200) return say(`could not load plugins: ${errorMessage(r.body, r.status)}`, true);
+      const store = r.body?.store ?? [];
+      let mine: Prefs = r.body?.mine ?? { on: [], off: [], enabled: [] };
+      if (action !== "list" && slug) {
+        const built = store.find((x) => x.slug === slug)?.bundled ?? ["marksyncr", "coinpay-wallet"].includes(slug);
+        const on = built ? mine.on : action === "on" ? [...new Set([...mine.on, slug])] : mine.on.filter((s) => s !== slug);
+        const off = !built ? mine.off : action === "off" ? [...new Set([...mine.off, slug])] : mine.off.filter((s) => s !== slug);
+        const w = await api.json<{ mine?: Prefs }>("/api/v1/rentals/extensions", { method: "PUT", body: { on, off } });
+        if (w.status !== 200 || !w.body?.mine) return say(`not saved: ${errorMessage(w.body, w.status)}`, true);
+        mine = w.body.mine;
+      }
+      const rows = store.map((x) => `${mine.enabled.includes(x.slug) ? "on " : "off"}  ${x.slug.padEnd(18)} ${x.name}${x.bundled ? " (built in)" : ""}`);
+      return say(
+        `${action === "list" ? "" : "saved. "}your browser sessions start with: ${mine.enabled.join(", ") || "no plugins"}\n\n${rows.join("\n") || r.body?.store_error || "the store is empty"}\n\n/extensions on|off <slug> changes it (applies to your next session)`,
+      );
+    } catch (e) {
+      return say(`could not reach c0mpute.com: ${e instanceof Error ? e.message : String(e)}`, true);
+    }
   }
 
   private async push(text: string, cmd: PushCommand): Promise<void> {

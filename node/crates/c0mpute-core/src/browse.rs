@@ -52,6 +52,10 @@ pub const PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/browse/1");
 /// TronBrowser store plugins at start, TRON_EXTENSIONS_OFF drops built-ins.
 /// Index digest (linux/amd64), resolved 2026-12-02.
 pub const IMAGE: &str = "ghcr.io/profullstack/tron-headless@sha256:4e8d33465f7524930b518e8ac8d60ad021f5eecafa23bf67c017eba0b37a65fe";
+/// Where a session's TronBrowser fetches store plugins (TRONBROWSER_STORE):
+/// c0mpute.com serves the TronBrowser store API over the plugins hosted on
+/// the c0mpute network (apps/web/src/app/api/store).
+pub const PLUGIN_STORE: &str = "https://c0mpute.com";
 /// CDP inside the container.
 pub const CDP_PORT: u16 = 9222;
 /// Window size the browser starts with (TRON_WINDOW).
