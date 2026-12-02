@@ -12,6 +12,7 @@ import { describePromoProgress, detectPromoRequest, parsePromoCommand, type Prom
 import { collectPushFiles, parseConnectCommand, parsePushCommand, type ConnectCommand, type PushCommand } from "@/lib/chat/push-shared";
 import { topUpPrompt } from "@/lib/chat/topup-prompt";
 import { parseWorkspaceCommand, RUN_FINAL, type Chunk as WsChunk, type RunView, type WorkspaceCommand } from "@/lib/workspace/shared";
+import { parseShellConnect, pickShellNode, shellNodesText, WORKSPACE_HOWTO, type ShellConnect, type ShellNode } from "@/lib/chat/shell-connect";
 import { describeVideoProgress, parseVideoCommand, videoPollOutcome, videoRequestBody, type VideoCommand } from "@/lib/chat/videos";
 import { adultModeActive, slashCommand, slashReplyText, SUGGESTIONS } from "@/lib/chat/commands";
 import { completeCommands, FINANCE_DISCLAIMER, splitCommand } from "@/lib/chat/command-registry";
@@ -21,6 +22,16 @@ import { adopt, serverIsNewer, slimForSync, syncPlan, type ServerSummary } from 
 import { PluginsPanel, pluginsApi, signInPopup, ToolCard, type ToolView } from "./plugins-panel";
 
 const PUSH_NODE = "c0_push_node";
+/** `/connect shell`: the node id whose workspace VM runs the person's own $(cmd). */
+const SHELL_NODE = "c0_shell_node";
+
+function shellNodeChoice(): string | null {
+  try {
+    return localStorage.getItem(SHELL_NODE);
+  } catch {
+    return null;
+  }
+}
 const SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 /** A terminal spinner: one braille frame every 80 ms. */
@@ -1472,6 +1483,38 @@ export function ChatApp({ error }: { error: string | null }) {
     void pollWorkspace(convo.id, index, started);
   }
 
+  /** `/connect shell [node|off]`: where the $(cmd) the person types runs (their workspace VM). */
+  async function runShellConnect(convo: Convo, text: string, cmd: ShellConnect) {
+    const index = addTurn(convo, text, { role: "assistant", content: "// looking up your nodes…" });
+    const say = (content: string) => patchMsg(convo.id, index, (m) => ({ ...m, content }));
+    if (!me) return say("// sign in with CoinPay first (top right): your nodes belong to your account.");
+    if (cmd.off) {
+      try {
+        localStorage.removeItem(SHELL_NODE);
+      } catch {}
+      return say("// $(cmd) runs in a fresh sandbox container on the c0mpute network again (not on your nodes).");
+    }
+    const res = await fetch("/api/v1/connect", { cache: "no-store" }).catch(() => null);
+    const j = res ? await res.json().catch(() => ({})) : {};
+    if (!res?.ok) return say(`// could not list your nodes: ${j.error?.message ?? "network error"}`);
+    const nodes: ShellNode[] = j.nodes ?? [];
+    let chosen = shellNodeChoice();
+    if (cmd.node) {
+      const n = pickShellNode(nodes, cmd.node);
+      if (!n) return say(`// no node "${cmd.node}" on your account.\n\n${shellNodesText(nodes, chosen)}`);
+      chosen = n.node;
+      try {
+        localStorage.setItem(SHELL_NODE, n.node);
+      } catch {}
+      const name = n.label ?? n.node;
+      const head = `// $(cmd) you type now runs in your workspace VM on ${name} (same as /run ${n.node} <cmd>), never on its host. The model's own code still runs in the network sandbox. /connect shell off undoes it.`;
+      return say(n.workspace.ready ? head : `${head}\n\n// ${name} cannot run commands yet: ${n.workspace.reason ?? "no workspace"}.\n${WORKSPACE_HOWTO}`);
+    }
+    say(
+      `your nodes (* = runs your $(cmd)${chosen ? "" : "; none chosen: $(cmd) runs in the network sandbox"}):\n${shellNodesText(nodes, chosen)}\n\n/connect shell <node> picks one, /connect shell off goes back to the sandbox.\n${WORKSPACE_HOWTO}`,
+    );
+  }
+
   async function runConnect(convo: Convo, text: string, cmd: ConnectCommand) {
     const index = addTurn(convo, text, { role: "assistant", content: "// looking up your hosting nodes…" });
     const say = (content: string) => patchMsg(convo.id, index, (m) => ({ ...m, content }));
@@ -1636,6 +1679,11 @@ export function ChatApp({ error }: { error: string | null }) {
       await runPlugin(convo, text, pluginCmd);
       return;
     }
+    const shellCmd = parseShellConnect(text);
+    if (shellCmd) {
+      await runShellConnect(convo, text, shellCmd);
+      return;
+    }
     const wsCmd = parseWorkspaceCommand(text);
     if (wsCmd) {
       await runWorkspace(convo, text, wsCmd);
@@ -1732,6 +1780,8 @@ export function ChatApp({ error }: { error: string | null }) {
           // The server finishes the turn even if this tab closes or the
           // connection drops; the run id lets us (or a reload) reattach.
           resumable: true,
+          // /connect shell: the person's own $(cmd) runs in their workspace VM on this node.
+          ...(shellNodeChoice() ? { shell_node: shellNodeChoice() } : {}),
           ...(approvals.length ? { approvals } : {}),
         }),
         signal: ctrl.signal,

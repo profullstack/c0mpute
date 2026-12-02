@@ -9,6 +9,7 @@ import { pinRoutedModel, routeRequest, routedChat } from "./routed";
 import { CONTINUE_PROMPT, type RunOpener } from "./runs";
 import { groundQuestion, groundedMessages, lastUserText, needsWeb, questionUrls, type Grounding } from "./web-grounding";
 import { commandOnlyTurn, moshStream, type MoshDeps } from "../mosh/chat";
+import { shellNodeOf } from "./shell-connect";
 
 /** The messages for a continued answer: history, the partial answer, then "continue". */
 export function continuationMessages(messages: ChatMessage[], partial: string): ChatMessage[] {
@@ -43,12 +44,10 @@ export type OpenerDeps = {
 /** A plugin turn offers the mosh tools only to someone who can pay for a run. */
 const pluginMosh = (m: { deps: MoshDeps; modelRuns: boolean } | null) => (m?.modelRuns ? m.deps : null);
 
-/** A request's `shell_node` (`/connect shell`): a full base58 peer id, else null. */
-const shellNode = (raw: unknown) => (typeof raw === "string" && /^[1-9A-HJ-NP-Za-km-z]{40,60}$/.test(raw) ? raw : null);
 
 /** moshscript is on for a run unless the request says `mosh: false`; never on a continued (recovered) answer. */
 const moshFor = (opts: OpenerDeps, req: { userId: string; coinpaySub: string | null; body: Record<string, unknown> }, cont: unknown) =>
-  !cont && req.body.mosh !== false && opts.mosh ? opts.mosh({ id: req.userId, coinpay_sub: req.coinpaySub, shell_node: shellNode(req.body.shell_node) }) : null;
+  !cont && req.body.mosh !== false && opts.mosh ? opts.mosh({ id: req.userId, coinpay_sub: req.coinpaySub, shell_node: shellNodeOf(req.body.shell_node) }) : null;
 
 export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream, opts: OpenerDeps = {}): RunOpener {
   const ground = opts.ground ?? ((q, o) => groundQuestion(q, o));

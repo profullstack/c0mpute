@@ -18,6 +18,7 @@ export const BUILTIN_COMMANDS: [string, string][] = [
   ["/connect list", "your nodes (online, last seen, workspace), the apps on them and your hosting sites"],
   ["/files <node> ls|cat|put|rm|mv|mkdir <path>", "files in your workspace on one of your nodes (a devvm/Kata VM there, never its host)"],
   ["/run <node> <command>", "run a command in your workspace VM on one of your nodes, output streamed here"],
+  ["/connect shell [node|off]", "make the $(cmd) you type run in your workspace VM on that node (like /run), not the network sandbox"],
   ["/plugin add <url|name> | ls | on|off|rm | key | rename <name>", "give the model tools from any remote MCP server (chat plugins)"],
   ["/help", "this list"],
 ];
