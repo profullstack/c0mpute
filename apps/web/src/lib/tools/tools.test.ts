@@ -62,8 +62,13 @@ describe("tool catalog", () => {
       expect(t.name).toMatch(/^[a-z0-9]+\.[a-z0-9_]+$/);
       expect(t.name.startsWith(`${t.provider}.`)).toBe(true);
       expect((t.parameters as { type: string }).type).toBe("object");
-      expect(t.price_usd).toBeGreaterThan(0);
-      expect(t.price_usd).toBeLessThan(0.01);
+      if (t.tags.includes("exec")) {
+        // mosh.*: $0 here because the exec service bills every run itself (kind exec.run).
+        expect(t.price_usd).toBe(0);
+      } else {
+        expect(t.price_usd).toBeGreaterThan(0);
+        expect(t.price_usd).toBeLessThan(0.01);
+      }
       expect(names.has(t.name)).toBe(false);
       names.add(t.name);
     }
