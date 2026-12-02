@@ -29,6 +29,7 @@ import {
   type ToggleAction,
 } from "./fleet.ts";
 import { JobRunner, KIND_LABEL, startBody, type Job, type JobKind } from "./jobs.ts";
+import { expandLocal } from "./local-exec.ts";
 import {
   c0mputeBin,
   jobTimesDir,
@@ -54,6 +55,10 @@ export interface ControllerDeps {
   now?: () => number;
   /** Start the background probes (off in tests). */
   probes?: boolean;
+  /** Where a typed `$(cmd)` runs (default: the directory the TUI started in). */
+  cwd?: string;
+  /** Runs a line's `$(cmd)` substitutions (tests stub it). */
+  expandLocal?: typeof expandLocal;
 }
 
 const PREVIEW_ID = 211;
@@ -415,13 +420,18 @@ export class Controller {
     return true;
   }
 
-  private async chat(text: string): Promise<void> {
+  private async chat(typed: string): Promise<void> {
+    let text = typed;
     if (this.needSignIn(text)) return;
     const before = textHistory(
       this.state.chat.convo.messages
         .filter((m) => m.role !== "note" && !m.error)
         .map((m) => ({ role: m.role, content: m.content, imageTurn: !!m.jobId })),
     );
+    // `$(cmd)` runs here, on this machine, like shell command substitution
+    // (local-exec.ts); the line goes out with the output in its place.
+    const local = await (this.deps.expandLocal ?? expandLocal)(text, this.deps.cwd ?? process.cwd());
+    if (local) text = `${local.text}\n\n${local.notes.join("\n")}`;
     const index = this.pushMsgs({ role: "user", content: text }, { role: "assistant", content: "" });
     const messages = [...before.map(({ role, content }) => ({ role, content })), { role: "user", content: text }];
     await this.follow(index, (onDelta, signal, opts) => this.deps.api.streamChat(messages, activeModel(this.state), onDelta, signal, opts));

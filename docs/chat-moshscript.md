@@ -17,6 +17,7 @@ balance is the only thing a run can touch.
 | Who | What | How |
 | --- | --- | --- |
 | The person | `$(cmd)` anywhere in their message (not inside code) | Runs first; its stdout takes its place, like shell command substitution. `\$(` keeps it literal. |
+| The person, in `c0mpute tui` | `$(cmd)` anywhere in their message (not inside code) | Runs **on the machine the TUI runs on**, in the directory it was started from (`sh -c`, 30 s, as that user), before the line is sent: `$(ls -Srt)` lists your files. The line goes out with the output in place (several lines fenced) and a `⚡ \$(cmd) → this machine (host)` line; every `$(` in what is sent is escaped, so nothing runs again on the network. Free: no exec charge. |
 | The person | A ` ```mosh ` block, or a message starting `#!/usr/bin/env moshscript` | Runs as a script; its output is added to the message. |
 | The model | A ` ```mosh ` block in its answer | Runs as soon as the block is written; the output goes back to the model and the same answer continues (up to 3 times). The answer still streams token by token. |
 | The model, plugin turns | `mosh__run`, `mosh__script` | Built-in plugin tools, next to the person's plugins. |
