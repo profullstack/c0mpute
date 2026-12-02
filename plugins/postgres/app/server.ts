@@ -198,7 +198,7 @@ async function route(req: Request): Promise<Response> {
     await db.begin(async (tx) => {
       for (const [id, vec, text, meta] of rows) {
         await tx.unsafe(
-          `INSERT INTO ${table(name)} (id, embedding, text, metadata, updated_at) VALUES ($1, $2::vector, $3, $4::jsonb, now())
+          `INSERT INTO ${table(name)} (id, embedding, text, metadata, updated_at) VALUES ($1, $2::vector, $3, $4::text::jsonb, now())
            ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, text = EXCLUDED.text, metadata = EXCLUDED.metadata, updated_at = now()`,
           [id, vec, text, meta],
         );
@@ -217,7 +217,7 @@ async function route(req: Request): Promise<Response> {
     const filter = b.filter && typeof b.filter === 'object' && !Array.isArray(b.filter) ? JSON.stringify(b.filter) : null;
     const rows = filter
       ? await db.unsafe(`SELECT id, text, metadata, embedding ${op} $1::vector AS distance FROM ${table(name)}
-          WHERE metadata @> $2::jsonb ORDER BY embedding ${op} $1::vector LIMIT ${k}`, [vec, filter])
+          WHERE metadata @> $2::text::jsonb ORDER BY embedding ${op} $1::vector LIMIT ${k}`, [vec, filter])
       : await db.unsafe(`SELECT id, text, metadata, embedding ${op} $1::vector AS distance FROM ${table(name)}
           ORDER BY embedding ${op} $1::vector LIMIT ${k}`, [vec]);
     // Bun returns jsonb from unsafe() as text; hand callers the object they stored.

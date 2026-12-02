@@ -28,6 +28,13 @@ use serde_json::{Value, json};
 
 use crate::db_cli::{DEFAULT_GATEWAY, DbConn};
 
+/// A row's metadata as an object. Templates before the `$n::text::jsonb`
+/// fix stored it as a JSON string holding the object (Bun JSON-encodes a
+/// string bound to a jsonb parameter), so unwrap that case.
+const META: &str =
+    "CASE jsonb_typeof(metadata) WHEN 'string' THEN (metadata#>>'{}')::jsonb ELSE metadata END";
+const TMETA: &str =
+    "CASE jsonb_typeof(t.metadata) WHEN 'string' THEN (t.metadata#>>'{}')::jsonb ELSE t.metadata END";
 /// Texts per `embed.text` job (the workload takes up to [`embed::MAX_TEXTS`]).
 const EMBED_BATCH_TEXTS: usize = 64;
 /// JSON bytes of texts per `embed.text` job, under its 1 MiB spec limit.
@@ -612,7 +619,8 @@ async fn collection_model(
         return resolve_model(m);
     }
     let q = format!(
-        "SELECT metadata->>'model' AS model FROM \"vec_{collection}\" WHERE metadata ? 'model' LIMIT 1"
+        "SELECT m->>'model' AS model FROM (SELECT {META} AS m FROM \"vec_{collection}\") s \
+         WHERE m->>'model' IS NOT NULL LIMIT 1"
     );
     match conn.sql(&q, &[]).await {
         Ok(v) => {
@@ -656,17 +664,24 @@ fn sources_of(v: &Value) -> Vec<Source> {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|m| Source {
-            path: m["metadata"]["path"].as_str().unwrap_or("?").to_string(),
-            chunk: match &m["metadata"]["chunk"] {
-                Value::Null => m["id"].as_str().unwrap_or("").to_string(),
-                c => c.to_string(),
-            },
-            text: m["text"].as_str().unwrap_or("").to_string(),
-            distance: m["distance"]
-                .as_f64()
-                .or_else(|| m["distance"].as_str().and_then(|s| s.parse().ok()))
-                .unwrap_or(f64::NAN),
+        .map(|m| {
+            // Older templates hand metadata back as a JSON string.
+            let meta = match &m["metadata"] {
+                Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                other => other.clone(),
+            };
+            Source {
+                path: meta["path"].as_str().unwrap_or("?").to_string(),
+                chunk: match &meta["chunk"] {
+                    Value::Null => m["id"].as_str().unwrap_or("").to_string(),
+                    c => c.to_string(),
+                },
+                text: m["text"].as_str().unwrap_or("").to_string(),
+                distance: m["distance"]
+                    .as_f64()
+                    .or_else(|| m["distance"].as_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(f64::NAN),
+            }
         })
         .collect()
 }
@@ -848,8 +863,8 @@ async fn ingest(
     let mut pruned = 0u64;
     if !chunks.is_empty() {
         let q = format!(
-            "DELETE FROM \"vec_{collection}\" t USING jsonb_to_recordset($1::jsonb) AS x(path text, n int) \
-             WHERE t.metadata->>'path' = x.path AND (t.metadata->>'chunk')::int >= x.n"
+            "DELETE FROM \"vec_{collection}\" t USING jsonb_to_recordset($1::text::jsonb) AS x(path text, n int) \
+             WHERE ({TMETA})->>'path' = x.path AND (({TMETA})->>'chunk')::int >= x.n"
         );
         for part in counts.chunks(2000) {
             let v = conn.sql(&q, &[json!(serde_json::to_string(part)?)]).await?;
@@ -1161,7 +1176,8 @@ mod tests {
     fn sources_read_query_matches() {
         let v = json!({"matches": [
             {"id": "x", "text": "t", "metadata": {"path": "a.md", "chunk": 2}, "distance": 0.25},
-            {"id": "y", "text": "u", "metadata": {}, "distance": "0.5"}
+            {"id": "y", "text": "u", "metadata": {}, "distance": "0.5"},
+            {"id": "z", "text": "v", "metadata": "{\"path\":\"c.md\",\"chunk\":1}", "distance": 0.75}
         ]});
         let s = sources_of(&v);
         assert_eq!(
@@ -1171,6 +1187,11 @@ mod tests {
         assert_eq!(
             (s[1].path.as_str(), s[1].chunk.as_str(), s[1].distance),
             ("?", "y", 0.5)
+        );
+        assert_eq!(
+            (s[2].path.as_str(), s[2].chunk.as_str()),
+            ("c.md", "1"),
+            "metadata handed back as a JSON string"
         );
     }
 }
