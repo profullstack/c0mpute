@@ -151,6 +151,10 @@ pub struct Config {
     /// bubblewrap sandbox (`sandbox = "auto" | "off" | "require"`).
     #[serde(default)]
     pub render: crate::render::RenderConfig,
+    /// Workspaces: file CRUD and commands from the linked account, run only
+    /// inside a devvm or Kata VM on this node (`[workspace]`, docs/workspaces.md).
+    #[serde(default)]
+    pub workspace: crate::workspace::WorkspaceConfig,
     /// Text fine-tunes (`c0mpute infernet text serve`): the base models this
     /// node downloads and runs for buyers, and the free disk it keeps.
     #[serde(default)]
@@ -1003,6 +1007,7 @@ impl Default for Config {
             adult: Default::default(),
             swarm: Default::default(),
             render: Default::default(),
+            workspace: Default::default(),
             text: Default::default(),
             scallion: Default::default(),
             seeding: Default::default(),

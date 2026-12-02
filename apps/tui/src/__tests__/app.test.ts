@@ -212,18 +212,22 @@ describe("controller", () => {
     });
     const base = initialState({
       creds: api.creds,
-      settings: { defaultModel: null, downloadsDir: dir, adultMode: false, preview: "auto", pushNode: null },
+      // Downloads go elsewhere: nothing the controller writes may land in the listed directory.
+      settings: { defaultModel: null, downloadsDir: mkdtempSync(join(tmpdir(), "c0dl-")), adultMode: false, preview: "auto", pushNode: null },
       bench: { bench: null, benchPath: "/x", benchError: null },
       now: NOW,
     });
     const ctl = new Controller(base, { api, invalidate: () => {}, persist: false, probes: false, cwd: dir });
-    type(ctl, "$(ls -Sr)");
+    type(ctl, "$(ls -Srt)");
     handleKey(ctl, keyEvent("enter"));
     for (let i = 0; i < 100 && !body; i++) await new Promise((r) => setTimeout(r, 20));
     const sent = JSON.parse(body).messages.at(-1).content as string;
-    // ls -Sr: by size, smallest first (not -t: same-second mtimes on fast CI disks tie and flip). Multi-line output goes out fenced.
-    expect(sent.startsWith("\n```\ntiny.txt\nhuge.bin\n```\n")).toBe(true);
-    expect(sent).toContain("⚡ \\$(ls -Sr) → this machine (");
+    // ls -Srt: smallest first; multi-line output goes out fenced.
+    // The listing, fenced (several lines). Not its order: with GNU ls the last sort flag wins,
+    // so -Srt sorts by mtime, and two files written in one tick tie (it flipped on CI).
+    const fenced = /^\n```\n([\s\S]*?)\n```\n/.exec(sent)?.[1]?.split("\n") ?? [];
+    expect([...fenced].sort()).toEqual(["huge.bin", "tiny.txt"]);
+    expect(sent).toContain("⚡ \\$(ls -Srt) → this machine (");
     // Nothing left that the server would run again on the network.
     expect(findSubstitutions(sent)).toEqual([]);
     expect(ctl.state.chat.convo.messages[0].content).toBe(sent);

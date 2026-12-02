@@ -113,6 +113,11 @@ pub struct RunArgs {
     pub stdout: bool,
     #[command(flatten)]
     pub target_opts: Target,
+    /// One of your nodes (id, label or name): run the command in its
+    /// workspace VM instead (`c0mpute run seed.vienna -- uname -a`; a devvm or
+    /// Kata VM on that node, never the host; docs/workspaces.md).
+    #[arg(conflicts_with_all = ["image", "build", "input", "outputs", "stdout"])]
+    pub node: Option<String>,
     /// The command to run.
     #[arg(last = true, required = true)]
     pub cmd: Vec<String>,

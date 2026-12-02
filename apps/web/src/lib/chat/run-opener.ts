@@ -9,6 +9,7 @@ import { pinRoutedModel, routeRequest, routedChat } from "./routed";
 import { CONTINUE_PROMPT, type RunOpener } from "./runs";
 import { groundQuestion, groundedMessages, lastUserText, needsWeb, questionUrls, type Grounding } from "./web-grounding";
 import { commandOnlyTurn, moshStream, type MoshDeps } from "../mosh/chat";
+import { shellNodeOf } from "./shell-connect";
 
 /** The messages for a continued answer: history, the partial answer, then "continue". */
 export function continuationMessages(messages: ChatMessage[], partial: string): ChatMessage[] {
@@ -31,7 +32,7 @@ export type OpenerDeps = {
    * moshscript for this person (lib/mosh): their runners and whether the model
    * may run code too (it may only when they can pay). Null: off for them.
    */
-  mosh?: (user: { id: string; coinpay_sub: string | null }) => { deps: MoshDeps; modelRuns: boolean } | null;
+  mosh?: (user: { id: string; coinpay_sub: string | null; shell_node?: string | null }) => { deps: MoshDeps; modelRuns: boolean } | null;
   /**
    * Network tools by default (lib/tools/toolkits/chat.ts): a turn about c0mpute
    * or one of Profullstack's properties answers through the c0mpute and
@@ -43,9 +44,10 @@ export type OpenerDeps = {
 /** A plugin turn offers the mosh tools only to someone who can pay for a run. */
 const pluginMosh = (m: { deps: MoshDeps; modelRuns: boolean } | null) => (m?.modelRuns ? m.deps : null);
 
+
 /** moshscript is on for a run unless the request says `mosh: false`; never on a continued (recovered) answer. */
 const moshFor = (opts: OpenerDeps, req: { userId: string; coinpaySub: string | null; body: Record<string, unknown> }, cont: unknown) =>
-  !cont && req.body.mosh !== false && opts.mosh ? opts.mosh({ id: req.userId, coinpay_sub: req.coinpaySub }) : null;
+  !cont && req.body.mosh !== false && opts.mosh ? opts.mosh({ id: req.userId, coinpay_sub: req.coinpaySub, shell_node: shellNodeOf(req.body.shell_node) }) : null;
 
 export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream, opts: OpenerDeps = {}): RunOpener {
   const ground = opts.ground ?? ((q, o) => groundQuestion(q, o));

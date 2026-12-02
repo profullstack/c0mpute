@@ -1,0 +1,84 @@
+name: workspace-kvm-verifier
+
+# A throwaway node with real VM isolation, for checking workspaces end to end
+# (docs/workspaces.md): a GitHub runner has /dev/kvm, so it installs Kata
+# Containers, installs the released c0mpute, links to the account that made
+# the enrollment token and runs a private worker for `minutes`. Drive it from
+# anywhere meanwhile (`/connect list`, `/files <node> ...`, `/run <node> uname -a`):
+# requests run in the Kata guest, and the "host" step prints the runner's own
+# kernel and hostname to compare. The node unlinks itself at the end.
+#
+# Use a single-use, short-lived token from a test account:
+#   c0mpute fleet token create --name kvm-verifier --expires 1h --max-uses 1
+on:
+  workflow_dispatch:
+    inputs:
+      enroll:
+        description: "Fleet enrollment token (c0e_...), single use, short-lived"
+        required: true
+      minutes:
+        description: "How long the node stays up"
+        default: "20"
+      label:
+        description: "Fleet label for the node"
+        default: "kvm-verifier"
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      C0MPUTE_DISABLE_MDNS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Mask the token
+        run: |
+          t=$(jq -r '.inputs.enroll' "$GITHUB_EVENT_PATH")
+          echo "::add-mask::$t"
+      - name: KVM for everyone on the runner
+        run: |
+          ls -l /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Kata Containers
+        run: |
+          sudo apt-get install -y --no-install-recommends zstd >/dev/null
+          sudo KATA_MIN_FREE_GB=3 sh scripts/install-kata.sh
+          docker info --format '{{json .Runtimes}}' | jq -c 'keys'
+      - name: c0mpute (latest release)
+        run: |
+          curl -fsSL https://c0mpute.com/install.sh | sh -s -- --minimal --no-start
+          echo "$HOME/.c0mpute/bin" >> "$GITHUB_PATH"
+      - name: Host (compare with the workspace)
+        run: |
+          c0mpute --version
+          echo "host: $(hostname) $(uname -r)"; uname -a; id
+      - name: Link and run a private worker
+        env:
+          ENROLL: ${{ inputs.enroll }}
+          MINUTES: ${{ inputs.minutes }}
+          LABEL: ${{ inputs.label }}
+        run: |
+          c0mpute node link --token "$ENROLL" --label "$LABEL"
+          c0mpute workspace status
+          (c0mpute worker start --private --roles verifier --no-hosting --no-storage --no-live > worker.log 2>&1 &)
+          end=$((SECONDS + MINUTES * 60))
+          while [ $SECONDS -lt $end ]; do
+            sleep 30
+            grep -iE "workspace" worker.log | tail -3 || true
+          done
+      - name: Workspace log on the node
+        if: always()
+        run: |
+          c0mpute workspace audit || true
+          docker ps -a --filter label=c0mpute.workspace=1 --format '{{.Names}} {{.Status}} runtime={{.Label "c0mpute.workspace"}}' || true
+          for c in $(docker ps -aq --filter label=c0mpute.workspace=1); do docker inspect -f '{{.Name}} runtime={{.HostConfig.Runtime}}' "$c"; done || true
+      - name: Unlink
+        if: always()
+        run: |
+          pkill -f "c0mpute worker" || true
+          c0mpute node unlink || true
+          docker rm -f $(docker ps -aq --filter label=c0mpute.workspace=1) 2>/dev/null || true

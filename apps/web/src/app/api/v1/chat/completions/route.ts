@@ -17,6 +17,7 @@ import { callerFor } from "@/lib/tools/server";
 import { networkToolsChat } from "@/lib/tools/toolkits/chat";
 import { commandOnlyTurn, moshChatText, moshEnabled, moshStream } from "@/lib/mosh/chat";
 import { chatMosh } from "@/lib/mosh/server";
+import { shellNodeOf } from "@/lib/chat/shell-connect";
 import { storeChatTurn } from "@/lib/store/server";
 
 export const dynamic = "force-dynamic";
@@ -100,7 +101,8 @@ async function handle(req: Request): Promise<Response> {
   // plugins (their connected tools) nor a stored, resumable run.
   const appKey = user.token_kind === "oauth";
   // moshscript (lib/mosh): never for an app-held key (exec refuses those too).
-  const mosh = !appKey && moshEnabled(env) && raw?.mosh !== false ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }) : null;
+  // shell_node (`/connect shell`): the person's own `$(cmd)` runs in their workspace VM on that node.
+  const mosh = !appKey && moshEnabled(env) && raw?.mosh !== false ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null, shell_node: shellNodeOf(raw?.shell_node) }) : null;
 
   // An Expert (model "expert:<slug>"): the signed manifest applied to this
   // turn, behind the Experts trial / subscription gate (lib/experts).

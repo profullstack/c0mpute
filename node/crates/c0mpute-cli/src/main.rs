@@ -68,6 +68,8 @@ mod text;
 mod tools_cli;
 mod train;
 mod webhook;
+mod workspace_agent;
+mod workspace_cli;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -647,6 +649,24 @@ enum Cmd {
     Fleet {
         #[command(subcommand)]
         cmd: account_cli::FleetCmd,
+    },
+    /// Your nodes, the apps on them and your hosting sites: `c0mpute connect list`.
+    Connect {
+        #[command(subcommand)]
+        cmd: workspace_cli::ConnectCmd,
+    },
+    /// Files in a node's workspace (a devvm or Kata VM on that node, never
+    /// the host): `c0mpute files <node> ls|cat|put|rm|mv|mkdir ...`.
+    Files {
+        /// Node id, label or name (`c0mpute connect list`).
+        node: String,
+        #[command(subcommand)]
+        cmd: workspace_cli::FilesCmd,
+    },
+    /// Workspaces on this node (`status`, `audit`), and `run <node> -- <cmd>`.
+    Workspace {
+        #[command(subcommand)]
+        cmd: workspace_cli::WorkspaceCmd,
     },
 
     /// Chat with open models on the c0mpute network (`c0mpute chat login`,
@@ -2396,6 +2416,8 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Apps { cmd } => run_apps(cmd).await,
         Cmd::Swarm { cmd } => swarm_cli::run(cmd, &config_path).await,
         Cmd::Build(args) => container_cli::run_build(args, &config_path).await,
+        // `c0mpute run <node> -- <cmd>`: in that node's workspace VM.
+        Cmd::Run(args) if args.node.is_some() => workspace_cli::run(args.node.as_deref().unwrap_or(""), &args.cmd, None).await,
         Cmd::Run(args) => container_cli::run_run(args, &config_path).await,
         Cmd::Containers { cmd } => container_cli::run_containers(cmd, &config_path),
         Cmd::Train { args } => train::run(&args).await,
@@ -2521,6 +2543,9 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Whoami { json, url } => account_cli::whoami(url.as_deref(), json).await,
         Cmd::Node { cmd } => account_cli::node(cmd).await,
         Cmd::Fleet { cmd } => account_cli::fleet(cmd).await,
+        Cmd::Connect { cmd } => workspace_cli::connect(cmd).await,
+        Cmd::Files { node, cmd } => workspace_cli::files(node, cmd).await,
+        Cmd::Workspace { cmd } => workspace_cli::workspace(cmd).await,
         Cmd::Webhook { args } => webhook::run(&args).await,
         Cmd::Infernet { args } if args.first().map(String::as_str) == Some("text") => {
             text::run(&args[1..]).await
@@ -3169,6 +3194,9 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // Fleet commands from the operator's account (pause, resume,
             // update, restart), once this node is linked (`c0mpute node link`).
             fleet_agent::spawn();
+            // Workspaces: the owner's /files and /run, only inside a devvm or
+            // Kata VM on this node (fails closed without one; docs/workspaces.md).
+            workspace_agent::spawn();
             // Rent-a-shell / rent-a-desktop host (opt-in `rent` role, DIP 0038).
             if cfg.roles.contains(&Role::Rent) {
                 rent_agent::spawn(cfg.clone());
