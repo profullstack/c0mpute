@@ -1,5 +1,5 @@
 import { gateGeneration } from "@/lib/chat/adult";
-import { isVideoJobId, parseVideoRequest, preferWait } from "@/lib/chat/videos";
+import { isVideoJobId, parseVideoRequest, preferWait, upstreamVideoBody } from "@/lib/chat/videos";
 import { balanceFor, currentUser, env, headerTimeout, infernet, infernetFor, json, rateLimit, recordJob, sameOrigin, unauthorized } from "@/lib/chat/server";
 import { billingSubject } from "@/lib/chat/billed-subject";
 
@@ -37,7 +37,8 @@ export async function POST(req: Request) {
   if (!sameOrigin(req)) return err(403, "cross-site request refused");
   const rl = rateLimit(`video:${user.id}`, 6);
   if (!rl.ok) return err(429, "rate limit: too many videos this hour", { "retry-after": String(rl.retryAfter) });
-  const parsed = parseVideoRequest(await req.json().catch(() => null), { adultModel: env("C0MPUTE_ADULT_VIDEO_MODEL") || undefined });
+  const raw = await req.json().catch(() => null);
+  const parsed = parseVideoRequest(raw, { adultModel: env("C0MPUTE_ADULT_VIDEO_MODEL") || undefined });
   if (typeof parsed === "string") return err(400, parsed);
   const gate = gateGeneration(
     user,
@@ -51,7 +52,7 @@ export async function POST(req: Request) {
     upstream = await infernetFor(billingSubject(user))("/api/chat/video", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(parsed),
+      body: JSON.stringify(upstreamVideoBody(parsed, raw)),
       signal: AbortSignal.timeout(20_000),
     });
   } catch (e) {

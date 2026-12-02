@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { gateGeneration } from "./adult";
-import { describeVideoProgress, MAX_WAIT_S, parseVideoCommand, parseVideoRequest, preferWait, videoPollOutcome, videoRequestBody } from "./videos";
+import { describeVideoProgress, MAX_WAIT_S, parseVideoCommand, parseVideoRequest, preferWait, upstreamVideoBody, videoPollOutcome, videoRequestBody } from "./videos";
 
 describe("videos", () => {
   test("defaults to Wan 2.2 5B (a 30 s clip upstream), text only", () => {
@@ -102,5 +102,22 @@ describe("videos", () => {
     expect(videoPollOutcome(502, { error: { message: "worker crashed" } })).toEqual({ kind: "failed", message: "worker crashed" });
     expect(videoPollOutcome(404, { error: { message: "This video job expired" } })).toEqual({ kind: "failed", message: "This video job expired" });
     expect(videoPollOutcome(422, { error: { message: "refused by the content policy" } })).toEqual({ kind: "failed", message: "refused by the content policy" });
+  });
+});
+
+describe("default model falls back upstream", () => {
+  test("leaves the default model out of the chat body and the network body", () => {
+    const cmd = parseVideoCommand("/video a paper boat") as { prompt: string; model: string };
+    expect(videoRequestBody(cmd, false)).toEqual({ prompt: "a paper boat" });
+    const raw = { prompt: "a paper boat" };
+    expect(upstreamVideoBody(parseVideoRequest(raw) as never, raw)).toEqual({ prompt: "a paper boat" });
+  });
+  test("keeps a named model and an adult clip's model", () => {
+    const raw = { prompt: "x", model: "wan2.2-ti2v-5b" };
+    expect(upstreamVideoBody(parseVideoRequest(raw) as never, raw)).toEqual({ prompt: "x", model: "wan2.2-ti2v-5b" });
+    const adult = { prompt: "x", adult: true };
+    expect(upstreamVideoBody(parseVideoRequest(adult) as never, adult)).toEqual({ prompt: "x", model: "wan2.2-ti2v-5b", adult: true });
+    const cmd = parseVideoCommand("/video --model wan2.1-t2v-1.3b waves") as { prompt: string; model: string };
+    expect(videoRequestBody(cmd, false)).toEqual({ prompt: "waves", model: "wan2.1-t2v-1.3b" });
   });
 });
