@@ -17,6 +17,7 @@ import { sha256Hex } from "../accounts/fleet";
 import { looksLikePeerId, verifyPeerSignature } from "../accounts/peer";
 import { SKEW_S } from "../accounts/node-auth";
 import type { AccountStore } from "../accounts/store";
+import { dottedPrefix } from "../chat/shell-connect";
 import { MAX_OUTPUT_BYTES, MAX_PENDING_PER_NODE, opSummary, RUN_FINAL, WS_PREFIX, WS_TTL_MS, type Chunk, type OpName, type RunView, type WsOp } from "./shared";
 
 const SCHEMA = [
@@ -104,7 +105,8 @@ export function resolveNode(nodes: FleetNode[], q: string): FleetNode | string {
   const pick = (list: FleetNode[]) => (list.length === 1 ? list[0] : list.length > 1 ? `"${q}" matches ${list.length} nodes (${list.map((n) => n.node).join(", ")}): use the node id` : null);
   const e = pick(exact);
   if (e) return e;
-  const prefix = nodes.filter((n) => [n.label, n.node_state?.name, n.node_state?.hostname].filter(Boolean).some((s) => String(s).toLowerCase().split(".")[0] === k));
+  // Leading dotted parts: `seed` and `seed.vienna` both name seed.vienna.profullstack.com.
+  const prefix = nodes.filter((n) => [n.label, n.node_state?.name, n.node_state?.hostname].filter(Boolean).some((s) => dottedPrefix(String(s), k)));
   return pick(prefix) ?? `not one of your nodes: ${q} (try /connect list)`;
 }
 

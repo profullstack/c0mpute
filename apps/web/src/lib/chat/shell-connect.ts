@@ -28,12 +28,23 @@ export function shellNodeOf(raw: unknown): string | null {
   return typeof raw === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(raw) ? raw : null;
 }
 
-/** The node `want` names, the way /run resolves it: id, label, or the label's first part. */
+/**
+ * Does `want` name `name` by its leading dotted parts? `apps` and `apps.buffalo`
+ * both name `apps.buffalo.profullstack.com` (2026-12-02: `/connect shell
+ * apps.buffalo` said "no node", only `apps` or the full name worked).
+ */
+export const dottedPrefix = (name: string, want: string) => {
+  const n = name.toLowerCase();
+  const w = want.toLowerCase().replace(/\.+$/, "");
+  return !!w && (n === w || n.startsWith(`${w}.`));
+};
+
+/** The node `want` names, the way /run resolves it: id, label, or the label's leading dotted parts. */
 export function pickShellNode(nodes: ShellNode[], want: string): ShellNode | null {
   const w = want.trim().toLowerCase();
   const exact = nodes.filter((n) => [n.node, n.label].filter(Boolean).some((s) => String(s).toLowerCase() === w));
   if (exact.length === 1) return exact[0];
-  const prefix = nodes.filter((n) => (n.label ?? "").toLowerCase().split(".")[0] === w);
+  const prefix = nodes.filter((n) => dottedPrefix(n.label ?? "", w));
   return prefix.length === 1 ? prefix[0] : null;
 }
 
