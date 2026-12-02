@@ -1082,6 +1082,8 @@ impl Supervisor {
                 egress_guard: Some(cfg.egress_guard),
                 require_egress_guard: Some(cfg.require_egress_guard),
                 max_disk_mb: Some(cfg.max_disk_mb),
+                isolation: Some(cfg.isolation.clone()),
+                vm_runtime: Some(cfg.vm_runtime.clone()),
                 ..Default::default()
             },
         )

@@ -218,6 +218,7 @@ owners = []           # owner keys whose apps this node runs; empty = anyone's
 egress_guard = true           # keep apps off your LAN, the host and metadata addresses
 require_egress_guard = true   # default: run no apps unless that guard is in place
 max_disk_mb = 2048            # per app: state volume plus writes inside the container
+isolation = "auto"            # a VM per app when docker has a VM runtime (below)
 ```
 
 Every gateway routes to apps whether or not it runs any.
@@ -237,6 +238,53 @@ LAN database must be run on a trusted dedicated host with explicit restrictions:
 `egress_guard = false` **and** `require_egress_guard = false`; do not expose
 that host to arbitrary app owners. The current guard is IPv4 only; treat
 IPv6 exposure as unverified until an IPv6 policy is implemented and tested.
+
+### Isolation: a VM per app
+
+A container shares the host's kernel, so a kernel bug reachable from inside an
+app is a way onto the node. With a VM runtime in docker, each app instead runs
+in its own small KVM virtual machine with its own guest kernel (Kata
+Containers), and the same container limits apply inside it: dropped
+capabilities, memory/CPU/pids caps, the guarded network, loopback-only
+publishing. Images, secrets, snapshots, failover and the proxy work as before.
+
+```toml
+[apps]
+isolation = "auto"   # default: a VM per app when docker has a VM runtime, else a container
+# isolation = "vm"         # VMs only: without a VM runtime this node runs no apps
+# isolation = "container"  # never a VM
+vm_runtime = ""      # docker runtime name to use; blank = the first of kata, kata-qemu,
+                     # kata-runtime, kata-clh, kata-fc that `docker info` lists
+```
+
+The node logs which one it uses at start, and checks again at every app start,
+so a VM runtime added later is used from the next start (running apps move to
+it as they are restarted or fail over). To add one on Linux (needs `/dev/kvm`):
+
+```sh
+# 1. Install Kata Containers 3.x: unpack the release's kata-static tarball
+#    (https://github.com/kata-containers/kata-containers/releases) at /, which
+#    puts everything under /opt/kata, then put its shim on PATH:
+sudo ln -sf /opt/kata/bin/containerd-shim-kata-v2 /usr/local/bin/containerd-shim-kata-v2
+# 2. Register it with docker: merge into /etc/docker/daemon.json
+#      { "runtimes": { "kata": { "runtimeType": "io.containerd.kata.v2" } } }
+#    and reload (a reload, not a restart: running containers keep running)
+sudo systemctl reload docker
+# 3. Check: a different kernel answers inside
+docker run --rm --runtime kata alpine uname -r
+```
+
+Each VM costs some memory on top of the app's own limit (the guest kernel and
+agent, about 100-200 MiB); lower Kata's `default_memory` in
+`/opt/kata/share/defaults/kata-containers/configuration.toml` on small hosts.
+gVisor (`runsc`) is not counted as a VM runtime.
+
+**devvm is not the app runtime.** The installer also puts
+[devvm](https://devvm.dev) on nodes that can run VMs (`--no-devvm` skips it;
+`c0mpute install devvm` adds it later). It gives an operator or an agent a VM
+per project folder for builds and untrusted code. It is built for one person's
+machine (a VM per folder, guest ports forwarded to the same port on host
+loopback, no snapshots), so hosted apps use the docker VM runtime above.
 
 ### Non-root workers
 
