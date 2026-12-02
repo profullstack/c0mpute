@@ -50,7 +50,7 @@ export type CallInput = { tool: string; args?: Record<string, unknown>; connecti
 
 export type CallResult =
   | { ok: true; call_id: string; tool: string; result: unknown; cost_usd: number; free: boolean; free_left: number | null; connection_id: string | null; verdict: string; duration_ms: number; note?: string }
-  | { ok: false; call_id: string; tool: string; status: number; code: string; error: string; cost_usd: 0; connection_id: string | null; verdict: string | null; duration_ms: number; balance_usd?: number | null };
+  | { ok: false; call_id: string; tool: string; status: number; code: string; error: string; cost_usd: 0; connection_id: string | null; verdict: string | null; duration_ms: number; balance_usd?: number | null; retry_after?: number };
 
 /** Tools this caller can run now: enabled, and (for linked-account tools) a live connection of that provider. */
 export function availableTools(tools: ToolSpec[], env: Env, connections: Connection[], callerMayConnect: boolean): ToolSpec[] {
@@ -144,7 +144,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
       .catch((e) => console.error("tools ledger write failed", e));
     return r;
   };
-  const fail = (status: number, code: string, error: string, extra: { balance_usd?: number | null } = {}) =>
+  const fail = (status: number, code: string, error: string, extra: { balance_usd?: number | null; retry_after?: number } = {}) =>
     finish({ ok: false, call_id: callId, tool: input.tool, status, code, error: scrub(error, [secret]), cost_usd: 0, connection_id: connectionId, verdict: verdictText(verdict), duration_ms: now() - t0, ...extra });
 
   try {
@@ -210,7 +210,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
     } catch (e) {
       if (freeDay) await deps.store.untakeFree(caller.owner, freeDay).catch(() => {});
       if (e instanceof ToolError && e.code === "auth" && conn) await deps.store.setStatus(caller.owner, conn.id, "error").catch(() => {});
-      if (e instanceof ToolError) return fail(e.status, e.code, e.message);
+      if (e instanceof ToolError) return fail(e.status, e.code, e.message, e.retryAfter ? { retry_after: e.retryAfter } : {});
       return fail(502, "tool_error", e instanceof Error ? e.message : String(e));
     }
     if (conn) await deps.store.touch(caller.owner, conn.id).catch(() => {});
@@ -260,7 +260,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
 
 /** A result as the text a model reads: compact JSON, cut to `max` characters. */
 export function resultForModel(r: CallResult, max = 8000): string {
-  if (!r.ok) return JSON.stringify({ error: r.error, code: r.code });
+  if (!r.ok) return JSON.stringify({ error: r.error, code: r.code, ...(r.retry_after ? { retry_after: r.retry_after } : {}) });
   const text = JSON.stringify(r.result ?? null);
   return text.length > max ? `${text.slice(0, max)}…(cut; ${text.length} chars in all)` : text;
 }

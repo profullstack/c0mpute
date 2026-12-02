@@ -3,8 +3,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { SignInOptions } from "@/components/sign-in-options";
 
-type Provider = { id: string; name: string; token: { label: string; hint: string; docs: string } | null; oauth: "enabled" | "coming soon" | null; connectable: boolean };
-type Conn = { id: string; provider: string; label: string; auth_kind: string; account: string | null; base_url: string | null; header: string | null; status: string; created_at: string; last_used_at: string | null };
+type Field = { key: string; label: string; placeholder: string | null; secret: boolean; optional: boolean };
+type Provider = { id: string; name: string; blurb: string | null; token: { label: string; hint: string; docs: string } | null; fields: Field[]; oauth: "enabled" | "coming soon" | null; connectable: boolean };
+type Conn = { id: string; provider: string; label: string; auth_kind: string; account: string | null; base_url: string | null; header: string | null; fields: Record<string, string> | null; status: string; created_at: string; last_used_at: string | null };
 type Call = { id: string; tool: string; via: string; status: string; cost_usd: number; free: boolean; duration_ms: number; verdict: string | null; created_at: string; error: string | null };
 type Settings = { firewall: boolean; has_key: boolean; fail_reads: "open" | "closed"; fail_writes: "open" | "closed" };
 
@@ -28,6 +29,7 @@ export function ConnectionsApp({ connected, error }: { connected: string | null;
   const [msg, setMsg] = useState<string | null>(connected ? `${connected} connected.` : null);
   const [err, setErr] = useState<string | null>(error ? `Sign-in did not finish: ${error}` : null);
   const [form, setForm] = useState({ provider: "github", token: "", label: "", base_url: "", header: "" });
+  const [fields, setFields] = useState<Record<string, string>>({});
   const [tcKey, setTcKey] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -75,6 +77,16 @@ export function ConnectionsApp({ connected, error }: { connected: string | null;
     );
 
   const sel = state.providers.find((p) => p.id === form.provider);
+  const byName = (a: Provider, b: Provider) => (a.id === "http" ? 1 : b.id === "http" ? -1 : a.name.localeCompare(b.name));
+  const withToken = state.providers.filter((p) => p.token).sort(byName);
+  const signInOnly = state.providers.filter((p) => !p.token).sort(byName);
+  const docsHost = (u: string) => {
+    try {
+      return new URL(u).host;
+    } catch {
+      return u;
+    }
+  };
   return (
     <div className="space-y-6 text-sm leading-6">
       {msg && <p className="border border-[var(--color-accent-dim)] p-3 accent">{msg}</p>}
@@ -87,13 +99,13 @@ export function ConnectionsApp({ connected, error }: { connected: string | null;
       <section className={card}>
         <h2 className="font-bold">Your linked accounts</h2>
         {state.conns.length === 0 ? (
-          <p className="text-[var(--color-dim)]">None yet. Instant tools (NicheDB, ThreatCrush reputation, r4ck, readm3) work without one.</p>
+          <p className="text-[var(--color-dim)]">None yet. Instant tools (NicheDB, ThreatCrush reputation, r4ck, readm3) work without one. Link GitHub, GitLab, Slack, Discord, Telegram, Notion, Linear, Jira, Confluence, Asana, Trello, ClickUp, Airtable, HubSpot, Shopify, Zendesk, Intercom, Cloudflare, Vercel, Sentry, PagerDuty, Mailchimp, Supabase, Todoist, Figma or any HTTPS API below.</p>
         ) : (
           <ul className="space-y-2">
             {state.conns.map((c) => (
               <li key={c.id} className="flex flex-wrap items-center gap-2 justify-between border-t border-[var(--color-rule)] pt-2">
                 <span>
-                  <b>{c.label}</b> <span className="text-[var(--color-dim)]">{c.provider}{c.account ? ` · ${c.account}` : ""}{c.base_url ? ` · ${c.base_url}` : ""} · {c.auth_kind} · {c.status} · used {day(c.last_used_at)}</span>
+                  <b>{c.label}</b> <span className="text-[var(--color-dim)]">{c.provider}{c.account ? ` · ${c.account}` : ""}{c.fields?.site ? ` · ${c.fields.site}.atlassian.net` : c.fields?.shop ? ` · ${c.fields.shop}.myshopify.com` : c.fields?.subdomain ? ` · ${c.fields.subdomain}.zendesk.com` : ""}{c.base_url ? ` · ${c.base_url}` : ""} · {c.auth_kind} · {c.status} · used {day(c.last_used_at)}</span>
                   <br />
                   <code className="text-xs">{c.id}</code>
                 </span>
@@ -110,15 +122,32 @@ export function ConnectionsApp({ connected, error }: { connected: string | null;
         <h2 className="font-bold">Link an account</h2>
         <label className="block">
           provider{" "}
-          <select className={input} value={form.provider} onChange={(e) => setForm({ ...form, provider: e.target.value })}>
-            {state.providers.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-                {!p.connectable ? " (coming soon)" : ""}
-              </option>
-            ))}
+          <select
+            className={input}
+            value={form.provider}
+            onChange={(e) => {
+              setForm({ ...form, provider: e.target.value });
+              setFields({});
+            }}
+          >
+            <optgroup label="Paste a token">
+              {withToken.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Sign in">
+              {signInOnly.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                  {!p.connectable ? " (coming soon)" : ""}
+                </option>
+              ))}
+            </optgroup>
           </select>
         </label>
+        {sel?.blurb && <p className="text-[var(--color-dim)]">{sel.blurb}</p>}
         {sel?.oauth === "enabled" && (
           <p>
             <a className={btn} href={`/api/v1/connections/oauth/start?provider=${sel.id}`}>
@@ -138,14 +167,31 @@ export function ConnectionsApp({ connected, error }: { connected: string | null;
                   token: form.token,
                   label: form.label || undefined,
                   ...(form.provider === "http" ? { base_url: form.base_url, header: form.header || undefined } : {}),
+                  ...(sel?.fields?.length ? { fields } : {}),
                 });
                 setForm({ ...form, token: "", label: "" });
+                setFields({});
               }, "Linked. The token was checked and sealed; it will not be shown again.");
             }}
           >
             <p className="text-[var(--color-dim)]">
-              {sel.token.hint} <a href={sel.token.docs} target="_blank" rel="noreferrer">get one</a>
+              {sel.token.hint}{" "}
+              <a href={sel.token.docs} target="_blank" rel="noreferrer">
+                create one at {docsHost(sel.token.docs)}
+              </a>
             </p>
+            {sel.fields.map((f) => (
+              <input
+                key={f.key}
+                className={input}
+                type={f.secret ? "password" : "text"}
+                autoComplete="off"
+                placeholder={`${f.label}${f.placeholder ? `: ${f.placeholder}` : ""}`}
+                value={fields[f.key] ?? ""}
+                onChange={(e) => setFields({ ...fields, [f.key]: e.target.value })}
+                required={!f.optional}
+              />
+            ))}
             {form.provider === "http" && (
               <>
                 <input className={input} placeholder="https://api.example.com/v1" value={form.base_url} onChange={(e) => setForm({ ...form, base_url: e.target.value })} required />

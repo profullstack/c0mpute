@@ -90,8 +90,8 @@ describe("tool catalog", () => {
     expect(matchesPattern("nichedb.search", "*.search")).toBe(true);
     expect(matchesPattern("github.search_code", "*.search")).toBe(false);
     expect(matchesPattern("slack.post_message", "github.*")).toBe(false);
-    expect(filterTools(TOOLS, { providers: ["slack"] }).map((t) => t.name)).toEqual(["slack.post_message", "slack.list_channels"]);
-    expect(filterTools(TOOLS, { patterns: ["github.*"], tags: ["write"] }).map((t) => t.name)).toEqual(["github.create_issue", "github.comment_issue"]);
+    expect(filterTools(TOOLS, { providers: ["slack"] }).map((t) => t.name)).toEqual(["slack.post_message", "slack.list_channels", "slack.read_history", "slack.list_users", "slack.add_reaction"]);
+    expect(filterTools(TOOLS, { patterns: ["github.*"], tags: ["write"] }).map((t) => t.name)).toEqual(["github.create_issue", "github.comment_issue", "github.create_pull_request"]);
   });
   test("google and captcha are coming soon until configured; OAuth gated on env", () => {
     expect(toolEnabled(toolByName("google.gmail_search")!, noEnv)).toBe(false);

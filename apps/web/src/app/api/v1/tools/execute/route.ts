@@ -59,7 +59,7 @@ export async function POST(req: Request) {
   const rl = rateLimit(`tools:${user.id}`, Number(env("C0MPUTE_TOOLS_RPH")) > 0 ? Number(env("C0MPUTE_TOOLS_RPH")) : 600);
   if (!rl.ok) return json({ error: { code: "slow_down", message: "too many tool calls this hour" } }, 429, { "retry-after": String(rl.retryAfter) });
   const r = await executeTool(toolDeps(), callerFor(user), { tool: body.tool, args: args as Record<string, unknown>, connection_id: connectionId, via: "api", signal: req.signal });
-  return json(r, r.ok ? 200 : r.status);
+  return json(r, r.ok ? 200 : r.status, !r.ok && r.retry_after ? { "retry-after": String(r.retry_after) } : {});
 }
 
 function withCors(res: Response) {
