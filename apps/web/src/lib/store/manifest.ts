@@ -288,6 +288,12 @@ export function isTextFile(path: string, b: Uint8Array): boolean {
   return false;
 }
 
+/** Read-time filter for a repo tarball: what selectFiles could ever keep (so nothing else is held in memory). */
+export function worthKeeping(path: string, size: number): boolean {
+  if (size > MAX_FILE_BYTES || DROP_SEGMENT.test(path)) return false;
+  return TEXT_EXT.test(path) || /(^|\/)(Makefile|Dockerfile|LICEN[CS]E|COPYING|NOTICE|README)$/i.test(path) || size <= MAX_BINARY_BYTES;
+}
+
 /** Files of the plugin (relative to its root) we keep, and what we dropped and why. */
 export function selectFiles(files: FileTree, root: string): { kept: FileTree; skipped: { path: string; reason: string }[] } {
   const kept: FileTree = new Map();

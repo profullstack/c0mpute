@@ -162,3 +162,128 @@ export function writeTarGz(files: Map<string, Uint8Array>): Uint8Array {
 }
 
 export const sha256 = (b: Uint8Array | string) => createHash("sha256").update(b).digest("hex");
+
+/**
+ * Stream a .tar.gz: decompress and parse as bytes arrive, keeping only the
+ * entries `keep` accepts (by path and size). A big repo never sits in memory
+ * whole: the 1 GB app container was SIGKILLed when two ingests each unpacked
+ * a full repo tarball at once.
+ */
+export async function readTarGzStream(
+  body: AsyncIterable<Uint8Array>,
+  opts: { stripTop?: boolean; keep?: (path: string, size: number) => boolean; maxBytes?: number } = {},
+): Promise<Map<string, Uint8Array>> {
+  const { createGunzip } = await import("node:zlib");
+  const { Readable } = await import("node:stream");
+  const gunzip = createGunzip();
+  Readable.from(body).on("error", (e) => gunzip.destroy(e)).pipe(gunzip);
+  const out = new Map<string, Uint8Array>();
+  const max = opts.maxBytes ?? MAX_UNPACKED_BYTES;
+  let pending = new Uint8Array(0);
+  let total = 0;
+  let entries = 0;
+  // state
+  let need = 512; // bytes wanted for the current step
+  let mode: "header" | "data" | "pad" = "header";
+  let cur: { path: string | null; type: string; size: number; keep: boolean; parts: Uint8Array[]; got: number } | null = null;
+  let pax: Record<string, string> = {};
+  let longName: string | null = null;
+  let done = false;
+
+  const finishEntry = () => {
+    if (!cur) return;
+    const data = cur.parts.length === 1 ? cur.parts[0] : concat(cur.parts, cur.got);
+    if (cur.type === "x") pax = paxRecords(data);
+    else if (cur.type === "L") longName = cstr(data, 0, data.length);
+    else if (cur.keep && cur.path) out.set(cur.path, data);
+    cur = null;
+  };
+
+  const step = (buf: Uint8Array): number => {
+    // returns bytes consumed from buf
+    if (mode === "header") {
+      if (buf.length < 512) return 0;
+      const h = buf.subarray(0, 512);
+      if (h.every((x) => x === 0)) {
+        done = true;
+        return 512;
+      }
+      if (++entries > MAX_ENTRIES) throw new Error("archive has too many entries");
+      const size = octal(h, 124, 12);
+      const type = String.fromCharCode(h[156] || 48);
+      const magic = cstr(h, 257, 6);
+      let name = cstr(h, 0, 100);
+      const prefix = magic.startsWith("ustar") ? cstr(h, 345, 155) : "";
+      if (prefix) name = `${prefix}/${name}`;
+      let path: string | null = null;
+      let keep = false;
+      if (type === "x" || type === "L") keep = size <= 1024 * 1024;
+      else if (type === "0" || type === "\0" || type === "7") {
+        let p = pax.path ?? longName ?? name;
+        if (opts.stripTop) {
+          const i = p.indexOf("/");
+          p = i >= 0 ? p.slice(i + 1) : "";
+        }
+        path = safePath(p);
+        keep = !!path && (opts.keep ? opts.keep(path, size) : true);
+      }
+      if (type !== "x" && type !== "L" && type !== "g") {
+        pax = {};
+        longName = null;
+      }
+      cur = { path, type, size, keep, parts: [], got: 0 };
+      mode = size > 0 ? "data" : "header";
+      if (size === 0) finishEntry();
+      return 512;
+    }
+    if (mode === "data" && cur) {
+      const take = Math.min(buf.length, cur.size - cur.got);
+      if (cur.keep) cur.parts.push(buf.slice(0, take));
+      cur.got += take;
+      if (cur.got === cur.size) {
+        const padLen = (512 - (cur.size % 512)) % 512;
+        finishEntry();
+        mode = padLen ? "pad" : "header";
+        need = padLen;
+      }
+      return take;
+    }
+    // pad
+    const take = Math.min(buf.length, need);
+    need -= take;
+    if (need === 0) mode = "header";
+    return take;
+  };
+
+  for await (const chunk of gunzip as AsyncIterable<Buffer>) {
+    total += chunk.length;
+    if (total > max) {
+      gunzip.destroy();
+      throw new Error(`archive unpacks to over ${max / 1024 / 1024} MB`);
+    }
+    let buf = pending.length ? concat([pending, new Uint8Array(chunk)], pending.length + chunk.length) : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.length);
+    let off = 0;
+    while (!done && off < buf.length) {
+      const n = step(buf.subarray(off));
+      if (n === 0) break;
+      off += n;
+    }
+    pending = off < buf.length ? buf.slice(off) : new Uint8Array(0);
+    buf = pending;
+    if (done) {
+      gunzip.destroy();
+      break;
+    }
+  }
+  return out;
+}
+
+function concat(parts: Uint8Array[], len: number): Uint8Array {
+  const o = new Uint8Array(len);
+  let i = 0;
+  for (const p of parts) {
+    o.set(p, i);
+    i += p.length;
+  }
+  return o;
+}

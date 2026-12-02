@@ -3,9 +3,9 @@
 // commit, scan them (scan.ts) and only then list them. Nothing fetched is
 // ever executed here: files are parsed as text and stored as a bundle.
 
-import { blankEntry, buildPlugin, cleanName, githubRepo, joinPath, ManifestError, parseMarketplaceJson, readMarketplace, type FileTree, type Marketplace, type MarketplaceEntry, type PluginBuild } from "./manifest";
+import { blankEntry, buildPlugin, cleanName, githubRepo, joinPath, worthKeeping, ManifestError, parseMarketplaceJson, readMarketplace, type FileTree, type Marketplace, type MarketplaceEntry, type PluginBuild } from "./manifest";
 import { scanPlugin, type ScanDeps, type ScanReport } from "./scan";
-import { readTarGz, sha256, writeTarGz } from "./tar";
+import { readTarGzStream, sha256, writeTarGz } from "./tar";
 import type { PluginRow, StoreDb, Trust } from "./db";
 
 export type GithubDeps = { fetch?: typeof fetch; token?: string | null; api?: string; codeload?: string };
@@ -121,9 +121,10 @@ export async function fetchTree(deps: GithubDeps, repo: string, sha: string): Pr
   if (!r.ok) throw new IngestError(`could not download ${repo}@${sha.slice(0, 12)} (HTTP ${r.status})`, 502);
   const len = Number(r.headers.get("content-length") ?? 0);
   if (len > 80 * 1024 * 1024) throw new IngestError(`${repo} is over 80 MB`, 413);
-  const buf = new Uint8Array(await r.arrayBuffer());
+  if (!r.body) throw new IngestError(`empty download for ${repo}`, 502);
   try {
-    return readTarGz(buf, { stripTop: true });
+    // Streamed and filtered as it unpacks: only files a plugin could keep are held in memory.
+    return await readTarGzStream(r.body as unknown as AsyncIterable<Uint8Array>, { stripTop: true, keep: worthKeeping });
   } catch (e) {
     throw new IngestError(`could not read ${repo}@${sha.slice(0, 12)}: ${e instanceof Error ? e.message : e}`, 502);
   }
@@ -138,8 +139,18 @@ function subTree(files: FileTree, dir: string): FileTree {
   return out;
 }
 
-/** Ingest (or re-ingest) a marketplace and the plugins in it. */
-export async function ingestMarketplace(input: MarketplaceInput, opts: IngestOptions, deps: IngestDeps): Promise<IngestResult> {
+// One ingest at a time per process: each holds a repo's files and bundles in
+// memory, and the app runs in a 1 GB container.
+let lane: Promise<unknown> = Promise.resolve();
+
+/** Ingest (or re-ingest) a marketplace and the plugins in it (queued behind any ingest already running). */
+export function ingestMarketplace(input: MarketplaceInput, opts: IngestOptions, deps: IngestDeps): Promise<IngestResult> {
+  const run = lane.then(() => ingestNow(input, opts, deps));
+  lane = run.catch(() => {});
+  return run;
+}
+
+async function ingestNow(input: MarketplaceInput, opts: IngestOptions, deps: IngestDeps): Promise<IngestResult> {
   const say = opts.onProgress ?? (() => {});
   const source = sourceKey(input);
   let manifest: Marketplace;
