@@ -5,6 +5,9 @@ an API, an MCP server, a bot, a worker with a SQLite database. Any container
 image that serves HTTP on one port. The network keeps three copies of every
 app and runs one of them. Nothing coordinates this.
 
+Need a database? [`c0mpute db`](postgres.md) runs PostgreSQL + pgvector as
+an app like this one (DIP 0047).
+
 ```sh
 c0mpute apps deploy ./api --name api --port 8080 --state /data   # build, publish, run
 c0mpute apps secrets set api DATABASE_KEY=...                     # sealed to holders

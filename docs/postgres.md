@@ -1,0 +1,91 @@
+# c0mpute db: PostgreSQL + pgvector
+
+A Postgres 17 database with pgvector, run by the network the way
+[apps](apps.md) are: three copies on three nodes, one primary, failover when
+it goes away. You pay for what it uses (CPU, RAM, disk, egress), nothing
+flat. Design and roadmap: [DIP 0047](../dips/0047-postgres-on-c0mpute.md).
+
+```sh
+c0mpute db create shop                       # 3 copies, 512 MiB, 0.5 CPU
+c0mpute db url shop                          # base URL + token (owner only)
+c0mpute db sql shop "CREATE TABLE orders (id serial primary key, total numeric)"
+c0mpute db sql shop "INSERT INTO orders (total) VALUES (\$1)" --param 19.99
+c0mpute db sql shop "SELECT * FROM orders"
+c0mpute db scale shop --memory-mb 2048 --cpus 2   # Postgres resizes itself on restart
+c0mpute db status shop
+c0mpute db destroy shop --yes
+```
+
+## RAG in two commands
+
+```sh
+c0mpute rag ingest shop ./docs ./README.md --collection docs   # chunk, embed (embed.text), store
+c0mpute rag ask shop "how do refunds work?" --collection docs  # retrieve top 5, answer with sources
+c0mpute rag search shop "refund window"                        # just the matches
+```
+
+Embeddings run on c0mpute nodes (`bge-small-en-v1.5`, 384 dims, by
+default; `--model nomic-embed-text-v1.5` for 768). The answer comes from
+c0mpute inference.
+
+## The HTTP API
+
+Every gateway serves the database at `http://<gateway>:7777/a/<app_id>/`
+with `Authorization: Bearer <DB_TOKEN>`.
+
+```sh
+curl -H "authorization: Bearer $DB_TOKEN" -H 'content-type: application/json' \
+  -d '{"query":"SELECT $1::int + 1 AS n","params":[41]}' "$DB/v1/sql"
+# {"rows":[{"n":42}],"count":1,"command":"SELECT","ms":1}
+
+curl ... -d '{"items":[{"id":"a","vector":[0.1,0.2,0.3],"text":"hello","metadata":{"lang":"en"}}]}' \
+  "$DB/v1/collections/notes/upsert"
+curl ... -d '{"vector":[0.1,0.2,0.3],"k":5,"filter":{"lang":"en"}}' "$DB/v1/collections/notes/query"
+```
+
+| Route | What |
+|---|---|
+| `GET /health` | 200 when Postgres answers |
+| `GET /v1/info` | versions, size, connections, collections |
+| `POST /v1/sql` | `{query, params?}`: any SQL, `$1..$n` params |
+| `GET /v1/collections` | each collection's dim, metric and count |
+| `POST /v1/collections/<name>` | `{dim, metric}` (cosine, l2, ip) |
+| `POST /v1/collections/<name>/upsert` | `{items:[{id, vector, text?, metadata?}]}`, up to 1000 |
+| `POST /v1/collections/<name>/query` | `{vector, k?, filter?}` |
+| `POST /v1/collections/<name>/delete` | `{ids}` |
+| `DELETE /v1/collections/<name>` | drop it |
+
+Collections are ordinary tables (`vec_<name>`: `id`, `embedding vector(n)`,
+`text`, `metadata jsonb`) with an HNSW index, so plain SQL works on them too.
+Pass vectors to `/v1/sql` as text and cast: `$1::vector` with `"[0.1,0.2]"`.
+
+## What it costs
+
+The app meter's rates, per database: $0.01 per CPU-hour used, $0.002 per
+RAM GiB-hour, $0.004 per disk GiB-month, $0.01 per GiB sent out (inbound
+free). A 512 MiB database at full CPU all month is about $4.40; an idle one
+costs its RAM and disk. The meter runs today; charging your balance from it
+is DIP 0047 phase 3.
+
+## Limits today (DIP 0047 phase 1)
+
+- **HTTP only.** No `postgres://` URL yet (phase 2), so no `psql` or
+  wire-protocol drivers. Requests up to 700 KiB, responses up to 5 MiB,
+  12 s per statement.
+- **Failover can lose up to one snapshot interval** of writes (30 s by
+  default; `--snapshot-secs`). Streaming replicas are phase 2.
+- **1 GiB of data** at most, until WAL-based replication replaces the
+  snapshot tar.
+- Three copies need three nodes running apps with room; `db status` shows
+  how many hold it.
+
+## Running it by hand
+
+The CLI wraps an ordinary app deploy:
+
+```sh
+c0mpute apps secrets set shop POSTGRES_PASSWORD=... DB_TOKEN=...
+c0mpute apps deploy plugins/postgres/app --name shop --port 8080 --health /health \
+  --state /data --snapshot-secs 30 --memory-mb 512 --cpus 0.5 --replicas 3
+bash plugins/postgres/app/smoke.sh "http://127.0.0.1:7777/a/<app_id>" "$DB_TOKEN"
+```

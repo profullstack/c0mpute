@@ -1,0 +1,49 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md and dips/0047-postgres-on-c0mpute.md.
+#
+# Managed PostgreSQL 17 + pgvector as a c0mpute app: `c0mpute db create <name>` builds app/
+# (pgvector/pgvector:0.8.0-pg17 + a Bun HTTP API, server.ts) and deploys it with three copies,
+# state in /data snapshotted to the standbys, and failover. Priced only by the app meter
+# (apps/usage.rs: CPU-seconds, RAM GiB-hours, disk GiB-months, egress GiB); no flat fee.
+# `c0mpute rag ingest|ask` stores embed.text vectors in it and answers with c0mpute inference.
+#
+# Runs on nodes with the `apps` role (opt-in, docker + egress guard). Node code: none beyond the
+# apps runtime; CLI: node/crates/c0mpute-cli/src/db_cli.rs and rag_cli.rs.
+
+[module]
+id          = "postgres"
+name        = "c0mpute db — PostgreSQL + pgvector"
+version     = "0.3.152"
+kind        = "workload"
+category    = "data"
+status      = "partial"
+status_note = "Phase 1 of DIP 0047: runs today as a c0mpute app (three copies when three app nodes have room, snapshot failover with up to --snapshot-secs of writes at risk, 1 GiB data cap) behind an HTTP SQL and vector API. Not built yet: a postgres:// TCP endpoint, streaming replicas, health-based failover, charging the usage meter, autoscaling."
+builtin     = true
+description = "Managed PostgreSQL 17 with pgvector on the c0mpute network: three copies, failover, an HTTP SQL and vector API, RAG commands, priced by CPU, RAM, disk and egress used. No flat fee."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://c0mpute.com/docs#postgres"
+source      = "https://github.com/profullstack/c0mpute/tree/master/plugins/postgres"
+keywords    = ["postgres", "postgresql", "pgvector", "vector", "database", "rag", "embeddings", "dbaas"]
+
+[module.requirements]
+c0mpute      = ">=0.3.152"
+os           = ["linux"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["docker", "apps"]
+
+[module.workloads]
+"apps.run" = { command = "postgres+pgvector (plugins/postgres/app)", validation = "none" }
+
+[module.dispatch]
+mode = "container"
+
+[module.surfaces]
+cli = "c0mpute db create|url|sql|ls|status|scale|destroy; c0mpute rag ingest|ask|search"
+api = "https://<gateway>/a/<app_id>/v1/sql, /v1/collections/<name>/{upsert,query,delete}, /v1/info (Bearer DB_TOKEN)"
+mcp = "c0mpute apps mcp (apps tools) — db/rag tools: later"
+
+[module.config.defaults]
+memory_mb     = 512
+cpus          = 0.5
+replicas      = 3
+snapshot_secs = 30
