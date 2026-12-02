@@ -1,4 +1,4 @@
-# c0mpute db: PostgreSQL 17 + pgvector as a c0mpute app (see dips/0047-postgres-on-c0mpute.md).
+# c0mpute db: PostgreSQL 17 + pgvector + PostGIS as a c0mpute app (see dips/0047-postgres-on-c0mpute.md).
 #
 # Deployed by `c0mpute db create <name>` (or by hand: `c0mpute apps deploy plugins/postgres/app
 # --name <name> --port 8080 --health /health --state /data`). Postgres listens on 127.0.0.1 only;
@@ -8,6 +8,13 @@ FROM oven/bun:1.2.23-debian AS bun
 
 FROM pgvector/pgvector:0.8.0-pg17
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+# PostGIS 3 from the base image's apt.postgresql.org repo (server.ts runs CREATE EXTENSION postgis).
+# postgresql-17 is upgraded in the same step: the repo's PostGIS is built against the latest
+# 17.x minor and fails to load on an older server ("undefined symbol: heap_datum_check").
+# Minor upgrades keep the on-disk format, and pgvector is built for the major version.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-17 postgresql-17-postgis-3 postgresql-17-postgis-3-scripts \
+ && rm -rf /var/lib/apt/lists/*
 COPY entrypoint.sh server.ts /app/
 # Explicit modes: COPY keeps the build context's (often 0600), and everything runs as postgres.
 RUN chmod 0755 /app /app/entrypoint.sh && chmod 0644 /app/server.ts

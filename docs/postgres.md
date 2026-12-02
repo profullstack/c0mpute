@@ -1,6 +1,6 @@
-# c0mpute db: PostgreSQL + pgvector
+# c0mpute db: PostgreSQL + pgvector + PostGIS
 
-A Postgres 17 database with pgvector, run by the network the way
+A Postgres 17 database with pgvector and PostGIS, run by the network the way
 [apps](apps.md) are: three copies on three nodes, one primary, failover when
 it goes away. You pay for what it uses (CPU, RAM, disk, egress), nothing
 flat. Design and roadmap: [DIP 0047](../dips/0047-postgres-on-c0mpute.md).
@@ -48,6 +48,7 @@ curl ... -d '{"vector":[0.1,0.2,0.3],"k":5,"filter":{"lang":"en"}}' "$DB/v1/coll
 | `GET /health` | 200 when Postgres answers |
 | `GET /v1/info` | versions, size, connections, collections |
 | `POST /v1/sql` | `{query, params?}`: any SQL, `$1..$n` params |
+| `POST /v1/sql` + `readOnly` | `{query, params?, readOnly: true, maxRows?, timeoutMs?}`: one statement as the read-only role, see below |
 | `GET /v1/collections` | each collection's dim, metric and count |
 | `POST /v1/collections/<name>` | `{dim, metric}` (cosine, l2, ip) |
 | `POST /v1/collections/<name>/upsert` | `{items:[{id, vector, text?, metadata?}]}`, up to 1000 |
@@ -58,6 +59,36 @@ curl ... -d '{"vector":[0.1,0.2,0.3],"k":5,"filter":{"lang":"en"}}' "$DB/v1/coll
 Collections are ordinary tables (`vec_<name>`: `id`, `embedding vector(n)`,
 `text`, `metadata jsonb`) with an HNSW index, so plain SQL works on them too.
 Pass vectors to `/v1/sql` as text and cast: `$1::vector` with `"[0.1,0.2]"`.
+
+## Agents: read-only mode
+
+`POST /v1/sql` with `"readOnly": true` is the door for agent layers such as
+[agent.database.pit.world](https://agent.database.pit.world/#databases), which hold the
+owner token and hand agents their own scoped tokens.
+
+```sh
+curl ... -d '{"query":"SELECT name FROM places WHERE ST_DWithin(geom::geography, $1::geography, 1000)",
+              "params":["POINT(-122.4 37.8)"],"readOnly":true,"maxRows":100,"timeoutMs":5000}' "$DB/v1/sql"
+# {"rows":[...],"count":1,"command":"SELECT","ms":3,"truncated":false}
+```
+
+- The statement runs as `c0mpute_ro`: a login role in `pg_read_all_data` and nothing else (no
+  write grants, not a superuser, `default_transaction_read_only`), with a fresh password every
+  start. `COPY ... TO PROGRAM`, `pg_read_file`, `lo_export` and `SET ROLE` are closed to it.
+- It runs inside a `READ ONLY` transaction with `statement_timeout = timeoutMs` (1..12000,
+  default 12000). A write is refused by Postgres (`code` 25006), a timeout is `code` 57014.
+- Exactly one statement: `SELECT 1; COMMIT; DROP ...` and transaction or session control
+  (`BEGIN`, `SET`, `RESET`, ...) are refused with a 400 before Postgres sees them.
+- `maxRows` (1..10000, default 1000) cuts `rows`; `count` is the full count and `truncated`
+  says whether anything was cut.
+- `GET /v1/info` lists `capabilities` (`readOnly`, `postgis`) and `extensions`. A client should
+  not send `readOnly` to a database that does not advertise it: an older app ignores the flag.
+
+## PostGIS
+
+PostGIS 3 is installed and created at start (`CREATE EXTENSION postgis`), next to pgvector, so
+geometry and geography columns, `ST_DWithin`, `ST_AsGeoJSON` and spatial GiST indexes work in
+plain SQL. A database created before this keeps its old image until it is redeployed.
 
 ## What it costs
 
