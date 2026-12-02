@@ -25,6 +25,7 @@ pub mod container_run;
 pub mod crack;
 pub mod crawl;
 pub mod crowdgpt;
+pub mod mine;
 pub mod rea;
 pub mod diffusion;
 pub mod dm;

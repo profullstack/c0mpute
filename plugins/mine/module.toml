@@ -1,0 +1,69 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md and dips/0039-mining.md.
+#
+# Opt-in crypto mining on a node's IDLE GPU/CPU. The node runs XMRig (Monero /
+# RandomX on CPU, optional GPU backend) in a sandboxed container pointed at the
+# c0mpute HOUSE POOL, authenticating as its node identity. Shares settle
+# through the same provider-earnings ledger and payout rails c0mpute uses for
+# jobs, minus the 5% house fee (the same fee the job market takes). The
+# governor (node/crates/c0mpute-core/src/mine.rs) reuses the crowdgpt
+# idle-governor: mine only when the node has no paid work, stop the instant a
+# bid or job arrives.
+#
+# NOT cryptojacking: off by default, enabled only by the operator, mining the
+# operator's OWN hardware to the operator's OWN earnings account. There is no
+# buyer/auction side — no path where anyone points someone else's machine at
+# mining. A rentable-hashpower marketplace is explicitly out of scope (DIP).
+#
+# Reality: a paid job almost always out-earns mining per watt (so mining is
+# idle-only and preempted immediately), and CPU/GPU mining often loses to
+# electricity. The operator decides the power is worth it. XMRig is heavily
+# AV-flagged (cryptojackers abuse it); it runs only in this labelled container,
+# only when enabled, and our own ThreatCrush-running fleet nodes will not
+# enable it.
+#
+# Pinning: XMRig is installed at the reviewed version in the Dockerfile
+# (ARG XMRIG_VERSION), carried as an image label and checked by a unit test;
+# the runner never self-updates. Pulled at a reviewed tag, built locally from
+# plugins/mine/runner if the registry will not serve it (like crowdgpt).
+
+[module]
+id          = "mine"
+name        = "Mine — pooled crypto mining on idle GPU/CPU (5% house fee)"
+version     = "0.3.142"
+kind        = "donation"
+category    = "infrastructure"
+status      = "available"
+builtin     = true
+description = "Earn from a node's idle silicon: XMRig mines Monero (RandomX, CPU) or an optional GPU backend to the c0mpute house pool, settling through the provider-earnings ledger minus the 5% house fee. Opt-in, off by default, idle-only, preempted instantly by paid work. Mines the operator's own hardware to the operator's own account — not a rentable attack surface."
+author      = "Profullstack"
+license     = "MIT"
+keywords    = ["mine", "mining", "crypto", "monero", "xmrig", "randomx", "gpu", "cpu", "idle", "earnings"]
+
+[module.requirements]
+c0mpute      = ">=0.3.100"
+os           = ["linux"]
+arch         = ["x86_64"]
+capabilities = ["container"]
+hardware     = "CPU path: any Linux x86_64 with docker (RandomX wants ~2 GiB of cache RAM per worker for best rate). GPU path: NVIDIA GPU + docker with the NVIDIA container runtime and the xmrig-cuda plugin in the image."
+
+# Mining is not a job anyone bids on: kind = "donation" (earns the operator,
+# via the house pool + ledger). There is no [module.workloads] auction topic.
+[module.engine]
+xmrig = { version = "6.22.2", url = "https://github.com/xmrig/xmrig", license = "GPL-3.0-or-later", isolation = "separate process in the runner container; never linked or imported", note = "AV-flagged by design; runs only in the labelled container when the operator opts in" }
+
+[module.coins]
+monero = { algo = "rx/0", backends = ["cpu", "gpu"], default = true, note = "RandomX; the CPU-friendly, decentralized default" }
+
+[module.dispatch]
+mode  = "container"
+# Pulled at this reviewed tag; built locally from plugins/mine/runner if the
+# registry will not serve it. Digest-pinned once CI has published it (DIP).
+image = "ghcr.io/profullstack/c0mpute-mine-runner:stable"
+
+[module.surfaces]
+cli = "c0mpute mine"
+
+[module.config.defaults]
+backend = "cpu"
+coin    = "monero"
+pool    = "stratum+ssl://pool.c0mpute.com:443"
