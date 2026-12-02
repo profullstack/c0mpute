@@ -70,8 +70,9 @@ pub enum Kind {
 
 /// `w3bs.org/os:shell`: linuxserver's openssh-server at the same digest as
 /// [`Kind::Shell`], plus W3BS OS. Same env, port and CMD contract as the shell.
-/// Pinned to its multi-arch index digest (`w3bs.org/os@sha256:...`) once published.
-pub const W3BS_IMAGE: &str = "w3bs.org/os:shell";
+/// Multi-arch index digest (x86_64 + aarch64) of `w3bs.org/os:shell`, published 2026-12-02
+/// (profullstack/w3bs.org#323, cosign-signed in os-docker.yml).
+pub const W3BS_IMAGE: &str = "w3bs.org/os@sha256:fae91657daec5c25dd234876f347ecd0b9cc3e57e9ed9d9ea27dc0ed5ddc181d";
 
 impl Kind {
     pub fn name(self) -> &'static str {
