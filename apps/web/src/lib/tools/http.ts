@@ -85,7 +85,7 @@ export async function serverToolsChatResponse(a: { caller: Caller; opts: ServerT
   const session = newId("sess");
   const serverNames = new Set(chosen.map((t) => t.name));
   let first = true;
-  const work = runToolLoop({
+  const loop = runToolLoop({
     messages: a.req.messages,
     tooling,
     serverTools: serverNames,
@@ -104,6 +104,13 @@ export async function serverToolsChatResponse(a: { caller: Caller; opts: ServerT
       const r = await executeTool(deps, a.caller, { tool: name, args, connection_id: spec?.needs_connection ? (a.opts.connections[spec.provider as ProviderId] ?? null) : null, via: "chat", session, signal: a.signal });
       return { text: resultForModel(r), ok: r.ok, cost_usd: r.cost_usd, verdict: r.verdict, call_id: r.call_id, ms: r.duration_ms, ...(r.ok ? {} : { error: r.error }) };
     },
+  });
+  // A model that called tools and then wrote nothing (thinking used its whole
+  // output budget, seen with qwen3:4b on 12-02): ask once more for the answer.
+  const work = loop.then(async (r) => {
+    if (r.stopped !== "answer" || r.reply.calls.length || r.reply.content?.trim() || !r.trace.length) return r;
+    const text = stripThink((await callModel(a.upstream, r.model, [...r.messages, { role: "user", content: "Answer my question now from the tool results above, in plain words, citing the links they gave. Do not call any tool." }], a.req, a.signal)).text);
+    return { ...r, reply: { ...r.reply, content: text || null } };
   });
   const id = `chatcmpl-c0x-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   const summary = (r: { steps: number; stopped: string; cost_usd: number; trace: TraceEntry[] }) => ({ steps: r.steps, stopped: r.stopped, cost_usd: Math.round(r.cost_usd * 1e6) / 1e6, trace: r.trace });

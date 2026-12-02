@@ -93,6 +93,7 @@ export function withNetworkHint(messages: ChatMessage[]): ChatMessage[] {
 }
 
 export const CHAT_NETWORK_MAX_STEPS = 4;
+export const CHAT_NETWORK_MAX_TOKENS = 2000;
 
 /**
  * The network-tools answer for a chat request, or null to go on with plain
@@ -120,7 +121,8 @@ export async function networkToolsChat(a: {
   const res = await serverToolsChatResponse({
     caller: a.caller,
     opts: { patterns: CHAT_DEFAULT_TOOLS, maxSteps: CHAT_NETWORK_MAX_STEPS, connections: {} },
-    req: { ...a.req, messages: withNetworkHint(a.req.messages) },
+    // Room for a model that thinks before it answers (nodes default to 512 output tokens).
+    req: { ...a.req, messages: withNetworkHint(a.req.messages), max_tokens: Math.max(a.req.max_tokens ?? 0, CHAT_NETWORK_MAX_TOKENS) },
     rawModel: a.raw?.model,
     upstream: a.upstream,
     signal: a.signal,
