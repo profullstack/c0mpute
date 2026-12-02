@@ -77,6 +77,7 @@ const GUARD_CHECK_EVERY: Duration = Duration::from_secs(30);
 /// container's writable layer to answer).
 const DISK_CHECK_EVERY: Duration = Duration::from_secs(60);
 /// Logged once per run by a node that runs apps without the egress guard.
+const NO_VM_RUNTIME_NOTE: &str = "apps: isolation auto: docker has no VM runtime, so apps run as containers that share this host's kernel; install Kata Containers to give each app its own VM (docs/apps.md)";
 const OPEN_EGRESS_WARNING: &str = "apps: no egress guard on this node (it needs a root worker, or the root c0mpute-apps-guard service for a non-root one, iptables and [apps] egress_guard on): app containers can reach this machine's LAN, the host itself and cloud metadata addresses. Set [apps] require_egress_guard = true to run apps only behind the guard";
 
 /// How often things happen. Tests shrink these.
@@ -251,6 +252,9 @@ struct Inner {
     guard_checked: std::sync::Mutex<Option<Instant>>,
     /// Most disk one app may use (state plus writable layer); 0 = no limit.
     max_disk_bytes: u64,
+    /// `[apps] isolation` and `vm_runtime`: a VM per app or a container.
+    isolation: runtime::Isolation,
+    vm_runtime: String,
     /// The "apps can reach the LAN" warning has been logged this run.
     warned_open_egress: std::sync::atomic::AtomicBool,
     timing: Timing,
@@ -296,6 +300,9 @@ pub struct Options {
     pub egress_guard: Option<bool>,
     pub require_egress_guard: Option<bool>,
     pub max_disk_mb: Option<u64>,
+    /// `[apps] isolation` and `vm_runtime`; `None` reads the config file.
+    pub isolation: Option<String>,
+    pub vm_runtime: Option<String>,
     pub timing: Timing,
     /// To read images published as hosting sites.
     pub hosting: Option<Hosting>,
@@ -317,6 +324,8 @@ impl Default for Options {
             egress_guard: None,
             require_egress_guard: None,
             max_disk_mb: None,
+            isolation: None,
+            vm_runtime: None,
             timing: Timing::default(),
             hosting: None,
             dns: dns::Verifier::default(),
@@ -427,15 +436,37 @@ impl Apps {
             .filter(|(_, r)| r.verify())
             .collect();
         // Settings the caller did not pass come from the node's config file.
-        let file = match (opts.egress_guard, opts.require_egress_guard, opts.max_disk_mb) {
-            (Some(_), Some(_), Some(_)) => crate::config::AppsConfig::default(),
+        let all_passed = opts.egress_guard.is_some()
+            && opts.require_egress_guard.is_some()
+            && opts.max_disk_mb.is_some()
+            && opts.isolation.is_some()
+            && opts.vm_runtime.is_some();
+        let file = match all_passed {
+            true => crate::config::AppsConfig::default(),
             _ if !opts.hosts => crate::config::AppsConfig::default(),
             _ => crate::config::Config::load_raw(&crate::config::default_config_path()).unwrap_or_default().apps,
         };
         let require_egress_guard = opts.require_egress_guard.unwrap_or(file.require_egress_guard);
         let egress_guard = opts.egress_guard.unwrap_or(file.egress_guard) || require_egress_guard;
         let max_disk_mb = opts.max_disk_mb.unwrap_or(file.max_disk_mb);
+        let isolation_raw = opts.isolation.unwrap_or(file.isolation);
+        let (isolation, understood) = runtime::Isolation::parse(&isolation_raw);
+        let vm_runtime = opts.vm_runtime.unwrap_or(file.vm_runtime);
         let hosts = opts.hosts;
+        if hosts && !understood {
+            warn!("apps: [apps] isolation = {isolation_raw:?} is not auto, vm or container; read as \"vm\" (apps run only in a VM)");
+        }
+        if hosts {
+            let vm = runtime::pick_vm_runtime(&runtime::docker_runtimes().await, &vm_runtime);
+            match runtime::runtime_for(isolation, vm.as_deref()) {
+                Ok(Some(rt)) => info!("apps: isolation {}: each app runs in its own VM (docker runtime {rt})", isolation.as_str()),
+                Ok(None) if isolation == runtime::Isolation::Container => {
+                    info!("apps: isolation container: apps share this host's kernel ([apps] isolation)")
+                }
+                Ok(None) => info!("{NO_VM_RUNTIME_NOTE}"),
+                Err(e) => warn!("apps: {e}"),
+            }
+        }
         // The guard is iptables rules, which only root can add. A non-root
         // worker runs apps only while root keeps the guard in place for it
         // and attests that (the c0mpute-apps-guard service, see `guard`).
@@ -471,6 +502,8 @@ impl Apps {
             guard_down: std::sync::atomic::AtomicBool::new(guard_down),
             guard_checked: std::sync::Mutex::new(Some(Instant::now())),
             max_disk_bytes: max_disk_mb.saturating_mul(1 << 20),
+            isolation,
+            vm_runtime,
             rates: usage::Rates::from_config(&file.price_cpu_hour, &file.price_ram_gib_hour, &file.price_disk_gib_month, &file.price_egress_gib),
             meter: Default::default(),
             book: Default::default(),
@@ -1437,6 +1470,7 @@ impl Apps {
         let create = runtime::CreateOpts {
             network: self.app_network().await?,
             layer_quota_mb: runtime::layer_quota_mb(self.0.max_disk_bytes).await,
+            runtime: self.app_runtime().await?,
         };
         // Same floor as the disk watchdog: an app it would stop is not started.
         let (free, floor) = runtime::host_free().await;
@@ -1495,6 +1529,16 @@ impl Apps {
             warn!("{OPEN_EGRESS_WARNING}");
         }
         Ok(network)
+    }
+
+    /// The docker runtime this node's app containers run under: a VM runtime
+    /// (each app in its own KVM guest) when `[apps] isolation` allows one and
+    /// docker has one, else docker's default. With isolation "vm" and no VM
+    /// runtime nothing starts. Asked per start, so a VM runtime installed
+    /// later is used from the next app start on.
+    async fn app_runtime(&self) -> Result<Option<String>> {
+        let vm = runtime::pick_vm_runtime(&runtime::docker_runtimes().await, &self.0.vm_runtime);
+        runtime::runtime_for(self.0.isolation, vm.as_deref()).map_err(anyhow::Error::msg)
     }
 
     /// Measure one running app's disk use and stop it when it is over its

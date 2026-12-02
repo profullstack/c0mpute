@@ -1,0 +1,41 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# devvm (https://devvm.dev, MIT, github.com/devvmhq/devvm) makes a VM per
+# project folder (Lima: QEMU + KVM on Linux, Apple's Virtualization framework
+# on macOS) so coding agents and untrusted toolchains run in a VM instead of
+# on the node itself. Installed by default by c0mpute's install.sh where the
+# host can run VMs (Linux with /dev/kvm, Apple silicon); skip it with
+# --no-devvm. `c0mpute install devvm` installs or upgrades it later.
+#
+# Hosted apps (the `apps` role) do not run in devvm: it is a workstation tool
+# (one VM per folder, same-number localhost ports, no snapshots). They get the
+# same KVM boundary from a VM-backed docker runtime instead: `[apps] isolation`
+# (docs/apps.md).
+
+[module]
+id          = "devvm"
+name        = "devvm: a VM per project"
+version     = "0.3.158"
+kind        = "service"
+category    = "infrastructure"
+status      = "available"
+description = "Run coding agents and untrusted builds on a node inside a per-project KVM virtual machine instead of on the host. Installed by default where the machine can run VMs."
+author      = "devvmhq (packaged by Profullstack)"
+license     = "MIT"
+homepage    = "https://devvm.dev"
+source      = "https://github.com/devvmhq/devvm"
+keywords    = ["vm", "sandbox", "kvm", "qemu", "lima", "isolation", "agents"]
+
+[module.requirements]
+c0mpute      = ">=0.3.158"
+os           = ["linux", "darwin"]
+arch         = ["x86_64", "aarch64"]
+capabilities = []
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "devvm"
+# Standalone CLI in ~/.local/bin. `c0mpute devvm <args>` is not wrapped: run devvm directly.
+
+[module.surfaces]
+cli = "devvm"
