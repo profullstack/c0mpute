@@ -295,8 +295,8 @@ fn webp_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     let d = &b[20..];
     match chunk {
         b"VP8X" => {
-            let w = 1 + (d.get(4)?.to_owned() as u32 | (*d.get(5)? as u32) << 8 | (*d.get(6)? as u32) << 16);
-            let h = 1 + (*d.get(7)? as u32 | (*d.get(8)? as u32) << 8 | (*d.get(9)? as u32) << 16);
+            let w = 1 + u32::from_le_bytes([*d.get(4)?, *d.get(5)?, *d.get(6)?, 0]);
+            let h = 1 + u32::from_le_bytes([*d.get(7)?, *d.get(8)?, *d.get(9)?, 0]);
             Some((w, h))
         }
         b"VP8 " => {

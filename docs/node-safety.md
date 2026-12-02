@@ -108,6 +108,45 @@ sandbox = "auto"     # default: bubblewrap when it works, else sanitisation only
 
 `C0MPUTE_RENDER_SANDBOX` overrides the file.
 
+## Web page screenshots
+
+`crawl.screenshot` (part of the default `crawl` role) runs **your own**
+headless Chromium; the node installs none. At start it looks for one
+(`C0MPUTE_CHROMIUM`, then `chrome-headless-shell`, `chromium`,
+`chromium-browser`, `google-chrome` on PATH, then a Playwright download under
+`~/.cache/ms-playwright`) and launches it once on `about:blank`. Only if that
+works **with Chromium's own sandbox** does the node advertise
+`c0mpute:crawl:screenshot`; `c0mpute worker` logs `screenshot: serving` or the
+reason it is not (source: [`screenshot.rs`](../node/crates/c0mpute-core/src/screenshot.rs)).
+
+For every job:
+
+- a fresh, empty profile directory (deleted afterwards) and a cleared
+  environment: the page never sees your cookies, logins, cache or the
+  worker's environment variables;
+- DevTools over `--remote-debugging-pipe`, not a TCP port another local user
+  could connect to;
+- every request (page, redirects, images, scripts, websockets) goes through a
+  per-job proxy on loopback that resolves the host itself and connects only to
+  public addresses, on ports 80, 443 or 1024 and up. Chromium's own DNS is
+  switched off, and WebRTC may not use UDP outside the proxy, so the page cannot
+  reach your LAN, loopback services or a cloud metadata endpoint;
+- `file:`, `data:` and other non-http(s) URLs are refused; downloads are denied;
+  JavaScript dialogs are dismissed;
+- robots.txt `Disallow` is honoured for the page's path, unless the buyer says
+  it owns the site;
+- hard limits: 60 s per job (the browser's whole process group is killed), 64
+  MiB transferred, an 8 MiB image, 16384 px tall full-page captures.
+
+**Containers.** Docker's default seccomp profile does not let Chromium start
+its sandbox. Inside a container (`/.dockerenv`, `/run/.containerenv` or
+`$container` set) and only there, the node falls back to `--no-sandbox`, logs
+it, and relies on the container as the boundary. The official worker image
+does not include Chromium (it would add ~300 MB); build it with
+`--build-arg WITH_CHROMIUM=1` to add Debian's `chromium`.
+
+Turn screenshots off with `C0MPUTE_SCREENSHOT=0`.
+
 ## Models it serves
 
 - **House models** (on by default): the models Infernet lists at
@@ -163,7 +202,7 @@ hashed requester id, never the prompt.
 
 Outbound connections only; no port forwarding needed. Some workloads make
 outbound HTTP requests on a buyer's behalf from your IP (`crawl.fetch`,
-`workflow.step` http calls). Those are limited to public addresses, capped in size and
+`crawl.screenshot`, `workflow.step` http calls). Those are limited to public addresses, capped in size and
 time, and are listed in `c0mpute worker status` like every other workload. The node joins the
 libp2p mesh and advertises its capabilities, benchmark score and (if you set
 them) a nickname and referral handle, which appear on the public

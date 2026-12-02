@@ -738,6 +738,61 @@ grep -v '^#' urls.txt | xargs -P 8 -I{} curl -s http://127.0.0.1:8788/v1/jobs \\
         </P>
       </Section>
 
+      <Section h="screenshot" title="[ page screenshots ]">
+        <P>
+          <code>crawl.screenshot</code> takes a PNG, JPEG or WebP screenshot of
+          one public page with a worker&apos;s own headless Chromium and
+          returns the image with the final URL (after redirects), the HTTP
+          status, the page title and load timing. Only nodes where a Chromium
+          started headless <em>with its sandbox</em> advertise it (
+          <code>c0mpute:crawl:screenshot</code>); install one with{" "}
+          <code>apt install chromium</code> or{" "}
+          <code>npx playwright install chromium-headless-shell</code> and
+          restart the worker. Each job gets a fresh browser profile, and all
+          of its traffic goes through a proxy that connects only to public
+          addresses (checked again on every redirect and subresource), on
+          ports 80, 443 or 1024+. robots.txt Disallow is honoured for the
+          page&apos;s path; downloads are denied; 60 s, 64 MiB transferred and
+          an 8 MiB image at most.
+        </P>
+        <Code>
+{`# CLI: one screenshot through the network
+c0mpute crawl screenshot https://example.com -o example.png
+c0mpute crawl screenshot https://example.com --full-page --format jpeg --quality 70 -o page.jpg
+
+# c0mpute.com API (c0k_ key, or x402 per call): tool crawl.screenshot
+curl -s https://c0mpute.com/v1/tools/execute \\
+  -H "Authorization: Bearer $C0MPUTE_API_KEY" -H "content-type: application/json" \\
+  -d '{"tool":"crawl.screenshot","args":{"url":"https://example.com","width":1440,"height":900,"format":"png"}}'
+# {"ok":true,"call_id":"…","tool":"crawl.screenshot","cost_usd":0.0048,"result":{
+#   "url":"https://example.com/","final_url":"https://example.com/","status":200,"title":"Example Domain",
+#   "format":"png","mime":"image/png","width":1440,"height":900,"full_page":false,"size":20311,
+#   "sha256":"…","load_event":true,"timing":{"navigate_ms":412,"ttfb_ms":180,"dom_content_loaded_ms":230,"load_ms":240},
+#   "bytes_transferred":4012,"duration_ms":1650,"job_id":"…","worker_peer_id":"12D3KooW…","image_base64":"iVBORw0…"}}
+
+# your own gateway (c0mpute speech serve): JSON, or the raw image with Accept: image/*
+curl -s http://127.0.0.1:8787/v1/screenshot -H "Authorization: Bearer $SPEECH_TOKEN" \\
+  -H "accept: image/png" -d '{"url":"https://example.com"}' -o example.png
+
+# jobs bridge (c0mpute jobs serve)
+curl -s http://127.0.0.1:8788/v1/jobs -H "Authorization: Bearer $C0MPUTE_JOBS_TOKEN" \\
+  -d '{"workload":"crawl.screenshot","spec":{"v":1,"url":"https://example.com"},"max_price":0.01}'`}
+        </Code>
+        <P>
+          Arguments: <code>url</code> (required, http/https),{" "}
+          <code>width</code> 320-3840 (1440), <code>height</code> 240-4320
+          (900), <code>full_page</code> (up to 16384 px tall),{" "}
+          <code>format</code> png | jpeg | webp, <code>quality</code> 1-100
+          (JPEG/WebP, 80), <code>wait_ms</code> settle time after load (500,
+          max 10000), <code>timeout_ms</code> 5000-60000 (30000),{" "}
+          <code>user_agent</code>. A page the worker could not shoot
+          (robots.txt, a non-public address, a navigation error) is an error
+          with the reason and is not charged. Price: $0.0048 per screenshot
+          on c0mpute.com (our cost plus 20%; the first free tool calls of the
+          day apply).
+        </P>
+      </Section>
+
       <Section h="dbml" title="[ database schemas: dbml ]">
         <P>
           The <a href="https://dbml.db.pit.world">dbml.db</a> engine, served by
