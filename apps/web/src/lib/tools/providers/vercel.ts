@@ -20,7 +20,8 @@ export const vercel: ProviderModule = {
   prepare: (token, f) => {
     const t = (f.team_id ?? "").trim();
     if (t && !/^team_[A-Za-z0-9]{6,40}$/.test(t)) throw new Error("team_id: a Vercel team id (team_...), or leave it empty");
-    return { secret: token, fields: t ? { team_id: t } : {} };
+    const fields: Record<string, string> = t ? { team_id: t } : {};
+    return { secret: token, fields };
   },
   header: (t) => ({ authorization: `Bearer ${t}` }),
   verify: async (c) => (await c.get("/v2/user"))?.user?.username ?? null,

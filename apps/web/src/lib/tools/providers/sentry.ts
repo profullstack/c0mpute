@@ -20,7 +20,8 @@ export const sentry: ProviderModule = {
   prepare: (token, f) => {
     const r = (f.region ?? "").trim().toLowerCase();
     if (r && r !== "us" && r !== "de") throw new Error("region: us or de");
-    return { secret: token, fields: r === "de" ? { region: "de" } : {} };
+    const fields: Record<string, string> = r === "de" ? { region: "de" } : {};
+    return { secret: token, fields };
   },
   header: (t) => ({ authorization: `Bearer ${t}` }),
   verify: async (c) => {
