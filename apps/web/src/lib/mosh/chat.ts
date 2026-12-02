@@ -143,7 +143,7 @@ export async function connectReply(messages: ChatMessage[], deps: MoshDeps): Pro
   return [
     `Connected to ${t.label} (${t.peer_id.slice(-8)}, ${t.online ? "online" : "offline"}): ${probe}.`,
     "Every $(cmd) you type now runs on that machine, as the shell user its operator set; /disconnect goes back to the network sandbox.",
-    "The node needs c0mpute v0.3.150 or later with `[fleet] shell = true` in its config.toml (and `shell_user` when it runs as root).",
+    "The node needs c0mpute v0.3.159 or later with `[fleet] shell = true` in its config.toml (and `shell_user` when it runs as root).",
   ].join("\n");
 }
 

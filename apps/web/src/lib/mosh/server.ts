@@ -103,7 +103,7 @@ export function shellDepsFor(user: MoshUser): ShellDeps {
       const id = await fleet.enqueueShell(user.id, { node: t.node, peer_id: t.peer_id }, cmd, SHELL_TIMEOUT_SECS);
       const r = await fleet.waitResult(user.id, id, (SHELL_TIMEOUT_SECS + 35) * 1000);
       if (!r || r.status === "expired" || r.status === "queued" || r.status === "delivered") {
-        throw new Error(`${t.label} did not answer${t.online ? "" : " (it is offline)"}: it needs c0mpute v0.3.150+ running, linked to your account, with [fleet] shell = true`);
+        throw new Error(`${t.label} did not answer${t.online ? "" : " (it is offline)"}: it needs c0mpute v0.3.159+ running, linked to your account, with [fleet] shell = true`);
       }
       if (r.status !== "done") throw new Error(r.result || `the command ${r.status}`);
       let o: { code?: number | null; stdout?: string; stderr?: string; duration_ms?: number; timed_out?: boolean } = {};
