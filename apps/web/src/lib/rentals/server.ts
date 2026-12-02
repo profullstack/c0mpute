@@ -1,22 +1,16 @@
 // Server wiring for rentals (DIP 0038): SQLite Cloud, the Infernet house charge
 // (kinds rent.shell / rent.desktop / rent.w3bs / rent.browser / rent.mac), the balance check and the host list.
 
-import { balanceFor, cloudSql, env, infernet, json, siteUrl } from "../chat/server";
+import { balanceFor, cloudSql, env, json, siteUrl } from "../chat/server";
 import { houseFeeRate } from "../billing/house-fee";
 import { accountStore } from "../accounts/server";
 import { nodeKey } from "../earnings/store";
-import { createRentalsService, parseHosts, RentalError, type Charger, type RentalsService } from "./service";
+import { charge } from "./charge";
+import { createRentalsService, parseHosts, RentalError, type RentalsService } from "./service";
+
+export { charge };
 import { createRentalsStore } from "./store";
 
-const charge: Charger = async (subject, body) => {
-  try {
-    const r = await infernet(
-      "/api/v1/billing/usage-charge",
-      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ provider: "house", ...body }), signal: AbortSignal.timeout(15_000) },
-      { subject },
-    );
-    const data = ((await r.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
-    if (r.status >= 400) return { error: String(data.error ?? `billing answered ${r.status}`) };
     const dd = (data.data && typeof data.data === "object" ? data.data : data) as Record<string, unknown>;
     const bal = Number(dd.balance_usd);
     const balance_usd = Number.isFinite(bal) ? bal : null;

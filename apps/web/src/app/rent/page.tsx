@@ -31,6 +31,9 @@ export default async function RentPage() {
           <a href="https://w3bs.org/os">W3BS OS</a> (zsh, the w3bs CLI, node, git) and install any package from w3bs.org/packages.
         </p>
         <p className="text-sm leading-7">
+          Need a GPU? <a href="/rent/gpu">Rent a cloud GPU box by the hour</a> (RTX, A100, H100) and SSH in with your own key.
+        </p>
+        <p className="text-sm leading-7">
           Need just a browser? <a href="/rent/browser">A remote TronBrowser by the minute</a>: watch and drive it from any device, share a live view, or script it over CDP.
         </p>
       </header>
