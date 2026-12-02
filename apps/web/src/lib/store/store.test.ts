@@ -5,7 +5,7 @@ import type { Sql } from "../chat/store";
 import { parsePluginCommand } from "../chat/plugin-shared";
 import { parseYaml, splitFrontMatter } from "./frontmatter";
 import { buildPlugin, parseMarketplaceJson, readMarketplace, type FileTree } from "./manifest";
-import { readTar, readTarGz, safePath, sha256, writeTarGz } from "./tar";
+import { readTar, readTarGz, readTarGzStream, safePath, sha256, writeTarGz } from "./tar";
 import { chunks, codeBatches, scanPlugin, verdictOf, type Finding } from "./scan";
 import { createStoreDb, type StoreDb } from "./db";
 import { ingestMarketplace, parseMarketplaceInput } from "./ingest";
@@ -189,6 +189,20 @@ describe("tarballs", () => {
     const back = readTarGz(gz);
     expect(new TextDecoder().decode(back.get(long))).toBe("L");
     expect([...back.keys()].sort()).toEqual([...files.keys()].sort());
+  });
+  test("streaming read matches the buffered read and filters while it unpacks", async () => {
+    const long = `${"deep/".repeat(30)}x.md`;
+    const big = "y".repeat(700 * 1024);
+    const gz = writeTarGz(tree({ "top/a.md": "A", [`top/${long}`]: "L", "top/big.py": big, "top/tests/t.py": "t" }));
+    const chunked = async function* () {
+      for (let i = 0; i < gz.length; i += 777) yield gz.subarray(i, i + 777);
+    };
+    const all = await readTarGzStream(chunked(), { stripTop: true });
+    expect([...all.keys()].sort()).toEqual([...readTarGz(gz, { stripTop: true }).keys()].sort());
+    expect(new TextDecoder().decode(all.get(long))).toBe("L");
+    expect(all.get("big.py")?.length).toBe(big.length);
+    const kept = await readTarGzStream(chunked(), { stripTop: true, keep: (p, n) => n < 1024 && !p.startsWith("tests/") });
+    expect([...kept.keys()].sort()).toEqual([long, "a.md"].sort());
   });
   test("GitHub's top folder is stripped; climbing paths are dropped", () => {
     const gz = writeTarGz(tree({ "o-r-abc/x.md": "x", "o-r-abc/../../etc/passwd": "no" }));
