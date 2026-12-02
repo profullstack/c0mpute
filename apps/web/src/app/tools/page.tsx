@@ -8,7 +8,7 @@ import { TOOLKITS } from "@/lib/tools/toolkits/specs";
 
 const title = "c0mpute tools: real tools your agent can use, run on our server";
 const description =
-  "GitHub, Slack, Notion, Google and any HTTPS API with your linked accounts, plus keyless instant tools (NicheDB, ThreatCrush reputation, r4ck, readm3). The credential never reaches the model. From chat completions, a REST call, the CLI or a per-account MCP URL. Pay per call.";
+  "GitHub, GitLab, Slack, Discord, Telegram, Notion, Linear, Jira, Confluence, Asana, Trello, ClickUp, Airtable, HubSpot, Shopify, Zendesk, Intercom, Cloudflare, Vercel, Sentry, PagerDuty, Mailchimp, Supabase, Todoist, Figma and any HTTPS API with your linked accounts, plus keyless instant tools (NicheDB, ThreatCrush reputation, r4ck, readm3). The credential never reaches the model. From chat completions, a REST call, the CLI or a per-account MCP URL. Pay per call.";
 
 export const metadata: Metadata = {
   title,
@@ -33,7 +33,7 @@ export default function ToolsPage() {
         <p className="comment">// c0mpute tools</p>
         <h1 className="text-2xl font-bold accent">Tools your agent can actually use</h1>
         <p className="leading-relaxed">
-          Link GitHub, Slack, Notion, Google or any HTTPS API once. c0mpute keeps the credential encrypted and runs each tool call on
+          Link GitHub, GitLab, Slack, Discord, Jira, Linear, Shopify, HubSpot, Cloudflare, Supabase (and 15 more) or any HTTPS API once. c0mpute keeps the credential encrypted and runs each tool call on
           its own server, so neither the model nor your client ever sees it. Keyless <em>instant</em> tools over our public services
           work with no linked account at all. Use them from <code>/v1/chat/completions</code> (the server runs the tool loop), a
           direct REST call, the CLI, or a per-account MCP URL.
@@ -109,7 +109,7 @@ c0mpute tools run github.list_repos`}</CodeBlock>
         <ul className="list-disc pl-6 text-sm leading-6">
           <li>The c0mpute and Profullstack network tools are free (c0mpute.ask is billed like a chat turn) and do not count against the daily free calls.</li>
           <li>The first {FREE_CALLS_PER_DAY} successful tool calls a day are free, per account.</li>
-          <li>A linked-account call (GitHub, Slack, Notion, Google, http.request): {usd(CONNECTION_PRICE_USD)}.</li>
+          <li>A linked-account call (any linked provider, or http.request): {usd(CONNECTION_PRICE_USD)}.</li>
           <li>Instant tools: our cost plus 20% (prices below).</li>
           <li>Billed to your c0mpute balance only when a call succeeds. Add credit at <a href="/checkout">/checkout</a> (CoinPay).</li>
           <li>

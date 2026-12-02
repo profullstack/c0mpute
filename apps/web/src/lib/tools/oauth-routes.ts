@@ -7,7 +7,7 @@
 import { currentUser, env, json, siteUrl, unauthorized } from "../chat/server";
 import { apiError, errorResponse } from "./api";
 import { authorizeUrl, exchangeCode, OAuthError, pkcePair } from "./oauth";
-import { isProvider, oauthEnabled, PROVIDERS, type ProviderId } from "./providers";
+import { isProvider, oauthEnabled, PROVIDERS, PROVIDER_IDS, type ProviderId } from "./providers";
 import { callerFor, toolStore } from "./server";
 
 export async function oauthStart(req: Request): Promise<Response> {
@@ -16,7 +16,7 @@ export async function oauthStart(req: Request): Promise<Response> {
   if (user.token_kind === "oauth") return apiError(403, "forbidden", "use your own c0k_ key or the signed-in session");
   const url = new URL(req.url);
   const provider = url.searchParams.get("provider");
-  if (!isProvider(provider) || !PROVIDERS[provider].oauth) return apiError(400, "bad_request", "provider: google, github, slack or notion");
+  if (!isProvider(provider) || !PROVIDERS[provider].oauth) return apiError(400, "bad_request", `provider: one of ${PROVIDER_IDS.filter((id) => PROVIDERS[id].oauth).join(", ")}`);
   if (!oauthEnabled(PROVIDERS[provider], env)) return apiError(501, "coming_soon", `${PROVIDERS[provider].name} sign-in is coming soon; ${PROVIDERS[provider].token ? `connect with a ${PROVIDERS[provider].token!.label} instead (POST /api/v1/connections)` : "no token option for this provider"}`);
   try {
     const p = pkcePair();
@@ -42,7 +42,7 @@ export async function oauthCallback(req: Request, provider: ProviderId): Promise
     const pending = await toolStore().takePending(state);
     if (!pending || pending.provider !== provider) return back("error=expired");
     const t = await exchangeCode(provider, env, siteUrl(), code, pending.verifier);
-    await toolStore().add({ owner: pending.owner, provider, label: pending.label, auth_kind: "oauth2", secret: JSON.stringify(t.secret), meta: { expires_at: t.expires_at, ...(t.account ? { account: t.account } : {}) }, scopes: t.scopes });
+    await toolStore().add({ owner: pending.owner, provider, label: pending.label, auth_kind: "oauth2", secret: JSON.stringify(t.secret), meta: { expires_at: t.expires_at, ...(t.account ? { account: t.account } : {}), ...(t.fields ? { fields: t.fields } : {}) }, scopes: t.scopes });
     return back(`connected=${provider}`);
   } catch (e) {
     console.error(`tools oauth callback (${provider}):`, e instanceof Error ? e.message : e);

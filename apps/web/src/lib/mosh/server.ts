@@ -9,13 +9,14 @@ import { ExecError } from "../exec/service";
 import { execService } from "../exec/server";
 import type { MoshDeps } from "./chat";
 import { DEFAULT_EXEC_MAX_USD, type ExecOutcome } from "./sandbox";
+import { storePluginExec } from "../store/server";
 
 export type MoshUser = { id: string; coinpay_sub: string | null };
 
 const OPEN = new Set(["queued", "running"]);
 
 /** One command on the network, waited for: its outcome, or an Error that says why nothing came back. */
-export async function execOnNetwork(user: MoshUser, cmd: string, opts: { image?: string; max_usd?: number; timeout_secs?: number; stdin?: string; network?: boolean }): Promise<ExecOutcome> {
+export async function execOnNetwork(user: MoshUser, cmd: string, opts: { image?: string; max_usd?: number; timeout_secs?: number; stdin?: string; network?: boolean; env?: Record<string, string> }): Promise<ExecOutcome> {
   const svc = execService();
   let job;
   try {
@@ -26,6 +27,7 @@ export async function execOnNetwork(user: MoshUser, cmd: string, opts: { image?:
       ...(opts.timeout_secs ? { timeout_secs: opts.timeout_secs } : {}),
       max_usd: opts.max_usd ?? DEFAULT_EXEC_MAX_USD,
       network: opts.network === true,
+      ...(opts.env && Object.keys(opts.env).length ? { env: opts.env } : {}),
     });
   } catch (e) {
     if (e instanceof ExecError) {
@@ -71,7 +73,8 @@ export async function aiForScript(user: MoshUser, prompt: string): Promise<strin
 /** The person's runners: everything bills to them. */
 export function moshDepsFor(user: MoshUser): MoshDeps {
   return {
-    exec: (cmd, opts) => execOnNetwork(user, cmd, opts),
+    // `c0plugin …` reaches the person's installed store plugins (lib/store/runner.ts).
+    exec: storePluginExec(user, (cmd, opts) => execOnNetwork(user, cmd, opts)),
     ai: (prompt) => aiForScript(user, prompt),
   };
 }

@@ -35,7 +35,7 @@ export async function POST(req: Request) {
   const b = (await req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!b) return apiError(400, "bad_request", "a JSON object is required");
   try {
-    const c = await createTokenConnection(toolStore(), callerFor(user).owner, b, b.verify === false ? undefined : (p, s) => verifyToken(p, s));
+    const c = await createTokenConnection(toolStore(), callerFor(user).owner, b, b.verify === false ? undefined : (p, s, m) => verifyToken(p, s, fetch, m));
     return json(publicConnection(c), 201);
   } catch (e) {
     return errorResponse(e);

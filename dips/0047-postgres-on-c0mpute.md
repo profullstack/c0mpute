@@ -1,0 +1,164 @@
+---
+dip: 0047
+title: "Run managed PostgreSQL + pgvector on c0mpute: three copies, usage-priced, autoscaled"
+status: Accepted
+authors:
+  - riotcoder@profullstack.com
+created: 2026-12-02
+updated: 2026-12-02
+discussion:
+implementation: plugins/postgres, node/crates/c0mpute-cli/src/{db_cli,rag_cli}.rs
+supersedes:
+superseded-by:
+---
+
+# DIP 0047: `c0mpute db`, PostgreSQL + pgvector on the network
+
+## Summary
+
+`c0mpute db create <name>` runs PostgreSQL 17 with pgvector as a c0mpute app:
+three copies on three nodes (one primary, two standbys), state snapshotted
+between them, automatic failover, priced only by what it uses (CPU-seconds,
+RAM GiB-hours, disk GiB-months, egress GiB) with no flat fee. A vector API
+and `c0mpute rag ingest|ask` turn any database into a retrieval store for
+c0mpute inference.
+
+Phase 1 (this DIP's first PR) ships on what the network already has. Later
+phases close the gaps phase 1 is honest about: a real `postgres://`
+endpoint, streaming replicas, health-based failover, billing from the meter
+and autoscaling.
+
+## Motivation
+
+Anthony 2026-12-02: "does c0mpute support postgres distributed db hosting? if
+not we need it to ... 3 copies of master ... auto scaling (charged based on
+usage/resource consumption no flat fee) ... PostgreSQL + pgvector".
+
+What existed before this DIP:
+
+- **Apps** (DIP 0031, `c0mpute-core/src/apps/`) already keep up to 5
+  holders of a container (`--replicas`, default 3), elect one primary,
+  snapshot `--state` every `--snapshot-secs` to the standbys (AES-GCM, 1 MiB
+  pieces, deduplicated) and promote a standby when the primary stops
+  gossiping for 35 s.
+- **Usage metering** (`apps/usage.rs`) already closes an hourly report per
+  app: `cpu_s`, `ram_gib_h`, `disk_gib_h`, `rx/tx_bytes`, priced at $0.01 per
+  CPU-hour, $0.002 per RAM GiB-hour, $0.004 per disk GiB-month, $0.01 per
+  egress GiB. Nothing is charged from it yet.
+- **Embeddings** (`embed.text`, `c0mpute-core/src/embed.rs`) run on nodes
+  (bge-small-en-v1.5, 384 dims; nomic-embed-text-v1.5, 768).
+- **No database product.** PRD 013 rates Postgres with `PGDATA` on a c0mpute
+  storage mount "Unsupported" (network fsync, no cross-mount locks) and
+  DIP 0031 lists distributed SQL as out of scope.
+
+So the right shape is Postgres on each holder's **local disk**, never on the
+network filesystem, replicated between holders.
+
+## Detailed design
+
+### Phase 1: shipped with this DIP
+
+**Image** (`plugins/postgres/app/`): `pgvector/pgvector:0.8.0-pg17` plus Bun
+1.2.23. `entrypoint.sh` does root-only setup (owns `/data/pg`, moves an
+interrupted `initdb` aside), then re-execs as `postgres`. It has to: the app
+runtime drops `CAP_KILL`, so a root supervisor cannot even `kill -0` a
+postgres-owned child. Postgres listens on 127.0.0.1 only. `shared_buffers`,
+`effective_cache_size`, `work_mem`, `maintenance_work_mem` and
+`max_connections` are computed from the cgroup memory limit at every start,
+so changing the app's `memory_mb` is a vertical scale with no config edit.
+`statement_timeout` is 12 s so a query ends before the gateway's 15 s.
+
+**Door** (`server.ts`, Bearer `DB_TOKEN`, timing-safe):
+
+| Route | What |
+|---|---|
+| `GET /health` | 200 when Postgres answers (the app probe; no auth) |
+| `GET /v1/info` | version, pgvector version, size, connections, collections |
+| `POST /v1/sql {query, params?}` | any SQL; params bind as `$1..$n` |
+| `GET /v1/collections` | name, dim, metric, count |
+| `POST /v1/collections/:name {dim, metric}` | create (cosine, l2 or ip; HNSW up to 2000 dims, exact search above) |
+| `POST /v1/collections/:name/upsert {items}` | `{id, vector, text?, metadata?}`, up to 1000 per call; creates the collection on first use |
+| `POST /v1/collections/:name/query {vector, k, filter}` | top k (at most 100) with `metadata @> filter` |
+| `POST /v1/collections/:name/delete {ids}`, `DELETE /v1/collections/:name` | remove |
+
+**Copies and failover**: an ordinary app with `--state /data --replicas 3`.
+The snapshot is the runtime's `docker pause` + tar of `/data`, which is a
+crash image: Postgres replays WAL on the standby that restores it. Verified
+by `plugins/postgres/app/failover-test.sh` (write, snapshot, restore into a
+new container with twice the memory, rows and vectors present,
+`shared_buffers` resized). RPO is one snapshot interval (30 s default).
+
+**CLI** (`c0mpute db`, `c0mpute rag`): `db create|url|sql|ls|status|scale|destroy`
+wraps `apps deploy` with the embedded template and sealed
+`POSTGRES_PASSWORD` + `DB_TOKEN` (kept across redeploys: `PGDATA` keeps the
+old password). `rag ingest <db> <paths>` chunks text files, embeds them with
+`embed.text` and upserts them; `rag ask <db> "question"` embeds the question
+with the collection's model, retrieves the top k and answers with c0mpute
+inference, citing sources.
+
+**Price**: the app meter's rates, nothing else. A 512 MiB, 0.5 CPU database
+busy around the clock is about $0.0050 CPU + $0.0010 RAM an hour,
+roughly $4.40 a month; idle, the CPU term goes toward zero. No flat fee.
+
+### Phase 2: a real database endpoint
+
+1. **TCP ingress for apps**: an optional `tcp_port` in `AppRecord` (a new
+   field, ignored by older nodes) published only on the primary, with the
+   gateway splicing `postgres://<gateway>:<port>` to it over a libp2p stream
+   (the same transport as `apps.http`, without buffering). SNI or a
+   per-database port picks the app. TLS terminates in Postgres.
+2. **Streaming replication between holders**: standbys run Postgres as hot
+   standbys fed by WAL over a holder-to-holder libp2p stream (a tunnel to
+   the primary's `127.0.0.1:5432`, `primary_conninfo` pointing at it).
+   Snapshots stay as the bootstrap and disaster copy. RPO drops from one
+   interval to the replication lag; `synchronous_standby_names` = one of the
+   two standbys is an option per database (RPO 0, one RTT per commit).
+3. **Read replicas**: hot standbys answer read-only queries
+   (`/v1/sql?read=1`, `postgres://...?target_session_attrs=read-only`).
+4. **Health-based failover**: today only a silent primary is replaced. Add
+   demotion after N failed probes so a node that gossips but whose Postgres
+   is wedged hands over.
+5. **WAL archive + point-in-time restore** to c0mpute storage (PRD 013,
+   pattern 1: `archive_command` to a storage volume; `db restore --at`).
+6. **Snapshot ceiling**: the runtime caps a state tar at 1 GiB, so phase 1
+   databases are small. Incremental base backups via WAL (item 2) lift it.
+
+### Phase 3: usage billing and autoscaling
+
+1. **Charge the meter**: the hourly `UsageReport` for each app becomes a
+   charge on the owner's c0mpute.com balance through Infernet's
+   `usage-charge` (kind `apps.usage`, idempotency key = app id + hour), with
+   the holder as provider (95% node, 5% market fee). Needs a binding from
+   the owner key to a c0mpute.com account (the account key DIP 0031 already
+   derives) and holder-signed reports a second holder can dispute.
+2. **Autoscale** (no flat tiers): a controller (in `c0mpute autoscale`, which
+   today scales only rented GPU boxes) reads `/v1/info` and the meter and
+   moves `memory_mb` and `millicpus` up on sustained CPU above 70% or a
+   buffer cache hit ratio below 95%, down after an idle hour; read replicas
+   are added under read load (phase 2). Every step is a record re-sign plus a
+   restart on the primary (a few seconds of unavailability until phase 2's
+   switchover makes it a promote).
+3. **Scale to near zero**: an idle database keeps disk and RAM only; the
+   CPU term of its bill goes to zero.
+
+## Drawbacks and limits (phase 1, honestly)
+
+- HTTP only: no `psql`, no ORMs that need the wire protocol, 700 KiB request
+  and 5 MiB response bodies, 15 s per request.
+- Up to 30 s of writes can be lost on failover; a healed partition can run
+  two primaries briefly (the lower epoch stops).
+- Snapshots stop working above 1 GiB of `/data`.
+- Metered but not yet charged.
+- Three copies needs three app-hosting nodes with room. On 2026-12-02 the
+  network has two that take our deploys (vienna2, vienna) plus dev2 at its
+  4-app cap.
+
+## Alternatives considered
+
+- **PGDATA on a c0mpute storage mount** (one shared volume, failover by
+  remount): PRD 013 measured the reasons this corrupts or crawls.
+- **rqlite/dqlite**: Raft-replicated SQLite gives multi-node writes now, but
+  the ask is Postgres and pgvector.
+- **CloudNativePG / Patroni**: need a shared consensus store (etcd,
+  Kubernetes) the network does not have; the app primary election already
+  plays that role.

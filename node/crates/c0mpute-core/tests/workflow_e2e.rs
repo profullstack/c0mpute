@@ -113,6 +113,7 @@ async fn transform_step_round_trips_through_the_bridge() {
         json!([
             "workflow.step",
             "crawl.fetch",
+            "crawl.screenshot",
             "ocr.extract",
             "embed.text",
             "captcha.solve",

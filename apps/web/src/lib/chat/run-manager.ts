@@ -28,7 +28,7 @@ export function runManager(): RunManager {
       // moshscript in chat (lib/mosh): on unless C0MPUTE_CHAT_MOSH=off.
       mosh: (user) => (moshEnabled(env) ? chatMosh(user) : null),
       // c0mpute + Profullstack network tools for turns about our own properties.
-      network: async (o) => (await networkToolsChat({ raw: o.body, req: o.req, env, upstream: o.upstream, caller: callerFor(o.user), signal: o.signal }))?.body ?? null,
+      network: async (o) => (await networkToolsChat({ raw: o.body, req: o.req, env, upstream: o.upstream, caller: callerFor(o.user), signal: o.signal, withPlugins: o.withPlugins }))?.body ?? null,
     }),
     sql: durable ? cloudSql : null,
     key,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToText, type KeyEvent } from "@profullstack/hqtui";
@@ -8,6 +8,7 @@ import { Controller } from "../controller.ts";
 import { demoState, NOW } from "../demo.ts";
 import { JobRunner, type Job } from "../jobs.ts";
 import { handleKey } from "../keys.ts";
+import { findSubstitutions } from "../local-exec.ts";
 import { initialState, type AppState, type Tab } from "../state.ts";
 import { c0mputeTheme } from "../theme.ts";
 import { renderApp } from "../views/app.ts";
@@ -198,6 +199,36 @@ const type = (ctl: Controller, text: string) => {
 };
 
 describe("controller", () => {
+  it("runs a typed $(cmd) on this machine and sends its output, like a shell", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "c0sub-"));
+    writeFileSync(join(dir, "tiny.txt"), "a");
+    writeFileSync(join(dir, "huge.bin"), "a".repeat(5000));
+    let body = "";
+    const { api } = fakeApi({
+      "POST /api/v1/chat/completions": (init) => {
+        body = String(init?.body);
+        return sse(['data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n']);
+      },
+    });
+    const base = initialState({
+      creds: api.creds,
+      settings: { defaultModel: null, downloadsDir: dir, adultMode: false, preview: "auto", pushNode: null },
+      bench: { bench: null, benchPath: "/x", benchError: null },
+      now: NOW,
+    });
+    const ctl = new Controller(base, { api, invalidate: () => {}, persist: false, probes: false, cwd: dir });
+    type(ctl, "$(ls -Srt)");
+    handleKey(ctl, keyEvent("enter"));
+    for (let i = 0; i < 100 && !body; i++) await new Promise((r) => setTimeout(r, 20));
+    const sent = JSON.parse(body).messages.at(-1).content as string;
+    // ls -Srt: smallest first; multi-line output goes out fenced.
+    expect(sent.startsWith("\n```\ntiny.txt\nhuge.bin\n```\n")).toBe(true);
+    expect(sent).toContain("⚡ \\$(ls -Srt) → this machine (");
+    // Nothing left that the server would run again on the network.
+    expect(findSubstitutions(sent)).toEqual([]);
+    expect(ctl.state.chat.convo.messages[0].content).toBe(sent);
+  });
+
   it("streams an answer into the conversation", async () => {
     let body = "";
     const { api } = fakeApi({

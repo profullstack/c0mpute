@@ -17,6 +17,7 @@ import { callerFor } from "@/lib/tools/server";
 import { networkToolsChat } from "@/lib/tools/toolkits/chat";
 import { moshChatText, moshEnabled, moshStream } from "@/lib/mosh/chat";
 import { chatMosh } from "@/lib/mosh/server";
+import { storeChatTurn } from "@/lib/store/server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -69,7 +70,14 @@ async function handle(req: Request): Promise<Response> {
   const rl = rateLimit(user.id);
   if (!rl.ok) return err(429, "rate limit: too many chats this hour", { "retry-after": String(rl.retryAfter) });
 
-  const raw = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+  let raw = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+  // The plugin store (lib/store): a `/plugin …` store command is answered
+  // here, and installed plugins' skills and commands join the conversation.
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const st = await storeChatTurn(raw, user);
+    if ("response" in st) return st.response;
+    raw = st.raw;
+  }
   const parsed = parseChatRequest(raw);
   if (typeof parsed === "string") return err(400, parsed);
 
@@ -124,10 +132,11 @@ async function handle(req: Request): Promise<Response> {
 
   // Network tools by default (lib/tools/toolkits/chat.ts): a question about
   // c0mpute or one of Profullstack's properties gets the c0mpute and
-  // profullstack toolkits, on a tool-capable model. Plugin turns, resumable
-  // runs (handled in the run opener) and moshscript keep their own paths.
-  if (!withPlugins && !(!appKey && raw?.resumable === true && parsed.stream) && !(mosh && raw?.mosh === true)) {
-    const nt = await networkToolsChat({ raw, req: parsed, env, upstream: infernetFor(billingSubject(user)), caller: callerFor(user), signal: req.signal });
+  // profullstack toolkits, on a tool-capable model (with chat plugins on, only
+  // when it also asks for posts, products, prices...). Resumable runs (handled
+  // in the run opener) and moshscript keep their own paths.
+  if (!(!appKey && raw?.resumable === true && parsed.stream) && !(mosh && raw?.mosh === true)) {
+    const nt = await networkToolsChat({ raw, req: parsed, env, upstream: infernetFor(billingSubject(user)), caller: callerFor(user), signal: req.signal, withPlugins });
     if (nt) return nt;
   }
 

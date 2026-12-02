@@ -12,8 +12,14 @@
 //           only when its client id and secret are in the environment;
 //           otherwise it is listed as "coming soon".
 
+import type { ConnectionMeta } from "./store";
+import { MODULES, MODULE_IDS, type ModuleProviderId } from "./providers/index";
+import type { CredField, Fields, ProviderModule } from "./providers/types";
+
 export type AuthKind = "token" | "oauth2";
-export type ProviderId = "github" | "slack" | "notion" | "google" | "http";
+type CoreProviderId = "github" | "slack" | "notion" | "google" | "http";
+/** The core providers below, plus every module in lib/tools/providers/ (gitlab, jira, shopify, ...). */
+export type ProviderId = CoreProviderId | ModuleProviderId;
 
 export type OAuthSpec = {
   authorizeUrl: string;
@@ -25,6 +31,8 @@ export type OAuthSpec = {
   extraAuthorize?: Record<string, string>;
   /** Scope separator the provider expects (default " "). */
   scopeSep?: string;
+  /** Client credentials in an HTTP Basic header on the token call (default: in the form). */
+  tokenAuth?: "basic" | "body";
 };
 
 export type Provider = {
@@ -36,9 +44,19 @@ export type Provider = {
   oauth?: OAuthSpec;
   /** How the credential is sent on every call. */
   header: (secret: string) => Record<string, string>;
+  /** Module providers: headers that also use the connection's fields (Atlassian email, ...). */
+  headerFor?: (secret: string, meta: ConnectionMeta) => Record<string, string>;
+  /** Module providers whose API host depends on the connection (acme.atlassian.net). */
+  base?: (meta: ConnectionMeta) => string;
+  /** Extra values the connection needs besides the token (site, shop, email, ...). */
+  fields?: CredField[];
+  /** Check/normalize a pasted token and fields into the sealed secret and stored fields. */
+  prepare?: (token: string, f: Fields) => { secret: string; fields: Fields };
+  /** One line for the connect page. */
+  blurb?: string;
 };
 
-export const PROVIDERS: Record<ProviderId, Provider> = {
+const CORE: Record<CoreProviderId, Provider> = {
   github: {
     id: "github",
     name: "GitHub",
@@ -97,7 +115,7 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
   },
   google: {
     id: "google",
-    name: "Google (Gmail, Calendar)",
+    name: "Google (Gmail, Calendar, Drive, Sheets, Docs, YouTube)",
     apiBase: "https://www.googleapis.com",
     oauth: {
       authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth",
@@ -106,6 +124,11 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
         "https://www.googleapis.com/auth/gmail.readonly",
         "https://www.googleapis.com/auth/gmail.send",
         "https://www.googleapis.com/auth/calendar.readonly",
+        "https://www.googleapis.com/auth/calendar.events",
+        "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/documents.readonly",
+        "https://www.googleapis.com/auth/youtube.readonly",
       ],
       clientIdEnv: "C0MPUTE_GOOGLE_OAUTH_CLIENT_ID",
       clientSecretEnv: "C0MPUTE_GOOGLE_OAUTH_CLIENT_SECRET",
@@ -125,6 +148,27 @@ export const PROVIDERS: Record<ProviderId, Provider> = {
     // The header name is per connection (meta.header); see connectionHeaders().
     header: (t) => ({ authorization: `Bearer ${t}` }),
   },
+};
+
+function fromModule(m: ProviderModule): Provider {
+  return {
+    id: m.id as ProviderId,
+    name: m.name,
+    apiBase: m.apiBase,
+    ...(m.base ? { base: (meta: ConnectionMeta) => m.base!(meta.fields ?? {}) } : {}),
+    token: m.token,
+    fields: m.fields,
+    prepare: m.prepare,
+    oauth: m.oauth,
+    blurb: m.blurb,
+    header: (t) => m.header(t, {}),
+    headerFor: (t, meta) => m.header(t, meta.fields ?? {}),
+  };
+}
+
+export const PROVIDERS: Record<ProviderId, Provider> = {
+  ...CORE,
+  ...(Object.fromEntries(MODULE_IDS.map((id) => [id, fromModule(MODULES[id])])) as Record<ModuleProviderId, Provider>),
 };
 
 export const PROVIDER_IDS = Object.keys(PROVIDERS) as ProviderId[];
@@ -148,13 +192,16 @@ export function providerStatus(p: Provider, env: Env) {
     name: p.name,
     api_base: p.apiBase,
     token: p.token ? { label: p.token.label, hint: p.token.hint, docs: p.token.docs } : null,
+    fields: (p.fields ?? []).map((f) => ({ key: f.key, label: f.label, placeholder: f.placeholder ?? null, secret: !!f.secret, optional: !!f.optional })),
+    blurb: p.blurb ?? null,
     oauth,
     connectable: !!p.token || oauth === "enabled",
   };
 }
 
 /** The connection's own header choice for generic http: { header: "x-api-key" } or bearer. */
-export function connectionHeaders(p: Provider, secret: string, meta: { header?: string | null } = {}): Record<string, string> {
+export function connectionHeaders(p: Provider, secret: string, meta: { header?: string | null; fields?: Fields } = {}): Record<string, string> {
+  if (p.headerFor) return p.headerFor(secret, meta as ConnectionMeta);
   if (p.id === "http" && meta.header && meta.header.toLowerCase() !== "authorization") return { [meta.header.toLowerCase()]: secret };
   if (p.id === "http" && meta.header && meta.header.toLowerCase() === "authorization") return { authorization: /\s/.test(secret) ? secret : `Bearer ${secret}` };
   return p.header(secret);

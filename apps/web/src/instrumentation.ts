@@ -48,6 +48,13 @@ export async function register() {
   } catch (e) {
     console.error("experts: could not start the moderation pass", e);
   }
+  // Plugin store: daily signals refresh; upstream commits become pending re-scans.
+  try {
+    const { startStoreRefresh } = await import("./lib/store/server");
+    startStoreRefresh();
+  } catch (e) {
+    console.error("store: could not start the refresh", e);
+  }
   // Rent-a-marketer (DIP 0039): run the marketers that are due, every minute.
   try {
     const { startMarketers } = await import("./lib/marketer/server");

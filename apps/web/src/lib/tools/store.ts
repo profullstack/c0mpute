@@ -85,6 +85,8 @@ export type ConnectionMeta = {
   account?: string;
   /** oauth2: access token expiry (ms since epoch). */
   expires_at?: number;
+  /** Module providers: the connection's non-secret values (site, shop, subdomain, email, data center). */
+  fields?: Record<string, string>;
 };
 
 /** A connection as every API returns it: never the secret. */
@@ -377,6 +379,7 @@ export function publicConnection(c: Connection) {
     account: c.meta.account ?? null,
     base_url: c.meta.base_url ?? null,
     header: c.provider === "http" ? (c.meta.header ?? "authorization") : null,
+    fields: c.meta.fields ?? null,
     scopes: c.scopes,
     status: c.status,
     expires_at: c.meta.expires_at ? new Date(c.meta.expires_at).toISOString() : null,
