@@ -1,0 +1,57 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# hoshin.lean (https://hoshin.lean.pit.world) runs Hoshin Kanri (policy
+# deployment) on a kanban board: breakthrough objectives cascade to annual
+# objectives, priorities, metrics and actions, which run through PDCA. It has
+# an X-matrix, a bowler chart with check-ins, catchball threads, A3 sheets,
+# Balanced Scorecard and team OKR views, an audit history, and sites on a map
+# (GPS). Surfaces: web/PWA (phone + desktop), a Linux desktop build, the
+# `hoshin` CLI and terminal board (TUI), a REST API and an MCP server.
+#
+# It is itself a c0mpute app: Node + Postgres 18 with pgvector and PostGIS in
+# one container on c0mpute Apps, state snapshotted to a standby, served on a
+# Moshpit name. Sign-in is CoinPay OAuth 2.1 (PKCE); the CLI uses a device
+# login. AI drafts run on c0mpute inference.
+#
+# Its source lives on c0mpute git, not on a forge: `git clone c0mpute://<owner>/hoshin-lean`
+# (`c0mpute git ls` prints the owner key and the browse link,
+# https://gateway.c0mpute.com/git/<owner>/hoshin-lean).
+#
+# `c0mpute plugin install hoshin` installs the `hoshin` CLI (Node 20+) from
+# https://hoshin.lean.pit.world/install.sh. Nothing runs on the node and the
+# c0mpute config is not changed.
+
+[module]
+id          = "hoshin"
+name        = "hoshin.lean — Hoshin Kanri on a kanban board"
+version     = "0.3.165"
+kind        = "service"
+category    = "applications"
+status      = "available"
+description = "Hoshin Kanri on a kanban board: cascade breakthrough objectives to annual goals, priorities, metrics and actions; X-matrix, bowler chart, PDCA, catchball, A3. Web, mobile, desktop, CLI, TUI, API and MCP. Postgres + pgvector + PostGIS on c0mpute Apps; CoinPay sign-in."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://hoshin.lean.pit.world"
+source      = "c0mpute://hoshin-lean"
+keywords    = ["hoshin kanri", "hoshin", "strategy", "policy deployment", "x-matrix", "okr", "balanced scorecard", "lean", "pdca", "kanban", "a3", "mcp"]
+
+[module.requirements]
+c0mpute      = ">=0.1.0"
+os           = ["linux", "darwin", "windows"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["node>=20"]
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "hoshin"
+# Standalone CLI on PATH: `hoshin login`, `hoshin tui`, `hoshin mcp` (stdio
+# MCP bridge to https://hoshin.lean.pit.world/mcp).
+
+[module.surfaces]
+cli = "hoshin"
+web = "https://hoshin.lean.pit.world/app"
+# REST API: https://hoshin.lean.pit.world/api/v1  (docs: /docs)
+# MCP (streamable HTTP): https://hoshin.lean.pit.world/mcp
+
+[module.config.defaults]
+enabled = false

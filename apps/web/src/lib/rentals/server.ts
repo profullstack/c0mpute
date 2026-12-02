@@ -1,5 +1,5 @@
 // Server wiring for rentals (DIP 0038): SQLite Cloud, the Infernet house charge
-// (kinds rent.shell / rent.desktop / rent.browser / rent.mac), the balance check and the host list.
+// (kinds rent.shell / rent.desktop / rent.w3bs / rent.browser / rent.mac), the balance check and the host list.
 
 import { balanceFor, cloudSql, env, infernet, json, siteUrl } from "../chat/server";
 import { houseFeeRate } from "../billing/house-fee";

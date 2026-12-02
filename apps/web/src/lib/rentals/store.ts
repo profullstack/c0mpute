@@ -37,6 +37,12 @@ export const RENTALS_SCHEMA = [
      mac_free  INTEGER NOT NULL DEFAULT 0,
      seen_at   TEXT NOT NULL
    )`,
+  // A person's browser plugins (TronBrowser store slugs, {on, off} JSON), copied onto each new browser session.
+  `CREATE TABLE IF NOT EXISTS rent_prefs (
+     user_id     TEXT PRIMARY KEY,
+     extensions  TEXT NOT NULL DEFAULT '',
+     updated_at  TEXT NOT NULL
+   )`,
 ];
 
 /**
@@ -52,9 +58,12 @@ export const RENTALS_MIGRATIONS = [
   // and the license terms the renter accepted (version + time).
   `ALTER TABLE rentals ADD COLUMN price_usd_per_day REAL NOT NULL DEFAULT 0`,
   `ALTER TABLE rentals ADD COLUMN terms TEXT`,
+  // Browser sessions: the plugins it starts with ({on, off} store slugs JSON; null: the built-in ones).
+  `ALTER TABLE rentals ADD COLUMN extensions TEXT`,
 ];
 
-export type RentalKind = "shell" | "desktop" | "browser" | "mac";
+/** w3bs: a W3BS OS box, the shell contract on the w3bs.org/os:shell image. */
+export type RentalKind = "shell" | "desktop" | "browser" | "mac" | "w3bs";
 /**
  * pending: paid for nothing yet, waiting for a host. starting: handed to a
  * host. running: up and charged. stopping: the renter ended it, the host has
@@ -81,6 +90,8 @@ export type Rental = {
   price_usd_per_day: number;
   /** Macs: the license terms the renter accepted, "<version>:<time>". */
   terms: string | null;
+  /** Browser sessions: the plugins it starts with, {on, off} JSON (see extensions.ts). */
+  extensions: string | null;
   ssh_key: string | null;
   password: string | null;
   host_peer: string | null;
@@ -109,6 +120,7 @@ const toRental = (r: Row): Rental => ({
   egress: s(r.egress),
   price_usd_per_day: Number(r.price_usd_per_day ?? 0),
   terms: s(r.terms),
+  extensions: s(r.extensions),
   ssh_key: s(r.ssh_key),
   password: s(r.password),
   host_peer: s(r.host_peer),
@@ -122,7 +134,7 @@ const toRental = (r: Row): Rental => ({
   updated_at: String(r.updated_at),
 });
 
-const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "egress", "price_usd_per_day", "terms", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
+const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "egress", "price_usd_per_day", "terms", "extensions", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
 
 export type RentHost = { peer: string; ready: boolean; kinds: string[]; free: number; mac_free: number; seen_at: string };
 
@@ -174,6 +186,20 @@ export function createRentalsStore(sql: Sql) {
         `INSERT INTO rent_hosts (peer, ready, kinds, free, mac_free, seen_at) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(peer) DO UPDATE SET ready = excluded.ready, kinds = excluded.kinds, free = excluded.free, mac_free = excluded.mac_free, seen_at = excluded.seen_at`,
         [h.peer, h.ready ? 1 : 0, h.kinds.join(","), h.free, h.mac_free, h.seen_at],
+      );
+    },
+    /** A person's saved browser plugins (raw JSON, or null when never set). */
+    async prefs(userId: string): Promise<string | null> {
+      await ensure();
+      const r = await sql.all(`SELECT extensions FROM rent_prefs WHERE user_id = ?`, [userId]);
+      return r[0] ? String(r[0].extensions ?? "") || null : null;
+    },
+    async savePrefs(userId: string, extensions: string): Promise<void> {
+      await ensure();
+      await sql.run(
+        `INSERT INTO rent_prefs (user_id, extensions, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET extensions = excluded.extensions, updated_at = excluded.updated_at`,
+        [userId, extensions, new Date().toISOString()],
       );
     },
     async hosts(): Promise<RentHost[]> {

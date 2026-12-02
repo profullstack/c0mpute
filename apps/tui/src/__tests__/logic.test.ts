@@ -53,6 +53,10 @@ describe("commands", () => {
   it("routes each slash command like the web chat", () => {
     expect(parseLine("hello there")).toEqual({ kind: "chat", text: "hello there" });
     expect(parseLine("/image a red bicycle")).toEqual({ kind: "image", prompt: "a red bicycle" });
+    expect(parseLine("/extensions")).toEqual({ kind: "extensions", action: "list" });
+    expect(parseLine("/extensions on defpromo")).toEqual({ kind: "extensions", action: "on", slug: "defpromo" });
+    expect(parseLine("/ext off marksyncr")).toEqual({ kind: "extensions", action: "off", slug: "marksyncr" });
+    expect(parseLine("/extensions on ../x")).toMatchObject({ kind: "error" });
     // Prompt commands (commands/*.md) are chat turns the server expands.
     expect(parseLine("/analyze how many signups?")).toEqual({ kind: "chat", text: "/analyze how many signups?" });
     expect(parseLine("/runway")).toEqual({ kind: "chat", text: "/runway" });

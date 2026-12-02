@@ -1,5 +1,5 @@
-//! `c0mpute rent shell|desktop|mac|browser|list|show|extend|stop|connect|cdp`:
-//! rent a Linux shell (SSH) or a browser desktop by the day (DIP 0038), a
+//! `c0mpute rent shell|desktop|w3bs|mac|browser|list|show|extend|stop|connect|cdp`:
+//! rent a Linux shell (SSH), a browser desktop or a W3BS OS box by the day (DIP 0038), a
 //! macOS VM on a dedicated Mac by the day for development (DIP 0044), or a
 //! remote browser by the minute (DIP 0041), `c0mpute rent marketer ...`:
 //! an AI marketer billed at 2x cost (DIP 0039), and `c0mpute rent builder ...`:
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::ai_chat::{api_error, base_url, client, require_key};
 
 #[derive(Parser, Debug)]
-#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH) or a desktop by the day, a remote browser by the minute, an AI marketer or an AI builder, paid from your c0mpute balance")]
+#[command(name = "c0mpute rent", about = "Rent a Linux shell (SSH), a desktop or a W3BS OS box by the day, a remote browser by the minute, an AI marketer or an AI builder, paid from your c0mpute balance")]
 struct RentCli {
     /// c0mpute site URL (default https://c0mpute.com, or $C0MPUTE_URL).
     #[arg(long, global = true)]
@@ -66,6 +66,19 @@ enum Sub {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Rent a W3BS OS box: SSH in with your public key to zsh, the w3bs CLI,
+    /// node and git; install any package from w3bs.org/packages ($1/day).
+    W3bs {
+        /// Days (1-30); charged when the box is up.
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+        /// Public key file (default ~/.ssh/id_ed25519.pub, then id_ecdsa.pub, id_rsa.pub).
+        #[arg(long)]
+        ssh_key: Option<String>,
+        /// Return at once instead of waiting for the box.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Rent a Mac: a macOS VM on a dedicated Mac for software development,
     /// building and testing, by the day (2x our cost; see c0mpute.com/rent/mac).
     Mac {
@@ -86,15 +99,39 @@ enum Sub {
         /// blocks as it runs, from the moment it is up.
         #[arg(long, default_value_t = 30)]
         minutes: u32,
+        /// TronBrowser store plugin (slug) for this session only; repeat for more.
+        /// Without --plugin/--no-plugin the session uses your saved plugins
+        /// (`c0mpute rent plugins`).
+        #[arg(long = "plugin", value_name = "SLUG")]
+        plugin: Vec<String>,
+        /// Leave a built-in plugin (marksyncr, coinpay-wallet) out of this session.
+        #[arg(long = "no-plugin", value_name = "SLUG")]
+        no_plugin: Vec<String>,
         #[arg(long)]
         no_wait: bool,
+    },
+    /// Browser plugins your sessions start with: extensions from the
+    /// TronBrowser store (tronbrowser.dev/store). MarkSyncr and CoinPay Wallet
+    /// are built in and on unless switched off. No flags: list the store and
+    /// your choice. --on/--off: save a new choice (replaces the old one).
+    Plugins {
+        /// Store plugin (slug) to start every session with; repeat for more.
+        #[arg(long = "on", value_name = "SLUG")]
+        on: Vec<String>,
+        /// Built-in plugin to leave out (marksyncr, coinpay-wallet); repeat for more.
+        #[arg(long = "off", value_name = "SLUG")]
+        off: Vec<String>,
+        /// Back to the built-in plugins only.
+        #[arg(long, conflicts_with_all = ["on", "off"])]
+        reset: bool,
     },
     /// Your rentals.
     #[command(alias = "ls")]
     List,
     /// One rental with its connection details.
     Show { id: String },
-    /// Add days to a running rental ($5/day, charged now).
+    /// Add days to a running rental at its own day price (shell and desktop
+    /// $5/day, W3BS OS box $1/day, a Mac its listed price), charged now.
     Extend {
         id: String,
         #[arg(long, default_value_t = 1)]
@@ -469,6 +506,11 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "shell", "days": days, "ssh_key": key_text}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
+        Sub::W3bs { days, ssh_key, no_wait } => {
+            let key_text = read_ssh_key(ssh_key.as_deref())?;
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "w3bs", "days": days, "ssh_key": key_text}))).await?;
+            finish(&url, &key, r, no_wait, cli.json).await
+        }
         Sub::Desktop { days, no_wait } => {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "desktop", "days": days}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
@@ -483,9 +525,38 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "mac", "days": days, "accept_apple_sla": true}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
-        Sub::Browser { minutes, no_wait } => {
-            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "browser", "minutes": minutes}))).await?;
+        Sub::Browser { minutes, plugin, no_plugin, no_wait } => {
+            let mut body = json!({"kind": "browser", "minutes": minutes});
+            if !plugin.is_empty() || !no_plugin.is_empty() {
+                body["extensions"] = json!({"on": plugin, "off": no_plugin});
+            }
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(body)).await?;
             finish(&url, &key, r, no_wait, cli.json).await
+        }
+        Sub::Plugins { on, off, reset } => {
+            let v = if reset || !on.is_empty() || !off.is_empty() {
+                call(&url, &key, reqwest::Method::PUT, "/api/v1/rentals/extensions", Some(json!({"on": on, "off": off}))).await?
+            } else {
+                call(&url, &key, reqwest::Method::GET, "/api/v1/rentals/extensions", None).await?
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let enabled: Vec<&str> = v["mine"]["enabled"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+            if let Some(store) = v["store"].as_array() {
+                for x in store {
+                    let slug = x["slug"].as_str().unwrap_or("?");
+                    let on = if enabled.contains(&slug) { "on " } else { "off" };
+                    let built = if x["bundled"].as_bool() == Some(true) { " (built in)" } else { "" };
+                    println!("{on}  {slug:<20} {}{built}  {}", x["name"].as_str().unwrap_or(""), x["summary"].as_str().unwrap_or(""));
+                }
+                if let Some(e) = v["store_error"].as_str() {
+                    eprintln!("{e}");
+                }
+            }
+            println!("your sessions start with: {}", if enabled.is_empty() { "no plugins".to_string() } else { enabled.join(", ") });
+            Ok(())
         }
         Sub::Cdp { id, listen, view } => {
             let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
@@ -514,7 +585,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             }
             let rows = v["data"].as_array().cloned().unwrap_or_default();
             if rows.is_empty() {
-                println!("no rentals (`c0mpute rent shell` or `c0mpute rent desktop`)");
+                println!("no rentals (`c0mpute rent shell`, `c0mpute rent desktop` or `c0mpute rent w3bs`)");
             }
             for r in rows {
                 println!("{}", summary(&r));
@@ -665,6 +736,44 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
 }
 
 /// `c0mpute rent host enable|disable|status`: this machine's `rent` role.
+/// Make sure the Mac's VM tool is installed, installing Lume (the `lume`
+/// plugin, from this release's signed plugins archive) when it is missing, and
+/// pin its absolute path in `[rent.mac] binary`: Lume lands in ~/.local/bin,
+/// which a launchd or systemd worker's PATH usually lacks. Tart is the
+/// operator's own choice (see DIP 0044), so it is never installed for them.
+fn ensure_vm_tool(mac: &mut c0mpute_core::rent_mac::MacConfig) -> Result<()> {
+    use c0mpute_core::rent_mac::Runtime;
+    if let Some(b) = mac.binary.as_deref() {
+        if std::path::Path::new(b).is_file() {
+            return Ok(());
+        }
+        println!("[rent.mac] binary {b:?} is missing; looking for {} again", mac.runtime.binary());
+    }
+    let find = || find_on_path(mac.runtime.binary()).or_else(|| local_bin(mac.runtime.binary()));
+    let found = match find() {
+        Some(p) => Some(p),
+        None if mac.runtime == Runtime::Lume => {
+            println!("lume (the macOS VM tool) is not installed; installing it");
+            crate::install_plugin("lume", false).context("installing lume failed; retry with `c0mpute install lume`")?;
+            find()
+        }
+        None => bail!("{} is not installed (runtime = \"tart\" is yours to install: brew install cirruslabs/cli/tart)", mac.runtime.binary()),
+    };
+    let Some(p) = found else { bail!("{} is still not found after installing it", mac.runtime.binary()) };
+    println!("VM tool: {}", p.display());
+    mac.binary = Some(p.display().to_string());
+    Ok(())
+}
+
+fn find_on_path(bin: &str) -> Option<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(bin)).find(|p| p.is_file())
+}
+
+fn local_bin(bin: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/bin").join(bin);
+    p.is_file().then_some(p)
+}
+
 async fn host_cmd(cmd: HostCmd) -> Result<()> {
     use c0mpute_core::config;
     use c0mpute_core::rent::Kind;
@@ -675,12 +784,13 @@ async fn host_cmd(cmd: HostCmd) -> Result<()> {
     let peer = c0mpute_net::identity::load_or_create(&dir)?.public().to_peer_id().to_string();
     match cmd {
         HostCmd::Enable { kind } => {
-            let Some(k) = Kind::parse(kind.trim()) else { bail!("kind: shell, desktop, browser or mac") };
+            let Some(k) = Kind::parse(kind.trim()) else { bail!("kind: shell, desktop, w3bs, browser or mac") };
             if k == Kind::Mac {
                 let model = c0mpute_core::rent_mac::apple_hardware().map_err(|e| anyhow::anyhow!(e))?;
                 // Apple SLA 3A(iii): the lessee has the Mac to themselves, so a Mac host runs only this.
                 cfg.roles = vec![Role::Rent];
                 cfg.rent.kinds = vec![Kind::Mac];
+                ensure_vm_tool(&mut cfg.rent.mac)?;
                 cfg.save(&path)?;
                 println!("{model}: rent role on, kind mac only (saved to {})", path.display());
                 println!("this node: {peer}");

@@ -71,8 +71,8 @@ export const C0MPUTE_TOOLS: ToolSpec[] = [
   free(
     "c0mpute.rent_menu",
     "c0mpute",
-    "c0mpute's rent-a-* lineup: rent-an-ai (chat API and tools), rent-a-gpu, rent-a-shell, rent-a-desktop, rent-a-mac, remote browser, rent-a-vps (apps), rent-a-host (static hosting), storage and exec. Each with what it is, the price where it is fixed, the exact CLI command and the link.",
-    obj({ item: str("One item, e.g. gpu, shell, desktop, vps, host, storage, ai (default: all).") }),
+    "c0mpute's rent-a-* lineup: rent-an-ai (chat API and tools), rent-a-gpu, rent-a-shell, rent-a-desktop, rent-a-w3bs (a W3BS OS box), rent-a-mac, remote browser, rent-a-vps (apps), rent-a-host (static hosting), storage and exec. Each with what it is, the price where it is fixed, the exact CLI command and the link.",
+    obj({ item: str("One item, e.g. gpu, shell, desktop, w3bs, vps, host, storage, ai (default: all).") }),
     ["compute", "hosting", "gpu"],
   ),
   free("c0mpute.status", "c0mpute", "Live c0mpute network status: nodes online, jobs in flight and completed in the last 24 h, latency and per-workload numbers, from the network's aggregators.", obj({}), ["compute"]),

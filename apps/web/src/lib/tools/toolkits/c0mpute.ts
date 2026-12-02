@@ -1,7 +1,7 @@
 // Executors for the `c0mpute` toolkit (specs in ./specs.ts).
 
 import { ToolError, type ExecCtx } from "../executors";
-import { BROWSER_PRICE_USD_PER_MINUTE, MAC_MARKUP, MAX_DAYS, PRICE_USD_PER_DAY } from "../../rentals/service";
+import { BROWSER_PRICE_USD_PER_MINUTE, MAC_MARKUP, MAX_DAYS, PRICE_USD_PER_DAY, W3BS_PRICE_USD_PER_DAY } from "../../rentals/service";
 import { withRef } from "./owned";
 
 type Args = Record<string, unknown>;
@@ -58,6 +58,15 @@ export function rentMenu(): RentItem[] {
       cli: "c0mpute rent desktop --days 1",
       link: link("/rent/desktop"),
       aliases: ["desktop", "vnc", "linux"],
+    },
+    {
+      id: "rent-a-w3bs",
+      name: "rent-a-W3BS-OS box",
+      what: "A W3BS OS box (1 vCPU, 1 GiB) you SSH into with your own key: zsh, the w3bs CLI, node and git; install any package from w3bs.org/packages.",
+      price: `$${W3BS_PRICE_USD_PER_DAY}/day, 1-${MAX_DAYS} days, charged once the box is up`,
+      cli: "c0mpute rent w3bs --days 1",
+      link: link("/rent/w3bs"),
+      aliases: ["w3bs", "w3bs-os", "w3bs os"],
     },
     {
       id: "rent-a-mac",

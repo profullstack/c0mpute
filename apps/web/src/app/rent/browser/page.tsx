@@ -42,6 +42,11 @@ c0mpute rent cdp <id>               # local CDP endpoint on 127.0.0.1:9222
 # chromium.connectOverCDP("http://127.0.0.1:9222")
 c0mpute rent stop <id>`}</pre>
         <p>
+          Plugins: sessions start with extensions from the <a className="accent" href="https://tronbrowser.dev/store/">TronBrowser store</a>. MarkSyncr and CoinPay Wallet are built in; pick
+          others on <a className="accent" href="/browse#bw-plugins">c0mpute.com/browse</a> or with <code>{`PUT /api/v1/rentals/extensions {on: ["defpromo"], off: ["marksyncr"]}`}</code> (store slugs;{" "}
+          <code>GET</code> lists the store and your choice), or once per session with <code>extensions</code> on the create call.
+        </p>
+        <p>
           API: <code>POST /api/v1/rentals {`{kind: "browser", minutes}`}</code>. MCP (<code>https://c0mpute.com/api/mcp</code>): <code>start_browser</code>, <code>browser_navigate</code>,{" "}
           <code>browser_screenshot</code>, <code>browser_click</code>, <code>browser_type</code>, <code>browser_text</code>, <code>stop_rental</code>.
         </p>

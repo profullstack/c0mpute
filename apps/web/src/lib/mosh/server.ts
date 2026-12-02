@@ -11,7 +11,12 @@ import type { MoshDeps } from "./chat";
 import { DEFAULT_EXEC_MAX_USD, type ExecOutcome } from "./sandbox";
 import { storePluginExec } from "../store/server";
 
-export type MoshUser = { id: string; coinpay_sub: string | null };
+export type MoshUser = {
+  id: string;
+  coinpay_sub: string | null;
+  /** `/connect shell <node>`: the node (id or name, as /run takes it) whose workspace VM runs their own `$(cmd)`. */
+  shell_node?: string | null;
+};
 
 const OPEN = new Set(["queued", "running"]);
 
@@ -57,6 +62,53 @@ export async function execOnNetwork(user: MoshUser, cmd: string, opts: { image?:
   }
 }
 
+/**
+ * One of the person's own commands in their workspace VM on their own node
+ * (`/connect shell`): the same request as `/run <node> <cmd>` (lib/workspace),
+ * so the node is resolved against the account's own nodes and a node without
+ * VM isolation refuses it. Never on the node's host. Waits for the output.
+ */
+export async function execInWorkspace(user: MoshUser, node: string, cmd: string): Promise<ExecOutcome> {
+  const { startRun, workspaceService } = await import("../workspace/server");
+  const started = await startRun(user.id, { node, op: "exec", cmd, timeout_secs: 60 }, "chat $(cmd)");
+  const body = started.body as { run?: { id?: string }; node?: { node?: string; label?: string | null }; error?: { message?: string } };
+  if (started.status !== 202 || !body.run?.id) throw new Error(body.error?.message ?? `could not start it on ${node} (HTTP ${started.status})`);
+  const id = body.run.id;
+  const name = body.node?.label ?? body.node?.node ?? node;
+  let after = 0;
+  let stdout = "";
+  let stderr = "";
+  const until = Date.now() + 120_000;
+  for (;;) {
+    const v = await workspaceService().view(user.id, id, after);
+    if (!v) throw new Error(`lost the request on ${name}`);
+    for (const c of v.chunks) {
+      after = Math.max(after, c.seq);
+      if (c.s === "e") stderr += c.d;
+      else stdout += c.d;
+    }
+    const st = v.run.status;
+    if (st === "done" || st === "failed" || st === "expired" || st === "cancelled") {
+      const r = v.run.result;
+      if (st !== "done" && !(r && r.code !== null)) throw new Error(r?.error ?? `the request ended ${st} on ${name} (is it online with a workspace? /connect list)`);
+      return {
+        ok: r?.code === 0,
+        code: r?.code ?? null,
+        stdout,
+        stderr,
+        cost_usd: 0,
+        duration_ms: r?.duration_ms ?? null,
+        host: null,
+        image: r?.backend ?? "vm",
+        timed_out: r?.timed_out === true,
+        owner: `${name} (workspace VM)`,
+      };
+    }
+    if (Date.now() > until) throw new Error(`${name} has not answered (is it online with a workspace? /connect list)`);
+    await new Promise((res) => setTimeout(res, 400));
+  }
+}
+
 /** One ai() answer for a script, billed like POST /api/v1/ai/text. */
 export async function aiForScript(user: MoshUser, prompt: string): Promise<string> {
   const r = await aiText(aiTextDeps(), user, {
@@ -76,6 +128,8 @@ export function moshDepsFor(user: MoshUser): MoshDeps {
     // `c0plugin …` reaches the person's installed store plugins (lib/store/runner.ts).
     exec: storePluginExec(user, (cmd, opts) => execOnNetwork(user, cmd, opts)),
     ai: (prompt) => aiForScript(user, prompt),
+    // Only the person's own typed $(cmd) (see MoshDeps.ownerExec): their workspace VM.
+    ...(user.shell_node ? { ownerExec: (cmd: string) => execInWorkspace(user, user.shell_node!, cmd) } : {}),
   };
 }
 

@@ -1075,6 +1075,10 @@ impl Supervisor {
                 max_memory_mb: cfg.max_memory_mb,
                 owners: cfg.owners.clone(),
                 dir: Some(self.config.storage.root.join("apps")),
+                // Apps deployed from this machine: this worker hands their
+                // secrets to holders that lack them and keeps their images,
+                // after the deploying CLI has exited.
+                owner_dir: Some(crate::apps::deploy::owner_dir()),
                 hosting,
                 registry: Some(self.registry.clone()),
                 // From the config this node was started with, not the
@@ -1082,6 +1086,8 @@ impl Supervisor {
                 egress_guard: Some(cfg.egress_guard),
                 require_egress_guard: Some(cfg.require_egress_guard),
                 max_disk_mb: Some(cfg.max_disk_mb),
+                isolation: Some(cfg.isolation.clone()),
+                vm_runtime: Some(cfg.vm_runtime.clone()),
                 ..Default::default()
             },
         )

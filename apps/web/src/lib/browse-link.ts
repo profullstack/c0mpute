@@ -85,6 +85,76 @@ export function modifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boole
   return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 }
 
+export type KeyLike = {
+  key: string;
+  code: string;
+  keyCode: number;
+  location?: number;
+  isComposing?: boolean;
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+};
+
+/**
+ * What to do with one local key event in the viewer:
+ * - `{ send: [...] }`: CDP Input.dispatchKeyEvent params to send, in order
+ *   (the viewer prevents the local default);
+ * - `"input"`: leave it to the hidden input's input event (IME and phone
+ *   keyboards, whose keydown carries no usable key), sent as insertText;
+ * - `"paste"`: leave it to the local paste event (the remote clipboard is
+ *   the node's, not the person's), sent as insertText.
+ *
+ * Printable keys go as `keyDown` with text, so the page sees real keydown,
+ * keypress and input events (search-as-you-type, shortcuts, games). The
+ * remote browser runs on Linux, so on a Mac the Command key is sent as
+ * Control (Cmd+A selects all, Cmd+Z undoes).
+ */
+export function keyAction(
+  e: KeyLike,
+  down: boolean,
+  mac = false,
+): { send: Record<string, unknown>[]; clip?: "copy" | "cut" } | "input" | "paste" {
+  if (e.isComposing || e.keyCode === 229 || e.key === "Unidentified" || e.key === "Process" || e.key === "Dead") return "input";
+  const ctrl = e.ctrlKey || (mac && e.metaKey);
+  const meta = e.metaKey && !mac;
+  if (down && ctrl && !e.altKey && e.key.toLowerCase() === "v") return "paste";
+  // Copy and cut still go to the remote page (cut has to delete there), but the
+  // viewer also puts the remote selection on the person's own clipboard: the
+  // remote clipboard is the node's, which nobody can paste from.
+  const clip = down && ctrl && !e.altKey && !e.shiftKey ? ({ c: "copy", x: "cut" } as const)[e.key.toLowerCase() as "c" | "x"] : undefined;
+  const mods = (e.altKey ? 1 : 0) | (ctrl ? 2 : 0) | (meta ? 4 : 0) | (e.shiftKey ? 8 : 0);
+  const base = { key: e.key, code: e.code, windowsVirtualKeyCode: e.keyCode, nativeVirtualKeyCode: e.keyCode, modifiers: mods, location: e.location ?? 0 };
+  if (!down) return { send: [{ type: "keyUp", ...base }] };
+  // AltGr reports Ctrl+Alt with the produced character as the key.
+  const altGr = e.ctrlKey && e.altKey && !mac;
+  const printable = e.key.length === 1 && (!ctrl || altGr) && !meta;
+  const text = printable ? e.key : e.key === "Enter" ? "\r" : undefined;
+  if (text) return { send: [{ type: "keyDown", ...base, text, unmodifiedText: text }] };
+  return { send: [{ type: "rawKeyDown", ...base }], ...(clip ? { clip } : {}) };
+}
+
+/**
+ * Runtime.evaluate expression for the remote page's selected text: the
+ * selection inside a focused text field (window.getSelection() does not see
+ * it), otherwise the document selection. Descends into same-origin iframes
+ * that hold focus.
+ */
+export const SELECTION_EXPRESSION = `(() => {
+  let doc = document;
+  for (let i = 0; i < 5; i++) {
+    const a = doc.activeElement;
+    if (a && a.tagName === "IFRAME") { try { if (a.contentDocument) { doc = a.contentDocument; continue; } } catch (e) {} }
+    if (a && (a.tagName === "TEXTAREA" || (a.tagName === "INPUT" && typeof a.selectionStart === "number")) && a.selectionEnd > a.selectionStart) {
+      return String(a.value).slice(a.selectionStart, a.selectionEnd);
+    }
+    break;
+  }
+  const s = doc.getSelection ? doc.getSelection() : null;
+  return s ? String(s) : "";
+})()`;
+
 /**
  * Map a point on the displayed frame to page CSS pixels. The frame is drawn
  * with object-fit: contain, so letterboxing is taken out.

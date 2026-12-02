@@ -1,10 +1,36 @@
 // The CoinPay OAuth callback as a plain function, so state checks, PKCE
-// plumbing, sub binding and the link-vs-sign-in decision are unit tested.
+// plumbing, the OIDC id_token check, sub binding and the link-vs-sign-in
+// decision are unit tested.
 
+import { finishSignIn, sameState } from "@profullstack/coinpay-onboard/oauth";
 import { CoinpayTakenError, NoDidError, type Store, type User } from "../chat/store";
 import { safeNext } from "./util";
 
-export type SavedOAuth = { state?: string; verifier?: string; next?: string; link?: boolean };
+export type SavedOAuth = { state?: string; verifier?: string; nonce?: string; next?: string; link?: boolean };
+
+/** What a finished CoinPay sign-in tells us: the sub (the only binding key), plus profile bits. Never the email. */
+export type CoinpayIdentity = { sub: string; did?: string; name?: string; wallets?: unknown };
+
+export type CoinpayClient = { clientId: string; clientSecret: string; redirectUri: string; base: string };
+
+/**
+ * The real second half of the flow, via @profullstack/coinpay-onboard: code +
+ * PKCE verifier exchanged at the token endpoint, id_token checked (iss = base,
+ * aud = this client, exp, nonce), userinfo read and its sub matched to the
+ * id_token's. Throws on any mismatch.
+ */
+export function coinpayFinisher(client: CoinpayClient, f?: typeof fetch) {
+  return async (code: string, verifier: string, nonce: string): Promise<CoinpayIdentity> => {
+    const r = await finishSignIn({ code, verifier, nonce, ...client, fetch: f });
+    const u = r.userinfo;
+    return {
+      sub: r.sub,
+      did: typeof u.did === "string" ? u.did : undefined,
+      name: r.name ?? undefined,
+      wallets: u.wallets,
+    };
+  };
+}
 
 export function readSaved(cookieHeader: string | null): SavedOAuth {
   const raw = (cookieHeader ?? "")
@@ -21,8 +47,8 @@ export function readSaved(cookieHeader: string | null): SavedOAuth {
 
 export type CallbackDeps = {
   users: Store;
-  exchange: (code: string, verifier: string) => Promise<string>;
-  userinfo: (accessToken: string) => Promise<{ sub: string; did?: string; name?: string; wallets?: unknown }>;
+  /** Code + verifier + nonce in, checked identity out (coinpayFinisher in production). Throws on any failure. */
+  finish: (code: string, verifier: string, nonce: string) => Promise<CoinpayIdentity>;
   /** Signed-in account in this browser, if any (only used when the flow was started with link=1). */
   current: User | null;
   afterSignIn?: (info: { sub: string; name?: string | null }) => Promise<unknown>;
@@ -39,11 +65,11 @@ export async function handleCallback(url: URL, saved: SavedOAuth, deps: Callback
   if (err) return fail(/^[a-z_]{1,40}$/.test(err) ? err : "signin");
   const code = url.searchParams.get("code");
   // state must match the one this browser started with: no cookie, no match, no sign-in.
-  if (!code || !saved.state || !saved.verifier || saved.state !== url.searchParams.get("state")) return fail("state");
+  if (!code || !saved.verifier || !saved.nonce || !sameState(saved.state, url.searchParams.get("state"))) return fail("state");
   try {
-    // The verifier is the one stored with this state; CoinPay checks it against the S256 challenge.
-    const token = await deps.exchange(code, saved.verifier);
-    const info = await deps.userinfo(token);
+    // The verifier is the one stored with this state; CoinPay checks it against
+    // the S256 challenge. The nonce must come back inside the id_token.
+    const info = await deps.finish(code, saved.verifier, saved.nonce);
     if (saved.link) {
       if (!deps.current) return fail("session");
       const user = await deps.users.linkCoinpay(deps.current.id, info);

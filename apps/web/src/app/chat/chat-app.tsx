@@ -11,6 +11,8 @@ import { describeAlbumStage, sanitizeAlbum, trackFileBase, parseAlbumCommand, ty
 import { describePromoProgress, detectPromoRequest, parsePromoCommand, type PromoCommand, type PromoScene } from "@/lib/chat/promo";
 import { collectPushFiles, parseConnectCommand, parsePushCommand, type ConnectCommand, type PushCommand } from "@/lib/chat/push-shared";
 import { topUpPrompt } from "@/lib/chat/topup-prompt";
+import { parseWorkspaceCommand, RUN_FINAL, type Chunk as WsChunk, type RunView, type WorkspaceCommand } from "@/lib/workspace/shared";
+import { parseShellConnect, pickShellNode, shellNodesText, WORKSPACE_HOWTO, type ShellConnect, type ShellNode } from "@/lib/chat/shell-connect";
 import { describeVideoProgress, parseVideoCommand, videoPollOutcome, videoRequestBody, type VideoCommand } from "@/lib/chat/videos";
 import { adultModeActive, slashCommand, slashReplyText, SUGGESTIONS } from "@/lib/chat/commands";
 import { completeCommands, FINANCE_DISCLAIMER, splitCommand } from "@/lib/chat/command-registry";
@@ -20,6 +22,16 @@ import { adopt, serverIsNewer, slimForSync, syncPlan, type ServerSummary } from 
 import { PluginsPanel, pluginsApi, signInPopup, ToolCard, type ToolView } from "./plugins-panel";
 
 const PUSH_NODE = "c0_push_node";
+/** `/connect shell`: the node id whose workspace VM runs the person's own $(cmd). */
+const SHELL_NODE = "c0_shell_node";
+
+function shellNodeChoice(): string | null {
+  try {
+    return localStorage.getItem(SHELL_NODE);
+  } catch {
+    return null;
+  }
+}
 const SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 /** A terminal spinner: one braille frame every 80 ms. */
@@ -82,6 +94,62 @@ function PushCard({ p }: { p: PushView }) {
       )}
       {p.status === "deleted" && <p className="text-[var(--color-dim)]">site removed from the network</p>}
       {p.error && <p className="text-[var(--color-warn)] break-words">{p.error}</p>}
+    </div>
+  );
+}
+
+/** A `/files` or `/run` request (lib/workspace): output kept to WS_KEEP chars per stream in the saved chat. */
+type WsView = {
+  id: string | null;
+  node: string;
+  op: string;
+  what: string;
+  status: string;
+  after: number;
+  out: string;
+  err: string;
+  clipped: boolean;
+  result: RunView["result"];
+  error: string | null;
+  started: number;
+};
+const WS_KEEP = 64 * 1024;
+
+const WS_STAGE: Record<string, string> = {
+  starting: "sending it to your node…",
+  queued: "waiting for your node to pick it up (it polls every few seconds)",
+  delivered: "running in your workspace VM",
+};
+
+function WorkspaceCard({ w }: { w: WsView }) {
+  const running = !RUN_FINAL.has(w.status) && w.status !== "refused";
+  const r = w.result;
+  const failed = !!w.error || w.status === "failed" || w.status === "expired" || w.status === "refused" || (r?.code != null && r.code !== 0);
+  return (
+    <div className="mt-2 border border-[var(--color-rule)] p-3 text-xs space-y-1 max-w-[760px]" aria-live="polite">
+      <p className="flex items-center gap-2">
+        {running ? <Spinner /> : <span className={failed ? "text-[var(--color-warn)]" : "accent"}>{failed ? "✗" : "✓"}</span>}
+        <span className="min-w-0 truncate">
+          {w.op === "exec" ? "run" : `files ${w.op}`} <span className="text-[var(--color-dim)]">on</span> <b>{w.node}</b>
+          <span className="text-[var(--color-dim)]"> · {w.what}</span>
+        </span>
+        <span className="ml-auto whitespace-nowrap">
+          {running ? <Elapsed since={w.started} /> : r ? <span className="text-[var(--color-dim)]">{(r.duration_ms / 1000).toFixed(1)}s</span> : null}
+        </span>
+      </p>
+      {running && <p className="text-[var(--color-dim)]">{WS_STAGE[w.status] ?? w.status}</p>}
+      {w.out && <pre className="whitespace-pre-wrap break-words max-h-[480px] overflow-auto border border-[var(--color-rule)] p-2">{w.out}</pre>}
+      {w.err && <pre className="whitespace-pre-wrap break-words max-h-[240px] overflow-auto border border-[var(--color-rule)] p-2 text-[var(--color-warn)]">{w.err}</pre>}
+      {w.clipped && <p className="text-[var(--color-dim)]">output shortened here; the whole run: c0mpute files / GET /api/v1/workspace/runs/{w.id}</p>}
+      {!running && r && !w.error && (
+        <p className="text-[var(--color-dim)]">
+          exit {r.code ?? "?"}
+          {r.timed_out ? " (timed out)" : ""}
+          {r.truncated ? " · output cut at 1 MiB" : ""} · ran in {r.backend ?? "a VM"}
+          {r.guest ? ` (guest ${r.guest})` : ""}, not on the node&apos;s host
+        </p>
+      )}
+      {w.error && <p className="text-[var(--color-warn)] break-words">{w.error}</p>}
     </div>
   );
 }
@@ -151,6 +219,8 @@ type Msg = {
   revealed?: boolean;
   /** A `/push hosting` turn: polled live until the site is up (or gone). */
   push?: PushView;
+  /** A `/files` or `/run` turn: polled live (and after a reload) until it ends. */
+  workspace?: WsView;
   /** A `/video` turn: polled (across reloads and deploys) until the MP4 is ready. */
   video?: VideoView;
   /** Chat plugin tool steps this assistant turn took (calls, results, approvals). */
@@ -1216,6 +1286,58 @@ export function ChatApp({ error }: { error: string | null }) {
       });
   }, [convos, pollPush]);
 
+  /** Follow a /files or /run request every second, appending its output, until it ends. */
+  const pollWorkspace = useCallback(
+    async (convoId: string, index: number, view: WsView) => {
+      if (!view.id) return;
+      const key = `ws:${convoId}:${index}`;
+      if (polling.current.has(key)) return;
+      polling.current.add(key);
+      let cur = view;
+      const set = (patch: Partial<WsView>) => {
+        cur = { ...cur, ...patch };
+        const snap = cur;
+        patchMsg(convoId, index, (m) => (m.workspace ? { ...m, workspace: snap } : m));
+      };
+      const deadline = Date.now() + 20 * 60_000;
+      try {
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1000));
+          const res = await fetch(`/api/v1/workspace/runs/${cur.id}?after=${cur.after}`, { cache: "no-store" }).catch(() => null);
+          if (!res || res.status >= 500) continue;
+          const j = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            set({ status: "failed", error: j.error?.message ?? `HTTP ${res.status}` });
+            return;
+          }
+          const chunks: WsChunk[] = j.chunks ?? [];
+          let { out, err, clipped, after } = cur;
+          for (const c of chunks) {
+            if (c.s === "e") err += c.d;
+            else out += c.d;
+            after = Math.max(after, c.seq);
+          }
+          if (out.length > WS_KEEP) [out, clipped] = [out.slice(0, WS_KEEP), true];
+          if (err.length > WS_KEEP) [err, clipped] = [err.slice(0, WS_KEEP), true];
+          const run: RunView = j.run;
+          set({ out, err, clipped, after, status: run.status, result: run.result, error: run.error });
+          if (RUN_FINAL.has(run.status)) return;
+        }
+        set({ status: "failed", error: "gave up following it; GET /api/v1/workspace/runs shows where it got to" });
+      } finally {
+        polling.current.delete(key);
+      }
+    },
+    [patchMsg],
+  );
+
+  useEffect(() => {
+    for (const c of convos)
+      c.messages.forEach((m, i) => {
+        if (m.workspace?.id && !RUN_FINAL.has(m.workspace.status) && m.workspace.status !== "refused") void pollWorkspace(c.id, i, m.workspace);
+      });
+  }, [convos, pollWorkspace]);
+
   /**
    * Poll a clip every 5 s until it is done or failed, updating its card. A
    * deploy (c0mpute.com or the network) answers 5xx for a minute: keep going.
@@ -1313,6 +1435,84 @@ export function ChatApp({ error }: { error: string | null }) {
     } finally {
       polling.current.delete(startKey);
     }
+  }
+
+  /** `/connect list`, `/files <node> ...`, `/run <node> <cmd>` (lib/workspace). */
+  async function runWorkspace(convo: Convo, text: string, cmd: WorkspaceCommand) {
+    if (cmd.kind === "help") {
+      addTurn(convo, text, { role: "assistant", content: `// ${cmd.error}` });
+      return;
+    }
+    if (cmd.kind === "connect-list") {
+      const index = addTurn(convo, text, { role: "assistant", content: "// listing your nodes…" });
+      const say = (content: string) => patchMsg(convo.id, index, (m) => ({ ...m, content }));
+      if (!me) return say("// sign in first (top right): nodes belong to your account.");
+      const res = await fetch("/api/v1/connect", { cache: "no-store" }).catch(() => null);
+      const j = res ? await res.json().catch(() => ({})) : {};
+      if (!res?.ok) return say(`// could not list your nodes: ${j.error?.message ?? "network error"}`);
+      return say("```text\n" + String(j.text ?? "") + "```");
+    }
+    const view: WsView = {
+      id: null,
+      node: cmd.node,
+      op: cmd.op.op,
+      what: cmd.op.op === "exec" ? `$ ${cmd.op.cmd.split("\n")[0].slice(0, 120)}` : cmd.op.op === "mv" ? `${cmd.op.from} -> ${cmd.op.to}` : cmd.op.path || ".",
+      status: "starting",
+      after: 0,
+      out: "",
+      err: "",
+      clipped: false,
+      result: null,
+      error: null,
+      started: Date.now(),
+    };
+    const index = addTurn(convo, text, { role: "assistant", content: `// ${view.op === "exec" ? "run" : `files ${view.op}`} on ${cmd.node}`, workspace: view });
+    const set = (patch: Partial<WsView>) => patchMsg(convo.id, index, (m) => (m.workspace ? { ...m, workspace: { ...m.workspace, ...patch } } : m));
+    if (!me) return set({ status: "refused", error: "sign in first (top right): your nodes belong to your account." });
+    const res = await fetch("/api/v1/workspace/runs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ node: cmd.node, ...cmd.op }),
+    }).catch(() => null);
+    const j = res ? await res.json().catch(() => ({})) : {};
+    if (!res || res.status !== 202 || typeof j.run?.id !== "string") {
+      return set({ status: "refused", error: j.error?.message ?? (res ? `HTTP ${res.status}` : "network error: nothing was sent") });
+    }
+    const started = { ...view, id: j.run.id as string, node: (j.node?.label as string) || (j.node?.node as string) || cmd.node, status: String(j.run.status ?? "queued") };
+    set(started);
+    void pollWorkspace(convo.id, index, started);
+  }
+
+  /** `/connect shell [node|off]`: where the $(cmd) the person types runs (their workspace VM). */
+  async function runShellConnect(convo: Convo, text: string, cmd: ShellConnect) {
+    const index = addTurn(convo, text, { role: "assistant", content: "// looking up your nodes…" });
+    const say = (content: string) => patchMsg(convo.id, index, (m) => ({ ...m, content }));
+    if (!me) return say("// sign in with CoinPay first (top right): your nodes belong to your account.");
+    if (cmd.off) {
+      try {
+        localStorage.removeItem(SHELL_NODE);
+      } catch {}
+      return say("// $(cmd) runs in a fresh sandbox container on the c0mpute network again (not on your nodes).");
+    }
+    const res = await fetch("/api/v1/connect", { cache: "no-store" }).catch(() => null);
+    const j = res ? await res.json().catch(() => ({})) : {};
+    if (!res?.ok) return say(`// could not list your nodes: ${j.error?.message ?? "network error"}`);
+    const nodes: ShellNode[] = j.nodes ?? [];
+    let chosen = shellNodeChoice();
+    if (cmd.node) {
+      const n = pickShellNode(nodes, cmd.node);
+      if (!n) return say(`// no node "${cmd.node}" on your account.\n\n${shellNodesText(nodes, chosen)}`);
+      chosen = n.node;
+      try {
+        localStorage.setItem(SHELL_NODE, n.node);
+      } catch {}
+      const name = n.label ?? n.node;
+      const head = `// $(cmd) you type now runs in your workspace VM on ${name} (same as /run ${n.node} <cmd>), never on its host. The model's own code still runs in the network sandbox. /connect shell off undoes it.`;
+      return say(n.workspace.ready ? head : `${head}\n\n// ${name} cannot run commands yet: ${n.workspace.reason ?? "no workspace"}.\n${WORKSPACE_HOWTO}`);
+    }
+    say(
+      `your nodes (* = runs your $(cmd)${chosen ? "" : "; none chosen: $(cmd) runs in the network sandbox"}):\n${shellNodesText(nodes, chosen)}\n\n/connect shell <node> picks one, /connect shell off goes back to the sandbox.\n${WORKSPACE_HOWTO}`,
+    );
   }
 
   async function runConnect(convo: Convo, text: string, cmd: ConnectCommand) {
@@ -1479,6 +1679,16 @@ export function ChatApp({ error }: { error: string | null }) {
       await runPlugin(convo, text, pluginCmd);
       return;
     }
+    const shellCmd = parseShellConnect(text);
+    if (shellCmd) {
+      await runShellConnect(convo, text, shellCmd);
+      return;
+    }
+    const wsCmd = parseWorkspaceCommand(text);
+    if (wsCmd) {
+      await runWorkspace(convo, text, wsCmd);
+      return;
+    }
     const pushCmd = parsePushCommand(text);
     if (pushCmd) {
       await runPush(convo, text, pushCmd);
@@ -1570,6 +1780,8 @@ export function ChatApp({ error }: { error: string | null }) {
           // The server finishes the turn even if this tab closes or the
           // connection drops; the run id lets us (or a reload) reattach.
           resumable: true,
+          // /connect shell: the person's own $(cmd) runs in their workspace VM on this node.
+          ...(shellNodeChoice() ? { shell_node: shellNodeChoice() } : {}),
           ...(approvals.length ? { approvals } : {}),
         }),
         signal: ctrl.signal,
@@ -2047,6 +2259,7 @@ export function ChatApp({ error }: { error: string | null }) {
                   />
                 ))}
                 {m.push && <PushCard p={m.push} />}
+                {m.workspace && <WorkspaceCard w={m.workspace} />}
                 {m.video && (
                   <VideoCard
                     v={m.video}

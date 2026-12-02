@@ -1,6 +1,6 @@
-import { handleCallback, readSaved } from "@/lib/accounts/coinpay-callback";
+import { coinpayFinisher, handleCallback, readSaved } from "@/lib/accounts/coinpay-callback";
 import { signInCookie } from "@/lib/accounts/server";
-import { coinpayUserinfo, currentUser, exchangeCode, linkInfernetAccount, siteUrl, store } from "@/lib/chat/server";
+import { coinpay, currentUser, linkInfernetAccount, siteUrl, store } from "@/lib/chat/server";
 import { refFromCookieHeader } from "@/lib/referral-cookie";
 import { forwardedIp } from "@/lib/referrals";
 
@@ -12,8 +12,12 @@ export async function GET(req: Request) {
   const saved = readSaved(req.headers.get("cookie"));
   const r = await handleCallback(new URL(req.url), saved, {
     users: store(),
-    exchange: exchangeCode,
-    userinfo: coinpayUserinfo,
+    finish: coinpayFinisher({
+      clientId: coinpay.clientId(),
+      clientSecret: coinpay.clientSecret(),
+      redirectUri: coinpay.redirectUri(),
+      base: coinpay.base(),
+    }),
     current: saved.link ? await currentUser(req) : null,
     // Make sure the network that serves this person can bill them: without an
     // Infernet account bound to their CoinPay sub, their balance and their

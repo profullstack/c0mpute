@@ -24,7 +24,7 @@
 [module]
 id          = "podcasts"
 name        = "Podcasts — p2p podcast listener"
-version     = "0.3.158"
+version     = "0.3.165"
 kind        = "service"
 category    = "media"
 status      = "available"

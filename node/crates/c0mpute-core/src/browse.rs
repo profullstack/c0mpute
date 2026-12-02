@@ -48,8 +48,14 @@ pub const PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/browse/1");
 /// runs its CMD in the foreground and exits when it does. v3.23.0: the
 /// real TronBrowser build (launcher profile, bundled extensions, new-tab
 /// page, pit.world search) on the pinned engine, headful under Xvfb.
-/// Index digest (linux/amd64), resolved 2026-12-01.
-pub const IMAGE: &str = "ghcr.io/profullstack/tron-headless@sha256:9c029f33346b0bf7e92ec6c130071baff26d62fde0b62c2055aad9d2265574ab";
+/// v3.24.0: CoinPay Wallet bundled next to MarkSyncr; TRON_EXTENSIONS fetches
+/// TronBrowser store plugins at start, TRON_EXTENSIONS_OFF drops built-ins.
+/// Index digest (linux/amd64), resolved 2026-12-02.
+pub const IMAGE: &str = "ghcr.io/profullstack/tron-headless@sha256:4e8d33465f7524930b518e8ac8d60ad021f5eecafa23bf67c017eba0b37a65fe";
+/// Where a session's TronBrowser fetches store plugins (TRONBROWSER_STORE):
+/// c0mpute.com serves the TronBrowser store API over the plugins hosted on
+/// the c0mpute network (apps/web/src/app/api/store).
+pub const PLUGIN_STORE: &str = "https://c0mpute.com";
 /// CDP inside the container.
 pub const CDP_PORT: u16 = 9222;
 /// Window size the browser starts with (TRON_WINDOW).

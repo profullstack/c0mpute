@@ -185,7 +185,7 @@ mod tests {
     fn a_running_mac_is_admitted_at_its_vm_address() {
         let mut st = rent::State::new();
         st.insert("rent_mac00001".into(), rent::Local { id: "rent_mac00001".into(), kind: rent::Kind::Mac, port: 5900, addr: Some("192.168.64.7:5900".into()), expires: 9, status: "running".into(), error: None, ended_at: None });
-        let d = vec![Desired { id: "rent_mac00001".into(), kind: rent::Kind::Mac, action: "run".into(), expires: 9, ssh_key: None, password: Some("Correct-Horse-9".into()) }];
+        let d = vec![Desired { id: "rent_mac00001".into(), kind: rent::Kind::Mac, action: "run".into(), expires: 9, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] }];
         assert_eq!(mac_admits(&st, &d), vec![("rent_mac00001".to_string(), "192.168.64.7:5900".parse().unwrap(), "Correct-Horse-9".to_string(), 9)]);
         assert!(mac_admits(&st, &[]).is_empty(), "no password in this poll: not admitted");
         assert!(admits(&st, &d, rent::Kind::Desktop).is_empty());

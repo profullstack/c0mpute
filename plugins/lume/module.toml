@@ -1,0 +1,37 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# Lume (https://cua.ai/docs/lume, MIT, github.com/trycua/cua) runs macOS VMs
+# with Apple's Virtualization.framework. It is the VM tool a rent-a-mac host
+# drives (DIP 0044): each rental is a `lume clone` of the operator's base VM.
+#
+# Only Mac hosts need it, so the c0mpute installer does not put it on every
+# Mac: `c0mpute rent host enable mac` installs it when it is missing, and
+# `c0mpute install lume` installs or upgrades it by hand.
+
+[module]
+id          = "lume"
+name        = "Lume: macOS VMs for rent-a-mac"
+version     = "0.3.165"
+kind        = "service"
+category    = "infrastructure"
+status      = "available"
+description = "The macOS VM tool (Apple Virtualization.framework) a rent-a-mac host runs each rental in. Installed by `c0mpute rent host enable mac`."
+author      = "trycua (packaged by Profullstack)"
+license     = "MIT"
+homepage    = "https://cua.ai/docs/lume"
+source      = "https://github.com/trycua/cua/tree/main/libs/lume"
+keywords    = ["vm", "macos", "apple-silicon", "virtualization", "rent", "mac"]
+
+[module.requirements]
+c0mpute      = ">=0.3.160"
+os           = ["darwin"]
+arch         = ["aarch64"]
+capabilities = []
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "lume"
+# Standalone CLI in ~/.local/bin; the rent role runs it (rent_mac.rs).
+
+[module.surfaces]
+cli = "lume"

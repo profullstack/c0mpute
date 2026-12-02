@@ -63,7 +63,16 @@ pub enum Kind {
     Browser,
     /// A macOS VM on a dedicated Mac (DIP 0044), run by [`crate::rent_mac`].
     Mac,
+    /// A W3BS OS box (DIP 0038): the shell's image and contract plus W3BS OS
+    /// (zsh, the w3bs CLI, node, git). Behaves exactly like [`Kind::Shell`].
+    W3bs,
 }
+
+/// `w3bs.org/os:shell`: linuxserver's openssh-server at the same digest as
+/// [`Kind::Shell`], plus W3BS OS. Same env, port and CMD contract as the shell.
+/// Multi-arch index digest (x86_64 + aarch64) of `w3bs.org/os:shell`, published 2026-12-02
+/// (profullstack/w3bs.org#323, cosign-signed in os-docker.yml).
+pub const W3BS_IMAGE: &str = "w3bs.org/os@sha256:fae91657daec5c25dd234876f347ecd0b9cc3e57e9ed9d9ea27dc0ed5ddc181d";
 
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -72,6 +81,7 @@ impl Kind {
             Kind::Desktop => "desktop",
             Kind::Browser => "browser",
             Kind::Mac => "mac",
+            Kind::W3bs => "w3bs",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
@@ -80,12 +90,18 @@ impl Kind {
             "desktop" => Some(Kind::Desktop),
             "browser" => Some(Kind::Browser),
             "mac" => Some(Kind::Mac),
+            "w3bs" => Some(Kind::W3bs),
             _ => None,
         }
     }
     /// Run as a docker container (everything but a Mac VM).
     pub fn docker(self) -> bool {
         self != Kind::Mac
+    }
+    /// An SSH box (shell or W3BS OS): the renter's public key, sshd on 2222,
+    /// a public port, s6 + sshd capabilities.
+    pub fn ssh(self) -> bool {
+        matches!(self, Kind::Shell | Kind::W3bs)
     }
     /// Multi-arch index digests (x86_64 + aarch64), resolved 2026-11-30.
     pub fn image(self) -> &'static str {
@@ -97,12 +113,13 @@ impl Kind {
             Kind::Browser => crate::browse::IMAGE,
             // Not a container: a clone of the host's base VM.
             Kind::Mac => "",
+            Kind::W3bs => W3BS_IMAGE,
         }
     }
     /// The port inside the container: sshd, or VNC.
     pub fn container_port(self) -> u16 {
         match self {
-            Kind::Shell => 2222,
+            Kind::Shell | Kind::W3bs => 2222,
             Kind::Desktop => crate::desktop::VNC_PORT,
             Kind::Browser => crate::browse::CDP_PORT,
             Kind::Mac => crate::rent_mac::VNC_PORT,
@@ -110,7 +127,7 @@ impl Kind {
     }
     pub fn memory_mb(self) -> u64 {
         match self {
-            Kind::Shell => 1024,
+            Kind::Shell | Kind::W3bs => 1024,
             Kind::Desktop => 4096,
             Kind::Browser => 2048,
             Kind::Mac => 0,
@@ -118,7 +135,7 @@ impl Kind {
     }
     pub fn cpus(self) -> f64 {
         match self {
-            Kind::Shell => 1.0,
+            Kind::Shell | Kind::W3bs => 1.0,
             Kind::Desktop => 2.0,
             Kind::Browser => 1.0,
             Kind::Mac => 0.0,
@@ -126,10 +143,10 @@ impl Kind {
     }
     /// Reached over the c0mpute network only: published on loopback.
     pub fn loopback_only(self) -> bool {
-        self != Kind::Shell
+        !self.ssh()
     }
     /// The container kinds, offered by default. `mac` is opt-in (a dedicated Mac).
-    pub const ALL: [Kind; 3] = [Kind::Shell, Kind::Desktop, Kind::Browser];
+    pub const ALL: [Kind; 4] = [Kind::Shell, Kind::Desktop, Kind::Browser, Kind::W3bs];
 }
 
 /// `[rent]`: the opt-in host side of rent-a-shell / rent-a-desktop.
@@ -171,6 +188,22 @@ pub struct Desired {
     pub ssh_key: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// Browser sessions: TronBrowser store plugins (slugs) the container
+    /// fetches at start (TRON_EXTENSIONS), and built-in ones it leaves out
+    /// (TRON_EXTENSIONS_OFF).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions_off: Vec<String>,
+}
+
+/// Store plugins one browser session may fetch.
+pub const MAX_EXTENSIONS: usize = 12;
+
+/// A TronBrowser store slug: lowercase letters, digits and dashes, 1-64
+/// (same rule as c0mpute.com, apps/web/src/lib/rentals/extensions.ts).
+pub fn valid_extension(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -210,11 +243,21 @@ pub fn refuse(d: &Desired, cfg: &RentConfig, now: u64) -> Option<String> {
     if d.expires > now + u64::from(MAX_DAYS) * 86_400 + 86_400 {
         return Some("expiry is more than 30 days out".into());
     }
+    if d.kind != Kind::Browser && !(d.extensions.is_empty() && d.extensions_off.is_empty()) {
+        return Some("plugins are for browser sessions only".into());
+    }
+    if d.extensions.len() > MAX_EXTENSIONS || d.extensions_off.len() > MAX_EXTENSIONS {
+        return Some(format!("at most {MAX_EXTENSIONS} plugins"));
+    }
+    if !d.extensions.iter().chain(&d.extensions_off).all(|s| valid_extension(s)) {
+        return Some("a plugin is not a TronBrowser store slug".into());
+    }
     match d.kind {
         Kind::Shell if !d.ssh_key.as_deref().is_some_and(valid_ssh_key) => Some("a shell needs one valid SSH public key".into()),
         Kind::Desktop if !d.password.as_deref().is_some_and(valid_password) => Some("a desktop needs a 12-64 character password".into()),
         Kind::Browser if !d.password.as_deref().is_some_and(valid_password) => Some("a browser session needs a 12-64 character secret".into()),
         Kind::Mac if !d.password.as_deref().is_some_and(valid_password) => Some("a Mac needs a 12-64 character password".into()),
+        Kind::W3bs if !d.ssh_key.as_deref().is_some_and(valid_ssh_key) => Some("a W3BS OS box needs one valid SSH public key".into()),
         _ => None,
     }
 }
@@ -245,7 +288,7 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         ("--memory", mem.clone()),
         ("--memory-swap", mem),
         ("--cpus", format!("{}", k.cpus())),
-        ("--pids-limit", if k == Kind::Shell { "512".to_string() } else { "1024".to_string() }),
+        ("--pids-limit", if k.ssh() { "512".to_string() } else { "1024".to_string() }),
         ("--security-opt", "no-new-privileges".into()),
         ("--cap-drop", "ALL".into()),
         ("--log-opt", "max-size=5m".into()),
@@ -257,13 +300,13 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
     }
     // The desktop image runs as an unprivileged user with no init that
     // needs capabilities; the shell's s6 + sshd need the eight in CAPS.
-    if k == Kind::Shell {
+    if k.ssh() {
         for c in CAPS {
             a.push("--cap-add".into());
             a.push((*c).into());
         }
     }
-    if k != Kind::Shell {
+    if !k.ssh() {
         a.push("--shm-size".into());
         a.push("1g".into());
     }
@@ -275,12 +318,12 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
     // Desktops and browsers are reached over the c0mpute network only: loopback publish.
     a.push(if k.loopback_only() { format!("127.0.0.1:{host_port}:{}/tcp", k.container_port()) } else { format!("{host_port}:{}/tcp", k.container_port()) });
     let mut env: Vec<(String, String)> = vec![("TZ".into(), "Etc/UTC".into())];
-    if k == Kind::Shell {
+    if k.ssh() {
         env.push(("PUID".into(), "1000".into()));
         env.push(("PGID".into(), "1000".into()));
     }
     match k {
-        Kind::Shell => {
+        Kind::Shell | Kind::W3bs => {
             env.push(("USER_NAME".into(), USER.into()));
             env.push(("PUBLIC_KEY".into(), d.ssh_key.clone().unwrap_or_default().trim().to_string()));
             env.push(("PASSWORD_ACCESS".into(), "false".into()));
@@ -291,7 +334,19 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
             env.push(("VNC_RESOLUTION".into(), crate::desktop::DEFAULT_RESOLUTION.into()));
             env.push(("VNC_VIEW_ONLY".into(), "false".into()));
         }
-        Kind::Browser => env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into())),
+        Kind::Browser => {
+            env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into()));
+            if !d.extensions.is_empty() {
+                // Plugins come from the c0mpute network: c0mpute.com/api/store
+                // serves the TronBrowser store's API over the c0mpute-hosted
+                // "browser-plugins" site, so downloads come from gateways.
+                env.push(("TRONBROWSER_STORE".into(), crate::browse::PLUGIN_STORE.into()));
+                env.push(("TRON_EXTENSIONS".into(), d.extensions.join(",")));
+            }
+            if !d.extensions_off.is_empty() {
+                env.push(("TRON_EXTENSIONS_OFF".into(), d.extensions_off.join(",")));
+            }
+        }
         // Never a container (rent_mac runs it).
         Kind::Mac => {}
     }
@@ -378,7 +433,7 @@ pub fn reports(state: &mut State, host: Option<&str>, now: u64) -> Vec<Report> {
             id: l.id.clone(),
             status: l.status.clone(),
             // A desktop has no public address: it is reached over the c0mpute network.
-            address: (l.status == "running" && l.kind == Kind::Shell).then(|| host.map(|h| host_port_str(h, l.port))).flatten(),
+            address: (l.status == "running" && l.kind.ssh()).then(|| host.map(|h| host_port_str(h, l.port))).flatten(),
             expires: Some(l.expires),
             error: l.error.clone(),
         })
@@ -535,7 +590,7 @@ pub async fn prepare(cfg: &crate::Config) -> Readiness {
             }
             docker_reason = if !r.guard {
                 Some(format!("the egress guard is not in: {}", crate::apps::guard::FIX_HINT))
-            } else if r.host.is_none() && cfg.rent.kinds.contains(&Kind::Shell) {
+            } else if r.host.is_none() && cfg.rent.kinds.iter().any(|k| k.ssh()) {
                 Some("no public address for shells (set [rent] public_host or [gateway] announce, or kinds = [\"desktop\"])".into())
             } else if r.kinds.is_empty() {
                 Some("no rental image could be pulled".into())
@@ -721,7 +776,7 @@ mod tests {
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop";
 
     fn shell(id: &str, exp: u64) -> Desired {
-        Desired { id: id.into(), kind: Kind::Shell, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: None }
+        Desired { id: id.into(), kind: Kind::Shell, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: None, extensions: vec![], extensions_off: vec![] }
     }
 
     #[test]
@@ -739,13 +794,13 @@ mod tests {
         assert!(Kind::Shell.image().contains("@sha256:") && Kind::Desktop.image().contains("@sha256:"));
         // The CMD waits on the expiry file, so the box ends itself at expiry.
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
-        let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()) };
+        let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] };
         let a = create_argv(&d, 28002);
         let j = a.join(" ");
         assert!(j.contains("--shm-size 1g") && j.contains("-p 127.0.0.1:28002:5901/tcp") && j.contains("VNC_PW=Correct-Horse-9") && j.contains("--memory 4096m"));
         assert!(!a.iter().any(|x| x == "--cap-add"), "the desktop keeps no capabilities");
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
-        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()) };
+        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] };
         let a = create_argv(&b, 28003);
         let j = a.join(" ");
         assert!(j.contains("-p 127.0.0.1:28003:9222/tcp") && j.contains("--shm-size 1g") && j.contains("--memory 2048m") && j.contains("TRON_WINDOW=1280,800"), "{j}");
@@ -754,7 +809,50 @@ mod tests {
         assert!(a.contains(&Kind::Browser.image().to_string()) && Kind::Browser.image().contains("@sha256:"));
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
         assert!(refuse(&Desired { password: None, ..b.clone() }, &RentConfig::default(), 1).is_some(), "a browser needs its secret");
+        // Plugins: store slugs to fetch and built-ins to drop travel as env, and only valid slugs.
+        assert!(!j.contains("TRON_EXTENSIONS"), "no plugins: no env");
+        let p = Desired { extensions: vec!["defpromo".into(), "b1dz-sync".into()], extensions_off: vec!["marksyncr".into()], ..b.clone() };
+        let pj = create_argv(&p, 28003).join(" ");
+        assert!(pj.contains("TRON_EXTENSIONS=defpromo,b1dz-sync") && pj.contains("TRON_EXTENSIONS_OFF=marksyncr"), "{pj}");
+        assert!(pj.contains("TRONBROWSER_STORE=https://c0mpute.com"), "plugins come from the c0mpute network: {pj}");
+        let soon = 2_000_000_000 - 3_600;
+        assert_eq!(refuse(&p, &RentConfig::default(), soon), None);
+        for bad in ["UPPER", "-x", "a b", "../x", "a,b", ""] {
+            assert!(refuse(&Desired { extensions: vec![bad.into()], ..b.clone() }, &RentConfig::default(), soon).is_some(), "{bad:?}");
+        }
+        assert!(refuse(&Desired { extensions: (0..13).map(|i| format!("x{i}")).collect(), ..b.clone() }, &RentConfig::default(), soon).is_some());
+        assert!(refuse(&Desired { kind: Kind::Desktop, extensions: vec!["defpromo".into()], ..b.clone() }, &RentConfig::default(), soon).is_some());
         assert_eq!(Kind::parse("browser"), Some(Kind::Browser));
+    }
+
+    #[test]
+    fn w3bs_box_is_a_shell_with_the_w3bs_image() {
+        let w = Desired { kind: Kind::W3bs, ..shell("rent_w3bs0001", 2_000_000_000) };
+        let a = create_argv(&w, 28004);
+        let j = a.join(" ");
+        for f in ["--cap-drop ALL", "--security-opt no-new-privileges", "--network c0mpute-apps", "--memory 1024m", "--cpus 1", "--pids-limit 512", "-p 28004:2222/tcp", "PUID=1000", "PGID=1000", "USER_NAME=c0", "PASSWORD_ACCESS=false", "SUDO_ACCESS=false", "c0mpute.rent.kind=w3bs"] {
+            assert!(j.contains(f), "missing {f} in {j}");
+        }
+        assert!(j.contains(&format!("PUBLIC_KEY={KEY}")));
+        assert!(!j.contains("--shm-size") && !j.contains("127.0.0.1:"), "{j}");
+        let added: Vec<&str> = a.windows(2).filter(|w| w[0] == "--cap-add").map(|w| w[1].as_str()).collect();
+        assert_eq!(added, CAPS);
+        assert!(a.contains(&W3BS_IMAGE.to_string()) && Kind::W3bs.image() == W3BS_IMAGE);
+        assert!(W3BS_IMAGE.starts_with("w3bs.org/os"));
+        assert!(a.last().unwrap().contains(EXPIRES_FILE));
+        let cfg = RentConfig::default();
+        assert!(cfg.kinds.contains(&Kind::W3bs), "offered by default, like the shell");
+        let now = 2_000_000_000 - 86_400;
+        assert!(refuse(&w, &cfg, now).is_none());
+        assert!(refuse(&Desired { ssh_key: None, ..w.clone() }, &cfg, now).is_some(), "a W3BS OS box needs an SSH key");
+        assert!(refuse(&Desired { ssh_key: Some("not a key".into()), ..w.clone() }, &cfg, now).is_some());
+        assert_eq!(Kind::parse("w3bs"), Some(Kind::W3bs));
+        assert_eq!(Kind::W3bs.name(), "w3bs");
+        assert!(Kind::W3bs.ssh() && !Kind::W3bs.loopback_only() && Kind::W3bs.docker());
+        let mut st = State::new();
+        st.insert("rent_w3bs0001".into(), Local { id: "rent_w3bs0001".into(), kind: Kind::W3bs, port: 28004, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
+        let r = reports(&mut st, Some("203.0.113.9"), 5);
+        assert_eq!(r[0].address.as_deref(), Some("203.0.113.9:28004"), "a W3BS OS box has a public SSH address");
     }
 
     #[test]
@@ -818,7 +916,7 @@ mod tests {
     }
 
     fn mac(id: &str, exp: u64) -> Desired {
-        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()) }
+        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] }
     }
 
     #[test]

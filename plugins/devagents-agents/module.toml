@@ -1,0 +1,41 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# dev.agents (https://dev.agents.pit.world, source github.com/moshcoder/dev.agents, MIT)
+# is an agentic software toolchain hosted as a c0mpute App: Build, Code, Secure and
+# Agents. This is its agents section as a plugin. It is a BUYER-side service: its agents
+# buy existing c0mpute work (infernet.inference for every model call, billed to the
+# signed-in person's c0mpute balance through c0mpute.com OAuth scope "inference"),
+# so it ships no worker code. `c0mpute install devagents-agents` installs the
+# zero-dependency CLI (npm @profullstack/devagents); `c0mpute devagents-agents` is not
+# a subcommand, run `devagents agents search "<query>"` instead.
+
+[module]
+id          = "devagents-agents"
+name        = "dev.agents Agents — specialist agent and skill library"
+version     = "0.3.165"
+kind        = "service"
+category    = "applications"
+status      = "available"
+description = "Search and load about 1,900 specialist agents, skills and commands (kolega-skills under Apache-2.0 plus the NicheDB agent, skill and command index). Loading returns the instructions to use in Build or Code runs, or in any agent through the API and MCP server."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://dev.agents.pit.world/agents"
+source      = "https://github.com/moshcoder/dev.agents"
+keywords    = ["agents", "skills", "prompts", "library", "mcp", "nichedb"]
+
+[module.requirements]
+c0mpute      = ">=0.3.104"
+os           = ["linux", "darwin"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["network:egress"]
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "devagents"
+# Standalone CLI on PATH: `devagents agents search "<query>"`. The hosted service does the work.
+
+[module.surfaces]
+cli = "devagents"
+web = "https://dev.agents.pit.world/agents"
+api = "https://dev.agents.pit.world/docs#api"
+mcp = "https://dev.agents.pit.world/mcp"

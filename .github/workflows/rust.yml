@@ -13,10 +13,35 @@ name: rust
 # the tree is clean, drop the `continue-on-error` lines and they become real
 # gates — that is the point of running them now rather than waiting.
 
+# Only when something the workspace compiles or embeds changed. Web-only PRs
+# (apps/web, commands, content) used to start a full 15-minute Rust build each,
+# and with several sessions merging at once those builds took every runner and
+# held web checks and deploys in the queue for hours (2026-12-02). The list is
+# the workspace plus every path a crate pulls in with include_str!/include_bytes!
+# (plugins/, scripts/) and the protocol docs check-protocol-docs.py compares.
+# Add a path here if a crate starts embedding from somewhere new.
 on:
   pull_request:
+    paths:
+      - "node/**"
+      - "plugins/**"
+      - "scripts/**"
+      - "docs/protocol/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".mise.toml"
+      - ".github/workflows/rust.yml"
   push:
     branches: [master, main]
+    paths:
+      - "node/**"
+      - "plugins/**"
+      - "scripts/**"
+      - "docs/protocol/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".mise.toml"
+      - ".github/workflows/rust.yml"
 
 # A new push supersedes an in-flight run for the same ref. Rust builds are the
 # most expensive job in this repo; there is no value in finishing one for a

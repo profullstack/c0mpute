@@ -36,13 +36,18 @@ Topic `c0mpute/apps/v1`, JSON, `t`-tagged:
   `HeldApp = { app_id, seq, role: primary|standby, epoch, snapshot?, healthy,
   has_secrets, ready }`.
 - `seal { app_id, secrets_hash, to, from_pub, ct }`: `AppSecrets` sealed with
-  X25519 → HKDF-SHA256(`apps:{app_id}:{secrets_hash}`) → AES-256-GCM. Opened only
-  if the gossip source is the owner's peer or a current holder and the
-  plaintext hashes to the record's `secrets_hash`.
+  X25519 → HKDF-SHA256(`apps:{app_id}:{secrets_hash}`) → AES-256-GCM. Taken
+  from any sender when the plaintext hashes to the record's `secrets_hash`
+  (the hash covers the 32-byte app key, so only a holder of the secrets can
+  produce a match; until 0.3.161 only the owner's peer or a current holder
+  was accepted, which stranded a holder once the owner's CLI exited). Whoever
+  has the current secrets (owner CLI, owner's worker reading its owner files,
+  any holder) seals them to every holder announcing `has_secrets: false`.
 
 RPCs: `apps.http` (an `HttpReq` to the primary, answered with `HttpResp`),
 `apps.logs` (owner peer only), `apps.record` and `hosting.record` (a record by
-id, for clients that just joined).
+id, for clients that just joined), `apps.seal` (a `seal` handed straight to
+its holder, alongside the gossip).
 
 ## Decisions, all local and deterministic
 
@@ -53,8 +58,13 @@ id, for clients that just joined).
 - Primary: a live claimant keeps it; among several, the highest
   `(epoch, rank)` wins and the others stop. With none for `node_ttl` (35 s),
   the ready holder with secrets and the newest snapshot `(epoch, n)` promotes
-  at `max(epoch) + 1` once it has listened for `warmup`. Nodes never resume
-  as primary after a restart.
+  at `max(epoch) + 1` once it has listened for `warmup`. A node resumes as
+  primary after a restart only when its last tick was within `node_ttl` (a
+  re-exec for an update) and its container still runs: it adopts it, and the
+  usual `(epoch, rank)` fencing applies if anyone else claimed meanwhile. A
+  primary that was healthy and then fails 6 probes in a row steps down when a
+  standby could run the current version, and announces itself not ready for
+  4 TTLs so the standby is elected.
 - State: the primary pauses, runs `docker cp <state> -`, and unpauses; the tar
   is cut into 1 MiB pieces, each AES-256-GCM under
   `derive_key("c0mpute apps snapshot v1", app_key)` with nonce

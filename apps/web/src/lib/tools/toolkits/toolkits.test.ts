@@ -288,12 +288,13 @@ describe("chat default", () => {
 describe("rent menu", () => {
   test("every item has a CLI command and a c0mpute link; fixed prices come from the code", () => {
     const m = rentMenu();
-    for (const i of ["rent-an-ai", "rent-a-gpu", "rent-a-shell", "rent-a-desktop", "rent-a-vps", "rent-a-host", "storage"]) expect(m.some((x) => x.id === i)).toBe(true);
+    for (const i of ["rent-an-ai", "rent-a-gpu", "rent-a-shell", "rent-a-desktop", "rent-a-w3bs", "rent-a-vps", "rent-a-host", "storage"]) expect(m.some((x) => x.id === i)).toBe(true);
     for (const i of m) {
       expect(i.cli.startsWith("c0mpute ")).toBe(true);
       expect(i.link.startsWith("https://c0mpute.com/")).toBe(true);
     }
     expect(m.find((x) => x.id === "rent-a-shell")!.price).toContain("$5/day");
+    expect(m.find((x) => x.id === "rent-a-w3bs")!.price).toContain("$1/day");
     expect(m.find((x) => x.id === "rent-a-gpu")!.price).not.toMatch(/\$\d/);
   });
 });

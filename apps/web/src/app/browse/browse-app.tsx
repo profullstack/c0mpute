@@ -14,6 +14,9 @@ import {
   type BrowseSession,
   bridgeWsUrl,
   DEFAULT_BROWSE_GATEWAY,
+  keyAction,
+  SELECTION_EXPRESSION,
+  type KeyLike,
   modifiers,
   parseBrowseLink,
   toPage,
@@ -334,6 +337,7 @@ export default function BrowseApp() {
           </ul>
         </section>
       )}
+      <Plugins signedIn={rentals === undefined ? undefined : rentals !== null} />
       <section className="bw-section">
         <button className="bw-link bw-dim" onClick={() => setShowPaste((v) => !v)} aria-expanded={showPaste}>
           have a session link someone shared? open it
@@ -379,6 +383,105 @@ export default function BrowseApp() {
   );
 }
 
+type StoreExt = { slug: string; name: string; summary: string; version: string | null; icon_url: string | null; store_url: string; bundled: boolean };
+type Prefs = { on: string[]; off: string[]; enabled: string[] };
+
+/**
+ * The plugins a session starts with: TronBrowser store extensions
+ * (tronbrowser.dev/store). MarkSyncr and CoinPay Wallet are built in and on
+ * unless switched off; saved on the account, used from the next session.
+ */
+function Plugins({ signedIn }: { signedIn: boolean | undefined }) {
+  const [store, setStore] = useState<StoreExt[] | null>(null);
+  const [storeErr, setStoreErr] = useState<string | null>(null);
+  const [prefs, setPrefs] = useState<Prefs | null>(null);
+  const [max, setMax] = useState(12);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    fetch("/api/v1/rentals/extensions", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((j: { store?: StoreExt[]; store_error?: string | null; mine?: Prefs | null; max?: number }) => {
+        setStore(j.store ?? []);
+        setStoreErr(j.store_error ?? null);
+        if (j.mine) setPrefs(j.mine);
+        if (j.max) setMax(j.max);
+      })
+      .catch(() => setStoreErr("could not load the TronBrowser store"));
+  }, [signedIn]);
+
+  const isOn = (x: StoreExt) => (x.bundled ? !(prefs?.off ?? []).includes(x.slug) : (prefs?.on ?? []).includes(x.slug));
+  const toggle = async (x: StoreExt) => {
+    if (!signedIn) {
+      window.location.href = "/api/auth/coinpay/login?next=%2Fbrowse";
+      return;
+    }
+    const cur = prefs ?? { on: [], off: [], enabled: [] };
+    const on = x.bundled ? cur.on : isOn(x) ? cur.on.filter((s) => s !== x.slug) : [...cur.on, x.slug];
+    const off = !x.bundled ? cur.off : isOn(x) ? [...cur.off, x.slug] : cur.off.filter((s) => s !== x.slug);
+    if (on.length > max) return setMsg(`at most ${max} store plugins`);
+    setBusy(true);
+    setMsg("");
+    try {
+      const r = await fetch("/api/v1/rentals/extensions", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ on, off }) });
+      const j = (await r.json().catch(() => ({}))) as { mine?: Prefs; error?: { message?: string } };
+      if (!r.ok || !j.mine) return setMsg(j.error?.message ?? `c0mpute.com answered ${r.status}`);
+      setPrefs(j.mine);
+      setMsg("saved: your next session starts with these");
+    } catch {
+      setMsg("could not save; try again");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="bw-section" aria-labelledby="bw-plugins">
+      <h2 id="bw-plugins">plugins</h2>
+      <p className="bw-dim">
+        Extensions from the <a href="https://tronbrowser.dev/store/">TronBrowser store</a> your sessions start with. MarkSyncr (bookmark sync) and CoinPay Wallet are built in. Changes apply to your next session
+        {signedIn === false ? "; sign in to choose" : ""}.
+      </p>
+      {storeErr && <p className="bw-warn">{storeErr}</p>}
+      {store === null && !storeErr && <p className="bw-dim">loading the store...</p>}
+      {store && (
+        <ul className="bw-list bw-plugins">
+          {store.map((x) => (
+            <li key={x.slug} className="bw-card bw-plugin">
+              {x.icon_url ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img className="bw-plugin-icon" src={x.icon_url} alt="" width={28} height={28} />
+              ) : (
+                <span className="bw-plugin-icon" aria-hidden="true" />
+              )}
+              <span className="bw-plugin-text">
+                <a href={x.store_url}>{x.name}</a> {x.bundled && <span className="bw-dim">(built in)</span>}
+                <br />
+                <span className="bw-dim">{x.summary}</span>
+              </span>
+              <label className="bw-switch">
+                <input type="checkbox" checked={signedIn ? isOn(x) : x.bundled} disabled={busy || signedIn === undefined} onChange={() => toggle(x)} aria-label={`${x.name} in new sessions`} />
+                {(signedIn ? isOn(x) : x.bundled) ? "on" : "off"}
+              </label>
+            </li>
+          ))}
+        </ul>
+      )}
+      {msg && (
+        <p className="bw-dim" role="status">
+          {msg}
+        </p>
+      )}
+    </section>
+  );
+}
+
+// Sign-in inside the session is c0mpute's own (CoinPay, passkey or password), done by the
+// person in the remote tab. We never plant their c0mpute session in it: the node that
+// hosts the browser can read everything in it.
+const C0MPUTE_SIGN_IN = "https://c0mpute.com/signin?next=%2Faccount";
+
 function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSession; gateway: string; initialUrl?: string; onClose: () => void }) {
   const control = session.m === "control";
   const ws = useRef<WebSocket | null>(null);
@@ -398,16 +501,67 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   const [editing, setEditing] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [copied, setCopied] = useState("");
+  // The hidden input that carries keys to the remote page has focus.
+  const [typing, setTyping] = useState(false);
+  // Extensions loaded in the remote browser (its toolbar is not in the screencast, so they are listed here).
+  const [exts, setExts] = useState<{ id: string; name: string; popup: string | null }[] | null>(null);
+  const [extOpen, setExtOpen] = useState(false);
 
-  const send = useCallback((method: string, params: Record<string, unknown> = {}, onPage = true) => {
+  // onPage: true sends to the attached tab, false to the browser, a string to that CDP session.
+  const send = useCallback((method: string, params: Record<string, unknown> = {}, onPage: boolean | string = true) => {
     const s = ws.current;
     if (!s || s.readyState !== WebSocket.OPEN) return Promise.resolve({} as Record<string, unknown>);
     const id = nextId.current++;
     return new Promise<Record<string, unknown>>((res) => {
       pending.current.set(id, res);
-      s.send(JSON.stringify({ id, method, params, ...(onPage && sessionId.current ? { sessionId: sessionId.current } : {}) }));
+      const sid = typeof onPage === "string" ? onPage : onPage ? sessionId.current : null;
+      s.send(JSON.stringify({ id, method, params, ...(sid ? { sessionId: sid } : {}) }));
     });
   }, []);
+
+  // The remote page's selected text, re-read after every pointer release and key
+  // release. The local copy/cut event has to set the clipboard synchronously, so
+  // it uses this cache; a fresh read follows and overwrites it when it differs.
+  const remoteSelection = useRef("");
+  const readSelection = useCallback(async (): Promise<string> => {
+    const r = (await send("Runtime.evaluate", { expression: SELECTION_EXPRESSION, returnByValue: true }).catch(() => ({}))) as {
+      result?: { value?: unknown };
+    };
+    const v = typeof r.result?.value === "string" ? r.result.value : "";
+    remoteSelection.current = v;
+    return v;
+  }, [send]);
+  const selectionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshSelection = useCallback(() => {
+    if (selectionTimer.current) clearTimeout(selectionTimer.current);
+    selectionTimer.current = setTimeout(() => void readSelection(), 120);
+  }, [readSelection]);
+  const flash = useCallback((what: string) => {
+    setCopied(what);
+    setTimeout(() => setCopied(""), 2500);
+  }, []);
+  /** Copy (or cut) the remote selection to this device's clipboard, from a fresh read. */
+  const copyRemote = useCallback(
+    async (label: "copied" | "cut") => {
+      const v = await readSelection();
+      if (!v) return false;
+      try {
+        await navigator.clipboard.writeText(v);
+        flash("selection");
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [readSelection, flash],
+  );
+  /** Paste this device's clipboard into the remote page. */
+  const pasteLocal = useCallback(
+    (text: string) => {
+      if (text) send("Input.insertText", { text });
+    },
+    [send],
+  );
 
   const attach = useCallback(
     async (targetId: string) => {
@@ -580,21 +734,126 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   };
 
   const lastMove = useRef(0);
+  const mac = useRef(false);
+  useEffect(() => {
+    mac.current = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  }, []);
+  /** Send one key to the remote page. True when it was taken (the local default should not run). */
+  const sendKey = useCallback(
+    (e: KeyLike, down: boolean) => {
+      if (!control) return false;
+      const a = keyAction(e, down, mac.current);
+      if (a === "input" || a === "paste") return false;
+      for (const p of a.send) send("Input.dispatchKeyEvent", p);
+      if (!down) refreshSelection();
+      if (a.clip) {
+        // Not prevented: the browser's own copy/cut event fires next and puts the
+        // cached selection on the clipboard; a fresh read then makes sure of it.
+        void copyRemote(a.clip === "cut" ? "cut" : "copied");
+        return false;
+      }
+      return true;
+    },
+    [control, send, refreshSelection, copyRemote],
+  );
   const onKey = (e: React.KeyboardEvent, down: boolean) => {
-    if (!control) return;
-    // Printable characters go through insertText (on the input event) so phone keyboards work too.
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) return;
-    e.preventDefault();
-    send("Input.dispatchKeyEvent", {
-      type: down ? "rawKeyDown" : "keyUp",
-      key: e.key,
-      code: e.code,
-      windowsVirtualKeyCode: e.keyCode,
-      nativeVirtualKeyCode: e.keyCode,
-      modifiers: modifiers(e),
-      ...(down && e.key === "Enter" ? { text: "\r" } : {}),
-    });
-    if (down && e.key === "Enter") send("Input.dispatchKeyEvent", { type: "char", key: "Enter", text: "\r" });
+    if (sendKey(e.nativeEvent, down)) e.preventDefault();
+  };
+  const focusKeys = () => {
+    if (control) keys.current?.focus({ preventScroll: true });
+  };
+
+  // Keys typed while nothing on this page has focus (after a click on the
+  // frame's margin, a closed menu, a returning tab) still go to the remote
+  // page: take focus back and send them.
+  useEffect(() => {
+    if (!control || !live) return;
+    const onDoc = (e: KeyboardEvent) => {
+      const a = document.activeElement;
+      if (a && a !== document.body && a !== img.current?.parentElement) return;
+      if (e.type === "keydown") focusKeys();
+      if (sendKey(e, e.type === "keydown")) e.preventDefault();
+    };
+    document.addEventListener("keydown", onDoc);
+    document.addEventListener("keyup", onDoc);
+    return () => {
+      document.removeEventListener("keydown", onDoc);
+      document.removeEventListener("keyup", onDoc);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [control, live, sendKey]);
+
+  // Copy, cut and paste between this device and the remote page. Only while the
+  // remote page has the keyboard (the hidden input, the frame or nothing focused):
+  // the address bar keeps its own clipboard.
+  useEffect(() => {
+    if (!control || !live) return;
+    const driving = () => {
+      const a = document.activeElement;
+      return !a || a === document.body || a === keys.current || a === img.current?.parentElement;
+    };
+    const onCopy = (e: ClipboardEvent) => {
+      if (!driving() || !remoteSelection.current) return;
+      e.clipboardData?.setData("text/plain", remoteSelection.current);
+      e.preventDefault();
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      if (!driving() || e.target === keys.current) return; // the hidden input handles its own
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      if (text) {
+        e.preventDefault();
+        pasteLocal(text);
+      }
+    };
+    document.addEventListener("copy", onCopy);
+    document.addEventListener("cut", onCopy);
+    document.addEventListener("paste", onPaste);
+    return () => {
+      document.removeEventListener("copy", onCopy);
+      document.removeEventListener("cut", onCopy);
+      document.removeEventListener("paste", onPaste);
+    };
+  }, [control, live, pasteLocal]);
+
+  const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms))]);
+  /** Find the extensions running in the remote browser: attach to each extension worker and read its manifest. */
+  const loadExtensions = async () => {
+    setExtOpen(true);
+    setExts(null);
+    const t = (await send("Target.getTargets", {}, false)) as { targetInfos?: { targetId: string; type: string; url: string }[] };
+    const cands = (t.targetInfos ?? []).filter((x) => /worker|background_page/.test(x.type) && (!x.url || x.url.startsWith("chrome-extension://")));
+    const found = new Map<string, { id: string; name: string; popup: string | null }>();
+    await Promise.all(
+      cands.map(async (c) => {
+        const a = (await within(send("Target.attachToTarget", { targetId: c.targetId, flatten: true }, false), 4000)) as { sessionId?: string } | null;
+        if (!a?.sessionId) return;
+        const r = (await within(
+          send(
+            "Runtime.evaluate",
+            {
+              expression:
+                "(() => { const m = globalThis.chrome?.runtime?.getManifest?.(); return m ? JSON.stringify({ id: chrome.runtime.id, name: m.name, popup: (m.action || m.browser_action || {}).default_popup || null }) : null })()",
+              returnByValue: true,
+            },
+            a.sessionId,
+          ),
+          4000,
+        )) as { result?: { value?: string | null } } | null;
+        send("Target.detachFromTarget", { sessionId: a.sessionId }, false);
+        try {
+          const v = r?.result?.value ? (JSON.parse(r.result.value) as { id: string; name: string; popup: string | null }) : null;
+          if (v?.id) found.set(v.id, v);
+        } catch {
+          /* not an extension */
+        }
+      }),
+    );
+    setExts([...found.values()].sort((x, y) => x.name.localeCompare(y.name)));
+  };
+  const openTab = async (url: string) => {
+    setExtOpen(false);
+    const c = (await send("Target.createTarget", { url }, false)) as { targetId?: string };
+    if (c.targetId) attach(c.targetId);
   };
 
   const navigate = async (to: string) => {
@@ -683,8 +942,66 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           spellCheck={false}
         />
         {control && (
+          <button
+            type="button"
+            className="bw-nav"
+            aria-label="sign in with c0mpute"
+            title="sign in with your c0mpute account in this browser"
+            onClick={() => openTab(C0MPUTE_SIGN_IN)}
+          >
+            ⚿
+          </button>
+        )}
+        {control && (
+          <button
+            type="button"
+            className="bw-nav"
+            aria-label="plugin store"
+            title="TronBrowser plugin store (install into this session)"
+            onClick={() => openTab("https://tronbrowser.dev/store/")}
+          >
+            ⧉
+          </button>
+        )}
+        {control && (
+          <button type="button" className="bw-nav" aria-label="extensions" title="extensions in this browser" aria-expanded={extOpen} onClick={() => (extOpen ? setExtOpen(false) : loadExtensions())}>
+            🧩
+          </button>
+        )}
+        {control && (
           <button type="button" className="bw-nav" aria-label="keyboard" onClick={() => keys.current?.focus()}>
             ⌨
+          </button>
+        )}
+        {control && (
+          <button
+            type="button"
+            className="bw-nav"
+            aria-label="copy the remote selection to this device"
+            title="copy the selection (Ctrl/Cmd+C)"
+            onClick={async () => {
+              await copyRemote("copied");
+            }}
+          >
+            ⧉
+          </button>
+        )}
+        {control && (
+          <button
+            type="button"
+            className="bw-nav"
+            aria-label="paste from this device into the remote page"
+            title="paste (Ctrl/Cmd+V)"
+            onClick={async () => {
+              try {
+                pasteLocal(await navigator.clipboard.readText());
+              } catch {
+                // Clipboard read refused (no permission): Ctrl/Cmd+V into the focused keys input still works.
+                keys.current?.focus();
+              }
+            }}
+          >
+            📋
           </button>
         )}
         {viewLink && (
@@ -696,11 +1013,43 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           ✕
         </button>
       </form>
+      {extOpen && (
+        <div className="bw-ext" role="menu" aria-label="extensions">
+          {exts === null && <p className="bw-dim">looking for extensions...</p>}
+          {exts?.length === 0 && <p className="bw-dim">no extensions are running in this browser</p>}
+          {exts?.map((x) => (
+            <div key={x.id} className="bw-ext-row">
+              <span>{x.name}</span>
+              {x.popup ? (
+                <button className="bw-btn" role="menuitem" onClick={() => openTab(`chrome-extension://${x.id}/${x.popup!.replace(/^\//, "")}`)}>
+                  open
+                </button>
+              ) : (
+                <span className="bw-dim">runs in the background</span>
+              )}
+            </div>
+          ))}
+          <p className="bw-row">
+            <button className="bw-btn bw-quiet" role="menuitem" onClick={() => openTab("chrome://extensions/")}>
+              manage extensions
+            </button>
+            <button className="bw-btn bw-quiet" role="menuitem" onClick={() => openTab("https://tronbrowser.dev/store/")}>
+              plugin store
+            </button>
+          </p>
+        </div>
+      )}
       {!control && <p className="bw-banner">watching only: this link cannot click, type or navigate</p>}
       {copied && <p className="bw-banner">{copied} copied</p>}
       <div
-        className="bw-screen"
+        className={`bw-screen${control && live ? (typing ? " bw-typing" : " bw-idle") : ""}`}
         onContextMenu={(e) => e.preventDefault()}
+        // A press on the frame must not take focus from the hidden input that
+        // carries keys (an <img> is not focusable, so the browser's default
+        // would blur it right after we focused it, and typing went nowhere).
+        onMouseDown={(e) => {
+          if (control) e.preventDefault();
+        }}
         onWheel={(e) => {
           if (!control) return;
           const pt = point(e);
@@ -716,9 +1065,14 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           onPointerDown={(e) => {
             (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
             mouse("mousePressed", e);
-            keys.current?.focus({ preventScroll: true });
+            focusKeys();
           }}
-          onPointerUp={(e) => mouse("mouseReleased", e)}
+          onPointerUp={(e) => {
+            mouse("mouseReleased", e);
+            if (control) refreshSelection();
+            // iOS opens the keyboard only for a focus inside the gesture's end.
+            focusKeys();
+          }}
           onPointerMove={(e) => {
             const now = performance.now();
             if (now - lastMove.current < 40) return;
@@ -726,6 +1080,11 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
             mouse("mouseMoved", e);
           }}
         />
+        {control && live && !typing && (
+          <p className="bw-hint" aria-hidden="true">
+            click the page to type
+          </p>
+        )}
         {!live && (
           <div className="bw-overlay">
             <p>{status || "connecting..."}</p>
@@ -743,10 +1102,24 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
         autoCorrect="off"
         autoComplete="off"
         spellCheck={false}
+        onFocus={() => setTyping(true)}
+        onBlur={() => setTyping(false)}
         onKeyDown={(e) => onKey(e, true)}
         onKeyUp={(e) => onKey(e, false)}
-        onInput={(e) => {
+        onPaste={(e) => {
+          e.preventDefault();
+          const text = e.clipboardData.getData("text/plain");
+          if (control && text) send("Input.insertText", { text });
+        }}
+        onCompositionEnd={(e) => {
           const el = e.currentTarget;
+          if (control && el.value) send("Input.insertText", { text: el.value });
+          el.value = "";
+        }}
+        onInput={(e) => {
+          // Phone keyboards and IME (their keydown carries no usable key).
+          const el = e.currentTarget;
+          if ((e.nativeEvent as InputEvent).isComposing) return;
           if (control && el.value) send("Input.insertText", { text: el.value });
           el.value = "";
         }}

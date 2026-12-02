@@ -42,7 +42,17 @@ export function moshEnabled(env: Env): boolean {
   return !/^(off|0|false|no)$/i.test(env("C0MPUTE_CHAT_MOSH").trim());
 }
 
-export type MoshDeps = { exec: HostExec; ai: HostAi; argv?: string[] };
+export type MoshDeps = {
+  exec: HostExec;
+  ai: HostAi;
+  argv?: string[];
+  /**
+   * The person's own node (`/connect shell <node>`): runs the `$(cmd)` THEY type,
+   * nothing else. Never the model's code (a ```mosh block, a tool call): text the
+   * model read (a web page, a document) must not become a shell on their machine.
+   */
+  ownerExec?: HostExec;
+};
 
 /** What the model is told when it may run code. */
 export const MOSH_PROMPT = [
@@ -138,6 +148,11 @@ const money = (x: number) => (x === 0 ? "$0" : `$${x < 0.01 ? x.toFixed(4) : x.t
 /** moshscript's own narration line: ⚡ $(cmd) → c0mpute network @host · 0.9s · $0.0011. */
 export function narrate(cmd: string, o: ExecOutcome | null, error: string | null): string {
   if (!o) return `⚡ $(${short(cmd)}) → failed: ${error ?? "nothing ran"}`;
+  if (o.owner) {
+    const secs = o.duration_ms != null ? ` · ${(o.duration_ms / 1000).toFixed(1)}s` : "";
+    const code = o.code === 0 ? "" : o.timed_out ? " · timed out" : ` · exit ${o.code}`;
+    return `⚡ $(${short(cmd)}) → your node ${o.owner}${secs}${code}`;
+  }
   const host = o.host ? ` @${o.host.slice(-8)}` : "";
   const secs = o.duration_ms != null ? ` · ${(o.duration_ms / 1000).toFixed(1)}s` : "";
   const code = o.code === 0 ? "" : o.timed_out ? " · timed out" : ` · exit ${o.code}`;
@@ -162,7 +177,8 @@ export function commandText(cmd: string, o: ExecOutcome | null, error: string | 
   if (o && o.code !== 0 && o.stderr.trim()) lines.push(`stderr: ${o.stderr.trimEnd()}`);
   // Say so when it printed nothing: a bare ⚡ line read as "no result" (2026-12-02,
   // `$(ls -Srt)` in the container's empty /work).
-  if (o && !o.stdout.trim() && !(o.code !== 0 && o.stderr.trim())) lines.push(`(no output, exit ${o.code ?? "?"}; commands run in a fresh empty container on the network, not on your machine)`);
+  if (o && !o.stdout.trim() && !(o.code !== 0 && o.stderr.trim()))
+    lines.push(o.owner ? `(no output, exit ${o.code ?? "?"})` : `(no output, exit ${o.code ?? "?"}; commands run in a fresh empty container on the network, not on your machine; /connect shell <node> runs them on one of your own nodes)`);
   return cut(lines.join("\n"), max);
 }
 
@@ -201,16 +217,16 @@ let seq = 0;
 const callId = () => `mosh_${Date.now().toString(36)}${(seq++).toString(36)}`;
 
 /** Run one command inside the turn budget, with its tool events. */
-export async function runCommand(t: MoshTurnOpts, cmd: string, opts: ExecOpts = {}): Promise<{ text: string; stdout: string | null; ok: boolean }> {
+export async function runCommand(t: MoshTurnOpts, cmd: string, opts: ExecOpts = {}, via?: HostExec): Promise<{ text: string; stdout: string | null; ok: boolean }> {
   const id = callId();
   t.emit({ type: "tool_call", id, plugin: MOSH_SLUG, tool: "$", arguments: { cmd, ...(opts.image ? { image: opts.image } : {}) } });
-  t.status?.(`running $(${short(cmd)}) on the c0mpute network…`);
+  t.status?.(`running $(${short(cmd)}) ${via ? "on your node" : "on the c0mpute network"}…`);
   let o: ExecOutcome | null = null;
   let error: string | null = null;
   if (!t.budget.take(opts.max_usd ?? DEFAULT_EXEC_MAX_USD)) error = `this turn's run budget is used up (${t.budget.maxCalls} runs, $${t.budget.maxUsd})`;
   else {
     try {
-      o = await t.deps.exec(cmd, opts);
+      o = await (via ?? t.deps.exec)(cmd, opts);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -258,6 +274,60 @@ export function userTurnRuns(text: string): boolean {
 }
 
 /**
+ * A message that is nothing but things to run: one or more `$(cmd)`, ```mosh
+ * blocks or a `#!/usr/bin/env moshscript` script, with no words around them.
+ * That is a terminal line, not a question: the answer is the output, and no
+ * model is asked (2026-12-02: a bare `$(ls -Srt)` printed nothing, the model
+ * got an empty message and a 4B model spent 203 s inventing an answer).
+ */
+export function onlyRuns(text: string): boolean {
+  const s = String(text ?? "");
+  if (isShebangScript(s)) return true;
+  if (!userTurnRuns(s)) return false;
+  let rest = s.replace(FENCE_RE, " ");
+  for (const sub of findSubstitutions(rest).reverse()) rest = rest.slice(0, sub.start) + rest.slice(sub.end);
+  return rest.trim() === "";
+}
+
+/** The last message's text when it is the person's and onlyRuns, else null. */
+export function commandOnlyTurn(messages: ChatMessage[]): string | null {
+  const last = messages[messages.length - 1];
+  return last && last.role === "user" && typeof last.content === "string" && onlyRuns(last.content) ? last.content : null;
+}
+
+/**
+ * A model reply that is only a bare `{"cmd": ..., "image": ..., "stdin": ...}`
+ * object: the model meant to call the run tool but wrote its arguments alone,
+ * with no tool name, and the loop showed it as the answer (2026-12-02 share
+ * f-5M5tXyrsO-7FAM). The arguments, or null.
+ */
+export function bareRunArgs(reply: string): { cmd: string; image?: string; stdin?: string } | null {
+  const s = stripThink(String(reply ?? ""))
+    .trim()
+    .replace(/^```[a-z_]*\s*\n?([\s\S]*?)\n?```$/i, "$1")
+    .trim();
+  if (!s.startsWith("{") || !s.endsWith("}")) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(s);
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.cmd !== "string" || !o.cmd.trim()) return null;
+  if (Object.keys(o).some((k) => !["cmd", "image", "stdin"].includes(k))) return null;
+  const out: { cmd: string; image?: string; stdin?: string } = { cmd: o.cmd };
+  if (typeof o.image === "string" && o.image) out.image = o.image;
+  if (typeof o.stdin === "string" && o.stdin) out.stdin = o.stdin;
+  return out;
+}
+
+/** The answer to an onlyRuns message: each result, fenced, in the order they ran. */
+export const runsAnswer = (results: string[]) =>
+  results.length ? results.map((r) => `\`\`\`\n${r}\n\`\`\``).join("\n\n") : "(nothing ran)";
+
+/**
  * The person's turn, run: their `$(cmd)` substitutions replaced by output and
  * their scripts' output appended. Only the LAST message, and only when it is
  * the person's (older turns in the history never run again).
@@ -274,7 +344,8 @@ export async function runUserTurn(messages: ChatMessage[], t: MoshTurnOpts): Pro
   }
   if (!isShebangScript(text)) {
     const subs = findSubstitutions(text);
-    const results = await Promise.all(subs.map((s) => runCommand(t, s.cmd)));
+    // The person's own $(cmd): on their node when they picked one (/connect shell).
+    const results = await Promise.all(subs.map((s) => runCommand(t, s.cmd, {}, t.deps.ownerExec)));
     // Replace from the end so earlier offsets stay valid.
     for (let i = subs.length - 1; i >= 0; i--) {
       const r = results[i];
@@ -291,7 +362,13 @@ export async function runUserTurn(messages: ChatMessage[], t: MoshTurnOpts): Pro
 /** The model's ```mosh blocks in one step's answer, run; null when it wrote none. */
 export async function runModelBlocks(answer: string, t: MoshTurnOpts): Promise<string | null> {
   const blocks = moshBlocks(answer).slice(0, MAX_SCRIPTS);
-  if (!blocks.length) return null;
+  if (!blocks.length) {
+    // A bare {"cmd": ...} answer: the model meant to run it.
+    const bare = bareRunArgs(answer);
+    if (!bare) return null;
+    const { cmd, ...opts } = bare;
+    return (await runCommand(t, cmd, opts)).text;
+  }
   const parts: string[] = [];
   for (const b of blocks) parts.push((await runScript(t, b)).text);
   return parts.join("\n\n");
@@ -351,16 +428,20 @@ export function moshStream(o: {
       const chunk = (content: string) => `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`;
       // Plain clients get each tool result as answer text; event clients get cards.
       const visible: string[] = [];
+      const ran: string[] = [];
       const t: MoshTurnOpts = {
         deps: o.deps,
         budget: o.budget ?? new TurnBudget(),
         signal,
         status: (message) => push(`: status ${JSON.stringify({ state: "mosh", message })}\n\n`),
         emit: (e) => {
+          if (e.type === "tool_result") ran.push(e.text);
           if (o.events) push(`data: ${JSON.stringify({ object: PLUGIN_EVENT_OBJECT, event: e })}\n\n`);
           else if (e.type === "tool_result") visible.push(e.text);
         },
       };
+      const last = o.messages[o.messages.length - 1];
+      const bare = last?.role === "user" && onlyRuns(last.content);
       const flushVisible = () => {
         if (!visible.length) return;
         push(chunk(`${visible.map((x) => `\n\n\`\`\`\n${x}\n\`\`\``).join("")}\n\n`));
@@ -368,6 +449,12 @@ export function moshStream(o: {
       };
       try {
         let msgs = await runUserTurn(o.messages, t);
+        if (bare) {
+          // Nothing but commands: the output is the answer, no model (see onlyRuns).
+          push(chunk(runsAnswer(ran)));
+          push(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: "moshscript", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+          return;
+        }
         if (o.modelRuns) msgs = withMoshPrompt(msgs);
         // A plain client sees what its own $(…) ran only through the model's answer; say it first.
         flushVisible();
@@ -451,6 +538,12 @@ export async function moshChatText(o: {
   const events: PluginEvent[] = [];
   const t: MoshTurnOpts = { deps: o.deps, budget: new TurnBudget(), signal: o.signal, emit: (e) => (events.push(e), o.emit?.(e)) };
   let msgs = await runUserTurn(o.messages, t);
+  const last = o.messages[o.messages.length - 1];
+  if (last?.role === "user" && onlyRuns(last.content)) {
+    // Nothing but commands: the output is the answer, no model (see onlyRuns).
+    const ran = events.flatMap((e) => (e.type === "tool_result" ? [e.text] : []));
+    return { text: runsAnswer(ran), model: "moshscript", events };
+  }
   if (o.modelRuns) msgs = withMoshPrompt(msgs);
   const parts: string[] = [];
   let model = "auto";

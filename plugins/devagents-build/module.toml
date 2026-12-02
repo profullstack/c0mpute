@@ -1,0 +1,46 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# dev.agents (https://dev.agents.pit.world, source github.com/moshcoder/dev.agents, MIT)
+# is an agentic software toolchain hosted as a c0mpute App: Build, Code, Secure and
+# Agents. This is its build section as a plugin. It is a BUYER-side service: its agents
+# buy existing c0mpute work (infernet.inference for every model call, billed to the
+# signed-in person's c0mpute balance through c0mpute.com OAuth scope "inference"),
+# so it ships no worker code. `c0mpute install devagents-build` installs the
+# zero-dependency CLI (npm @profullstack/devagents); `c0mpute devagents-build` is not
+# a subcommand, run `devagents build "<prompt>"` instead.
+
+[module]
+id          = "devagents-build"
+name        = "dev.agents Build — prompt to deployed app"
+version     = "0.3.165"
+kind        = "service"
+category    = "applications"
+status      = "available"
+description = "A planner and a writer agent turn a prompt into a working single-page web app, a checker rejects broken output, and it goes live at once on dev.agents and onto c0mpute hosting (three copies). Models run on c0mpute nodes, billed to your c0mpute balance."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://dev.agents.pit.world/build"
+source      = "https://github.com/moshcoder/dev.agents"
+keywords    = ["apps", "app-builder", "prompt-to-app", "hosting", "agents", "no-code"]
+
+[module.requirements]
+c0mpute      = ">=0.3.104"
+os           = ["linux", "darwin"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["network:egress"]
+
+# Workloads its agents buy. Workers earn by serving these plugins.
+[module.requirements.plugins]
+infernet = ">=0.2.53"
+hosting  = ">=0.2.53"
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "devagents"
+# Standalone CLI on PATH: `devagents build "<prompt>"`. The hosted service does the work.
+
+[module.surfaces]
+cli = "devagents"
+web = "https://dev.agents.pit.world/build"
+api = "https://dev.agents.pit.world/docs#api"
+mcp = "https://dev.agents.pit.world/mcp"

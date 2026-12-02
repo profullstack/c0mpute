@@ -1,0 +1,45 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# dev.agents (https://dev.agents.pit.world, source github.com/moshcoder/dev.agents, MIT)
+# is an agentic software toolchain hosted as a c0mpute App: Build, Code, Secure and
+# Agents. This is its secure section as a plugin. It is a BUYER-side service: its agents
+# buy existing c0mpute work (infernet.inference for every model call, billed to the
+# signed-in person's c0mpute balance through c0mpute.com OAuth scope "inference"),
+# so it ships no worker code. `c0mpute install devagents-secure` installs the
+# zero-dependency CLI (npm @profullstack/devagents); `c0mpute devagents-secure` is not
+# a subcommand, run `devagents secure <owner/repo>` instead.
+
+[module]
+id          = "devagents-secure"
+name        = "dev.agents Secure — scan, fix, re-scan, PR"
+version     = "0.3.165"
+kind        = "service"
+category    = "applications"
+status      = "available"
+description = "ThreatCrush scans a repository (Semgrep-compatible JSON out), a fix agent patches critical and high findings one file at a time, a re-scan and a reviewer model confirm each fix, and a pull request lists them. RealVuln strict F3 8.5 (published on the site)."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://dev.agents.pit.world/secure"
+source      = "https://github.com/moshcoder/dev.agents"
+keywords    = ["security", "sast", "threatcrush", "semgrep", "autofix", "pull-request"]
+
+[module.requirements]
+c0mpute      = ">=0.3.104"
+os           = ["linux", "darwin"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["network:egress"]
+
+# Workloads its agents buy. Workers earn by serving these plugins.
+[module.requirements.plugins]
+infernet = ">=0.2.53"
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "devagents"
+# Standalone CLI on PATH: `devagents secure <owner/repo>`. The hosted service does the work.
+
+[module.surfaces]
+cli = "devagents"
+web = "https://dev.agents.pit.world/secure"
+api = "https://dev.agents.pit.world/docs#api"
+mcp = "https://dev.agents.pit.world/mcp"

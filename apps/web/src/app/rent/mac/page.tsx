@@ -86,8 +86,11 @@ curl -fsSL https://c0mpute.com/install.sh | sh
 c0mpute login
 c0mpute node link
 
-# 2. Lume (MIT), and the base VM every lease is cloned from
-brew install lume
+# 2. host mode: Apple silicon check, roles = ["rent"], kinds = ["mac"],
+#    and Lume (MIT, the macOS VM tool) installed if it is missing
+c0mpute rent host enable mac
+
+#    the base VM every lease is cloned from
 lume create c0mpute-mac-base --os macos --ipsw latest
 #    in the VM: an admin account "admin" with passwordless sudo
 #    (/etc/sudoers.d/admin), Remote Login on with this Mac's key,
@@ -96,7 +99,6 @@ c0mpute rent host status           # prints the ssh-keygen line for this Mac's g
 #    run it, and put the .pub in ~admin/.ssh/authorized_keys in the VM
 
 # 3. the VM network guard (pf): VMs reach the internet, not this Mac or your LAN
-c0mpute rent host enable mac       # Apple silicon check; roles = ["rent"], kinds = ["mac"]
 #    load the pf anchor from DIP 0044, then in config.toml:
 #    [rent.mac]
 #    isolated = true

@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { Sql } from "../chat/store";
 import { accessToken } from "./desktop";
+import { enabledSlugs, parsePrefs, readPrefs } from "./extensions";
 import { RENTAL_TOOLS, rentalTool } from "./mcp";
 import { chunks, createRentalsService, macPriceUsdPerDay, parseHosts, parseHostState, RentalError, validSshKey, type Charger } from "./service";
 import { createRentalsStore } from "./store";
@@ -107,6 +108,33 @@ describe("rentals", () => {
     // The same report again charges nothing more.
     await svc.hostPoll(HOST, parseHostState(report)!);
     expect(charges).toHaveLength(2);
+  });
+
+  test("a W3BS OS box: an SSH box at $1/day, charged as rent.w3bs", async () => {
+    const { svc, charges } = setup();
+    const err = async (p: Promise<unknown>) => p.then(() => null, (e: RentalError) => [e.status, e.code]);
+    expect(await err(svc.create(buyer, { kind: "w3bs" }))).toEqual([400, "bad_request"]);
+    expect(await err(svc.create(buyer, { kind: "w3bs", ssh_key: "not a key" }))).toEqual([400, "bad_request"]);
+    // One day's price is enough balance: $1, where a shell needs $5.
+    const poor = setup({ balance: 2 });
+    expect((await poor.svc.create(buyer, { kind: "w3bs", ssh_key: KEY })).price_usd_per_day).toBe(1);
+    expect(await err(poor.svc.create(buyer, { kind: "shell", ssh_key: KEY }))).toEqual([402, "insufficient_balance"]);
+    const r = await svc.create(buyer, { kind: "w3bs", days: 12, ssh_key: KEY });
+    expect(r).toMatchObject({ kind: "w3bs", status: "pending", price_usd_per_day: 1 });
+    expect(r.password).toBeUndefined();
+    // A host that does not offer w3bs (old node, or the image is not pulled) never gets it.
+    expect((await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell", "desktop"], free: 4, rentals: [] })!)).rentals).toHaveLength(0);
+    const first = await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell", "desktop", "w3bs"], free: 4, rentals: [] })!);
+    expect(first.rentals[0]).toMatchObject({ id: r.id, kind: "w3bs", action: "run", ssh_key: KEY });
+    expect(first.rentals[0]!.password).toBeUndefined();
+    await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["w3bs"], free: 3, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28004" }] })!);
+    expect(charges.map((c) => [c.kind, c.cost_usd, c.idem_key])).toEqual([
+      ["rent.w3bs", 10, `rent:${r.id}:start:0`],
+      ["rent.w3bs", 2, `rent:${r.id}:start:1`],
+    ]);
+    expect(await svc.get(buyer, r.id)).toMatchObject({ status: "running", days_paid: 12, charged_usd: 12, connect: "ssh -p 28004 c0@203.0.113.9" });
+    await svc.extend(buyer, r.id, { days: 3 });
+    expect(charges.at(-1)).toMatchObject({ kind: "rent.w3bs", cost_usd: 3 });
   });
 
   test("a box that never starts or fails costs nothing; a short balance buys fewer days", async () => {
@@ -277,11 +305,43 @@ describe("rentals", () => {
 
   test("MCP tools need confirm_charge before spending", async () => {
     const { svc } = setup();
-    expect(RENTAL_TOOLS.map((t) => t.name)).toEqual(["rent_box", "list_rentals", "rental_status", "extend_rental", "stop_rental", "start_browser", "browser_navigate", "browser_screenshot", "browser_click", "browser_type", "browser_text"]);
+    expect(RENTAL_TOOLS.map((t) => t.name)).toEqual(["rent_box", "list_rentals", "rental_status", "extend_rental", "stop_rental", "start_browser", "browser_plugins", "browser_navigate", "browser_screenshot", "browser_click", "browser_type", "browser_text"]);
     const no = await rentalTool("rent_box", { kind: "desktop" }, buyer, svc);
     expect(no.isError).toBe(true);
     expect((await svc.list(buyer)).length).toBe(0);
     const yes = await rentalTool("rent_box", { kind: "desktop", confirm_charge: true }, buyer, svc);
     expect(JSON.parse(yes.text).status).toBe("pending");
+  });
+});
+
+describe("browser plugins (TronBrowser store)", () => {
+  test("parsePrefs keeps store slugs, only built-ins can be off", () => {
+    expect(parsePrefs({ on: ["defpromo", "marksyncr", "defpromo"], off: ["coinpay-wallet"] })).toEqual({ on: ["defpromo"], off: ["coinpay-wallet"] });
+    expect(typeof parsePrefs({ on: ["../etc"] })).toBe("string");
+    expect(typeof parsePrefs({ off: ["defpromo"] })).toBe("string");
+    expect(typeof parsePrefs({ on: Array.from({ length: 13 }, (_, i) => `x${i}`) })).toBe("string");
+    expect(enabledSlugs(readPrefs(null))).toEqual(["marksyncr", "coinpay-wallet"]);
+  });
+
+  test("a session starts with the saved plugins and the host is told which", async () => {
+    const { svc } = setup();
+    expect((await svc.extensionPrefs(buyer)).enabled).toEqual(["marksyncr", "coinpay-wallet"]);
+    await expect(svc.saveExtensionPrefs(buyer, { on: ["bad slug"] })).rejects.toThrow("not a TronBrowser store slug");
+    const saved = await svc.saveExtensionPrefs(buyer, { on: ["defpromo"], off: ["marksyncr"] });
+    expect(saved.enabled).toEqual(["coinpay-wallet", "defpromo"]);
+
+    const r = await svc.create(buyer, { kind: "browser", minutes: 30 });
+    expect((r as { extensions?: string[] }).extensions).toEqual(["coinpay-wallet", "defpromo"]);
+    const once = await svc.create(buyer, { kind: "browser", minutes: 30, extensions: { on: [] } });
+    expect((once as { extensions?: string[] }).extensions).toEqual(["marksyncr", "coinpay-wallet"]);
+    await expect(svc.create(buyer, { kind: "browser", minutes: 30, extensions: { on: ["UPPER"] } })).rejects.toThrow("store slug");
+
+    const { rentals } = await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["browser"], free: 4, rentals: [] })!);
+    const mine = rentals.find((x) => x.id === r.id)!;
+    expect(mine.extensions).toEqual(["defpromo"]);
+    expect(mine.extensions_off).toEqual(["marksyncr"]);
+    const plain = rentals.find((x) => x.id === once.id)!;
+    expect(plain.extensions).toBeUndefined();
+    expect(plain.extensions_off).toBeUndefined();
   });
 });

@@ -68,6 +68,8 @@ mod text;
 mod tools_cli;
 mod train;
 mod webhook;
+mod workspace_agent;
+mod workspace_cli;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -376,9 +378,9 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Rent a Linux shell (SSH), a browser desktop, an AI marketer or an AI
-    /// builder, paid from your c0mpute balance (`c0mpute rent shell --days 1`,
-    /// `c0mpute rent desktop`, `c0mpute rent marketer start <url>`,
+    /// Rent a Linux shell (SSH), a browser desktop, a W3BS OS box, an AI
+    /// marketer or an AI builder, paid from your c0mpute balance
+    /// (`c0mpute rent shell --days 1`, `c0mpute rent desktop`, `c0mpute rent w3bs`, `c0mpute rent marketer start <url>`,
     /// `c0mpute rent builder start "what to build"`).
     #[command(disable_help_flag = true)]
     Rent {
@@ -647,6 +649,24 @@ enum Cmd {
     Fleet {
         #[command(subcommand)]
         cmd: account_cli::FleetCmd,
+    },
+    /// Your nodes, the apps on them and your hosting sites: `c0mpute connect list`.
+    Connect {
+        #[command(subcommand)]
+        cmd: workspace_cli::ConnectCmd,
+    },
+    /// Files in a node's workspace (a devvm or Kata VM on that node, never
+    /// the host): `c0mpute files <node> ls|cat|put|rm|mv|mkdir ...`.
+    Files {
+        /// Node id, label or name (`c0mpute connect list`).
+        node: String,
+        #[command(subcommand)]
+        cmd: workspace_cli::FilesCmd,
+    },
+    /// Workspaces on this node (`status`, `audit`), and `run <node> -- <cmd>`.
+    Workspace {
+        #[command(subcommand)]
+        cmd: workspace_cli::WorkspaceCmd,
     },
 
     /// Chat with open models on the c0mpute network (`c0mpute chat login`,
@@ -1206,12 +1226,33 @@ enum AppsCmd {
         #[arg(long, value_enum, default_value_t = app_owner::KeyArg::Auto)]
         key: app_owner::KeyArg,
     },
-    /// One app's state on a gateway: holders, primary, epoch, last snapshot.
+    /// One app's state on a gateway: holders (each with its version, image
+    /// and secrets), primary, epoch, last snapshot, redundancy warnings.
     Status {
         /// App name (deployed from here) or app id.
         app: String,
         #[arg(long, default_value = "http://127.0.0.1:7777")]
         gateway: String,
+        /// The gateway's raw JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hand the app's current secrets to every holder that lacks them, now
+    /// (owner only, from the machine they were set on). For a holder that
+    /// lost them or never got them: no redeploy, no new version.
+    ///
+    ///   c0mpute apps reseal api
+    #[command(verbatim_doc_comment)]
+    Reseal {
+        /// App name (deployed from here, or under your account key) or app id.
+        app: String,
+        /// Seconds to wait for every holder to say it has them.
+        #[arg(long, default_value_t = 90)]
+        wait_secs: u64,
+        /// Which key: `auto` (the app's owner here, else your account key),
+        /// `account`, or `machine`.
+        #[arg(long, value_enum, default_value_t = app_owner::KeyArg::Auto)]
+        key: app_owner::KeyArg,
     },
     /// The primary's container logs (owner only; asked over libp2p).
     ///
@@ -2396,6 +2437,8 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Apps { cmd } => run_apps(cmd).await,
         Cmd::Swarm { cmd } => swarm_cli::run(cmd, &config_path).await,
         Cmd::Build(args) => container_cli::run_build(args, &config_path).await,
+        // `c0mpute run <node> -- <cmd>`: in that node's workspace VM.
+        Cmd::Run(args) if args.node.is_some() => workspace_cli::run(args.node.as_deref().unwrap_or(""), &args.cmd, None).await,
         Cmd::Run(args) => container_cli::run_run(args, &config_path).await,
         Cmd::Containers { cmd } => container_cli::run_containers(cmd, &config_path),
         Cmd::Train { args } => train::run(&args).await,
@@ -2521,6 +2564,9 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Whoami { json, url } => account_cli::whoami(url.as_deref(), json).await,
         Cmd::Node { cmd } => account_cli::node(cmd).await,
         Cmd::Fleet { cmd } => account_cli::fleet(cmd).await,
+        Cmd::Connect { cmd } => workspace_cli::connect(cmd).await,
+        Cmd::Files { node, cmd } => workspace_cli::files(node, cmd).await,
+        Cmd::Workspace { cmd } => workspace_cli::workspace(cmd).await,
         Cmd::Webhook { args } => webhook::run(&args).await,
         Cmd::Infernet { args } if args.first().map(String::as_str) == Some("text") => {
             text::run(&args[1..]).await
@@ -3169,6 +3215,9 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // Fleet commands from the operator's account (pause, resume,
             // update, restart), once this node is linked (`c0mpute node link`).
             fleet_agent::spawn();
+            // Workspaces: the owner's /files and /run, only inside a devvm or
+            // Kata VM on this node (fails closed without one; docs/workspaces.md).
+            workspace_agent::spawn();
             // Rent-a-shell / rent-a-desktop host (opt-in `rent` role, DIP 0038).
             if cfg.roles.contains(&Role::Rent) {
                 rent_agent::spawn(cfg.clone());
@@ -5451,6 +5500,9 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
                     a["epoch"],
                     if a["healthy"].as_bool() == Some(true) { "healthy" } else { "down" }
                 );
+                for w in a["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+                    println!("  WARNING: {w}");
+                }
             }
             Ok(())
         }
@@ -5480,11 +5532,30 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
             print_hosts_change(&out);
             Ok(())
         }
-        AppsCmd::Status { app, gateway } => {
+        AppsCmd::Status { app, gateway, json } => {
             let id = app_id_from(&app);
             let url = format!("{}/apps/v1/apps/{id}", gateway.trim_end_matches('/'));
             let v: serde_json::Value = reqwest::get(&url).await.with_context(|| format!("GET {url}"))?.json().await?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            if json || v.get("app").is_none() {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print!("{}", app_status_text(&v["app"]));
+            }
+            Ok(())
+        }
+        AppsCmd::Reseal { app, wait_secs, key } => {
+            let out = deploy::reseal(&app, key.into(), std::time::Duration::from_secs(wait_secs), &app_owner::unlock).await?;
+            let lacking: Vec<&c0mpute_core::apps::HolderState> = out.holders.iter().filter(|h| !h.has_secrets).collect();
+            for h in &out.holders {
+                println!("  {}  secrets {}", h.peer, if h.has_secrets { "yes" } else { "NO" });
+            }
+            if out.holders.is_empty() {
+                anyhow::bail!("no holder of {} ({}) was heard from; nothing was sealed", app, out.app_id);
+            }
+            if !lacking.is_empty() {
+                anyhow::bail!("{} holder(s) still lack the secrets of {} ({})", lacking.len(), app, out.app_id);
+            }
+            println!("every holder of {} ({}) has the current secrets", app, out.app_id);
             Ok(())
         }
         AppsCmd::Logs { app, tail, key } => {
@@ -5525,6 +5596,54 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `apps status` for people: the app, each holder (version, image, secrets,
+/// health) and what is wrong with its redundancy.
+fn app_status_text(a: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut o = String::new();
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let yes = |v: &serde_json::Value| v.as_bool() == Some(true);
+    let _ = writeln!(o, "{} ({})  seq {}", s(&a["name"]), s(&a["app_id"]), a["seq"]);
+    let _ = writeln!(
+        o,
+        "  primary {}  epoch {}  {}",
+        a["primary"].as_str().unwrap_or("none"),
+        a["epoch"],
+        if yes(&a["healthy"]) { "healthy" } else { "DOWN" }
+    );
+    let r = &a["redundancy"];
+    if r.is_object() {
+        let _ = writeln!(
+            o,
+            "  copies {}/{} held, {} can run it now, {} node(s) eligible to hold it",
+            r["holders"], r["replicas"], r["runnable"], r["eligible"]
+        );
+    }
+    for h in a["holder_states"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            o,
+            "  holder {}  {:<7} epoch {:<4} {} image {}  secrets {}{}",
+            s(&h["peer"]),
+            s(&h["role"]),
+            h["epoch"],
+            if yes(&h["current"]) { "current".to_string() } else { format!("OLD seq {}", h["seq"]) },
+            if yes(&h["ready"]) { "loaded" } else { "NOT loaded" },
+            if yes(&h["has_secrets"]) { "yes" } else { "NO" },
+            if yes(&h["healthy"]) && s(&h["role"]) == "primary" { "  healthy" } else { "" }
+        );
+    }
+    if let Some(snap) = a["snapshot"].as_object() {
+        let _ = writeln!(o, "  last snapshot epoch {} #{} at {}", snap["epoch"], snap["n"], snap["taken_at"]);
+    }
+    if let Some(e) = a["error"].as_str() {
+        let _ = writeln!(o, "  last stop here: {e}");
+    }
+    for w in a["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+        let _ = writeln!(o, "  WARNING: {w}");
+    }
+    o
 }
 
 async fn run_apps_guard(cmd: AppsGuardCmd) -> Result<()> {

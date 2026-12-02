@@ -151,6 +151,10 @@ pub struct Config {
     /// bubblewrap sandbox (`sandbox = "auto" | "off" | "require"`).
     #[serde(default)]
     pub render: crate::render::RenderConfig,
+    /// Workspaces: file CRUD and commands from the linked account, run only
+    /// inside a devvm or Kata VM on this node (`[workspace]`, docs/workspaces.md).
+    #[serde(default)]
+    pub workspace: crate::workspace::WorkspaceConfig,
     /// Text fine-tunes (`c0mpute infernet text serve`): the base models this
     /// node downloads and runs for buyers, and the free disk it keeps.
     #[serde(default)]
@@ -284,6 +288,14 @@ pub struct AppsConfig {
     /// explicitly accept LAN/host/metadata exposure to opt out, and should
     /// then restrict owners to trusted identities.
     pub require_egress_guard: bool,
+    /// How apps are kept apart from this host: "auto" (default) runs each
+    /// app in its own KVM virtual machine when docker has a VM runtime (Kata
+    /// Containers) and as a plain container otherwise; "vm" runs apps only in
+    /// a VM (none without a VM runtime); "container" never uses one.
+    pub isolation: String,
+    /// The docker runtime to use for "vm"/"auto" (its name in daemon.json);
+    /// blank = the first Kata runtime docker has.
+    pub vm_runtime: String,
     /// Most disk one app may use, MiB: its state volume plus what it writes
     /// inside its container. An app over it is stopped.
     pub max_disk_mb: u64,
@@ -305,6 +317,8 @@ impl Default for AppsConfig {
             owners: Vec::new(),
             egress_guard: true,
             require_egress_guard: true,
+            isolation: "auto".into(),
+            vm_runtime: String::new(),
             max_disk_mb: crate::apps::DEFAULT_MAX_DISK_MB,
             price_cpu_hour: String::new(),
             price_ram_gib_hour: String::new(),
@@ -993,6 +1007,7 @@ impl Default for Config {
             adult: Default::default(),
             swarm: Default::default(),
             render: Default::default(),
+            workspace: Default::default(),
             text: Default::default(),
             scallion: Default::default(),
             seeding: Default::default(),
