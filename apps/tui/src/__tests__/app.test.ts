@@ -217,13 +217,13 @@ describe("controller", () => {
       now: NOW,
     });
     const ctl = new Controller(base, { api, invalidate: () => {}, persist: false, probes: false, cwd: dir });
-    type(ctl, "$(ls -Srt)");
+    type(ctl, "$(ls -Sr)");
     handleKey(ctl, keyEvent("enter"));
     for (let i = 0; i < 100 && !body; i++) await new Promise((r) => setTimeout(r, 20));
     const sent = JSON.parse(body).messages.at(-1).content as string;
-    // ls -Srt: smallest first; multi-line output goes out fenced.
+    // ls -Sr: by size, smallest first (not -t: same-second mtimes on fast CI disks tie and flip). Multi-line output goes out fenced.
     expect(sent.startsWith("\n```\ntiny.txt\nhuge.bin\n```\n")).toBe(true);
-    expect(sent).toContain("⚡ \\$(ls -Srt) → this machine (");
+    expect(sent).toContain("⚡ \\$(ls -Sr) → this machine (");
     // Nothing left that the server would run again on the network.
     expect(findSubstitutions(sent)).toEqual([]);
     expect(ctl.state.chat.convo.messages[0].content).toBe(sent);
