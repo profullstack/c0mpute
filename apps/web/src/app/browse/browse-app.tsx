@@ -501,14 +501,19 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
   const [copied, setCopied] = useState("");
   // The hidden input that carries keys to the remote page has focus.
   const [typing, setTyping] = useState(false);
+  // Extensions loaded in the remote browser (its toolbar is not in the screencast, so they are listed here).
+  const [exts, setExts] = useState<{ id: string; name: string; popup: string | null }[] | null>(null);
+  const [extOpen, setExtOpen] = useState(false);
 
-  const send = useCallback((method: string, params: Record<string, unknown> = {}, onPage = true) => {
+  // onPage: true sends to the attached tab, false to the browser, a string to that CDP session.
+  const send = useCallback((method: string, params: Record<string, unknown> = {}, onPage: boolean | string = true) => {
     const s = ws.current;
     if (!s || s.readyState !== WebSocket.OPEN) return Promise.resolve({} as Record<string, unknown>);
     const id = nextId.current++;
     return new Promise<Record<string, unknown>>((res) => {
       pending.current.set(id, res);
-      s.send(JSON.stringify({ id, method, params, ...(onPage && sessionId.current ? { sessionId: sessionId.current } : {}) }));
+      const sid = typeof onPage === "string" ? onPage : onPage ? sessionId.current : null;
+      s.send(JSON.stringify({ id, method, params, ...(sid ? { sessionId: sid } : {}) }));
     });
   }, []);
 
@@ -808,6 +813,47 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
     };
   }, [control, live, pasteLocal]);
 
+  const within = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms))]);
+  /** Find the extensions running in the remote browser: attach to each extension worker and read its manifest. */
+  const loadExtensions = async () => {
+    setExtOpen(true);
+    setExts(null);
+    const t = (await send("Target.getTargets", {}, false)) as { targetInfos?: { targetId: string; type: string; url: string }[] };
+    const cands = (t.targetInfos ?? []).filter((x) => /worker|background_page/.test(x.type) && (!x.url || x.url.startsWith("chrome-extension://")));
+    const found = new Map<string, { id: string; name: string; popup: string | null }>();
+    await Promise.all(
+      cands.map(async (c) => {
+        const a = (await within(send("Target.attachToTarget", { targetId: c.targetId, flatten: true }, false), 4000)) as { sessionId?: string } | null;
+        if (!a?.sessionId) return;
+        const r = (await within(
+          send(
+            "Runtime.evaluate",
+            {
+              expression:
+                "(() => { const m = globalThis.chrome?.runtime?.getManifest?.(); return m ? JSON.stringify({ id: chrome.runtime.id, name: m.name, popup: (m.action || m.browser_action || {}).default_popup || null }) : null })()",
+              returnByValue: true,
+            },
+            a.sessionId,
+          ),
+          4000,
+        )) as { result?: { value?: string | null } } | null;
+        send("Target.detachFromTarget", { sessionId: a.sessionId }, false);
+        try {
+          const v = r?.result?.value ? (JSON.parse(r.result.value) as { id: string; name: string; popup: string | null }) : null;
+          if (v?.id) found.set(v.id, v);
+        } catch {
+          /* not an extension */
+        }
+      }),
+    );
+    setExts([...found.values()].sort((x, y) => x.name.localeCompare(y.name)));
+  };
+  const openTab = async (url: string) => {
+    setExtOpen(false);
+    const c = (await send("Target.createTarget", { url }, false)) as { targetId?: string };
+    if (c.targetId) attach(c.targetId);
+  };
+
   const navigate = async (to: string) => {
     const url = urlFromBar(to);
     if (!url) return;
@@ -913,12 +959,14 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
             className="bw-nav"
             aria-label="plugin store"
             title="TronBrowser plugin store (install into this session)"
-            onClick={async () => {
-              const c = (await send("Target.createTarget", { url: "https://tronbrowser.dev/store/" }, false)) as { targetId?: string };
-              if (c.targetId) attach(c.targetId);
-            }}
+            onClick={() => openTab("https://tronbrowser.dev/store/")}
           >
             ⧉
+          </button>
+        )}
+        {control && (
+          <button type="button" className="bw-nav" aria-label="extensions" title="extensions in this browser" aria-expanded={extOpen} onClick={() => (extOpen ? setExtOpen(false) : loadExtensions())}>
+            🧩
           </button>
         )}
         {control && (
@@ -966,6 +1014,32 @@ function Viewer({ session, gateway, initialUrl, onClose }: { session: BrowseSess
           ✕
         </button>
       </form>
+      {extOpen && (
+        <div className="bw-ext" role="menu" aria-label="extensions">
+          {exts === null && <p className="bw-dim">looking for extensions...</p>}
+          {exts?.length === 0 && <p className="bw-dim">no extensions are running in this browser</p>}
+          {exts?.map((x) => (
+            <div key={x.id} className="bw-ext-row">
+              <span>{x.name}</span>
+              {x.popup ? (
+                <button className="bw-btn" role="menuitem" onClick={() => openTab(`chrome-extension://${x.id}/${x.popup!.replace(/^\//, "")}`)}>
+                  open
+                </button>
+              ) : (
+                <span className="bw-dim">runs in the background</span>
+              )}
+            </div>
+          ))}
+          <p className="bw-row">
+            <button className="bw-btn bw-quiet" role="menuitem" onClick={() => openTab("chrome://extensions/")}>
+              manage extensions
+            </button>
+            <button className="bw-btn bw-quiet" role="menuitem" onClick={() => openTab("https://tronbrowser.dev/store/")}>
+              plugin store
+            </button>
+          </p>
+        </div>
+      )}
       {!control && <p className="bw-banner">watching only: this link cannot click, type or navigate</p>}
       {copied && <p className="bw-banner">{copied} copied</p>}
       <div

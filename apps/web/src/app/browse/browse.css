@@ -316,3 +316,21 @@ a.bw-btn {
   align-items: center;
   text-decoration: none;
 }
+
+/* The remote browser's extensions (its toolbar is not in the screencast). */
+.bw-ext {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-card);
+  font-size: 0.875rem;
+}
+.bw-ext-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
