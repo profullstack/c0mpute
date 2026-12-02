@@ -113,7 +113,7 @@ export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs
   browser: {
     title: "Remote browser",
     blurb: "TronBrowser running on a c0mpute node: watch and drive it from any device, share it as a live view, or drive it from code over CDP.",
-    specs: "1 vCPU, 2 GiB RAM, TronBrowser 3.23 (tronbrowser.dev build, Chromium engine), CDP over the c0mpute network",
+    specs: "1 vCPU, 2 GiB RAM, TronBrowser 3.24 (tronbrowser.dev build, Chromium engine), CDP over the c0mpute network",
   },
 };
 
