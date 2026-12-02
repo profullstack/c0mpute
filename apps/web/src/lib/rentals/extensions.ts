@@ -75,7 +75,7 @@ export type StoreExtension = { slug: string; name: string; summary: string; vers
  * fallback when the mirror cannot be read.
  */
 export const PLUGINS_GATEWAY = "https://gateway.c0mpute.com";
-export const DEFAULT_PLUGINS_SITE = "SITE_ID_PENDING";
+export const DEFAULT_PLUGINS_SITE = "5729fa00929ab2b04925";
 export function pluginsSiteBase(site = process.env.C0MPUTE_BROWSER_PLUGINS_SITE || DEFAULT_PLUGINS_SITE, gateway = process.env.C0MPUTE_BROWSER_PLUGINS_GATEWAY || PLUGINS_GATEWAY): string | null {
   return /^[0-9a-f]{20}$/.test(site) ? `${gateway.replace(/\/+$/, "")}/s/${site}/` : null;
 }
