@@ -416,6 +416,26 @@ curl -sS https://c0mpute.com/v1/chat/completions \\
         </Code>
       </Section>
 
+      <Section h="tools" title="[ c0mpute tools: server-run tools ]">
+        <P>
+          Add <code>&quot;c0mpute_tools&quot;: [&quot;github.*&quot;, &quot;nichedb.search&quot;]</code> (or <code>true</code>) to a chat
+          request and the server runs the tool loop itself, up to 8 model steps (<code>c0mpute_tool_options.max_steps</code>,
+          at most 16), with your linked accounts and the keyless instant tools. The reply is a normal completion plus{" "}
+          <code>x_c0mpute_tools</code> (steps, why it stopped, cost, and a trace of every call). Client <code>tools</code>{" "}
+          still work alongside: a call to one of yours comes back as <code>tool_calls</code>. Catalog, pricing and the
+          per-account MCP URL: <Link href="/tools">/tools</Link>; link accounts at <Link href="/account/connections">/account/connections</Link>.
+        </P>
+        <Code>
+          {`curl https://c0mpute.com/v1/chat/completions \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"model": "auto", "messages": [{"role": "user", "content": "Is example.com on a blocklist?"}],
+       "c0mpute_tools": ["threatcrush.reputation"]}'
+curl https://c0mpute.com/v1/tools/execute -H "Authorization: Bearer $C0MPUTE_KEY" \\
+  -H "Content-Type: application/json" -d '{"tool": "nichedb.search", "args": {"q": "bun"}}'
+c0mpute connections add github --token github_pat_...   # c0mpute tools run github.list_repos`}
+        </Code>
+      </Section>
+
       <Section h="house-lane" title="[ private house lane ]">
         <P>
           On the open network the node that wins a job decrypts and runs the prompt, so its operator could read it.
