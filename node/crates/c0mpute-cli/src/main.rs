@@ -44,6 +44,7 @@ mod git_cli;
 mod peers;
 mod private_storage;
 mod promo;
+mod rag_cli;
 mod gallery_cli;
 mod experts_cli;
 mod referral_cli;
@@ -55,6 +56,7 @@ mod seeding_cli;
 #[cfg(all(target_os = "linux", feature = "fuse"))]
 mod mount;
 mod node_status;
+mod db_cli;
 mod dbml_agent;
 mod dbml_cli;
 mod exec_agent;
@@ -394,6 +396,21 @@ enum Cmd {
     /// scaffold schema.sql` starts a clean-room clone: reviewed DBML plus
     /// migrations for a `c0mpute apps deploy` backend (schema only, never source).
     Dbml(dbml_cli::DbmlArgs),
+    /// Databases on the network: PostgreSQL 17 + pgvector as a c0mpute app
+    /// (one primary, standbys, encrypted state snapshots, failover), reached
+    /// over HTTP at <gateway>/a/<app_id>/: `c0mpute db create notes`,
+    /// `c0mpute db sql notes "select 1"`, `c0mpute db url notes`.
+    Db {
+        #[command(subcommand)]
+        cmd: db_cli::DbCmd,
+    },
+    /// Retrieval-augmented answers over a `c0mpute db`: `c0mpute rag ingest
+    /// notes ./docs` (chunk, embed on c0mpute, store), `c0mpute rag ask notes
+    /// "question"` (answer with [n] citations), `c0mpute rag search`.
+    Rag {
+        #[command(subcommand)]
+        cmd: rag_cli::RagCmd,
+    },
     /// Git hosting: repos kept by the network, signed by your key, push to
     /// deploy (`c0mpute git init my-repo`, `git push origin main`,
     /// `git clone c0mpute://<owner>/<repo>`). Full guide: `c0mpute git --help`.
@@ -2386,6 +2403,8 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Rent { args } => rent_cli::run(&args).await,
         Cmd::Exec(args) => exec_cli::run(args).await,
         Cmd::Dbml(args) => dbml_cli::run(args).await,
+        Cmd::Db { cmd } => db_cli::run(cmd).await,
+        Cmd::Rag { cmd } => rag_cli::run(cmd).await,
         Cmd::Git { args } => git_cli::run(&args).await,
         Cmd::Stream { cmd } => run_stream(cmd).await,
         Cmd::Ocr {

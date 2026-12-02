@@ -1,0 +1,1075 @@
+//! `c0mpute db ...`: PostgreSQL 17 + pgvector as a c0mpute app.
+//!
+//! ```text
+//! c0mpute db create notes                    # build + deploy plugins/postgres/app, 3 copies
+//! c0mpute db url notes                       # base URL + Bearer token (owner only)
+//! c0mpute db sql notes "select now()"        # POST /v1/sql, printed as a table
+//! c0mpute db sql notes "select * from t where id = \$1" --param 7 --json
+//! c0mpute db ls | status notes | scale notes --memory-mb 1024 | destroy notes --yes
+//! ```
+//!
+//! A database is an ordinary app (`c0mpute apps deploy` with port 8080,
+//! health /health, state /data) built from the template in
+//! plugins/postgres/app, which is compiled into this binary. Its two secrets,
+//! `POSTGRES_PASSWORD` and `DB_TOKEN`, are app secrets kept on this machine
+//! (`c0mpute apps secrets ls <name>`) and sealed to the holders on deploy.
+//! They are generated once: a redeploy keeps them, because PGDATA (in the
+//! snapshotted state) still holds the first password.
+//!
+//! The gateway carries HTTP only (700 KiB request, 5 MiB response, 15 s), so
+//! the door is the template's HTTP API at `<gateway>/a/<app_id>/`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use c0mpute_core::apps::deploy;
+use c0mpute_core::apps::record::{DEFAULT_SNAPSHOT_SECS, MAX_REPLICAS, MIN_REPLICAS};
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::app_owner::{self, KeyArg};
+
+const DOCKERFILE: &str = include_str!("../../../../plugins/postgres/app/Dockerfile");
+const ENTRYPOINT: &str = include_str!("../../../../plugins/postgres/app/entrypoint.sh");
+const SERVER_TS: &str = include_str!("../../../../plugins/postgres/app/server.ts");
+
+pub const DEFAULT_GATEWAY: &str = "http://127.0.0.1:7777";
+const PASSWORD_KEY: &str = "POSTGRES_PASSWORD";
+const TOKEN_KEY: &str = "DB_TOKEN";
+/// The secrets a database needs, generated when missing and never replaced.
+pub const SECRET_KEYS: [&str; 2] = [PASSWORD_KEY, TOKEN_KEY];
+const PORT: u16 = 8080;
+const HEALTH: &str = "/health";
+const STATE: &str = "/data";
+
+#[derive(Subcommand, Debug)]
+pub enum DbCmd {
+    /// Create (or redeploy) a database: Postgres 17 + pgvector as a c0mpute
+    /// app with one primary and standbys, state snapshotted and encrypted.
+    ///
+    ///   c0mpute db create notes
+    ///   c0mpute db create notes --memory-mb 1024 --cpus 1 --replicas 3
+    ///   c0mpute db create notes --host 12D3KooWa... --host 12D3KooWb...
+    #[command(verbatim_doc_comment)]
+    Create {
+        /// Database (app) name: 1-59 of a-z, 0-9 and '-'.
+        name: String,
+        /// Copies the network keeps (2-5): one primary, the rest standbys.
+        #[arg(long, default_value_t = 3)]
+        replicas: u8,
+        /// Container memory; Postgres sizes its buffers from it.
+        #[arg(long, default_value_t = 512)]
+        memory_mb: u32,
+        /// CPU cores (0.1-8).
+        #[arg(long, default_value_t = 0.5)]
+        cpus: f64,
+        /// Seconds between state snapshots (the recovery point on failover).
+        #[arg(long, default_value_t = DEFAULT_SNAPSHOT_SECS)]
+        snapshot_secs: u32,
+        /// Peer id allowed to hold the database (repeatable). Without it any
+        /// apps node may, and every holder receives its secrets. A redeploy
+        /// without --host keeps the current list.
+        #[arg(long = "host")]
+        hosts: Vec<String>,
+        #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
+        gateway: String,
+        /// Give up waiting for a healthy primary after this many seconds.
+        #[arg(long, default_value_t = 900)]
+        wait_secs: u64,
+        #[arg(long, value_enum, default_value_t = KeyArg::Auto)]
+        key: KeyArg,
+    },
+    /// The database's base URL and Bearer token (from this machine's
+    /// secrets: owner only), with a curl example.
+    Url {
+        name: String,
+        #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
+        gateway: String,
+    },
+    /// Run one SQL statement (POST /v1/sql) and print the rows as a table.
+    ///
+    ///   c0mpute db sql notes "create table t (id int, body text)"
+    ///   c0mpute db sql notes "insert into t values (\$1, \$2)" --param 1 --param hello
+    ///   c0mpute db sql notes "select * from t" --json
+    #[command(verbatim_doc_comment)]
+    Sql {
+        /// Database name (created from here), or a base URL with
+        /// C0MPUTE_DB_TOKEN set.
+        name: String,
+        query: String,
+        /// Bind parameter $1, $2, ... in order (repeatable), sent as text.
+        #[arg(long = "param")]
+        params: Vec<String>,
+        /// Print the raw JSON response.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
+        gateway: String,
+    },
+    /// Databases created from this machine, with their live state.
+    Ls {
+        #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
+        gateway: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One database: holders, primary, health, and (with the token) the
+    /// Postgres version, size and collections.
+    Status {
+        name: String,
+        #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
+        gateway: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a database's resources. Memory and CPU redeploy it (Postgres
+    /// re-sizes itself from the new memory limit: a real vertical scale);
+    /// --replicas alone re-signs the record without a rebuild.
+    Scale {
+        name: String,
+        #[arg(long)]
+        memory_mb: Option<u32>,
+        /// CPU cores (0.1-8).
+        #[arg(long)]
+        cpus: Option<f64>,
+        /// Copies the network keeps (2-5).
+        #[arg(long)]
+        replicas: Option<u8>,
+        #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
+        gateway: String,
+        #[arg(long, default_value_t = 900)]
+        wait_secs: u64,
+        #[arg(long, value_enum, default_value_t = KeyArg::Auto)]
+        key: KeyArg,
+    },
+    /// Delete a database and its state everywhere (irreversible).
+    Destroy {
+        name: String,
+        /// Required: the data goes with it.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, value_enum, default_value_t = KeyArg::Auto)]
+        key: KeyArg,
+    },
+}
+
+/// What this machine remembers about a database (`<data_dir>/db/<name>.json`),
+/// so `db ls` knows which apps are databases.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct DbEntry {
+    pub name: String,
+    pub app_id: String,
+    /// Unix seconds.
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    pub memory_mb: u32,
+    pub millicpus: u32,
+    pub replicas: u8,
+    pub snapshot_secs: u32,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+}
+
+fn registry_dir() -> PathBuf {
+    c0mpute_core::config::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("db")
+}
+
+fn entry_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.json"))
+}
+
+fn load_entry_in(dir: &Path, name: &str) -> Option<DbEntry> {
+    std::fs::read(entry_path(dir, name))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn save_entry_in(dir: &Path, e: &DbEntry) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(entry_path(dir, &e.name), serde_json::to_vec_pretty(e)?)?;
+    Ok(())
+}
+
+fn list_entries_in(dir: &Path) -> Vec<DbEntry> {
+    let mut out: Vec<DbEntry> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|b| serde_json::from_slice(&b).ok())
+        .collect();
+    out.sort_by(|a: &DbEntry, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn load_entry(name: &str) -> Option<DbEntry> {
+    load_entry_in(&registry_dir(), name)
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 32 random bytes, base64url without padding.
+pub fn random_secret() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+}
+
+/// The secrets to set before a deploy: every one of [`SECRET_KEYS`] the app
+/// does not have yet (absent or empty), with a fresh value from `generate`.
+/// Existing values are never replaced: PGDATA keeps the first password.
+pub fn missing_secrets(
+    existing: &BTreeMap<String, String>,
+    mut generate: impl FnMut() -> String,
+) -> Vec<(&'static str, String)> {
+    SECRET_KEYS
+        .iter()
+        .filter(|k| existing.get(**k).is_none_or(|v| v.is_empty()))
+        .map(|k| (*k, generate()))
+        .collect()
+}
+
+fn local_secrets(name: &str) -> BTreeMap<String, String> {
+    deploy::load_owner(name)
+        .secrets
+        .map(|s| s.env)
+        .unwrap_or_default()
+}
+
+fn write_template(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("Dockerfile"), DOCKERFILE)?;
+    std::fs::write(dir.join("entrypoint.sh"), ENTRYPOINT)?;
+    std::fs::write(dir.join("server.ts"), SERVER_TS)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("entrypoint.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+    }
+    Ok(())
+}
+
+fn http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("c0mpute-cli/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()?)
+}
+
+/// The live record and info a gateway has for `app_id` (None: unknown there).
+async fn gateway_app(gateway: &str, app_id: &str) -> Result<Option<Value>> {
+    let url = format!("{}/apps/v1/apps/{app_id}", gateway.trim_end_matches('/'));
+    let res = http()?
+        .get(&url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !res.status().is_success() {
+        bail!("GET {url}: HTTP {}", res.status());
+    }
+    Ok(Some(res.json().await?))
+}
+
+/// The app id a database name means here: the registry, else what was
+/// deployed from this machine.
+fn app_id_here(name: &str) -> Option<String> {
+    load_entry(name)
+        .map(|e| e.app_id)
+        .or_else(|| deploy::load_owner(name).record.map(|r| r.app_id))
+}
+
+pub fn base_url(gateway: &str, app_id: &str) -> String {
+    format!("{}/a/{app_id}", gateway.trim_end_matches('/'))
+}
+
+/// A database's HTTP API: base URL plus Bearer token.
+pub struct DbConn {
+    pub base: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl DbConn {
+    /// `name` created from this machine (token from its secrets), or a base
+    /// URL with `C0MPUTE_DB_TOKEN` set.
+    pub fn open(name: &str, gateway: &str) -> Result<Self> {
+        // C0MPUTE_DB_TOKEN, or DB_TOKEN as the vault/app env names it.
+        let env_token = ["C0MPUTE_DB_TOKEN", "DB_TOKEN"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|t| !t.is_empty()));
+        if name.starts_with("http://") || name.starts_with("https://") {
+            let token =
+                env_token.context("set C0MPUTE_DB_TOKEN (or DB_TOKEN) to use a database by URL")?;
+            return Ok(Self {
+                base: name.trim_end_matches('/').to_string(),
+                token,
+                http: http()?,
+            });
+        }
+        let app_id = app_id_here(name).with_context(|| {
+            format!("no database named {name} was created from this machine (c0mpute db ls); or pass its URL with C0MPUTE_DB_TOKEN set")
+        })?;
+        let token = match env_token {
+            Some(t) => t,
+            None => local_secrets(name).remove(TOKEN_KEY).with_context(|| {
+                format!("this machine has no {TOKEN_KEY} for {name} (it was set on another machine); set C0MPUTE_DB_TOKEN")
+            })?,
+        };
+        Ok(Self {
+            base: base_url(gateway, &app_id),
+            token,
+            http: http()?,
+        })
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder, what: &str) -> Result<Value> {
+        let text = self.send_text(req, what).await?;
+        serde_json::from_str(&text).with_context(|| {
+            format!(
+                "{what}: not JSON: {}",
+                text.chars().take(200).collect::<String>()
+            )
+        })
+    }
+
+    /// The response body as sent (a JSON object keeps its key order here;
+    /// a `Value` would sort it).
+    async fn send_text(&self, req: reqwest::RequestBuilder, what: &str) -> Result<String> {
+        let res = req
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .with_context(|| format!("{what} on {}", self.base))?;
+        let status = res.status();
+        let text = res.text().await?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| text.chars().take(400).collect());
+            bail!("{what}: HTTP {}: {msg}", status.as_u16());
+        }
+        Ok(text)
+    }
+
+    pub async fn get(&self, path: &str) -> Result<Value> {
+        self.send(
+            self.http.get(format!("{}{path}", self.base)),
+            &format!("GET {path}"),
+        )
+        .await
+    }
+
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send(
+            self.http.post(format!("{}{path}", self.base)).json(body),
+            &format!("POST {path}"),
+        )
+        .await
+    }
+
+    /// POST with an already serialized JSON body (the caller sized it).
+    pub async fn post_raw(&self, path: &str, body: Vec<u8>) -> Result<Value> {
+        self.send(
+            self.http
+                .post(format!("{}{path}", self.base))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
+            &format!("POST {path}"),
+        )
+        .await
+    }
+
+    fn sql_body(query: &str, params: &[Value]) -> Value {
+        let mut body = json!({ "query": query });
+        if !params.is_empty() {
+            body["params"] = json!(params);
+        }
+        body
+    }
+
+    pub async fn sql(&self, query: &str, params: &[Value]) -> Result<Value> {
+        self.post("/v1/sql", &Self::sql_body(query, params)).await
+    }
+
+    /// [`Self::sql`] as the raw JSON text, columns in Postgres's order.
+    pub async fn sql_text(&self, query: &str, params: &[Value]) -> Result<String> {
+        self.send_text(
+            self.http
+                .post(format!("{}/v1/sql", self.base))
+                .json(&Self::sql_body(query, params)),
+            "POST /v1/sql",
+        )
+        .await
+    }
+}
+
+/// Resources for one deploy of the template.
+#[derive(Clone, Debug)]
+struct Resources {
+    memory_mb: u32,
+    millicpus: u32,
+    replicas: u8,
+    snapshot_secs: u32,
+    hosts: Vec<String>,
+}
+
+fn millicpus(cpus: f64) -> Result<u32> {
+    if !(0.1..=8.0).contains(&cpus) {
+        bail!("--cpus must be 0.1-8");
+    }
+    Ok((cpus * 1000.0).round() as u32)
+}
+
+/// Build the template and deploy it as `name`, setting any missing secret
+/// first. Returns the app id.
+async fn deploy_db(
+    name: &str,
+    res: Resources,
+    gateway: &str,
+    wait: Duration,
+    key: KeyArg,
+) -> Result<String> {
+    if !c0mpute_core::hosting::site::valid_name(name) || name.len() > 59 {
+        bail!("database names are 1-59 of a-z, 0-9 and '-'");
+    }
+    if !(MIN_REPLICAS..=MAX_REPLICAS).contains(&res.replicas) {
+        bail!("--replicas must be {MIN_REPLICAS}-{MAX_REPLICAS}");
+    }
+    let existing = local_secrets(name);
+    let missing = missing_secrets(&existing, random_secret);
+    if missing.iter().any(|(k, _)| *k == PASSWORD_KEY) {
+        // A live database whose password was set elsewhere: a new password
+        // here would lock the API out of its own PGDATA.
+        let id = deploy::app_id_of(name, &app_owner::unlock_remembered);
+        match gateway_app(gateway, &id).await {
+            Ok(Some(v)) if v["record"]["deleted"] != json!(true) && !v["record"].is_null() => {
+                bail!(
+                    "{name} ({id}) is live, but this machine does not have its {PASSWORD_KEY}: it was created \
+                 on another machine. Copy both secrets here first (`c0mpute apps secrets set {name} \
+                 {PASSWORD_KEY}=... {TOKEN_KEY}=...`), then run this again"
+                )
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!(
+                "note: could not check {gateway} for an existing {name} ({e:#}); creating it"
+            ),
+        }
+    }
+    for (k, v) in &missing {
+        deploy::set_secret(name, k, Some(v))?;
+    }
+    if !missing.is_empty() {
+        let names: Vec<&str> = missing.iter().map(|(k, _)| *k).collect();
+        eprintln!(
+            "generated {} (kept on this machine, sealed to the holders)",
+            names.join(", ")
+        );
+    }
+
+    let build = registry_dir().join("build").join(name);
+    let _ = std::fs::remove_dir_all(&build);
+    write_template(&build)?;
+    let prev = deploy::load_owner(name).record;
+    let hosts = if res.hosts.is_empty() {
+        prev.as_ref().map(|r| r.hosts.clone()).unwrap_or_default()
+    } else {
+        res.hosts.clone()
+    };
+    let opts = deploy::DeployOptions {
+        name: name.to_string(),
+        source: deploy::Source::Build(build.clone()),
+        port: PORT,
+        health_path: HEALTH.into(),
+        env: BTreeMap::new(),
+        state_path: Some(STATE.into()),
+        snapshot_secs: res.snapshot_secs,
+        memory_mb: res.memory_mb,
+        millicpus: res.millicpus,
+        replicas: res.replicas,
+        domains: prev.as_ref().map(|r| r.domains.clone()).unwrap_or_default(),
+        hosts: hosts.clone(),
+        wait,
+        key: key.into(),
+        moving: false,
+    };
+    let out = deploy::deploy(opts, &app_owner::unlock_remembered).await;
+    let _ = std::fs::remove_dir_all(&build);
+    let rec = out?;
+    let dir = registry_dir();
+    let created_at = load_entry_in(&dir, name)
+        .map(|e| e.created_at)
+        .unwrap_or_else(now_secs);
+    save_entry_in(
+        &dir,
+        &DbEntry {
+            name: name.to_string(),
+            app_id: rec.app_id.clone(),
+            created_at,
+            updated_at: now_secs(),
+            memory_mb: rec.memory_mb,
+            millicpus: rec.millicpus,
+            replicas: rec.replicas,
+            snapshot_secs: rec.snapshot_secs,
+            hosts: rec.hosts.clone(),
+        },
+    )?;
+    Ok(rec.app_id)
+}
+
+/// A row of a /v1/sql answer with its columns in the order Postgres sent them.
+#[derive(Debug, Default)]
+pub struct OrderedRow(pub Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for OrderedRow {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OrderedRow;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a row object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> std::result::Result<OrderedRow, A::Error> {
+                let mut out = Vec::new();
+                while let Some((k, v)) = m.next_entry::<String, Value>()? {
+                    out.push((k, v));
+                }
+                Ok(OrderedRow(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SqlAnswer {
+    #[serde(default)]
+    rows: Vec<OrderedRow>,
+    #[serde(default)]
+    count: Value,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    ms: Option<u64>,
+}
+
+fn cell(v: &Value) -> String {
+    let s = match v {
+        Value::Null => "NULL".to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let s = s.replace(['\n', '\r', '\t'], " ");
+    if s.chars().count() > 80 {
+        format!("{}...", s.chars().take(77).collect::<String>())
+    } else {
+        s
+    }
+}
+
+/// Rows as an aligned text table (columns from the first row, in order).
+pub fn render_table(rows: &[OrderedRow]) -> String {
+    let Some(first) = rows.first() else {
+        return String::new();
+    };
+    let cols: Vec<&str> = first.0.iter().map(|(k, _)| k.as_str()).collect();
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            cols.iter()
+                .map(|c| {
+                    r.0.iter()
+                        .find(|(k, _)| k == c)
+                        .map(|(_, v)| cell(v))
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .collect();
+    let widths: Vec<usize> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            cells
+                .iter()
+                .map(|r| r[i].chars().count())
+                .chain([c.chars().count()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let line = |vals: Vec<&str>| {
+        vals.iter()
+            .zip(&widths)
+            .map(|(v, w)| format!("{v:<w$}", w = *w))
+            .collect::<Vec<_>>()
+            .join(" | ")
+            .trim_end()
+            .to_string()
+    };
+    let mut out = String::new();
+    out.push_str(&line(cols.clone()));
+    out.push('\n');
+    out.push_str(
+        &widths
+            .iter()
+            .map(|w| "-".repeat(*w))
+            .collect::<Vec<_>>()
+            .join("-+-"),
+    );
+    out.push('\n');
+    for r in &cells {
+        out.push_str(&line(r.iter().map(String::as_str).collect()));
+        out.push('\n');
+    }
+    out
+}
+
+fn cpus_text(millicpus: u32) -> String {
+    format!("{}", millicpus as f64 / 1000.0)
+}
+
+pub async fn run(cmd: DbCmd) -> Result<()> {
+    match cmd {
+        DbCmd::Create {
+            name,
+            replicas,
+            memory_mb,
+            cpus,
+            snapshot_secs,
+            hosts,
+            gateway,
+            wait_secs,
+            key,
+        } => {
+            let res = Resources {
+                memory_mb,
+                millicpus: millicpus(cpus)?,
+                replicas,
+                snapshot_secs,
+                hosts,
+            };
+            let id = deploy_db(&name, res, &gateway, Duration::from_secs(wait_secs), key).await?;
+            println!("{id}");
+            eprintln!("database {name} is up: {}/", base_url(&gateway, &id));
+            eprintln!("  token and curl example: c0mpute db url {name}");
+            eprintln!("  try:                    c0mpute db sql {name} \"select version()\"");
+            Ok(())
+        }
+        DbCmd::Url { name, gateway } => {
+            let conn = DbConn::open(&name, &gateway)?;
+            println!("url:   {}/", conn.base);
+            println!("token: {}", conn.token);
+            println!();
+            println!(
+                "curl -s {}/v1/sql -H 'authorization: Bearer {}' -H 'content-type: application/json' \\\n  -d '{{\"query\":\"select version()\"}}'",
+                conn.base, conn.token
+            );
+            Ok(())
+        }
+        DbCmd::Sql {
+            name,
+            query,
+            params,
+            json,
+            gateway,
+        } => {
+            let conn = DbConn::open(&name, &gateway)?;
+            let params: Vec<Value> = params.into_iter().map(Value::String).collect();
+            let text = conn.sql_text(&query, &params).await?;
+            if json {
+                println!("{text}");
+                return Ok(());
+            }
+            let a: SqlAnswer = serde_json::from_str(&text).unwrap_or_default();
+            print!("{}", render_table(&a.rows));
+            let ms = a.ms.map(|m| format!(", {m} ms")).unwrap_or_default();
+            match (a.rows.len(), a.command.as_deref()) {
+                (0, Some(c)) if c != "SELECT" => eprintln!("{c} {}{ms}", a.count),
+                (n, _) => eprintln!("({n} row{}{ms})", if n == 1 { "" } else { "s" }),
+            }
+            Ok(())
+        }
+        DbCmd::Ls { gateway, json } => {
+            let entries = list_entries_in(&registry_dir());
+            let mut out = Vec::new();
+            for e in &entries {
+                let live = gateway_app(&gateway, &e.app_id).await.ok().flatten();
+                out.push((e, live));
+            }
+            if json {
+                let v: Vec<Value> = out
+                    .iter()
+                    .map(|(e, live)| json!({"db": e, "url": format!("{}/", base_url(&gateway, &e.app_id)), "app": live.as_ref().map(|l| l["app"].clone())}))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            if out.is_empty() {
+                println!("no databases created from this machine (c0mpute db create <name>)");
+            }
+            for (e, live) in out {
+                let state = match &live {
+                    Some(l) => format!(
+                        "{}/{} copies  {}",
+                        l["app"]["holders"].as_array().map_or(0, Vec::len),
+                        e.replicas,
+                        if l["app"]["healthy"] == json!(true) {
+                            "healthy"
+                        } else {
+                            "down"
+                        }
+                    ),
+                    None => "unknown to the gateway".into(),
+                };
+                println!(
+                    "{:<24} {:<22} {:>5} MiB  {:>4} cpu  {state}",
+                    e.name,
+                    e.app_id,
+                    e.memory_mb,
+                    cpus_text(e.millicpus)
+                );
+            }
+            Ok(())
+        }
+        DbCmd::Status {
+            name,
+            gateway,
+            json,
+        } => {
+            let id =
+                app_id_here(&name).unwrap_or_else(|| deploy::app_id_of(&name, &app_owner::unlock));
+            let live = gateway_app(&gateway, &id).await?;
+            let conn = DbConn::open(&name, &gateway).ok();
+            let info = match &conn {
+                Some(c) => Some(c.get("/v1/info").await),
+                None => None,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "app": live,
+                        "info": info.as_ref().map(|r| match r { Ok(v) => v.clone(), Err(e) => json!({"error": format!("{e:#}")}) }),
+                    }))?
+                );
+                return Ok(());
+            }
+            let Some(live) = live else {
+                bail!("{gateway} does not know {name} ({id})");
+            };
+            let (app, rec) = (&live["app"], &live["record"]);
+            println!("{name} ({id})");
+            println!("  url        {}/", base_url(&gateway, &id));
+            println!(
+                "  health     {}",
+                if app["healthy"] == json!(true) {
+                    "healthy"
+                } else {
+                    "down"
+                }
+            );
+            println!(
+                "  copies     {}/{}  primary {}  epoch {}",
+                app["holders"].as_array().map_or(0, Vec::len),
+                app["replicas"],
+                app["primary"].as_str().unwrap_or("none"),
+                app["epoch"]
+            );
+            println!(
+                "  resources  {} MiB, {} cpu, snapshot every {} s",
+                rec["memory_mb"],
+                rec["millicpus"]
+                    .as_u64()
+                    .map(|m| cpus_text(m as u32))
+                    .unwrap_or_default(),
+                rec["snapshot_secs"]
+            );
+            if let Some(s) = app["snapshot"].as_object() {
+                println!("  snapshot   {}", Value::Object(s.clone()));
+            }
+            if let Some(err) = app["error"].as_str() {
+                println!("  error      {err}");
+            }
+            match info {
+                Some(Ok(i)) => {
+                    println!(
+                        "  postgres   {}  pgvector {}  {} MiB  {}/{} connections  shared_buffers {}",
+                        i["server_version"].as_str().unwrap_or("?"),
+                        i["pgvector"].as_str().unwrap_or("-"),
+                        i["size_bytes"]
+                            .as_u64()
+                            .or_else(|| i["size_bytes"].as_str().and_then(|s| s.parse().ok()))
+                            .map(|b| b / (1024 * 1024))
+                            .unwrap_or(0),
+                        i["connections"],
+                        i["max_connections"],
+                        i["shared_buffers"].as_str().unwrap_or("?")
+                    );
+                    for c in i["collections"].as_array().into_iter().flatten() {
+                        println!(
+                            "  collection {} ({} dims, {})",
+                            c["name"].as_str().unwrap_or(""),
+                            c["dim"],
+                            c["metric"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+                Some(Err(e)) => println!("  postgres   unreachable: {e:#}"),
+                None => println!(
+                    "  postgres   (no token here: c0mpute db url {name} on the machine that created it)"
+                ),
+            }
+            Ok(())
+        }
+        DbCmd::Scale {
+            name,
+            memory_mb,
+            cpus,
+            replicas,
+            gateway,
+            wait_secs,
+            key,
+        } => {
+            if memory_mb.is_none() && cpus.is_none() && replicas.is_none() {
+                bail!("nothing to change: give --memory-mb, --cpus and/or --replicas");
+            }
+            let wait = Duration::from_secs(wait_secs);
+            if memory_mb.is_none() && cpus.is_none() {
+                let out = deploy::hosts(
+                    deploy::HostsOptions {
+                        app: name.clone(),
+                        edit: deploy::HostsEdit::default(),
+                        replicas,
+                        gateway: gateway.clone(),
+                        key: key.into(),
+                        wait,
+                    },
+                    &app_owner::unlock_remembered,
+                )
+                .await?;
+                let dir = registry_dir();
+                if let Some(mut e) = load_entry_in(&dir, &name) {
+                    e.replicas = out.after.replicas;
+                    e.updated_at = now_secs();
+                    save_entry_in(&dir, &e)?;
+                }
+                println!(
+                    "{name}: replicas {} -> {}{}",
+                    out.before.replicas,
+                    out.after.replicas,
+                    if out.up {
+                        ""
+                    } else {
+                        " (not confirmed up yet)"
+                    }
+                );
+                return Ok(());
+            }
+            let prev = deploy::load_owner(&name).record.with_context(|| {
+                format!("{name} was not deployed from this machine: scale it from the machine that created it")
+            })?;
+            let res = Resources {
+                memory_mb: memory_mb.unwrap_or(prev.memory_mb),
+                millicpus: match cpus {
+                    Some(c) => millicpus(c)?,
+                    None => prev.millicpus,
+                },
+                replicas: replicas.unwrap_or(prev.replicas),
+                snapshot_secs: prev.snapshot_secs,
+                hosts: prev.hosts.clone(),
+            };
+            eprintln!(
+                "{name}: {} MiB / {} cpu / {} copies -> {} MiB / {} cpu / {} copies (redeploy; Postgres re-sizes from the memory limit)",
+                prev.memory_mb,
+                cpus_text(prev.millicpus),
+                prev.replicas,
+                res.memory_mb,
+                cpus_text(res.millicpus),
+                res.replicas
+            );
+            let id = deploy_db(&name, res, &gateway, wait, key).await?;
+            println!("{id}");
+            Ok(())
+        }
+        DbCmd::Destroy { name, yes, key } => {
+            if !yes {
+                bail!(
+                    "this deletes database {name} and all its data everywhere; pass --yes to confirm"
+                );
+            }
+            let id = deploy::destroy(&name, key.into(), &app_owner::unlock).await?;
+            let _ = std::fs::remove_file(entry_path(&registry_dir(), &name));
+            println!("deleted database {name} ({id})");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_secrets_are_kept_and_only_missing_ones_generated() {
+        let mut n = 0;
+        let mut gen_ = || {
+            n += 1;
+            format!("new{n}")
+        };
+        let none = BTreeMap::new();
+        let got = missing_secrets(&none, &mut gen_);
+        assert_eq!(
+            got,
+            vec![
+                (PASSWORD_KEY, "new1".to_string()),
+                (TOKEN_KEY, "new2".to_string())
+            ]
+        );
+
+        let mut have = BTreeMap::new();
+        have.insert(PASSWORD_KEY.to_string(), "old-password".to_string());
+        have.insert("OTHER".to_string(), "x".to_string());
+        let got = missing_secrets(&have, &mut gen_);
+        assert_eq!(
+            got,
+            vec![(TOKEN_KEY, "new3".to_string())],
+            "the password is never replaced"
+        );
+
+        have.insert(TOKEN_KEY.to_string(), "old-token".to_string());
+        assert!(
+            missing_secrets(&have, &mut gen_).is_empty(),
+            "a redeploy generates nothing"
+        );
+
+        have.insert(TOKEN_KEY.to_string(), String::new());
+        assert_eq!(
+            missing_secrets(&have, &mut gen_).len(),
+            1,
+            "an empty value counts as missing"
+        );
+    }
+
+    #[test]
+    fn random_secrets_are_32_bytes_base64url() {
+        let a = random_secret();
+        let b = random_secret();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 43);
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&a)
+            .unwrap();
+        assert_eq!(raw.len(), 32);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+    }
+
+    #[test]
+    fn template_is_embedded_and_written() {
+        assert!(DOCKERFILE.contains("pgvector"));
+        assert!(ENTRYPOINT.contains("POSTGRES_PASSWORD"));
+        assert!(SERVER_TS.contains("/v1/sql"));
+        let dir = tempfile::tempdir().unwrap();
+        write_template(dir.path()).unwrap();
+        for f in ["Dockerfile", "entrypoint.sh", "server.ts"] {
+            assert!(dir.path().join(f).is_file(), "{f}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("entrypoint.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+    }
+
+    #[test]
+    fn registry_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = DbEntry {
+            name: "notes".into(),
+            app_id: "abc".into(),
+            created_at: 1,
+            updated_at: 2,
+            memory_mb: 512,
+            millicpus: 500,
+            replicas: 3,
+            snapshot_secs: 30,
+            hosts: vec![],
+        };
+        save_entry_in(dir.path(), &e).unwrap();
+        save_entry_in(
+            dir.path(),
+            &DbEntry {
+                name: "a-db".into(),
+                ..e.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(load_entry_in(dir.path(), "notes"), Some(e));
+        let names: Vec<String> = list_entries_in(dir.path())
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec!["a-db", "notes"]);
+        assert_eq!(load_entry_in(dir.path(), "missing"), None);
+    }
+
+    #[test]
+    fn sql_rows_keep_column_order_and_render_aligned() {
+        let a: SqlAnswer = serde_json::from_str(
+            r#"{"rows":[{"zeta":1,"alpha":"x","n":null},{"zeta":22,"alpha":"long value","n":true}],"count":2,"command":"SELECT","ms":3}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            a.rows[0]
+                .0
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            ["zeta", "alpha", "n"]
+        );
+        let t = render_table(&a.rows);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines[0], "zeta | alpha      | n");
+        assert_eq!(lines[1], "-----+------------+-----");
+        assert_eq!(lines[2], "1    | x          | NULL");
+        assert_eq!(lines[3], "22   | long value | true");
+        assert_eq!(render_table(&[]), "");
+    }
+
+    #[test]
+    fn base_url_joins_gateway_and_app() {
+        assert_eq!(base_url("http://g:7777/", "abc"), "http://g:7777/a/abc");
+    }
+}
