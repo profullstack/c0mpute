@@ -68,12 +68,22 @@ postgres-owned child. Postgres listens on 127.0.0.1 only. `shared_buffers`,
 so changing the app's `memory_mb` is a vertical scale with no config edit.
 `statement_timeout` is 12 s so a query ends before the gateway's 15 s.
 
+**Extensions** (created in every database at each start, so existing databases pick up new ones
+on their next redeploy): `vector` (pgvector 0.8), `postgis` + `postgis_topology` + `postgis_raster`
+(PostGIS 3.7: geometry and geography types, spatial indexes, `ST_DWithin`/`ST_Distance` for
+"what is near this GPS point", GeoJSON in and out), `pgrouting` (shortest paths and routing over a
+road or network graph), `h3` + `h3_postgis` (H3 hexagonal grid cells for bucketing GPS points),
+`cube` + `earthdistance` (quick great-circle distance with `<@>`), `pg_trgm` (fuzzy text search),
+`fuzzystrmatch` (soundex, levenshtein) and `btree_gist` (exclusion constraints). PostGIS, pgRouting
+and H3 come from the PGDG apt repo; the rest are Postgres contrib. `GET /v1/info` lists them with
+versions. A missing extension is logged and skipped rather than keeping the database down.
+
 **Door** (`server.ts`, Bearer `DB_TOKEN`, timing-safe):
 
 | Route | What |
 |---|---|
 | `GET /health` | 200 when Postgres answers (the app probe; no auth) |
-| `GET /v1/info` | version, pgvector version, size, connections, collections |
+| `GET /v1/info` | version, pgvector and PostGIS versions, every extension, size, connections, collections |
 | `POST /v1/sql {query, params?}` | any SQL; params bind as `$1..$n` |
 | `GET /v1/collections` | name, dim, metric, count |
 | `POST /v1/collections/:name {dim, metric}` | create (cosine, l2 or ip; HNSW up to 2000 dims, exact search above) |
