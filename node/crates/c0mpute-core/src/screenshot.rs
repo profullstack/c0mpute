@@ -1423,6 +1423,30 @@ mod tests {
         assert!(!valid_result(&spec, &json!({"v":1})));
     }
 
+    /// Live: `C0MPUTE_SCREENSHOT_LIVE_URL=https://example.com cargo test -p
+    /// c0mpute-core screenshot::tests::live -- --nocapture` on a box with a
+    /// Chromium. Skipped otherwise (no network in unit tests).
+    #[tokio::test]
+    async fn live() {
+        let Ok(url) = std::env::var("C0MPUTE_SCREENSHOT_LIVE_URL") else { return };
+        for format in ["png", "jpeg", "webp"] {
+            let spec = json!({"v":1,"url":url,"format":format,"width":1280,"height":800});
+            let r = execute(&spec).await;
+            let mut shown = r.clone();
+            shown["output"]["image_base64"] = json!("…");
+            println!("{shown:#}");
+            let parsed = parse_spec(&spec).unwrap();
+            assert!(valid_result(&parsed, &r), "{shown}");
+            assert_eq!(r["ok"], true);
+        }
+        let full = json!({"v":1,"url":url,"full_page":true});
+        let r = execute(&full).await;
+        assert!(valid_result(&parse_spec(&full).unwrap(), &r));
+        // Private targets and redirects stay refused with a real browser.
+        let r = execute(&json!({"v":1,"url":"http://169.254.169.254/","ignore_robots":true})).await;
+        assert_eq!(r["ok"], false);
+    }
+
     #[test]
     fn robots_wins_over_nothing() {
         // crawl.screenshot shares crawl.fetch's robots evaluation.
