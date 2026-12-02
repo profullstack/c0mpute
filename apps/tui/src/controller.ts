@@ -429,8 +429,11 @@ export class Controller {
         .map((m) => ({ role: m.role, content: m.content, imageTurn: !!m.jobId })),
     );
     // `$(cmd)` runs here, on this machine, like shell command substitution
-    // (local-exec.ts); the line goes out with the output in its place.
-    const local = await (this.deps.expandLocal ?? expandLocal)(text, this.deps.cwd ?? process.cwd());
+    // (local-exec.ts); the line goes out with the output in its place. After
+    // `/connect <node>` it goes to the server instead, which runs it on that
+    // node (web lib/mosh/chat.ts), until `/disconnect`.
+    const connected = connectedNode([...before, { role: "user", content: text }]);
+    const local = connected ? null : await (this.deps.expandLocal ?? expandLocal)(text, this.deps.cwd ?? process.cwd());
     if (local) text = `${local.text}\n\n${local.notes.join("\n")}`;
     const index = this.pushMsgs({ role: "user", content: text }, { role: "assistant", content: "" });
     const messages = [...before.map(({ role, content }) => ({ role, content })), { role: "user", content: text }];
@@ -1123,4 +1126,23 @@ export class Controller {
       await this.refreshFleet();
     });
   }
+}
+
+/**
+ * The node this conversation is /connect-ed to (the person's last `/connect
+ * <node>`, not `/connect hosting`, unless a `/disconnect` came after it);
+ * same rule as the server's connectionOf (apps/web/src/lib/mosh/chat.ts).
+ */
+export function connectedNode(messages: { role: string; content: string }[]): string | null {
+  let at: string | null = null;
+  for (const m of messages) {
+    if (m.role !== "user") continue;
+    const t = String(m.content ?? "").trim();
+    if (/^\/disconnect$/i.test(t)) at = null;
+    else {
+      const c = /^\/connect\s+(\S+)$/i.exec(t);
+      if (c && c[1].toLowerCase() !== "hosting") at = c[1];
+    }
+  }
+  return at;
 }

@@ -1,3 +1,4 @@
+import { connectedNode } from "../controller.ts";
 import { describe, expect, it } from "bun:test";
 import { closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -344,5 +345,15 @@ describe("bench", () => {
     expect(dataDir({ platform: "linux", home: "/home/op" })).toBe("/home/op/.local/share/c0mpute");
     expect(dataDir({ platform: "linux", home: "/home/op", xdgDataHome: "/data" })).toBe("/data/c0mpute");
     expect(dataDir({ platform: "darwin", home: "/Users/op" })).toBe("/Users/op/Library/Application Support/com.c0mpute.c0mpute");
+  });
+});
+
+describe("connectedNode", () => {
+  it("a /connect <node> sends $(cmd) to the server until /disconnect; /connect hosting does not count", () => {
+    const u = (content: string) => ({ role: "user", content });
+    expect(connectedNode([u("$(ls)")])).toBeNull();
+    expect(connectedNode([u("/connect seed.vienna"), { role: "assistant", content: "Connected" }, u("$(ls)")])).toBe("seed.vienna");
+    expect(connectedNode([u("/connect seed.vienna"), u("/disconnect"), u("$(ls)")])).toBeNull();
+    expect(connectedNode([u("/connect hosting n1"), u("$(ls)")])).toBeNull();
   });
 });

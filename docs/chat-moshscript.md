@@ -62,7 +62,7 @@ What has to hold for a command to run:
   ```
 
   or `C0MPUTE_FLEET_SHELL=1` / `C0MPUTE_FLEET_SHELL_USER=anthony`. Needs
-  c0mpute v0.3.159+. With it on the node polls every 2 s (not 60), so a
+  c0mpute v0.3.160+. With it on the node polls every 2 s (not 60), so a
   command answers in a few seconds.
 - Each command is a **signed fleet command** (the site's fleet key, checked by
   the node against the key it pinned when it linked), expires after 2 minutes,
