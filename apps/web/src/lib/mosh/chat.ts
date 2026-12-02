@@ -258,6 +258,26 @@ export function userTurnRuns(text: string): boolean {
 }
 
 /**
+ * A message that is nothing but things to run: one or more `$(cmd)`, ```mosh
+ * blocks or a `#!/usr/bin/env moshscript` script, with no words around them.
+ * That is a terminal line, not a question: the answer is the output, and no
+ * model is asked (2026-12-02: a bare `$(ls -Srt)` printed nothing, the model
+ * got an empty message and a 4B model spent 203 s inventing an answer).
+ */
+export function onlyRuns(text: string): boolean {
+  const s = String(text ?? "");
+  if (isShebangScript(s)) return true;
+  if (!userTurnRuns(s)) return false;
+  let rest = s.replace(FENCE_RE, " ");
+  for (const sub of findSubstitutions(rest).reverse()) rest = rest.slice(0, sub.start) + rest.slice(sub.end);
+  return rest.trim() === "";
+}
+
+/** The answer to an onlyRuns message: each result, fenced, in the order they ran. */
+export const runsAnswer = (results: string[]) =>
+  results.length ? results.map((r) => `\`\`\`\n${r}\n\`\`\``).join("\n\n") : "(nothing ran)";
+
+/**
  * The person's turn, run: their `$(cmd)` substitutions replaced by output and
  * their scripts' output appended. Only the LAST message, and only when it is
  * the person's (older turns in the history never run again).
@@ -351,16 +371,20 @@ export function moshStream(o: {
       const chunk = (content: string) => `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`;
       // Plain clients get each tool result as answer text; event clients get cards.
       const visible: string[] = [];
+      const ran: string[] = [];
       const t: MoshTurnOpts = {
         deps: o.deps,
         budget: o.budget ?? new TurnBudget(),
         signal,
         status: (message) => push(`: status ${JSON.stringify({ state: "mosh", message })}\n\n`),
         emit: (e) => {
+          if (e.type === "tool_result") ran.push(e.text);
           if (o.events) push(`data: ${JSON.stringify({ object: PLUGIN_EVENT_OBJECT, event: e })}\n\n`);
           else if (e.type === "tool_result") visible.push(e.text);
         },
       };
+      const last = o.messages[o.messages.length - 1];
+      const bare = last?.role === "user" && onlyRuns(last.content);
       const flushVisible = () => {
         if (!visible.length) return;
         push(chunk(`${visible.map((x) => `\n\n\`\`\`\n${x}\n\`\`\``).join("")}\n\n`));
@@ -368,6 +392,12 @@ export function moshStream(o: {
       };
       try {
         let msgs = await runUserTurn(o.messages, t);
+        if (bare) {
+          // Nothing but commands: the output is the answer, no model (see onlyRuns).
+          push(chunk(runsAnswer(ran)));
+          push(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: "moshscript", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+          return;
+        }
         if (o.modelRuns) msgs = withMoshPrompt(msgs);
         // A plain client sees what its own $(…) ran only through the model's answer; say it first.
         flushVisible();
@@ -451,6 +481,12 @@ export async function moshChatText(o: {
   const events: PluginEvent[] = [];
   const t: MoshTurnOpts = { deps: o.deps, budget: new TurnBudget(), signal: o.signal, emit: (e) => (events.push(e), o.emit?.(e)) };
   let msgs = await runUserTurn(o.messages, t);
+  const last = o.messages[o.messages.length - 1];
+  if (last?.role === "user" && onlyRuns(last.content)) {
+    // Nothing but commands: the output is the answer, no model (see onlyRuns).
+    const ran = events.flatMap((e) => (e.type === "tool_result" ? [e.text] : []));
+    return { text: runsAnswer(ran), model: "moshscript", events };
+  }
   if (o.modelRuns) msgs = withMoshPrompt(msgs);
   const parts: string[] = [];
   let model = "auto";
