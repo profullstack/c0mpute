@@ -15,7 +15,7 @@ import { checkPluginUrl, pluginGuard, PluginUrlError } from "./plugin-net";
 import { PluginError, type ChatPlugin, type PluginAuth, type PluginStoreDb, type PluginTokens } from "./plugin-store";
 import type { PluginEvent } from "./plugin-shared";
 import { applyPolicy, describeAction, DOCS_CATALOG, FINANCE_CATALOG, policyFor, redactLog } from "./plugin-policy";
-import { callMoshTool, MOSH_PLUGIN, MOSH_SLUG, runUserTurn, TurnBudget, type MoshDeps } from "../mosh/chat";
+import { bareRunArgs, callMoshTool, MOSH_PLUGIN, MOSH_SLUG, runUserTurn, TurnBudget, type MoshDeps } from "../mosh/chat";
 import { env, json, pluginStore, siteUrl } from "./server";
 
 export const CALLBACK_PATH = "/api/v1/chat/plugins/callback";
@@ -604,7 +604,11 @@ async function pluginTurn(
     opts.status?.("asking a node…");
     const r = await streamChatText(opts.upstream, { ...opts.req, messages }, { signal: opts.signal, onStatus: opts.status, onRoute: opts.route });
     model = r.model;
-    return ctx ? stripLabels(r.text) : r.text;
+    const text = ctx ? stripLabels(r.text) : r.text;
+    // A bare {"cmd": ...} reply is a run call missing its tool name: hand it to the loop as one,
+    // not to the person as the answer (2026-12-02 share f-5M5tXyrsO-7FAM).
+    const bare = mosh ? bareRunArgs(text) : null;
+    return bare ? "```tool_call\n" + JSON.stringify({ name: cp.toolName(MOSH_SLUG, "run"), arguments: bare }) + "\n```" : text;
   };
   // moshscript: built in unless one of the person's plugins is already called "mosh".
   const mosh = opts.mosh && !plugins.some((p) => p.slug === MOSH_SLUG) ? { deps: opts.mosh, budget: new TurnBudget(), signal: opts.signal, status: opts.status } : null;

@@ -273,6 +273,40 @@ export function onlyRuns(text: string): boolean {
   return rest.trim() === "";
 }
 
+/** The last message's text when it is the person's and onlyRuns, else null. */
+export function commandOnlyTurn(messages: ChatMessage[]): string | null {
+  const last = messages[messages.length - 1];
+  return last && last.role === "user" && typeof last.content === "string" && onlyRuns(last.content) ? last.content : null;
+}
+
+/**
+ * A model reply that is only a bare `{"cmd": ..., "image": ..., "stdin": ...}`
+ * object: the model meant to call the run tool but wrote its arguments alone,
+ * with no tool name, and the loop showed it as the answer (2026-12-02 share
+ * f-5M5tXyrsO-7FAM). The arguments, or null.
+ */
+export function bareRunArgs(reply: string): { cmd: string; image?: string; stdin?: string } | null {
+  const s = stripThink(String(reply ?? ""))
+    .trim()
+    .replace(/^```[a-z_]*\s*\n?([\s\S]*?)\n?```$/i, "$1")
+    .trim();
+  if (!s.startsWith("{") || !s.endsWith("}")) return null;
+  let v: unknown;
+  try {
+    v = JSON.parse(s);
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const o = v as Record<string, unknown>;
+  if (typeof o.cmd !== "string" || !o.cmd.trim()) return null;
+  if (Object.keys(o).some((k) => !["cmd", "image", "stdin"].includes(k))) return null;
+  const out: { cmd: string; image?: string; stdin?: string } = { cmd: o.cmd };
+  if (typeof o.image === "string" && o.image) out.image = o.image;
+  if (typeof o.stdin === "string" && o.stdin) out.stdin = o.stdin;
+  return out;
+}
+
 /** The answer to an onlyRuns message: each result, fenced, in the order they ran. */
 export const runsAnswer = (results: string[]) =>
   results.length ? results.map((r) => `\`\`\`\n${r}\n\`\`\``).join("\n\n") : "(nothing ran)";
@@ -311,7 +345,13 @@ export async function runUserTurn(messages: ChatMessage[], t: MoshTurnOpts): Pro
 /** The model's ```mosh blocks in one step's answer, run; null when it wrote none. */
 export async function runModelBlocks(answer: string, t: MoshTurnOpts): Promise<string | null> {
   const blocks = moshBlocks(answer).slice(0, MAX_SCRIPTS);
-  if (!blocks.length) return null;
+  if (!blocks.length) {
+    // A bare {"cmd": ...} answer: the model meant to run it.
+    const bare = bareRunArgs(answer);
+    if (!bare) return null;
+    const { cmd, ...opts } = bare;
+    return (await runCommand(t, cmd, opts)).text;
+  }
   const parts: string[] = [];
   for (const b of blocks) parts.push((await runScript(t, b)).text);
   return parts.join("\n\n");

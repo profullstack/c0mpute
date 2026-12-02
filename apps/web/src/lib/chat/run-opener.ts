@@ -8,7 +8,7 @@ import { pluginChatResponse } from "./plugin-http";
 import { pinRoutedModel, routeRequest, routedChat } from "./routed";
 import { CONTINUE_PROMPT, type RunOpener } from "./runs";
 import { groundQuestion, groundedMessages, lastUserText, needsWeb, questionUrls, type Grounding } from "./web-grounding";
-import { moshStream, type MoshDeps } from "../mosh/chat";
+import { commandOnlyTurn, moshStream, type MoshDeps } from "../mosh/chat";
 
 /** The messages for a continued answer: history, the partial answer, then "continue". */
 export function continuationMessages(messages: ChatMessage[], partial: string): ChatMessage[] {
@@ -58,6 +58,13 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
     if (!cont && opts.network) {
       const s = await opts.network({ body: req.body, req: { ...parsed, stream: true }, upstream, user: { id: req.userId, coinpay_sub: req.coinpaySub }, signal, withPlugins: req.withPlugins }).catch(() => null);
       if (s) return s;
+    }
+    // A message that is only $(cmd) / mosh blocks runs straight on the exec
+    // container and its output is the answer (lib/mosh onlyRuns): the plugin
+    // loop would hand it to a model first (2026-12-02 share f-5M5tXyrsO-7FAM).
+    if (!cont && commandOnlyTurn(parsed.messages) !== null) {
+      const m = moshFor(opts, req, cont);
+      if (m) return moshStream({ messages: parsed.messages, open: async () => null, deps: m.deps, modelRuns: false, events: req.body.plugin_events === true, signal });
     }
     if (req.withPlugins) {
       // A plugin turn runs again after a restart. Approvals are dropped then: an
