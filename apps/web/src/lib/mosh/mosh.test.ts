@@ -7,7 +7,9 @@ import { createToolStore } from "../tools/store";
 import { executeTool, type ServiceDeps } from "../tools/service";
 import { toolByName } from "../tools/catalog";
 import {
+  bareRunArgs,
   callMoshTool,
+  commandOnlyTurn,
   findSubstitutions,
   isShebangScript,
   moshBlocks,
@@ -517,5 +519,36 @@ describe("a message that is only commands", () => {
     });
     expect(asked).toBe(1);
     expect(r.text).toBe("it is a 64-bit PC");
+  });
+});
+
+// ── leaked run calls (2026-12-02 share f-5M5tXyrsO-7FAM: `$(ls -Srt)` answered with {"cmd": "ls -Srt", ...}) ──
+
+describe("bare run calls", () => {
+  test("commandOnlyTurn only looks at the person's last message", () => {
+    expect(commandOnlyTurn([{ role: "user", content: "$(ls -Srt)" }])).toBe("$(ls -Srt)");
+    expect(commandOnlyTurn([{ role: "user", content: "list: $(ls)" }])).toBeNull();
+    expect(commandOnlyTurn([{ role: "user", content: "$(ls)" }, { role: "assistant", content: "x" }])).toBeNull();
+  });
+
+  test("bareRunArgs reads a leaked run call and nothing else", () => {
+    expect(bareRunArgs('{"cmd": "ls -Srt", "image": "alpine", "stdin": ""}')).toEqual({ cmd: "ls -Srt", image: "alpine" });
+    expect(bareRunArgs('```json\n{"cmd": "ls"}\n```')).toEqual({ cmd: "ls" });
+    expect(bareRunArgs('{"cmd": "ls", "rm": true}')).toBeNull();
+    expect(bareRunArgs('Here: {"cmd": "ls"}')).toBeNull();
+    expect(bareRunArgs('{"name": "x"}')).toBeNull();
+    expect(bareRunArgs('{"cmd": ""}')).toBeNull();
+  });
+
+  test("a model step that answers with a bare run call runs it and goes on", async () => {
+    const net = fakeNet();
+    const r = await moshChatText({
+      messages: [{ role: "user", content: "what arch is the container?" }],
+      deps: net.deps,
+      modelRuns: true,
+      complete: async (msgs) => ({ text: msgs[msgs.length - 1].content.includes("x86_64") ? "It is x86_64." : '{"cmd": "uname -m", "image": "alpine", "stdin": ""}', model: "m" }),
+    });
+    expect(net.runs.map((x) => x.cmd)).toEqual(["uname -m"]);
+    expect(r.text).toContain("It is x86_64.");
   });
 });
