@@ -148,7 +148,7 @@ export function createGpuService(d: GpuDeps) {
     const want = raw.provider ? String(raw.provider) : null;
     const ps = d.providers.filter((p) => !want || p.id === want);
     const all = (await Promise.all(ps.map((p) => providerOffers(p, q)))).flat();
-    const out = all
+    const priced = all
       .map(({ cost_usd_per_hour, ...o }) => ({
         ...o,
         provider_label: byId.get(o.provider)?.label ?? o.provider,
@@ -156,8 +156,16 @@ export function createGpuService(d: GpuDeps) {
         rentable: byId.get(o.provider)?.configured() ?? false,
       }))
       .filter((o) => o.price_usd_per_hour <= q.max_price)
-      .sort((a, b) => Number(b.rentable) - Number(a.rentable) || a.price_usd_per_hour - b.price_usd_per_hour)
-      .slice(0, q.limit);
+      .sort((a, b) => Number(b.rentable) - Number(a.rentable) || a.price_usd_per_hour - b.price_usd_per_hour);
+    // One big cheap marketplace (Vast) would fill every row: unless a provider
+    // is named or all=1, each provider gets a fair share of the list first.
+    const capped = !want && raw.all !== "1" && raw.all !== true && ps.length > 1;
+    const share = Math.max(3, Math.ceil(q.limit / ps.length));
+    const seen = new Map<string, number>();
+    const head = capped ? priced.filter((o) => (seen.set(o.provider, (seen.get(o.provider) ?? 0) + 1).get(o.provider) ?? 0) <= share) : priced;
+    const out = (capped && head.length < q.limit ? [...head, ...priced.filter((o) => !head.includes(o))] : head)
+      .slice(0, q.limit)
+      .sort((a, b) => Number(b.rentable) - Number(a.rentable) || a.price_usd_per_hour - b.price_usd_per_hour);
     return { offers: out, providers: d.providers.map((p) => ({ id: p.id, label: p.label, rentable: p.configured() })) };
   }
 

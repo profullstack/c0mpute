@@ -6,7 +6,8 @@ export const dynamic = "force-dynamic";
 /**
  * GET /api/v1/gpus/offers: cloud GPUs c0mpute can rent you now, priced per hour
  * from your c0mpute balance (no sign-in needed to look).
- *   ?gpu=RTX 4090 &num_gpus=1 &min_gpu_ram_gb=24 &disk_gb=40 &max_usd_per_hour=0.5 &provider=vast|thunder &limit=20
+ *   ?gpu=RTX 4090 &num_gpus=1 &min_gpu_ram_gb=24 &disk_gb=40 &max_usd_per_hour=0.5 &provider=vast|thunder &limit=20 &all=1
+ * By default each provider gets a fair share of the rows (one big cheap marketplace cannot fill the list); all=1 is the plain price order.
  * 200 {offers: [{id, provider, provider_label, gpu_name, num_gpus, gpu_ram_gb, ..., price_usd_per_hour, rentable}], providers, images}
  * Rent one with POST /api/v1/gpus/rentals {offer_id, ssh_key, hours?, image?}.
  */

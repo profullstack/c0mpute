@@ -22,7 +22,8 @@ function memSql(): Sql {
 const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop";
 const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 
-function fakeProvider(o: { configured?: boolean; funds?: number | null; cost?: number } = {}) {
+function fakeProvider(o: { configured?: boolean; funds?: number | null; cost?: number; id?: string; count?: number } = {}) {
+  const pid = o.id ?? "fake";
   const boxes = new Map<string, BoxState>();
   const destroyed: string[] = [];
   let n = 0;
@@ -41,11 +42,15 @@ function fakeProvider(o: { configured?: boolean; funds?: number | null; cost?: n
     cost_usd_per_hour: o.cost ?? 0.2,
   };
   const p: GpuProvider = {
-    id: "fake",
-    label: "Fake Cloud",
+    id: pid,
+    label: pid === "fake" ? "Fake Cloud" : pid,
     configured: () => o.configured !== false,
     funds: async () => (o.funds === undefined ? 100 : o.funds),
-    offers: async (q) => (offer.cost_usd_per_hour <= q.max_cost_usd_per_hour ? [offer] : []),
+    offers: async (q) => {
+      if (offer.cost_usd_per_hour > q.max_cost_usd_per_hour) return [];
+      if (!o.count) return [offer];
+      return Array.from({ length: o.count }, (_, i) => ({ ...offer, id: `${pid}:${i}`, provider: pid, provider_offer_id: String(i), cost_usd_per_hour: offer.cost_usd_per_hour + i / 1000 }));
+    },
     create: async () => {
       const ref = `i${++n}`;
       boxes.set(ref, { state: "starting" });
@@ -224,6 +229,27 @@ describe("gpu rentals", () => {
     await svc.create(buyer, { offer_id: "fake:101", ssh_key: KEY });
     await svc.create(buyer, { offer_id: "fake:101", ssh_key: KEY });
     expect(await err(svc.create(buyer, { offer_id: "fake:101", ssh_key: KEY }))).toEqual([429, "too_many"]);
+  });
+});
+
+describe("offer mix", () => {
+  test("a big cheap provider does not fill the list unless all=1 or it is named", async () => {
+    const big = fakeProvider({ id: "big", cost: 0.05, count: 50 });
+    const small = fakeProvider({ id: "small", cost: 1, count: 3 });
+    const svc = createGpuService({
+      store: createGpuRentalsStore(memSql()),
+      providers: [big.p, small.p],
+      charge: async () => ({ charged: true, balance_usd: 1 }),
+      balance: async () => 1,
+      house: createHouseSpend({ sql: memSql(), log: () => {} }),
+      topUpUrl: "x",
+      log: () => {},
+    });
+    const mixed = (await svc.offers({ limit: "10" })).offers.map((o) => o.provider);
+    expect(mixed.filter((p) => p === "small")).toHaveLength(3);
+    expect(mixed).toHaveLength(10);
+    expect((await svc.offers({ limit: "10", all: "1" })).offers.every((o) => o.provider === "big")).toBe(true);
+    expect((await svc.offers({ limit: "10", provider: "big" })).offers.every((o) => o.provider === "big")).toBe(true);
   });
 });
 
