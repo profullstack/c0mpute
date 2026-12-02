@@ -200,6 +200,14 @@ describe("runMoshscript", () => {
 
 // ── chat turns ──────────────────────────────────────────────────────────────
 
+describe("commandText", () => {
+  test("a command that printed nothing says so", async () => {
+    const { commandText } = await import("./chat");
+    expect(commandText("ls -Srt", outcome(""), null)).toContain("(no output, exit 0;");
+    expect(commandText("uname -m", outcome("x86_64\n"), null)).not.toContain("no output");
+  });
+});
+
 describe("runUserTurn", () => {
   test("$(cmd) is replaced by its output; events say what ran", async () => {
     const net = fakeNet();
