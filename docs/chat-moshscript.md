@@ -75,3 +75,47 @@ a replay is stopped.
 Code: `apps/web/src/lib/mosh/` (`sandbox.ts` the runner, `chat.ts` the chat
 loop and plugin, `server.ts` the exec / ai wiring, `rewrite.ts` the vendored
 rewrite).
+
+## `/connect shell`: your `$(cmd)` on your own node
+
+By default a `$(cmd)` you type in the web chat runs in a fresh, empty sandbox
+container on the network, so `$(ls)` lists nothing of yours. To run it on one of
+**your own** nodes instead:
+
+1. On that node, opt in and restart its worker:
+
+   ```toml
+   # ~/.config/c0mpute/config.toml
+   [shell]
+   owner_exec = true
+   # dir = "/home/me/work"   # default: the worker's home
+   ```
+
+2. In c0mpute.com/chat: `/connect shell` lists your nodes (ready, online with
+   owner_exec off, offline); `/connect shell <node>` picks one (its label, a
+   unique label prefix, its short id or peer id); `/connect shell off` goes back
+   to the sandbox. The choice is kept in this browser.
+
+Then `$(ls -Srt)` runs there and the answer shows `⚡ $(ls -Srt) → your node <name> · 0.1s`.
+
+What runs, and what never does:
+
+- Only the `$(cmd)` **you type**. The model's own code (a ```mosh block, a tool
+  call) still runs in the sandbox: text it read (a web page, a document) must
+  not become a shell on your machine.
+- Only on a node **linked to your account with its identity key** (verified, the
+  same bar as fleet commands) and polling with `owner_exec = true`. c0mpute.com
+  pins each command to that one peer id; no other node, exec host or account can
+  receive it, and a node without the flag refuses it.
+- `sh -c` as the worker's user (not root unless the worker is), in `dir`, stdin
+  piped, output capped like any exec job, at most 60 s; the deadline kills the
+  whole process group. Every command is logged on the node
+  (`exec: owner command …` in the worker log). Never charged.
+- Anyone who can sign in to your c0mpute.com account can run commands on a node
+  you opted in. Turn it off with `owner_exec = false` (or remove `[shell]`) and a
+  restart.
+
+Code: `apps/web/src/lib/exec/service.ts` (`createOwner`, pinned `assign`),
+`lib/mosh/server.ts` (`execOnOwnNode`), `lib/chat/shell-connect.ts`,
+node `c0mpute-core/src/exec.rs` (`ShellConfig`, `run_owner`) and
+`c0mpute-cli/src/exec_agent.rs`.

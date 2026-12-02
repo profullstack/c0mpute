@@ -48,8 +48,25 @@ export const execService = () =>
       const b = (await balanceFor(sub)) as { admin?: unknown } | null;
       return b?.admin === true;
     },
+    // Owner commands (`/connect shell`): only a node whose identity key signed a
+    // link to this account (verified, the same bar as fleet commands), matched
+    // on its full peer id.
+    owns: (userId, peer) => accountOwnsNode(userId, peer),
     topUpUrl: `${siteUrl()}/checkout`,
   }));
+
+/** The account's verified nodes that have a full peer id: where owner commands may go. */
+export async function ownedShellNodes(userId: string): Promise<{ peer_id: string; node: string; label: string | null; online: boolean }[]> {
+  const { fleetFor } = await import("../accounts/server");
+  const { nodes } = await fleetFor(userId);
+  return nodes
+    .filter((n) => n.verified && typeof n.peer_id === "string" && n.peer_id.length > 8)
+    .map((n) => ({ peer_id: n.peer_id as string, node: n.node, label: n.label, online: n.online }));
+}
+
+async function accountOwnsNode(userId: string, peer: string): Promise<boolean> {
+  return (await ownedShellNodes(userId)).some((n) => n.peer_id === peer);
+}
 
 /** An ExecError (or anything) as the API's error envelope. */
 export function execErrorResponse(e: unknown) {

@@ -3173,8 +3173,9 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             if cfg.roles.contains(&Role::Rent) {
                 rent_agent::spawn(cfg.clone());
             }
-            // Exec host (opt-in `exec` role, DIP 0040).
-            if cfg.roles.contains(&Role::Exec) {
+            // Exec host (opt-in `exec` role, DIP 0040), and/or owner commands
+            // (`[shell] owner_exec`: the account's own $(cmd) from chat).
+            if cfg.roles.contains(&Role::Exec) || cfg.shell.owner_exec {
                 exec_agent::spawn(cfg.clone());
             }
             // dbml calls (on by default, DIP 0046).

@@ -38,6 +38,14 @@ export const EXEC_SCHEMA = [
 ];
 
 /**
+ * Columns added after the table shipped. Each runs once per process;
+ * "duplicate column" means it already ran.
+ * owner_node: an owner command (`/connect shell`), pinned to this peer: only
+ * that node, linked to the job's account, ever gets it, and it is never charged.
+ */
+export const EXEC_MIGRATIONS = [`ALTER TABLE exec_jobs ADD COLUMN owner_node TEXT`];
+
+/**
  * queued: waiting for a host. running: handed to a host. done: ran and was
  * charged (any exit code). failed: nothing ran, or the host vanished (never
  * charged). unpaid: it ran but the charge was refused, so its output is gone.
@@ -58,6 +66,8 @@ export type ExecJob = {
   max_usd: number;
   network: boolean;
   host_peer: string | null;
+  /** Owner command: the one peer that may run it (see EXEC_MIGRATIONS). */
+  owner_node: string | null;
   exit_code: number | null;
   stdout: string | null;
   stderr: string | null;
@@ -99,6 +109,7 @@ const toJob = (r: Row): ExecJob => ({
   max_usd: Number(r.max_usd),
   network: Number(r.network) === 1,
   host_peer: s(r.host_peer),
+  owner_node: s(r.owner_node),
   exit_code: n(r.exit_code),
   stdout: s(r.stdout),
   stderr: s(r.stderr),
@@ -117,7 +128,7 @@ const toJob = (r: Row): ExecJob => ({
 });
 
 const COLS = [
-  "user_id", "coinpay_sub", "status", "cmd", "image", "stdin", "env", "timeout_secs", "max_usd", "network", "host_peer",
+  "user_id", "coinpay_sub", "status", "cmd", "image", "stdin", "env", "timeout_secs", "max_usd", "network", "host_peer", "owner_node",
   "exit_code", "stdout", "stderr", "stdout_truncated", "stderr_truncated", "duration_ms", "timed_out", "oom_killed",
   "cost_usd", "balance_usd", "error", "created_at", "assigned_at", "finished_at", "updated_at",
 ] as const;
@@ -136,6 +147,11 @@ export function createExecStore(sql: Sql) {
   const ensure = () =>
     (ready ??= (async () => {
       for (const q of EXEC_SCHEMA) await sql.run(q);
+      for (const q of EXEC_MIGRATIONS) {
+        await sql.run(q).catch((e: unknown) => {
+          if (!/duplicate column/i.test(String((e as Error)?.message ?? e))) throw e;
+        });
+      }
     })().catch((e) => {
       ready = null;
       throw e;

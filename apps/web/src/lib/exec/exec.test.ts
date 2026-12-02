@@ -36,14 +36,14 @@ const OTHER = "12D3KooWK9tFibPXoRih5r66qatAQL59vj5SWD53PJTLAmaKBdpB";
 const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 
 function hostState(over: Partial<ExecHostState> = {}): ExecHostState {
-  return { ready: true, reason: null, network: false, free: 2, version: "0.3.132", images: ["alpine", "python", "node", "debian"], results: [], ...over };
+  return { ready: true, reason: null, network: false, free: 2, version: "0.3.132", images: ["alpine", "python", "node", "debian"], owner_exec: false, results: [], ...over };
 }
 
 function result(id: string, over: Partial<ExecResult> = {}): ExecResult {
   return { id, started: true, exit_code: 0, stdout: "hi\n", stderr: "", stdout_truncated: false, stderr_truncated: false, duration_ms: 412, timed_out: false, oom_killed: false, error: null, ...over };
 }
 
-function setup(opts: { balance?: number | null; funds?: number; admin?: boolean; billingDown?: boolean } = {}) {
+function setup(opts: { balance?: number | null; funds?: number; admin?: boolean; billingDown?: boolean; owns?: Record<string, string[]> } = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
   const charges: { subject: string; idem_key: string; kind: string; cost_usd: number }[] = [];
   const seenKeys = new Set<string>();
@@ -64,6 +64,7 @@ function setup(opts: { balance?: number | null; funds?: number; admin?: boolean;
     balance: async () => (opts.balance === undefined ? 10 : opts.balance),
     hosts: () => [HOST],
     isAdmin: async () => opts.admin === true,
+    owns: async (userId, peer) => (opts.owns?.[userId] ?? []).includes(peer),
     topUpUrl: "https://c0mpute.com/checkout",
     now: () => new Date(t),
     tickMs: 5,
@@ -354,4 +355,58 @@ describe("exec jobs", () => {
 
 test("parseHosts keeps peer ids only", () => {
   expect(parseHosts(` ${HOST}, nope ,${OTHER}`)).toEqual([HOST, OTHER]);
+});
+
+// ── owner commands (`/connect shell`): the person's own node ──────────────────
+
+describe("owner commands", () => {
+  // MINE is linked to u1 and is NOT an exec host (only HOST is).
+  const MINE = "12D3KooWS4GCJ6c46n3yN6vKTAmQ2Faqx1Yufvkhob6bJxgFtvuX";
+  const ownerState = (over: Partial<ExecHostState> = {}) => hostState({ ready: false, free: 0, images: [], owner_exec: true, ...over });
+
+  test("only a node linked to the account, and polling with owner_exec", async () => {
+    const { svc } = setup({ owns: { u1: [MINE] } });
+    // Not linked to this account (another person's exec host): refused.
+    expect(await err(svc.create(buyer, { cmd: "ls" }, { ownerNode: HOST }))).toEqual([403, "not_your_node"]);
+    // Linked but not polling yet: refused with how to opt in.
+    expect(await err(svc.create(buyer, { cmd: "ls" }, { ownerNode: MINE }))).toEqual([503, "node_offline"]);
+    // Polling without owner_exec (and not an exec host): the poll itself is refused.
+    expect(await err(svc.hostPoll(MINE, hostState({ owner_exec: false })))).toEqual([403, "not_a_host"]);
+    // Polling with owner_exec: owner commands are accepted.
+    await svc.hostPoll(MINE, ownerState());
+    expect(svc.ownerReady(MINE)).toBe(true);
+    const j = await svc.create(buyer, { cmd: "ls -Srt", timeout_secs: 600 }, { ownerNode: MINE });
+    expect(j.owner_node).toBe(MINE);
+    expect(j.max_usd).toBe(0);
+    expect(j.timeout_secs).toBe(60);
+  });
+
+  test("goes to its node only, runs there unsandboxed, and is never charged", async () => {
+    const { svc, charges } = setup({ owns: { u1: [MINE] } });
+    await svc.hostPoll(MINE, ownerState());
+    const j = await svc.create(buyer, { cmd: "ls -Srt" }, { ownerNode: MINE });
+    // A ready exec host with room never gets someone's owner command.
+    expect((await svc.hostPoll(HOST, hostState())).jobs).toEqual([]);
+    const got = await svc.hostPoll(MINE, ownerState());
+    expect(got.jobs.map((x) => [x.id, x.cmd, x.owner, x.network])).toEqual([[j.id, "ls -Srt", true, false]]);
+    await svc.hostPoll(MINE, ownerState({ results: [result(j.id, { stdout: "a.txt\nbig.bin\n" })] }));
+    const v = await svc.get(buyer, j.id);
+    expect([v.status, v.stdout, v.cost_usd, v.owner]).toEqual(["done", "a.txt\nbig.bin\n", 0, true]);
+    expect(charges).toEqual([]);
+  });
+
+  test("an owner-only node never gets sandbox jobs", async () => {
+    const { svc } = setup({ owns: { u1: [MINE] } });
+    await svc.hostPoll(HOST, hostState());
+    await svc.create(buyer, { cmd: "echo sandbox" });
+    // Even claiming ready with images, a non-exec-host peer only gets its own owner commands.
+    expect((await svc.hostPoll(MINE, ownerState({ ready: true, free: 4, images: ["alpine"] }))).jobs).toEqual([]);
+    expect((await svc.hostPoll(HOST, hostState())).jobs.length).toBe(1);
+  });
+
+  test("parseHostState reads owner_exec strictly", () => {
+    expect(parseHostState({ owner_exec: true })!.owner_exec).toBe(true);
+    expect(parseHostState({ owner_exec: "yes" })!.owner_exec).toBe(false);
+    expect(parseHostState({})!.owner_exec).toBe(false);
+  });
 });

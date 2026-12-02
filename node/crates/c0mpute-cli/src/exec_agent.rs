@@ -102,7 +102,7 @@ impl Shared {
 }
 
 /// The JSON state a poll reports (DIP 0040), at most [`MAX_RESULTS_PER_POLL`] results.
-pub fn poll_state(r: &Readiness, max_jobs: usize, sh: &Shared) -> Value {
+pub fn poll_state(r: &Readiness, max_jobs: usize, sh: &Shared, owner_exec: bool) -> Value {
     let free = if r.ready() {
         max_jobs.saturating_sub(sh.active.len())
     } else {
@@ -116,6 +116,8 @@ pub fn poll_state(r: &Readiness, max_jobs: usize, sh: &Shared) -> Value {
         "free": free,
         "version": env!("CARGO_PKG_VERSION"),
         "images": r.images,
+        // [shell] owner_exec: this node runs its own account's $(cmd) (owner jobs).
+        "owner_exec": owner_exec,
         "running": sh.active.iter().collect::<Vec<_>>(),
         "results": sh.results.iter().take(MAX_RESULTS_PER_POLL).collect::<Vec<_>>(),
     })
@@ -125,6 +127,9 @@ struct Agent {
     site: String,
     peer_id: String,
     max_jobs: usize,
+    /// `[shell] owner_exec`, and where owner commands run.
+    owner_exec: bool,
+    owner_dir: std::path::PathBuf,
     shared: Arc<Mutex<Shared>>,
     done: Arc<Notify>,
     slots: Arc<Semaphore>,
@@ -134,7 +139,7 @@ impl Agent {
     fn poll(&self, polls: &mut JoinSet<Result<Value>>, ready: &Readiness) {
         let st = {
             let sh = self.shared.lock().expect("exec state");
-            poll_state(ready, self.max_jobs, &sh).to_string()
+            poll_state(ready, self.max_jobs, &sh, self.owner_exec).to_string()
         };
         let (site, peer_id) = (self.site.clone(), self.peer_id.clone());
         polls.spawn(async move {
@@ -178,6 +183,27 @@ impl Agent {
                     continue;
                 }
             };
+            if job.owner {
+                if !self.owner_exec {
+                    warn!(id, "exec: refused an owner command ([shell] owner_exec is off)");
+                    sh.results.push(ExecResult::refused(&id, "owner commands are off on this node ([shell] owner_exec = false)"));
+                    refused = true;
+                    continue;
+                }
+                sh.active.insert(id.clone());
+                let (shared, done, slots, dir) = (self.shared.clone(), self.done.clone(), self.slots.clone(), self.owner_dir.clone());
+                tokio::spawn(async move {
+                    let _permit = slots.acquire_owned().await;
+                    let r = exec::run_owner(&job, &dir).await;
+                    debug!(id = r.id, exit = ?r.exit_code, ms = r.duration_ms, "exec: owner command done");
+                    if let Ok(mut sh) = shared.lock() {
+                        sh.active.remove(&r.id);
+                        sh.results.push(r);
+                    }
+                    done.notify_one();
+                });
+                continue;
+            }
             let why = if !ready.ready() {
                 Some(format!(
                     "this host is not ready: {}",
@@ -222,7 +248,7 @@ impl Agent {
     }
 }
 
-/// Start the host loop (worker start, `exec` role only).
+/// Start the host loop (worker start: the `exec` role, or `[shell] owner_exec`).
 pub fn spawn(cfg: c0mpute_core::Config) {
     tokio::spawn(async move {
         if let Err(e) = run(cfg).await {
@@ -231,9 +257,31 @@ pub fn spawn(cfg: c0mpute_core::Config) {
     });
 }
 
+/// An owner-only node (no `exec` role): never ready for sandbox jobs.
+fn owner_only() -> Readiness {
+    Readiness {
+        reason: Some("owner commands only (no exec role)".into()),
+        ..Default::default()
+    }
+}
+
 async fn run(cfg: c0mpute_core::Config) -> Result<()> {
-    exec::sweep_stale().await;
-    let mut ready = exec::prepare().await;
+    let host = cfg.roles.contains(&c0mpute_proto::Role::Exec);
+    let owner_exec = cfg.shell.owner_exec;
+    let owner_dir = cfg
+        .shell
+        .dir
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    if owner_exec {
+        info!(dir = %owner_dir.display(), "exec: [shell] owner_exec is on: this node runs its own account's $(cmd) from c0mpute.com chat");
+    }
+    if host {
+        exec::sweep_stale().await;
+    }
+    let mut ready = if host { exec::prepare().await } else { owner_only() };
     set_last(&ready);
     if ready.ready() {
         info!(images = ?ready.images, network = ready.network, "exec: running commands for c0mpute.com");
@@ -250,6 +298,8 @@ async fn run(cfg: c0mpute_core::Config) -> Result<()> {
         site: site(&cfg),
         peer_id,
         max_jobs,
+        owner_exec,
+        owner_dir,
         shared: Arc::new(Mutex::new(Shared::default())),
         done: Arc::new(Notify::new()),
         slots: Arc::new(Semaphore::new(max_jobs)),
@@ -274,7 +324,7 @@ async fn run(cfg: c0mpute_core::Config) -> Result<()> {
                         }
                     }
                 }
-                if checked.elapsed() > RECHECK {
+                if host && checked.elapsed() > RECHECK {
                     ready = exec::prepare().await;
                     set_last(&ready);
                     checked = Instant::now();
@@ -313,7 +363,7 @@ mod tests {
                 .push(ExecResult::refused(&format!("exec_aaaaa{i}"), "x"));
         }
         sh.active.insert("exec_running1".into());
-        let v = poll_state(&ready(), 2, &sh);
+        let v = poll_state(&ready(), 2, &sh, false);
         assert_eq!(v["v"], 1);
         assert_eq!(v["ready"], true);
         assert_eq!(v["free"], 1);
@@ -325,7 +375,7 @@ mod tests {
             reason: Some("docker is not reachable".into()),
             ..ready()
         };
-        assert_eq!(poll_state(&not_ready, 2, &sh)["free"], 0);
+        assert_eq!(poll_state(&not_ready, 2, &sh, false)["free"], 0);
     }
 
     #[test]

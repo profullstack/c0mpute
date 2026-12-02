@@ -10,6 +10,7 @@ import { audioExtension, describeNodeProgress, parseMusicCommand, sanitizeNodePr
 import { describeAlbumStage, sanitizeAlbum, trackFileBase, parseAlbumCommand, type AlbumCommand, type AlbumTrack } from "@/lib/chat/album";
 import { describePromoProgress, detectPromoRequest, parsePromoCommand, type PromoCommand, type PromoScene } from "@/lib/chat/promo";
 import { collectPushFiles, parseConnectCommand, parsePushCommand, type ConnectCommand, type PushCommand } from "@/lib/chat/push-shared";
+import { OWNER_EXEC_HOWTO, parseShellConnect, pickShellNode, shellNodesText, type ShellConnect, type ShellNode } from "@/lib/chat/shell-connect";
 import { topUpPrompt } from "@/lib/chat/topup-prompt";
 import { describeVideoProgress, parseVideoCommand, videoPollOutcome, videoRequestBody, type VideoCommand } from "@/lib/chat/videos";
 import { adultModeActive, slashCommand, slashReplyText, SUGGESTIONS } from "@/lib/chat/commands";
@@ -20,6 +21,17 @@ import { adopt, serverIsNewer, slimForSync, syncPlan, type ServerSummary } from 
 import { PluginsPanel, pluginsApi, signInPopup, ToolCard, type ToolView } from "./plugins-panel";
 
 const PUSH_NODE = "c0_push_node";
+/** `/connect shell`: {peer_id, name} of the node the person's own $(cmd) runs on. */
+const SHELL_NODE = "c0_shell_node";
+
+function shellNodeChoice(): { peer_id: string; name: string } | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(SHELL_NODE) ?? "null");
+    return v && typeof v.peer_id === "string" && typeof v.name === "string" ? v : null;
+  } catch {
+    return null;
+  }
+}
 const SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 /** A terminal spinner: one braille frame every 80 ms. */
@@ -1315,6 +1327,36 @@ export function ChatApp({ error }: { error: string | null }) {
     }
   }
 
+  async function runShellConnect(convo: Convo, text: string, cmd: ShellConnect) {
+    const index = addTurn(convo, text, { role: "assistant", content: "// looking up your nodes…" });
+    const say = (content: string) => patchMsg(convo.id, index, (m) => ({ ...m, content }));
+    if (!me) return say("// sign in with CoinPay first (top right): your nodes belong to your account.");
+    if (cmd.off) {
+      try {
+        localStorage.removeItem(SHELL_NODE);
+      } catch {}
+      return say("// $(cmd) runs in a fresh sandbox container on the c0mpute network again (not on your machine).");
+    }
+    const res = await fetch("/api/v1/exec/shell-nodes", { cache: "no-store" }).catch(() => null);
+    const j = res ? await res.json().catch(() => ({})) : {};
+    if (!res?.ok) return say(`// could not list your nodes: ${j.error?.message ?? "network error"}`);
+    const nodes: ShellNode[] = j.data ?? [];
+    let chosen = shellNodeChoice();
+    if (cmd.node) {
+      const n = pickShellNode(nodes, cmd.node);
+      if (!n) return say(`// no node "${cmd.node}" on your account (verified nodes only).\n\n${shellNodesText(nodes, chosen?.peer_id ?? null)}`);
+      chosen = { peer_id: n.peer_id, name: n.label ?? n.node };
+      try {
+        localStorage.setItem(SHELL_NODE, JSON.stringify(chosen));
+      } catch {}
+      const head = `// $(cmd) you type now runs on ${chosen.name} (your node), not in the network sandbox. The model's own code still runs in the sandbox. /connect shell off undoes it.`;
+      return say(n.ready ? head : `${head}\n\n// ${chosen.name} is not taking commands yet.\n${OWNER_EXEC_HOWTO}`);
+    }
+    say(
+      `your nodes (* = runs your $(cmd)${chosen ? "" : "; none chosen: $(cmd) runs in the network sandbox"}):\n${shellNodesText(nodes, chosen?.peer_id ?? null)}\n\n/connect shell <node> picks one, /connect shell off goes back to the sandbox.\n\n${OWNER_EXEC_HOWTO}`,
+    );
+  }
+
   async function runConnect(convo: Convo, text: string, cmd: ConnectCommand) {
     const index = addTurn(convo, text, { role: "assistant", content: "// looking up your hosting nodes…" });
     const say = (content: string) => patchMsg(convo.id, index, (m) => ({ ...m, content }));
@@ -1484,6 +1526,11 @@ export function ChatApp({ error }: { error: string | null }) {
       await runPush(convo, text, pushCmd);
       return;
     }
+    const shellCmd = parseShellConnect(text);
+    if (shellCmd) {
+      await runShellConnect(convo, text, shellCmd);
+      return;
+    }
     const connectCmd = parseConnectCommand(text);
     if (connectCmd) {
       await runConnect(convo, text, connectCmd);
@@ -1570,6 +1617,8 @@ export function ChatApp({ error }: { error: string | null }) {
           // The server finishes the turn even if this tab closes or the
           // connection drops; the run id lets us (or a reload) reattach.
           resumable: true,
+          // /connect shell: the person's own $(cmd) runs on this node of theirs.
+          ...(shellNodeChoice() ? { shell_node: shellNodeChoice()!.peer_id } : {}),
           ...(approvals.length ? { approvals } : {}),
         }),
         signal: ctrl.signal,

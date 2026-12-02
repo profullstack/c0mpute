@@ -96,6 +96,10 @@ pub struct Config {
     /// per job, c0mpute.com sells it per execution, run here in a sandbox.
     #[serde(default)]
     pub exec: crate::exec::ExecConfig,
+    /// Owner commands (`/connect shell` in chat): this node runs its own
+    /// account's typed `$(cmd)` when `[shell] owner_exec = true`. Off by default.
+    #[serde(default)]
+    pub shell: crate::exec::ShellConfig,
     /// dbml on the network (`dbml` role, on by default; DIP 0046): schema
     /// validate/review/convert calls c0mpute.com sells per call.
     #[serde(default)]

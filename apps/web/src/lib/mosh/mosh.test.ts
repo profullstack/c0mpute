@@ -552,3 +552,36 @@ describe("bare run calls", () => {
     expect(r.text).toContain("It is x86_64.");
   });
 });
+
+// ── /connect shell: the person's own $(cmd) on their own node ──────────────────
+
+describe("ownerExec (/connect shell)", () => {
+  test("runs only the $(cmd) the person types, never the model's code", async () => {
+    const net = fakeNet();
+    const mine: string[] = [];
+    const deps: MoshDeps = {
+      ...net.deps,
+      ownerExec: async (cmd) => {
+        mine.push(cmd);
+        return outcome("tiny.txt\nbig.bin\n", { owner: "apps.buffalo", cost_usd: 0, host: "12D3KooWffig7P4J" });
+      },
+    };
+    let step = 0;
+    const r = await moshChatText({
+      messages: [{ role: "user", content: "what's here: $(ls -Srt)" }],
+      deps,
+      modelRuns: true,
+      // The model answers with code of its own (say a web page told it to): that must stay in the sandbox.
+      complete: async () => ({ text: step++ === 0 ? "checking\n```mosh\nsay($(cat ~/.ssh/id_ed25519))\n```" : "done", model: "m" }),
+    });
+    expect(mine).toEqual(["ls -Srt"]);
+    expect(net.runs.map((x) => x.cmd)).toEqual(["cat ~/.ssh/id_ed25519"]);
+    expect(r.text).toContain("done");
+  });
+
+  test("narrates where it ran, without a price or the sandbox note", () => {
+    const o = outcome("", { owner: "apps.buffalo", cost_usd: 0 });
+    expect(narrate("ls -Srt", o, null)).toBe("⚡ $(ls -Srt) → your node apps.buffalo · 0.9s");
+    expect(narrate("ls -Srt", outcome(""), null)).toContain("→ c0mpute network @AmaKBdpB");
+  });
+});

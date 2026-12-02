@@ -103,6 +103,23 @@ impl Default for ExecConfig {
     }
 }
 
+/// `[shell]`: owner commands (`/connect shell` in the c0mpute.com chat). Off
+/// unless set: with `owner_exec = true` this node runs the `$(cmd)` its OWN
+/// account types in chat, with `sh -c` as the worker's user (not in a sandbox),
+/// in `dir`, at most [`OWNER_MAX_TIMEOUT_SECS`]. c0mpute.com hands such a job
+/// only to the one node it was pinned to, and only when that node is linked
+/// (verified) to the account that typed it. Each command is logged here.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ShellConfig {
+    pub owner_exec: bool,
+    /// Working directory (default: the worker's home).
+    pub dir: Option<String>,
+}
+
+/// An owner command runs at most this long.
+pub const OWNER_MAX_TIMEOUT_SECS: u64 = 60;
+
 fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_SECS
 }
@@ -128,6 +145,9 @@ pub struct Job {
     pub memory_mb: Option<u64>,
     #[serde(default)]
     pub network: bool,
+    /// An owner command (`[shell] owner_exec`): run here with `sh -c`, not in a container.
+    #[serde(default)]
+    pub owner: bool,
 }
 
 /// One result as the host reports it (`results[]` in the poll state).
@@ -372,6 +392,99 @@ async fn inspect(name: &str) -> Option<(i64, bool, bool, String)> {
 
 /// Run one job. `network_ok`: this host's egress guard is in, so a job may
 /// have the guarded apps bridge. Always removes its container.
+/// Run an owner command on this machine: `sh -c` as the worker's user in
+/// `dir`, stdin piped, stdout/stderr capped, its own process group killed at
+/// the deadline (a child holding the pipes cannot keep it alive). Logged.
+pub async fn run_owner(job: &Job, dir: &std::path::Path) -> ExecResult {
+    if job.cmd.trim().is_empty() || job.cmd.len() > MAX_CMD_BYTES || job.cmd.contains('\0') {
+        return ExecResult::refused(&job.id, "bad command");
+    }
+    if !valid_id(&job.id) {
+        return ExecResult::refused(&job.id, "bad exec id");
+    }
+    let timeout = Duration::from_secs(job.timeout_secs.clamp(MIN_TIMEOUT_SECS, OWNER_MAX_TIMEOUT_SECS));
+    tracing::info!(id = %job.id, dir = %dir.display(), cmd = %job.cmd.chars().take(500).collect::<String>(), "exec: owner command (account's own $(cmd), [shell] owner_exec)");
+    let t0 = Instant::now();
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(&job.cmd)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return ExecResult::refused(&job.id, format!("could not start sh: {e}")),
+    };
+    let pid = child.id();
+    let stdin = child.stdin.take();
+    let input = job.stdin.clone().into_bytes();
+    tokio::spawn(async move {
+        if let Some(mut w) = stdin {
+            let _ = w.write_all(&input).await;
+            let _ = w.shutdown().await;
+        }
+    });
+    let out = child.stdout.take().map(|o| tokio::spawn(read_capped(o, STDOUT_CAP)));
+    let err = child.stderr.take().map(|e| tokio::spawn(read_capped(e, STDERR_CAP)));
+    let (code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(st)) => (st.code().map(i64::from), false),
+        Ok(Err(_)) => (None, false),
+        Err(_) => {
+            kill_group(pid);
+            let _ = child.kill().await;
+            (Some(TIMEOUT_EXIT), true)
+        }
+    };
+    // The leader exited but a background child may still hold the pipes: end the group.
+    kill_group(pid);
+    async fn collect(h: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>) -> (String, bool) {
+        let Some(h) = h else {
+            return (String::new(), false);
+        };
+        match tokio::time::timeout(Duration::from_secs(5), h).await {
+            Ok(Ok((b, t))) => (String::from_utf8_lossy(&b).into_owned(), t),
+            _ => (String::new(), false),
+        }
+    }
+    let (stdout, stdout_truncated) = collect(out).await;
+    let (stderr, stderr_truncated) = collect(err).await;
+    ExecResult {
+        id: job.id.clone(),
+        started: true,
+        exit_code: code,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        timed_out,
+        oom_killed: false,
+        error: timed_out.then(|| format!("timed out after {}s", timeout.as_secs())),
+    }
+}
+
+#[cfg(unix)]
+fn kill_group(pid: Option<u32>) {
+    let Some(pgid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()) else {
+        return;
+    };
+    // pgid 0 or 1 would mean our own group or init's: never.
+    if pgid <= 1 {
+        return;
+    }
+    // SAFETY: killpg only sends a signal; the group was created for this child.
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pid: Option<u32>) {}
+
 pub async fn run(job: &Job, network_ok: bool) -> ExecResult {
     if let Err(e) = validate(job) {
         return ExecResult::refused(&job.id, e);
@@ -591,6 +704,63 @@ pub fn price_usd(duration_ms: u64) -> f64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn owner_defaults_to_false_in_a_job_from_c0mpute_com() {
+        let j: Job = serde_json::from_value(serde_json::json!({"id": "exec_abc123", "cmd": "ls", "image": IMAGES[0].1})).unwrap();
+        assert!(!j.owner, "an older c0mpute.com never makes an owner job");
+        let o: Job = serde_json::from_value(serde_json::json!({"id": "exec_abc123", "cmd": "ls", "image": IMAGES[0].1, "owner": true})).unwrap();
+        assert!(o.owner);
+    }
+
+    fn owner_job(cmd: &str, timeout_secs: u64) -> Job {
+        Job {
+            id: "exec_owner1".into(),
+            cmd: cmd.into(),
+            image: IMAGES[0].1.into(),
+            stdin: "from stdin".into(),
+            env: BTreeMap::new(),
+            timeout_secs,
+            cpus: None,
+            memory_mb: None,
+            network: false,
+            owner: true,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_owner_runs_here_in_its_dir() {
+        let dir = std::env::temp_dir().join(format!("c0-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tiny.txt"), "a").unwrap();
+        std::fs::write(dir.join("big.bin"), vec![b'a'; 5000]).unwrap();
+        let r = run_owner(&owner_job("ls -Srt; cat; exit 3", 30), &dir).await;
+        assert!(r.started);
+        assert_eq!(r.exit_code, Some(3));
+        assert_eq!(r.stdout, "tiny.txt\nbig.bin\nfrom stdin");
+        assert!(!r.timed_out);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_owner_kills_the_whole_group_at_the_deadline() {
+        // A background child holds stdout open: the deadline must still end the command.
+        let t0 = Instant::now();
+        let r = run_owner(&owner_job("sleep 30 & sleep 30", 1), &std::env::temp_dir()).await;
+        assert!(r.timed_out);
+        assert_eq!(r.exit_code, Some(TIMEOUT_EXIT));
+        assert!(t0.elapsed() < Duration::from_secs(10), "took {:?}", t0.elapsed());
+    }
+
+    #[tokio::test]
+    async fn run_owner_caps_its_deadline() {
+        let j = owner_job("true", 600);
+        let r = run_owner(&j, &std::env::temp_dir()).await;
+        assert_eq!(r.exit_code, Some(0));
+        assert!(OWNER_MAX_TIMEOUT_SECS < j.timeout_secs);
+    }
+
     fn job() -> Job {
         Job {
             id: "exec_abc123".into(),
@@ -602,6 +772,7 @@ mod tests {
             cpus: Some(1.0),
             memory_mb: Some(512),
             network: false,
+            owner: false,
         }
     }
 

@@ -6,12 +6,22 @@ import { randomBytes } from "node:crypto";
 import { aiTextDeps } from "../ai/server";
 import { aiText } from "../ai/text";
 import { ExecError } from "../exec/service";
-import { execService } from "../exec/server";
+import { execService, ownedShellNodes } from "../exec/server";
 import type { MoshDeps } from "./chat";
 import { DEFAULT_EXEC_MAX_USD, type ExecOutcome } from "./sandbox";
 import { storePluginExec } from "../store/server";
 
-export type MoshUser = { id: string; coinpay_sub: string | null };
+export type MoshUser = {
+  id: string;
+  coinpay_sub: string | null;
+  /** `/connect shell <node>`: the full peer id of the node their own `$(cmd)` runs on. */
+  shell_node?: string | null;
+};
+
+/** A chat request's `shell_node`: a full base58 peer id, else nothing. */
+export function shellNodeOf(raw: unknown): string | null {
+  return typeof raw === "string" && /^[1-9A-HJ-NP-Za-km-z]{40,60}$/.test(raw) ? raw : null;
+}
 
 const OPEN = new Set(["queued", "running"]);
 
@@ -57,6 +67,44 @@ export async function execOnNetwork(user: MoshUser, cmd: string, opts: { image?:
   }
 }
 
+/**
+ * One of the person's own commands on their own node (`/connect shell`): queued
+ * pinned to that node, which runs it with `sh -c` (never charged). The service
+ * refuses a node that is not linked (verified) to this account.
+ */
+export async function execOnOwnNode(user: MoshUser, node: string, cmd: string): Promise<ExecOutcome> {
+  const svc = execService();
+  const mine = (await ownedShellNodes(user.id).catch(() => [])).find((n) => n.peer_id === node);
+  const name = mine?.label ?? (mine ? mine.node : node.slice(-8));
+  let job;
+  try {
+    job = await svc.create(user, { cmd, timeout_secs: 30 }, { ownerNode: node });
+  } catch (e) {
+    if (e instanceof ExecError) throw new Error(e.message);
+    throw e;
+  }
+  const until = Date.now() + (job.timeout_secs + 60) * 1000;
+  for (;;) {
+    const v = await svc.wait(user, job.id, 25_000);
+    if (!OPEN.has(v.status)) {
+      if (v.status !== "done") throw new Error(v.error ?? `the command ended ${v.status} on ${name}`);
+      return {
+        ok: v.exit_code === 0,
+        code: v.exit_code,
+        stdout: v.stdout ?? "",
+        stderr: v.stderr ?? "",
+        cost_usd: 0,
+        duration_ms: v.duration_ms,
+        host: v.host,
+        image: "host",
+        timed_out: v.timed_out,
+        owner: name,
+      };
+    }
+    if (Date.now() > until) throw new Error(`${name} never answered (is its worker running with [shell] owner_exec = true?)`);
+  }
+}
+
 /** One ai() answer for a script, billed like POST /api/v1/ai/text. */
 export async function aiForScript(user: MoshUser, prompt: string): Promise<string> {
   const r = await aiText(aiTextDeps(), user, {
@@ -76,6 +124,8 @@ export function moshDepsFor(user: MoshUser): MoshDeps {
     // `c0plugin …` reaches the person's installed store plugins (lib/store/runner.ts).
     exec: storePluginExec(user, (cmd, opts) => execOnNetwork(user, cmd, opts)),
     ai: (prompt) => aiForScript(user, prompt),
+    // Only the person's own typed $(cmd) (see MoshDeps.ownerExec).
+    ...(user.shell_node ? { ownerExec: (cmd: string) => execOnOwnNode(user, user.shell_node!, cmd) } : {}),
   };
 }
 

@@ -180,6 +180,8 @@ export function view(j: ExecJob) {
     network: j.network,
     balance_usd: j.balance_usd,
     host: j.host_peer,
+    /** Ran on the account's own node (`/connect shell`), not in a network sandbox. */
+    owner: j.owner_node !== null,
     created_at: j.created_at,
     finished_at: j.finished_at,
     error: j.error,
@@ -209,6 +211,8 @@ export type ExecHostState = {
   free: number;
   version: string | null;
   images: string[];
+  /** The node runs its own account's commands (`[shell] owner_exec = true`). */
+  owner_exec: boolean;
   results: ExecResult[];
 };
 
@@ -225,6 +229,7 @@ export function parseHostState(raw: unknown): ExecHostState | null {
     free: Math.max(0, Math.min(64, Math.floor(Number(o.free) || 0))),
     version: typeof o.version === "string" ? o.version.slice(0, 40) : null,
     images: Array.isArray(o.images) ? o.images.filter((k): k is string => typeof k === "string" && Object.hasOwn(IMAGES, k)) : [],
+    owner_exec: o.owner_exec === true,
     results: results
       .slice(0, 64)
       .filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && typeof (x as Record<string, unknown>).id === "string")
@@ -255,6 +260,8 @@ export type HostJob = {
   cpus: number;
   memory_mb: number;
   network: boolean;
+  /** Run on this node itself (`sh -c` as the worker), not in a sandbox container. */
+  owner?: boolean;
 };
 
 export type Buyer = { id: string; coinpay_sub: string | null };
@@ -270,13 +277,20 @@ export type ExecDeps = {
   hosts: () => string[];
   /** Profullstack's own accounts (by CoinPay sub): never charged. */
   isAdmin?: (subject: string) => Promise<boolean>;
+  /** Is `peer` a node linked to account `userId`? Owner commands need it. */
+  owns?: (userId: string, peer: string) => Promise<boolean>;
   topUpUrl: string;
   now?: () => Date;
   /** How long a poll or a waiting caller sleeps between store checks when nothing wakes it. */
   tickMs?: number;
 };
 
-type Seen = { at: number; ready: boolean; network: boolean; free: number; images: string[]; version: string | null };
+type Seen = { at: number; ready: boolean; network: boolean; free: number; images: string[]; version: string | null; ownerExec: boolean };
+
+/** Owner commands handed to one node per poll. */
+const OWNER_PER_POLL = 4;
+/** An owner command runs at most this long on the person's node. */
+export const OWNER_MAX_TIMEOUT_SECS = 60;
 
 export function createExecService(d: ExecDeps) {
   const now = () => d.now?.() ?? new Date();
@@ -310,6 +324,59 @@ export function createExecService(d: ExecDeps) {
     return [...seen.entries()].filter(([peer, s]) => allowed.has(peer) && s.ready && t - s.at < HOST_FRESH_MS).map(([, s]) => s);
   }
 
+  /**
+   * An owner command (`/connect shell <node>`): runs with `sh -c` on the
+   * person's own node, never charged. Only a node linked to this account and
+   * polling with `[shell] owner_exec = true` gets it.
+   */
+  async function createOwner(user: Buyer, body: unknown, node: string): Promise<ExecJob> {
+    const p = parseExecRequest(body);
+    if (!p.ok) throw new ExecError(400, "bad_request", p.error);
+    const req = p.value;
+    if (!d.owns || !(await d.owns(user.id, node).catch(() => false))) {
+      throw new ExecError(403, "not_your_node", "that node is not linked to your account; /connect shell lists yours");
+    }
+    const t = now().getTime();
+    const s = seen.get(node);
+    if (!s || !s.ownerExec || t - s.at >= HOST_FRESH_MS) {
+      throw new ExecError(503, "node_offline", "your node is not taking commands: it is offline, or owner exec is off (set [shell] owner_exec = true in its config.toml and restart its worker)");
+    }
+    if ((await d.store.openForUser(user.id)) >= MAX_OPEN_PER_USER) throw new ExecError(429, "too_many", `at most ${MAX_OPEN_PER_USER} commands at once`);
+    const ts = iso(t);
+    const j = await d.store.insert({
+      id: `exec_${randomBytes(12).toString("base64url")}`,
+      user_id: user.id,
+      coinpay_sub: user.coinpay_sub ?? "",
+      status: "queued",
+      cmd: req.cmd,
+      image: req.image,
+      stdin: req.stdin,
+      env: req.env,
+      timeout_secs: Math.min(req.timeout_secs, OWNER_MAX_TIMEOUT_SECS),
+      max_usd: 0,
+      network: false,
+      host_peer: null,
+      owner_node: node,
+      exit_code: null,
+      stdout: null,
+      stderr: null,
+      stdout_truncated: false,
+      stderr_truncated: false,
+      duration_ms: null,
+      timed_out: false,
+      oom_killed: false,
+      cost_usd: 0,
+      balance_usd: null,
+      error: null,
+      created_at: ts,
+      assigned_at: null,
+      finished_at: null,
+      updated_at: ts,
+    });
+    wakeAll();
+    return j;
+  }
+
   async function owned(user: Buyer, id: string): Promise<ExecJob> {
     const j = EXEC_ID.test(id) ? await d.store.get(id) : null;
     if (!j || j.user_id !== user.id) throw new ExecError(404, "not_found", `no exec job ${id} on this account`);
@@ -339,11 +406,11 @@ export function createExecService(d: ExecDeps) {
       await d.store.update(j.id, { status: "failed", finished_at: iso(t), duration_ms: r.duration_ms, error: `nothing ran: ${r.error ?? "the host could not start it"} (nothing charged)` }, ["running"]);
       return;
     }
-    const cost = costFor(r.duration_ms, j.max_usd);
+    const cost = j.owner_node ? 0 : costFor(r.duration_ms, j.max_usd);
     let charged = true;
     let reason: string | null = null;
     let balance: number | null = null;
-    const house = isHouseSub(j.coinpay_sub);
+    const house = isHouseSub(j.coinpay_sub) || j.owner_node !== null;
     if (!house && !(await admin(j.coinpay_sub))) {
       const res = await d.charge(j.coinpay_sub, {
         idem_key: `exec:${j.id}`,
@@ -383,17 +450,27 @@ export function createExecService(d: ExecDeps) {
     }
   }
 
-  async function assign(peer: string, s: Seen, t: number): Promise<HostJob[]> {
+  async function assign(peer: string, s: Seen, t: number, host: boolean): Promise<HostJob[]> {
     const out: HostJob[] = [];
-    let free = s.ready ? s.free : 0;
-    if (free <= 0) return out;
+    let free = host && s.ready ? s.free : 0;
+    let ownerFree = s.ownerExec ? OWNER_PER_POLL : 0;
+    if (free <= 0 && ownerFree <= 0) return out;
     for (const j of await d.store.withStatus(["queued"], 100)) {
-      if (free <= 0) break;
-      if (!s.images.includes(j.image) || (j.network && !s.network)) continue;
+      if (j.owner_node !== null) {
+        // Only the one node it was pinned to (linked to the account when it was queued).
+        if (j.owner_node !== peer || ownerFree <= 0) continue;
+      } else if (free <= 0 || !s.images.includes(j.image) || (j.network && !s.network)) {
+        continue;
+      }
       const got = await d.store.update(j.id, { status: "running", host_peer: peer, assigned_at: iso(t) }, ["queued"]);
       if (got?.status !== "running" || got.host_peer !== peer) continue;
-      free--;
-      out.push({ id: j.id, cmd: j.cmd, image: IMAGES[j.image]!, stdin: j.stdin, env: j.env, timeout_secs: j.timeout_secs, cpus: CPUS, memory_mb: MEMORY_MB, network: j.network });
+      if (j.owner_node !== null) {
+        ownerFree--;
+        out.push({ id: j.id, cmd: j.cmd, image: IMAGES[j.image] ?? IMAGES[DEFAULT_IMAGE]!, stdin: j.stdin, env: j.env, timeout_secs: j.timeout_secs, cpus: CPUS, memory_mb: MEMORY_MB, network: false, owner: true });
+      } else {
+        free--;
+        out.push({ id: j.id, cmd: j.cmd, image: IMAGES[j.image]!, stdin: j.stdin, env: j.env, timeout_secs: j.timeout_secs, cpus: CPUS, memory_mb: MEMORY_MB, network: j.network });
+      }
     }
     return out;
   }
@@ -403,7 +480,8 @@ export function createExecService(d: ExecDeps) {
      * Queue a command. `opts.house` (a product ref like "builder:bld_x") makes
      * it a house job: no balance check and no charge (the product bills it).
      */
-    async create(user: Buyer, body: unknown, opts: { house?: string } = {}): Promise<ExecJob> {
+    async create(user: Buyer, body: unknown, opts: { house?: string; ownerNode?: string } = {}): Promise<ExecJob> {
+      if (opts.ownerNode) return createOwner(user, body, opts.ownerNode);
       const house = typeof opts.house === "string" && /^[a-z]+:[A-Za-z0-9_-]{1,64}$/.test(opts.house) ? `${HOUSE_SUB_PREFIX}${opts.house}` : null;
       if (!house && (!user.coinpay_sub || isHouseSub(user.coinpay_sub))) throw new ExecError(402, "no_account", "exec is paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
       const sub = house ?? user.coinpay_sub!;
@@ -435,6 +513,7 @@ export function createExecService(d: ExecDeps) {
         max_usd: req.max_usd,
         network: req.network,
         host_peer: null,
+        owner_node: null,
         exit_code: null,
         stdout: null,
         stderr: null,
@@ -482,9 +561,10 @@ export function createExecService(d: ExecDeps) {
      * to `holdMs` for new work.
      */
     async hostPoll(peer: string, state: ExecHostState, opts: { holdMs?: number } = {}): Promise<{ jobs: HostJob[]; ack: string[] }> {
-      if (!d.hosts().includes(peer)) throw new ExecError(403, "not_a_host", "this node is not an exec host (C0MPUTE_EXEC_HOSTS)");
+      const host = d.hosts().includes(peer);
+      if (!host && !state.owner_exec) throw new ExecError(403, "not_a_host", "this node is not an exec host (C0MPUTE_EXEC_HOSTS)");
       let t = now().getTime();
-      const s: Seen = { at: t, ready: state.ready, network: state.network, free: state.free, images: state.images, version: state.version };
+      const s: Seen = { at: t, ready: state.ready, network: state.network, free: state.free, images: state.images, version: state.version, ownerExec: state.owner_exec };
       seen.set(peer, s);
       const ack: string[] = [];
       for (const r of state.results) {
@@ -498,15 +578,21 @@ export function createExecService(d: ExecDeps) {
       }
       if (ack.length) wakeAll();
       await expire(t);
-      let jobs = await assign(peer, s, t);
+      let jobs = await assign(peer, s, t, host);
       const until = Date.now() + (opts.holdMs ?? 0);
-      while (!jobs.length && !ack.length && s.ready && s.free > 0 && Date.now() < until) {
+      while (!jobs.length && !ack.length && ((host && s.ready && s.free > 0) || s.ownerExec) && Date.now() < until) {
         await sleep(Math.min(tick, until - Date.now()));
         t = now().getTime();
         seen.set(peer, { ...s, at: t });
-        jobs = await assign(peer, s, t);
+        jobs = await assign(peer, s, t, host);
       }
       return { jobs, ack };
+    },
+
+    /** Is `peer` polling now with `[shell] owner_exec = true` (ready for owner commands)? */
+    ownerReady(peer: string): boolean {
+      const s = seen.get(peer);
+      return !!s && s.ownerExec && now().getTime() - s.at < HOST_FRESH_MS;
     },
 
     /** For status pages and tests. */
