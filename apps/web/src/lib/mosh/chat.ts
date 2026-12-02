@@ -75,12 +75,12 @@ export function moshBlocks(text: string): string[] {
 }
 
 /** A whole message that is a moshscript (`#!/usr/bin/env moshscript`). */
-export const isShebangScript = (text: string) => /^\s*#!\s*\S*\b(?:moshscript|moshcode\s+run)\b/.test(String(text ?? ""));
+export const isShebangScript = (text: string) => /^\s*#![^\n]*\b(?:moshscript|moshcode\s+run)\b/.test(String(text ?? ""));
 
-/** Index of the `)` closing a `$(` that starts at `i` (its `(` is i+1), quote-aware; -1 when none. */
-function closeParen(s: string, i: number): number {
-  let depth = 0;
-  for (let j = i + 1; j < s.length; j++) {
+/** Index of the `)` closing the `(` at `open`, quote-aware; -1 when none (or a blank line comes first). */
+function closeParen(s: string, open: number): number {
+  let depth = 1;
+  for (let j = open + 1; j < s.length; j++) {
     const c = s[j];
     if (c === "\\") {
       j++;
