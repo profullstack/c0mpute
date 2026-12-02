@@ -24,7 +24,7 @@
 [module]
 id          = "podcasting"
 name        = "Podcasting — p2p podcast publishing"
-version     = "0.3.154"
+version     = "0.3.155"
 kind        = "service"
 category    = "media"
 status      = "available"
