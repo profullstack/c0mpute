@@ -309,10 +309,10 @@ async function httpRequest(a: Args, ctx: ExecCtx): Promise<unknown> {
 }
 
 // ── instant tools over our own public services ──────────────────────────
-async function getJson(ctx: ExecCtx, url: string, init: RequestInit = {}): Promise<Record<string, unknown>> {
+async function getJson(ctx: ExecCtx, url: string, init: RequestInit = {}, limits: { timeoutMs?: number; maxBytes?: number } = {}): Promise<Record<string, unknown>> {
   let r;
   try {
-    r = await safeFetch(url, { ...init, headers: { accept: "application/json", ...(init.headers as Record<string, string>) } }, { ...ctx.net, trusted: true, signal: ctx.signal, timeoutMs: 25_000, maxBytes: 1024 * 1024 });
+    r = await safeFetch(url, { ...init, headers: { accept: "application/json", ...(init.headers as Record<string, string>) } }, { ...ctx.net, trusted: true, signal: ctx.signal, timeoutMs: limits.timeoutMs ?? 25_000, maxBytes: limits.maxBytes ?? 1024 * 1024 });
   } catch (e) {
     if (e instanceof ToolNetError) throw new ToolError(e.message, e.status, "network");
     throw e;
@@ -374,6 +374,37 @@ const instant: Record<string, Exec> = {
     const q = new URLSearchParams({ url: publicUrl(a.url), maxChars: String(n(a.max_chars, 12_000, 500, 100_000)) });
     const r = await getJson(ctx, `https://readm3.com/api/v1/read?${q}`);
     return pick(r, ["finalUrl", "title", "chars", "truncated", "text"]);
+  },
+  async "crawl.screenshot"(a, ctx) {
+    // The speech gateway (`c0mpute speech serve`) auctions crawl.screenshot
+    // to a worker with a headless Chromium; C0MPUTE_SCREENSHOT_URL may point
+    // at another gateway, else the captcha one is used.
+    const base = (ctx.env("C0MPUTE_SCREENSHOT_URL") || ctx.env("C0MPUTE_CAPTCHA_URL")).replace(/\/$/, "");
+    if (!base) throw new ToolError("screenshots are not configured on this server", 503, "unavailable");
+    const token = ctx.env("C0MPUTE_SCREENSHOT_TOKEN") || ctx.env("C0MPUTE_CAPTCHA_TOKEN");
+    const body: Record<string, unknown> = { url: publicUrl(a.url) };
+    if (a.width !== undefined) body.width = n(a.width, 1440, 320, 3840);
+    if (a.height !== undefined) body.height = n(a.height, 900, 240, 4320);
+    if (a.full_page === true) body.full_page = true;
+    const format = opt(a.format, 10)?.toLowerCase();
+    if (format) {
+      if (!["png", "jpeg", "jpg", "webp"].includes(format)) throw new ToolError("format must be png, jpeg or webp");
+      body.format = format === "jpg" ? "jpeg" : format;
+    }
+    if (a.quality !== undefined && body.format && body.format !== "png") body.quality = n(a.quality, 80, 1, 100);
+    if (a.wait_ms !== undefined) body.wait_ms = n(a.wait_ms, 500, 0, 10_000);
+    const ua = opt(a.user_agent, 300);
+    if (ua) body.user_agent = ua;
+    const r = await getJson(
+      ctx,
+      `${base}/v1/screenshot`,
+      { method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) },
+      { timeoutMs: 100_000, maxBytes: 12 * 1024 * 1024 },
+    );
+    if (r.ok !== true) throw new ToolError(typeof r.error === "string" ? r.error : "the worker could not take the screenshot", 422, "upstream");
+    const facts = pick(r, ["url", "final_url", "status", "title", "format", "mime", "width", "height", "full_page", "size", "sha256", "load_event", "timing", "bytes_transferred", "duration_ms", "job_id", "worker_peer_id"]);
+    // The image last, so a model reading a cut result still sees the facts.
+    return a.include_image === false ? facts : { ...facts, image_base64: r.image_base64 };
   },
   async "captcha.solve"(a, ctx) {
     const base = ctx.env("C0MPUTE_CAPTCHA_URL").replace(/\/$/, "");

@@ -335,7 +335,8 @@ enum Cmd {
         cmd: JobsCmd,
     },
     /// Crawl plugin: fetch a public web page through a c0mpute worker
-    /// (`crawl.fetch`: static, robots.txt-aware, private addresses refused).
+    /// (`crawl.fetch`: static, robots.txt-aware, private addresses refused),
+    /// or screenshot one with a worker's headless Chromium (`crawl.screenshot`).
     #[command(after_help = CRAWL_EXAMPLES)]
     Crawl {
         #[command(subcommand)]
@@ -1795,6 +1796,10 @@ Examples:
   c0mpute crawl fetch https://example.com/ --max-price 0.01
   c0mpute crawl fetch https://mysite.example/ --ignore-robots   # only a site you own
 
+  # a screenshot from a worker's headless Chromium (PNG, JPEG or WebP)
+  c0mpute crawl screenshot https://example.com -o example.png
+  c0mpute crawl screenshot https://example.com --full-page --format jpeg --quality 70 -o page.jpg
+
   # many pages, spread over the network: one crawl.fetch job per URL
   # through the jobs bridge (each URL is its own auction)
   export C0MPUTE_JOBS_TOKEN=$(openssl rand -hex 24)
@@ -1838,6 +1843,48 @@ enum CrawlCmd {
         /// Give up after this many seconds.
         #[arg(long, default_value_t = 60)]
         timeout_secs: u64,
+    },
+    /// Screenshot one URL with a worker's headless Chromium and write the
+    /// image (`crawl.screenshot`: public addresses only, robots.txt honoured).
+    #[command(after_help = CRAWL_EXAMPLES)]
+    Screenshot {
+        url: String,
+        /// Where to write the image (default: screenshot.<format>; `-` for stdout).
+        #[arg(short, long)]
+        out: Option<String>,
+        /// Viewport width in CSS pixels (320-3840).
+        #[arg(long, default_value_t = c0mpute_core::screenshot::DEFAULT_WIDTH)]
+        width: u32,
+        /// Viewport height in CSS pixels (240-4320).
+        #[arg(long, default_value_t = c0mpute_core::screenshot::DEFAULT_HEIGHT)]
+        height: u32,
+        /// Capture the whole page (up to 16384 px tall), not just the viewport.
+        #[arg(long)]
+        full_page: bool,
+        /// png, jpeg or webp.
+        #[arg(long, default_value = "png")]
+        format: String,
+        /// JPEG/WebP quality 1-100 (default 80).
+        #[arg(long)]
+        quality: Option<u8>,
+        /// Extra settle time after the load event, in ms (max 10000).
+        #[arg(long)]
+        wait_ms: Option<u64>,
+        /// Send this User-Agent instead of the browser's own (+ c0mpute-screenshot).
+        #[arg(long)]
+        user_agent: Option<String>,
+        /// Highest price in USD you will pay for the screenshot.
+        #[arg(long, default_value_t = 0.01)]
+        max_price: f64,
+        /// Skip the robots.txt check (only for a site you own).
+        #[arg(long)]
+        ignore_robots: bool,
+        /// Give up after this many seconds.
+        #[arg(long, default_value_t = 90)]
+        timeout_secs: u64,
+        /// Print the result JSON (without the image) instead of a summary.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -5775,6 +5822,87 @@ async fn run_crawl(cmd: CrawlCmd) -> Result<()> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
+        CrawlCmd::Screenshot {
+            url,
+            out,
+            width,
+            height,
+            full_page,
+            format,
+            quality,
+            wait_ms,
+            user_agent,
+            max_price,
+            ignore_robots,
+            timeout_secs,
+            json,
+        } => {
+            use c0mpute_core::screenshot as shot;
+            let fmt = shot::Format::parse(&format).context("--format must be png, jpeg or webp")?;
+            let mut spec = serde_json::json!({
+                "v": 1,
+                "url": url,
+                "width": width,
+                "height": height,
+                "full_page": full_page,
+                "format": fmt.name(),
+                "ignore_robots": ignore_robots,
+            });
+            if let Some(q) = quality {
+                spec["quality"] = q.into();
+            }
+            if let Some(w) = wait_ms {
+                spec["wait_ms"] = w.into();
+            }
+            if let Some(ua) = user_agent {
+                spec["user_agent"] = ua.into();
+            }
+            let parsed = shot::parse_spec(&spec).map_err(|e| anyhow::anyhow!(e))?;
+            let mut result = c0mpute_core::jobs_gateway::submit_once(
+                shot::WORKLOAD,
+                spec,
+                max_price,
+                std::time::Duration::from_secs(timeout_secs.clamp(10, 600)),
+            )
+            .await?;
+            let worker_result = &result["result"];
+            if worker_result["ok"] != serde_json::json!(true) {
+                anyhow::bail!(
+                    "worker {} could not take the screenshot: {}",
+                    result["worker"].as_str().unwrap_or("?"),
+                    worker_result["error"].as_str().unwrap_or("unknown error")
+                );
+            }
+            let image = shot::result_image(&parsed, worker_result)?;
+            let path = out.unwrap_or_else(|| format!("screenshot.{}", if fmt == shot::Format::Jpeg { "jpg" } else { fmt.name() }));
+            if path == "-" {
+                use std::io::Write as _;
+                std::io::stdout().write_all(&image)?;
+            } else {
+                std::fs::write(&path, &image).with_context(|| format!("write {path}"))?;
+            }
+            if json {
+                if let Some(o) = result["result"]["output"].as_object_mut() {
+                    o.remove("image_base64");
+                }
+                eprintln!("{}", serde_json::to_string_pretty(&result)?);
+            } else if path != "-" {
+                let o = &result["result"]["output"];
+                eprintln!(
+                    "{path}: {} {}x{} {} bytes  status {}  {}  \"{}\"  (worker {}, ${})",
+                    fmt.name(),
+                    o["width"],
+                    o["height"],
+                    image.len(),
+                    o["status"],
+                    o["final_url"].as_str().unwrap_or(""),
+                    o["title"].as_str().unwrap_or(""),
+                    result["worker"].as_str().unwrap_or("?"),
+                    result["price"],
+                );
+            }
             Ok(())
         }
     }

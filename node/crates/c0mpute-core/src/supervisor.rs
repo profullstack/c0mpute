@@ -498,6 +498,42 @@ impl Supervisor {
                 });
                 continue;
             }
+            // Screenshots run the operator's own headless Chromium. Probe it
+            // once (it launches the browser: a second or two) off the async
+            // threads, then subscribe only if it starts with its sandbox.
+            if workload_type == crate::screenshot::WORKLOAD {
+                let net = net.clone();
+                let store = self.store.clone();
+                let config = self.config.clone();
+                tokio::spawn(async move {
+                    let rt = tokio::task::spawn_blocking(|| crate::screenshot::runtime().clone())
+                        .await
+                        .unwrap_or_default();
+                    if !rt.ready() {
+                        info!(
+                            workload_type = crate::screenshot::WORKLOAD,
+                            reason = rt.reason.as_deref().unwrap_or("no headless Chromium"),
+                            "not subscribing"
+                        );
+                        return;
+                    }
+                    let runner_tx = crate::screenshot::spawn_screenshot_runner(net.clone(), store, load.clone());
+                    info!(workload_type = crate::screenshot::WORKLOAD, "subscribing to job topic");
+                    dispatch::run_worker_subscriber_with_load(
+                        net,
+                        crate::screenshot::WORKLOAD.to_string(),
+                        with_workload_tags(
+                            capabilities::tags_from_config(&config),
+                            &[crate::screenshot::ROLE_TAG],
+                        ),
+                        Some(runner_tx),
+                        None,
+                        Some(config.pricing.clone()),
+                        Some(load),
+                    );
+                });
+                continue;
+            }
             // Rendering runs the operator's own Blender. Probe it (a few
             // seconds: version, then which Cycles GPU backends it sees) off the
             // async threads, then subscribe only if it works.

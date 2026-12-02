@@ -161,6 +161,7 @@ pub fn role_key(workload: &str) -> &'static str {
         "stt.transcribe" => "stt",
         crate::workflow::WORKLOAD => "workflow",
         crate::crawl::WORKLOAD => "crawl",
+        crate::screenshot::WORKLOAD => "screenshot",
         crate::video::WORKLOAD_TXT2VID | crate::video::WORKLOAD_IMG2VID => "video",
         crate::diffusion::WORKLOAD_TXT2IMG => "diffusion",
         crate::music::WORKLOAD_TXT2MUSIC => "music",
@@ -178,7 +179,7 @@ pub fn role_key(workload: &str) -> &'static str {
 
 /// Every role key, for docs and the startup log.
 pub const ROLE_KEYS: &[&str] = &[
-    "transcode", "tts", "stt", "workflow", "crawl", "video", "diffusion", "music", "ocr", "gameserver",
+    "transcode", "tts", "stt", "workflow", "crawl", "screenshot", "video", "diffusion", "music", "ocr", "gameserver",
     "embed", "captcha", "inference", "render", "containers", "webhook",
 ];
 
@@ -200,6 +201,9 @@ pub fn profile(workload: &str, facts: &Facts) -> Profile {
         // Light I/O work: an HTTP fetch, a webhook, a workflow step.
         "workflow" => p(Cost::cpu(250, 128), 64),
         "crawl" => p(Cost::cpu(250, 128), 32),
+        // Headless Chromium: about a core while a page lays out, ~0.5-1 GiB
+        // for the browser and its renderer.
+        "screenshot" => p(Cost::cpu(1000, GIB), 8),
         "webhook" => p(Cost::cpu(100, 32), 64),
         // gameserver.start/stop are docker control calls; the game server
         // itself is accounted by the gameserver role's own port/memory caps.

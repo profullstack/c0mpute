@@ -72,7 +72,7 @@ describe("tool catalog", () => {
       expect(names.has(t.name)).toBe(false);
       names.add(t.name);
     }
-    for (const n of ["github.list_repos", "github.get_issue", "github.create_issue", "github.comment_issue", "github.search_code", "slack.post_message", "slack.list_channels", "notion.search", "notion.create_page", "google.gmail_search", "google.gmail_send", "google.calendar_list_events", "http.request", "nichedb.search", "threatcrush.reputation", "r4ck.search", "readm3.read_url", "web.fetch", "captcha.solve"]) {
+    for (const n of ["github.list_repos", "github.get_issue", "github.create_issue", "github.comment_issue", "github.search_code", "slack.post_message", "slack.list_channels", "notion.search", "notion.create_page", "google.gmail_search", "google.gmail_send", "google.calendar_list_events", "http.request", "nichedb.search", "threatcrush.reputation", "r4ck.search", "readm3.read_url", "web.fetch", "captcha.solve", "crawl.screenshot"]) {
       expect(toolByName(n)).toBeDefined();
     }
   });
@@ -80,6 +80,7 @@ describe("tool catalog", () => {
     expect(toolByName("nichedb.search")!.price_usd).toBe(0.0012);
     expect(toolByName("readm3.read_url")!.price_usd).toBe(0.0024);
     expect(toolByName("github.create_issue")!.price_usd).toBe(0.001);
+    expect(toolByName("crawl.screenshot")!.price_usd).toBe(0.0048);
     expect(FREE_CALLS_PER_DAY).toBeGreaterThan(0);
   });
   test("patterns, providers and tags filter", () => {
@@ -105,6 +106,28 @@ describe("tool catalog", () => {
     expect(u.searchParams.get("code_challenge_method")).toBe("S256");
     expect(needsRefresh(Date.now() + 30_000)).toBe(true);
     expect(needsRefresh(Date.now() + 3_600_000)).toBe(false);
+  });
+  test("crawl.screenshot needs a gateway and posts to /v1/screenshot", async () => {
+    const t = toolByName("crawl.screenshot")!;
+    expect(toolEnabled(t, noEnv)).toBe(false);
+    const env = (n: string) => (n === "C0MPUTE_CAPTCHA_URL" ? "https://gw.example" : n === "C0MPUTE_CAPTCHA_TOKEN" ? TOKEN : "");
+    expect(toolEnabled(t, env)).toBe(true);
+    const { executorFor } = await import("./executors");
+    let seen: { url: string; body: Record<string, unknown>; auth: string | null } | null = null;
+    const fetchFake = (async (url: string, init: RequestInit) => {
+      seen = { url, body: JSON.parse(String(init.body)), auth: new Headers(init.headers).get("authorization") };
+      return new Response(JSON.stringify({ v: 1, ok: true, final_url: "https://example.com/", status: 200, title: "Example", format: "jpeg", width: 1440, height: 900, sha256: "ab", image_base64: "AAAA", job_id: "j" }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const ctx = { env, net: { fetch: fetchFake, lookup: publicLookup } };
+    const r = (await executorFor("crawl.screenshot")!({ url: "https://example.com", format: "jpg", quality: 70 }, ctx)) as Record<string, unknown>;
+    expect(seen!.url).toBe("https://gw.example/v1/screenshot");
+    expect(seen!.body).toEqual({ url: "https://example.com/", format: "jpeg", quality: 70 });
+    expect(seen!.auth).toBe(`Bearer ${TOKEN}`);
+    expect(r.status).toBe(200);
+    expect(Object.keys(r).at(-1)).toBe("image_base64");
+    const facts = (await executorFor("crawl.screenshot")!({ url: "https://example.com", include_image: false }, ctx)) as Record<string, unknown>;
+    expect(facts.image_base64).toBeUndefined();
+    await expect(executorFor("crawl.screenshot")!({ url: "http://127.0.0.1/" }, ctx)).rejects.toThrow();
   });
   test("MCP names swap dots for underscores and back", () => {
     expect(mcpName("github.list_repos")).toBe("github_list_repos");
