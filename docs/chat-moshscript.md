@@ -82,7 +82,7 @@ By default a `$(cmd)` you type in the web chat runs in a fresh, empty sandbox
 container on the network. `/connect shell <node>` makes the `$(cmd)` **you type**
 run in your **workspace VM** on one of your own nodes instead: the same request
 as `/run <node> <cmd>` ([workspaces](workspaces.md)), so it needs that node's
-workspace (c0mpute v0.3.161+ and VM isolation) and never runs on the node's
+workspace (c0mpute v0.3.160+ and VM isolation) and never runs on the node's
 host. `/connect shell` lists your nodes and whether each can run commands (and
 why not); `/connect shell off` goes back to the sandbox. The choice is kept in
 the browser. The answer shows `⚡ $(cmd) → your node <name> (workspace VM)`.

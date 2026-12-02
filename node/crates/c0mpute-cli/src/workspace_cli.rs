@@ -114,7 +114,7 @@ pub async fn follow(node: &str, body: Value) -> Result<Option<i32>> {
                     bail!("{e}");
                 }
                 if run["status"] == "expired" {
-                    bail!("the node did not pick it up in time (offline, or older than v0.3.161)");
+                    bail!("the node did not pick it up in time (offline, or older than v0.3.160)");
                 }
                 if res["timed_out"] == true {
                     eprintln!("(timed out)");

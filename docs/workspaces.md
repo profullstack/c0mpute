@@ -6,7 +6,7 @@ and delete files in it and run commands in it from c0mpute chat, the CLI, the
 API or MCP. Nothing ever runs on the node's host: a node without VM isolation
 refuses every request.
 
-Needs c0mpute v0.3.161+ on the node and the node linked to your account
+Needs c0mpute v0.3.160+ on the node and the node linked to your account
 (`c0mpute login`, then `c0mpute node link`).
 
 ## In c0mpute chat

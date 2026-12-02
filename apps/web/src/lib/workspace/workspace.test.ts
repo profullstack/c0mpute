@@ -225,12 +225,12 @@ describe("/connect list", () => {
   test("nodes with status and workspace, apps, hosting sites", () => {
     const now = Date.parse("2026-12-02T12:00:00Z");
     const nodes = [
-      { node: "AmaKBdpB", label: "seed.vienna", online: true, last_seen_s: 20, last_active_at: "2026-12-02T11:59:40Z", version: "0.3.161", archived: false, node_state: null },
+      { node: "AmaKBdpB", label: "seed.vienna", online: true, last_seen_s: 20, last_active_at: "2026-12-02T11:59:40Z", version: "0.3.160", archived: false, node_state: null },
       { node: "ffig7P4J", label: "apps.buffalo", online: false, last_seen_s: null, last_active_at: "2026-12-02T10:00:00Z", version: "0.3.150", archived: false, node_state: null },
       { node: "oldoldol", label: "gone", online: false, last_seen_s: null, last_active_at: "2026-11-01T00:00:00Z", version: null, archived: true, node_state: null },
     ] as unknown as FleetNode[];
     const states = new Map([
-      ["AmaKBdpB", { polled_at: "2026-12-02T11:59:50Z", state: cleanWsState({ version: "0.3.161", workspace: { enabled: false, ready: false, backend: null, reason: "this node has no VM isolation for workspaces (...)" }, apps: [{ app: "blog", state: "running", status: "Up 2 days" }] })! }],
+      ["AmaKBdpB", { polled_at: "2026-12-02T11:59:50Z", state: cleanWsState({ version: "0.3.160", workspace: { enabled: false, ready: false, backend: null, reason: "this node has no VM isolation for workspaces (...)" }, apps: [{ app: "blog", state: "running", status: "Up 2 days" }] })! }],
     ]);
     const l = buildConnectList({ nodes, states, sites: [{ name: "seed2", status: "live", url: "https://seed2.c0mpute.site", node: "vienna" }], claims: [], now });
     expect(l.nodes).toHaveLength(2);
@@ -239,7 +239,7 @@ describe("/connect list", () => {
     expect(l.text).toContain("workspace: unavailable (this node has no VM isolation for workspaces (...))");
     expect(l.text).toContain("app blog  running");
     expect(l.text).toContain("offline, last seen 2 h ago");
-    expect(l.text).toContain("workspace: needs c0mpute v0.3.161+");
+    expect(l.text).toContain("workspace: needs c0mpute v0.3.160+");
     expect(l.text).toContain("seed2");
     expect(l.text).not.toContain("oldoldol");
   });

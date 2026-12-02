@@ -39,7 +39,7 @@ export function pickShellNode(nodes: ShellNode[], want: string): ShellNode | nul
 
 /** How a node gets to run commands (shown when it cannot yet). */
 export const WORKSPACE_HOWTO =
-  "A node runs your commands only inside a VM (devvm or Kata), never on its host: it needs c0mpute v0.3.161+ and VM isolation (`c0mpute workspace status` on the node says which, or why not). See docs/workspaces.md.";
+  "A node runs your commands only inside a VM (devvm or Kata), never on its host: it needs c0mpute v0.3.160+ and VM isolation (`c0mpute workspace status` on the node says which, or why not). See docs/workspaces.md.";
 
 /** The `/connect shell` reply: the list with the chosen one starred. */
 export function shellNodesText(nodes: ShellNode[], chosen: string | null): string {
@@ -47,7 +47,7 @@ export function shellNodesText(nodes: ShellNode[], chosen: string | null): strin
   const w = Math.max(...nodes.map((n) => (n.label ?? n.node).length), 8);
   return nodes
     .map((n) => {
-      const ws = n.workspace.ready ? `ready (${n.workspace.backend ?? "vm"})` : !n.online ? "offline" : `not ready: ${n.workspace.reason ?? "no workspace (needs v0.3.161+)"}`;
+      const ws = n.workspace.ready ? `ready (${n.workspace.backend ?? "vm"})` : !n.online ? "offline" : `not ready: ${n.workspace.reason ?? "no workspace (needs v0.3.160+)"}`;
       return `${n.node === chosen ? "*" : " "} ${(n.label ?? n.node).padEnd(w)}  ${n.node}  ${ws}`;
     })
     .join("\n");

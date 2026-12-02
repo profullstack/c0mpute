@@ -150,7 +150,7 @@ export function createWorkspaceService(deps: { sql: Sql; accounts: AccountStore;
       created_at: String(r.created_at),
       done_at: (r.done_at as string) ?? null,
       result,
-      error: result?.error ?? (status === "expired" ? "the node did not pick it up within 2 minutes: is it online and on v0.3.161 or later? (/connect list)" : null),
+      error: result?.error ?? (status === "expired" ? "the node did not pick it up within 2 minutes: is it online and on v0.3.160 or later? (/connect list)" : null),
     };
   };
 
@@ -368,7 +368,7 @@ export function buildConnectList(o: {
       ? `workspace: ${n.workspace.backend}${n.workspace.listening ? "" : " (not polling right now)"}`
       : n.workspace.polled_at
         ? `workspace: unavailable (${(n.workspace.reason ?? "").split(":")[0] || "no VM isolation"})`
-        : "workspace: needs c0mpute v0.3.161+";
+        : "workspace: needs c0mpute v0.3.160+";
     lines.push(`  ${n.node}  ${(n.label ?? "").padEnd(28).slice(0, 28)}  ${seen.padEnd(28)}  v${n.version ?? "?"}  ${ws}`);
     for (const a of n.apps) lines.push(`      app ${a.app}  ${a.state}${a.status ? ` (${a.status})` : ""}`);
   }
