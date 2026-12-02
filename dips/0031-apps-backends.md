@@ -39,7 +39,7 @@ Topic `c0mpute/apps/v1`, JSON, `t`-tagged:
   X25519 → HKDF-SHA256(`apps:{app_id}:{secrets_hash}`) → AES-256-GCM. Taken
   from any sender when the plaintext hashes to the record's `secrets_hash`
   (the hash covers the 32-byte app key, so only a holder of the secrets can
-  produce a match; until 0.3.160 only the owner's peer or a current holder
+  produce a match; until 0.3.161 only the owner's peer or a current holder
   was accepted, which stranded a holder once the owner's CLI exited). Whoever
   has the current secrets (owner CLI, owner's worker reading its owner files,
   any holder) seals them to every holder announcing `has_secrets: false`.
