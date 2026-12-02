@@ -165,7 +165,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
     const settings = await deps.store.settings(caller.owner).catch(() => null);
     const fwOn = !!settings?.firewall;
     const fwDeps = fwOn
-      ? { url: deps.env("THREATCRUSH_FIREWALL_URL") || DEFAULT_FIREWALL_URL, key: (await deps.store.firewallKey(caller.owner).catch(() => null)) || deps.env("THREATCRUSH_FIREWALL_KEY") || null, fetch: deps.fetch }
+      ? { url: deps.env("THREATCRUSH_FIREWALL_URL") || DEFAULT_FIREWALL_URL, key: (await deps.store.firewallKey(caller.owner).catch(() => null)) || deps.env("THREATCRUSH_FIREWALL_KEY") || null, fetch: deps.fetch, timeoutMs: Number(deps.env("THREATCRUSH_FIREWALL_TIMEOUT_MS")) || undefined, writeTimeoutMs: Number(deps.env("THREATCRUSH_FIREWALL_WRITE_TIMEOUT_MS")) || undefined }
       : { url: "", key: null };
     const session = input.session ?? callId;
     const fwArgs = t.name === "http.request" ? { ...args } : args;
@@ -193,7 +193,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
     if (conn) await deps.store.touch(caller.owner, conn.id).catch(() => {});
 
     // Firewall on the result.
-    const rv = await firewallCheck(settings ?? { firewall: false, fail_reads: "open", fail_writes: "closed" }, { direction: "result", tool: t.name, mutating: false, payload: { result }, owner: caller.owner, session }, fwDeps);
+    const rv = await firewallCheck(settings ?? { firewall: false, fail_reads: "open", fail_writes: "closed" }, { direction: "result", tool: t.name, mutating: t.mutating, payload: { result }, owner: caller.owner, session }, fwDeps);
     if (rv.via !== "off") verdict = rv.verdict === "allow" && verdict.verdict !== "allow" ? verdict : rv;
     if (rv.verdict === "block") {
       // It ran (a write already happened), so a paid call is still charged; a free one stays counted.

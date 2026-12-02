@@ -9,7 +9,9 @@
 //
 // block -> the tool returns "blocked by policy: <reason>" to the model;
 // redact -> the redacted payload is used instead. When ThreatCrush cannot
-// answer (timeout <= 3 s, 401, 402, 429, 5xx, no key), the owner's setting
+// answer (timeout: 3 s for read tools, 10 s for mutating ones, where an
+// owner's plain-English policy may go to an LLM judge; 401, 402 out of
+// credit, 5xx, no key), the owner's setting
 // decides: fail-open lets the call through, fail-closed blocks it. Defaults:
 // fail-open for read tools, fail-closed for mutating ones. The firewall is
 // OFF unless the owner turns it on, so nothing changes for anyone else.
@@ -27,6 +29,8 @@ export type FirewallOutcome = {
 };
 
 export const FIREWALL_TIMEOUT_MS = 3_000;
+export const FIREWALL_WRITE_TIMEOUT_MS = 10_000;
+export const FIREWALL_MAX_TIMEOUT_MS = 15_000;
 export const DEFAULT_FIREWALL_URL = "https://threatcrush.com/api/v1/firewall/check";
 
 export type FirewallDeps = {
@@ -34,7 +38,9 @@ export type FirewallDeps = {
   /** The owner's own ThreatCrush key, else the platform key, else null. */
   key: string | null;
   fetch?: typeof fetch;
+  /** Override for read tools / mutating tools (ms). */
   timeoutMs?: number;
+  writeTimeoutMs?: number;
 };
 
 const OFF: FirewallOutcome = { verdict: "allow", reasons: [], rule_ids: [], redacted: null, via: "off", latency_ms: 0 };
@@ -62,7 +68,7 @@ export async function firewallCheck(
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${deps.key}`, "user-agent": "c0mpute-tools/1 (+https://c0mpute.com/tools)" },
       body: JSON.stringify({ direction: input.direction, tool: input.tool, payload: input.payload, context: { owner: input.owner, session: input.session, source: "c0mpute" } }),
-      signal: AbortSignal.timeout(Math.min(deps.timeoutMs ?? FIREWALL_TIMEOUT_MS, FIREWALL_TIMEOUT_MS)),
+      signal: AbortSignal.timeout(Math.min(input.mutating ? (deps.writeTimeoutMs ?? FIREWALL_WRITE_TIMEOUT_MS) : (deps.timeoutMs ?? FIREWALL_TIMEOUT_MS), FIREWALL_MAX_TIMEOUT_MS)),
     });
   } catch (e) {
     return failed(e instanceof DOMException && e.name === "TimeoutError" ? "timeout" : "unreachable");
