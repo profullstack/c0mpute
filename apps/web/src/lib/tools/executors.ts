@@ -331,6 +331,37 @@ async function getJson(ctx: ExecCtx, url: string, init: RequestInit = {}, limits
   return data;
 }
 
+/**
+ * POST JSON to a c0mpute gateway (`c0mpute speech serve`) at an operator-set
+ * URL (server env, never a caller's). Often a private address (Tailscale,
+ * a docker network), so the public-URL guard does not apply; size and time
+ * are still capped.
+ */
+async function gatewayJson(ctx: ExecCtx, url: string, token: string, body: unknown, limits: { timeoutMs: number; maxBytes: number }): Promise<Record<string, unknown>> {
+  const f = ctx.net?.fetch ?? fetch;
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, AbortSignal.timeout(limits.timeoutMs)]) : AbortSignal.timeout(limits.timeoutMs);
+  let r: Response;
+  try {
+    r = await f(url, { method: "POST", headers: { accept: "application/json", "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body), signal, redirect: "error" });
+  } catch (e) {
+    if (signal.aborted) throw new ToolError("the c0mpute gateway did not answer in time", 504, "network");
+    throw new ToolError(`the c0mpute gateway could not be reached: ${e instanceof Error ? e.message : e}`, 502, "network");
+  }
+  const text = await r.text();
+  if (text.length > limits.maxBytes) throw new ToolError("the c0mpute gateway answered more than the size cap", 502, "upstream");
+  let data: Record<string, unknown>;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new ToolError(`the c0mpute gateway returned something that is not JSON (HTTP ${r.status})`, 502, "upstream");
+  }
+  if (r.status >= 400) {
+    const msg = typeof data.error === "string" ? data.error : `HTTP ${r.status}`;
+    throw new ToolError(msg, r.status >= 500 ? 502 : r.status === 422 ? 422 : 400, "upstream");
+  }
+  return data;
+}
+
 const publicUrl = (v: unknown) => {
   const raw = s(v, "url", 4000);
   try {
@@ -395,12 +426,7 @@ const instant: Record<string, Exec> = {
     if (a.wait_ms !== undefined) body.wait_ms = n(a.wait_ms, 500, 0, 10_000);
     const ua = opt(a.user_agent, 300);
     if (ua) body.user_agent = ua;
-    const r = await getJson(
-      ctx,
-      `${base}/v1/screenshot`,
-      { method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) },
-      { timeoutMs: 100_000, maxBytes: 12 * 1024 * 1024 },
-    );
+    const r = await gatewayJson(ctx, `${base}/v1/screenshot`, token, body, { timeoutMs: 100_000, maxBytes: 12 * 1024 * 1024 });
     if (r.ok !== true) throw new ToolError(typeof r.error === "string" ? r.error : "the worker could not take the screenshot", 422, "upstream");
     const facts = pick(r, ["url", "final_url", "status", "title", "format", "mime", "width", "height", "full_page", "size", "sha256", "load_event", "timing", "bytes_transferred", "duration_ms", "job_id", "worker_peer_id"]);
     // The image last, so a model reading a cut result still sees the facts.
@@ -425,7 +451,7 @@ const instant: Record<string, Exec> = {
       if (!image) throw new ToolError("give image_url, image_base64 or question");
       body = { v: 1, kind: "image", image, ...(opt(a.charset, 20) ? { charset: opt(a.charset, 20) } : {}) };
     }
-    return getJson(ctx, `${base}/v1/captcha`, { method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) });
+    return gatewayJson(ctx, `${base}/v1/captcha`, token, body, { timeoutMs: 60_000, maxBytes: 1024 * 1024 });
   },
 };
 

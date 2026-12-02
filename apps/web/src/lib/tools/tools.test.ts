@@ -110,7 +110,7 @@ describe("tool catalog", () => {
   test("crawl.screenshot needs a gateway and posts to /v1/screenshot", async () => {
     const t = toolByName("crawl.screenshot")!;
     expect(toolEnabled(t, noEnv)).toBe(false);
-    const env = (n: string) => (n === "C0MPUTE_CAPTCHA_URL" ? "https://gw.example" : n === "C0MPUTE_CAPTCHA_TOKEN" ? TOKEN : "");
+    const env = (n: string) => (n === "C0MPUTE_CAPTCHA_URL" ? "http://100.64.0.9:8818" : n === "C0MPUTE_CAPTCHA_TOKEN" ? TOKEN : "");
     expect(toolEnabled(t, env)).toBe(true);
     const { executorFor } = await import("./executors");
     let seen: { url: string; body: Record<string, unknown>; auth: string | null } | null = null;
@@ -120,7 +120,7 @@ describe("tool catalog", () => {
     }) as unknown as typeof fetch;
     const ctx = { env, net: { fetch: fetchFake, lookup: publicLookup } };
     const r = (await executorFor("crawl.screenshot")!({ url: "https://example.com", format: "jpg", quality: 70 }, ctx)) as Record<string, unknown>;
-    expect(seen!.url).toBe("https://gw.example/v1/screenshot");
+    expect(seen!.url).toBe("http://100.64.0.9:8818/v1/screenshot");
     expect(seen!.body).toEqual({ url: "https://example.com/", format: "jpeg", quality: 70 });
     expect(seen!.auth).toBe(`Bearer ${TOKEN}`);
     expect(r.status).toBe(200);
