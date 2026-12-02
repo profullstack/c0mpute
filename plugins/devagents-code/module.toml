@@ -1,0 +1,45 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# dev.agents (https://dev.agents.pit.world, source github.com/moshcoder/dev.agents, MIT)
+# is an agentic software toolchain hosted as a c0mpute App: Build, Code, Secure and
+# Agents. This is its code section as a plugin. It is a BUYER-side service: its agents
+# buy existing c0mpute work (infernet.inference for every model call, billed to the
+# signed-in person's c0mpute balance through c0mpute.com OAuth scope "inference"),
+# so it ships no worker code. `c0mpute install devagents-code` installs the
+# zero-dependency CLI (npm @profullstack/devagents); `c0mpute devagents-code` is not
+# a subcommand, run `devagents code <owner/repo> "<task>"` instead.
+
+[module]
+id          = "devagents-code"
+name        = "dev.agents Code — planner + parallel coder agents"
+version     = "0.3.160"
+kind        = "service"
+category    = "applications"
+status      = "available"
+description = "Hand a task and a GitHub repo to a planner that splits it by file; up to four coder agents (moshcode c0agent harness) edit in parallel, every model turn and tool call is journaled, and the change comes back as a branch and pull request."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://dev.agents.pit.world/code"
+source      = "https://github.com/moshcoder/dev.agents"
+keywords    = ["coding-agent", "multi-agent", "pull-request", "github", "moshcode", "agents"]
+
+[module.requirements]
+c0mpute      = ">=0.3.104"
+os           = ["linux", "darwin"]
+arch         = ["x86_64", "aarch64"]
+capabilities = ["network:egress"]
+
+# Workloads its agents buy. Workers earn by serving these plugins.
+[module.requirements.plugins]
+infernet = ">=0.2.53"
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "devagents"
+# Standalone CLI on PATH: `devagents code <owner/repo> "<task>"`. The hosted service does the work.
+
+[module.surfaces]
+cli = "devagents"
+web = "https://dev.agents.pit.world/code"
+api = "https://dev.agents.pit.world/docs#api"
+mcp = "https://dev.agents.pit.world/mcp"
