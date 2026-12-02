@@ -315,11 +315,12 @@ impl DbConn {
     /// `name` created from this machine (token from its secrets), or a base
     /// URL with `C0MPUTE_DB_TOKEN` set.
     pub fn open(name: &str, gateway: &str) -> Result<Self> {
-        let env_token = std::env::var("C0MPUTE_DB_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty());
+        // C0MPUTE_DB_TOKEN, or DB_TOKEN as the vault/app env names it.
+        let env_token = ["C0MPUTE_DB_TOKEN", "DB_TOKEN"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|t| !t.is_empty()));
         if name.starts_with("http://") || name.starts_with("https://") {
-            let token = env_token.context("set C0MPUTE_DB_TOKEN to use a database by URL")?;
+            let token = env_token.context("set C0MPUTE_DB_TOKEN (or DB_TOKEN) to use a database by URL")?;
             return Ok(Self {
                 base: name.trim_end_matches('/').to_string(),
                 token,
@@ -343,6 +344,18 @@ impl DbConn {
     }
 
     async fn send(&self, req: reqwest::RequestBuilder, what: &str) -> Result<Value> {
+        let text = self.send_text(req, what).await?;
+        serde_json::from_str(&text).with_context(|| {
+            format!(
+                "{what}: not JSON: {}",
+                text.chars().take(200).collect::<String>()
+            )
+        })
+    }
+
+    /// The response body as sent (a JSON object keeps its key order here;
+    /// a `Value` would sort it).
+    async fn send_text(&self, req: reqwest::RequestBuilder, what: &str) -> Result<String> {
         let res = req
             .bearer_auth(&self.token)
             .send()
@@ -357,12 +370,7 @@ impl DbConn {
                 .unwrap_or_else(|| text.chars().take(400).collect());
             bail!("{what}: HTTP {}: {msg}", status.as_u16());
         }
-        serde_json::from_str(&text).with_context(|| {
-            format!(
-                "{what}: not JSON: {}",
-                text.chars().take(200).collect::<String>()
-            )
-        })
+        Ok(text)
     }
 
     pub async fn get(&self, path: &str) -> Result<Value> {
@@ -393,12 +401,27 @@ impl DbConn {
         .await
     }
 
-    pub async fn sql(&self, query: &str, params: &[Value]) -> Result<Value> {
+    fn sql_body(query: &str, params: &[Value]) -> Value {
         let mut body = json!({ "query": query });
         if !params.is_empty() {
             body["params"] = json!(params);
         }
-        self.post("/v1/sql", &body).await
+        body
+    }
+
+    pub async fn sql(&self, query: &str, params: &[Value]) -> Result<Value> {
+        self.post("/v1/sql", &Self::sql_body(query, params)).await
+    }
+
+    /// [`Self::sql`] as the raw JSON text, columns in Postgres's order.
+    pub async fn sql_text(&self, query: &str, params: &[Value]) -> Result<String> {
+        self.send_text(
+            self.http
+                .post(format!("{}/v1/sql", self.base))
+                .json(&Self::sql_body(query, params)),
+            "POST /v1/sql",
+        )
+        .await
     }
 }
 
@@ -677,12 +700,12 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
         } => {
             let conn = DbConn::open(&name, &gateway)?;
             let params: Vec<Value> = params.into_iter().map(Value::String).collect();
-            let v = conn.sql(&query, &params).await?;
+            let text = conn.sql_text(&query, &params).await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&v)?);
+                println!("{text}");
                 return Ok(());
             }
-            let a: SqlAnswer = serde_json::from_value(v).unwrap_or_default();
+            let a: SqlAnswer = serde_json::from_str(&text).unwrap_or_default();
             print!("{}", render_table(&a.rows));
             let ms = a.ms.map(|m| format!(", {m} ms")).unwrap_or_default();
             match (a.rows.len(), a.command.as_deref()) {
