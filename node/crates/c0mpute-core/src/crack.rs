@@ -146,6 +146,13 @@ pub enum Attack {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CrackJob {
     pub hash_mode: i64,
+    /// Cracking engine: `hashcat` (default) or `john`. John is CPU-only and
+    /// handles hashes hashcat has no kernel for (e.g. yescrypt `$y$`).
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// John the Ripper `--format` when `engine == "john"` (e.g. `crypt`).
+    #[serde(default)]
+    pub jtr_format: Option<String>,
     pub attack: Attack,
     #[serde(default)]
     pub mask: Option<String>,
@@ -202,6 +209,14 @@ impl CrackJob {
         if self.backend != "gpu" && self.backend != "cpu" {
             return Err("backend must be 'gpu' or 'cpu'".into());
         }
+        if let Some(engine) = self.engine.as_deref() {
+            if engine != "hashcat" && engine != "john" {
+                return Err("engine must be 'hashcat' or 'john'".into());
+            }
+            if engine == "john" && self.backend != "cpu" {
+                return Err("the john engine runs on the cpu backend (it has no GPU kernel)".into());
+            }
+        }
         Ok(())
     }
 
@@ -223,6 +238,8 @@ impl CrackJob {
         serde_json::json!({
             "workload": WORKLOAD_RUN,
             "hash_mode": self.hash_mode,
+            "engine": self.engine,
+            "jtr_format": self.jtr_format,
             "attack": self.attack,
             "mask": self.mask,
             "rules": self.rules,
@@ -347,11 +364,51 @@ pub async fn setup(say: &(dyn Fn(&str) + Sync)) -> Result<()> {
     let r = format!("{RUNNER_REPOSITORY}:stable");
     say(&format!("pulling {r}"));
     let ok = crate::container::command().args(["pull", &r]).status().await.map(|s| s.success()).unwrap_or(false);
-    if ok && image_present(&r) {
-        crate::container::command().args(["tag", &r, RUNNER_IMAGE]).status().await?;
+    if !(ok && image_present(&r)) {
+        bail!("could not pull {r}; build it from source: docker build -t {RUNNER_IMAGE} plugins/crack/runner");
+    }
+    crate::container::command().args(["tag", &r, RUNNER_IMAGE]).status().await?;
+    // Seed the read-only /cache the runner mounts. Without this the node has no
+    // wordlists and every wordlist attack fails, because the runner reads
+    // /cache/wordlists, not the tiny list baked into the image.
+    if let Err(e) = seed_wordlists(say).await {
+        say(&format!("note: could not seed wordlists ({e}); add files to {} by hand", cache_dir().join("wordlists").display()));
+    }
+    Ok(())
+}
+
+/// A small, always-present list so a wordlist attack works out of the box,
+/// matching the names the runner's WORDLISTS table expects.
+const BUILTIN_WORDLIST: &str = include_str!("crack_top10k.txt");
+/// rockyou.txt, best-effort: a large real list most audits start from.
+const ROCKYOU_URL: &str = "https://github.com/brannondorsey/naive-hashcat/releases/download/data/rockyou.txt";
+
+/// Populate `<cache>/wordlists` and `<cache>/rules`. The built-in list is
+/// always written; rockyou is downloaded once if missing (best effort).
+pub async fn seed_wordlists(say: &(dyn Fn(&str) + Sync)) -> Result<()> {
+    use tokio::fs;
+    let wl = cache_dir().join("wordlists");
+    fs::create_dir_all(&wl).await?;
+    fs::create_dir_all(cache_dir().join("rules")).await?;
+    let top = wl.join("top10k.txt");
+    fs::write(&top, BUILTIN_WORDLIST).await?;
+    say(&format!("wordlists: wrote {}", top.display()));
+    let rockyou = wl.join("rockyou.txt");
+    if fs::try_exists(&rockyou).await.unwrap_or(false) {
+        say(&format!("wordlists: rockyou already present at {}", rockyou.display()));
         return Ok(());
     }
-    bail!("could not pull {r}; build it from source: docker build -t {RUNNER_IMAGE} plugins/crack/runner");
+    say("wordlists: downloading rockyou.txt (~133 MB, one time)…");
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(600)).build()?;
+    let resp = client.get(ROCKYOU_URL).send().await?.error_for_status()?;
+    let bytes = resp.bytes().await?;
+    // Write to a temp file then rename, so an interrupted download is not read
+    // later as a complete list.
+    let tmp = wl.join("rockyou.txt.partial");
+    fs::write(&tmp, &bytes).await?;
+    fs::rename(&tmp, &rockyou).await?;
+    say(&format!("wordlists: rockyou ready at {} ({} MB)", rockyou.display(), bytes.len() / (1024 * 1024)));
+    Ok(())
 }
 
 /// Is an image present locally?
@@ -545,6 +602,8 @@ mod tests {
     fn job() -> CrackJob {
         CrackJob {
             hash_mode: 1000,
+            engine: None,
+            jtr_format: None,
             attack: Attack::Wordlist,
             mask: None,
             rules: Some("best64".into()),
@@ -574,6 +633,47 @@ mod tests {
     #[test]
     fn a_good_job_validates() {
         assert!(job().validate().is_ok());
+    }
+
+    #[test]
+    fn john_engine_requires_cpu_backend() {
+        let mut j = job();
+        j.engine = Some("john".into());
+        j.jtr_format = Some("crypt".into());
+        // default backend is gpu → rejected
+        assert!(j.validate().unwrap_err().contains("cpu backend"));
+        j.backend = "cpu".into();
+        assert!(j.validate().is_ok());
+    }
+
+    #[test]
+    fn unknown_engine_is_rejected() {
+        let mut j = job();
+        j.engine = Some("nope".into());
+        assert!(j.validate().unwrap_err().contains("hashcat"));
+    }
+
+    #[test]
+    fn engine_and_jtr_format_reach_the_container_json() {
+        let mut j = job();
+        j.engine = Some("john".into());
+        j.jtr_format = Some("crypt".into());
+        j.backend = "cpu".into();
+        let v = j.container_job_json(60);
+        assert_eq!(v["engine"], "john");
+        assert_eq!(v["jtr_format"], "crypt");
+    }
+
+    #[test]
+    fn engine_defaults_to_none_and_decodes() {
+        // An old spec with no engine field still decodes (hashcat path).
+        let spec = serde_json::json!({
+            "hash_mode": 0, "attack": "wordlist", "wordlist": "rockyou",
+            "backend": "gpu", "hashes_hash": "h",
+            "authorization": {"assertion": "own-system", "scope": "me", "buyer_did": "did:key:z"}
+        });
+        let j = parse_spec(&spec).unwrap();
+        assert!(j.engine.is_none());
     }
 
     #[test]
