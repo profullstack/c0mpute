@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "c0mpute",
+  "short_name": "c0mpute",
+  "version": "0.1.0",
+  "description": "Your c0mpute account in the toolbar: chat with models on the c0mpute network, your browser sessions and earnings (user mode), or run your node fleet (operator mode). Sign in with c0mpute (OAuth 2.1) or a CLI code.",
+  "homepage_url": "https://github.com/profullstack/c0mpute/tree/master/apps/extension",
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "action": { "default_title": "c0mpute", "default_popup": "popup.html", "default_icon": { "16": "icons/16.png", "48": "icons/48.png" } },
+  "background": { "service_worker": "src/background.js", "type": "module" },
+  "permissions": ["storage", "identity"],
+  "host_permissions": ["https://c0mpute.com/*"],
+  "minimum_chrome_version": "116"
+}

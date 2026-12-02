@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>c0mpute</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="top">
+      <strong class="brand">c0mpute</strong>
+      <div class="modes" role="tablist" aria-label="mode" hidden>
+        <button role="tab" data-mode="user" aria-selected="true">user</button>
+        <button role="tab" data-mode="operator" aria-selected="false">operator</button>
+      </div>
+      <button class="quiet" id="signout" hidden title="sign out">⏻</button>
+    </header>
+
+    <section id="signin" hidden>
+      <p>Sign in to use the c0mpute network from your browser.</p>
+      <button id="oauth" class="primary">Sign in with c0mpute</button>
+      <p class="dim">OAuth 2.1 (CoinPay, passkey or password at c0mpute.com). The key it gives works only for these tools.</p>
+      <button id="device">Sign in with a CLI code</button>
+      <p class="dim">Same as <code>c0mpute chat login</code>: approve a short code at c0mpute.com. Gives a full API key.</p>
+      <div id="code" class="card" hidden></div>
+    </section>
+
+    <main id="user" hidden>
+      <p id="who" class="dim"></p>
+      <form id="ask" class="stack">
+        <textarea id="prompt" rows="3" placeholder="Ask a model on the c0mpute network…"></textarea>
+        <div class="row">
+          <select id="model" aria-label="model"><option value="">best available</option></select>
+          <button class="primary" type="submit">ask</button>
+        </div>
+      </form>
+      <pre id="answer" class="card" hidden></pre>
+      <h2>browser sessions</h2>
+      <div id="rentals" class="stack"></div>
+      <div class="row">
+        <a class="btn" href="https://c0mpute.com/browse" target="_blank">open c0mpute browse</a>
+        <a class="btn quiet" href="https://c0mpute.com/browse#bw-plugins" target="_blank">plugins</a>
+      </div>
+      <h2>earnings</h2>
+      <pre id="earn" class="card dim">…</pre>
+    </main>
+
+    <main id="operator" hidden>
+      <div class="row between">
+        <h2>fleet</h2>
+        <button class="quiet" id="refresh">↻</button>
+      </div>
+      <p id="totals" class="dim"></p>
+      <div id="nodes" class="stack"></div>
+      <div class="row wrap" id="bulk">
+        <span class="dim">selected:</span>
+        <button data-act="pause">pause</button>
+        <button data-act="resume">resume</button>
+        <button data-act="update">update</button>
+        <button data-act="restart">restart</button>
+      </div>
+      <h2>earnings</h2>
+      <pre id="fleetEarn" class="card dim">…</pre>
+      <p class="dim">Node-side actions run on each node's next poll (about a minute). Add a node: <code>c0mpute node link</code>.</p>
+    </main>
+
+    <p id="status" class="status" role="status"></p>
+    <script type="module" src="src/popup.js"></script>
+  </body>
+</html>
