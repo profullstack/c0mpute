@@ -21,6 +21,11 @@ describe("/connect shell", () => {
   test("picks like /run: id, label, or the label's first part", () => {
     expect(pickShellNode(nodes, "apps.buffalo.profullstack.com")?.node).toBe("ffig7P4J");
     expect(pickShellNode(nodes, "apps")?.node).toBe("ffig7P4J");
+    // 2026-12-02: `/connect shell apps.buffalo` said "no node".
+    expect(pickShellNode(nodes, "apps.buffalo")?.node).toBe("ffig7P4J");
+    expect(pickShellNode(nodes, "APPS.Buffalo.")?.node).toBe("ffig7P4J");
+    expect(pickShellNode(nodes, "apps.buff")).toBeNull();
+    expect(pickShellNode(nodes, "buffalo")).toBeNull();
     expect(pickShellNode(nodes, "ffig7p4j")?.node).toBe("ffig7P4J");
     expect(pickShellNode(nodes, "nope")).toBeNull();
   });

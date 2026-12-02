@@ -217,6 +217,8 @@ describe("requests and chat commands", () => {
     expect((resolveNode(nodes, n.id) as FleetNode).node).toBe(n.id);
     expect((resolveNode(nodes, "seed.vienna.profullstack.com") as FleetNode).node).toBe(n.id);
     expect((resolveNode(nodes, "seed") as FleetNode).node).toBe(n.id);
+    expect((resolveNode(nodes, "seed.vienna") as FleetNode).node).toBe(n.id);
+    expect(resolveNode(nodes, "seed.vie")).toContain("not one of your nodes");
     expect(resolveNode(nodes, "dev2")).toContain("not one of your nodes");
   });
 });
