@@ -1,0 +1,37 @@
+manifestVersion: 1
+id: c0mpute-node
+category: networking
+name: c0mpute node
+version: "0.3.146"
+tagline: Rent your idle CPU, GPU and disk to the c0mpute network
+icon: https://c0mpute.com/icon-512.png
+description: >-
+  Turn your always-on Umbrel into a c0mpute node. It picks up jobs from the
+  peer-to-peer c0mpute network (chat inference, text to speech, transcription,
+  image and video generation, storage and site hosting) and you keep 95% of
+  what buyers pay. Earnings go to a payout address you set on the status page.
+
+
+  No port forwarding is needed: outbound internet is enough to join. The status
+  page shows your node id, roles, jobs and earnings, and has forms for your
+  public nickname and payout address. Your node appears on
+  https://c0mpute.com/nodes within a minute of starting.
+
+
+  Paid demand is early, so earnings vary with what the network asks for. The
+  live per-job and per-busy-hour numbers are public on c0mpute.com/nodes.
+  The first start downloads a few GB of models and runtimes.
+releaseNotes: >-
+  Tracks the c0mpute worker release of the same version.
+developer: Profullstack
+website: https://c0mpute.com
+dependencies: []
+repo: https://github.com/profullstack/c0mpute
+support: https://github.com/profullstack/c0mpute/issues
+port: 8737
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: Profullstack
+submission: https://github.com/profullstack/c0mpute-appstore

@@ -63,6 +63,12 @@ export default async function NodesPage() {
   const totalJobs = byType.reduce((a, t) => a + t.jobs, 0);
   const totalEarned = operatorEarnings(byType.reduce((a, t) => a + t.paid_usd, 0));
   const earningNodes = p.nodes.filter((n) => (n.jobs_24h?.jobs ?? 0) > 0).length;
+  // Best "node keeps per busy hour" across job types with at least a minute of
+  // real run time, so one instant job cannot make up a headline rate.
+  const bestHour = byType
+    .filter((t) => t.busy_s >= 60 && t.paid_usd > 0)
+    .map((t) => ({ type: t.type, rate: operatorEarnings(t.paid_usd) / (t.busy_s / 3600) }))
+    .sort((a, b) => b.rate - a.rate)[0];
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-16 space-y-10">
@@ -73,6 +79,52 @@ export default async function NodesPage() {
           Run a node? <Link href="/dashboard/nodes">See your own earnings vs spend</Link> over the last hour to 30 days, and your <Link href="/dashboard/disk">hosted sites and disk earnings</Link>.
         </p>
       </header>
+
+      <section className="space-y-4 border border-[var(--color-accent)] rounded-md p-4 sm:p-5" id="join">
+        <h2 className="text-sm font-semibold">[ run a node: one line, any always-on box ]</h2>
+        <p className="text-sm leading-7">
+          A spare PC, a homelab server, a NAS or a GPU you game on: install the worker, it picks up
+          chat, speech, image, video, storage and hosting jobs from the network, and you keep{" "}
+          <span className="accent font-bold">{100 - MARKET_FEE_PCT}%</span> of what buyers pay.
+          No port forwarding, no account to start.
+          {bestHour ? (
+            <>
+              {" "}In the last 24h a busy node kept{" "}
+              <span className="accent font-bold">{usd(bestHour.rate)}</span> per busy hour on{" "}
+              {jobLabel(bestHour.type)}.
+            </>
+          ) : null}
+        </p>
+        <div className="grid gap-4 md:grid-cols-2 text-sm">
+          <div className="space-y-1">
+            <p className="text-xs text-[var(--color-dim)]">Linux / macOS (GPU nodes start here)</p>
+            <CodeBlock>{`$ curl -fsSL https://c0mpute.com/install.sh | sh -s -- --name <your-handle>`}</CodeBlock>
+          </div>
+          <div className="space-y-1">
+            <p className="text-xs text-[var(--color-dim)]">Docker (amd64 + arm64, status page on :8737)</p>
+            <CodeBlock>{`$ docker run -d --name c0mpute --restart unless-stopped \\
+  -v c0mpute-data:/data -p 8737:8080 \\
+  -e C0MPUTE_NAME=<your-handle> ghcr.io/profullstack/c0mpute-worker`}</CodeBlock>
+          </div>
+          <div className="space-y-1">
+            <p className="text-xs text-[var(--color-dim)]">Umbrel: App Store → ⋯ → Community App Stores</p>
+            <CodeBlock>{`https://github.com/profullstack/c0mpute-appstore`}</CodeBlock>
+            <p className="text-xs text-[var(--color-dim)]">CasaOS / ZimaOS: App Store → More apps → add source</p>
+            <CodeBlock>{`https://github.com/profullstack/c0mpute-appstore/archive/refs/heads/master.zip`}</CodeBlock>
+          </div>
+          <div className="space-y-1">
+            <p className="text-xs text-[var(--color-dim)]">Unraid: add the template, then Docker → Add Container → c0mpute</p>
+            <CodeBlock>{`$ wget -O /boot/config/plugins/dockerMan/templates-user/my-c0mpute.xml \\
+  https://raw.githubusercontent.com/profullstack/c0mpute-appstore/master/unraid/c0mpute.xml`}</CodeBlock>
+          </div>
+        </div>
+        <p className="text-xs text-[var(--color-dim)] leading-6">
+          Set a payout address on the node&apos;s status page or with <code>infernet payout set</code>;
+          earnings accrue until you do. Read <a href="https://github.com/profullstack/c0mpute/blob/master/docs/node-safety.md">node safety</a>{" "}
+          first: a node runs jobs from the network on your machine. Demand is early, so the numbers
+          below are real, small and public. Bring friends with <a href="#refer">your invite link</a>.
+        </p>
+      </section>
 
       {inf && (
         <section className="space-y-3 border border-[var(--color-rule)] bg-[var(--color-card)] rounded-md p-4 sm:p-5" id="earnings">

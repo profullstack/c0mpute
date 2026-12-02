@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>c0mpute</Name>
+  <Repository>ghcr.io/profullstack/c0mpute-worker:latest</Repository>
+  <Registry>https://github.com/profullstack/c0mpute/pkgs/container/c0mpute-worker</Registry>
+  <Network>bridge</Network>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/profullstack/c0mpute/issues</Support>
+  <Project>https://c0mpute.com</Project>
+  <Overview>Turn your always-on Unraid box into a c0mpute node. It picks up jobs from the peer-to-peer c0mpute network (chat inference, speech, transcription, image and video generation, storage, site hosting) and you keep 95% of what buyers pay. No port forwarding needed. Set your payout address and nickname on the status page (WebUI). Paid demand is early: live per-job numbers are public on c0mpute.com/nodes. First start downloads a few GB. For an NVIDIA card add --runtime=nvidia to Extra Parameters and set NVIDIA_VISIBLE_DEVICES.</Overview>
+  <Category>Tools: Network:Other</Category>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/profullstack/c0mpute-appstore/master/unraid/c0mpute.xml</TemplateURL>
+  <Icon>https://c0mpute.com/icon-512.png</Icon>
+  <ExtraParams/>
+  <Config Name="Status page" Target="8080" Default="8737" Mode="tcp" Description="Status page: node id, earnings, payout address and nickname forms. No login: keep it on your LAN." Type="Port" Display="always" Required="true" Mask="false">8737</Config>
+  <Config Name="P2P port" Target="46337" Default="46337" Mode="tcp" Description="Optional: lets other nodes dial you directly." Type="Port" Display="always" Required="false" Mask="false">46337</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/c0mpute" Mode="rw" Description="Node identity, config, models and storage shards. Keep it, or the node gets a new identity on every restart." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/c0mpute</Config>
+  <Config Name="Nickname" Target="C0MPUTE_NAME" Default="" Mode="" Description="Public nickname on c0mpute.com/nodes (optional)." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Payout coin" Target="C0MPUTE_PAYOUT_COIN" Default="USDC" Mode="" Description="Coin for payouts (optional, can be set later on the status page)." Type="Variable" Display="always" Required="false" Mask="false">USDC</Config>
+  <Config Name="Payout address" Target="C0MPUTE_PAYOUT_ADDRESS" Default="" Mode="" Description="Wallet address for earnings (optional, can be set later)." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Referral" Target="C0MPUTE_REF" Default="unraid" Mode="" Description="Handle credited for bringing this node in." Type="Variable" Display="advanced" Required="false" Mask="false">unraid</Config>
+</Container>
