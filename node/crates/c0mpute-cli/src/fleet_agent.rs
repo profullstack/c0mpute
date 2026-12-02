@@ -14,6 +14,11 @@
 //!   - it has not expired and has not run here before.
 //! Fetching and reporting are signed with the node's identity key, so only
 //! this node can see or answer its commands.
+//!
+//! `shell` (c0mpute chat `/connect <node>` then `$(cmd)`) also needs the
+//! operator's own opt-in on this machine (`[fleet] shell = true`), never runs
+//! as root (a root node needs `[fleet] shell_user`), and while it is on the
+//! node polls every [`POLL_SHELL`] so a command answers in seconds.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +31,12 @@ use crate::account_cli::{LinkRecord, load_link};
 use crate::ai_chat::client;
 
 const POLL: Duration = Duration::from_secs(60);
+/// Poll cadence while remote shell is on (a person is waiting on `$(cmd)`).
+const POLL_SHELL: Duration = Duration::from_secs(2);
+/// Output kept per stream (stdout, stderr) of one shell command.
+const SHELL_MAX_OUTPUT: usize = 64 * 1024;
+const SHELL_DEFAULT_TIMEOUT: u64 = 60;
+const SHELL_MAX_TIMEOUT: u64 = 600;
 const DONE_FILE: &str = "fleet-done";
 const DONE_KEEP: usize = 500;
 
@@ -254,9 +265,77 @@ pub fn spawn() {
                     debug!(err = %format!("{e:#}"), "fleet poll failed");
                 }
             }
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(if shell_settings().0 { POLL_SHELL } else { POLL }).await;
         }
     });
+}
+
+/// (remote shell on, the account commands run as when this process is root).
+fn shell_settings() -> (bool, Option<String>) {
+    let cfg = c0mpute_core::config::Config::load_or_default(&c0mpute_core::config::default_config_path()).unwrap_or_default();
+    (cfg.fleet.shell_enabled(), cfg.fleet.shell_user())
+}
+
+fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// The program and arguments for one shell command, or why it must not run.
+pub fn shell_argv(cmd: &str, enabled: bool, root: bool, user: Option<&str>) -> std::result::Result<Vec<String>, String> {
+    if !enabled {
+        return Err("remote shell is off on this node (the operator turns it on in config.toml: [fleet] shell = true)".into());
+    }
+    if cmd.trim().is_empty() {
+        return Err("empty command".into());
+    }
+    if cmd.len() > 64 * 1024 || cmd.contains('\0') {
+        return Err("command too long or contains NUL".into());
+    }
+    match (root, user) {
+        (true, None) => Err("this node runs as root and has no [fleet] shell_user to run commands as; refusing".into()),
+        (true, Some("root")) => Err("[fleet] shell_user may not be root".into()),
+        (true, Some(u)) => Ok(["runuser", "-u", u, "--", "sh", "-lc", cmd].iter().map(|s| s.to_string()).collect()),
+        (false, _) => Ok(["sh", "-lc", cmd].iter().map(|s| s.to_string()).collect()),
+    }
+}
+
+fn cap(bytes: &[u8]) -> (String, bool) {
+    let cut = bytes.len() > SHELL_MAX_OUTPUT;
+    (String::from_utf8_lossy(&bytes[..bytes.len().min(SHELL_MAX_OUTPUT)]).into_owned(), cut)
+}
+
+/// Run one `shell` command and report {code, stdout, stderr, duration_ms, timed_out}.
+async fn run_shell(rec: LinkRecord, id: String, args: String) {
+    let v: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+    let cmd = v["cmd"].as_str().unwrap_or("").to_string();
+    let timeout = v["timeout_secs"].as_u64().unwrap_or(SHELL_DEFAULT_TIMEOUT).clamp(1, SHELL_MAX_TIMEOUT);
+    let (enabled, user) = shell_settings();
+    let argv = match shell_argv(&cmd, enabled, is_root(), user.as_deref()) {
+        Ok(a) => a,
+        Err(why) => return report(&rec, &id, false, &why).await,
+    };
+    let started = std::time::Instant::now();
+    let mut command = tokio::process::Command::new(&argv[0]);
+    command.args(&argv[1..]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let out = match tokio::time::timeout(Duration::from_secs(timeout), command.output()).await {
+        Ok(Ok(o)) => {
+            let (stdout, so_cut) = cap(&o.stdout);
+            let (stderr, se_cut) = cap(&o.stderr);
+            json!({"code": o.status.code(), "stdout": stdout, "stderr": stderr, "stdout_truncated": so_cut, "stderr_truncated": se_cut, "duration_ms": started.elapsed().as_millis() as u64, "timed_out": false})
+        }
+        Ok(Err(e)) => return report(&rec, &id, false, &format!("could not start the command: {e}")).await,
+        Err(_) => json!({"code": null, "stdout": "", "stderr": "", "duration_ms": started.elapsed().as_millis() as u64, "timed_out": true}),
+    };
+    info!(id, "fleet: shell command finished");
+    report(&rec, &id, true, &out.to_string()).await;
 }
 
 pub(crate) async fn signed_post(site: &str, path: &str, body: Value, msg: &str) -> Result<Value> {
@@ -314,6 +393,10 @@ async fn poll_once(rec: &LinkRecord) -> Result<()> {
         info!(id, action, "fleet: running a command from the operator");
         mark_done(&id);
         match action {
+            "shell" => {
+                // Its own task: a slow command must not hold up the next poll.
+                tokio::spawn(run_shell(rec.clone(), id.clone(), c["args"].as_str().unwrap_or("{}").to_string()));
+            }
             "pause" | "resume" => {
                 let on = action == "pause";
                 match c0mpute_core::fleet_pause::set(on) {
@@ -382,6 +465,25 @@ async fn poll_once(rec: &LinkRecord) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_is_off_unless_the_operator_turns_it_on() {
+        assert!(shell_argv("uname -a", false, false, None).unwrap_err().contains("[fleet] shell = true"));
+    }
+
+    #[test]
+    fn shell_never_runs_as_root() {
+        assert!(shell_argv("id", true, true, None).unwrap_err().contains("shell_user"));
+        assert!(shell_argv("id", true, true, Some("root")).unwrap_err().contains("may not be root"));
+        assert_eq!(shell_argv("id -u", true, true, Some("anthony")).unwrap(), vec!["runuser", "-u", "anthony", "--", "sh", "-lc", "id -u"]);
+        assert_eq!(shell_argv("id -u", true, false, None).unwrap(), vec!["sh", "-lc", "id -u"]);
+    }
+
+    #[test]
+    fn shell_refuses_empty_and_nul() {
+        assert!(shell_argv("  ", true, false, None).is_err());
+        assert!(shell_argv("a\0b", true, false, None).is_err());
+    }
 
     fn rec(key: &c0mpute_net::libp2p::identity::ed25519::Keypair) -> LinkRecord {
         LinkRecord {

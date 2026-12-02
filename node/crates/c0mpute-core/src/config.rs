@@ -174,6 +174,9 @@ pub struct Config {
     /// its own (`[inference] concurrency`, `C0MPUTE_INFERENCE_CONCURRENCY`).
     #[serde(default)]
     pub capacity: std::collections::BTreeMap<String, usize>,
+    /// Fleet: operator commands from the account this node is linked to.
+    #[serde(default)]
+    pub fleet: FleetConfig,
 }
 
 /// Adult mode on the buyer side. Every worker serves adult jobs and
@@ -193,6 +196,36 @@ impl AdultConfig {
     /// `C0MPUTE_ADULT_BUYER` agree.
     pub fn buyer_enabled(&self) -> bool {
         env_switch("C0MPUTE_ADULT_BUYER", self.buyer)
+    }
+}
+
+/// Fleet commands from the linked account. `shell` lets the account's admin
+/// run shell commands on this machine from c0mpute chat (`/connect <node>`,
+/// then `$(cmd)`): off unless the operator turns it on HERE (config.toml
+/// `[fleet] shell = true` or `C0MPUTE_FLEET_SHELL=1`); nothing the site sends
+/// can turn it on. A node running as root refuses unless `shell_user` names
+/// the unprivileged account commands run as (`runuser -u <user>`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FleetConfig {
+    #[serde(default)]
+    pub shell: bool,
+    #[serde(default)]
+    pub shell_user: Option<String>,
+}
+
+impl FleetConfig {
+    /// Remote shell is on: the config and `C0MPUTE_FLEET_SHELL` agree.
+    pub fn shell_enabled(&self) -> bool {
+        env_switch("C0MPUTE_FLEET_SHELL", self.shell)
+    }
+
+    /// The account to run as when this process is root (`C0MPUTE_FLEET_SHELL_USER` wins).
+    pub fn shell_user(&self) -> Option<String> {
+        std::env::var("C0MPUTE_FLEET_SHELL_USER")
+            .ok()
+            .or_else(|| self.shell_user.clone())
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
     }
 }
 
@@ -997,6 +1030,7 @@ impl Default for Config {
             scallion: Default::default(),
             seeding: Default::default(),
             capacity: Default::default(),
+            fleet: Default::default(),
         }
     }
 }
