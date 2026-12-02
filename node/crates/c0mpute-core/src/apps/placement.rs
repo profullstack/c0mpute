@@ -211,6 +211,46 @@ pub fn primary(app_id: &str, needs_secrets: bool, nodes: &HashMap<String, NodeVi
     }
 }
 
+/// The holders serving version `seq` of a stateless app right now (running
+/// it and passing their health probe), sorted by peer id: what a gateway
+/// round-robins over. A stateless app keeps no state to diverge, so every
+/// holder runs it at once instead of one primary with standbys.
+pub fn serving(app_id: &str, seq: u64, nodes: &HashMap<String, NodeView>) -> Vec<String> {
+    let mut v: Vec<String> = nodes
+        .iter()
+        .filter(|(_, n)| {
+            n.apps
+                .get(app_id)
+                .is_some_and(|a| a.role == AppRole::Primary && a.healthy && a.seq == seq)
+        })
+        .map(|(p, _)| p.clone())
+        .collect();
+    v.sort();
+    v
+}
+
+/// `peers` rotated to start at `turn` (modulo its length): round-robin order
+/// with the rest kept behind as failover.
+pub fn rotated(peers: &[String], turn: usize) -> Vec<String> {
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let r = turn % peers.len();
+    peers[r..].iter().chain(peers[..r].iter()).cloned().collect()
+}
+
+/// `peers` in rendezvous order for one visitor (`key`: their address): the
+/// same visitor always starts on the same holder, different visitors spread
+/// over all of them, and a holder leaving moves only its own visitors.
+pub fn affine(app_id: &str, key: &str, peers: &[String]) -> Vec<String> {
+    let mut v: Vec<(String, String)> = peers
+        .iter()
+        .map(|p| (Hash::of(format!("{app_id}\n{key}\n{p}").as_bytes()).to_hex(), p.clone()))
+        .collect();
+    v.sort();
+    v.into_iter().rev().map(|(_, p)| p).collect()
+}
+
 /// The newest snapshot any live holder has, and who has it.
 pub fn newest_snapshot(
     app_id: &str,
@@ -230,6 +270,7 @@ pub fn newest_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn node(free: u32) -> NodeView {
         NodeView {
@@ -267,6 +308,61 @@ mod tests {
 
     fn view(n: usize) -> HashMap<String, NodeView> {
         (0..n).map(|i| (format!("peer{i}"), node(4096))).collect()
+    }
+
+    #[test]
+    fn serving_is_every_healthy_holder_on_the_current_version() {
+        let mut nodes = view(5);
+        let put = |nodes: &mut HashMap<String, NodeView>, p: &str, a: HeldApp| {
+            nodes.get_mut(p).unwrap().apps.insert("app1".into(), a);
+        };
+        put(&mut nodes, "peer0", held("app1", AppRole::Primary, 1, None, true));
+        put(&mut nodes, "peer2", held("app1", AppRole::Primary, 1, None, true));
+        put(&mut nodes, "peer1", held("app1", AppRole::Primary, 1, None, true));
+        let mut sick = held("app1", AppRole::Primary, 1, None, true);
+        sick.healthy = false;
+        put(&mut nodes, "peer3", sick);
+        let mut old = held("app1", AppRole::Primary, 1, None, true);
+        old.seq = 0;
+        put(&mut nodes, "peer4", old);
+        assert_eq!(
+            serving("app1", 1, &nodes),
+            vec!["peer0".to_string(), "peer1".into(), "peer2".into()],
+            "sorted; an unhealthy holder and one on an older version are left out"
+        );
+        assert!(serving("app2", 1, &nodes).is_empty());
+        nodes.get_mut("peer1").unwrap().apps.get_mut("app1").unwrap().role = AppRole::Standby;
+        assert_eq!(serving("app1", 1, &nodes).len(), 2, "a standby serves nothing");
+    }
+
+    #[test]
+    fn rotated_round_robins_and_keeps_the_rest_as_failover() {
+        let p: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let firsts: Vec<String> = (0..6).map(|t| rotated(&p, t)[0].clone()).collect();
+        assert_eq!(firsts, ["a", "b", "c", "a", "b", "c"]);
+        assert_eq!(rotated(&p, 1), vec!["b", "c", "a"]);
+        assert!(rotated(&[], 7).is_empty());
+    }
+
+    #[test]
+    fn affine_is_stable_per_visitor_and_spreads_visitors() {
+        let p: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let first = affine("app1", "203.0.113.9", &p);
+        assert_eq!(first.len(), 3);
+        assert_eq!(first, affine("app1", "203.0.113.9", &p), "same visitor, same order");
+        let firsts: HashSet<String> = (0..60)
+            .map(|i| affine("app1", &format!("198.51.100.{i}"), &p)[0].clone())
+            .collect();
+        assert_eq!(firsts.len(), 3, "visitors land on every holder");
+        // A holder leaving moves only the visitors it had.
+        let without_c: Vec<String> = vec!["a".into(), "b".into()];
+        for i in 0..60 {
+            let k = format!("198.51.100.{i}");
+            let before = affine("app1", &k, &p)[0].clone();
+            if before != "c" {
+                assert_eq!(affine("app1", &k, &without_c)[0], before);
+            }
+        }
     }
 
     #[test]

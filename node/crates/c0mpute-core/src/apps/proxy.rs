@@ -56,11 +56,94 @@ mod serde_bytes_b64 {
     }
 }
 
+/// Set by a holder on its own 503 when it does not run the app (the request
+/// never reached a container), so a gateway round-robining over holders
+/// tries the next one. Dropped from container responses (an app cannot ask
+/// for its requests to be repeated elsewhere) and from what visitors see.
+pub const NOT_SERVING: &str = "x-c0mpute-not-serving";
+
+/// The holder answered that it does not run the app.
+pub fn not_serving(r: &HttpResp) -> bool {
+    r.status == 503 && r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(NOT_SERVING))
+}
+
+/// Cookie a gateway sets to keep a visitor on the holder that served them
+/// (sticky sessions): a stateless app may still keep sessions in memory.
+/// Its value is the holder's peer id, which is public; a visitor who edits
+/// it can only pick another holder that is serving the app.
+pub const AFFINITY_COOKIE: &str = "c0mpute_app_aff";
+
+fn header<'a>(req: &'a HttpReq, name: &str) -> impl Iterator<Item = &'a str> {
+    req.headers
+        .iter()
+        .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// The value of cookie `name` on the request.
+pub fn cookie(req: &HttpReq, name: &str) -> Option<String> {
+    header(req, "cookie")
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.trim().to_string())
+}
+
+/// Remove cookie `name` from the request (the app never sees ours).
+pub fn strip_cookie(req: &mut HttpReq, name: &str) {
+    for (k, v) in req.headers.iter_mut() {
+        if k.eq_ignore_ascii_case("cookie") {
+            *v = v
+                .split(';')
+                .map(str::trim)
+                .filter(|kv| kv.split_once('=').map(|(k, _)| k) != Some(name) && !kv.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ");
+        }
+    }
+    req.headers
+        .retain(|(k, v)| !(k.eq_ignore_ascii_case("cookie") && v.is_empty()));
+}
+
+/// The visitor's address as the gateway saw it (the first
+/// `X-Forwarded-For` hop, which [`wrap`] sets), else empty.
+pub fn client_key(req: &HttpReq) -> String {
+    header(req, "x-forwarded-for")
+        .next()
+        .and_then(|v| v.split(',').next())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// `Set-Cookie` pinning a visitor to `peer`, scoped to the app's path
+/// (`X-Forwarded-Prefix`, or `/` on its own domain).
+pub fn affinity_set_cookie(req: &HttpReq, peer: &str) -> String {
+    let path = header(req, "x-forwarded-prefix")
+        .next()
+        .map(|p| format!("{}/", p.trim_end_matches('/')))
+        .unwrap_or_else(|| "/".into());
+    let secure = header(req, "x-forwarded-proto").next() == Some("https");
+    format!(
+        "{AFFINITY_COOKIE}={peer}; Path={path}; Max-Age=86400; HttpOnly; SameSite=Lax{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+/// Methods a gateway may send to another holder after a failed attempt,
+/// which may still have reached the app (RFC 9110 idempotent methods).
+pub fn idempotent(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
+    )
+}
+
 /// Hop-by-hop and spoofable headers that never cross the proxy.
 fn dropped(name: &str) -> bool {
     matches!(
         name,
-        "connection"
+        NOT_SERVING
+            | "connection"
             | "keep-alive"
             | "proxy-connection"
             | "proxy-authenticate"
@@ -212,6 +295,67 @@ pub fn unavailable(msg: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_serving_marker_is_ours_alone() {
+        let ours = HttpResp {
+            status: 503,
+            headers: vec![(NOT_SERVING.into(), "1".into())],
+            body: vec![],
+        };
+        assert!(not_serving(&ours));
+        let app_503 = HttpResp {
+            status: 503,
+            headers: vec![],
+            body: vec![],
+        };
+        assert!(!not_serving(&app_503), "an app's own 503 is its answer");
+        // Never shown to a visitor, and an app cannot set it: container
+        // headers pass the same filter.
+        assert!(dropped(NOT_SERVING));
+        let resp = into_response(ours);
+        assert!(resp.headers().get(NOT_SERVING).is_none());
+    }
+
+    #[test]
+    fn affinity_cookie_is_read_stripped_and_scoped() {
+        let mut req = HttpReq {
+            app_id: "a".into(),
+            method: "GET".into(),
+            path: "/".into(),
+            headers: vec![
+                ("cookie".into(), format!("sid=1; {AFFINITY_COOKIE}=12D3peer; theme=dark")),
+                ("x-forwarded-for".into(), "203.0.113.9, 10.0.0.1".into()),
+                ("x-forwarded-proto".into(), "https".into()),
+                ("x-forwarded-prefix".into(), "/a/abc".into()),
+            ],
+            body: vec![],
+        };
+        assert_eq!(cookie(&req, AFFINITY_COOKIE).as_deref(), Some("12D3peer"));
+        assert_eq!(cookie(&req, "sid").as_deref(), Some("1"));
+        assert_eq!(client_key(&req), "203.0.113.9");
+        let sc = affinity_set_cookie(&req, "12D3other");
+        assert!(sc.starts_with(&format!("{AFFINITY_COOKIE}=12D3other; Path=/a/abc/;")), "{sc}");
+        assert!(sc.ends_with("; Secure"));
+        strip_cookie(&mut req, AFFINITY_COOKIE);
+        assert_eq!(cookie(&req, AFFINITY_COOKIE), None);
+        assert_eq!(cookie(&req, "theme").as_deref(), Some("dark"), "the app's cookies stay");
+        // Only ours: the header goes.
+        let mut only = req.clone();
+        only.headers = vec![("cookie".into(), format!("{AFFINITY_COOKIE}=x"))];
+        strip_cookie(&mut only, AFFINITY_COOKIE);
+        assert!(only.headers.is_empty());
+    }
+
+    #[test]
+    fn only_idempotent_methods_are_retried_elsewhere() {
+        for m in ["GET", "head", "OPTIONS", "PUT", "DELETE"] {
+            assert!(idempotent(m), "{m}");
+        }
+        for m in ["POST", "PATCH", "CONNECT"] {
+            assert!(!idempotent(m), "{m}");
+        }
+    }
 
     #[test]
     fn wrap_strips_hop_by_hop_and_spoofed_forwarding() {
