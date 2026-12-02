@@ -35,6 +35,8 @@ const META: &str =
     "CASE jsonb_typeof(metadata) WHEN 'string' THEN (metadata#>>'{}')::jsonb ELSE metadata END";
 const TMETA: &str =
     "CASE jsonb_typeof(t.metadata) WHEN 'string' THEN (t.metadata#>>'{}')::jsonb ELSE t.metadata END";
+/// Answers stick to the sources: low sampling temperature.
+const ANSWER_TEMPERATURE: f32 = 0.2;
 /// Texts per `embed.text` job (the workload takes up to [`embed::MAX_TEXTS`]).
 const EMBED_BATCH_TEXTS: usize = 64;
 /// JSON bytes of texts per `embed.text` job, under its 1 MiB spec limit.
@@ -520,7 +522,7 @@ impl Net {
         max_tokens: u32,
         timeout: Duration,
     ) -> Result<String> {
-        let mut spec = json!({"v": 1, "messages": messages, "max_tokens": max_tokens.clamp(1, inference::MAX_TOKENS)});
+        let mut spec = json!({"v": 1, "messages": messages, "max_tokens": max_tokens.clamp(1, inference::MAX_TOKENS), "temperature": ANSWER_TEMPERATURE});
         if let Some(m) = model {
             spec["model"] = json!(m);
         }
@@ -551,7 +553,7 @@ async fn answer_signed_in(
     max_tokens: u32,
 ) -> Result<String> {
     let url = crate::ai_chat::base_url(None);
-    let mut body = json!({"messages": messages, "stream": false, "max_tokens": max_tokens});
+    let mut body = json!({"messages": messages, "stream": false, "max_tokens": max_tokens, "temperature": ANSWER_TEMPERATURE});
     if let Some(m) = model {
         body["model"] = json!(m);
     }
