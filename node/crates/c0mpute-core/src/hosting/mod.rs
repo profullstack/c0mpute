@@ -72,6 +72,17 @@ pub const TARGET_REPLICAS: usize = 3;
 /// lets go at once. Between the target and this, free copies are trimmed back
 /// to the target only after a grace period (see [`replicas::releases`]).
 pub const MAX_REPLICAS: usize = 5;
+/// Smallest site worth taking as a volunteer copy ([`Hosting::volunteer`]):
+/// below this the duplicate costs little and checking it costs a manifest
+/// fetch.
+const VOLUNTEER_MIN_BYTES: u64 = 64 * 1024 * 1024;
+/// New sites checked for shared bytes per repair round (each may fetch a
+/// manifest and read the chunk lists of held sites).
+const VOLUNTEER_CHECKS_PER_ROUND: usize = 8;
+/// Chunks sampled from a site to judge whether its bytes are already here.
+const OVERLAP_SAMPLE: usize = 64;
+/// Overlap verdicts kept, by manifest hash.
+const OVERLAP_CACHE: usize = 4096;
 /// `[hosting] max_bytes = 0` (the default): the budget follows the disk, see
 /// [`auto_budget`].
 pub const DEFAULT_MAX_BYTES: u64 = 0;
@@ -238,6 +249,12 @@ pub struct Held {
     /// ([`stripe::encode_groups`]). Absent = the whole site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<String>,
+    /// This copy rides on bytes the node keeps for another site (it was
+    /// taken because they were already here, see [`Hosting::volunteer`]):
+    /// letting it go frees no disk, so it is released last. Absent (false)
+    /// from older nodes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 /// Sites this node holds, persisted next to the chunk store.
@@ -248,6 +265,10 @@ struct Catalog {
     /// in `sites` without an entry is held whole.
     #[serde(default)]
     stripes: HashMap<String, BTreeSet<u32>>,
+    /// Sites whose copy here was taken because their bytes were already
+    /// here for a lower-id site (see [`Hosting::volunteer`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    shared: BTreeSet<String>,
 }
 
 struct Inner {
@@ -280,6 +301,12 @@ struct Inner {
     /// would leave the copy under way with a hole. See [`Inflight`].
     inflight: std::sync::Mutex<HashMap<u64, (SiteRecord, Option<BTreeSet<u32>>)>>,
     inflight_next: std::sync::atomic::AtomicU64,
+    /// Copies being taken as volunteers (see [`Hosting::volunteer`]): marked
+    /// shared in the catalog once held.
+    volunteering: std::sync::Mutex<HashSet<String>>,
+    /// Whether a site version's bytes are already here for a lower-id site,
+    /// by manifest hash (see [`Hosting::rides_on_lower_site`]).
+    overlap: std::sync::Mutex<HashMap<String, bool>>,
     /// Sites whose copy keeps failing: (record seq, failures in a row, not
     /// before). See [`retry_wait`].
     retry_at: std::sync::Mutex<HashMap<String, (u64, u32, Instant)>>,
@@ -336,6 +363,7 @@ struct Inner {
     own_receipts: RwLock<Vec<Receipt>>,
     receipts_path: Option<PathBuf>,
     disk_override: Option<(u64, u64)>,
+    volunteer_min_bytes: u64,
     /// This node's failure domain, worked out once (see [`failure_domain`]).
     machine: std::sync::OnceLock<Option<String>>,
     /// The operator's `[moderation]` policy (DIP-0036), when one is set: a
@@ -429,6 +457,9 @@ pub struct Options {
     /// Pretend the disk has (free, total) bytes instead of asking the OS.
     /// For tests on machines whose disk is below the free-disk floor.
     pub disk_override: Option<(u64, u64)>,
+    /// Smallest site taken as a volunteer copy (see [`Hosting::volunteer`]).
+    /// Tests lower it.
+    pub volunteer_min_bytes: u64,
     /// `[gateway] site_host_suffix`: serve each site on its own host under
     /// this suffix. `None`: as this machine is configured
     /// ([`origin::configured`]); `Some("")`: off whatever is configured.
@@ -469,6 +500,7 @@ impl Default for Options {
             payout: None,
             receipts_path: None,
             disk_override: None,
+            volunteer_min_bytes: VOLUNTEER_MIN_BYTES,
             site_host_suffix: None,
             sandbox_shared_sites: None,
             moderation: None,
@@ -559,6 +591,8 @@ impl Hosting {
             replicating: RwLock::new(HashSet::new()),
             inflight: std::sync::Mutex::new(HashMap::new()),
             inflight_next: std::sync::atomic::AtomicU64::new(0),
+            volunteering: std::sync::Mutex::new(HashSet::new()),
+            overlap: std::sync::Mutex::new(HashMap::new()),
             retry_at: std::sync::Mutex::new(HashMap::new()),
             turn: AtomicUsize::new(0),
             stopped: std::sync::atomic::AtomicBool::new(false),
@@ -593,6 +627,7 @@ impl Hosting {
             own_receipts: RwLock::new(own_receipts),
             receipts_path: opts.receipts_path,
             disk_override: opts.disk_override,
+            volunteer_min_bytes: opts.volunteer_min_bytes,
             machine: std::sync::OnceLock::new(),
             moderation: opts.moderation,
             policy: std::sync::Mutex::new(policy_state),
@@ -682,7 +717,7 @@ impl Hosting {
         let mut rx = self.0.net.messages();
         tokio::spawn(async move {
             // Partial holding lists from multi-part announcements.
-            type Part = (u32, HashMap<String, (String, u64)>, HashMap<String, BTreeSet<u32>>);
+            type Part = (u32, HashMap<String, (String, u64)>, HashMap<String, BTreeSet<u32>>, HashSet<String>);
             let mut partial: HashMap<String, Part> = HashMap::new();
             // When each unfinished list began: one that never completes goes.
             let mut partial_at: HashMap<String, Instant> = HashMap::new();
@@ -745,9 +780,9 @@ impl Hosting {
                         }
                         let entry = partial
                             .entry(source.clone())
-                            .or_insert((0, HashMap::new(), HashMap::new()));
+                            .or_insert((0, HashMap::new(), HashMap::new(), HashSet::new()));
                         if part == 0 {
-                            *entry = (0, HashMap::new(), HashMap::new());
+                            *entry = (0, HashMap::new(), HashMap::new(), HashSet::new());
                             partial_at.insert(source.clone(), Instant::now());
                         }
                         partial_at.entry(source.clone()).or_insert_with(Instant::now);
@@ -760,11 +795,14 @@ impl Hosting {
                                 };
                                 entry.2.insert(s.site_id.clone(), gs);
                             }
+                            if s.shared {
+                                entry.3.insert(s.site_id.clone());
+                            }
                             entry.1.insert(s.site_id, (s.manifest, s.seq));
                         }
                         entry.0 += 1;
                         if part + 1 >= parts {
-                            let (_, all, groups) = partial.remove(&source).unwrap_or_default();
+                            let (_, all, groups, shared) = partial.remove(&source).unwrap_or_default();
                             partial_at.remove(&source);
                             let price = price.as_deref().and_then(|p| crate::payments::parse_usd(p).ok());
                             let payout = payout.filter(|p| p.valid());
@@ -784,6 +822,7 @@ impl Hosting {
                             map.set_full(&source, full);
                             map.set_room(&source, room_gib);
                             map.set_machine(&source, machine.filter(|m| m.len() <= 64));
+                            map.set_shared(&source, shared);
                         }
                     }
                     HostingMsg::Receipt { receipt } => {
@@ -825,6 +864,7 @@ impl Hosting {
                     manifest: r.manifest.clone(),
                     seq: r.seq,
                     groups: cat.stripes.get(&r.site_id).map(stripe::encode_groups),
+                    shared: cat.shared.contains(&r.site_id),
                 })
                 .collect();
             let mine = cat
@@ -880,6 +920,8 @@ impl Hosting {
             map.set_full(&self.0.me, full);
             map.set_room(&self.0.me, room_gib);
             map.set_machine(&self.0.me, machine.clone());
+            let shared = held.iter().filter(|h| h.shared).map(|h| h.site_id.clone()).collect();
+            map.set_shared(&self.0.me, shared);
         }
         // Split by count and by size: group bitmaps make striped entries big.
         let mut chunks: Vec<Vec<Held>> = vec![Vec::new()];
@@ -1142,7 +1184,7 @@ impl Hosting {
         // chosen, fail, and hold the slot from the next ranked node).
         let can_take = self.0.hosts && !self.is_full().await;
         let mut asks = Asks::new(self.0.proving.lock().expect("proving").clone());
-        let (whole, striped): (Vec<(SiteRecord, Action)>, Vec<SiteRecord>) = {
+        let (whole, striped, volunteer): (Vec<(SiteRecord, Action)>, Vec<SiteRecord>, Vec<SiteRecord>) = {
             let mut map = self.0.map.write().await;
             let now = Instant::now();
             let now_secs = crate::payments::now_secs();
@@ -1162,6 +1204,8 @@ impl Hosting {
                 .retain(|s, _| map.records.contains_key(s));
             let mut whole: Vec<(SiteRecord, Action)> = Vec::new();
             let mut striped = Vec::new();
+            // Sites this node may take for free (see [`Hosting::volunteer`]).
+            let mut volunteer: Vec<SiteRecord> = Vec::new();
             // Sites (by place in `whole`) whose unproven holders are to be
             // asked, and sites this node is building standing for.
             let mut doubted: Vec<(usize, Vec<String>)> = Vec::new();
@@ -1215,6 +1259,19 @@ impl Hosting {
                         .collect();
                     standing.push((r.clone(), due));
                 }
+                if a == Action::Nothing
+                    && can_take
+                    && r.size >= self.0.volunteer_min_bytes
+                    && !holders.is_empty()
+                    && holders.len() < MAX_REPLICAS
+                    && !holders.iter().any(|p| *p == self.0.me)
+                    && !map.refuses(&r.site_id, &self.0.me)
+                    // Every copy already rides on bytes kept anyway: taking
+                    // one more saves nothing anywhere.
+                    && holders.iter().any(|p| !map.is_shared(&r.site_id, p))
+                {
+                    volunteer.push(r.clone());
+                }
                 whole.push((r.clone(), a));
             }
             // The round's challenges go first to sites already waiting on
@@ -1238,9 +1295,10 @@ impl Hosting {
             for (rec, due) in standing {
                 asks.take(&rec, due, PROOF_ASKS_PER_SITE);
             }
-            (whole, striped)
+            (whole, striped, volunteer)
         };
         self.spawn_proofs(std::mem::take(&mut asks.list));
+        self.volunteer(volunteer).await;
         for (rec, action) in whole {
             // A site we hold whose record moved on: fetch the new version.
             let stale = self
@@ -1272,6 +1330,112 @@ impl Hosting {
         for rec in striped {
             self.repair_striped(rec).await;
         }
+    }
+
+    /// Take copies whose bytes are already here: network-wide dedupe.
+    ///
+    /// A node stores a chunk once however many sites use it, but placement
+    /// ranks nodes by site id, so the same bytes published as two sites
+    /// (two owners uploading one file) would land on two sets of nodes and
+    /// cost twice the copies. Here a hosting node that holds a lower-id site
+    /// carrying most of a site's bytes takes a copy of it (free: nothing to
+    /// store, little to fetch), up to [`MAX_REPLICAS`], and announces it as
+    /// shared; the over-target trim then releases the unshared copies first
+    /// ([`replicas::releases_keeping`]). Duplicates settle on the nodes of
+    /// the lowest site id carrying them, which every node works out the same
+    /// way, so two copies never swap places.
+    async fn volunteer(&self, candidates: Vec<SiteRecord>) {
+        let mut checks = 0;
+        for rec in candidates {
+            let check = checks < VOLUNTEER_CHECKS_PER_ROUND;
+            let rides = match self.rides_cached(&rec, check).await {
+                Some(v) => v,
+                None => continue,
+            };
+            if check {
+                checks += 1;
+            }
+            if !rides
+                || self.0.replicating.read().await.contains(&rec.site_id)
+                || self.retry_held_back(&rec, Instant::now())
+                || self.policy_refuses(&rec)
+            {
+                continue;
+            }
+            info!(site = %rec.site_id, name = %rec.name, "hosting: taking a copy whose bytes are already here");
+            self.0
+                .volunteering
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(rec.site_id.clone());
+            self.spawn_replicate(rec);
+        }
+    }
+
+    /// [`Self::rides_on_lower_site`], cached by manifest hash. `None` when
+    /// not known yet and `check` is false.
+    async fn rides_cached(&self, rec: &SiteRecord, check: bool) -> Option<bool> {
+        if let Some(v) = self.0.overlap.lock().unwrap_or_else(|e| e.into_inner()).get(&rec.manifest) {
+            return Some(*v);
+        }
+        if !check {
+            return None;
+        }
+        let v = self.rides_on_lower_site(rec).await;
+        let mut cache = self.0.overlap.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= OVERLAP_CACHE {
+            cache.clear();
+        }
+        cache.insert(rec.manifest.clone(), v);
+        Some(v)
+    }
+
+    /// Whether most of `rec`'s bytes (by a sample of its chunks) are here
+    /// for a site this node holds whole whose id is lower. Inline manifests
+    /// only: a parted one belongs to a site big enough to be striped soon.
+    async fn rides_on_lower_site(&self, rec: &SiteRecord) -> bool {
+        let Ok(m) = self.manifest(rec).await else {
+            return false;
+        };
+        let Manifest::Inline(sm) = &*m else {
+            return false;
+        };
+        let all = sm.chunk_hashes();
+        if all.is_empty() {
+            return false;
+        }
+        let step = all.len().div_ceil(OVERLAP_SAMPLE).max(1);
+        let sample: HashSet<String> = all.into_iter().step_by(step).collect();
+        let need = (sample.len() * 9).div_ceil(10);
+        let mut here = 0;
+        for h in &sample {
+            if let Ok(hash) = Hash::from_hex(h)
+                && self.0.store.has(&hash).await
+            {
+                here += 1;
+            }
+        }
+        if here < need {
+            return false;
+        }
+        let lower: Vec<SiteRecord> = {
+            let cat = self.0.catalog.read().await;
+            cat.sites
+                .values()
+                .filter(|y| y.site_id < rec.site_id && !cat.stripes.contains_key(&y.site_id))
+                .cloned()
+                .collect()
+        };
+        for y in lower {
+            let Ok(ym) = self.manifest(&y).await else {
+                continue;
+            };
+            let set = self.chunk_set(&y.site_id, &ym).await;
+            if sample.iter().filter(|h| set.contains(*h)).count() >= need {
+                return true;
+            }
+        }
+        false
     }
 
     /// One striped site: work out which groups this node should take or let
@@ -1518,6 +1682,7 @@ impl Hosting {
                 }
                 Err(e) => h.replicate_failed(&rec, &e),
             }
+            h.0.volunteering.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             h.0.replicating.write().await.remove(&id);
         });
     }
@@ -1710,10 +1875,27 @@ impl Hosting {
         // copy is deleted and the error is a [`policy::PolicyRefused`].
         self.policy_admit(rec, &manifest).await?;
         {
+            let volunteered = self
+                .0
+                .volunteering
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&rec.site_id);
+            // A copy whose bytes were here already rides on them, however
+            // it came to be taken (the rendezvous fill may pick a node that
+            // holds the lower site too).
+            let volunteered = volunteered
+                || (rec.size >= self.0.volunteer_min_bytes && self.rides_cached(rec, true).await.unwrap_or(false));
             let mut cat = self.0.catalog.write().await;
             cat.sites.insert(rec.site_id.clone(), rec.clone());
             cat.stripes.remove(&rec.site_id);
+            if volunteered {
+                cat.shared.insert(rec.site_id.clone());
+            }
         }
+        // What is here changed: a site judged not to ride on held bytes may
+        // ride on this one.
+        self.0.overlap.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.save_catalog().await;
         if let Some(old) = previous
             && old.manifest != rec.manifest
@@ -2026,6 +2208,7 @@ impl Hosting {
             if mine.is_empty() {
                 cat.stripes.remove(site_id);
                 cat.sites.remove(site_id);
+                cat.shared.remove(site_id);
             }
             rec
         };
@@ -2044,7 +2227,11 @@ impl Hosting {
         let Some(rec) = self.0.catalog.write().await.sites.remove(site_id) else {
             return Ok(());
         };
-        self.0.catalog.write().await.stripes.remove(site_id);
+        {
+            let mut cat = self.0.catalog.write().await;
+            cat.stripes.remove(site_id);
+            cat.shared.remove(site_id);
+        }
         self.save_catalog().await;
         // Tell the network first, and keep the chunks (still served to
         // fetches and challenges) until peers have certainly seen that we no
@@ -4546,6 +4733,7 @@ mod tests {
                 manifest: "f".repeat(64),
                 seq: u64::MAX,
                 groups: Some(g.clone()),
+                shared: false,
             })
             .collect();
         let bytes = serde_json::to_vec(&HostingMsg::Holding {
@@ -4603,6 +4791,7 @@ mod tests {
                 manifest: "b".into(),
                 seq: 1,
                 groups: None,
+                shared: false,
             }],
             part: 0,
             parts: 1,
@@ -4635,6 +4824,7 @@ mod tests {
                 manifest: "f".repeat(64),
                 seq: u64::MAX,
                 groups: None,
+                shared: false,
             })
             .collect();
         let bytes = serde_json::to_vec(&HostingMsg::Holding {
