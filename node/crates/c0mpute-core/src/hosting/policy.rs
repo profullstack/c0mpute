@@ -435,6 +435,14 @@ impl Hosting {
     /// its chunks for one holder TTL, as a released surplus copy does, so a
     /// challenger that still lists this node is answered meanwhile.
     async fn policy_refuse(&self, rec: &SiteRecord, labeler: &str, val: &str, flagged: Vec<[u8; 32]>, chunk: Option<String>) {
+        // A refused copy is no longer under way: its fetch's pin must not
+        // keep the very chunks this deletes. Other copies under way still
+        // pin the chunks they share with it.
+        self.0
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, (r, _)| r.site_id != rec.site_id);
         let held = {
             let mut cat = self.0.catalog.write().await;
             cat.stripes.remove(&rec.site_id);
