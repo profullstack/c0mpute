@@ -728,18 +728,16 @@ impl Workspace {
             }
             Backend::Devvm { bin } => {
                 let common: &[&str] = &["--here", "--no-input"];
-                let (cpus, mem, disk) = (
-                    format!("{}", self.cfg.cpus.ceil().max(1.0) as u64),
-                    format!("{}", (self.cfg.memory_mb / 1024).max(1)),
-                    format!("{}", (self.cfg.disk_mb / 1024).max(8)),
-                );
+                let (cpus, mem) = (format!("{}", self.cfg.cpus.ceil().max(1.0) as u64), format!("{}", (self.cfg.memory_mb / 1024).max(1)));
                 let net = if self.cfg.network { "internet" } else { "none" };
                 // Create on first use: a VM with no toolchains, agents, layers,
-                // ports or network, at the operator's size. Its shell exits at
-                // once (stdin is closed).
-                let sized: [&str; 16] = [
-                    "--tools", "none", "--agents", "none", "--layers", "none", "--ports", "none", "--network", net, "--cpus", &cpus, "--memory", &mem, "--disk", &disk,
-                ];
+                // ports or network, at the operator's CPUs and memory. Its shell
+                // exits at once (stdin is closed). No --disk: devvm needs it at
+                // least the image's (100 GiB, a sparse file) and cannot shrink it,
+                // so `--disk 8` failed every first run on a real node (2026-12-02:
+                // "disk is 100 GiB, and a disk can't shrink to 8 GiB"). `disk_mb`
+                // caps the owner's folder, which is what the VM mounts.
+                let sized: [&str; 14] = ["--tools", "none", "--agents", "none", "--layers", "none", "--ports", "none", "--network", net, "--cpus", &cpus, "--memory", &mem];
                 let create: Vec<&str> = [common, &sized[..]].concat();
                 let host_args: Vec<&str> = [&["host"][..], common, &["--ssh-config"][..]].concat();
                 let host = match devvm_in(bin, dir, &host_args, Duration::from_secs(600)).await {
