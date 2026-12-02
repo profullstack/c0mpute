@@ -37,9 +37,18 @@ pub enum CrackCmd {
     Run {
         /// File with the hash list (one hash per line).
         hashes: PathBuf,
-        /// hashcat hash-mode (-m), e.g. 0 = MD5, 1000 = NTLM.
+        /// hashcat hash-mode (-m), e.g. 0 = MD5, 1000 = NTLM. Required for the
+        /// hashcat engine; ignored by John (which uses --jtr-format).
         #[arg(long = "mode")]
-        hash_mode: i64,
+        hash_mode: Option<i64>,
+        /// Cracking engine: hashcat (GPU or CPU) or john (CPU only). John
+        /// handles hashes hashcat has no kernel for, e.g. yescrypt ($y$).
+        #[arg(long, default_value = "hashcat")]
+        engine: String,
+        /// John the Ripper --format when --engine john, e.g. `crypt` for a
+        /// system yescrypt/sha512crypt hash, `gost`, `bcrypt`.
+        #[arg(long = "jtr-format")]
+        jtr_format: Option<String>,
         /// wordlist | mask.
         #[arg(long, default_value = "wordlist")]
         attack: String,
@@ -133,6 +142,8 @@ pub async fn run(cmd: CrackCmd, config_path: &Path) -> Result<()> {
         CrackCmd::Run {
             hashes,
             hash_mode,
+            engine,
+            jtr_format,
             attack,
             wordlist,
             rules,
@@ -149,6 +160,20 @@ pub async fn run(cmd: CrackCmd, config_path: &Path) -> Result<()> {
             if bytes.is_empty() || bytes.len() > crack::MAX_HASHES_BYTES {
                 anyhow::bail!("the hash list must be between 1 byte and {} MiB", crack::MAX_HASHES_BYTES >> 20);
             }
+            let engine = engine.to_ascii_lowercase();
+            if engine != "hashcat" && engine != "john" {
+                anyhow::bail!("--engine must be 'hashcat' or 'john'");
+            }
+            // John runs only on the CPU backend (no GPU kernel); route it there
+            // instead of silently falling back to hashcat on the runner.
+            let backend = if engine == "john" { "cpu".to_string() } else { backend };
+            let hash_mode = match (engine.as_str(), hash_mode) {
+                ("hashcat", None) => anyhow::bail!("--mode is required for the hashcat engine (e.g. --mode 1800 for sha512crypt)"),
+                (_, m) => m.unwrap_or(0),
+            };
+            if engine == "john" && jtr_format.is_none() {
+                anyhow::bail!("--jtr-format is required for --engine john (e.g. --jtr-format crypt for a $y$/$6$ system hash)");
+            }
             let result = c0mpute_core::jobs_gateway::submit_once_with_input(
                 crack::WORKLOAD_RUN,
                 Some(bytes),
@@ -157,6 +182,8 @@ pub async fn run(cmd: CrackCmd, config_path: &Path) -> Result<()> {
                     let did = did.unwrap_or_else(|| format!("did:peer:{peer}"));
                     let mut spec = serde_json::json!({
                         "hash_mode": hash_mode,
+                        "engine": engine,
+                        "jtr_format": jtr_format,
                         "attack": attack,
                         "wordlist": wordlist,
                         "rules": rules,
