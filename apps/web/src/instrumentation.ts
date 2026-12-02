@@ -62,6 +62,13 @@ export async function register() {
   } catch (e) {
     console.error("marketers: could not start", e);
   }
+  // Rent-a-GPU on cloud providers: bill each hour, renew, delete ended boxes.
+  try {
+    const { startGpuRentals } = await import("./lib/gpu-cloud/server");
+    startGpuRentals();
+  } catch (e) {
+    console.error("gpu rentals: could not start", e);
+  }
   // Rent-a-builder (DIP 0042): start the builder runs that are due.
   try {
     const { startBuilders } = await import("./lib/builder/server");
