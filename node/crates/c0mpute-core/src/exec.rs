@@ -207,8 +207,7 @@ pub fn valid_workspace(w: &str) -> bool {
     let b = w.as_bytes();
     (3..=63).contains(&b.len())
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b
-            .iter()
+        && b.iter()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
@@ -450,12 +449,21 @@ async fn prepare_workspace(w: &str, reset: bool) -> Result<u64, String> {
     if reset {
         docker(&sv(&["volume", "rm", "-f", &vol]), Duration::from_secs(120)).await?;
     }
-    let exists = docker(&sv(&["volume", "inspect", "--format", "{{.Name}}", &vol]), Duration::from_secs(30))
-        .await
-        .is_ok();
+    let exists = docker(
+        &sv(&["volume", "inspect", "--format", "{{.Name}}", &vol]),
+        Duration::from_secs(30),
+    )
+    .await
+    .is_ok();
     if !exists {
         docker(
-            &sv(&["volume", "create", "--label", &format!("{WORKSPACE_LABEL}=1"), &vol]),
+            &sv(&[
+                "volume",
+                "create",
+                "--label",
+                &format!("{WORKSPACE_LABEL}=1"),
+                &vol,
+            ]),
             Duration::from_secs(60),
         )
         .await?;
@@ -520,7 +528,10 @@ pub async fn run_with(job: &Job, network_ok: bool, max_workspace_mb: u64) -> Exe
                 workspace_kb = Some(kb);
             }
             Err(e) => {
-                return ExecResult::refused(&job.id, format!("could not prepare the workspace: {e}"));
+                return ExecResult::refused(
+                    &job.id,
+                    format!("could not prepare the workspace: {e}"),
+                );
             }
         }
     }
@@ -787,7 +798,10 @@ mod tests {
             a.windows(pair.len())
                 .any(|w| w.iter().zip(pair).all(|(x, y)| x == y))
         };
-        assert!(has(&["--mount", "type=volume,src=c0ws-app-abc123,dst=/workspace"]));
+        assert!(has(&[
+            "--mount",
+            "type=volume,src=c0ws-app-abc123,dst=/workspace"
+        ]));
         assert!(has(&["-w", "/workspace"]));
         assert!(has(&["-e", "HOME=/workspace"]));
         assert!(has(&["--network", "none"]));
@@ -801,7 +815,10 @@ mod tests {
         let d = du_argv("app-abc123");
         assert!(d.contains(&"type=volume,src=c0ws-app-abc123,dst=/w,readonly".to_string()));
         assert!(d.windows(2).any(|w| w[0] == "--network" && w[1] == "none"));
-        assert_eq!(&d[d.len() - 3..], &["du".to_string(), "-sk".into(), "/w".into()]);
+        assert_eq!(
+            &d[d.len() - 3..],
+            &["du".to_string(), "-sk".into(), "/w".into()]
+        );
     }
 
     #[test]

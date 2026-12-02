@@ -23,7 +23,10 @@ pub const TOKEN_ENV: &str = "COINPAY_ACCESS_TOKEN";
 const TOKEN_FILE: &str = "coinpay-app-token.json";
 
 fn now_s() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub fn token_path() -> Option<PathBuf> {
@@ -47,7 +50,11 @@ pub fn parse_cached(body: &str, now: u64) -> Option<String> {
 pub fn coinpay_token(flag: Option<&str>) -> Option<String> {
     flag.map(str::to_string)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var(TOKEN_ENV).ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var(TOKEN_ENV)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| parse_cached(&std::fs::read_to_string(token_path()?).ok()?, now_s()))
         .map(|s| s.trim().to_string())
 }
@@ -59,7 +66,12 @@ fn save_private(path: &std::path::Path, body: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
         f.write_all(body.as_bytes())?;
     }
     #[cfg(not(unix))]
@@ -71,7 +83,9 @@ fn save_private(path: &std::path::Path, body: &str) -> Result<()> {
 pub fn parse_pairs(raw: &[String], sep: char, what: &str) -> Result<BTreeMap<String, String>> {
     let mut m = BTreeMap::new();
     for p in raw {
-        let (k, v) = p.split_once(sep).ok_or_else(|| anyhow!("{what}: expected KEY{sep}VALUE, got {p:?}"))?;
+        let (k, v) = p
+            .split_once(sep)
+            .ok_or_else(|| anyhow!("{what}: expected KEY{sep}VALUE, got {p:?}"))?;
         let k = k.trim();
         if k.is_empty() {
             bail!("{what}: empty name in {p:?}");
@@ -147,7 +161,10 @@ pub fn call_body(a: &CallArgs) -> Result<Value> {
         args["query"] = json!(parse_pairs(&a.query, '=', "--query")?);
     }
     if !a.headers.is_empty() {
-        let h: BTreeMap<String, String> = parse_pairs(&a.headers, ':', "-H")?.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
+        let h: BTreeMap<String, String> = parse_pairs(&a.headers, ':', "-H")?
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect();
         args["headers"] = json!(h);
     }
     if let Some(d) = &a.data {
@@ -155,7 +172,10 @@ pub fn call_body(a: &CallArgs) -> Result<Value> {
             Some(f) => std::fs::read_to_string(f).with_context(|| format!("read {f}"))?,
             None => d.clone(),
         };
-        args["body"] = serde_json::from_str::<Value>(&raw).ok().filter(|v| v.is_object() || v.is_array()).unwrap_or(Value::String(raw));
+        args["body"] = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .filter(|v| v.is_object() || v.is_array())
+            .unwrap_or(Value::String(raw));
     }
     if let Some(t) = a.timeout {
         args["timeout_ms"] = json!(t.saturating_mul(1000));
@@ -175,7 +195,10 @@ async fn execute(body: &Value, coinpay_flag: Option<&str>) -> Result<(u16, Value
     if let Some(k) = api_key() {
         req = req.bearer_auth(k);
     }
-    let res = req.send().await.with_context(|| format!("POST {site}/v1/tools/execute"))?;
+    let res = req
+        .send()
+        .await
+        .with_context(|| format!("POST {site}/v1/tools/execute"))?;
     let status = res.status().as_u16();
     let text = res.text().await.unwrap_or_default();
     let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "ok": false, "code": "http", "error": text.chars().take(300).collect::<String>() }));
@@ -185,8 +208,23 @@ async fn execute(body: &Value, coinpay_flag: Option<&str>) -> Result<(u16, Value
 /// An `ok: false` (or `{error: {...}}`) answer as one line; exit 1.
 fn fail(status: u16, v: &Value) -> ! {
     let (code, msg) = match v.get("error") {
-        Some(Value::Object(e)) => (e.get("code").and_then(Value::as_str).unwrap_or("error").to_string(), e.get("message").and_then(Value::as_str).unwrap_or("").to_string()),
-        Some(Value::String(s)) => (v.get("code").and_then(Value::as_str).unwrap_or("error").to_string(), s.clone()),
+        Some(Value::Object(e)) => (
+            e.get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("error")
+                .to_string(),
+            e.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        Some(Value::String(s)) => (
+            v.get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("error")
+                .to_string(),
+            s.clone(),
+        ),
         _ => ("error".into(), format!("HTTP {status}")),
     };
     eprintln!("{code}: {msg}");
@@ -198,7 +236,9 @@ fn fail(status: u16, v: &Value) -> ! {
 
 pub async fn exec(a: ExecArgs, json_out: bool, coinpay_flag: Option<&str>) -> Result<()> {
     let stdin = match &a.stdin_file {
-        Some(p) => Some(std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?),
+        Some(p) => {
+            Some(std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?)
+        }
         None => None,
     };
     let body = exec_body(&a, stdin)?;
@@ -258,15 +298,25 @@ pub async fn call(a: CallArgs, json_out: bool, coinpay_flag: Option<&str>) -> Re
 pub async fn login() -> Result<()> {
     let site = base_url(None);
     let http = client()?;
-    let res = http.post(format!("{site}/api/v1/app-tools/login")).timeout(Duration::from_secs(30)).send().await?;
+    let res = http
+        .post(format!("{site}/api/v1/app-tools/login"))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?;
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(crate::ai_chat::api_error(status, &text));
     }
     let v: Value = serde_json::from_str(&text).context("login answer")?;
-    let id = v["login_id"].as_str().ok_or_else(|| anyhow!("login answer has no login_id"))?.to_string();
-    let secret = v["poll_secret"].as_str().ok_or_else(|| anyhow!("login answer has no poll_secret"))?.to_string();
+    let id = v["login_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("login answer has no login_id"))?
+        .to_string();
+    let secret = v["poll_secret"]
+        .as_str()
+        .ok_or_else(|| anyhow!("login answer has no poll_secret"))?
+        .to_string();
     let url = v["url"].as_str().unwrap_or("").to_string();
     let interval = v["interval"].as_u64().unwrap_or(3).clamp(1, 30);
     let expires = v["expires_in"].as_u64().unwrap_or(600).clamp(30, 3600);
@@ -291,11 +341,20 @@ pub async fn login() -> Result<()> {
             202 => continue,
             200 => {
                 let v: Value = serde_json::from_str(&text).context("token answer")?;
-                let tok = v["access_token"].as_str().ok_or_else(|| anyhow!("no access_token in the answer"))?;
+                let tok = v["access_token"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("no access_token in the answer"))?;
                 let exp = now_s() + v["expires_in"].as_u64().unwrap_or(3600);
                 let p = token_path().ok_or_else(|| anyhow!("no config dir"))?;
-                save_private(&p, &serde_json::to_string(&json!({ "access_token": tok, "expires_at": exp }))?)?;
-                eprintln!("Signed in. CoinPay token saved to {} (expires in {} min).", p.display(), (exp - now_s()) / 60);
+                save_private(
+                    &p,
+                    &serde_json::to_string(&json!({ "access_token": tok, "expires_at": exp }))?,
+                )?;
+                eprintln!(
+                    "Signed in. CoinPay token saved to {} (expires in {} min).",
+                    p.display(),
+                    (exp - now_s()) / 60
+                );
                 return Ok(());
             }
             s if s >= 500 => continue,
@@ -311,9 +370,15 @@ mod tests {
 
     #[test]
     fn cached_token_expiry() {
-        assert_eq!(parse_cached(r#"{"access_token":"abc","expires_at":2000}"#, 1000).as_deref(), Some("abc"));
+        assert_eq!(
+            parse_cached(r#"{"access_token":"abc","expires_at":2000}"#, 1000).as_deref(),
+            Some("abc")
+        );
         assert!(parse_cached(r#"{"access_token":"abc","expires_at":1030}"#, 1000).is_none());
-        assert_eq!(parse_cached(r#"{"access_token":"abc"}"#, 1000).as_deref(), Some("abc"));
+        assert_eq!(
+            parse_cached(r#"{"access_token":"abc"}"#, 1000).as_deref(),
+            Some("abc")
+        );
         assert!(parse_cached(r#"{"access_token":""}"#, 1000).is_none());
         assert!(parse_cached("nope", 1000).is_none());
     }
@@ -352,7 +417,10 @@ mod tests {
             method: "post".into(),
             path: "/v1/items".into(),
             data: Some(r#"{"a":1}"#.into()),
-            headers: vec!["Content-Type: application/json".into(), "X-App-Tenant: t1".into()],
+            headers: vec![
+                "Content-Type: application/json".into(),
+                "X-App-Tenant: t1".into(),
+            ],
             query: vec!["limit=5".into()],
             timeout: Some(10),
         };
@@ -364,11 +432,21 @@ mod tests {
         assert_eq!(b["args"]["headers"]["x-app-tenant"], "t1");
         assert_eq!(b["args"]["query"]["limit"], "5");
         assert_eq!(b["args"]["timeout_ms"], 10000);
-        let text = CallArgs { data: Some("hello".into()), ..a };
+        let text = CallArgs {
+            data: Some("hello".into()),
+            ..a
+        };
         assert_eq!(call_body(&text).unwrap()["args"]["body"], "hello");
-        let bad = CallArgs { path: "http://x/".into(), ..text };
+        let bad = CallArgs {
+            path: "http://x/".into(),
+            ..text
+        };
         assert!(call_body(&bad).is_err());
-        let bad = CallArgs { method: "TRACE".into(), path: "/".into(), ..bad };
+        let bad = CallArgs {
+            method: "TRACE".into(),
+            path: "/".into(),
+            ..bad
+        };
         assert!(call_body(&bad).is_err());
     }
 }

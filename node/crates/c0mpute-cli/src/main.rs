@@ -3921,6 +3921,34 @@ mod worker_stop_tests {
     }
 
     #[test]
+    fn app_exec_call_login_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).map(|c| c.command);
+        for word in ["app", "apps"] {
+            match parse(&["c0mpute", word, "exec", "api", "--cwd", "src", "--env", "A=1", "--network", "--", "ls", "-la"]).unwrap() {
+                Some(Cmd::Apps { cmd: AppsCmd::Exec { app, cwd, env, network, cmd, .. } }) => {
+                    assert_eq!(app, "api");
+                    assert_eq!(cwd.as_deref(), Some("src"));
+                    assert_eq!(env, vec!["A=1"]);
+                    assert!(network);
+                    assert_eq!(cmd, vec!["ls", "-la"]);
+                }
+                other => panic!("parsed as {other:?}"),
+            }
+        }
+        assert!(parse(&["c0mpute", "app", "exec", "api"]).is_err(), "a command is required");
+        match parse(&["c0mpute", "app", "call", "api", "POST", "/v1/x", "-d", "{}", "-H", "x-app-a: b", "--query", "k=v"]).unwrap() {
+            Some(Cmd::Apps { cmd: AppsCmd::Call { app, method, path, data, headers, query, .. } }) => {
+                assert_eq!((app.as_str(), method.as_str(), path.as_str()), ("api", "POST", "/v1/x"));
+                assert_eq!(data.as_deref(), Some("{}"));
+                assert_eq!(headers, vec!["x-app-a: b"]);
+                assert_eq!(query, vec!["k=v"]);
+            }
+            other => panic!("parsed as {other:?}"),
+        }
+        assert!(matches!(parse(&["c0mpute", "app", "login"]).unwrap(), Some(Cmd::Apps { cmd: AppsCmd::Login })));
+    }
+
+    #[test]
     fn apps_guard_subcommands_parse() {
         let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).map(|c| c.command);
         for (word, want) in [("install", "Install"), ("status", "Status"), ("remove", "Remove")] {
