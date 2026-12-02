@@ -212,7 +212,8 @@ describe("controller", () => {
     });
     const base = initialState({
       creds: api.creds,
-      settings: { defaultModel: null, downloadsDir: dir, adultMode: false, preview: "auto", pushNode: null },
+      // Downloads go elsewhere: nothing the controller writes may land in the listed directory.
+      settings: { defaultModel: null, downloadsDir: mkdtempSync(join(tmpdir(), "c0dl-")), adultMode: false, preview: "auto", pushNode: null },
       bench: { bench: null, benchPath: "/x", benchError: null },
       now: NOW,
     });
@@ -222,7 +223,11 @@ describe("controller", () => {
     for (let i = 0; i < 100 && !body; i++) await new Promise((r) => setTimeout(r, 20));
     const sent = JSON.parse(body).messages.at(-1).content as string;
     // ls -Srt: smallest first; multi-line output goes out fenced.
-    expect(sent.startsWith("\n```\ntiny.txt\nhuge.bin\n```\n")).toBe(true);
+    // ls -Srt: smallest first, fenced (several lines). Order, not byte-exactness: runners differ.
+    const fenced = /^\n```\n([\s\S]*?)\n```\n/.exec(sent)?.[1]?.split("\n") ?? [];
+    expect(fenced).toContain("tiny.txt");
+    expect(fenced).toContain("huge.bin");
+    expect(fenced.indexOf("tiny.txt")).toBeLessThan(fenced.indexOf("huge.bin"));
     expect(sent).toContain("⚡ \\$(ls -Srt) → this machine (");
     // Nothing left that the server would run again on the network.
     expect(findSubstitutions(sent)).toEqual([]);
