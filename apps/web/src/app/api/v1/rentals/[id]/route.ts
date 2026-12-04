@@ -1,4 +1,4 @@
-import { currentUser, json, unauthorized } from "@/lib/chat/server";
+import { clientIp, currentUser, json, unauthorized } from "@/lib/chat/server";
 import { rentalErrorResponse, rentalsService } from "@/lib/rentals/server";
 
 export const dynamic = "force-dynamic";
@@ -11,7 +11,7 @@ export async function GET(req: Request, { params }: Ctx) {
   if (!user) return unauthorized();
   try {
     const { id } = await params;
-    return json({ rental: await rentalsService().get({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }, id) }, 200, { "cache-control": "no-store" });
+    return json({ rental: await rentalsService().get({ id: user.id, coinpay_sub: user.coinpay_sub ?? null, ip_bucket: clientIp(req) }, id) }, 200, { "cache-control": "no-store" });
   } catch (e) {
     return rentalErrorResponse(e);
   }

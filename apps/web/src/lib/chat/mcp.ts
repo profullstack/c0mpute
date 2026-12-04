@@ -147,6 +147,8 @@ export type McpCtx = {
   experts?: ExpertsMcpDeps;
   /** Rent-a-shell / rent-a-desktop (DIP 0038). */
   rentals?: RentalsService;
+  /** The caller's IP bucket (chat/server clientIp): the second key a desktop's free minutes count against. */
+  ip?: string;
   /** Rent-a-GPU on cloud providers (gpu_offers, rent_gpu, ...). */
   gpus?: GpuService;
   /** Rent-a-marketer (DIP 0039). */
@@ -280,7 +282,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         }
         if (RENTAL_TOOL_NAMES.has(name)) {
           if (!ctx.rentals) return fail(id, -32602, `unknown tool: ${name}`);
-          const r = await rentalTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.rentals);
+          const r = await rentalTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null, ip_bucket: ctx.ip ?? null }, ctx.rentals);
           if (r.image) return ok(id, { content: [{ type: "image", data: r.image.data, mimeType: r.image.mimeType }, { type: "text", text: r.text }], isError: false });
           return ok(id, text(r.text, r.isError));
         }

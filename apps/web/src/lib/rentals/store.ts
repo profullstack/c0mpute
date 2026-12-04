@@ -43,6 +43,14 @@ export const RENTALS_SCHEMA = [
      extensions  TEXT NOT NULL DEFAULT '',
      updated_at  TEXT NOT NULL
    )`,
+  // Rent-a-desktop's free minutes (DIP 0048): minutes granted free per key ("u:<user id>" or
+  // "ip:<bucket>") per UTC day.
+  `CREATE TABLE IF NOT EXISTS rent_free_minutes (
+     key      TEXT NOT NULL,
+     day      TEXT NOT NULL,
+     minutes  INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (key, day)
+   )`,
 ];
 
 /**
@@ -60,6 +68,15 @@ export const RENTALS_MIGRATIONS = [
   `ALTER TABLE rentals ADD COLUMN terms TEXT`,
   // Browser sessions: the plugins it starts with ({on, off} store slugs JSON; null: the built-in ones).
   `ALTER TABLE rentals ADD COLUMN extensions TEXT`,
+  // Metered desktops (DIP 0048): the hourly rate agreed with the host (0 until one takes it), the
+  // most the renter will pay per hour, the free minutes granted to this rental so far, and the
+  // caller's IP bucket (the second key its free minutes count against).
+  `ALTER TABLE rentals ADD COLUMN usd_per_hour REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE rentals ADD COLUMN max_usd_per_hour REAL NOT NULL DEFAULT 0`,
+  `ALTER TABLE rentals ADD COLUMN free_minutes INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE rentals ADD COLUMN ip_bucket TEXT`,
+  // A host's asking price for a desktop, USD per hour (null: the default rate).
+  `ALTER TABLE rent_hosts ADD COLUMN desktop_usd_per_hour REAL`,
 ];
 
 /** w3bs: a W3BS OS box, the shell contract on the w3bs.org/os:shell image. */
@@ -75,15 +92,27 @@ export const ACTIVE: RentalStatus[] = ["pending", "starting", "running", "stoppi
 export type Rental = {
   id: string;
   user_id: string;
+  /** "" when the renter has no CoinPay account linked (a desktop on free minutes, DIP 0048). */
   coinpay_sub: string;
   kind: RentalKind;
   status: RentalStatus;
   days: number;
   days_paid: number;
   charged_usd: number;
-  /** Browser sessions: the cap in minutes, and the minutes charged so far. 0 for boxes. */
+  /**
+   * Browser sessions: the cap in minutes, and the minutes charged so far. 0 for boxes.
+   * Metered desktops (DIP 0048) use the same pair: the cap, and the minutes granted so far
+   * (free and paid); a desktop row with minutes 0 is an older one sold by the day.
+   */
   minutes: number;
   minutes_paid: number;
+  /** Metered desktops: the agreed hourly rate (0 until a host takes it) and the renter's cap on it. */
+  usd_per_hour: number;
+  max_usd_per_hour: number;
+  /** Metered desktops: free minutes granted to this rental so far. */
+  free_minutes: number;
+  /** Metered desktops: the IP bucket its free minutes also count against (null: none known). */
+  ip_bucket: string | null;
   /** Browser sessions: "direct" (Scallion egress is not offered yet). */
   egress: string | null;
   /** The daily price it was sold at; 0 on rows from before it was stored ($5). */
@@ -117,6 +146,10 @@ const toRental = (r: Row): Rental => ({
   charged_usd: Number(r.charged_usd ?? 0),
   minutes: Number(r.minutes ?? 0),
   minutes_paid: Number(r.minutes_paid ?? 0),
+  usd_per_hour: Number(r.usd_per_hour ?? 0),
+  max_usd_per_hour: Number(r.max_usd_per_hour ?? 0),
+  free_minutes: Number(r.free_minutes ?? 0),
+  ip_bucket: s(r.ip_bucket),
   egress: s(r.egress),
   price_usd_per_day: Number(r.price_usd_per_day ?? 0),
   terms: s(r.terms),
@@ -134,9 +167,9 @@ const toRental = (r: Row): Rental => ({
   updated_at: String(r.updated_at),
 });
 
-const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "egress", "price_usd_per_day", "terms", "extensions", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
+const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "usd_per_hour", "max_usd_per_hour", "free_minutes", "ip_bucket", "egress", "price_usd_per_day", "terms", "extensions", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
 
-export type RentHost = { peer: string; ready: boolean; kinds: string[]; free: number; mac_free: number; seen_at: string };
+export type RentHost = { peer: string; ready: boolean; kinds: string[]; free: number; mac_free: number; seen_at: string; /** Asking price for a desktop, USD per hour (null: the default). */ desktop_usd_per_hour?: number | null };
 
 export function createRentalsStore(sql: Sql) {
   let ready: Promise<void> | null = null;
@@ -183,9 +216,9 @@ export function createRentalsStore(sql: Sql) {
     async saveHost(h: RentHost): Promise<void> {
       await ensure();
       await sql.run(
-        `INSERT INTO rent_hosts (peer, ready, kinds, free, mac_free, seen_at) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(peer) DO UPDATE SET ready = excluded.ready, kinds = excluded.kinds, free = excluded.free, mac_free = excluded.mac_free, seen_at = excluded.seen_at`,
-        [h.peer, h.ready ? 1 : 0, h.kinds.join(","), h.free, h.mac_free, h.seen_at],
+        `INSERT INTO rent_hosts (peer, ready, kinds, free, mac_free, seen_at, desktop_usd_per_hour) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(peer) DO UPDATE SET ready = excluded.ready, kinds = excluded.kinds, free = excluded.free, mac_free = excluded.mac_free, seen_at = excluded.seen_at, desktop_usd_per_hour = excluded.desktop_usd_per_hour`,
+        [h.peer, h.ready ? 1 : 0, h.kinds.join(","), h.free, h.mac_free, h.seen_at, h.desktop_usd_per_hour ?? null],
       );
     },
     /** A person's saved browser plugins (raw JSON, or null when never set). */
@@ -211,7 +244,27 @@ export function createRentalsStore(sql: Sql) {
         free: Number(r.free ?? 0),
         mac_free: Number(r.mac_free ?? 0),
         seen_at: String(r.seen_at),
+        desktop_usd_per_hour: r.desktop_usd_per_hour === null || r.desktop_usd_per_hour === undefined ? null : Number(r.desktop_usd_per_hour),
       }));
+    },
+    /** Free desktop minutes: add `n` to a key's count for a UTC day; returns the new count. */
+    async takeFree(key: string, day: string, n: number): Promise<number> {
+      await ensure();
+      await sql.run(
+        `INSERT INTO rent_free_minutes (key, day, minutes) VALUES (?, ?, ?)
+         ON CONFLICT (key, day) DO UPDATE SET minutes = minutes + excluded.minutes`,
+        [key, day, n],
+      );
+      return this.freeUsed(key, day);
+    },
+    async untakeFree(key: string, day: string, n: number): Promise<void> {
+      await ensure();
+      await sql.run(`UPDATE rent_free_minutes SET minutes = MAX(0, minutes - ?) WHERE key = ? AND day = ?`, [n, key, day]);
+    },
+    async freeUsed(key: string, day: string): Promise<number> {
+      await ensure();
+      const r = await sql.all(`SELECT minutes FROM rent_free_minutes WHERE key = ? AND day = ?`, [key, day]);
+      return Number(r[0]?.minutes ?? 0);
     },
     /** Write the changed fields; `expect` (when given) must still be the row's status. */
     async update(id: string, patch: Partial<Omit<Rental, "id">>, expect?: RentalStatus[]): Promise<Rental | null> {

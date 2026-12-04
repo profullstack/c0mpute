@@ -64,7 +64,7 @@ describe("rentals", () => {
     expect(await err(svc.create(buyer, { kind: "shell", days: 1.5, ssh_key: KEY }))).toEqual([400, "bad_request"]);
     expect(await err(svc.create(buyer, { kind: "shell", ssh_key: "not a key" }))).toEqual([400, "bad_request"]);
     const poor = setup({ balance: 2 });
-    expect(await err(poor.svc.create(buyer, { kind: "desktop" }))).toEqual([402, "insufficient_balance"]);
+    expect(await err(poor.svc.create(buyer, { kind: "shell", ssh_key: KEY }))).toEqual([402, "insufficient_balance"]);
     expect(validSshKey(KEY)).toBe(true);
     expect(validSshKey(`${KEY}\nssh-rsa AAAA`)).toBe(false);
     expect(chunks(25)).toEqual([10, 10, 5]);
@@ -72,37 +72,29 @@ describe("rentals", () => {
     expect(parseHosts(`${HOST}, junk, ,`)).toEqual([HOST]);
   });
 
+  // A shell: desktops are metered since DIP 0048 (desktop.test.ts has the desktop link checks that were here).
   test("nothing is charged until the host reports the box running; then $5/day in chunks", async () => {
     const { svc, charges, advance, now } = setup();
-    const r = await svc.create(buyer, { kind: "desktop", days: 12 });
+    const r = await svc.create(buyer, { kind: "shell", days: 12, ssh_key: KEY });
     expect(r.status).toBe("pending");
-    expect(r.password).toMatch(/^[A-Za-z0-9_-]{16}$/);
     // A non-host is refused.
-    await expect(svc.hostPoll("12D3KooWNotAHostNotAHostNotAHostNotAHostNotAHost1", parseHostState({ ready: true, kinds: ["desktop"], free: 4, rentals: [] })!)).rejects.toThrow();
+    await expect(svc.hostPoll("12D3KooWNotAHostNotAHostNotAHostNotAHostNotAHost1", parseHostState({ ready: true, kinds: ["shell"], free: 4, rentals: [] })!)).rejects.toThrow();
     // The host takes it.
     const first = await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell", "desktop"], free: 4, rentals: [] })!);
     expect(first.rentals).toHaveLength(1);
-    expect(first.rentals[0]).toMatchObject({ id: r.id, kind: "desktop", action: "run", password: r.password });
+    expect(first.rentals[0]).toMatchObject({ id: r.id, kind: "shell", action: "run", ssh_key: KEY });
     expect(charges).toHaveLength(0);
     expect((await svc.get(buyer, r.id)).status).toBe("starting");
     // It reports running: charged 10 + 2 days, clock starts now.
     advance(60_000);
-    // A desktop reports no address: it is reached over the c0mpute network.
-    const report = { ready: true, kinds: ["shell", "desktop"], free: 3, rentals: [{ id: r.id, status: "running" }] };
+    const report = { ready: true, kinds: ["shell", "desktop"], free: 3, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28000" }] };
     const second = await svc.hostPoll(HOST, parseHostState(report)!);
     expect(charges.map((c) => [c.kind, c.cost_usd, c.idem_key])).toEqual([
-      ["rent.desktop", 50, `rent:${r.id}:start:0`],
-      ["rent.desktop", 10, `rent:${r.id}:start:1`],
+      ["rent.shell", 50, `rent:${r.id}:start:0`],
+      ["rent.shell", 10, `rent:${r.id}:start:1`],
     ]);
     const up = await svc.get(buyer, r.id);
-    expect(up).toMatchObject({ status: "running", days_paid: 12, charged_usd: 60, user: "c0" });
-    // The renter gets the c0mpute.com/desktop link and what `rent connect` needs.
-    expect(up.connect).toMatch(/^https:\/\/c0mpute\.com\/desktop#d=[A-Za-z0-9_-]+$/);
-    expect(up.desktop).toMatchObject({ host: HOST, token: accessToken(r.id, r.password!) });
-    const payload = JSON.parse(Buffer.from(up.connect!.split("#d=")[1]!, "base64url").toString());
-    expect(payload).toMatchObject({ v: 1, id: r.id, w: HOST, p: r.password, a: accessToken(r.id, r.password!), e: Math.floor((now() + 12 * DAY) / 1000) });
-    // Same derivation as the node (c0mpute-core desktop.rs access_token).
-    expect(accessToken("rent_abc12345", "pw")).toBe(createHash("sha256").update("c0mpute-desktop-access:rent_abc12345:pw").digest("hex"));
+    expect(up).toMatchObject({ status: "running", days_paid: 12, charged_usd: 60, user: "c0", price_usd_per_day: 5, connect: "ssh -p 28000 c0@203.0.113.9" });
     expect(Date.parse(up.expires_at!)).toBe(now() + 12 * DAY);
     expect(second.rentals[0]!.expires).toBe(Math.floor((now() + 12 * DAY) / 1000));
     // The same report again charges nothing more.
@@ -306,10 +298,10 @@ describe("rentals", () => {
   test("MCP tools need confirm_charge before spending", async () => {
     const { svc } = setup();
     expect(RENTAL_TOOLS.map((t) => t.name)).toEqual(["rent_box", "list_rentals", "rental_status", "extend_rental", "stop_rental", "start_browser", "browser_plugins", "browser_navigate", "browser_screenshot", "browser_click", "browser_type", "browser_text"]);
-    const no = await rentalTool("rent_box", { kind: "desktop" }, buyer, svc);
+    const no = await rentalTool("rent_box", { kind: "shell", ssh_key: KEY }, buyer, svc);
     expect(no.isError).toBe(true);
     expect((await svc.list(buyer)).length).toBe(0);
-    const yes = await rentalTool("rent_box", { kind: "desktop", confirm_charge: true }, buyer, svc);
+    const yes = await rentalTool("rent_box", { kind: "shell", ssh_key: KEY, confirm_charge: true }, buyer, svc);
     expect(JSON.parse(yes.text).status).toBe("pending");
   });
 });
