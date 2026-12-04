@@ -51,7 +51,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
 
   app.get('/healthz', async (c) => {
     await ctx.db.call('c0q_auth', { hash: '' });
-    return c.json({ ok: true, version: VERSION, database: ctx.db.kind });
+    return c.json({ ok: true, version: VERSION, database: ctx.db.kind, read_replica: ctx.db.replica });
   });
   app.get('/v1/limits', (c) => c.json(limits()));
   app.get('/v1/presets', (c) => c.json({ presets: limits().presets }));

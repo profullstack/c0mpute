@@ -25,8 +25,8 @@ export type Core = ReturnType<typeof createCore>;
  */
 export function createCore({ db, cfg, storage }: Ctx) {
   /** Call a queue function; an {"error": ...} answer becomes the matching HTTP error. */
-  async function call(fn: string, args: Record<string, unknown> = {}): Promise<any> {
-    const r = await db.call(fn, args);
+  async function call(fn: string, args: Record<string, unknown> = {}, opts: { stale?: boolean } = {}): Promise<any> {
+    const r = await db.call(fn, args, opts);
     if (r && typeof r === 'object' && !Array.isArray(r) && r.error) {
       throw new HttpError(r.error.status, r.error.code, r.error.message, r.error.details);
     }
@@ -201,7 +201,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
   async function listGroups(p: Principal, limit = 30) {
     const rows = await call('c0q_list_groups', {
       tenant_id: p.role === 'operator' ? null : p.tenantId, limit: Math.min(Math.max(Math.floor(limit) || 30, 1), 200),
-    });
+    }, { stale: true }); // a list may be a few seconds behind; one group or job never is
     return rows.map((g: any) => ({
       id: g.id, name: g.name, created_at: g.created_at, job_count: g.job_count,
       ...(g.rerun_of ? { rerun_of: g.rerun_of } : {}),
@@ -446,10 +446,11 @@ export function createCore({ db, cfg, storage }: Ctx) {
 
   /** What a service operator needs to explain a stalled group. */
   async function overview() {
-    const o = await call('c0q_overview', { online_secs: cfg.workerOnlineSeconds });
+    const o = await call('c0q_overview', { online_secs: cfg.workerOnlineSeconds }, { stale: true });
     const up = o.workers.filter((w: any) => w.online && w.status === 'approved' && !w.draining);
     return {
       database: db.kind,
+      read_replica: db.replica,
       jobs: o.jobs,
       queue: o.queue.map((q: any) => ({
         ...q, compatible_workers_online: up.filter((w: any) => w.presets.includes(q.preset) && w.slots > 0).length,

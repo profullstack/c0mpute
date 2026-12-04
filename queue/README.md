@@ -96,6 +96,11 @@ c0mpute db create c0q --replicas 3 --snapshot-secs 10
 C0MPUTE_DB_URL=https://<gateway>/a/<app id>   C0MPUTE_DB_TOKEN=<owner token>
 ```
 
+`C0MPUTE_DB_READ_URL` names a read replica of that database (c0mpute db phase 1c: a hot standby a
+few seconds behind). Only reads that may be slightly stale use it, the group list and the operator
+overview, and they fall back to the primary whenever the replica does not answer. One group, one
+job, and everything a worker does always read the primary.
+
 Without `C0MPUTE_DB_URL` the coordinator talks to `DATABASE_URL` directly; the logic is the same
 functions either way, and CI runs the whole suite through both drivers. `scripts/copy-db.ts` moves
 an existing queue from a PostgreSQL server onto c0mpute db.
