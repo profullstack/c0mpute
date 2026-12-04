@@ -216,6 +216,12 @@ export type RentalsDeps = {
    * linked, so the Mac's owner is known and credited.
    */
   peerOwner?: (peer: string) => Promise<string | null>;
+  /**
+   * True when this node is linked (`c0mpute node link`) to one of our own (admin) accounts.
+   * Such a node is a house host without being listed in C0MPUTE_RENT_HOSTS, so setting up a
+   * new machine of ours needs no change on the site.
+   */
+  houseOwned?: (peer: string) => Promise<boolean>;
   /** True once Apple has been given the advance notice its license asks of a lessor. */
   macLeasing?: () => boolean;
   /** Free desktop minutes per account (and per IP bucket) per UTC day; 0: no free tier. Default DESKTOP_FREE_MINUTES_PER_DAY. */
@@ -727,7 +733,7 @@ export function createRentalsService(d: RentalsDeps) {
       const t = now().getTime();
       const allowed = d.hosts();
       const rates = (await d.store.hosts())
-        .filter((h) => allowed.includes(h.peer) && h.ready && h.kinds.includes("desktop") && t - Date.parse(h.seen_at) < HOST_FRESH_MS)
+        .filter((h) => (allowed.includes(h.peer) || h.house === true) && h.ready && h.kinds.includes("desktop") && t - Date.parse(h.seen_at) < HOST_FRESH_MS)
         .map(hostDesktopRate);
       return {
         free_minutes_per_day: allowance(),
@@ -813,18 +819,19 @@ export function createRentalsService(d: RentalsDeps) {
      */
     async hostPoll(peer: string, hostState: HostState): Promise<{ rentals: Desired[] }> {
       let state = hostState;
-      const house = d.hosts().includes(peer);
+      // Ours: listed in C0MPUTE_RENT_HOSTS, or linked to one of our own accounts.
+      const house = d.hosts().includes(peer) || (d.houseOwned ? await d.houseOwned(peer).catch(() => false) : false);
       if (!house) {
         // A peer's Mac: only Macs, only from a node linked to its owner's account.
         if (!state.kinds.includes("mac") || !(await (d.peerOwner?.(peer) ?? Promise.resolve(null)))) {
-          throw new RentalError(403, "not_a_host", "this node is not a rental host: our own nodes are listed in C0MPUTE_RENT_HOSTS; a Mac can host after `c0mpute node link` and `c0mpute rent host enable mac`");
+          throw new RentalError(403, "not_a_host", "this node is not a rental host: our own nodes are listed in C0MPUTE_RENT_HOSTS or linked to one of our accounts; a Mac can host after `c0mpute node link` and `c0mpute rent host enable mac`");
         }
         state = { ...state, kinds: ["mac"] };
       }
       const t = now();
       // This host's asking price for a desktop (an older node reports none: the default).
       const deskRate = state.rates?.desktop ?? DESKTOP_DEFAULT_USD_PER_HOUR;
-      await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t), desktop_usd_per_hour: state.rates?.desktop ?? null });
+      await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t), desktop_usd_per_hour: state.rates?.desktop ?? null, house });
       const reported = new Map(state.rentals.map((x) => [x.id, x]));
       for (let r of await d.store.forHost(peer)) {
         const rep = reported.get(r.id);
@@ -885,7 +892,7 @@ export function createRentalsService(d: RentalsDeps) {
       }
       // The allowed hosts' last polls: what a desktop order is matched against (DIP 0048).
       const allowed = d.hosts();
-      const known = (await d.store.hosts()).filter((h) => allowed.includes(h.peer));
+      const known = (await d.store.hosts()).filter((h) => allowed.includes(h.peer) || h.house === true);
       // Old pending rentals nobody took.
       for (const p of await d.store.withStatus(["pending"])) {
         if (t.getTime() - Date.parse(p.created_at) > PENDING_TIMEOUT_MS) {
