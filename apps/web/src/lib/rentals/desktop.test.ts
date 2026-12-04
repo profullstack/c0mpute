@@ -281,3 +281,37 @@ describe("rent-a-desktop: the cheapest ready host at or under the price", () => 
     expect(desktopHostFor({ ...order, created_at: new Date(now - DESKTOP_MATCH_MS - 1).toISOString() }, me, [host("b", 0.1)], now)).toBe(true);
   });
 });
+
+describe("house hosts: a node linked to one of our accounts needs no list entry", () => {
+  const LINKED = "12D3KooWLinkedLinkedLinkedLinkedLinkedLinkedLinke1";
+  const STRANGER = "12D3KooWStrangerStrangerStrangerStrangerStrangerSt1";
+  function house() {
+    let t = Date.parse("2026-12-01T00:00:00Z");
+    const svc = createRentalsService({
+      store: createRentalsStore(memSql()),
+      charge: async () => ({ charged: true, balance_usd: 100 }),
+      balance: async () => 100,
+      hosts: () => [HOST],
+      houseOwned: async (peer) => peer === LINKED,
+      topUpUrl: "https://c0mpute.com/checkout",
+      now: () => new Date(t),
+    });
+    const poll = (peer: string, rentals: { id: string; status: string }[] = [], rate?: number) =>
+      svc.hostPoll(peer, parseHostState({ ready: true, kinds: ["desktop"], free: 2, rentals, ...(rate === undefined ? {} : { rates: { desktop: rate } }) })!);
+    return { svc, poll, advance: (ms: number) => (t += ms) };
+  }
+
+  test("it is accepted, takes a desktop and counts in the price match; an unlinked node is refused", async () => {
+    const { svc, poll } = house();
+    await expect(poll(STRANGER)).rejects.toThrow();
+    // Both are known; the linked node is cheaper, so the listed host must leave the order to it.
+    await poll(HOST, [], 0.2);
+    await poll(LINKED, [], 0.06);
+    const r = await svc.create(buyer, { kind: "desktop" });
+    expect((await poll(HOST, [], 0.2)).rentals).toHaveLength(0);
+    expect((await poll(LINKED, [], 0.06)).rentals.map((x) => x.id)).toEqual([r.id]);
+    await poll(LINKED, [{ id: r.id, status: "running" }], 0.06);
+    expect(await svc.get(buyer, r.id)).toMatchObject({ status: "running", usd_per_hour: 0.06 });
+    expect((await svc.desktopStatus(buyer)).usd_per_hour).toBe(0.06);
+  });
+});

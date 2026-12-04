@@ -77,6 +77,8 @@ export const RENTALS_MIGRATIONS = [
   `ALTER TABLE rentals ADD COLUMN ip_bucket TEXT`,
   // A host's asking price for a desktop, USD per hour (null: the default rate).
   `ALTER TABLE rent_hosts ADD COLUMN desktop_usd_per_hour REAL`,
+  // 1 when the host is one of ours: listed in C0MPUTE_RENT_HOSTS or linked to one of our accounts.
+  `ALTER TABLE rent_hosts ADD COLUMN house INTEGER NOT NULL DEFAULT 0`,
 ];
 
 /** w3bs: a W3BS OS box, the shell contract on the w3bs.org/os:shell image. */
@@ -169,7 +171,7 @@ const toRental = (r: Row): Rental => ({
 
 const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "usd_per_hour", "max_usd_per_hour", "free_minutes", "ip_bucket", "egress", "price_usd_per_day", "terms", "extensions", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
 
-export type RentHost = { peer: string; ready: boolean; kinds: string[]; free: number; mac_free: number; seen_at: string; /** Asking price for a desktop, USD per hour (null: the default). */ desktop_usd_per_hour?: number | null };
+export type RentHost = { peer: string; ready: boolean; kinds: string[]; free: number; mac_free: number; seen_at: string; /** Asking price for a desktop, USD per hour (null: the default). */ desktop_usd_per_hour?: number | null; /** One of ours: listed in C0MPUTE_RENT_HOSTS or linked to one of our accounts. */ house?: boolean };
 
 export function createRentalsStore(sql: Sql) {
   let ready: Promise<void> | null = null;
@@ -216,9 +218,9 @@ export function createRentalsStore(sql: Sql) {
     async saveHost(h: RentHost): Promise<void> {
       await ensure();
       await sql.run(
-        `INSERT INTO rent_hosts (peer, ready, kinds, free, mac_free, seen_at, desktop_usd_per_hour) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(peer) DO UPDATE SET ready = excluded.ready, kinds = excluded.kinds, free = excluded.free, mac_free = excluded.mac_free, seen_at = excluded.seen_at, desktop_usd_per_hour = excluded.desktop_usd_per_hour`,
-        [h.peer, h.ready ? 1 : 0, h.kinds.join(","), h.free, h.mac_free, h.seen_at, h.desktop_usd_per_hour ?? null],
+        `INSERT INTO rent_hosts (peer, ready, kinds, free, mac_free, seen_at, desktop_usd_per_hour, house) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(peer) DO UPDATE SET ready = excluded.ready, kinds = excluded.kinds, free = excluded.free, mac_free = excluded.mac_free, seen_at = excluded.seen_at, desktop_usd_per_hour = excluded.desktop_usd_per_hour, house = excluded.house`,
+        [h.peer, h.ready ? 1 : 0, h.kinds.join(","), h.free, h.mac_free, h.seen_at, h.desktop_usd_per_hour ?? null, h.house ? 1 : 0],
       );
     },
     /** A person's saved browser plugins (raw JSON, or null when never set). */
@@ -245,6 +247,7 @@ export function createRentalsStore(sql: Sql) {
         mac_free: Number(r.mac_free ?? 0),
         seen_at: String(r.seen_at),
         desktop_usd_per_hour: r.desktop_usd_per_hour === null || r.desktop_usd_per_hour === undefined ? null : Number(r.desktop_usd_per_hour),
+        house: Number(r.house ?? 0) === 1,
       }));
     },
     /** Free desktop minutes: add `n` to a key's count for a UTC day; returns the new count. */
