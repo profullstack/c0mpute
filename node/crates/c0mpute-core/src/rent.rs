@@ -234,7 +234,8 @@ pub const VM_CPUS: f64 = 4.0;
 pub const KVM: &str = "/dev/kvm";
 
 /// `rent/desktop-vm` images (Debian 13 with the desktop installed, booted by
-/// QEMU in the container), pinned by digest. Built by desktop-vm.yml.
+/// QEMU in the container), pinned by digest. Built and smoke-tested by desktop-vm.yml
+/// (run 47385944406, 2026-12-04: each booted to a drawn 1280x800 desktop for the renter's user).
 pub fn vm_image(flavor: &str) -> Option<&'static str> {
     match flavor {
         "xfce" => Some(VM_IMAGE_XFCE),
@@ -243,9 +244,9 @@ pub fn vm_image(flavor: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-pub const VM_IMAGE_XFCE: &str = "ghcr.io/profullstack/c0mpute-desktop-vm:xfce";
-pub const VM_IMAGE_KDE: &str = "ghcr.io/profullstack/c0mpute-desktop-vm:kde";
-pub const VM_IMAGE_GNOME: &str = "ghcr.io/profullstack/c0mpute-desktop-vm:gnome";
+pub const VM_IMAGE_XFCE: &str = "ghcr.io/profullstack/c0mpute-desktop-vm@sha256:9409b95ceee8602206d328529d45c4e782282a9a185f94406000d4c43d068c8f";
+pub const VM_IMAGE_KDE: &str = "ghcr.io/profullstack/c0mpute-desktop-vm@sha256:62e0204d2c8cbbd98d98eb6cd05b4349de1b4a59e620803fe1c47cee2315a959";
+pub const VM_IMAGE_GNOME: &str = "ghcr.io/profullstack/c0mpute-desktop-vm@sha256:8f692003dd87fcf1b39d3ab6aa44ffa487a8eece431fba271ae29b1957e644b3";
 
 /// The VM flavor of a desktop order, when it asks for one this build knows.
 pub fn vm_flavor(d: &Desired) -> Option<&'static str> {
