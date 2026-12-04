@@ -170,6 +170,10 @@ pub struct RentConfig {
     /// renter's price, and this rate is what the renter pays after the free
     /// minutes. None (or a value outside 0..=100): the site's default rate.
     pub desktop_usd_per_hour: Option<f64>,
+    /// VM desktops this host offers (DIP 0049): any of "xfce", "kde", "gnome".
+    /// Opt-in and empty by default: each needs /dev/kvm and a multi-gigabyte
+    /// image. A host with none still serves the container desktop.
+    pub desktops: Vec<String>,
     /// `[rent.mac]`: how a dedicated Mac runs its rented VM (DIP 0044).
     pub mac: crate::rent_mac::MacConfig,
 }
@@ -183,7 +187,7 @@ impl RentConfig {
 
 impl Default for RentConfig {
     fn default() -> Self {
-        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None, desktop_usd_per_hour: None, mac: Default::default() }
+        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None, desktop_usd_per_hour: None, desktops: Vec::new(), mac: Default::default() }
     }
 }
 
@@ -207,6 +211,73 @@ pub struct Desired {
     pub extensions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions_off: Vec<String>,
+    /// Desktops: the environment the renter picked ("xfce", "kde", "gnome"),
+    /// run as a VM of their own (DIP 0049). None: the container desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<String>,
+    /// VM desktops: the renter's user name in the VM (lowercase, from their
+    /// account). None: `c0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+// ── VM desktops (DIP 0049) ──────────────────────────────────────────────
+
+/// The desktop environments a renter can pick. Each is a VM: QEMU/KVM in a
+/// container, so the egress guard, the loopback port and the expiry CMD are
+/// the container desktop's, and root in the VM is the renter's own.
+pub const VM_FLAVORS: [&str; 3] = ["xfce", "kde", "gnome"];
+/// What a VM desktop's container gets: the guest takes this less QEMU's own share.
+pub const VM_MEMORY_MB: u64 = 6144;
+pub const VM_CPUS: f64 = 4.0;
+/// The device a VM desktop needs from the host.
+pub const KVM: &str = "/dev/kvm";
+
+/// `rent/desktop-vm` images (Debian 13 with the desktop installed, booted by
+/// QEMU in the container), pinned by digest. Built by desktop-vm.yml.
+pub fn vm_image(flavor: &str) -> Option<&'static str> {
+    match flavor {
+        "xfce" => Some(VM_IMAGE_XFCE),
+        "kde" => Some(VM_IMAGE_KDE),
+        "gnome" => Some(VM_IMAGE_GNOME),
+        _ => None,
+    }
+}
+pub const VM_IMAGE_XFCE: &str = "ghcr.io/profullstack/c0mpute-desktop-vm:xfce";
+pub const VM_IMAGE_KDE: &str = "ghcr.io/profullstack/c0mpute-desktop-vm:kde";
+pub const VM_IMAGE_GNOME: &str = "ghcr.io/profullstack/c0mpute-desktop-vm:gnome";
+
+/// The VM flavor of a desktop order, when it asks for one this build knows.
+pub fn vm_flavor(d: &Desired) -> Option<&'static str> {
+    if d.kind != Kind::Desktop {
+        return None;
+    }
+    let want = d.desktop.as_deref()?;
+    VM_FLAVORS.iter().copied().find(|f| *f == want)
+}
+
+/// A user name the guest will accept: lowercase letter first, then letters,
+/// digits, `_` or `-`, at most 32. Anything else becomes `c0`.
+pub fn vm_user(raw: Option<&str>) -> String {
+    let s: String = raw.unwrap_or("").chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-').take(32).collect();
+    if s.is_empty() || s == "root" || !s.starts_with(|c: char| c.is_ascii_lowercase()) { USER.to_string() } else { s }
+}
+
+/// The group that owns /dev/kvm here: the container's user joins it to open the device.
+#[cfg(unix)]
+pub fn kvm_gid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(KVM).ok().map(|m| m.gid())
+}
+#[cfg(not(unix))]
+pub fn kvm_gid() -> Option<u32> {
+    None
+}
+
+/// Does this machine have KVM? The container opens the device itself (docker passes it in
+/// with its owning group), so the worker's own user needs no access to it.
+pub fn kvm_present() -> bool {
+    kvm_gid().is_some()
 }
 
 /// Store plugins one browser session may fetch.
@@ -264,6 +335,14 @@ pub fn refuse(d: &Desired, cfg: &RentConfig, now: u64) -> Option<String> {
     if !d.extensions.iter().chain(&d.extensions_off).all(|s| valid_extension(s)) {
         return Some("a plugin is not a TronBrowser store slug".into());
     }
+    if let Some(want) = d.desktop.as_deref() {
+        if d.kind != Kind::Desktop {
+            return Some("a desktop environment is for desktops only".into());
+        }
+        if vm_flavor(d).is_none() || !cfg.desktops.iter().any(|f| f == want) {
+            return Some(format!("the {want} desktop is not offered on this node"));
+        }
+    }
     match d.kind {
         Kind::Shell if !d.ssh_key.as_deref().is_some_and(valid_ssh_key) => Some("a shell needs one valid SSH public key".into()),
         Kind::Desktop if !d.password.as_deref().is_some_and(valid_password) => Some("a desktop needs a 12-64 character password".into()),
@@ -293,13 +372,14 @@ pub fn wait_cmd() -> Vec<String> {
 pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
     let k = d.kind;
     let mut a: Vec<String> = vec!["create".into(), "--name".into(), container_name(&d.id)];
-    let mem = format!("{}m", k.memory_mb());
+    let vm = vm_flavor(d);
+    let mem = format!("{}m", if vm.is_some() { VM_MEMORY_MB } else { k.memory_mb() });
     for (flag, v) in [
         ("--restart", "no".to_string()),
         ("--network", NETWORK.to_string()),
         ("--memory", mem.clone()),
         ("--memory-swap", mem),
-        ("--cpus", format!("{}", k.cpus())),
+        ("--cpus", format!("{}", if vm.is_some() { VM_CPUS } else { k.cpus() })),
         ("--pids-limit", if k.ssh() { "512".to_string() } else { "1024".to_string() }),
         ("--security-opt", "no-new-privileges".into()),
         ("--cap-drop", "ALL".into()),
@@ -321,6 +401,15 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
     if !k.ssh() {
         a.push("--shm-size".into());
         a.push("1g".into());
+    }
+    // A VM desktop: QEMU in the container needs the host's KVM device and the group that owns it.
+    if vm.is_some() {
+        a.push("--device".into());
+        a.push(KVM.into());
+        if let Some(gid) = kvm_gid() {
+            a.push("--group-add".into());
+            a.push(gid.to_string());
+        }
     }
     for (lk, lv) in [(LABEL.to_string(), "1".to_string()), (format!("{LABEL}.id"), d.id.clone()), (format!("{LABEL}.kind"), k.name().into())] {
         a.push("--label".into());
@@ -345,6 +434,9 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
             env.push(("VNC_PW".into(), d.password.clone().unwrap_or_default()));
             env.push(("VNC_RESOLUTION".into(), crate::desktop::DEFAULT_RESOLUTION.into()));
             env.push(("VNC_VIEW_ONLY".into(), "false".into()));
+            if vm.is_some() {
+                env.push(("C0_USER".into(), vm_user(d.user.as_deref())));
+            }
         }
         Kind::Browser => {
             env.push(("TRON_WINDOW".into(), crate::browse::WINDOW.into()));
@@ -366,8 +458,8 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         a.push("-e".into());
         a.push(format!("{ek}={ev}"));
     }
-    a.push(k.image().into());
-    // ConSol's entrypoint starts VNC, tron-headless's starts Chromium; both then run this CMD.
+    a.push(vm.and_then(vm_image).unwrap_or(k.image()).into());
+    // ConSol's entrypoint starts VNC (a VM desktop's starts QEMU), tron-headless's starts Chromium; both then run this CMD.
     a.extend(wait_cmd());
     a
 }
@@ -551,6 +643,9 @@ pub struct Readiness {
     pub guard: bool,
     pub host: Option<String>,
     pub kinds: Vec<Kind>,
+    /// VM desktops ready here (DIP 0049): asked for in `[rent] desktops`, KVM usable, image pulled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desktops: Vec<String>,
     pub reason: Option<String>,
     /// The Mac model when `mac` is offered, else why it is not (when asked for).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -600,6 +695,22 @@ pub async fn prepare(cfg: &crate::Config) -> Readiness {
                     r.kinds.push(*k);
                 }
             }
+            // VM desktops: only with the desktop kind, a usable /dev/kvm and the image here.
+            if r.kinds.contains(&Kind::Desktop) && !cfg.rent.desktops.is_empty() {
+                if !kvm_present() {
+                    tracing::warn!("rent: [rent] desktops is set but this machine has no {KVM}; offering the container desktop only");
+                } else {
+                    for f in VM_FLAVORS {
+                        let Some(img) = vm_image(f).filter(|_| cfg.rent.desktops.iter().any(|w| w == f)) else { continue };
+                        let have = docker(&sv(&["image", "inspect", "--format", "{{.Id}}", img]), Duration::from_secs(20)).await.is_ok();
+                        if have || docker(&sv(&["pull", "-q", img]), Duration::from_secs(3600)).await.is_ok() {
+                            r.desktops.push(f.to_string());
+                        } else {
+                            tracing::warn!(flavor = f, "rent: the VM desktop image could not be pulled");
+                        }
+                    }
+                }
+            }
             docker_reason = if !r.guard {
                 Some(format!("the egress guard is not in: {}", crate::apps::guard::FIX_HINT))
             } else if r.host.is_none() && cfg.rent.kinds.iter().any(|k| k.ssh()) {
@@ -611,6 +722,7 @@ pub async fn prepare(cfg: &crate::Config) -> Readiness {
             };
             if docker_reason.is_some() {
                 r.kinds.clear();
+                r.desktops.clear();
             }
         }
     }
@@ -788,7 +900,7 @@ mod tests {
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop";
 
     fn shell(id: &str, exp: u64) -> Desired {
-        Desired { id: id.into(), kind: Kind::Shell, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: None, extensions: vec![], extensions_off: vec![] }
+        Desired { id: id.into(), kind: Kind::Shell, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: None, extensions: vec![], extensions_off: vec![], desktop: None, user: None }
     }
 
     #[test]
@@ -806,13 +918,13 @@ mod tests {
         assert!(Kind::Shell.image().contains("@sha256:") && Kind::Desktop.image().contains("@sha256:"));
         // The CMD waits on the expiry file, so the box ends itself at expiry.
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
-        let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] };
+        let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None };
         let a = create_argv(&d, 28002);
         let j = a.join(" ");
         assert!(j.contains("--shm-size 1g") && j.contains("-p 127.0.0.1:28002:5901/tcp") && j.contains("VNC_PW=Correct-Horse-9") && j.contains("--memory 4096m"));
         assert!(!a.iter().any(|x| x == "--cap-add"), "the desktop keeps no capabilities");
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
-        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] };
+        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None };
         let a = create_argv(&b, 28003);
         let j = a.join(" ");
         assert!(j.contains("-p 127.0.0.1:28003:9222/tcp") && j.contains("--shm-size 1g") && j.contains("--memory 2048m") && j.contains("TRON_WINDOW=1280,800"), "{j}");
@@ -927,8 +1039,46 @@ mod tests {
         assert_eq!(pick_port(28000, 28002, &HashSet::from([28000]), |p| p != 28001), Some(28002));
     }
 
+    #[test]
+    fn a_vm_desktop_gets_kvm_its_image_and_the_renters_user() {
+        let d = Desired { id: "rent_desk0002".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: Some("kde".into()), user: Some("alice".into()) };
+        assert_eq!(vm_flavor(&d), Some("kde"));
+        let a = create_argv(&d, 28004);
+        let j = a.join(" ");
+        assert!(j.contains("--device /dev/kvm") && j.contains("--memory 6144m") && j.contains("--cpus 4"), "{j}");
+        assert!(j.contains("-p 127.0.0.1:28004:5901/tcp") && j.contains("VNC_PW=Correct-Horse-9") && j.contains("C0_USER=alice"), "{j}");
+        assert!(a.contains(&VM_IMAGE_KDE.to_string()) && !a.contains(&Kind::Desktop.image().to_string()));
+        // The same hardening as the container desktop, and the same expiry CMD.
+        assert!(j.contains("--cap-drop ALL") && j.contains("no-new-privileges") && !a.iter().any(|x| x == "--cap-add"));
+        assert!(a.last().unwrap().contains(EXPIRES_FILE));
+        // No flavor: the container desktop, untouched.
+        let plain = Desired { desktop: None, user: None, ..d.clone() };
+        let j = create_argv(&plain, 28004).join(" ");
+        assert!(!j.contains("/dev/kvm") && j.contains("--memory 4096m") && !j.contains("C0_USER"));
+        // Only on a host that offers that flavor, and only for desktops.
+        let now = d.expires - 3600;
+        let offers = RentConfig { desktops: vec!["kde".into()], ..Default::default() };
+        assert!(refuse(&d, &offers, now).is_none());
+        assert!(refuse(&d, &RentConfig::default(), now).unwrap().contains("kde desktop is not offered"));
+        assert!(refuse(&Desired { desktop: Some("gnome".into()), ..d.clone() }, &offers, now).unwrap().contains("gnome desktop is not offered"));
+        assert!(refuse(&Desired { desktop: Some("windows".into()), ..d.clone() }, &offers, now).unwrap().contains("not offered"));
+        assert!(refuse(&Desired { desktop: Some("kde".into()), ..shell("rent_aaaaaaa1", 2_000_000_000) }, &offers, now).unwrap().contains("for desktops only"));
+    }
+
+    #[test]
+    fn a_vm_user_name_is_one_the_guest_accepts() {
+        assert_eq!(vm_user(Some("alice")), "alice");
+        assert_eq!(vm_user(Some("a_b-9")), "a_b-9");
+        assert_eq!(vm_user(None), "c0");
+        assert_eq!(vm_user(Some("")), "c0");
+        assert_eq!(vm_user(Some("root")), "c0");
+        assert_eq!(vm_user(Some("9lives")), "c0");
+        assert_eq!(vm_user(Some("Al ice; rm -rf /")), "licerm-rf");
+        assert_eq!(vm_user(Some(&"x".repeat(80))).len(), 32);
+    }
+
     fn mac(id: &str, exp: u64) -> Desired {
-        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] }
+        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None }
     }
 
     #[test]

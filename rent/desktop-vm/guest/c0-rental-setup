@@ -1,0 +1,48 @@
+#!/bin/sh
+# Runs once at every boot of a rented desktop VM, before the display manager.
+#
+# The host passes who the VM is for as systemd credentials (QEMU SMBIOS type 11,
+# io.systemd.credential.binary:*), which PID 1 puts in /run/credentials/@system:
+#   c0.user      the renter's user name (default c0)
+#   c0.password  their password (the rental's; also the VNC password)
+#
+# It makes that user, gives them passwordless sudo, and tells the display
+# manager to log them in. The VM is theirs alone, so root in it is theirs too.
+set -eu
+
+CRED=/run/credentials/@system
+cred() { [ -r "$CRED/$1" ] && cat "$CRED/$1" || true; }
+
+USER_NAME="$(cred c0.user | tr -cd 'a-z0-9_-' | cut -c1-32)"
+case "$USER_NAME" in ""|root|[0-9-]*) USER_NAME=c0 ;; esac
+PASSWORD="$(cred c0.password)"
+
+if ! id "$USER_NAME" >/dev/null 2>&1; then
+  useradd --create-home --shell /bin/bash --comment "c0mpute renter" "$USER_NAME"
+fi
+groupadd -f autologin
+for g in sudo autologin audio video plugdev netdev; do
+  getent group "$g" >/dev/null && usermod -aG "$g" "$USER_NAME"
+done
+if [ -n "$PASSWORD" ]; then printf '%s:%s\n' "$USER_NAME" "$PASSWORD" | chpasswd; fi
+printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$USER_NAME" > /etc/sudoers.d/90-c0-renter
+chmod 0440 /etc/sudoers.d/90-c0-renter
+hostnamectl set-hostname "c0-desktop" 2>/dev/null || true
+
+# Log the renter straight in, whichever display manager this image has.
+if [ -d /etc/lightdm ]; then
+  mkdir -p /etc/lightdm/lightdm.conf.d
+  printf '[Seat:*]\nautologin-user=%s\nautologin-user-timeout=0\n' "$USER_NAME" > /etc/lightdm/lightdm.conf.d/50-c0-autologin.conf
+fi
+if command -v sddm >/dev/null 2>&1; then
+  mkdir -p /etc/sddm.conf.d
+  session=plasma
+  [ -f /usr/share/xsessions/plasmax11.desktop ] && session=plasmax11
+  printf '[Autologin]\nUser=%s\nSession=%s\nRelogin=true\n' "$USER_NAME" "$session" > /etc/sddm.conf.d/50-c0-autologin.conf
+fi
+if [ -d /etc/gdm3 ]; then
+  printf '[daemon]\nAutomaticLoginEnable=true\nAutomaticLogin=%s\n\n[security]\n\n[xdmcp]\n\n[chooser]\n\n[debug]\n' "$USER_NAME" > /etc/gdm3/daemon.conf
+fi
+echo "c0-rental-setup: desktop for $USER_NAME"
+# The same line on the serial console, where the host (and the image smoke test) can see it.
+echo "c0-rental-setup: desktop for $USER_NAME" > /dev/ttyS0 2>/dev/null || true

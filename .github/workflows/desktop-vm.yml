@@ -1,0 +1,74 @@
+name: desktop-vm images
+
+# The VM desktops a renter can pick (DIP 0049): Debian 13 with Xfce, KDE or
+# GNOME installed, booted by QEMU/KVM inside a container. This builds each base
+# disk under KVM, proves it boots to a logged-in desktop, and pushes
+# ghcr.io/profullstack/c0mpute-desktop-vm:<flavor>. The node pins the digests
+# this prints (VM_IMAGE_* in node/crates/c0mpute-core/src/rent.rs).
+
+on:
+  workflow_dispatch:
+    inputs:
+      flavors:
+        description: "Which to build (JSON list)"
+        default: '["xfce","kde","gnome"]'
+  pull_request:
+    paths:
+      - "rent/desktop-vm/**"
+      - ".github/workflows/desktop-vm.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: desktop-vm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: ${{ fromJSON(github.event.inputs.flavors || '["xfce","kde","gnome"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space and turn on KVM
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils netpbm
+          df -h / | tail -1
+      - name: Build the base disk
+        run: rent/desktop-vm/build-base.sh "${{ matrix.flavor }}" out/base.qcow2
+      - name: Build the image
+        run: docker build -f rent/desktop-vm/Dockerfile --build-arg "FLAVOR=${{ matrix.flavor }}" -t "c0mpute-desktop-vm:${{ matrix.flavor }}" .
+      - name: Boot it and check the renter's desktop
+        run: rent/desktop-vm/smoke.sh "c0mpute-desktop-vm:${{ matrix.flavor }}"
+      - name: Keep the screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.flavor }}
+          path: out/smoke/
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: Push
+        # A pull request from a fork has no package rights; our own branches and dispatches do.
+        if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          ref="ghcr.io/profullstack/c0mpute-desktop-vm"
+          docker tag "c0mpute-desktop-vm:${{ matrix.flavor }}" "$ref:${{ matrix.flavor }}"
+          docker tag "c0mpute-desktop-vm:${{ matrix.flavor }}" "$ref:${{ matrix.flavor }}-${{ github.sha }}"
+          docker push -q "$ref:${{ matrix.flavor }}-${{ github.sha }}"
+          docker push -q "$ref:${{ matrix.flavor }}"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$ref:${{ matrix.flavor }}")"
+          echo "### ${{ matrix.flavor }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "pushed $digest"

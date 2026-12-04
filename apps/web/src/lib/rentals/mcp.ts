@@ -25,6 +25,7 @@ export const RENTAL_TOOLS = [
         kind: { type: "string", enum: ["shell", "desktop", "w3bs", "mac"] },
         days: { type: "integer", minimum: 1, maximum: 30, description: "shell, w3bs and mac" },
         minutes: { type: "integer", minimum: 5, maximum: DESKTOP_MAX_MINUTES, description: `desktop only: the longest it may run (default ${DESKTOP_DEFAULT_MINUTES})` },
+        desktop: { type: "string", enum: ["xfce", "kde", "gnome"], description: "desktop only: the desktop environment. With it you get a VM of your own where your user has passwordless sudo (DIP 0049); left out, the standard Xfce container with no root. Refused with no_host when no host has that one ready." },
         max_usd_per_hour: { type: "number", exclusiveMinimum: 0, maximum: 100, description: `desktop only: the most to pay per hour once the free minutes are used (default ${DESKTOP_DEFAULT_USD_PER_HOUR}); the order waits for a host at or under it` },
         ssh_key: { type: "string", description: "shell and w3bs only: one OpenSSH public key line (ssh-ed25519 AAAA...)" },
         accept_apple_sla: { type: "boolean", description: "mac only: true once the person agreed to Apple's macOS Software License Agreement and will use the Mac only for development, building and testing" },
@@ -152,7 +153,7 @@ export async function rentalTool(name: string, args: Record<string, unknown>, us
               return { text: `Not rented: ${st.free_minutes_today_left} free minutes are left today and this asks for up to ${minutes}. Past the free minutes a desktop costs about $${st.usd_per_hour}/hour from their c0mpute balance, billed by the ${DESKTOP_BLOCK_MINUTES} minutes. Tell the person, then call again with confirm_charge: true (or ask for fewer minutes).`, isError: true };
             }
           }
-          return out(await svc.create(user, { kind: "desktop", minutes, ...(args.max_usd_per_hour !== undefined ? { max_usd_per_hour: args.max_usd_per_hour } : {}) }));
+          return out(await svc.create(user, { kind: "desktop", minutes, ...(args.max_usd_per_hour !== undefined ? { max_usd_per_hour: args.max_usd_per_hour } : {}), ...(args.desktop !== undefined ? { desktop: args.desktop } : {}) }));
         }
         if (args.confirm_charge !== true) {
           const price = args.kind === "mac" ? (await svc.macStatus()).price_usd_per_day : args.kind === "w3bs" ? W3BS_PRICE_USD_PER_DAY : PRICE_USD_PER_DAY;
