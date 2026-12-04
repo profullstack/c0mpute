@@ -9,6 +9,7 @@ import {
   summarizeByType,
   usd,
 } from "@/lib/nodes";
+import { cardLabel, gpuFirst, gpuRows } from "@/lib/house-gpus";
 import { MARKET_FEE_PCT } from "@/lib/market";
 import { pageOg } from "@/lib/og";
 import { getNetworkEarnings } from "@/lib/earnings/network-server";
@@ -60,6 +61,8 @@ export default async function NodesPage() {
   const online = p.workers_online;
   const pct = Math.max(0.5, Math.min(100, (online / NODE_GOAL) * 100));
   const byType = summarizeByType(p.nodes);
+  const gpus = gpuRows(p.nodes);
+  const board = gpuFirst(p.nodes);
   const totalJobs = byType.reduce((a, t) => a + t.jobs, 0);
   const totalEarned = operatorEarnings(byType.reduce((a, t) => a + t.paid_usd, 0));
   const earningNodes = p.nodes.filter((n) => (n.jobs_24h?.jobs ?? 0) > 0).length;
@@ -74,7 +77,7 @@ export default async function NodesPage() {
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-16 space-y-10">
       <header className="space-y-2">
         <h1 className="text-2xl font-bold accent">nodes</h1>
-        <p className="comment">// every node online now, best benchmark first, with what it ran and earned in the last 24h</p>
+        <p className="comment">// every node online now, GPUs first then best benchmark, with what it ran and earned in the last 24h</p>
         <p className="text-sm">
           Run a node? <Link href="/dashboard/nodes">See your own earnings vs spend</Link> over the last hour to 30 days, and your <Link href="/dashboard/disk">hosted sites and disk earnings</Link>.
         </p>
@@ -184,6 +187,60 @@ export default async function NodesPage() {
         See <Link href="/benchmark">hardware details and per-workload benchmarks</Link>.
       </p>
 
+      {gpus.length > 0 && (
+        <section className="space-y-3 border border-[var(--color-accent)] rounded-md p-4 sm:p-5" id="gpus">
+          <h2 className="text-sm font-semibold">
+            [ GPUs: {gpus.filter((g) => g.node).length} online
+            {gpus.some((g) => !g.node) ? `, ${gpus.filter((g) => !g.node).length} on demand` : ""} ]
+          </h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="text-[var(--color-dim)]">
+                <tr>
+                  <th className="py-2 pr-3">node</th>
+                  <th className="py-2 pr-3">card</th>
+                  <th className="py-2 pr-3">status</th>
+                  <th className="py-2 pr-3">jobs 24h</th>
+                  <th className="py-2 pr-3">busy</th>
+                  <th className="py-2">agreed</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--color-rule)]">
+                {gpus.map((g) => {
+                  const j = g.node?.jobs_24h;
+                  return (
+                    <tr key={g.id}>
+                      <td className="py-2 pr-3">
+                        {g.name ? <span className="accent font-bold">{g.name}</span> : <span className="text-[var(--color-dim)]">unnamed</span>}
+                        <span className="block font-mono text-[var(--color-dim)]">{g.id}</span>
+                      </td>
+                      <td className="py-2 pr-3">{g.card ?? g.node?.class ?? "-"}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        {g.node ? (
+                          <span className="accent">online, seen {ago(g.node.last_seen_s)}</span>
+                        ) : (
+                          <span className="text-[var(--color-dim)]" title="Rented by the hour: stopped while idle, started when a job needs it">
+                            on demand: stopped while idle
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3">{j && j.jobs > 0 ? j.jobs.toLocaleString() : <span className="text-[var(--color-dim)]">0</span>}</td>
+                      <td className="py-2 pr-3">{j && j.jobs > 0 ? duration(j.busy_s) : <span className="text-[var(--color-dim)]">-</span>}</td>
+                      <td className="py-2 accent">{j && j.jobs > 0 ? usd(operatorEarnings(j.paid_usd)) : <span className="text-[var(--color-dim)]">-</span>}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-xs text-[var(--color-dim)] leading-6">
+            A node&apos;s advert says only its class (gpu:nvidia), never the card, so a model is shown only
+            for the cards c0mpute rents itself. Those are rented by the hour and stopped while idle: a
+            stopped card sends no advert and is missing from the board below until a job starts it.
+          </p>
+        </section>
+      )}
+
       <section className="space-y-3" id="jobs">
         <h2 className="text-sm font-semibold">[ last 24h: what nodes earned, by job type ]</h2>
         {totalJobs === 0 ? (
@@ -264,7 +321,7 @@ export default async function NodesPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--color-rule)]">
-                {p.nodes.map((n, i) => (
+                {board.map((n, i) => (
                   <tr key={`${n.id}-${i}`}>
                     <td className="py-2 pr-3 text-[var(--color-dim)]">{i + 1}</td>
                     <td className="py-2 pr-3">
@@ -296,7 +353,10 @@ export default async function NodesPage() {
                         </Link>
                       )}
                     </td>
-                    <td className="py-2 pr-3">{n.class}</td>
+                    <td className="py-2 pr-3">
+                      {n.class.startsWith("gpu") ? <span className="accent font-bold">{n.class}</span> : n.class}
+                      {cardLabel(n.id) && <span className="block text-[var(--color-dim)] whitespace-nowrap">{cardLabel(n.id)}</span>}
+                    </td>
                     <td className="py-2 pr-3">{n.cores ?? "-"}</td>
                     <td className="py-2 pr-3">{n.bench_score?.toLocaleString() ?? "-"}</td>
                     {n.jobs_24h && n.jobs_24h.jobs > 0 ? (
