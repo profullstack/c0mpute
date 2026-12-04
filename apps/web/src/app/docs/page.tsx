@@ -759,11 +759,13 @@ grep -v '^#' urls.txt | xargs -P 8 -I{} curl -s http://127.0.0.1:8788/v1/jobs \\
 {`# CLI: one screenshot through the network
 c0mpute crawl screenshot https://example.com -o example.png
 c0mpute crawl screenshot https://example.com --full-page --format jpeg --quality 70 -o page.jpg
+c0mpute crawl screenshot https://adult.example/ --adult -o adult-page.png
 
 # c0mpute.com API (c0k_ key, or x402 per call): tool crawl.screenshot
 curl -s https://c0mpute.com/v1/tools/execute \\
   -H "Authorization: Bearer $C0MPUTE_API_KEY" -H "content-type: application/json" \\
   -d '{"tool":"crawl.screenshot","args":{"url":"https://example.com","width":1440,"height":900,"format":"png"}}'
+# Add "adult":true inside args for an 18+ page; only opted-in nodes can receive it.
 # {"ok":true,"call_id":"…","tool":"crawl.screenshot","cost_usd":0.0048,"result":{
 #   "url":"https://example.com/","final_url":"https://example.com/","status":200,"title":"Example Domain",
 #   "format":"png","mime":"image/png","width":1440,"height":900,"full_page":false,"size":20311,
@@ -785,11 +787,19 @@ curl -s http://127.0.0.1:8788/v1/jobs -H "Authorization: Bearer $C0MPUTE_JOBS_TO
           <code>format</code> png | jpeg | webp, <code>quality</code> 1-100
           (JPEG/WebP, 80), <code>wait_ms</code> settle time after load (500,
           max 10000), <code>timeout_ms</code> 5000-60000 (30000),{" "}
-          <code>user_agent</code>. A page the worker could not shoot
+          <code>user_agent</code>, and <code>adult</code> (default false). Set
+          <code>adult:true</code> for an 18+ page; the auction requires the
+          separate <code>c0mpute:crawl:adult</code> capability, advertised only
+          by nodes whose operators enabled <code>[adult] crawl = true</code>.
+          Use <code>c0mpute crawl adult on|off|status</code> on a node to
+          manage that setting (worker restart applies it). A page the worker could not shoot
           (robots.txt, a non-public address, a navigation error) is an error
-          with the reason and is not charged. Price: $0.0048 per screenshot
-          on c0mpute.com (our cost plus 20%; the first free tool calls of the
-          day apply).
+          with the reason and is not charged. Pricing on c0mpute.com: the first
+          25 successful tool calls per account per UTC day are free, shared
+          across its API keys and MCP sessions. After that, a successful
+          screenshot is $0.0048, charged to the account balance; failed calls
+          are not charged or counted. Without an account, an instant call can
+          be paid with x402.
         </P>
       </Section>
 

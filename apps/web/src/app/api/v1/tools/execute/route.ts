@@ -15,6 +15,8 @@ const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers
  *   Authorization: Bearer c0k_...   { tool, args, connection_id? }
  *   200 { ok: true, call_id, tool, result, cost_usd, free, free_left, connection_id, verdict, duration_ms }
  *   4xx/5xx { ok: false, call_id, tool, code, error, ... }   (402: free calls used and no balance)
+ * The first 25 successful calls per c0mpute account per UTC day are free,
+ * shared across API keys and MCP sessions; later successes are metered.
  *
  * Free tools (`free: true` in the catalog: c0mpute.models/rent_menu/status and
  * profullstack.*) run with or without a key, cost nothing and never use the

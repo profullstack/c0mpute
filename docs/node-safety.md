@@ -185,8 +185,9 @@ classifier (AdamCodd/vit-base-nsfw-detector, Apache-2.0, int8 ONNX pinned by
 SHA-256, installed under `~/.local/share/c0mpute/nsfw`); an explicit output is
 discarded and the job fails with a policy reason.
 
-**Every node serves adult jobs; there is no per-node switch.** Since v0.3.38
-every worker takes adult (18+) image and video jobs and advertises
+**Adult image/video generation stays available network-wide; crawl jobs have a
+separate operator opt-in.** Since v0.3.38 every worker takes adult (18+) image
+and video jobs and advertises
 `c0mpute:adult`. Jobs are end-to-end encrypted between buyer and worker. The
 child-safety guard runs on every job and cannot be turned off.
 
@@ -197,6 +198,15 @@ point at a real, identifiable person are refused; that check is a word-list
 heuristic, documented in `node/crates/c0mpute-core/src/content_policy.rs`.
 Refusals are counted by reason (`GET /v1/policy` on a gateway) and logged with a
 hashed requester id, never the prompt.
+
+Adult webpage fetch and screenshot jobs use the separate capability
+`c0mpute:crawl:adult`. It is not advertised by default. A crawl operator opts
+in on one node with `c0mpute crawl adult on` (or sets `[adult] crawl = true` in
+that node's config), then restarts the worker; `c0mpute crawl adult off`
+withdraws the capability after restart. Buyers must label 18+ pages with
+`adult: true` in the `crawl.fetch` or `crawl.screenshot` job spec. Those jobs
+can only be auctioned to nodes advertising the opt-in capability, and adult
+image/video availability is unchanged.
 
 ## Network
 

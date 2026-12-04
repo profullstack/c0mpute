@@ -1,6 +1,6 @@
 {
   "name": "c0mpute-monorepo",
-  "version": "0.3.168",
+  "version": "0.3.169",
   "private": true,
   "workspaces": [
     "apps/*",

@@ -18,7 +18,7 @@
 [module]
 id          = "rent"
 name        = "Rent-a-shell / rent-a-desktop"
-version     = "0.3.168"
+version     = "0.3.169"
 kind        = "workload"
 category    = "infrastructure"
 status      = "available"

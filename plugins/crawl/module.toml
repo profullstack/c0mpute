@@ -3,7 +3,8 @@
 # Built into the c0mpute binary as two in-process workloads:
 #
 # - `crawl.fetch`: static HTTP fetch, robots-aware (node/crates/c0mpute-core/
-#   src/crawl.rs). CLI: `c0mpute crawl fetch <url>`.
+#   src/crawl.rs). CLI: `c0mpute crawl fetch <url>`. Adult pages must carry
+#   `adult: true` and are routed only to nodes opted in with `[adult] crawl = true`.
 # - `crawl.screenshot`: a PNG, JPEG or WebP screenshot of one public page
 #   from the worker's own headless Chromium (src/screenshot.rs). The node
 #   installs nothing: it advertises c0mpute:crawl:screenshot only where a
@@ -18,6 +19,8 @@
 #   CLI: `c0mpute crawl screenshot <url> -o out.png`; gateway:
 #   `POST /v1/screenshot` on `c0mpute speech serve`; c0mpute.com tool
 #   `crawl.screenshot` (POST /v1/tools/execute, MCP `crawl_screenshot`).
+#   Adult pages must carry `adult: true`; nodes advertise the separate
+#   c0mpute:crawl:adult tag only after the operator runs `c0mpute crawl adult on`.
 #
 # Interacting with pages (clicks, forms, a `crawl.render` DOM dump) is not
 # implemented.
@@ -25,7 +28,7 @@
 [module]
 id          = "crawl"
 name        = "Crawl — distributed web fetching"
-version     = "0.3.168"
+version     = "0.3.169"
 kind        = "workload"
 category    = "data"
 status      = "available"

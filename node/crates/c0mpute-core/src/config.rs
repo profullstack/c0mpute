@@ -180,9 +180,9 @@ pub struct Config {
     pub capacity: std::collections::BTreeMap<String, usize>,
 }
 
-/// Adult mode on the buyer side. Every worker serves adult jobs and
-/// advertises `c0mpute:adult` (no per-node switch; an old `serve` key is
-/// ignored). A gateway accepts adult requests only with `buyer = true` (or
+/// Adult mode on the buyer side. Workers advertise `c0mpute:adult` for
+/// guarded image/video jobs; adult page fetches need the separate
+/// `c0mpute:crawl:adult` opt-in below. A gateway accepts adult requests only with `buyer = true` (or
 /// `C0MPUTE_ADULT_BUYER=1`) and awards them only to workers advertising that
 /// tag, i.e. workers new enough to run the child-safety guard. Adult jobs are
 /// text-only and always pass that guard.
@@ -190,6 +190,10 @@ pub struct Config {
 pub struct AdultConfig {
     #[serde(default)]
     pub buyer: bool,
+    /// Accept 18+ crawl.fetch and crawl.screenshot jobs. Off unless the
+    /// operator explicitly opts in.
+    #[serde(default)]
+    pub crawl: bool,
 }
 
 impl AdultConfig {

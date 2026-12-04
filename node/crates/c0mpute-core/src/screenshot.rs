@@ -137,6 +137,9 @@ pub struct ScreenshotSpec {
     /// Skip the robots.txt check. For a buyer screenshotting its own site.
     #[serde(default)]
     pub ignore_robots: bool,
+    /// Route an 18+ page only to operators who opted in to adult crawling.
+    #[serde(default)]
+    pub adult: bool,
 }
 
 fn default_width() -> u32 {
@@ -215,8 +218,15 @@ pub fn parse_spec(spec: &Value) -> std::result::Result<ScreenshotSpec, String> {
 }
 
 /// Capability tags a buyer requires for this job.
-pub fn required_capabilities() -> Vec<String> {
-    vec![ROLE_TAG.to_string()]
+pub fn required_capabilities(spec: &Value) -> Vec<String> {
+    let mut tags = vec![ROLE_TAG.to_string()];
+    if spec.get("adult").and_then(Value::as_bool) == Some(true) {
+        // Retain the safety-tag check in the auction. The separate crawl tag
+        // still requires this operator to have opted into adult page jobs.
+        tags.push(crate::content_policy::ADULT_TAG.to_string());
+        tags.push(crate::crawl::ADULT_TAG.to_string());
+    }
+    tags
 }
 
 /// Check a worker's result against the spec it was given: schema, the image
