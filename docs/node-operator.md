@@ -27,7 +27,7 @@ With no flags it offers all of this, and each part only runs where the hardware 
 | `storage` | keep other people's encrypted data | disk |
 | `hosting` | keep and serve copies of sites | disk |
 | `rent` | rent out desktops (a container each) | Linux, Docker (installed for you) |
-| `vm` | rent out VM desktops too: GNOME, KDE or Xfce, with root for the renter (DIP 0049; takes effect on a node release that carries it) | Linux, `/dev/kvm`, 40 GiB free, 12 GB of RAM |
+| `vm` | rent out VM desktops too: GNOME, KDE or Xfce, with root for the renter ([DIP 0049](../dips/0049-desktop-vm.md), node 0.3.170 and later) | Linux, `/dev/kvm`, 40 GiB free, 12 GB of RAM |
 | `apps` | run app backends for the network in containers | Linux, Docker |
 | `exec` | run sandboxed commands for the network in containers | Linux, Docker |
 
@@ -53,7 +53,7 @@ Useful flags (all optional; `--help` lists every one):
 | `--max-rentals 4` | rentals at once (default: by RAM, 1 to 4) |
 | `--hosting-gib 100` | disk offered for site hosting |
 | `--kinds desktop,shell` | what to rent out; `shell` needs a public address and open ports |
-| `--desktops xfce,kde,gnome` | also rent out VM desktops (DIP 0049): the renter picks one and gets a VM of their own with sudo. Needs `/dev/kvm` and 1 to 3 GiB of disk per image |
+| `--desktops xfce,kde,gnome` | also rent out VM desktops ([DIP 0049](../dips/0049-desktop-vm.md)): the renter picks one and gets a VM of their own with sudo. Needs `/dev/kvm` and 1 to 3 GiB of disk per image |
 | `--services ai,storage,hosting` | exactly these, in place of everything supported |
 | `--yes` | do not ask |
 | `--allow-sleep` | leave suspend alone |

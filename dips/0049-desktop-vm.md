@@ -1,6 +1,6 @@
 # DIP 0049: pick your desktop, get your own VM
 
-Status: review (2026-12-04)
+Status: live (2026-12-04, node 0.3.170)
 
 ## What
 

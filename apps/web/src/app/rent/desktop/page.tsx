@@ -21,6 +21,14 @@ export default function RentDesktopPage() {
           2 vCPU, 4 GiB RAM. <strong className="accent">2 hours free every day</strong>, then from $0.20 an hour, billed by the 5 minutes at the rate of the cheapest host that is ready. You set how long it may run and can raise that while it runs. Good for a clean browser
           somewhere else, testing a site from another IP, or a desktop you can reach from any machine.
         </p>
+        <p className="text-sm leading-7" id="vm">
+          <strong className="accent">Pick your desktop and get root.</strong> Choose GNOME, KDE Plasma or Xfce and
+          you get a whole virtual machine of your own (Debian 13), logged in as a normal user named after your
+          account, with passwordless sudo: install anything, run services, break it and start a new one. Same free
+          minutes and the same hourly rate. From the terminal: <code>c0mpute rent desktop --desktop kde</code>. A
+          VM needs a host with virtualization, so the picker below lists the desktops that are ready right now;
+          the standard Xfce desktop (no root) is always there.
+        </p>
       </header>
       <RentPanel kind="desktop" price={PRICE_USD_PER_DAY} next="/rent/desktop" />
       <OtherWays kind="desktop" />

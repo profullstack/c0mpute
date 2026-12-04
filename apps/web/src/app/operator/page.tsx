@@ -64,6 +64,10 @@ export default function OperatorPage() {
             The network&apos;s standard jobs: chat inference, speech, images, music, embeddings, crawl and more.
             Each one runs only where the RAM, disk or GPU fits.
           </li>
+          <li>
+            VM desktops when the machine has KVM: a renter picks GNOME, KDE or Xfce and gets a VM of their own
+            with root in it, inside the same guarded container as any rental.
+          </li>
           <li>App backends and sandboxed commands in containers, behind the same guard as rentals.</li>
           <li>
             Sleep turned off, so closing a laptop&apos;s lid does not take the node offline (
