@@ -22,6 +22,10 @@ export type ExpertsConfig = {
   freeAsksPerDay: number;
   /** Prepaid ask packs, smallest first: what an account spends once the day's free asks are gone. */
   packs: AskPack[];
+  /** The model a house-paid ask tries first (the one the house GPUs serve); "" keeps the manifest's order. */
+  houseModel: string;
+  /** Free asks a day, across every account, that the house pays inference for; past it a free ask bills the asker. */
+  freeHouseAsksPerDay: number;
 };
 
 /** A prepaid bundle of asks. Asks do not expire and work on every expert. */
@@ -58,6 +62,8 @@ export const EXPERTS_DEFAULTS = {
   periodDays: 30,
   asksPerHour: 60,
   freeAsksPerDay: 10,
+  houseModel: "eriktonon/qwen3.8-uncensored:9b",
+  freeHouseAsksPerDay: 500,
 } as const;
 
 export function expertsConfig(env: Record<string, string | undefined> = process.env): ExpertsConfig {
@@ -70,6 +76,8 @@ export function expertsConfig(env: Record<string, string | undefined> = process.
     asksPerHour: Math.max(1, Math.floor(num("C0MPUTE_EXPERTS_ASKS_PER_HOUR", EXPERTS_DEFAULTS.asksPerHour, env))),
     freeAsksPerDay: Math.floor(num("C0MPUTE_EXPERTS_FREE_ASKS_PER_DAY", EXPERTS_DEFAULTS.freeAsksPerDay, env)),
     packs: parsePacks(env.C0MPUTE_EXPERTS_PACKS),
+    houseModel: (env.C0MPUTE_EXPERTS_HOUSE_MODEL ?? EXPERTS_DEFAULTS.houseModel).trim(),
+    freeHouseAsksPerDay: Math.floor(num("C0MPUTE_EXPERTS_FREE_HOUSE_ASKS_PER_DAY", EXPERTS_DEFAULTS.freeHouseAsksPerDay, env)),
   };
 }
 

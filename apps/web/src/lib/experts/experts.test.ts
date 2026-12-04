@@ -233,6 +233,18 @@ describe("free asks and ask packs", () => {
     expect((await h.svc.asks(pass)).pack_asks).toBe(2);
   });
 
+  test("a pack ask can be spent directly while free asks remain (the network refused the free one)", async () => {
+    const h = harness();
+    expect(await h.svc.takePack(pass)).toBeNull();
+    const c = await h.svc.packCheckout(pass, "50", "p@example.com");
+    await h.svc.onPaid(packPaid("cs_1", c.checkout_id, 5));
+    const p = await h.svc.takePack(pass);
+    expect(p?.paid_by).toBe("pack");
+    expect(await h.svc.asks(pass)).toMatchObject({ free_left: 10, pack_asks: 49 });
+    await p!.refund();
+    expect((await h.svc.asks(pass)).pack_asks).toBe(50);
+  });
+
   test("two asks at once cannot both take the last free ask or the last pack ask", async () => {
     const h = harness({ env: { C0MPUTE_EXPERTS_FREE_ASKS_PER_DAY: "1", C0MPUTE_EXPERTS_PACKS: "1:1" } });
     const c = await h.svc.packCheckout(pass, "1", "p@example.com");
@@ -454,6 +466,36 @@ describe("expert chat", () => {
     expect(e).toBeInstanceOf(ExpertUnavailable);
     expect(e.status).toBe(400);
     expect(calls).toBe(1);
+
+    // A paid-only first model (402) is not the end for an account on its free asks: the free models answer.
+    const tried: string[] = [];
+    const paidOnly = async (_p: string, init?: RequestInit) => {
+      const model = JSON.parse(String(init?.body)).model;
+      tried.push(model);
+      if (model === security.model.prefer[0]) return new Response(JSON.stringify({ error: { message: "runs on a GPU and is paid only" } }), { status: 402, headers: { "content-type": "application/json" } });
+      return ok("Use the smaller model.");
+    };
+    const free = await expertComplete(paidOnly, security, { messages: [{ role: "user", content: "hi" }] });
+    expect(free.text).toBe("Use the smaller model.");
+    expect(tried).toEqual(security.model.prefer.slice(0, 2));
+    // A house-paid ask tries the house model first, then the manifest's.
+    const order: string[] = [];
+    const house = async (_p: string, init?: RequestInit) => {
+      order.push(JSON.parse(String(init?.body)).model);
+      return ok("From the house GPU.");
+    };
+    const h = await expertComplete(house, security, { messages: [{ role: "user", content: "hi" }] }, undefined, undefined, ["house:9b", ...security.model.prefer]);
+    expect(h.text).toBe("From the house GPU.");
+    expect(order).toEqual(["house:9b"]);
+    expect(expertsConfig({}).houseModel).toBe("eriktonon/qwen3.8-uncensored:9b");
+    expect(expertsConfig({ C0MPUTE_EXPERTS_HOUSE_MODEL: "" }).houseModel).toBe("");
+    expect(expertsConfig({}).freeHouseAsksPerDay).toBe(500);
+    // Every model refusing with 402 (the free daily allowance is gone) surfaces that 402 and its message.
+    const broke = async () => new Response(JSON.stringify({ error: { message: "free daily limit reached" } }), { status: 402, headers: { "content-type": "application/json" } });
+    const b = await expertComplete(broke, security, { messages: [{ role: "user", content: "hi" }] }).catch((x) => x);
+    expect(b.status).toBe(402);
+    expect(b.message).toBe("free daily limit reached");
+    expect(b.attempts.length).toBe(3);
 
     const down = async () => new Response(JSON.stringify({ error: { message: "no node" } }), { status: 503, headers: { "content-type": "application/json" } });
     const d = await expertComplete(down, security, { messages: [{ role: "user", content: "hi" }] }).catch((x) => x);

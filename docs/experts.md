@@ -27,11 +27,14 @@ Since 2026-12-04 (Anthony: "free users 10 asks/day ... beyond that ask packs, pa
   and says when the free asks reset.
 - An ask that gets no answer (no node could serve it, the request was cancelled) is given
   back, free or pack.
-- Inference: a free ask is billed like any c0mpute chat (the person's compute balance, or
-  their free daily allowance, which chat shares). A pack ask is prepaid, so its inference is
-  billed to the house account in `C0MPUTE_EXPERTS_PACK_SUBJECT`; unset, it falls back to the
-  person's own subject, and a buyer with no compute balance can then be refused by Infernet
-  once their free allowance is gone.
+- Inference: the ask is the price, so every ask is billed to the house account in
+  `C0MPUTE_EXPERTS_HOUSE_SUBJECT` (or the older `C0MPUTE_EXPERTS_PACK_SUBJECT`) and tries
+  `C0MPUTE_EXPERTS_HOUSE_MODEL` first (default the 9B the house GPUs serve, about 4 s), then
+  the manifest's models. Billed to the asker instead, an account with no balance is refused
+  the manifest's GPU model and waits minutes on CPU nodes for the small ones (seen 12-04).
+  House-paid free asks are capped at `C0MPUTE_EXPERTS_FREE_HOUSE_ASKS_PER_DAY` (500) across
+  all accounts; past that a free ask bills the asker and uses the manifest's models, and a
+  402 there falls back to the next model, then to a pack ask if the account has one.
 - No new trials or subscriptions are sold. A trial already running, or a paid plan, still
   covers its experts without spending asks until it ends. `C0MPUTE_EXPERTS_TRIAL_DAYS` > 0
   turns the one-per-CoinPay-account trial back on.
