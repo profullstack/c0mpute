@@ -533,8 +533,8 @@ fn public_keys(workload: &str) -> &'static [&'static str] {
         ],
         "embed.text" => &["v", "model"],
         "ocr.extract" => &["v", "format", "lang"],
-        "crawl.fetch" => &["v", "timeout_ms"],
-        "crawl.screenshot" => &["v", "width", "height", "full_page", "format", "timeout_ms"],
+        "crawl.fetch" => &["v", "timeout_ms", "adult"],
+        "crawl.screenshot" => &["v", "width", "height", "full_page", "format", "timeout_ms", "adult"],
         "blender.render-frame" => &[
             "v",
             "frame_start",
@@ -1469,7 +1469,7 @@ mod tests {
             ),
             (
                 "crawl.screenshot",
-                json!({"v": 1, "url": "https://SECRET-1.example/", "user_agent": "SECRET-1", "width": 1440, "format": "png"}),
+                json!({"v": 1, "url": "https://SECRET-1.example/", "user_agent": "SECRET-1", "width": 1440, "format": "png", "adult": true}),
             ),
             (
                 "blender.render-frame",
@@ -1528,6 +1528,11 @@ mod tests {
             public_view("stt.transcribe", &json!({"audio_size": 12345}))["audio_size"],
             16384
         );
+        let adult = json!({"v": 1, "url": "https://private.example/", "adult": true});
+        let public = public_view("crawl.screenshot", &adult);
+        assert_eq!(public["adult"], true);
+        assert!(!public.to_string().contains("private.example"));
+        assert!(public_view_consistent("crawl.screenshot", &adult, &public));
     }
 
     fn cases_model() -> Value {

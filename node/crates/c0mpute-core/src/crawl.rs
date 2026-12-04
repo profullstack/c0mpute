@@ -27,6 +27,9 @@ use crate::workflow::{self, HttpCallConfig};
 pub const WORKLOAD: &str = "crawl.fetch";
 /// Capability tag: this node fetches pages for buyers.
 pub const ROLE_TAG: &str = "c0mpute:role:crawl";
+/// Separate from the adult image/video tag so operators can opt into adult
+/// pages without also changing their generation policy.
+pub const ADULT_TAG: &str = "c0mpute:crawl:adult";
 /// User agent robots.txt rules are matched against (besides `*`).
 pub const ROBOTS_AGENT: &str = "c0mpute";
 /// Fetches queued for the runner at once (how many *run* is the node
@@ -45,6 +48,20 @@ pub struct FetchSpec {
     /// Skip the robots.txt check. For a buyer fetching its own site.
     #[serde(default)]
     pub ignore_robots: bool,
+    /// Route an 18+ page only to operators who opted in to adult crawling.
+    #[serde(default)]
+    pub adult: bool,
+}
+
+pub fn required_capabilities(spec: &Value) -> Vec<String> {
+    let mut tags = vec![ROLE_TAG.to_string()];
+    if spec.get("adult").and_then(Value::as_bool) == Some(true) {
+        // This tag activates the gateway's adult-capable peer check; the
+        // crawl-specific tag below is the operator opt-in requirement.
+        tags.push(crate::content_policy::ADULT_TAG.to_string());
+        tags.push(ADULT_TAG.to_string());
+    }
+    tags
 }
 
 pub fn parse_spec(spec: &Value) -> std::result::Result<FetchSpec, String> {

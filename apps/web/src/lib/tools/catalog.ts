@@ -144,7 +144,7 @@ const BASE_TOOLS: ToolSpec[] = [
     tags: ["compute", "exec"],
     mutating: false,
   },
-  instant("crawl", "screenshot", "Screenshot a public web page with a c0mpute worker's headless Chromium (public addresses only, robots.txt honoured). Returns final_url, HTTP status, title, timing and the image as base64 (PNG, JPEG or WebP).", obj({
+  instant("crawl", "screenshot", "Screenshot a public web page with a c0mpute worker's headless Chromium (public addresses only, robots.txt honoured). Set adult=true for an 18+ page; only nodes whose operators opted in receive it. Returns final_url, HTTP status, title, timing and the image as base64 (PNG, JPEG or WebP).", obj({
     url: str("Public http(s) URL."),
     width: int("Viewport width in CSS px (default 1440).", 320, 3840),
     height: int("Viewport height in CSS px (default 900).", 240, 4320),
@@ -153,6 +153,7 @@ const BASE_TOOLS: ToolSpec[] = [
     quality: int("JPEG/WebP quality (default 80).", 1, 100),
     wait_ms: int("Extra settle time after load, ms (default 500).", 0, 10000),
     user_agent: str("User-Agent to send instead of the browser's own."),
+    adult: { type: "boolean", description: "Set true for an 18+ page. The job then goes only to nodes whose operators opted in; default false." },
     include_image: { type: "boolean", description: "Return image_base64 (default true; false = page facts only)." },
   }, ["url"]), INSTANT_COST_USD.screenshot, ["web", "screenshot"]),
   // ── third-party providers in lib/tools/providers/ (gitlab, jira, shopify, ... and more github/slack/notion/google) ──

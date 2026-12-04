@@ -2208,7 +2208,7 @@ async fn captcha_solve(
 /// worker's headless Chromium (`crawl.screenshot`).
 ///
 /// Body: `{url, width?, height?, full_page?, format?: png|jpeg|webp,
-/// quality?, wait_ms?, timeout_ms?, user_agent?, ignore_robots?}`.
+/// quality?, wait_ms?, timeout_ms?, user_agent?, ignore_robots?, adult?}`.
 /// Answers JSON `{v, ok: true, url, final_url, status, title, format, mime,
 /// width, height, full_page, size, sha256, image_base64, load_event, timing,
 /// bytes_transferred, browser, duration_ms, job_id, worker_peer_id}`; with
@@ -2246,11 +2246,12 @@ async fn screenshot(
     // The URL is sealed to the winner (DIP-0032); only sizes and the format
     // ride the gossip offer.
     let check = parsed.clone();
+    let required = shot::required_capabilities(&req);
     let (outcome, bytes) = run_checked_job(
         &state,
         shot::WORKLOAD,
         req,
-        shot::required_capabilities(),
+        required,
         shot::MAX_RESULT_BYTES,
         &move |bytes| {
             serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| shot::valid_result(&check, &v))

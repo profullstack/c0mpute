@@ -415,6 +415,7 @@ const instant: Record<string, Exec> = {
     if (!base) throw new ToolError("screenshots are not configured on this server", 503, "unavailable");
     const token = ctx.env("C0MPUTE_SCREENSHOT_TOKEN") || ctx.env("C0MPUTE_CAPTCHA_TOKEN");
     const body: Record<string, unknown> = { url: publicUrl(a.url) };
+    if (a.adult === true) body.adult = true;
     if (a.width !== undefined) body.width = n(a.width, 1440, 320, 3840);
     if (a.height !== undefined) body.height = n(a.height, 900, 240, 4320);
     if (a.full_page === true) body.full_page = true;

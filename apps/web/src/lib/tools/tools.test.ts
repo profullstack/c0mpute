@@ -82,7 +82,7 @@ describe("tool catalog", () => {
     expect(toolByName("readm3.read_url")!.price_usd).toBe(0.0024);
     expect(toolByName("github.create_issue")!.price_usd).toBe(0.001);
     expect(toolByName("crawl.screenshot")!.price_usd).toBe(0.0048);
-    expect(FREE_CALLS_PER_DAY).toBeGreaterThan(0);
+    expect(FREE_CALLS_PER_DAY).toBe(25);
   });
   test("patterns, providers and tags filter", () => {
     expect(matchesPattern("github.list_repos", "github.*")).toBe(true);
@@ -120,9 +120,9 @@ describe("tool catalog", () => {
       return new Response(JSON.stringify({ v: 1, ok: true, final_url: "https://example.com/", status: 200, title: "Example", format: "jpeg", width: 1440, height: 900, sha256: "ab", image_base64: "AAAA", job_id: "j" }), { status: 200 });
     }) as unknown as typeof fetch;
     const ctx = { env, net: { fetch: fetchFake, lookup: publicLookup } };
-    const r = (await executorFor("crawl.screenshot")!({ url: "https://example.com", format: "jpg", quality: 70 }, ctx)) as Record<string, unknown>;
+    const r = (await executorFor("crawl.screenshot")!({ url: "https://example.com", format: "jpg", quality: 70, adult: true }, ctx)) as Record<string, unknown>;
     expect(seen!.url).toBe("http://100.64.0.9:8818/v1/screenshot");
-    expect(seen!.body).toEqual({ url: "https://example.com/", format: "jpeg", quality: 70 });
+    expect(seen!.body).toEqual({ url: "https://example.com/", format: "jpeg", quality: 70, adult: true });
     expect(seen!.auth).toBe(`Bearer ${TOKEN}`);
     expect(r.status).toBe(200);
     expect(Object.keys(r).at(-1)).toBe("image_base64");

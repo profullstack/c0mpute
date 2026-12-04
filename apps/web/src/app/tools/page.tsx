@@ -108,7 +108,7 @@ c0mpute tools run github.list_repos`}</CodeBlock>
         <h2 className="text-lg font-bold accent">pricing</h2>
         <ul className="list-disc pl-6 text-sm leading-6">
           <li>The c0mpute and Profullstack network tools are free (c0mpute.ask is billed like a chat turn) and do not count against the daily free calls.</li>
-          <li>The first {FREE_CALLS_PER_DAY} successful tool calls a day are free, per account.</li>
+          <li>The first {FREE_CALLS_PER_DAY} successful tool calls each UTC day are free per c0mpute account, shared across that account&apos;s API keys and MCP sessions.</li>
           <li>A linked-account call (any linked provider, or http.request): {usd(CONNECTION_PRICE_USD)}.</li>
           <li>Instant tools: our cost plus 20% (prices below).</li>
           <li>Billed to your c0mpute balance only when a call succeeds. Add credit at <a href="/checkout">/checkout</a> (CoinPay).</li>

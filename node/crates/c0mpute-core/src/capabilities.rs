@@ -103,6 +103,9 @@ pub fn role_tags(config: &Config) -> Vec<String> {
             Role::WorkflowStep => tags.push(crate::workflow::ROLE_TAG.to_string()),
             Role::Crawl => {
                 tags.push(crate::crawl::ROLE_TAG.to_string());
+                if config.adult.crawl {
+                    tags.push(crate::crawl::ADULT_TAG.to_string());
+                }
                 // Screenshots only where a headless Chromium launched with
                 // its sandbox (probed once at start; nothing until then).
                 if crate::screenshot::probed().is_some_and(|rt| rt.ready()) {
@@ -1279,11 +1282,13 @@ mod tests {
     }
 
     #[test]
-    fn every_node_advertises_the_adult_tag() {
+    fn adult_page_crawling_is_opt_in_and_separate_from_adult_generation() {
         let adult = crate::content_policy::ADULT_TAG.to_string();
         assert!(super::role_tags(&Config::default()).contains(&adult));
-        let old: Config = toml::from_str("[adult]\nserve = false\n").unwrap();
-        assert!(super::role_tags(&old).contains(&adult), "no per-node switch");
+        let crawl_adult = crate::crawl::ADULT_TAG.to_string();
+        assert!(!super::role_tags(&Config::default()).contains(&crawl_adult));
+        let opted_in: Config = toml::from_str("[adult]\ncrawl = true\n").unwrap();
+        assert!(super::role_tags(&opted_in).contains(&crawl_adult));
     }
 
     #[test]

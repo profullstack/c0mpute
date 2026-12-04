@@ -118,8 +118,8 @@ impl Workload {
     fn required_capabilities(self, spec: &Value) -> Vec<String> {
         match self {
             Workload::WorkflowStep => vec![workflow::ROLE_TAG.to_string()],
-            Workload::CrawlFetch => vec![crate::crawl::ROLE_TAG.to_string()],
-            Workload::CrawlScreenshot => crate::screenshot::required_capabilities(),
+            Workload::CrawlFetch => crate::crawl::required_capabilities(spec),
+            Workload::CrawlScreenshot => crate::screenshot::required_capabilities(spec),
             Workload::OcrExtract => vec![crate::ocr::ROLE_TAG.to_string()],
             Workload::EmbedText => {
                 let model = crate::embed::parse_spec(spec)
@@ -1403,6 +1403,28 @@ mod tests {
         assert!(Workload::WorkflowStep.valid_result(&none, &json!({"v":1,"ok":true,"output":1})));
         assert!(!Workload::WorkflowStep.valid_result(&none, &json!({"v":2,"ok":true})));
         assert!(!Workload::WorkflowStep.valid_result(&none, &json!({"v":1})));
+    }
+
+    #[test]
+    fn adult_crawl_jobs_require_the_operator_opt_in_tag() {
+        let sfw = json!({"v":1,"url":"https://example.com/"});
+        let adult = json!({"v":1,"url":"https://example.com/","adult":true});
+        assert_eq!(
+            Workload::CrawlFetch.required_capabilities(&sfw),
+            vec!["c0mpute:role:crawl"]
+        );
+        assert_eq!(
+            Workload::CrawlFetch.required_capabilities(&adult),
+            vec!["c0mpute:role:crawl", "c0mpute:adult", "c0mpute:crawl:adult"]
+        );
+        assert_eq!(
+            Workload::CrawlScreenshot.required_capabilities(&adult),
+            vec![
+                "c0mpute:role:crawl.screenshot",
+                "c0mpute:adult",
+                "c0mpute:crawl:adult"
+            ]
+        );
     }
 
     #[test]

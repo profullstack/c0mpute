@@ -1892,6 +1892,8 @@ Examples:
 
   # a screenshot from a worker's headless Chromium (PNG, JPEG or WebP)
   c0mpute crawl screenshot https://example.com -o example.png
+  # route an 18+ page only to nodes whose operators opted in
+  c0mpute crawl screenshot https://adult.example/ --adult -o adult-page.png
   c0mpute crawl screenshot https://example.com --full-page --format jpeg --quality 70 -o page.jpg
 
   # many pages, spread over the network: one crawl.fetch job per URL
@@ -1923,6 +1925,12 @@ Full guide: https://c0mpute.com/docs#crawl";
 
 #[derive(Subcommand, Debug)]
 enum CrawlCmd {
+    /// Opt this worker into or out of adult page fetch and screenshot jobs.
+    /// The default is off; restart the worker after changing the setting.
+    Adult {
+        #[command(subcommand)]
+        action: CrawlAdultCmd,
+    },
     /// Fetch one URL from a worker and print the result JSON
     /// (`{v, ok, output: {url, status, headers, body}}`).
     #[command(after_help = CRAWL_EXAMPLES)]
@@ -1934,6 +1942,9 @@ enum CrawlCmd {
         /// Skip the robots.txt check (only for a site you own).
         #[arg(long)]
         ignore_robots: bool,
+        /// Label this 18+ page so only opted-in nodes can receive it.
+        #[arg(long)]
+        adult: bool,
         /// Give up after this many seconds.
         #[arg(long, default_value_t = 60)]
         timeout_secs: u64,
@@ -1973,6 +1984,9 @@ enum CrawlCmd {
         /// Skip the robots.txt check (only for a site you own).
         #[arg(long)]
         ignore_robots: bool,
+        /// Label this 18+ page so only opted-in nodes can receive it.
+        #[arg(long)]
+        adult: bool,
         /// Give up after this many seconds.
         #[arg(long, default_value_t = 90)]
         timeout_secs: u64,
@@ -1980,6 +1994,16 @@ enum CrawlCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug, Clone, Copy)]
+enum CrawlAdultCmd {
+    /// Opt in to adult page fetch and screenshot jobs.
+    On,
+    /// Stop accepting adult page fetch and screenshot jobs.
+    Off,
+    /// Show the saved setting.
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -2443,7 +2467,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             start_auto_update_poller(cfg.update_auto);
             run_jobs(cmd).await
         }
-        Cmd::Crawl { cmd } => run_crawl(cmd).await,
+        Cmd::Crawl { cmd } => run_crawl(cmd, &config_path).await,
         Cmd::Hosting { cmd } => run_hosting(cmd).await,
         Cmd::Apps { cmd } => run_apps(cmd).await,
         Cmd::Swarm { cmd } => swarm_cli::run(cmd, &config_path).await,
@@ -5996,15 +6020,35 @@ async fn run_hosting(cmd: HostingCmd) -> Result<()> {
     }
 }
 
-async fn run_crawl(cmd: CrawlCmd) -> Result<()> {
+async fn run_crawl(cmd: CrawlCmd, config_path: &std::path::Path) -> Result<()> {
     match cmd {
+        CrawlCmd::Adult { action } => {
+            let mut cfg = Config::load_or_default(config_path)?;
+            match action {
+                CrawlAdultCmd::On => {
+                    cfg.adult.crawl = true;
+                    cfg.save(config_path)?;
+                    println!("Adult crawl jobs enabled. Restart the worker to advertise the opt-in.");
+                }
+                CrawlAdultCmd::Off => {
+                    cfg.adult.crawl = false;
+                    cfg.save(config_path)?;
+                    println!("Adult crawl jobs disabled. Restart the worker to withdraw the opt-in.");
+                }
+                CrawlAdultCmd::Status => {
+                    println!("adult crawl jobs: {}", if cfg.adult.crawl { "on" } else { "off" });
+                }
+            }
+            Ok(())
+        }
         CrawlCmd::Fetch {
             url,
             max_price,
             ignore_robots,
+            adult,
             timeout_secs,
         } => {
-            let spec = serde_json::json!({ "v": 1, "url": url, "ignore_robots": ignore_robots });
+            let spec = serde_json::json!({ "v": 1, "url": url, "ignore_robots": ignore_robots, "adult": adult });
             c0mpute_core::crawl::parse_spec(&spec).map_err(|e| anyhow::anyhow!(e))?;
             let result = c0mpute_core::jobs_gateway::submit_once(
                 c0mpute_core::crawl::WORKLOAD,
@@ -6028,6 +6072,7 @@ async fn run_crawl(cmd: CrawlCmd) -> Result<()> {
             user_agent,
             max_price,
             ignore_robots,
+            adult,
             timeout_secs,
             json,
         } => {
@@ -6041,6 +6086,7 @@ async fn run_crawl(cmd: CrawlCmd) -> Result<()> {
                 "full_page": full_page,
                 "format": fmt.name(),
                 "ignore_robots": ignore_robots,
+                "adult": adult,
             });
             if let Some(q) = quality {
                 spec["quality"] = q.into();

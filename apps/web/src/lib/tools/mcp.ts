@@ -9,7 +9,7 @@
 // 2. Management tools on the main MCP server (/api/mcp): tools_catalog,
 //    tools_run, connections_list, connections_add, connections_remove.
 
-import { filterTools, fromMcpName, mcpName, publicTool, TOOLS, type ToolFilter, type ToolSpec } from "./catalog";
+import { filterTools, fromMcpName, mcpName, publicTool, TOOLS, FREE_CALLS_PER_DAY, type ToolFilter, type ToolSpec } from "./catalog";
 import { createTokenConnection, verifyToken } from "./connections";
 import { PROVIDERS, PROVIDER_IDS, providerStatus } from "./providers";
 import { availableTools, executeTool, type Caller, type ServiceDeps } from "./service";
@@ -26,7 +26,7 @@ export function mcpToolEntry(t: ToolSpec) {
   return {
     name: mcpName(t.name),
     title: t.name,
-    description: `${t.description} [c0mpute tool ${t.name}, ${t.free ? "free" : t.price_usd === 0 ? "billed by what it runs" : `$${t.price_usd} per call after the daily free calls`}]`,
+    description: `${t.description} [c0mpute tool ${t.name}, ${t.free ? "free" : t.price_usd === 0 ? "billed by what it runs" : `$${t.price_usd} per successful call after the first ${FREE_CALLS_PER_DAY} successful calls per account per UTC day`}]`,
     inputSchema: t.parameters,
     annotations: { title: t.name, readOnlyHint: !t.mutating, destructiveHint: t.mutating, openWorldHint: true },
   };
@@ -50,7 +50,7 @@ export async function handleSessionRpc(msg: Rpc, ctx: SessionCtx): Promise<objec
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "c0mpute-tools", title: "c0mpute tools", version: "1.0.0" },
         instructions:
-          "First, the c0mpute toolkit (c0mpute.ask, c0mpute.models, c0mpute.rent_menu, c0mpute.status) and the free Profullstack network toolkit (profullstack.products, books, latest, search, summarize: Profullstack's own sites, blogs and podcast). Then c0mpute tools run on the c0mpute server with this person's linked accounts (GitHub, Slack, Notion, Google, any HTTPS API) and keyless instant tools (nichedb search, threatcrush reputation, r4ck server search, readm3 read_url, web fetch). Credentials never reach you. Each successful call is billed to the person's c0mpute balance after the daily free calls. Link more accounts at https://c0mpute.com/account/connections.",
+          `First, the c0mpute toolkit (c0mpute.ask, c0mpute.models, c0mpute.rent_menu, c0mpute.status) and the free Profullstack network toolkit (profullstack.products, books, latest, search, summarize: Profullstack's own sites, blogs and podcast). Then c0mpute tools run on the c0mpute server with this person's linked accounts (GitHub, Slack, Notion, Google, any HTTPS API) and keyless instant tools (nichedb search, threatcrush reputation, r4ck server search, readm3 read_url, web fetch, crawl.screenshot). Credentials never reach you. The first ${FREE_CALLS_PER_DAY} successful tool calls per account each UTC day are free, shared across API keys and MCP sessions; later successful calls are billed to the c0mpute balance. Link more accounts at https://c0mpute.com/account/connections.`,
       });
     case "ping":
       return ok(id, {});

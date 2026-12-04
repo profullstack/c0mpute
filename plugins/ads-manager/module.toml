@@ -38,7 +38,7 @@
 [module]
 id          = "ads-manager"
 name        = "Ads Manager — shared ad operations layer"
-version     = "0.3.168"
+version     = "0.3.169"
 kind        = "service"
 category    = "applications"
 status      = "partial"
