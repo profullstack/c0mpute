@@ -66,6 +66,10 @@ pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report
         "version": env!("CARGO_PKG_VERSION"),
         "rentals": reports,
     });
+    // The VM desktops ready here (DIP 0049); absent means the container desktop only.
+    if !r.desktops.is_empty() {
+        state["desktops"] = json!(r.desktops);
+    }
     // This host's asking price for a desktop (DIP 0048); absent means the site's default.
     if let Some(rate) = cfg.desktop_rate() {
         state["rates"] = json!({ "desktop": rate });
@@ -176,7 +180,7 @@ mod tests {
 
     #[test]
     fn state_reports_readiness_and_rentals() {
-        let r = Readiness { docker: true, guard: true, host: Some("203.0.113.9".into()), kinds: vec![rent::Kind::Shell], reason: None, mac: None };
+        let r = Readiness { docker: true, guard: true, host: Some("203.0.113.9".into()), kinds: vec![rent::Kind::Shell], desktops: vec![], reason: None, mac: None };
         let rep = vec![rent::Report { id: "rent_aaaaaaaa".into(), status: "running".into(), address: Some("203.0.113.9:28000".into()), expires: Some(9), error: None }];
         let v = poll_state(&r, &rent::RentConfig::default(), &rep, 1, 1);
         assert_eq!(v["ready"], true);
@@ -190,13 +194,16 @@ mod tests {
         assert_eq!(v["mac_free"], 0, "only a host that offers mac reports a free Mac");
         assert_eq!(v["kinds"], json!(["shell"]));
         assert_eq!(v["rentals"][0]["address"], "203.0.113.9:28000");
+        assert!(v.get("desktops").is_none(), "no VM desktops: nothing reported");
+        let vm = Readiness { desktops: vec!["xfce".into(), "kde".into()], ..r.clone() };
+        assert_eq!(poll_state(&vm, &rent::RentConfig::default(), &rep, 1, 1)["desktops"], json!(["xfce", "kde"]));
     }
 
     #[test]
     fn a_running_mac_is_admitted_at_its_vm_address() {
         let mut st = rent::State::new();
         st.insert("rent_mac00001".into(), rent::Local { id: "rent_mac00001".into(), kind: rent::Kind::Mac, port: 5900, addr: Some("192.168.64.7:5900".into()), expires: 9, status: "running".into(), error: None, ended_at: None });
-        let d = vec![Desired { id: "rent_mac00001".into(), kind: rent::Kind::Mac, action: "run".into(), expires: 9, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![] }];
+        let d = vec![Desired { id: "rent_mac00001".into(), kind: rent::Kind::Mac, action: "run".into(), expires: 9, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None }];
         assert_eq!(mac_admits(&st, &d), vec![("rent_mac00001".to_string(), "192.168.64.7:5900".parse().unwrap(), "Correct-Horse-9".to_string(), 9)]);
         assert!(mac_admits(&st, &[]).is_empty(), "no password in this poll: not admitted");
         assert!(admits(&st, &d, rent::Kind::Desktop).is_empty());
