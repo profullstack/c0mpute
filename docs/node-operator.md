@@ -17,6 +17,33 @@ On the new machine, as the user the node should run as:
 curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...
 ```
 
+## It turns on everything the machine can do
+
+With no flags it offers all of this, and each part only runs where the hardware fits:
+
+| service | what it is | needs |
+|---|---|---|
+| `ai` | the network's standard jobs: chat inference, speech, images, music, embeddings, crawl and the rest | nothing; a job type installs itself only when the RAM, disk or GPU is there |
+| `storage` | keep other people's encrypted data | disk |
+| `hosting` | keep and serve copies of sites | disk |
+| `rent` | rent out desktops (a container each) | Linux, Docker (installed for you) |
+| `vm` | rent out VM desktops too: GNOME, KDE or Xfce, with root for the renter (DIP 0049; takes effect on a node release that carries it) | Linux, `/dev/kvm`, 40 GiB free, 12 GB of RAM |
+| `apps` | run app backends for the network in containers | Linux, Docker |
+| `exec` | run sandboxed commands for the network in containers | Linux, Docker |
+
+Run in a terminal, it lists what the machine supports and asks `Turn on all of these? [Y/n]`; answering `n`
+asks about each one. `--yes` skips the question. `--services storage,hosting` names them yourself, and a
+service the machine cannot do is refused before anything is installed. A Mac does `ai`, `storage` and
+`hosting`.
+
+The standard jobs come from the node's own default list, read from the installed binary, so a new machine
+gets every job type the release knows. (Before 2026-12-04 this script wrote `roles = ["storage", "hosting",
+"rent"]` on a machine with no roles set, which switched the standard jobs off.)
+
+**It also turns sleep off** (`systemctl mask sleep.target suspend.target hibernate.target
+hybrid-sleep.target`), so closing a laptop's lid or leaving it idle does not take the node offline and end
+its rentals. `--allow-sleep` leaves suspend alone; the line it prints says how to undo it.
+
 Useful flags (all optional; `--help` lists every one):
 
 | flag | what it does |
@@ -26,7 +53,11 @@ Useful flags (all optional; `--help` lists every one):
 | `--max-rentals 4` | rentals at once (default: by RAM, 1 to 4) |
 | `--hosting-gib 100` | disk offered for site hosting |
 | `--kinds desktop,shell` | what to rent out; `shell` needs a public address and open ports |
-| `--no-rent` | storage and hosting only: no rentals, no guard |
+| `--desktops xfce,kde,gnome` | also rent out VM desktops (DIP 0049): the renter picks one and gets a VM of their own with sudo. Needs `/dev/kvm` and 1 to 3 GiB of disk per image |
+| `--services ai,storage,hosting` | exactly these, in place of everything supported |
+| `--yes` | do not ask |
+| `--allow-sleep` | leave suspend alone |
+| `--no-rent` | nothing in containers: no rentals, apps or exec, no Docker, no guard |
 | `--tailscale-authkey tskey-...` | join your tailnet |
 | `--w3bs-token fj_...` | join your fleet on w3bs.org/fleet |
 | `--authorize-key "ssh-ed25519 ..."` | let that key SSH in as you |

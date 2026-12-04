@@ -17,6 +17,7 @@ echo "c0mpute $*" >> "$STUB_LOG"
 case "$*" in
   --version) echo "c0mpute 9.9.9" ;;
   "node status") printf 'node 12D3KooWTestPeer\\nlinked to account u_test\\n' ;;
+  "status --json") echo '{"roles":["storage","gateway","verifier","tts","stt","crawl","hosting","embed","inference","mailbox"],"roles_source":"default"}' ;;
   "apps guard status") echo "ok: guard attested" ;;
   "rent host enable mac") echo "this Mac now offers rent-a-mac" ;;
   "rent host status") echo 'ready to lease: Mac16,10, base VM "c0mpute-base"' ;;
@@ -120,8 +121,13 @@ describe("operator.sh on Linux", () => {
     expect(r.log).toContain("sudo -v");
     expect(r.log).toContain("installer --no-tui --no-devvm --enroll c0e_test --name box.example.com");
     const cfg = readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8");
-    expect(cfg).toContain('roles = ["storage", "hosting", "rent"]');
+    // The node's own default roles are kept (not narrowed to the few this script adds), then rent, apps and exec.
+    expect(cfg).toContain('roles = ["storage", "gateway", "verifier", "tts", "stt", "crawl", "hosting", "embed", "inference", "mailbox", "rent", "apps", "exec"]');
     expect(cfg).toContain('kinds = ["desktop"]');
+    expect(r.out).toMatch(/services  ai storage hosting rent (vm )?apps exec/);
+    // A node that sleeps is offline: suspend is masked, and the undo is printed.
+    expect(r.log).toContain("sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target");
+    expect(r.out).toContain("undo: sudo systemctl unmask sleep.target");
     expect(cfg).toContain("max_rentals = 2");
     expect(cfg).toContain("desktop_usd_per_hour = 0.06");
     expect(cfg).toContain(`max_bytes = ${50 * 1024 ** 3}`);
@@ -156,10 +162,65 @@ describe("operator.sh on Linux", () => {
     expect(after).toContain('kinds = ["desktop", "shell"]');
   });
 
-  test("--no-rent: storage and hosting only, no guard, no Docker", () => {
+  test("--desktops: the VM desktops go in the config; unknown ones and a Mac are refused", () => {
+    // /dev/kvm is not on every CI runner: only the refusals are checked where it is missing.
+    const bad = run("Linux", ["--enroll", "c0e_test", "--desktops", "kde,windows"]);
+    expect(bad.code).toBe(1);
+    expect(bad.out).toContain("--desktops: a comma list of xfce, kde, gnome");
+    expect(run("Darwin", ["--enroll", "c0e_test", "--desktops", "kde"]).out).toContain("VM desktops need a Linux host with KVM");
+    expect(run("Linux", ["--enroll", "c0e_test", "--no-rent", "--desktops", "kde"]).out).toContain("--desktops needs renting on");
+    if (existsSync("/dev/kvm")) {
+      const r = run("Linux", ["--enroll", "c0e_test", "--desktops", "kde,gnome"]);
+      expect(r.code).toBe(0);
+      expect(readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8")).toContain('desktops = ["kde", "gnome"]');
+      expect(r.out).toContain("VM desktops (kde,gnome)");
+    }
+  });
+
+  test("--services picks exactly those: storage and hosting alone drops the standard jobs and needs no Docker or guard", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting"]);
+    expect(r.code).toBe(0);
+    const cfg = readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8");
+    expect(cfg).toContain('roles = ["storage", "gateway", "verifier", "crawl", "hosting", "mailbox"]');
+    expect(cfg).not.toContain("[rent]");
+    expect(r.log).not.toContain("c0mpute-guard");
+    expect(r.log).not.toContain("usermod");
+    expect(r.out).toContain("services  storage hosting");
+  });
+
+  test("--services apps: Docker and the guard for app backends, with no rentals", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--services", "ai,apps"]);
+    expect(r.code).toBe(0);
+    const cfg = readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8");
+    expect(cfg).toContain('"inference"');
+    expect(cfg).toContain('"apps"');
+    expect(cfg).not.toContain('"rent"');
+    expect(cfg).not.toContain('"storage"');
+    expect(cfg).not.toContain("[storage]");
+    expect(r.log).toContain("c0mpute-guard");
+    expect(r.out).not.toContain("rentals   hosting");
+  });
+
+  test("an unknown service, or one this machine cannot do, is refused before anything is installed", () => {
+    const bad = run("Linux", ["--enroll", "c0e_test", "--services", "storage,mining"]);
+    expect(bad.code).toBe(1);
+    expect(bad.out).toContain("--services: a comma list of ai, storage, hosting, rent, vm, apps, exec");
+    const mac = run("Darwin", ["--enroll", "c0e_test", "--services", "rent"]);
+    expect(mac.code).toBe(1);
+    expect(mac.out).toContain("this machine cannot do rent");
+    expect(mac.log).not.toContain("installer");
+  });
+
+  test("--allow-sleep leaves suspend alone", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--allow-sleep"]);
+    expect(r.code).toBe(0);
+    expect(r.log).not.toContain("mask sleep.target");
+  });
+
+  test("--no-rent: nothing in containers, the standard jobs stay, no guard, no Docker", () => {
     const r = run("Linux", ["--enroll", "c0e_test", "--no-rent"]);
     expect(r.code).toBe(0);
-    expect(readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8")).toContain('roles = ["storage", "hosting"]');
+    expect(readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8")).toContain('roles = ["storage", "gateway", "verifier", "tts", "stt", "crawl", "hosting", "embed", "inference", "mailbox"]');
     expect(r.log).not.toContain("c0mpute-guard");
     expect(r.log).not.toContain("usermod");
   });
@@ -180,7 +241,7 @@ describe("operator.sh on a Mac", () => {
     expect(r.log).not.toContain("systemctl");
     const data = join(r.home, "Library/Application Support/com.c0mpute.c0mpute");
     const cfg = readFileSync(join(data, "config.toml"), "utf8");
-    expect(cfg).toContain('roles = ["storage", "hosting"]');
+    expect(cfg).toContain('roles = ["storage", "gateway", "verifier", "tts", "stt", "crawl", "hosting", "embed", "inference", "mailbox"]');
     expect(cfg).not.toContain("[rent]");
     expect(cfg).toContain(`root = "${data}"`);
     // A quarter of the 360 GiB free: 90.

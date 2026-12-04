@@ -13,6 +13,14 @@
 # Get the enrollment token on a machine where you are signed in:
 #   c0mpute fleet token create --name <machine> --expires 30m --max-uses 1
 #
+# By default it turns on everything the machine can do: the network's standard
+# jobs (chat inference, speech, images, music, embeddings, crawl and the rest,
+# each of which only runs where the hardware fits), storage, site hosting,
+# desktop rentals, VM desktops when the machine has KVM, and apps and exec in
+# containers. Run in a terminal it asks first, and "n" lets you pick; --yes
+# skips the question and --services names them yourself. It also stops the
+# machine going to sleep, because a sleeping laptop is an offline node.
+#
 # What it does, in order (every step is safe to run again):
 #   1. sudo once; Docker if it is missing; your user into the docker group
 #   2. c0mpute itself (https://c0mpute.com/install.sh), linked to your account
@@ -31,11 +39,27 @@
 #                             shell needs a public address and open ports 28000-28199.
 #                             On a Mac the only kind is mac (off unless you pass it): the
 #                             Mac then runs nothing else, as Apple's license requires
+#   --desktops <a,b>          also rent out VM desktops: any of xfce, kde, gnome. The renter
+#                             gets a VM of their own with that desktop and sudo in it. Needs
+#                             /dev/kvm (a real machine, not most VPSes) and 1 to 3 GiB of
+#                             disk for each image
 #   --rate <usd>              your price for a desktop per hour (default: the site's rate)
 #   --max-rentals <n>         rentals at once (default: by RAM, 1 to 4)
 #   --hosting-gib <n>         disk offered for site hosting (default: a quarter of the
 #                             free space, at most 100)
-#   --no-rent                 storage and hosting only: no rentals, no guard
+#   --services <a,b>          exactly these, in place of everything supported:
+#                               ai       the network's standard jobs (inference, speech, images, ...)
+#                               storage  keep other people's encrypted data
+#                               hosting  keep and serve copies of sites
+#                               rent     rent out desktops (containers; Docker and the guard)
+#                               vm       rent out VM desktops too (needs /dev/kvm)
+#                               apps     run app backends in containers
+#                               exec     run sandboxed commands in containers
+#   --yes, -y                 do not ask: turn on everything supported (or --services)
+#   --allow-sleep             leave suspend alone (default: sleep is masked, so closing the lid
+#                             or idling does not take the node offline; undo with
+#                             sudo systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target)
+#   --no-rent                 nothing in containers: no rentals, apps or exec, no Docker, no guard
 #   --no-guard-sync           do not keep the guard's binary in step automatically; you
 #                             then re-run this script after every c0mpute upgrade
 #   --tailscale-authkey <k>   join your tailnet (installs Tailscale if missing)
@@ -50,7 +74,7 @@ set -euo pipefail
 
 OS="$(uname -s)"
 ENROLL="${C0MPUTE_ENROLL:-}"; NAME="${C0MPUTE_NAME:-}"; KINDS=""; RATE=""; MAXR=""; HOSTING_GIB=""
-RENT=1; GUARD_SYNC=1; TS_KEY=""; W3BS_TOKEN=""; AUTH_KEY=""
+RENT=1; GUARD_SYNC=1; TS_KEY=""; W3BS_TOKEN=""; AUTH_KEY=""; DESKTOPS=""; SERVICES=""; ASSUME_YES=0; ALLOW_SLEEP=0
 SITE="${C0MPUTE_URL:-https://c0mpute.com}"
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -66,6 +90,7 @@ while [ $# -gt 0 ]; do
     --enroll) need "$@"; ENROLL="$2"; shift 2 ;;
     --name) need "$@"; NAME="$2"; shift 2 ;;
     --kinds) need "$@"; KINDS="$2"; shift 2 ;;
+    --desktops) need "$@"; DESKTOPS="$2"; shift 2 ;;
     --rate) need "$@"; RATE="$2"; shift 2 ;;
     --max-rentals) need "$@"; MAXR="$2"; shift 2 ;;
     --hosting-gib) need "$@"; HOSTING_GIB="$2"; shift 2 ;;
@@ -74,7 +99,9 @@ while [ $# -gt 0 ]; do
     --tailscale-authkey) need "$@"; TS_KEY="$2"; shift 2 ;;
     --w3bs-token) need "$@"; W3BS_TOKEN="$2"; shift 2 ;;
     --authorize-key) need "$@"; AUTH_KEY="$2"; shift 2 ;;
-    --yes|-y) shift ;;
+    --yes|-y) ASSUME_YES=1; shift ;;
+    --services) need "$@"; SERVICES="$2"; shift 2 ;;
+    --allow-sleep) ALLOW_SLEEP=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
@@ -101,6 +128,14 @@ else
   case "$KINDS" in *[!a-z0-9,]*) die "--kinds: a comma list of desktop, shell, browser, w3bs" ;; esac
   case ",$KINDS," in *,mac,*) die "--kinds mac needs a Mac" ;; esac
 fi
+if [ -n "$DESKTOPS" ]; then
+  [ "$OS" = Linux ] || die "--desktops: VM desktops need a Linux host with KVM"
+  for f in $(printf '%s' "$DESKTOPS" | tr ',' ' '); do case "$f" in xfce|kde|gnome) ;; *) die "--desktops: a comma list of xfce, kde, gnome" ;; esac; done
+  [ "$RENT" = 1 ] || die "--desktops needs renting on (drop --no-rent)"
+  case ",${SERVICES:-rent}," in *,rent,*|*,vm,*) ;; *) die "--desktops needs renting on (add rent to --services)" ;; esac
+  case ",$KINDS," in *,desktop,*) ;; *) die "--desktops needs desktop in --kinds" ;; esac
+  [ -e /dev/kvm ] || die "--desktops: this machine has no /dev/kvm (turn virtualization on in the firmware; most VPSes cannot do this)"
+fi
 for v in "$RATE" "$MAXR" "$HOSTING_GIB"; do case "$v" in *[!0-9.]*) die "numbers only for --rate, --max-rentals and --hosting-gib" ;; esac; done
 
 ME="$(id -un)"; HOME_DIR="$HOME"
@@ -126,10 +161,69 @@ fi
 [ -n "$MAXR" ] || { MAXR=$(( (RAM_GB - 8) / 8 )); [ "$MAXR" -ge 1 ] || MAXR=1; [ "$MAXR" -le 4 ] || MAXR=4; }
 [ -n "$HOSTING_GIB" ] || { HOSTING_GIB=$(( FREE_GIB / 4 )); [ "$HOSTING_GIB" -le 100 ] || HOSTING_GIB=100; }
 
+# ---------------------------------------------------------------- what this machine can offer
+HAS_KVM=0; { [ "$OS" = Linux ] && [ -e /dev/kvm ]; } && HAS_KVM=1
+GPU=""; if command -v nvidia-smi >/dev/null 2>&1; then GPU="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || true)"; fi
+SUPPORTED="ai storage hosting"
+if [ "$OS" = Linux ] && [ "$RENT" = 1 ]; then
+  SUPPORTED="$SUPPORTED rent"
+  # A VM desktop image is 1 to 3 GiB, and each running VM takes 6 GiB of memory.
+  { [ "$HAS_KVM" = 1 ] && [ "$FREE_GIB" -ge 40 ] && [ "$RAM_GB" -ge 12 ]; } && SUPPORTED="$SUPPORTED vm"
+  SUPPORTED="$SUPPORTED apps exec"
+fi
+about() {
+  case "$1" in
+    ai)      echo "the network's standard jobs: chat inference, speech, images, music, embeddings, crawl (each runs only where the hardware fits${GPU:+; GPU: $GPU})" ;;
+    storage) echo "keep other people's encrypted data" ;;
+    hosting) echo "keep and serve copies of sites (${HOSTING_GIB} GiB)" ;;
+    rent)    echo "rent out desktops, up to $MAXR at once (a container each; their traffic leaves from this connection)" ;;
+    vm)      echo "rent out VM desktops too: GNOME, KDE or Xfce, the renter has root in their own VM" ;;
+    apps)    echo "run app backends for the network in containers" ;;
+    exec)    echo "run sandboxed commands for the network in containers" ;;
+  esac
+}
+has() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+if [ "$MAC_HOST" = 1 ]; then
+  SERVICES=""
+elif [ -n "$SERVICES" ]; then
+  SERVICES="$(printf '%s' "$SERVICES" | tr ',' ' ')"
+  for v in $SERVICES; do
+    case "$v" in ai|storage|hosting|rent|vm|apps|exec) ;; *) die "--services: a comma list of ai, storage, hosting, rent, vm, apps, exec" ;; esac
+    has "$v" "$SUPPORTED" || die "--services: this machine cannot do $v$([ "$v" = vm ] && echo " (it needs /dev/kvm, 40 GiB free and 12 GB of RAM)")$([ "$RENT" = 0 ] && echo " with --no-rent")$([ "$OS" = Darwin ] && echo " (a Mac stores, hosts and runs the standard jobs)")"
+  done
+  if has vm "$SERVICES" && ! has rent "$SERVICES"; then SERVICES="$SERVICES rent"; fi
+elif [ "$ASSUME_YES" = 0 ] && [ -t 1 ] && [ -r /dev/tty ] && [ -z "${C0MPUTE_NO_ASK:-}" ]; then
+  echo "This machine can offer:"
+  for v in $SUPPORTED; do printf '  %-8s %s\n' "$v" "$(about "$v")"; done
+  printf 'Turn on all of these? [Y/n] '
+  ans=""; read -r ans </dev/tty || ans=""
+  case "$ans" in
+    n|N|no|NO)
+      SERVICES=""
+      for v in $SUPPORTED; do
+        if [ "$v" = vm ] && ! has rent "$SERVICES"; then continue; fi
+        printf '  %s: %s? [Y/n] ' "$v" "$(about "$v")"
+        one=""; read -r one </dev/tty || one=""
+        case "$one" in n|N|no|NO) ;; *) SERVICES="$SERVICES $v" ;; esac
+      done
+      SERVICES="${SERVICES# }" ;;
+    *) SERVICES="$SUPPORTED" ;;
+  esac
+else
+  SERVICES="$SUPPORTED"
+fi
+# What the rest of the script keys on.
+if [ "$MAC_HOST" = 0 ]; then
+  RENT=0; has rent "$SERVICES" && RENT=1
+  if has vm "$SERVICES" && [ -z "$DESKTOPS" ]; then DESKTOPS="xfce,kde,gnome"; fi
+  [ "$RENT" = 1 ] || { [ -z "$DESKTOPS" ] || die "--desktops needs renting on"; }
+fi
+CONTAINERS=0; { has rent "$SERVICES" || has apps "$SERVICES" || has exec "$SERVICES"; } && CONTAINERS=1
+
 cat <<EOF
 c0mpute node operator setup on $(hostname) as $ME
-  RAM ${RAM_GB} GB, ${FREE_GIB} GiB free in $HOME_DIR
-  roles     $(if [ "$MAC_HOST" = 1 ]; then echo "rent only: a dedicated rent-a-mac host (this Mac then runs nothing else)"; else echo "storage, hosting (${HOSTING_GIB} GiB)$([ "$RENT" = 1 ] && echo ", rent ($KINDS, up to $MAXR at once${RATE:+, \$$RATE/hour for a desktop})")"; fi)
+  RAM ${RAM_GB} GB, ${FREE_GIB} GiB free in $HOME_DIR$([ "$HAS_KVM" = 1 ] && echo ", KVM")${GPU:+, GPU $GPU}
+  services  $(if [ "$MAC_HOST" = 1 ]; then echo "rent only: a dedicated rent-a-mac host (this Mac then runs nothing else)"; else echo "${SERVICES:-none}$([ "$RENT" = 1 ] && echo " (rent: $KINDS${DESKTOPS:+, VM desktops $DESKTOPS}, up to $MAXR at once${RATE:+, \$$RATE/hour for a desktop})")"; fi)
   account   $([ -n "$ENROLL" ] && echo "link with the enrollment token" || echo "keep the existing link")
   name      ${NAME:-unchanged}
   extras    $([ -n "$TS_KEY" ] && printf 'tailscale ')$([ -n "$W3BS_TOKEN" ] && printf 'w3bs-fleet ')$([ -n "$AUTH_KEY" ] && printf 'ssh-key ')
@@ -146,9 +240,16 @@ else
   # leaves behind for a few seconds cannot hold a pipe open after the script has finished.
   ( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null || exit; sleep 50; done ) >/dev/null 2>&1 </dev/null &
   KEEP=$!; trap 'kill $KEEP 2>/dev/null || true' EXIT
+  if [ "$ALLOW_SLEEP" = 0 ]; then
+    # A sleeping machine is an offline node (and it ends every rental on it). Masking the sleep
+    # targets stops suspend from the lid, the power button and idling, and changes nothing else.
+    sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1 \
+      && echo "sleep is off for this machine (undo: sudo systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target)" \
+      || echo "warning: could not turn sleep off; this node goes offline whenever the machine suspends"
+  fi
 fi
 
-if [ "$RENT" = 1 ]; then
+if [ "$CONTAINERS" = 1 ]; then
   if ! command -v docker >/dev/null; then
     say "installing Docker"
     if command -v apt-get >/dev/null; then sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io
@@ -182,18 +283,39 @@ if [ "$MAC_HOST" = 1 ]; then
   # The CLI writes that config itself and installs the VM tool; it says what is still missing.
   "$BIN" rent host enable mac 2>&1 | tail -6 || true
 else
-CFG="$CFG" RENT="$RENT" KINDS="$KINDS" RATE="$RATE" MAXR="$MAXR" HOSTING_GIB="$HOSTING_GIB" DATA_DIR="$DATA_DIR" SITE="$SITE" python3 - <<'PY'
+# The roles the node runs when its config names none: asked of the binary, so this script
+# never carries a stale copy (and never narrows a fresh node down to the few it adds).
+BASE_ROLES="$("$BIN" status --json 2>/dev/null | python3 -c 'import sys, json
+try:
+    t = sys.stdin.read(); print(",".join(json.loads(t[t.index("{"):]).get("roles") or []))
+except Exception:
+    print("")' 2>/dev/null || true)"
+CFG="$CFG" RENT="$RENT" KINDS="$KINDS" RATE="$RATE" MAXR="$MAXR" HOSTING_GIB="$HOSTING_GIB" DATA_DIR="$DATA_DIR" SITE="$SITE" DESKTOPS="$DESKTOPS" SERVICES="$SERVICES" BASE_ROLES="$BASE_ROLES" python3 - <<'PY'
 import os, re
 p = os.environ["CFG"]; s = open(p).read()
 rent = os.environ["RENT"] == "1"
-want = ["storage", "hosting"] + (["rent"] if rent else [])
+services = os.environ["SERVICES"].split()
+# The standard jobs "ai" stands for. Deselecting it takes these out; selecting it leaves the node's own list alone.
+AI = ["inference", "tts", "stt", "diffusion", "music", "embed", "ocr", "captcha", "render", "video", "transcode"]
+DEFAULTS = ["storage", "gateway", "verifier", "tts", "stt", "workflow-step", "diffusion", "music", "video", "crawl", "hosting", "ocr", "embed", "captcha", "live-stream", "render", "inference", "mailbox", "dbml"]
 m = re.search(r"^roles\s*=\s*\[(.*?)\]", s, re.S | re.M)
 if m:
-    have = re.findall(r'"([^"]+)"', m.group(1))
-    roles = have + [r for r in want if r not in have]
-    s = s[:m.start()] + "roles = [" + ", ".join('"%s"' % r for r in roles) + "]" + s[m.end():]
+    roles = re.findall(r'"([^"]+)"', m.group(1))
 else:
-    s = "roles = [" + ", ".join('"%s"' % r for r in want) + "]\n" + s
+    roles = [r for r in os.environ["BASE_ROLES"].split(",") if r] or list(DEFAULTS)
+if "ai" not in services:
+    roles = [r for r in roles if r not in AI]
+for name in ("storage", "hosting"):
+    if name in services and name not in roles: roles.append(name)
+    if name not in services and name in roles: roles.remove(name)
+# Container services are added when chosen and never taken away here: a role you set by hand stays.
+for name in ("rent", "apps", "exec"):
+    if name in services and name not in roles: roles.append(name)
+line = "roles = [" + ", ".join('"%s"' % r for r in roles) + "]"
+if m:
+    s = s[:m.start()] + line + s[m.end():]
+else:
+    s = line + "\n" + s
 def has(table): return re.search(r"^\[%s\]\s*$" % re.escape(table), s, re.M) is not None
 def set_in(table, key, value):
     """Set key = value inside [table] (the table exists)."""
@@ -211,9 +333,9 @@ def set_in(table, key, value):
 if not s.endswith("\n"): s += "\n"
 if "update_auto" not in s:
     s = re.sub(r"^(roles = \[.*\])$", r'\1\nupdate_channel = "stable"\nupdate_auto = true\nupdate_interval_secs = 60', s, count=1, flags=re.M)
-if not has("storage"):
+if "storage" in services and not has("storage"):
     s += '\n[storage]\nenabled = true\nroot = "%s"\nprice_usd_per_gib_month = 0.004\n' % os.environ["DATA_DIR"]
-if not has("hosting"):
+if "hosting" in services and not has("hosting"):
     s += '\n[hosting]\nenabled = true\nmax_bytes = %d\nprice_usd_per_gib_month = 0.004\n' % (int(float(os.environ["HOSTING_GIB"])) * 1024 ** 3)
 if rent:
     kinds = "[" + ", ".join('"%s"' % k for k in os.environ["KINDS"].split(",") if k) + "]"
@@ -223,6 +345,8 @@ if rent:
     set_in("rent", "kinds", kinds)
     if os.environ["RATE"]:
         set_in("rent", "desktop_usd_per_hour", os.environ["RATE"])
+    if os.environ["DESKTOPS"]:
+        set_in("rent", "desktops", "[" + ", ".join('"%s"' % k for k in os.environ["DESKTOPS"].split(",") if k) + "]")
 if not s.endswith("\n"): s += "\n"
 open(p, "w").write(s)
 try:
@@ -235,7 +359,7 @@ PY
 fi
 
 # ---------------------------------------------------------------- 4. the egress guard
-if [ "$RENT" = 1 ]; then
+if [ "$CONTAINERS" = 1 ]; then
   say "egress guard"
   sudo install -d -m 0755 -o root -g root "$GUARD_DIR"
   sudo install -m 0755 -o root -g root "$BIN" "$GUARD_DIR/c0mpute"
@@ -346,8 +470,8 @@ else
   systemctl --user cat c0mpute-worker.service >/dev/null 2>&1 || "$BIN" worker install --no-start 2>&1 | tail -1
   # A user unit keeps the groups its user manager started with, so a docker group that is
   # new in this run is not in it yet: run the worker through `sg docker` until the next login.
-  if [ "$RENT" = 1 ] && ! systemctl --user show-environment >/dev/null 2>&1; then die "no user systemd session (log in once as $ME, then run this again)"; fi
-  if [ "$RENT" = 1 ] && ! id -nG | tr ' ' '\n' | grep -qx docker; then
+  if [ "$CONTAINERS" = 1 ] && ! systemctl --user show-environment >/dev/null 2>&1; then die "no user systemd session (log in once as $ME, then run this again)"; fi
+  if [ "$CONTAINERS" = 1 ] && ! id -nG | tr ' ' '\n' | grep -qx docker; then
     mkdir -p "$HOME_DIR/.config/systemd/user/c0mpute-worker.service.d"
     printf '[Service]\nExecStart=\nExecStart=/usr/bin/sg docker -c "%s worker start"\n' "$BIN" > "$HOME_DIR/.config/systemd/user/c0mpute-worker.service.d/docker-group.conf"
     systemctl --user daemon-reload
@@ -396,15 +520,18 @@ logs() {
 }
 echo "node      $PEER"
 "$BIN" node status 2>/dev/null | grep '^linked to account' || { echo "NOT linked"; ok=0; }
-if [ "$RENT" = 1 ]; then
+[ "$MAC_HOST" = 1 ] || echo "services  ${SERVICES:-none}"
+if [ "$CONTAINERS" = 1 ]; then
   "$BIN" apps guard status 2>&1 | grep -q '^ok' && echo "guard     trusted by the worker" || { echo "guard     NOT trusted (sudo journalctl -u c0mpute-apps-guard)"; ok=0; }
+fi
+if [ "$RENT" = 1 ]; then
   hosting=0
   for _ in $(seq 1 24); do
     if logs "-3min" | grep -q "rent: hosting"; then hosting=1; break; fi
     if logs "-3min" | grep -q "rent: not hosting yet"; then break; fi
     sleep 5
   done
-  if [ "$hosting" = 1 ]; then echo "rentals   hosting ($KINDS, up to $MAXR at once)"
+  if [ "$hosting" = 1 ]; then echo "rentals   hosting ($KINDS, up to $MAXR at once)${DESKTOPS:+; VM desktops ($DESKTOPS) are offered once their images are pulled, which can take a while}"
   else echo "rentals   NOT hosting yet: $(logs "-3min" | grep -o 'rent: not hosting yet.*' | tail -1 | cut -c1-200)"; ok=0; fi
   # The site decides who may rent: its own nodes, and nodes linked to one of its own accounts.
   # A refusal shows in the worker log within a poll or two; say it plainly instead of "hosting".
@@ -427,7 +554,7 @@ if [ "$OS" = Darwin ]; then
     st="$("$BIN" rent host status 2>&1 | tail -3)"; echo "rent-a-mac  $st"
     case "$st" in *"ready to lease"*) ;; *) echo "          a Mac is leased only once that says ready, and once ${SITE} has opened rent-a-mac"; ok=0 ;; esac
   else
-    echo "storage   on, hosting on (${HOSTING_GIB} GiB)"
+    echo "storage   $(has storage "$SERVICES" && echo on || echo off), hosting $(has hosting "$SERVICES" && echo "on (${HOSTING_GIB} GiB)" || echo off)"
   fi
 fi
 echo "config    $CFG"
