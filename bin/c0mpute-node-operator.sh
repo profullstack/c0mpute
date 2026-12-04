@@ -408,8 +408,9 @@ if [ "$RENT" = 1 ]; then
   else echo "rentals   NOT hosting yet: $(logs "-3min" | grep -o 'rent: not hosting yet.*' | tail -1 | cut -c1-200)"; ok=0; fi
   # The site decides who may rent: its own nodes, and nodes linked to one of its own accounts.
   # A refusal shows in the worker log within a poll or two; say it plainly instead of "hosting".
-  sleep 40
-  if logs "-1min" | grep -q "not a rental host"; then
+  # The worker polls as soon as it is up, so a few seconds is enough (C0MPUTE_OPERATOR_SETTLE overrides).
+  sleep "${C0MPUTE_OPERATOR_SETTLE:-8}"
+  if [ "$OS" = Linux ] && logs "-1min" | grep -q "not a rental host"; then
     echo "rentals   set up here, but $SITE does not take rentals from this account's nodes yet:"
     echo "          desktops are sold on the site's own machines. Storage and hosting are on and earning."
     echo "          Nothing to undo: this node starts renting by itself if the site opens it up."

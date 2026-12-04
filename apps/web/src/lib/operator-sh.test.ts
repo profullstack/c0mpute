@@ -103,6 +103,8 @@ function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boole
     FAKE_C0MPUTE: fake,
     STUB_LOG: log,
     C0MPUTE_URL: "https://c0mpute.test",
+    // No wait before the "is the site taking rentals from this account" check.
+    C0MPUTE_OPERATOR_SETTLE: "0",
   };
   const p = opts.stdinScript
     ? Bun.spawnSync(["bash", "-s", "--", ...args], { env, stdin: readFileSync(SCRIPT) })
@@ -144,7 +146,7 @@ describe("operator.sh on Linux", () => {
     expect(before.match(/^\[rent\]/gm)!.length).toBe(1);
     // Same home, second run, now with shells too.
     const p = Bun.spawnSync(["bash", SCRIPT, "--kinds", "desktop,shell"], {
-      env: { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" },
+      env: { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", C0MPUTE_OPERATOR_SETTLE: "0", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" },
     });
     expect(p.exitCode).toBe(0);
     const after = readFileSync(cfgPath, "utf8");
