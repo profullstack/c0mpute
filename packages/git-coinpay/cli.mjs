@@ -3,12 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { realpathSync, chmodSync, lstatSync, existsSync } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute, sep } from 'node:path';
-import { addr, command, config, envelope } from './invoice.mjs';
+import { addr, command, config, envelope, resolvePayer } from './invoice.mjs';
 import { cursor, ingest, journal, processOne, scopeId, start } from './worker.mjs';
 const help = `c0mpute git coinpay preview|send '<slash command>' [32-hex request ID]
 c0mpute git coinpay init-worker|tick /absolute/path/to/private/state.db
 Run inside a c0mpute clone with an owner-published .c0mpute/coinpay.json.
-Command: /coinpay create @<64-hex payer DM address> 5 USD "docs review"`;
+Command: /coinpay create @<local contact or full payer DM address> 5 USD "docs review"`;
 function run(bin, args, quiet = false) {
   const env = { ...process.env };
   delete env.COINPAY_API_KEY;
@@ -42,6 +42,7 @@ async function main([mode, value, requestId]) {
   );
   const send = (to, text) => run('c0mpute', ['dm', 'send', to, text], true);
   if (mode === 'send' || mode === 'preview') {
+    value = resolvePayer(value, () => JSON.parse(run('c0mpute', ['dm', 'contacts', 'ls', '--json'])));
     const req = command(value, cfg.cap),
       nonce = requestId ?? randomBytes(16).toString('hex');
     const wire = envelope(cfg, nonce, value);

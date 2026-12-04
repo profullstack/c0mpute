@@ -34,6 +34,18 @@ export function config(c, origin) {
     repoHash: digest('c0mpute-git-repo-v1', origin),
   };
 }
+// Resolve only an explicitly saved local contact. The wire format always binds the full address.
+export function resolvePayer(text, contacts) {
+  const m =
+    typeof text === 'string' && /^\/coinpay create @([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?= )/.exec(text);
+  if (!m || addr(m[1])) return text;
+  const rows = contacts();
+  if (!Array.isArray(rows)) throw Error('Invalid local address book.');
+  const hits = rows.filter((row) => row.name === m[1]);
+  if (hits.length !== 1 || hits[0].blocked !== false || !addr(hits[0].address))
+    throw Error('Payer must be one unblocked local DM contact or a full DM address.');
+  return text.replace(m[0], '/coinpay create @' + hits[0].address);
+}
 export function command(text, cap) {
   if (typeof text !== 'string' || text.length > 550 || /[\p{Cc}\p{Cf}]/u.test(text))
     throw Error('Invalid command.');

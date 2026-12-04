@@ -2082,8 +2082,12 @@ enum ContactsCmd {
         #[arg(long)]
         name: Option<String>,
     },
-    /// List contacts.
-    Ls,
+    /// List contacts from this identity's local address book.
+    Ls {
+        /// Emit JSON containing the local name, full address and blocked status.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a contact.
     Rm { who: String },
 }

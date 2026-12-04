@@ -1,6 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { config, command, envelope, verifiedRequest, publish, portal } from './invoice.mjs';
+import {
+  config,
+  command,
+  resolvePayer,
+  envelope,
+  verifiedRequest,
+  publish,
+  portal,
+} from './invoice.mjs';
 import { journal, start, cursor, ingest, processOne, scopeId } from './worker.mjs';
 const owner = '1'.repeat(64),
   inbox = '2'.repeat(64),
@@ -183,4 +191,26 @@ test('dry runs, unavailable API, closed invoices and ambiguous notification', as
     }
     db.close();
   }
+});
+
+test('saved @payer names resolve locally, and unknown, ambiguous or blocked contacts cannot be billed', () => {
+  const named = text.replace(payer, 'alice');
+  const alice = { name: 'alice', address: payer, blocked: false };
+  assert.equal(
+    resolvePayer(named, () => [alice]),
+    text,
+  );
+  assert.equal(
+    resolvePayer(text, () => {
+      throw Error('unexpected lookup');
+    }),
+    text,
+  );
+  for (const entries of [
+    [],
+    [alice, alice],
+    [{ ...alice, blocked: true }],
+    [{ ...alice, address: 'invalid' }],
+  ])
+    assert.throws(() => resolvePayer(named, () => entries));
 });

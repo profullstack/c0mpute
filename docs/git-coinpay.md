@@ -4,7 +4,7 @@ A repository owner can attach an invoice inbox to a public or private c0mpute Gi
 
 ## Request an invoice
 
-Install the c0mpute build containing `git coinpay`, and install its Node 24 companion from a reviewed c0mpute source checkout with `npm install -g ./packages/git-coinpay`. Use an owner-verified clone with the canonical `c0mpute://<64-hex-owner>/<repo>` origin. Use your personal DM identity and the payer's **full 64-hex DM address**. To obtain a contact’s address, use `c0mpute dm lookup <contact>` and verify it with the payer before sending. GitHub handles do not resolve here.
+Install the c0mpute build containing `git coinpay`, and install its Node 24 companion from a reviewed c0mpute source checkout with `npm install -g ./packages/git-coinpay`. Use an owner-verified clone with the canonical `c0mpute://<64-hex-owner>/<repo>` origin. Use the payer's full 64-hex DM address or a name you saved in your personal c0mpute address book, such as `@alice`. Only a single unblocked local match is accepted. Preview shows the resolved address before you send. A GitHub handle alone does not identify a c0mpute user.
 
 ```sh
 c0mpute git coinpay preview "/coinpay create @$PAYER_ADDRESS 25 USD \"Review docs\""

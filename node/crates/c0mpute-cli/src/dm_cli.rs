@@ -314,9 +314,16 @@ pub async fn run_chat(cmd: ChatCmd) -> Result<()> {
             println!("identity    : {}", id.to_share_string());
             Ok(())
         }
-        ChatCmd::Contacts { cmd } => match cmd.unwrap_or(ContactsCmd::Ls) {
-            ContactsCmd::Ls => {
+        ChatCmd::Contacts { cmd } => match cmd.unwrap_or(ContactsCmd::Ls { json: false }) {
+            ContactsCmd::Ls { json } => {
                 let s = Session::open()?;
+                if json {
+                    let rows: Vec<_> = s.state.contacts.iter().map(|(addr, c)| serde_json::json!({
+                        "address": addr, "name": c.name, "blocked": s.state.blocked.contains(addr),
+                    })).collect();
+                    println!("{}", serde_json::to_string(&rows)?);
+                    return Ok(());
+                }
                 if s.state.contacts.is_empty() {
                     println!("no contacts (add one: c0mpute dm contacts add <address|fingerprint> --name alice)");
                 }
