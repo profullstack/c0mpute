@@ -41,6 +41,7 @@ const SPECIALISTS: [RegExp, Category][] = [
 
 const CONTEXT: [RegExp, number][] = [
   [/deepseek-coder-v2/i, 128_000],
+  [/qwen4/i, 1_048_576],
   [/qwen3/i, 32_768],
   [/qwen2\.5/i, 32_768],
   [/llama3\.[1-3]/i, 128_000],
@@ -61,7 +62,7 @@ export function parseModel(id: string): Omit<ModelProfile, "priceIn" | "priceOut
   const house = id === HOUSE_DEFAULT_MODEL || id === HOUSE_GPU_MODEL;
   if (id === HOUSE_DEFAULT_MODEL) tags.push("house");
   if (!house && /abliterated|uncensored|nsfw/.test(lower)) tags.push("uncensored");
-  if (!house && /qwen3|deepseek-r1|reasoning|thinking|qwq/.test(name)) tags.push("reasoning");
+  if (!house && /qwen[34]|deepseek-r1|reasoning|thinking|qwq/.test(name)) tags.push("reasoning");
   if (paramsB !== null && paramsB < 1.6) tags.push("tiny");
   // Embedding models are advertised beside chat models but cannot chat:
   // "auto" picked embeddinggemma-2:270m for "hello" and hung (2026-11-30).
