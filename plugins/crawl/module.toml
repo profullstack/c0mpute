@@ -25,7 +25,7 @@
 [module]
 id          = "crawl"
 name        = "Crawl — distributed web fetching"
-version     = "0.3.167"
+version     = "0.3.168"
 kind        = "workload"
 category    = "data"
 status      = "available"
