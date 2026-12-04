@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { StorageCompare } from "./storage-compare";
 
 export const metadata = {
   title: "pricing — c0mpute",
@@ -93,6 +94,8 @@ export default function PricingPage() {
           peers to transact. → <Link href="/protocol">protocol</Link>
         </p>
       </section>
+
+      <StorageCompare />
 
       <section className="space-y-4 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ example job costs ]</h2>
