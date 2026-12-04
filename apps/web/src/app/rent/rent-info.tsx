@@ -43,7 +43,15 @@ export function KindCard({ kind, price = PRICE_USD_PER_DAY, note }: { kind: "she
       <p className="text-xs text-[var(--color-dim)]">{k.specs}</p>
       <p className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span>
-          <strong className="accent">${price}/day</strong> · {note ?? `1-${MAX_DAYS} days`}
+          {kind === "desktop" ? (
+            <>
+              <strong className="accent">2 hours free a day</strong> · then from $0.20/hour
+            </>
+          ) : (
+            <>
+              <strong className="accent">${price}/day</strong> · {note ?? `1-${MAX_DAYS} days`}
+            </>
+          )}
         </span>
         <Link href={`/rent/${kind}`}>
           <span aria-hidden="true">→ </span>rent a {kind === "w3bs" ? "W3BS OS box" : kind}
