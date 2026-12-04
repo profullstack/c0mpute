@@ -5,6 +5,12 @@
 // 127.0.0.1 inside the container.
 //
 //   GET    /health                              200 when Postgres answers (no auth; the app probe)
+//   GET    /v1/replication/info                 primary: incarnation, current WAL segment (owner token)
+//   POST   /v1/replication/basebackup           primary: start (or reuse) a base backup for a replica
+//   GET    /v1/replication/basebackup/:id[/data?offset&len]      its state, then its bytes in ranges
+//   GET    /v1/replication/:incarnation/wal/:segment?gz=1&offset&len   one finished WAL segment
+//          (read replicas: DB_REPLICATION=1 here, DB_ROLE=replica there; see replica.ts and
+//          dips/0047 phase 1c. A replica serves /v1/info, /v1/sql and collection queries only.)
 //   GET    /v1/info                             version, pgvector, size, connections, collections
 //   POST   /v1/sql             {query, params?} -> {rows, count}   (params bind as $1..$n)
 //          {query, params?, readOnly: true, maxRows?, timeoutMs?} -> {rows, count, truncated}:
@@ -35,6 +41,19 @@ const MAX_DIM = 16000;
 const RO_ROLE = 'c0mpute_ro';
 const RO_MAX_ROWS = 10000;
 const STATEMENT_LIMIT_MS = Number(process.env.PG_STATEMENT_TIMEOUT_MS || 12000);
+// Replication (see replica.ts). A primary with DB_REPLICATION=1 serves base backups and finished
+// WAL segments to its read replicas; a container with DB_ROLE=replica is a hot standby that
+// answers read-only queries and refuses everything else.
+const ROLE: 'primary' | 'replica' = process.env.DB_ROLE === 'replica' ? 'replica' : 'primary';
+const REPLICATION = process.env.DB_REPLICATION === '1';
+const WAL_SWITCH_SECS = Math.max(1, Number(process.env.DB_WAL_SWITCH_SECS || 5));
+const PGDATA = process.env.PGDATA || '/data/pg';
+const REPL_DIR = '/data/.replication';
+const REPL_MAX_PART = 3 * 1024 * 1024;
+// New on every start. A primary that restarts may have come back from a snapshot, on a history
+// its replicas did not replay, so they must take a fresh base backup: the id in the WAL path
+// makes a stale replica's next fetch fail loudly instead of applying the wrong WAL.
+const INCARNATION = randomBytes(8).toString('hex');
 
 export const db = new SQL({
   hostname: '127.0.0.1',
@@ -161,15 +180,18 @@ function intIn(v: unknown, name: string, min: number, max: number, dflt: number)
 }
 
 async function readOnlySql(b: any, params: unknown[] | undefined): Promise<Response> {
-  if (!ro) throw new HttpError(503, 'read-only mode is not available on this database (role setup failed; see logs)');
+  const pool = ro ?? (ROLE === 'replica' ? db : null);
+  if (!pool) throw new HttpError(503, 'read-only mode is not available on this database (role setup failed; see logs)');
   const maxRows = intIn(b.maxRows, 'maxRows', 1, RO_MAX_ROWS, 1000);
   const timeoutMs = intIn(b.timeoutMs, 'timeoutMs', 1, STATEMENT_LIMIT_MS, STATEMENT_LIMIT_MS);
   const q: string = b.query;
   if (statementCount(q) !== 1) throw new HttpError(400, 'readOnly takes exactly one SQL statement');
   if (CONTROL.test(q)) throw new HttpError(400, 'readOnly does not take transaction or session control statements');
   const started = performance.now();
-  const rows = await ro.begin(async (tx) => {
+  const rows = await pool.begin(async (tx) => {
     await tx.unsafe('SET TRANSACTION READ ONLY');
+    // On a replica this is the owner connection: give the statement the read-only role's rights.
+    if (!ro) await tx.unsafe(`SET LOCAL ROLE ${RO_ROLE}`);
     await tx`SELECT set_config('statement_timeout', ${String(timeoutMs)}, true)`;
     return params && params.length ? await tx.unsafe(q, params) : await tx.unsafe(q);
   });
@@ -287,6 +309,110 @@ async function createCollection(name: string, dim: number, metric: Metric) {
   return { name, dim, metric };
 }
 
+// ---------------------------------------------------------------- replication (primary side)
+
+type BaseBackup = { id: string; state: 'running' | 'ready' | 'failed'; bytes: number; error?: string; at: number; incarnation: string };
+let baseBackup: BaseBackup | null = null;
+const backupFile = (id: string) => `${REPL_DIR}/base-${id}.tar`;
+// Compressed finished segments, newest few: every replica asks for the same ones.
+const walCache = new Map<string, Uint8Array>();
+
+async function startBaseBackup(): Promise<BaseBackup> {
+  const { mkdirSync, readdirSync, rmSync, statSync } = await import('node:fs');
+  mkdirSync(REPL_DIR, { recursive: true });
+  // One at a time, reused for a few minutes: two replicas starting together share it.
+  if (baseBackup && baseBackup.state !== 'failed' && Date.now() - baseBackup.at < 5 * 60_000) return baseBackup;
+  for (const f of readdirSync(REPL_DIR)) rmSync(`${REPL_DIR}/${f}`, { force: true });
+  const bb: BaseBackup = { id: randomBytes(6).toString('hex'), state: 'running', bytes: 0, at: Date.now(), incarnation: INCARNATION };
+  baseBackup = bb;
+  // A plain tar on stdout with the WAL it needs inside (-X fetch): unpacked, it is a data
+  // directory that reaches consistency without asking anyone for anything.
+  const proc = Bun.spawn(['pg_basebackup', '-h', '127.0.0.1', '-U', 'postgres', '-D', '-', '-Ft', '-X', 'fetch', '-c', 'fast', '-l', `c0mpute replica ${bb.id}`], {
+    stdout: Bun.file(backupFile(bb.id)), stderr: 'pipe', env: { ...process.env, PGPASSWORD: process.env.POSTGRES_PASSWORD ?? '' },
+  });
+  proc.exited.then(async (code) => {
+    if (code === 0) {
+      bb.bytes = statSync(backupFile(bb.id)).size;
+      bb.state = 'ready';
+    } else {
+      bb.state = 'failed';
+      bb.error = (await new Response(proc.stderr).text()).slice(0, 400) || `pg_basebackup exited ${code}`;
+      rmSync(backupFile(bb.id), { force: true });
+    }
+  });
+  return bb;
+}
+
+function part(bytes: Uint8Array | Blob, total: number, url: URL): Response {
+  const q = (k: string, d: number) => (url.searchParams.has(k) ? Number(url.searchParams.get(k)) : d);
+  const offset = intIn(q('offset', 0), 'offset', 0, Number.MAX_SAFE_INTEGER, 0);
+  const len = intIn(q('len', REPL_MAX_PART), 'len', 1, REPL_MAX_PART, REPL_MAX_PART);
+  return new Response(bytes.slice(offset, Math.min(total, offset + len)), { headers: { 'content-type': 'application/octet-stream', 'x-total': String(total) } });
+}
+
+async function replication(path: string, method: string, url: URL): Promise<Response> {
+  const { existsSync } = await import('node:fs');
+  if (path === '/v1/replication/info' && method === 'GET') {
+    const [w] = await db`SELECT pg_walfile_name(pg_current_wal_lsn()) AS segment, pg_current_wal_lsn()::text AS lsn`;
+    return json({ enabled: REPLICATION, incarnation: INCARNATION, segment: w.segment, lsn: w.lsn, wal_switch_secs: WAL_SWITCH_SECS });
+  }
+  if (!REPLICATION) throw new HttpError(409, 'replication is off on this database (deploy it with DB_REPLICATION=1)');
+  if (path === '/v1/replication/basebackup' && method === 'POST') return json(await startBaseBackup());
+  let m = /^\/v1\/replication\/basebackup\/([0-9a-f]{12})(\/data)?$/.exec(path);
+  if (m && method === 'GET') {
+    const bb = baseBackup?.id === m[1] ? baseBackup : null;
+    if (!bb) throw new HttpError(404, 'no such base backup (the primary restarted, or a newer one replaced it)');
+    if (!m[2]) return json(bb);
+    if (bb.state !== 'ready') throw new HttpError(409, `base backup is ${bb.state}`);
+    return part(Bun.file(backupFile(bb.id)), bb.bytes, url);
+  }
+  m = /^\/v1\/replication\/([0-9a-f]{16})\/wal\/([0-9A-F]{24})$/.exec(path);
+  if (m && method === 'GET') {
+    if (m[1] !== INCARNATION) throw new HttpError(409, 'the primary restarted since this replica took its base backup');
+    const seg = m[2];
+    let gz = walCache.get(seg);
+    if (!gz) {
+      const [w] = await db`SELECT pg_walfile_name(pg_current_wal_lsn()) AS current`;
+      // Only finished segments: the one being written would be replayed half-full.
+      if (seg >= w.current) throw new HttpError(404, `segment ${seg} is not finished yet (writing ${w.current})`);
+      const file = `${PGDATA}/pg_wal/${seg}`;
+      if (!existsSync(file)) throw new HttpError(410, `segment ${seg} is no longer on the primary; take a fresh base backup`);
+      gz = Bun.gzipSync(new Uint8Array(await Bun.file(file).arrayBuffer()));
+      walCache.set(seg, gz);
+      while (walCache.size > 8) walCache.delete(walCache.keys().next().value!);
+    }
+    return part(gz, gz.byteLength, url);
+  }
+  throw new HttpError(404, 'not found');
+}
+
+/** Close the WAL segment every few seconds while there are writes, so replicas get them. */
+function startWalSwitch(): void {
+  let last = '';
+  setInterval(async () => {
+    try {
+      const [w] = await db`SELECT pg_current_wal_lsn()::text AS lsn`;
+      if (w.lsn === last) return; // nothing written: no switch, no empty segments
+      await db`SELECT pg_switch_wal()`;
+      const [n] = await db`SELECT pg_current_wal_lsn()::text AS lsn`;
+      last = n.lsn;
+    } catch (e) {
+      console.error(`wal switch: ${(e as Error).message}`);
+    }
+  }, WAL_SWITCH_SECS * 1000);
+}
+
+/** A replica that cannot continue (see replica.ts) asks for a fresh container by exiting. */
+function watchReplica(): void {
+  setInterval(async () => {
+    const { existsSync } = await import('node:fs');
+    if (existsSync(`${REPL_DIR}/rebootstrap`)) {
+      console.error('replica needs a fresh base backup; exiting so the runtime restarts it');
+      process.exit(3);
+    }
+  }, 5000);
+}
+
 async function route(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
@@ -310,7 +436,16 @@ async function route(req: Request): Promise<Response> {
       (path === '/v1/collections' && method === 'GET') ||
       (/^\/v1\/collections\/[^/]+\/query$/.test(path) && method === 'POST');
     if (!reads) throw new HttpError(403, 'the read-only token only reads: /v1/info, /v1/sql (read-only), collection queries');
-    if (!ro) throw new HttpError(503, 'this database has no read-only role yet; redeploy it (c0mpute db create <name>)');
+    if (!ro && ROLE !== 'replica') throw new HttpError(503, 'this database has no read-only role yet; redeploy it (c0mpute db create <name>)');
+  }
+
+  if (path.startsWith('/v1/replication/')) {
+    if (who !== 'rw') throw new HttpError(403, 'replication needs the owner token');
+    if (ROLE !== 'primary') throw new HttpError(409, 'this copy is a replica; ask the primary');
+    return replication(path, method, url);
+  }
+  if (ROLE === 'replica' && method !== 'GET' && path !== '/v1/sql' && !/^\/v1\/collections\/[^/]+\/query$/.test(path)) {
+    throw new HttpError(409, 'this copy is a read replica: send writes to the primary');
   }
 
   if (path === '/v1/info' && method === 'GET') {
@@ -323,8 +458,14 @@ async function route(req: Request): Promise<Response> {
     const collections = await db`SELECT name, dim, metric FROM c0mpute_collections ORDER BY name`;
     const extensions = await db`SELECT extname AS name, extversion AS version FROM pg_extension ORDER BY extname`;
     const postgis = extensions.find((e: any) => e.name === 'postgis')?.version ?? null;
-    const capabilities = [...(ro ? ['readOnly'] : []), ...(ro && RO_TOKEN ? ['readerToken'] : []), ...(postgis ? ['postgis'] : [])];
-    return json({ ...v, postgis, extensions: [...extensions], capabilities, collections });
+    const canRead = !!ro || ROLE === 'replica';
+    const capabilities = [...(canRead ? ['readOnly'] : []), ...(canRead && RO_TOKEN ? ['readerToken'] : []), ...(postgis ? ['postgis'] : []),
+      ...(ROLE === 'replica' ? ['replica'] : REPLICATION ? ['replication'] : [])];
+    const [r] = await db`SELECT pg_is_in_recovery() AS in_recovery,
+      CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END AS lsn,
+      CASE WHEN pg_is_in_recovery() THEN extract(epoch FROM now() - pg_last_xact_replay_timestamp())::float8 END AS replay_delay_secs`;
+    const replication = { role: ROLE, lsn: r.lsn, ...(ROLE === 'replica' ? { replay_delay_secs: r.replay_delay_secs } : { enabled: REPLICATION, incarnation: INCARNATION }) };
+    return json({ ...v, postgis, extensions: [...extensions], capabilities, collections, replication });
   }
 
   if (path === '/v1/sql' && method === 'POST') {
@@ -439,12 +580,18 @@ export async function handle(req: Request): Promise<Response> {
 }
 
 if (import.meta.main) {
-  await ensureSchema();
-  try {
-    await ensureReadOnlyRole();
-  } catch (e) {
-    console.error(`read-only role unavailable: ${(e as Error).message}`);
+  if (ROLE === 'replica') {
+    // A hot standby is read-only: the schema, extensions and roles arrive in the base backup.
+    watchReplica();
+  } else {
+    await ensureSchema();
+    try {
+      await ensureReadOnlyRole();
+    } catch (e) {
+      console.error(`read-only role unavailable: ${(e as Error).message}`);
+    }
+    if (REPLICATION) startWalSwitch();
   }
   Bun.serve({ port: PORT, hostname: '0.0.0.0', maxRequestBodySize: 8 * 1024 * 1024, fetch: handle });
-  console.log(`c0mpute db API on :${PORT}`);
+  console.log(`c0mpute db API on :${PORT} (${ROLE}${REPLICATION ? ', serving replicas' : ''})`);
 }

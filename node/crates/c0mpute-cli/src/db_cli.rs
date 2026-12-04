@@ -36,6 +36,7 @@ use crate::app_owner::{self, KeyArg};
 const DOCKERFILE: &str = include_str!("../../../../plugins/postgres/app/Dockerfile");
 const ENTRYPOINT: &str = include_str!("../../../../plugins/postgres/app/entrypoint.sh");
 const SERVER_TS: &str = include_str!("../../../../plugins/postgres/app/server.ts");
+const REPLICA_TS: &str = include_str!("../../../../plugins/postgres/app/replica.ts");
 
 pub const DEFAULT_GATEWAY: &str = "http://127.0.0.1:7777";
 const PASSWORD_KEY: &str = "POSTGRES_PASSWORD";
@@ -262,6 +263,7 @@ fn write_template(dir: &Path) -> Result<()> {
     std::fs::write(dir.join("Dockerfile"), DOCKERFILE)?;
     std::fs::write(dir.join("entrypoint.sh"), ENTRYPOINT)?;
     std::fs::write(dir.join("server.ts"), SERVER_TS)?;
+    std::fs::write(dir.join("replica.ts"), REPLICA_TS)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
