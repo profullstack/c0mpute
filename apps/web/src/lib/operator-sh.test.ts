@@ -1,0 +1,225 @@
+// bin/c0mpute-node-operator.sh (served at /operator.sh), run from start to end
+// on a made-up Linux machine and a made-up Mac. Every system command it calls
+// (sudo, systemctl, launchctl, curl, the c0mpute binary it installs) is a stub
+// that records what it was asked to do, so the whole flow runs here without
+// root, Docker or a network, and a change that breaks either platform fails CI.
+
+import { describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const SCRIPT = join(import.meta.dir, "../../../../bin/c0mpute-node-operator.sh");
+
+/** The c0mpute binary the fake installer puts in place: answers what the script asks, logs the rest. */
+const FAKE_C0MPUTE = `#!/bin/sh
+echo "c0mpute $*" >> "$STUB_LOG"
+case "$*" in
+  --version) echo "c0mpute 9.9.9" ;;
+  "node status") printf 'node 12D3KooWTestPeer\\nlinked to account u_test\\n' ;;
+  "apps guard status") echo "ok: guard attested" ;;
+  "rent host enable mac") echo "this Mac now offers rent-a-mac" ;;
+  "rent host status") echo 'ready to lease: Mac16,10, base VM "c0mpute-base"' ;;
+esac
+exit 0
+`;
+
+const STUBS: Record<string, string> = {
+  uname: `#!/bin/sh
+case "$1" in -m) [ "$FAKE_OS" = Darwin ] && echo arm64 || echo x86_64 ;; *) echo "$FAKE_OS" ;; esac
+`,
+  // sudo: never root here. `tee <file>` lands under $FAKE_ROOT so the units can be read back.
+  sudo: `#!/bin/sh
+echo "sudo $*" >> "$STUB_LOG"
+[ "$1" = "-v" ] && exit 0
+[ "$1" = "-n" ] && exit 0
+while [ $# -gt 0 ]; do case "$1" in *=*) shift ;; *) break ;; esac; done
+if [ "$1" = tee ]; then mkdir -p "$(dirname "$FAKE_ROOT$2")"; cat > "$FAKE_ROOT$2"; fi
+exit 0
+`,
+  systemctl: `#!/bin/sh
+echo "systemctl $*" >> "$STUB_LOG"
+case "$*" in "cat c0mpute-worker.service"|"--user cat c0mpute-worker.service") exit 1 ;; esac
+exit 0
+`,
+  journalctl: `#!/bin/sh
+echo "rent: hosting shells, desktops and browser sessions for c0mpute.com kinds=[Desktop]"
+`,
+  launchctl: `#!/bin/sh
+echo "launchctl $*" >> "$STUB_LOG"
+[ "$1" = print ] && echo "	state = running"
+exit 0
+`,
+  loginctl: `#!/bin/sh
+exit 0
+`,
+  docker: `#!/bin/sh
+exit 0
+`,
+  "xcode-select": `#!/bin/sh
+exit 0
+`,
+  sysctl: `#!/bin/sh
+echo 17179869184
+`,
+  // The installer the script downloads: puts the fake c0mpute where the real one goes.
+  curl: `#!/bin/sh
+echo "curl $*" >> "$STUB_LOG"
+out=""; while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
+[ -n "$out" ] || exit 0
+cat > "$out" <<'EOS'
+echo "installer $*" >> "$STUB_LOG"
+mkdir -p "$HOME/.c0mpute/bin"
+cp "$FAKE_C0MPUTE" "$HOME/.c0mpute/bin/c0mpute"
+chmod +x "$HOME/.c0mpute/bin/c0mpute"
+EOS
+`,
+};
+
+function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boolean } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "operator-sh-"));
+  const bin = join(dir, "stubs");
+  const home = join(dir, "home");
+  mkdirSync(bin);
+  mkdirSync(home);
+  for (const [name, body] of Object.entries(STUBS)) {
+    writeFileSync(join(bin, name), body);
+    chmodSync(join(bin, name), 0o755);
+  }
+  if (os === "Darwin") {
+    // macOS df: `df -g <dir>` prints 1G blocks with the free space in column 4.
+    writeFileSync(join(bin, "df"), `#!/bin/sh\nprintf 'Filesystem 1G-blocks Used Available Capacity Mounted\\n/dev/disk3s5 460 100 360 22%% /\\n'\n`);
+    chmodSync(join(bin, "df"), 0o755);
+  }
+  const fake = join(dir, "c0mpute");
+  writeFileSync(fake, FAKE_C0MPUTE);
+  const log = join(dir, "log");
+  writeFileSync(log, "");
+  const env = {
+    PATH: `${bin}:/usr/bin:/bin`,
+    HOME: home,
+    FAKE_OS: os,
+    FAKE_ROOT: join(dir, "root"),
+    FAKE_C0MPUTE: fake,
+    STUB_LOG: log,
+    C0MPUTE_URL: "https://c0mpute.test",
+  };
+  const p = opts.stdinScript
+    ? Bun.spawnSync(["bash", "-s", "--", ...args], { env, stdin: readFileSync(SCRIPT) })
+    : Bun.spawnSync(["bash", SCRIPT, ...args], { env });
+  return { code: p.exitCode, out: p.stdout.toString() + p.stderr.toString(), log: readFileSync(log, "utf8"), home, root: env.FAKE_ROOT };
+}
+
+describe("operator.sh on Linux", () => {
+  test("one run: sudo once, c0mpute linked, roles written, guard and its upgrade sync installed, worker restarted, checks pass", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--name", "box.example.com", "--rate", "0.06", "--max-rentals", "2", "--hosting-gib", "50"]);
+    expect(r.out).toContain("done: this node is set up as box.example.com");
+    expect(r.code).toBe(0);
+    expect(r.log).toContain("sudo -v");
+    expect(r.log).toContain("installer --no-tui --no-devvm --enroll c0e_test --name box.example.com");
+    const cfg = readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8");
+    expect(cfg).toContain('roles = ["storage", "hosting", "rent"]');
+    expect(cfg).toContain('kinds = ["desktop"]');
+    expect(cfg).toContain("max_rentals = 2");
+    expect(cfg).toContain("desktop_usd_per_hour = 0.06");
+    expect(cfg).toContain(`max_bytes = ${50 * 1024 ** 3}`);
+    expect(cfg).toContain(`root = "${r.home}/.local/share/c0mpute"`);
+    // The root-owned guard copy, and the unit that re-copies it when c0mpute upgrades itself.
+    expect(r.log).toContain(`install -m 0755 -o root -g root ${r.home}/.c0mpute/bin/c0mpute /usr/local/libexec/c0mpute-guard/c0mpute`);
+    const sync = readFileSync(join(r.root, "etc/systemd/system/c0mpute-guard-sync.path"), "utf8");
+    expect(sync).toContain(`PathChanged=${r.home}/.c0mpute/bin/c0mpute`);
+    expect(readFileSync(join(r.root, "etc/systemd/system/c0mpute-apps-guard.service"), "utf8")).toContain("apps guard install");
+    expect(r.log).toContain("systemctl --user restart c0mpute-worker.service");
+    expect(r.out).toContain("guard     trusted by the worker");
+    expect(r.out).toContain("rentals   hosting (desktop, up to 2 at once)");
+    // A backup of the config was written beside it.
+    expect(readdirSync(join(r.home, ".config/c0mpute")).some((f) => f.startsWith("config.toml.bak-operator-"))).toBe(true);
+  });
+
+  test("it is safe to run again: roles and tables are not doubled, a changed kind replaces the old one", () => {
+    const first = run("Linux", ["--enroll", "c0e_test"]);
+    expect(first.code).toBe(0);
+    const cfgPath = join(first.home, ".config/c0mpute/config.toml");
+    const before = readFileSync(cfgPath, "utf8");
+    expect(before.match(/^\[rent\]/gm)!.length).toBe(1);
+    // Same home, second run, now with shells too.
+    const p = Bun.spawnSync(["bash", SCRIPT, "--kinds", "desktop,shell"], {
+      env: { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" },
+    });
+    expect(p.exitCode).toBe(0);
+    const after = readFileSync(cfgPath, "utf8");
+    expect(after.match(/^\[rent\]/gm)!.length).toBe(1);
+    expect(after.match(/^\[storage\]/gm)!.length).toBe(1);
+    expect(after.match(/^roles = /gm)!.length).toBe(1);
+    expect(after).toContain('kinds = ["desktop", "shell"]');
+  });
+
+  test("--no-rent: storage and hosting only, no guard, no Docker", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--no-rent"]);
+    expect(r.code).toBe(0);
+    expect(readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8")).toContain('roles = ["storage", "hosting"]');
+    expect(r.log).not.toContain("c0mpute-guard");
+    expect(r.log).not.toContain("usermod");
+  });
+
+  test("the mac kind is refused on Linux", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--kinds", "mac"]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("--kinds mac needs a Mac");
+  });
+});
+
+describe("operator.sh on a Mac", () => {
+  test("stores and hosts, with the worker under launchd and no sudo at all", () => {
+    const r = run("Darwin", ["--enroll", "c0e_test", "--name", "mini.example.com"]);
+    expect(r.out).toContain("done: this node is set up as mini.example.com");
+    expect(r.code).toBe(0);
+    expect(r.log).not.toContain("sudo ");
+    expect(r.log).not.toContain("systemctl");
+    const data = join(r.home, "Library/Application Support/com.c0mpute.c0mpute");
+    const cfg = readFileSync(join(data, "config.toml"), "utf8");
+    expect(cfg).toContain('roles = ["storage", "hosting"]');
+    expect(cfg).not.toContain("[rent]");
+    expect(cfg).toContain(`root = "${data}"`);
+    // A quarter of the 360 GiB free: 90.
+    expect(cfg).toContain(`max_bytes = ${90 * 1024 ** 3}`);
+    const plist = readFileSync(join(r.home, "Library/LaunchAgents/com.c0mpute.worker.plist"), "utf8");
+    expect(plist).toContain("<string>/usr/bin/caffeinate</string><string>-s</string>");
+    expect(plist).toContain(`<string>${r.home}/.c0mpute/bin/c0mpute</string><string>worker</string><string>start</string>`);
+    expect(plist).toContain("<key>KeepAlive</key><true/>");
+    expect(r.log).toMatch(/launchctl bootstrap gui\/\d+ .*com\.c0mpute\.worker\.plist/);
+    expect(r.out).toContain("worker    running under launchd");
+    expect(r.out).toContain("storage   on, hosting on (90 GiB)");
+  });
+
+  test("--kinds mac: a dedicated rent-a-mac host, set up by the CLI, with nothing else written to the config", () => {
+    const r = run("Darwin", ["--enroll", "c0e_test", "--kinds", "mac"]);
+    expect(r.code).toBe(0);
+    expect(r.log).toContain("c0mpute rent host enable mac");
+    expect(r.out).toContain("rent only: a dedicated rent-a-mac host");
+    expect(r.out).toContain("ready to lease: Mac16,10");
+    const cfg = readFileSync(join(r.home, "Library/Application Support/com.c0mpute.c0mpute/config.toml"), "utf8");
+    expect(cfg).not.toContain("[storage]");
+    expect(existsSync(join(r.home, "Library/LaunchAgents/com.c0mpute.worker.plist"))).toBe(true);
+  });
+
+  test("Linux rental kinds are refused on a Mac, before anything is installed", () => {
+    const r = run("Darwin", ["--enroll", "c0e_test", "--kinds", "desktop"]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("--kinds on a Mac: only mac");
+    expect(r.log).not.toContain("installer");
+  });
+});
+
+describe("operator.sh --help", () => {
+  test("from a file it prints its own header; piped into bash it says where the help is", () => {
+    const file = run("Linux", ["--help"]);
+    expect(file.code).toBe(0);
+    expect(file.out).toContain("--enroll <c0e_...>");
+    expect(file.out).toContain("On a Mac the only kind is mac");
+    expect(file.out).not.toContain("set -euo pipefail");
+    const piped = run("Linux", ["--help"], { stdinScript: true });
+    expect(piped.code).toBe(0);
+    expect(piped.out).toContain("docs/node-operator.md");
+  });
+});

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # c0mpute node operator setup. Served at https://c0mpute.com/operator.sh.
 #
-# One command turns a Linux machine into a c0mpute node that stores, hosts and
-# rents out desktops. It asks for your sudo password once, at the start, and
-# then runs to the end without another question:
+# One command turns a Linux machine or a Mac into a c0mpute node. On Linux the
+# node stores, hosts sites and rents out desktops; it asks for your sudo
+# password once, at the start, and then runs to the end without another
+# question. On a Mac the node stores and hosts sites (or, with --kinds mac,
+# becomes a dedicated rent-a-mac host); nothing there needs root, so it asks
+# for no password at all.
 #
 #   curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...
 #
@@ -25,7 +28,9 @@
 #   --enroll <c0e_...>        link this node to your account (needed unless it is linked)
 #   --name <name>             the node's public name, e.g. work.losgatos.example.com
 #   --kinds <a,b>             what to rent out: desktop (default), shell, browser, w3bs.
-#                             shell needs a public address and open ports 28000-28199
+#                             shell needs a public address and open ports 28000-28199.
+#                             On a Mac the only kind is mac (off unless you pass it): the
+#                             Mac then runs nothing else, as Apple's license requires
 #   --rate <usd>              your price for a desktop per hour (default: the site's rate)
 #   --max-rentals <n>         rentals at once (default: by RAM, 1 to 4)
 #   --hosting-gib <n>         disk offered for site hosting (default: a quarter of the
@@ -40,13 +45,20 @@
 # A rented desktop is a container on this machine. The guard blocks it from
 # your LAN and from this host, but its internet traffic leaves from this
 # machine's connection. Only run this where that is acceptable.
+# (end of help)
 set -euo pipefail
 
-ENROLL="${C0MPUTE_ENROLL:-}"; NAME="${C0MPUTE_NAME:-}"; KINDS="desktop"; RATE=""; MAXR=""; HOSTING_GIB=""
+OS="$(uname -s)"
+ENROLL="${C0MPUTE_ENROLL:-}"; NAME="${C0MPUTE_NAME:-}"; KINDS=""; RATE=""; MAXR=""; HOSTING_GIB=""
 RENT=1; GUARD_SYNC=1; TS_KEY=""; W3BS_TOKEN=""; AUTH_KEY=""
 SITE="${C0MPUTE_URL:-https://c0mpute.com}"
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+# The help is this file's own header. Piped into bash there is no file to read, so say where it is.
+usage() {
+  if [ -f "$0" ] && grep -q '^# (end of help)' "$0" 2>/dev/null; then sed -n '2,/^# (end of help)/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+  else echo "c0mpute node operator setup: flags and what it does are at ${SITE}/operator.sh (the comment at the top) and in docs/node-operator.md"; fi
+}
 say() { printf '\n== %s\n' "$*"; }
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
 while [ $# -gt 0 ]; do
@@ -63,34 +75,61 @@ while [ $# -gt 0 ]; do
     --w3bs-token) need "$@"; W3BS_TOKEN="$2"; shift 2 ;;
     --authorize-key) need "$@"; AUTH_KEY="$2"; shift 2 ;;
     --yes|-y) shift ;;
-    -h|--help) sed -n '2,44p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
 
-[ "$(uname -s)" = Linux ] || die "this script sets up Linux nodes; on a Mac see ${SITE}/rent/mac#host"
+case "$OS" in Linux|Darwin) ;; *) die "this script sets up Linux machines and Macs, not $OS" ;; esac
 [ "$(id -u)" != 0 ] || die "run this as the user the node should run as, not as root (it uses sudo where it must)"
 command -v curl >/dev/null || die "curl is needed"
-command -v python3 >/dev/null || die "python3 is needed (sudo apt-get install -y python3)"
-command -v systemctl >/dev/null || die "systemd is needed"
-case "$KINDS" in *[!a-z0-9,]*|"") die "--kinds: a comma list of desktop, shell, browser, w3bs" ;; esac
+MAC_HOST=0
+if [ "$OS" = Darwin ]; then
+  # /usr/bin/python3 on a Mac without the command line tools is a stub that opens an install dialog.
+  { xcode-select -p >/dev/null 2>&1 || [ -x /opt/homebrew/bin/python3 ] || [ -x /usr/local/bin/python3 ]; } && command -v python3 >/dev/null \
+    || die "python3 is needed: run  xcode-select --install  (Apple's command line tools), then this again"
+  case "$KINDS" in
+    "") RENT=0 ;;
+    mac) MAC_HOST=1; RENT=0 ;;
+    *) die "--kinds on a Mac: only mac (rent-a-mac). Linux desktops, shells and browsers need a Linux host" ;;
+  esac
+  [ "$MAC_HOST" = 0 ] || [ "$(uname -m)" = arm64 ] || die "--kinds mac needs an Apple silicon Mac"
+else
+  command -v python3 >/dev/null || die "python3 is needed (sudo apt-get install -y python3)"
+  command -v systemctl >/dev/null || die "systemd is needed"
+  [ -n "$KINDS" ] || KINDS="desktop"
+  case "$KINDS" in *[!a-z0-9,]*) die "--kinds: a comma list of desktop, shell, browser, w3bs" ;; esac
+  case ",$KINDS," in *,mac,*) die "--kinds mac needs a Mac" ;; esac
+fi
 for v in "$RATE" "$MAXR" "$HOSTING_GIB"; do case "$v" in *[!0-9.]*) die "numbers only for --rate, --max-rentals and --hosting-gib" ;; esac; done
 
 ME="$(id -un)"; HOME_DIR="$HOME"
 BIN="$HOME_DIR/.c0mpute/bin/c0mpute"
-CFG="${C0MPUTE_CONFIG:-${XDG_CONFIG_HOME:-$HOME_DIR/.config}/c0mpute/config.toml}"
 GUARD_DIR=/usr/local/libexec/c0mpute-guard
 export PATH="$HOME_DIR/.c0mpute/bin:$HOME_DIR/.local/bin:$PATH"
 
-RAM_GB=$(awk '/MemTotal/ {printf "%d", $2/1048576}' /proc/meminfo)
-FREE_GIB=$(df -BG --output=avail "$HOME_DIR" | tail -1 | tr -dc '0-9')
+if [ "$OS" = Darwin ]; then
+  # Where c0mpute keeps its config and data on macOS.
+  DATA_DIR="$HOME_DIR/Library/Application Support/com.c0mpute.c0mpute"
+  CFG="${C0MPUTE_CONFIG:-$DATA_DIR/config.toml}"
+  RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+  FREE_GIB=$(df -g "$HOME_DIR" | awk 'NR==2 {print $4}' | tr -dc '0-9')
+  AGENT=com.c0mpute.worker
+  PLIST="$HOME_DIR/Library/LaunchAgents/$AGENT.plist"
+  WORKER_LOG="$HOME_DIR/Library/Logs/c0mpute-worker.log"
+else
+  DATA_DIR="$HOME_DIR/.local/share/c0mpute"
+  CFG="${C0MPUTE_CONFIG:-${XDG_CONFIG_HOME:-$HOME_DIR/.config}/c0mpute/config.toml}"
+  RAM_GB=$(awk '/MemTotal/ {printf "%d", $2/1048576}' /proc/meminfo)
+  FREE_GIB=$(df -BG --output=avail "$HOME_DIR" | tail -1 | tr -dc '0-9')
+fi
 [ -n "$MAXR" ] || { MAXR=$(( (RAM_GB - 8) / 8 )); [ "$MAXR" -ge 1 ] || MAXR=1; [ "$MAXR" -le 4 ] || MAXR=4; }
 [ -n "$HOSTING_GIB" ] || { HOSTING_GIB=$(( FREE_GIB / 4 )); [ "$HOSTING_GIB" -le 100 ] || HOSTING_GIB=100; }
 
 cat <<EOF
 c0mpute node operator setup on $(hostname) as $ME
   RAM ${RAM_GB} GB, ${FREE_GIB} GiB free in $HOME_DIR
-  roles     storage, hosting (${HOSTING_GIB} GiB)$([ "$RENT" = 1 ] && echo ", rent ($KINDS, up to $MAXR at once${RATE:+, \$$RATE/hour for a desktop})")
+  roles     $(if [ "$MAC_HOST" = 1 ]; then echo "rent only: a dedicated rent-a-mac host (this Mac then runs nothing else)"; else echo "storage, hosting (${HOSTING_GIB} GiB)$([ "$RENT" = 1 ] && echo ", rent ($KINDS, up to $MAXR at once${RATE:+, \$$RATE/hour for a desktop})")"; fi)
   account   $([ -n "$ENROLL" ] && echo "link with the enrollment token" || echo "keep the existing link")
   name      ${NAME:-unchanged}
   extras    $([ -n "$TS_KEY" ] && printf 'tailscale ')$([ -n "$W3BS_TOKEN" ] && printf 'w3bs-fleet ')$([ -n "$AUTH_KEY" ] && printf 'ssh-key ')
@@ -98,10 +137,16 @@ EOF
 [ "$RENT" = 0 ] || echo "  note      renters' internet traffic will leave from this machine's connection"
 
 # ---------------------------------------------------------------- 1. sudo, once
-say "sudo (asked once)"
-sudo -v </dev/tty 2>/dev/null || sudo -v || die "sudo is needed"
-( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null || exit; sleep 50; done ) &
-KEEP=$!; trap 'kill $KEEP 2>/dev/null || true' EXIT
+if [ "$OS" = Darwin ]; then
+  say "sudo: not needed on a Mac (nothing here runs as root)"
+else
+  say "sudo (asked once)"
+  sudo -v </dev/tty 2>/dev/null || sudo -v || die "sudo is needed"
+  # Keeps sudo's timestamp fresh while this runs. Its output goes nowhere, so the sleep it
+  # leaves behind for a few seconds cannot hold a pipe open after the script has finished.
+  ( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null || exit; sleep 50; done ) >/dev/null 2>&1 </dev/null &
+  KEEP=$!; trap 'kill $KEEP 2>/dev/null || true' EXIT
+fi
 
 if [ "$RENT" = 1 ]; then
   if ! command -v docker >/dev/null; then
@@ -132,7 +177,12 @@ PEER="$("$BIN" node status 2>/dev/null | awk '/^node /{print $2; exit}')"
 # ---------------------------------------------------------------- 3. roles and config
 say "roles"
 mkdir -p "$(dirname "$CFG")"; touch "$CFG"; cp -p "$CFG" "$CFG.bak-operator-$(date -u +%Y%m%dT%H%M%SZ)"
-CFG="$CFG" RENT="$RENT" KINDS="$KINDS" RATE="$RATE" MAXR="$MAXR" HOSTING_GIB="$HOSTING_GIB" HOME_DIR="$HOME_DIR" SITE="$SITE" python3 - <<'PY'
+if [ "$MAC_HOST" = 1 ]; then
+  # A rent-a-mac host is the rent role alone (Apple's license: the lessee has sole use of the Mac).
+  # The CLI writes that config itself and installs the VM tool; it says what is still missing.
+  "$BIN" rent host enable mac 2>&1 | tail -6 || true
+else
+CFG="$CFG" RENT="$RENT" KINDS="$KINDS" RATE="$RATE" MAXR="$MAXR" HOSTING_GIB="$HOSTING_GIB" DATA_DIR="$DATA_DIR" SITE="$SITE" python3 - <<'PY'
 import os, re
 p = os.environ["CFG"]; s = open(p).read()
 rent = os.environ["RENT"] == "1"
@@ -162,7 +212,7 @@ if not s.endswith("\n"): s += "\n"
 if "update_auto" not in s:
     s = re.sub(r"^(roles = \[.*\])$", r'\1\nupdate_channel = "stable"\nupdate_auto = true\nupdate_interval_secs = 60', s, count=1, flags=re.M)
 if not has("storage"):
-    s += '\n[storage]\nenabled = true\nroot = "%s/.local/share/c0mpute"\nprice_usd_per_gib_month = 0.004\n' % os.environ["HOME_DIR"]
+    s += '\n[storage]\nenabled = true\nroot = "%s"\nprice_usd_per_gib_month = 0.004\n' % os.environ["DATA_DIR"]
 if not has("hosting"):
     s += '\n[hosting]\nenabled = true\nmax_bytes = %d\nprice_usd_per_gib_month = 0.004\n' % (int(float(os.environ["HOSTING_GIB"])) * 1024 ** 3)
 if rent:
@@ -182,6 +232,7 @@ try:
 except ModuleNotFoundError:
     print("config written (this Python cannot check TOML; `c0mpute rent host status` will)")
 PY
+fi
 
 # ---------------------------------------------------------------- 4. the egress guard
 if [ "$RENT" = 1 ]; then
@@ -253,6 +304,39 @@ fi
 
 # ---------------------------------------------------------------- 5. the worker service
 say "worker"
+if [ "$OS" = Darwin ]; then
+  # A launchd agent in your login session: starts when you log in, restarts if it exits, and
+  # runs under caffeinate so the Mac does not go to sleep while it is serving (on power).
+  mkdir -p "$(dirname "$PLIST")" "$(dirname "$WORKER_LOG")"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AGENT</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/caffeinate</string><string>-s</string><string>$BIN</string><string>worker</string><string>start</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>$HOME_DIR</string>
+    <key>PATH</key><string>$HOME_DIR/.c0mpute/bin:$HOME_DIR/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$WORKER_LOG</string>
+  <key>StandardErrorPath</key><string>$WORKER_LOG</string>
+</dict>
+</plist>
+EOF
+  "$BIN" worker stop >/dev/null 2>&1 || true
+  launchctl bootout "gui/$(id -u)/$AGENT" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" || die "launchd would not load $PLIST (are you logged in at the Mac's screen, not only over SSH?)"
+  launchctl kickstart "gui/$(id -u)/$AGENT" >/dev/null 2>&1 || true
+  UNIT_SCOPE=launchd
+  echo "worker runs as the launchd agent $AGENT (log: $WORKER_LOG)"
+  echo "it starts when $ME logs in: turn on automatic login if this Mac should serve after a restart with nobody there"
+else
 sudo loginctl enable-linger "$ME" >/dev/null 2>&1 || true
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 if systemctl cat c0mpute-worker.service >/dev/null 2>&1; then
@@ -271,9 +355,14 @@ else
   systemctl --user enable c0mpute-worker.service >/dev/null 2>&1 || true
   systemctl --user restart c0mpute-worker.service; UNIT_SCOPE=user
 fi
+fi
 
 # ---------------------------------------------------------------- 6. extras
-if [ -n "$TS_KEY" ]; then
+if [ -n "$TS_KEY" ] && [ "$OS" = Darwin ]; then
+  say "tailscale"
+  if command -v tailscale >/dev/null; then tailscale up --authkey "$TS_KEY" ${NAME:+--hostname "$(printf '%s' "$NAME" | cut -d. -f1)"} && tailscale ip -4 | head -1
+  else echo "skipped: install Tailscale from the App Store or tailscale.com/download, then run this again"; fi
+elif [ -n "$TS_KEY" ]; then
   say "tailscale"
   if ! command -v tailscale >/dev/null; then
     # Tailscale's own installer, saved to a file first so a cut-off download cannot run half a script as root.
@@ -298,7 +387,13 @@ fi
 # ---------------------------------------------------------------- 7. checks
 say "checks"
 ok=1
-logs() { if [ "$UNIT_SCOPE" = system ]; then sudo journalctl -u c0mpute-worker --since "$1" --no-pager 2>/dev/null; else journalctl --user -u c0mpute-worker --since "$1" --no-pager 2>/dev/null; fi; }
+logs() {
+  case "$UNIT_SCOPE" in
+    system) sudo journalctl -u c0mpute-worker --since "$1" --no-pager 2>/dev/null ;;
+    launchd) tail -n 400 "$WORKER_LOG" 2>/dev/null ;;
+    *) journalctl --user -u c0mpute-worker --since "$1" --no-pager 2>/dev/null ;;
+  esac
+}
 echo "node      $PEER"
 "$BIN" node status 2>/dev/null | grep '^linked to account' || { echo "NOT linked"; ok=0; }
 if [ "$RENT" = 1 ]; then
@@ -312,6 +407,20 @@ if [ "$RENT" = 1 ]; then
   if [ "$hosting" = 1 ]; then echo "rentals   hosting ($KINDS, up to $MAXR at once)"
   else echo "rentals   NOT hosting yet: $(logs "-3min" | grep -o 'rent: not hosting yet.*' | tail -1 | cut -c1-200)"; ok=0; fi
   echo "          the site takes a newly linked node of one of its own accounts within about 5 minutes"
+fi
+if [ "$OS" = Darwin ]; then
+  running=0
+  for _ in $(seq 1 12); do
+    if launchctl print "gui/$(id -u)/$AGENT" 2>/dev/null | grep -q 'state = running'; then running=1; break; fi
+    sleep 5
+  done
+  if [ "$running" = 1 ]; then echo "worker    running under launchd"; else echo "worker    NOT running (tail -50 \"$WORKER_LOG\")"; ok=0; fi
+  if [ "$MAC_HOST" = 1 ]; then
+    st="$("$BIN" rent host status 2>&1 | tail -3)"; echo "rent-a-mac  $st"
+    case "$st" in *"ready to lease"*) ;; *) echo "          a Mac is leased only once that says ready, and once ${SITE} has opened rent-a-mac"; ok=0 ;; esac
+  else
+    echo "storage   on, hosting on (${HOSTING_GIB} GiB)"
+  fi
 fi
 echo "config    $CFG"
 if [ "$ok" = 1 ]; then echo; echo "done: this node is set up${NAME:+ as $NAME}. Watch it on $SITE/dashboard/nodes"
