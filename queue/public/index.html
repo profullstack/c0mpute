@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>c0mpute queue</title>
+<meta name="description" content="c0mpute distributed job queue: submit media transcodes, follow every job and download each result.">
+<meta name="theme-color" content="#0b0d10">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="#/"><img src="/icon.svg" alt="" width="24" height="24"> c0mpute queue</a>
+  <button id="signout" class="ghost" hidden>Sign out</button>
+</header>
+<main id="view" aria-live="polite"></main>
+<dialog id="confirm">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <menu>
+      <button value="no" class="ghost">Keep running</button>
+      <button value="yes" class="danger" id="confirm-yes">Cancel jobs</button>
+    </menu>
+  </form>
+</dialog>
+<footer><!--footer--></footer>
+<script src="/app.js" type="module"></script>
+</body>
+</html>

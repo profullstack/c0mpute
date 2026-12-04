@@ -1,0 +1,408 @@
+#!/usr/bin/env bun
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { sha256, sleep, rand } from './util.ts';
+import { runWorker } from './worker.ts';
+
+const HELP = `c0q: c0mpute distributed job queue
+
+  c0q login --url <url> --key <api key>      save credentials (or set C0Q_URL / C0Q_KEY)
+  c0q limits                                 published limits, presets, retention
+  c0q submit <file...> [--preset h264-720p] [--name <label>] [--watch]
+  c0q submit --manifest jobs.json            [{"file": "a.mov", "preset": "h264-720p"}, ...] or "file,preset" lines
+  c0q groups                                 recent groups
+  c0q status <group|job>                     counts and per-job state
+  c0q watch <group>                          live view until every job is finished
+  c0q attempts <job>                         attempt history of one job
+  c0q fetch <group|job> [-o <dir>]           download completed outputs (safe to repeat while jobs run)
+  c0q cancel <group|job> [--yes]             cancel unfinished jobs
+  c0q rerun <group> [job...]                 rerun failed or canceled jobs as new, linked jobs
+
+  c0q worker run --token <worker token> [--slots 1] [--threads 1] [--tmp <dir>] [--memory-mb <n>]
+                                             SIGTERM or Ctrl-C drains: active jobs finish, no new claims
+
+  c0q admin overview                         queue age, eligible workers, lease and retry counters
+  c0q admin tenant add <name> [--max-running <n>] [--max-open <n>]
+  c0q admin key add --tenant <tenant id> [--label <text>]
+  c0q admin worker add <name> [--slots <ceiling>]
+  c0q admin worker list | drain <w> | undrain <w> | revoke <w> | slots <w> <n>
+
+  c0q mcp                                    how to connect an MCP client
+  Add --json to any command for machine-readable output.`;
+
+const BOOL = new Set(['json', 'yes', 'watch', 'help', 'failed']);
+function parse(argv: string[]) {
+  const pos: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-o') flags.out = argv[++i];
+    else if (a === '-h') flags.help = true;
+    else if (a.startsWith('--')) {
+      const [k, inline] = a.slice(2).split('=', 2);
+      if (inline !== undefined) flags[k] = inline;
+      else if (BOOL.has(k)) flags[k] = true;
+      else flags[k] = argv[++i] ?? '';
+    } else pos.push(a);
+  }
+  return { pos, flags };
+}
+
+const { pos, flags } = parse(process.argv.slice(2));
+const JSON_OUT = !!flags.json;
+const CONFIG_DIR = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), '.config'), 'c0q');
+const STATE_DIR = join(process.env.XDG_STATE_HOME ?? join(homedir(), '.local', 'state'), 'c0q');
+const CONFIG_FILE = join(CONFIG_DIR, 'config.json');
+const saved: any = existsSync(CONFIG_FILE) ? JSON.parse(readFileSync(CONFIG_FILE, 'utf8')) : {};
+const URL_BASE = String(flags.url ?? process.env.C0Q_URL ?? saved.url ?? '').replace(/\/+$/, '');
+const KEY = String(flags['api-key'] ?? process.env.C0Q_KEY ?? saved.key ?? '');
+
+function die(msg: string, code = 1): never {
+  console.error(`c0q: ${msg}`);
+  process.exit(code);
+}
+const out = (v: unknown) => console.log(JSON.stringify(v, null, 2));
+
+class ReqError extends Error {
+  constructor(public status: number, public body: any) {
+    super(body?.error?.message ?? `HTTP ${status}`);
+  }
+}
+async function req(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<any> {
+  if (!URL_BASE) die('no coordinator url; run `c0q login --url <url> --key <key>`');
+  const r = await fetch(URL_BASE + path, {
+    method,
+    headers: { authorization: `Bearer ${KEY}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ReqError(r.status, j);
+  return j;
+}
+function fail(e: unknown): never {
+  if (e instanceof ReqError) {
+    if (JSON_OUT) out(e.body);
+    else {
+      console.error(`c0q: ${e.body?.error?.code ?? e.status}: ${e.message}`);
+      for (const x of e.body?.error?.details?.errors ?? []) console.error(`  entry ${x.index}: ${x.code}: ${x.message}`);
+    }
+    process.exit(1);
+  }
+  die(String((e as any)?.message ?? e));
+}
+
+const dur = (s: number) => (s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
+const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+
+async function md5File(path: string): Promise<string> {
+  const h = new Bun.CryptoHasher('md5');
+  for await (const chunk of Bun.file(path).stream() as unknown as AsyncIterable<Uint8Array>) h.update(chunk);
+  return h.digest('hex');
+}
+
+// ------------------------------------------------------------------ views
+
+function jobLine(j: any): string {
+  const tag = j.state.padEnd(9);
+  const name = (j.filename ?? j.input_id).slice(0, 38).padEnd(38);
+  let extra = '';
+  if (j.state === 'running') {
+    const n = Math.round((j.progress ?? 0) * 20);
+    extra = `[${'#'.repeat(n)}${'.'.repeat(20 - n)}] ${Math.round((j.progress ?? 0) * 100)}% ${j.stage}`;
+  } else if (j.state === 'queued') extra = `${j.waiting?.code ?? ''}${j.next_eligible_at ? ` until ${new Date(j.next_eligible_at).toLocaleTimeString()}` : ''} (attempt ${j.attempts + 1}/${j.max_attempts})`;
+  else if (j.state === 'failed') extra = `${j.error?.code}: ${String(j.error?.message ?? '').split('\n')[0].slice(0, 70)} (${j.attempts} attempt${j.attempts === 1 ? '' : 's'})`;
+  else if (j.state === 'succeeded') extra = `${mb(j.result.size_bytes)} ${j.result.media?.width ?? '?'}x${j.result.media?.height ?? '?'}`;
+  return `  ${tag} ${name} ${j.preset.padEnd(13)} ${extra}  ${j.id}`;
+}
+function groupText(g: any): string {
+  const c = g.counts;
+  const finished = c.succeeded + c.failed + c.canceled;
+  const lines = [
+    `group ${g.id}${g.name ? `  "${g.name}"` : ''}   ${finished}/${g.job_count} finished${g.done ? '   DONE' : ''}`,
+    `queued ${c.queued}   running ${c.running}   succeeded ${c.succeeded}   failed ${c.failed}   canceled ${c.canceled}` +
+      (c.queued ? `   oldest queued ${dur(g.oldest_queued_age_seconds)}` : '') +
+      (g.next_eligible_at ? `   next retry ${new Date(g.next_eligible_at).toLocaleTimeString()}` : ''),
+    '',
+  ];
+  const order: Record<string, number> = { running: 0, failed: 1, queued: 2, canceled: 3, succeeded: 4 };
+  for (const j of [...g.jobs].sort((a, b) => order[a.state] - order[b.state] || a.index - b.index)) lines.push(jobLine(j));
+  return lines.join('\n');
+}
+
+async function watch(id: string) {
+  const every = Number(flags.interval ?? 2) * 1000;
+  let last = '';
+  for (;;) {
+    const g = await req('GET', `/v1/groups/${id}`);
+    if (JSON_OUT) {
+      if (g.done) return out(g);
+    } else if (process.stdout.isTTY) {
+      process.stdout.write(`\x1b[H\x1b[2J${groupText(g)}\n\n(watching every ${every / 1000}s; Ctrl-C leaves the jobs running)\n`);
+    } else {
+      const line = `queued ${g.counts.queued} running ${g.counts.running} succeeded ${g.counts.succeeded} failed ${g.counts.failed} canceled ${g.counts.canceled}`;
+      if (line !== last) console.log(line);
+      last = line;
+    }
+    if (g.done) {
+      if (!JSON_OUT && !process.stdout.isTTY) console.log(groupText(g));
+      process.exitCode = g.counts.failed + g.counts.canceled ? 1 : 0;
+      return;
+    }
+    await sleep(every);
+  }
+}
+
+// ----------------------------------------------------------------- submit
+
+function readManifest(path: string): { file: string; preset?: string }[] {
+  const text = readFileSync(path, 'utf8').trim();
+  if (text.startsWith('[')) return JSON.parse(text);
+  return text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).map((l) => {
+    const i = l.lastIndexOf(',');
+    return i > 0 ? { file: l.slice(0, i).trim(), preset: l.slice(i + 1).trim() } : { file: l };
+  });
+}
+
+async function submit() {
+  const preset = String(flags.preset ?? 'h264-720p');
+  const entries = [...(flags.manifest ? readManifest(String(flags.manifest)) : []), ...pos.slice(1).map((file) => ({ file }))]
+    .map((e: any) => ({ path: resolve(e.file), preset: e.preset || preset }));
+  if (!entries.length) die('nothing to submit; pass files or --manifest');
+  for (const e of entries) if (!existsSync(e.path)) die(`no such file: ${e.path}`);
+
+  // The idempotency key and finished uploads survive a crash or a network failure: running the
+  // same submission again continues it instead of creating a second group.
+  const sig = sha256(JSON.stringify([URL_BASE, sha256(KEY), flags.name ?? null, entries.map((e) => [e.path, statSync(e.path).size, statSync(e.path).mtimeMs, e.preset])]));
+  mkdirSync(STATE_DIR, { recursive: true });
+  const stateFile = join(STATE_DIR, `submit-${sig.slice(0, 24)}.json`);
+  const state: { key: string; inputs: Record<string, string> } = existsSync(stateFile)
+    ? JSON.parse(readFileSync(stateFile, 'utf8'))
+    : { key: String(flags['idempotency-key'] ?? `c0q-${rand(24)}`), inputs: {} };
+  const save = () => writeFileSync(stateFile, JSON.stringify(state));
+  save();
+
+  const unique = [...new Set(entries.map((e) => e.path))];
+  let next = 0;
+  let uploaded = 0;
+  const one = async () => {
+    for (;;) {
+      const path = unique[next++];
+      if (!path) return;
+      if (!state.inputs[path]) {
+        const size = statSync(path).size;
+        const md5 = await md5File(path);
+        const inp = await req('POST', '/v1/inputs', { filename: basename(path), size_bytes: size, md5 });
+        const put = await fetch(inp.upload.url, { method: 'PUT', body: Bun.file(path) });
+        if (!put.ok) die(`upload of ${basename(path)} failed: storage answered ${put.status}`);
+        await req('POST', `/v1/inputs/${inp.input_id}/finalize`);
+        state.inputs[path] = inp.input_id;
+        save();
+      }
+      uploaded++;
+      if (!JSON_OUT) console.error(`uploaded ${uploaded}/${unique.length}  ${basename(path)}`);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, unique.length) }, one));
+
+  const body = { name: flags.name ? String(flags.name) : undefined, jobs: entries.map((e) => ({ input_id: state.inputs[e.path], preset: e.preset })) };
+  let group: any;
+  for (let i = 0; ; i++) {
+    try {
+      group = await req('POST', '/v1/groups', body, { 'idempotency-key': state.key });
+      break;
+    } catch (e) {
+      // Same key on every retry: a submission whose response was lost is not repeated.
+      if (e instanceof ReqError && e.status < 500) {
+        if (e.status !== 429) rmSync(stateFile, { force: true });
+        fail(e);
+      }
+      if (i >= 5) die(`coordinator unreachable; run the same command again to continue (key ${state.key})`);
+      await sleep(1000 * 2 ** i);
+    }
+  }
+  rmSync(stateFile, { force: true });
+  if (flags.watch) return watch(group.id);
+  if (JSON_OUT) return out(group);
+  console.log(`group ${group.id}: ${group.job_count} job(s)${group.replayed ? ' (already submitted; same IDs)' : ''}`);
+  for (const j of group.jobs) console.log(`  ${j.id}  ${j.filename}  ${j.preset}`);
+  console.log(`\nwatch:  c0q watch ${group.id}\nfetch:  c0q fetch ${group.id} -o out/`);
+}
+
+// ------------------------------------------------------------------ fetch
+
+async function fetchOutputs(id: string) {
+  const dir = resolve(String(flags.out ?? '.'));
+  mkdirSync(dir, { recursive: true });
+  const jobs = id.startsWith('job_') ? [await req('GET', `/v1/jobs/${id}`)] : (await req('GET', `/v1/groups/${id}`)).jobs;
+  const res = { downloaded: [] as string[], present: [] as string[], pending: 0, failed: 0, expired: 0 };
+  for (const j of jobs) {
+    if (j.state === 'queued' || j.state === 'running') res.pending++;
+    else if (j.state !== 'succeeded') res.failed++;
+    else if (j.result.expired) res.expired++;
+    else {
+      const r = await req('POST', `/v1/jobs/${j.id}/result-url`);
+      const dest = join(dir, `${String(j.index + 1).padStart(3, '0')}-${r.filename}`);
+      if (existsSync(dest) && statSync(dest).size === r.size_bytes) {
+        res.present.push(dest);
+        continue;
+      }
+      const dl = await fetch(r.url);
+      if (!dl.ok) die(`download of ${j.id} failed: storage answered ${dl.status}`);
+      await Bun.write(dest + '.part', dl);
+      if ((await md5File(dest + '.part')) !== r.md5) die(`checksum mismatch for ${j.id}`);
+      renameSync(dest + '.part', dest);
+      res.downloaded.push(dest);
+      if (!JSON_OUT) console.log(`${dest}  ${mb(r.size_bytes)}`);
+    }
+  }
+  if (JSON_OUT) return out(res);
+  console.log(`${res.downloaded.length} downloaded, ${res.present.length} already here, ${res.pending} still running or queued, ${res.failed} failed or canceled${res.expired ? `, ${res.expired} expired` : ''}`);
+}
+
+// ------------------------------------------------------------------- main
+
+async function main() {
+  const cmd = pos[0];
+  if (!cmd || flags.help || cmd === 'help') return console.log(HELP);
+  switch (cmd) {
+    case 'login': {
+      if (!flags.url || !flags.key) die('usage: c0q login --url <url> --key <api key>');
+      mkdirSync(CONFIG_DIR, { recursive: true });
+      writeFileSync(CONFIG_FILE, JSON.stringify({ url: String(flags.url).replace(/\/+$/, ''), key: flags.key }, null, 2), { mode: 0o600 });
+      return console.log(`saved ${CONFIG_FILE}`);
+    }
+    case 'limits':
+    case 'presets': {
+      const l = await req('GET', '/v1/limits');
+      if (JSON_OUT) return out(l);
+      console.log(`c0mpute queue ${l.version} (${URL_BASE}), storage ${l.storage}`);
+      console.log(`max input ${mb(l.limits.max_input_bytes)}, max runtime ${dur(l.limits.max_runtime_seconds)}, results kept ${l.limits.retention_days} days`);
+      console.log(`up to ${l.limits.max_group_jobs} jobs per group, ${l.limits.max_open_jobs} open jobs per tenant, ${l.limits.max_attempts} attempts per job`);
+      for (const p of l.presets) console.log(`  ${p.id.padEnd(14)} ${p.description}`);
+      return;
+    }
+    case 'submit': return submit();
+    case 'groups': {
+      const { groups } = await req('GET', '/v1/groups');
+      if (JSON_OUT) return out(groups);
+      for (const g of groups) {
+        const c = g.counts;
+        console.log(`${g.id}  ${new Date(g.created_at).toISOString().slice(0, 16)}  ${String(c.succeeded + c.failed + c.canceled).padStart(3)}/${String(g.job_count).padEnd(3)} ${g.done ? 'done   ' : 'running'}  failed ${c.failed}  ${g.name ?? ''}`);
+      }
+      return;
+    }
+    case 'status': {
+      const id = pos[1] ?? die('usage: c0q status <group|job>');
+      if (id.startsWith('job_')) {
+        const j = await req('GET', `/v1/jobs/${id}`);
+        return JSON_OUT ? out(j) : console.log(jobLine(j).trim() + (j.waiting ? `\n  ${j.waiting.message}` : '') + (j.error ? `\n  last error: ${j.error.code}: ${j.error.message}` : ''));
+      }
+      const g = await req('GET', `/v1/groups/${id}`);
+      return JSON_OUT ? out(g) : console.log(groupText(g));
+    }
+    case 'watch': return watch(pos[1] ?? die('usage: c0q watch <group>'));
+    case 'attempts': {
+      const { attempts } = await req('GET', `/v1/jobs/${pos[1] ?? die('usage: c0q attempts <job>')}/attempts`);
+      if (JSON_OUT) return out(attempts);
+      for (const a of attempts) {
+        const t = a.timings ?? {};
+        console.log(`#${a.number} ${a.state.padEnd(10)} worker ${a.worker_id}  claimed ${new Date(a.claimed_at).toLocaleTimeString()}` +
+          (a.finished_at ? `  finished ${new Date(a.finished_at).toLocaleTimeString()}` : '') +
+          (t.exec_ms ? `  download ${t.download_ms}ms transcode ${t.exec_ms}ms upload ${t.upload_ms}ms` : '') +
+          (a.error_code ? `\n     ${a.error_code}: ${a.error_message ?? ''}` : ''));
+      }
+      return;
+    }
+    case 'fetch': return fetchOutputs(pos[1] ?? die('usage: c0q fetch <group|job> [-o dir]'));
+    case 'cancel': {
+      const id = pos[1] ?? die('usage: c0q cancel <group|job>');
+      const isJob = id.startsWith('job_');
+      if (!isJob && !flags.yes) {
+        const g = await req('GET', `/v1/groups/${id}`);
+        const n = g.counts.queued + g.counts.running;
+        if (!n) return console.log('nothing to cancel: every job is finished');
+        if (!process.stdin.isTTY) die(`this cancels ${n} job(s); pass --yes to confirm`);
+        process.stdout.write(`Cancel ${n} unfinished job(s) in ${id}? [y/N] `);
+        const ans = await new Promise<string>((r) => process.stdin.once('data', (d) => r(String(d).trim())));
+        process.stdin.pause();
+        if (!/^y/i.test(ans)) return console.log('left running');
+      }
+      const r = await req('POST', isJob ? `/v1/jobs/${id}/cancel` : `/v1/groups/${id}/cancel`);
+      return JSON_OUT ? out(r) : console.log(isJob ? `${r.id}: ${r.state}` : `canceled ${r.canceled} job(s)`);
+    }
+    case 'rerun': {
+      const g = await req('POST', `/v1/groups/${pos[1] ?? die('usage: c0q rerun <group> [job...]')}/rerun`, { job_ids: pos.slice(2) });
+      return JSON_OUT ? out(g) : console.log(`group ${g.id}: ${g.job_count} rerun job(s), linked to the originals\nwatch:  c0q watch ${g.id}`);
+    }
+    case 'mcp':
+      return console.log(JSON.stringify({ mcpServers: { 'c0mpute-queue': { type: 'http', url: `${URL_BASE || 'https://<coordinator>'}/mcp`, headers: { Authorization: 'Bearer <tenant api key>' } } } }, null, 2));
+    case 'worker': {
+      if (pos[1] !== 'run') die('usage: c0q worker run --token <worker token> [--slots 1]');
+      const token = String(flags.token ?? process.env.C0Q_WORKER_TOKEN ?? saved.worker_token ?? '');
+      if (!token) die('no worker token; pass --token or set C0Q_WORKER_TOKEN');
+      if (!URL_BASE) die('no coordinator url; pass --url or set C0Q_URL');
+      const w = await runWorker({
+        url: URL_BASE, token, slots: Number(flags.slots ?? process.env.C0Q_SLOTS ?? 1), threads: Number(flags.threads ?? process.env.C0Q_THREADS ?? 1),
+        tmpDir: flags.tmp ? String(flags.tmp) : process.env.C0Q_TMP, memoryMb: flags['memory-mb'] ? Number(flags['memory-mb']) : undefined,
+      }).catch((e) => die(e.message));
+      let asked = false;
+      for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+        process.on(sig, () => {
+          if (asked) process.exit(1);
+          asked = true;
+          w.drain().then(() => process.exit(0));
+        });
+      }
+      await w.done;
+      return;
+    }
+    case 'admin': return admin();
+    default: die(`unknown command ${cmd}\n\n${HELP}`);
+  }
+}
+
+async function admin() {
+  const [, a, b, c, d] = pos;
+  const workerRow = (w: any) => `${w.name.padEnd(22)} ${w.status === 'revoked' ? 'revoked ' : w.draining ? 'draining' : w.online ? 'online  ' : 'offline '} ${w.active}/${w.slots} slots (ceiling ${w.slots_ceiling})  ${w.hardware?.cpus ?? '?'} cpu  seen ${w.last_seen_at ? dur((Date.now() - new Date(w.last_seen_at).getTime()) / 1000) + ' ago' : 'never'}  ${w.id}`;
+  if (a === 'overview') {
+    const o = await req('GET', '/v1/admin/overview');
+    if (JSON_OUT) return out(o);
+    console.log(`jobs: ${Object.entries(o.jobs).map(([k, v]) => `${k} ${v}`).join('  ') || 'none'}`);
+    console.log(`slots: ${o.slots.active} active of ${o.slots.capacity} online`);
+    for (const q of o.queue) console.log(`ready ${q.preset}: ${q.ready} ready, ${q.delayed} delayed, oldest ${dur(q.oldest_ready_age_seconds)}, ${q.compatible_workers_online} compatible worker(s) online${q.compatible_workers_online ? '' : '  <- nothing can run these'}`);
+    console.log(`lease expirations: ${o.lease_expirations.last_hour} last hour, ${o.lease_expirations.last_24h} last 24h; stale completions: ${o.stale_completions}`);
+    console.log(`retry reasons (24h): ${Object.entries(o.retry_reasons_24h).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}`);
+    const t = o.succeeded_24h;
+    if (t.n) console.log(`succeeded (24h): ${t.n}; queue delay avg ${dur(t.queue_delay_s)} p95 ${dur(t.queue_delay_p95_s)}; download ${Math.round(t.download_ms)}ms, transcode ${Math.round(t.exec_ms)}ms, upload ${Math.round(t.upload_ms)}ms`);
+    console.log(`bytes transferred: in ${mb(o.bytes_transferred.bytes_in)}, out ${mb(o.bytes_transferred.bytes_out)}`);
+    for (const w of o.workers) console.log(`  ${workerRow(w)}`);
+    return;
+  }
+  if (a === 'tenant' && b === 'add') {
+    const r = await req('POST', '/v1/admin/tenants', { name: c, max_running: flags['max-running'] ? Number(flags['max-running']) : null, max_open: flags['max-open'] ? Number(flags['max-open']) : null });
+    return JSON_OUT ? out(r) : console.log(`tenant ${r.tenant_id} (${r.name})\napi key (shown once): ${r.api_key}`);
+  }
+  if (a === 'key' && b === 'add') {
+    const r = await req('POST', '/v1/admin/keys', flags.operator ? { role: 'operator', label: flags.label } : { tenant_id: flags.tenant, label: flags.label });
+    return JSON_OUT ? out(r) : console.log(`api key (shown once): ${r.api_key}`);
+  }
+  if (a === 'worker') {
+    if (b === 'add') {
+      const r = await req('POST', '/v1/admin/workers', { name: c, slots_ceiling: Number(flags.slots ?? 1) });
+      return JSON_OUT ? out(r) : console.log(`worker ${r.worker_id} (${r.name}), ceiling ${r.slots_ceiling} slot(s)\nworker token (shown once): ${r.worker_token}\nstart it:  c0q worker run --url ${URL_BASE} --token <token> --slots ${r.slots_ceiling}`);
+    }
+    if (b === 'list' || !b) {
+      const { workers } = await req('GET', '/v1/admin/workers');
+      return JSON_OUT ? out(workers) : workers.forEach((w: any) => console.log(workerRow(w)));
+    }
+    const patch = b === 'drain' ? { draining: true } : b === 'undrain' ? { draining: false } : b === 'revoke' ? { status: 'revoked' } : b === 'slots' ? { slots_ceiling: Number(d) } : null;
+    if (patch && c) {
+      const w = await req('PATCH', `/v1/admin/workers/${c}`, patch);
+      return JSON_OUT ? out(w) : console.log(workerRow(w));
+    }
+  }
+  die('usage: c0q admin overview | tenant add <name> | key add --tenant <id> | worker add|list|drain|undrain|revoke|slots');
+}
+
+main().catch(fail);
