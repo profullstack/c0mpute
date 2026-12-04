@@ -98,7 +98,8 @@ export function StorageCompare() {
         <li>
           <strong>Keys only you hold.</strong> Private files are sealed on your own machine with AES-256-GCM before they
           leave it. The nodes that store, copy and serve them hold ciphertext and no key, and the same file stored twice
-          looks unrelated, so nobody can tell what you keep.
+          looks unrelated, so nobody can tell what you keep. →{" "}
+          <Link href="/backups">your backups, your keys</Link>
         </li>
         <li>
           <strong>Post-quantum, where it is shipped.</strong> Private messages on c0mpute already use a hybrid of X25519
