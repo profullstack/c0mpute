@@ -14,6 +14,9 @@ type Rental = {
   minutes_paid?: number;
   /** Metered desktops (DIP 0048). */
   free_minutes_used?: number;
+  /** VM desktops (DIP 0049): the environment, and whether it is a VM where the user has sudo. */
+  desktop_env?: string;
+  vm?: boolean;
   usd_per_hour?: number | null;
   browser?: { link: string; view_link: string };
   status: string;
@@ -41,6 +44,7 @@ const PER_MINUTE = 0.005;
 const DESKTOP_FREE_MINUTES = 120;
 const DESKTOP_USD_PER_HOUR = 0.2;
 /** A desktop sold by the minute (an older one sold by the day has no minute cap). */
+const DESKTOP_NAMES: Record<string, string> = { xfce: "Xfce", kde: "KDE Plasma", gnome: "GNOME" };
 const meteredDesktop = (r: Rental) => r.kind === "desktop" && (r.minutes ?? 0) > 0;
 
 /**
@@ -55,6 +59,9 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
   const [days, setDays] = useState(1);
   const [minutes, setMinutes] = useState(30);
   const [deskMinutes, setDeskMinutes] = useState(120);
+  // "" is the standard desktop (a container); a name is a VM of your own with that environment.
+  const [deskEnv, setDeskEnv] = useState("");
+  const [deskEnvs, setDeskEnvs] = useState<string[]>([]);
   const [key, setKey] = useState("");
   const [sla, setSla] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -63,7 +70,11 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
   const load = useCallback(async () => {
     const r = await fetch("/api/v1/rentals", { cache: "no-store" });
     if (r.status === 401) return setRentals(null);
-    if (r.ok) setRentals(((await r.json()) as { data: Rental[] }).data);
+    if (r.ok) {
+      const body = (await r.json()) as { data: Rental[]; desktop?: { desktops?: string[] } };
+      setRentals(body.data);
+      setDeskEnvs(body.desktop?.desktops ?? []);
+    }
   }, []);
   useEffect(() => {
     load();
@@ -150,6 +161,17 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
           <label className="block text-sm">
             run for at most{" "}
             <input type="number" min={5} max={43200} step={5} value={deskMinutes} onChange={(e) => setDeskMinutes(Math.max(5, Math.min(43200, Math.floor(Number(e.target.value) || 5))))} className="w-24 ml-2 bg-transparent border border-[var(--color-rule)] px-2 py-1" /> minutes
+            <span className="block mt-3">
+              desktop{" "}
+              <select value={deskEnvs.includes(deskEnv) ? deskEnv : ""} onChange={(e) => setDeskEnv(e.target.value)} className="ml-2 bg-transparent border border-[var(--color-rule)] px-2 py-1">
+                <option value="">standard (Xfce, no root)</option>
+                {deskEnvs.map((d) => (
+                  <option key={d} value={d}>
+                    {DESKTOP_NAMES[d] ?? d}: your own VM, with sudo
+                  </option>
+                ))}
+              </select>
+            </span>
           </label>
         ) : (
         <label className="block text-sm">
@@ -181,6 +203,7 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
           </p>
         ) : desk ? (
           <p className="text-sm">
+            {deskEnvs.length > 0 ? "Pick GNOME, KDE or Xfce and you get a whole VM of your own, logged in as a normal user with passwordless sudo. " : ""}
             <strong className="accent">{DESKTOP_FREE_MINUTES} minutes free every day</strong>, no balance needed. After that, pay as you go: from <strong>${DESKTOP_USD_PER_HOUR}/hour</strong>, billed in 5-minute blocks at the rate of the host that takes it (the cheapest one ready). Stop it sooner and pay less; with no balance it stops when the free minutes run out.
           </p>
         ) : (
@@ -192,7 +215,7 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
           <button
             className={btn}
             disabled={busy || (sshKind(kind) && !key.trim()) || (mac && !sla)}
-            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : desk ? { kind, minutes: deskMinutes } : { kind, days, ...(sshKind(kind) ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}) })}
+            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : desk ? { kind, minutes: deskMinutes, ...(deskEnvs.includes(deskEnv) ? { desktop: deskEnv } : {}) } : { kind, days, ...(sshKind(kind) ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}) })}
           >
             {busy ? "working…" : browser ? `start a browser (up to $${cap})` : desk ? "start a desktop" : `rent a ${label(kind)} for $${total}`}
           </button>
@@ -254,6 +277,11 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
                           </>
                         ) : (
                           <>
+                            {r.vm ? (
+                              <>
+                                Your own VM ({DESKTOP_NAMES[r.desktop_env ?? ""] ?? r.desktop_env}): you are <code>{r.user}</code> with passwordless sudo, and your login password is the one below.{" "}
+                              </>
+                            ) : null}
                             VNC client instead: <code>c0mpute rent connect {r.id}</code> (password <code>{r.password}</code>).
                           </>
                         )}{" "}

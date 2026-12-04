@@ -13,7 +13,9 @@ export const dynamic = "force-dynamic";
  * no_mac_available when no Mac is free (GET /api/v1/rentals/mac says).
  *
  *   GET  /api/v1/rentals                                  your rentals, and `desktop`: free minutes left today and the hourly rate
- *   POST /api/v1/rentals {kind: "shell", days, ssh_key}   or {kind: "desktop", minutes, max_usd_per_hour}
+ *   POST /api/v1/rentals {kind: "shell", days, ssh_key}   or {kind: "desktop", minutes, max_usd_per_hour, desktop?}
+ *     desktop: "xfce" | "kde" | "gnome" (DIP 0049) is a VM of your own with that environment, where your user
+ *     has passwordless sudo; left out, it is the standard Xfce container. 409 no_host when no host has it ready.
  *     or {kind: "browser", minutes, egress?: "direct"}: a remote browser (DIP 0041),
  *     $0.005/minute in 5-minute blocks up to `minutes`; egress "scallion" is 409
  *     scallion_unavailable until Scallion can carry client traffic.
@@ -41,7 +43,7 @@ export async function POST(req: Request) {
   if (user.token_kind === "session" && !sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
   if (!rateLimit(`rent-create:${user.id}`, 20).ok) return json({ error: { message: "too many rentals this hour", code: "slow_down" } }, 429);
   try {
-    const rental = await rentalsService().create({ id: user.id, coinpay_sub: user.coinpay_sub ?? null, ip_bucket: clientIp(req) }, await req.json().catch(() => null));
+    const rental = await rentalsService().create({ id: user.id, coinpay_sub: user.coinpay_sub ?? null, ip_bucket: clientIp(req), name: user.username ?? null }, await req.json().catch(() => null));
     return json({ rental }, 201);
   } catch (e) {
     return rentalErrorResponse(e);

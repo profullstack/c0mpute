@@ -1,0 +1,12 @@
+[Unit]
+Description=c0mpute rented desktop: the renter's user, sudo and auto-login
+After=local-fs.target systemd-sysusers.service
+Before=display-manager.service gdm.service gdm3.service sddm.service lightdm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/c0-rental-setup
+
+[Install]
+WantedBy=multi-user.target graphical.target

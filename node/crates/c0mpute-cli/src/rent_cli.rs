@@ -60,8 +60,14 @@ enum Sub {
         no_wait: bool,
     },
     /// Rent a desktop: a Linux desktop in your browser. 120 minutes free every
-    /// day, then billed by the 5 minutes at the host's hourly rate.
+    /// day, then billed by the 5 minutes at the host's hourly rate. With
+    /// --desktop it is a VM of your own, where your user has passwordless sudo.
     Desktop {
+        /// The desktop environment: xfce, kde or gnome. You get your own VM with
+        /// it, logged in as a normal user with passwordless sudo. Left out: the
+        /// standard Xfce desktop in a container, with no root.
+        #[arg(long, value_parser = ["xfce", "kde", "gnome"])]
+        desktop: Option<String>,
         /// The longest it may run, in minutes (default 120). You only pay for the time used.
         #[arg(long)]
         minutes: Option<u32>,
@@ -524,8 +530,11 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "w3bs", "days": days, "ssh_key": key_text}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
-        Sub::Desktop { minutes, max_price, days, no_wait } => {
+        Sub::Desktop { desktop, minutes, max_price, days, no_wait } => {
             let mut body = json!({"kind": "desktop"});
+            if let Some(de) = desktop {
+                body["desktop"] = json!(de);
+            }
             match (minutes, days) {
                 (Some(m), _) => body["minutes"] = json!(m),
                 (None, Some(d)) => body["days"] = json!(d),
@@ -735,6 +744,13 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
         && r["kind"] != "mac"
     {
         println!("  VNC password: {p}");
+        if r["vm"].as_bool() == Some(true) {
+            println!(
+                "  your own VM ({}): you are {} with passwordless sudo; that password is also your login password",
+                r["desktop_env"].as_str().unwrap_or("desktop"),
+                r["user"].as_str().unwrap_or("c0")
+            );
+        }
     }
     if let Some(link) = r["browser"]["link"].as_str() {
         println!("  watch and drive it (phone too): {link}");

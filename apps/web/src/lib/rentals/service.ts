@@ -107,6 +107,31 @@ export const desktopBlockUsd = (usdPerHour: number) => round6((usdPerHour / 60) 
 export const metered = (r: Pick<Rental, "kind" | "minutes">) => r.kind === "desktop" && r.minutes > 0;
 /** The most this order pays per hour. */
 export const desktopCap = (r: Pick<Rental, "max_usd_per_hour">) => (validRate(r.max_usd_per_hour) ? r.max_usd_per_hour : DESKTOP_DEFAULT_USD_PER_HOUR);
+/**
+ * VM desktops (DIP 0049): the renter picks the environment and gets a whole VM
+ * of their own (QEMU/KVM on the host), logged in as a normal user with
+ * passwordless sudo. Keep in step with VM_FLAVORS in node c0mpute-core/src/rent.rs.
+ */
+export const DESKTOP_FLAVORS = ["xfce", "kde", "gnome"] as const;
+export type DesktopFlavor = (typeof DESKTOP_FLAVORS)[number];
+export const DESKTOP_FLAVOR_INFO: Record<DesktopFlavor, string> = { xfce: "Xfce: light and fast", kde: "KDE Plasma", gnome: "GNOME" };
+/** The `desktop` field of an order: a flavor, null for the container desktop, or undefined when it is not one. */
+export function desktopFlavor(raw: unknown): DesktopFlavor | null | undefined {
+  if (raw === undefined || raw === null || raw === "" || raw === "container") return null;
+  return typeof raw === "string" && (DESKTOP_FLAVORS as readonly string[]).includes(raw.toLowerCase()) ? (raw.toLowerCase() as DesktopFlavor) : undefined;
+}
+/**
+ * The renter's user name in their VM: their account's username when it has one
+ * the guest accepts (a lowercase letter, then letters, digits, _ or -, at most
+ * 32), else `c0-` and six characters of their account id.
+ */
+export function vmUser(name: string | null | undefined, userId: string): string {
+  const clean = (name ?? "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
+  if (/^[a-z]/.test(clean) && clean !== "root") return clean;
+  const tail = userId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(-6);
+  return tail ? `c0-${tail}` : USER;
+}
+
 /** A host's asking price for a desktop (an older node reports none: the default). */
 export const hostDesktopRate = (h: Pick<RentHost, "desktop_usd_per_hour">) => (validRate(h.desktop_usd_per_hour) ? h.desktop_usd_per_hour : DESKTOP_DEFAULT_USD_PER_HOUR);
 
@@ -191,7 +216,7 @@ export class RentalError extends Error {
 }
 
 /** ip_bucket: the caller's IP bucket (chat/server clientIp), the second key a desktop's free minutes count against. */
-export type Buyer = { id: string; coinpay_sub: string | null; ip_bucket?: string | null };
+export type Buyer = { id: string; coinpay_sub: string | null; ip_bucket?: string | null; /** The account's username, for the user in a VM desktop. */ name?: string | null };
 export type ChargeResult = { charged: true; balance_usd: number | null } | { charged: false; reason: string; balance_usd: number | null } | { error: string };
 export type Charger = (subject: string, body: { idem_key: string; kind: string; cost_usd: number; provider?: string; meta: Record<string, unknown> }) => Promise<ChargeResult>;
 
@@ -304,7 +329,9 @@ export function view(r: Rental) {
     expires_at: r.expires_at,
     ended_at: r.ended_at,
     address: live ? r.address : null,
-    user: user ?? USER,
+    user: user ?? r.vm_user ?? USER,
+    // A VM desktop (DIP 0049): which environment, and that the user has root there.
+    ...(r.kind === "desktop" ? { desktop_env: r.desktop ?? "xfce", vm: !!r.desktop, sudo: !!r.desktop } : {}),
     connect,
     ...(vnc && ACTIVE.includes(r.status) ? { password: r.password } : {}),
     ...(desk ? { desktop: desk } : {}),
@@ -351,6 +378,8 @@ export type HostState = {
   mac_free: number;
   /** Asking prices, USD per hour (DIP 0048); none: the default rate. */
   rates?: { desktop?: number };
+  /** VM desktops ready on this host (DIP 0049). */
+  desktops?: string[];
   rentals: { id: string; status: string; address?: string | null; expires?: number | null; error?: string | null }[];
 };
 
@@ -367,6 +396,7 @@ export function parseHostState(raw: unknown): HostState | null {
     free: Math.max(0, Math.min(1000, Number(o.free) || 0)),
     mac_free: Math.max(0, Math.min(1, Number(o.mac_free) || 0)),
     rates: validRate(rates.desktop) ? { desktop: rates.desktop } : {},
+    desktops: Array.isArray(o.desktops) ? o.desktops.filter((k): k is string => typeof k === "string" && (DESKTOP_FLAVORS as readonly string[]).includes(k)).slice(0, 8) : [],
     rentals: rentals
       .slice(0, 200)
       .filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && typeof (x as Record<string, unknown>).id === "string")
@@ -391,6 +421,9 @@ export type Desired = {
   /** Browser sessions: TronBrowser store plugins to fetch at start, and built-in ones to leave out. */
   extensions?: string[];
   extensions_off?: string[];
+  /** VM desktops: the environment to boot and the renter's user name in it. */
+  desktop?: string;
+  user?: string;
 };
 
 export function createRentalsService(d: RentalsDeps) {
@@ -613,6 +646,18 @@ export function createRentalsService(d: RentalsDeps) {
     return { leasing, hosts: seen.length, free, available: leasing && free > 0, price_usd_per_day: macPrice(), host_usd_per_day: round2(macPrice() / MAC_MARKUP) };
   }
 
+  /** The VM desktop environments some ready host of ours offers right now. */
+  async function flavorsOffered(): Promise<DesktopFlavor[]> {
+    const t = now().getTime();
+    const allowed = d.hosts();
+    const have = new Set<string>();
+    for (const h of await d.store.hosts()) {
+      if (!(allowed.includes(h.peer) || h.house === true) || !h.ready || !h.kinds.includes("desktop") || t - Date.parse(h.seen_at) >= HOST_FRESH_MS) continue;
+      for (const f of h.desktops ?? []) have.add(f);
+    }
+    return DESKTOP_FLAVORS.filter((f) => have.has(f));
+  }
+
   async function owned(user: Buyer, id: string): Promise<Rental> {
     const r = RENTAL_ID.test(id) ? await d.store.get(id) : null;
     if (!r || r.user_id !== user.id) throw new RentalError(404, "not_found", `no rental ${id} on this account`);
@@ -658,6 +703,15 @@ export function createRentalsService(d: RentalsDeps) {
       // A desktop is metered: `days` is only read from an older client, as its cap.
       if (!browser && !(desktop && b.days === undefined) && (!Number.isInteger(days) || days < 1 || days > MAX_DAYS)) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
       let maxRate = 0;
+      const flavor = desktopFlavor(b.desktop);
+      if (flavor === undefined || (flavor && !desktop)) throw new RentalError(400, "bad_request", `desktop: ${DESKTOP_FLAVORS.join(", ")} (a desktop only), or leave it out`);
+      if (flavor) {
+        // A VM desktop runs only where the host has that image and KVM: say so now, not after a 30-minute wait.
+        const t0 = now().getTime();
+        const allowed = d.hosts();
+        const offered = (await d.store.hosts()).some((h) => (allowed.includes(h.peer) || h.house === true) && h.ready && h.kinds.includes("desktop") && (h.desktops ?? []).includes(flavor) && t0 - Date.parse(h.seen_at) < HOST_FRESH_MS);
+        if (!offered) throw new RentalError(409, "no_host", `no host has the ${flavor} desktop ready right now (nothing charged); try another one, or leave desktop out for the standard Xfce`, { desktops: await flavorsOffered() });
+      }
       if (desktop) {
         const m = desktopMinutes(b.minutes !== undefined ? b.minutes : b.days !== undefined ? days * 1440 : DESKTOP_DEFAULT_MINUTES);
         if (m === null) throw new RentalError(400, "bad_request", `minutes: a whole number from ${DESKTOP_MIN_MINUTES} to ${DESKTOP_MAX_MINUTES} (the longest it may run)`);
@@ -713,6 +767,8 @@ export function createRentalsService(d: RentalsDeps) {
         price_usd_per_day: browser || desktop ? 0 : price,
         terms: mac ? `${MAC_TERMS_VERSION}:${t}` : null,
         extensions: extensions && (extensions.on.length || extensions.off.length) ? JSON.stringify(extensions) : null,
+        desktop: flavor ?? null,
+        vm_user: flavor ? vmUser(user.name, user.id) : null,
         host_peer: null,
         address: null,
         error: null,
@@ -741,6 +797,8 @@ export function createRentalsService(d: RentalsDeps) {
         usd_per_hour: rates.length ? Math.min(...rates) : DESKTOP_DEFAULT_USD_PER_HOUR,
         default_usd_per_hour: DESKTOP_DEFAULT_USD_PER_HOUR,
         block_minutes: DESKTOP_BLOCK_MINUTES,
+        // VM desktops a host has ready now: the environments a renter can pick (DIP 0049).
+        desktops: await flavorsOffered(),
       };
     },
 
@@ -831,7 +889,7 @@ export function createRentalsService(d: RentalsDeps) {
       const t = now();
       // This host's asking price for a desktop (an older node reports none: the default).
       const deskRate = state.rates?.desktop ?? DESKTOP_DEFAULT_USD_PER_HOUR;
-      await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t), desktop_usd_per_hour: state.rates?.desktop ?? null, house });
+      await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t), desktop_usd_per_hour: state.rates?.desktop ?? null, house, desktops: state.desktops ?? [] });
       const reported = new Map(state.rentals.map((x) => [x.id, x]));
       for (let r of await d.store.forHost(peer)) {
         const rep = reported.get(r.id);
@@ -918,7 +976,10 @@ export function createRentalsService(d: RentalsDeps) {
           if (p.kind === "mac" && macFree <= 0) continue;
           // A metered desktop goes to the cheapest ready host at or under the renter's price.
           const desk = metered(p);
-          if (desk && !desktopHostFor(p, { peer, rate: deskRate }, known, t.getTime())) continue;
+          // A VM desktop goes only to a host that has that environment ready, and competes on price only with such hosts.
+          if (p.desktop && !(state.desktops ?? []).includes(p.desktop)) continue;
+          const rivals = p.desktop ? known.filter((h) => (h.desktops ?? []).includes(p.desktop!)) : known;
+          if (desk && !desktopHostFor(p, { peer, rate: deskRate }, rivals, t.getTime())) continue;
           const until = p.kind === "browser" || desk ? t.getTime() + BROWSER_START_GRACE_MS : t.getTime() + p.days * DAY_MS;
           const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until), ...(desk ? { usd_per_hour: deskRate } : {}) }, ["pending"]);
           if (got?.status === "starting" && got.host_peer === peer) {
@@ -941,6 +1002,7 @@ export function createRentalsService(d: RentalsDeps) {
             ...(r.password ? { password: r.password } : {}),
             ...(ext?.on.length ? { extensions: ext.on } : {}),
             ...(ext?.off.length ? { extensions_off: ext.off } : {}),
+            ...(r.kind === "desktop" && r.desktop ? { desktop: r.desktop, user: r.vm_user ?? USER } : {}),
           });
         }
       }
