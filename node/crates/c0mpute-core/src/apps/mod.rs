@@ -70,9 +70,16 @@ pub const RPC_RECORD: &str = "apps.record";
 /// never get through).
 pub const RPC_SEAL: &str = "apps.seal";
 /// A primary that was healthy and then failed this many health probes in a
-/// row (one per tick, ~30 s by default) hands the app to a standby that can
-/// run it, instead of staying primary over a hung app forever.
-pub const HEALTH_FAILOVER_PROBES: u32 = 6;
+/// row (one per tick, each up to 3 s against a hung container: ~16-24 s by
+/// default) hands the app to a standby that can run it, instead of staying
+/// primary over a hung app forever. It was 6 (~36-48 s, measured in a live
+/// drill on 2026-12-02, #394).
+pub const HEALTH_FAILOVER_PROBES: u32 = 3;
+/// From this many failed probes in a row, while a standby is ready to take
+/// over, the primary stops passing requests to its container and answers
+/// not-serving at once: a hung container otherwise holds every request for
+/// the full upstream timeout until the handover.
+pub const FAIL_FAST_PROBES: u32 = 2;
 /// Apps per announcement, so one message stays well under gossipsub's limit.
 const APPS_PER_MESSAGE: usize = 100;
 /// `[apps] max_disk_mb` when the operator sets none: the 1 GiB of state an
@@ -190,6 +197,10 @@ struct Local {
     unhealthy: u32,
     #[serde(skip)]
     was_healthy: bool,
+    /// A standby could take this app over right now (as of the last tick):
+    /// the condition for failing fast ([`fail_fast`]) and for handing over.
+    #[serde(skip)]
+    standby_ready: bool,
     /// Stepped down for failing its health probes: not electable (announced
     /// not ready) until this passes, so a standby takes over.
     #[serde(skip)]
@@ -219,6 +230,7 @@ impl Local {
             disk_checked: None,
             unhealthy: 0,
             was_healthy: false,
+            standby_ready: false,
             cooloff_until: None,
             error: None,
         }
@@ -563,6 +575,58 @@ fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<Holde
 /// on every holder, and moving it around would only add restores.
 fn failover_due(was_healthy: bool, unhealthy: u32) -> bool {
     was_healthy && unhealthy >= HEALTH_FAILOVER_PROBES
+}
+
+/// Should the primary refuse requests (not-serving) instead of passing them
+/// to its container? Only on the way to a handover: it was healthy, has now
+/// failed [`FAIL_FAST_PROBES`] in a row, and a standby is ready. A lone copy
+/// keeps trying its container, since nothing else could answer.
+fn fail_fast(was_healthy: bool, unhealthy: u32, standby_ready: bool) -> bool {
+    was_healthy && standby_ready && unhealthy >= FAIL_FAST_PROBES
+}
+
+/// A not-serving answer: the gateway tries the app's next holder, and the
+/// visitor only ever sees it when none serves.
+fn not_serving(msg: &str) -> proxy::HttpResp {
+    proxy::HttpResp {
+        status: 503,
+        headers: vec![
+            ("retry-after".into(), "10".into()),
+            (proxy::NOT_SERVING.into(), "1".into()),
+        ],
+        body: msg.as_bytes().to_vec(),
+    }
+}
+
+/// Where a gateway sends a request for a stateful app, and the epoch fence it
+/// sends along: the primary its view names first, then the app's other
+/// holders, except any still claiming primary at a lower epoch. Only a node
+/// running the app as primary at `min_epoch` or later serves a request (any
+/// other answers not-serving without touching the app), so trying the rest
+/// is safe, and it reaches a standby promoted since this view was gossiped.
+fn stateful_order(app_id: &str, primary: Option<&str>, view: &HashMap<String, NodeView>) -> (Vec<String>, u64) {
+    let held: Vec<(&String, &HeldApp)> = view
+        .iter()
+        .filter_map(|(p, n)| n.apps.get(app_id).map(|a| (p, a)))
+        .collect();
+    let min_epoch = held
+        .iter()
+        .filter(|(_, a)| a.role == AppRole::Primary)
+        .map(|(_, a)| a.epoch)
+        .max()
+        .unwrap_or(0);
+    let mut rest: Vec<&String> = held
+        .iter()
+        .filter(|(p, a)| Some(p.as_str()) != primary && !(a.role == AppRole::Primary && a.epoch < min_epoch))
+        .map(|(p, _)| *p)
+        .collect();
+    rest.sort();
+    let order = primary
+        .map(str::to_string)
+        .into_iter()
+        .chain(rest.into_iter().cloned())
+        .collect();
+    (order, min_epoch)
 }
 
 /// Is there a live holder other than `me` that could run version `seq` now:
@@ -1546,14 +1610,13 @@ impl Apps {
     /// row after passing one, and a standby could run the current version
     /// now (image loaded, secrets in hand, not cooling off itself).
     async fn health_failover_due(&self, id: &str, rec: &AppRecord, view: &HashMap<String, NodeView>) -> bool {
-        let due = self
-            .0
-            .local
-            .read()
-            .await
-            .get(id)
-            .is_some_and(|l| failover_due(l.was_healthy, l.unhealthy));
-        due && standby_can_take_over(id, rec.seq, rec.needs_secrets(), &self.0.me, view)
+        let standby = standby_can_take_over(id, rec.seq, rec.needs_secrets(), &self.0.me, view);
+        let mut local = self.0.local.write().await;
+        let Some(l) = local.get_mut(id) else {
+            return false;
+        };
+        l.standby_ready = standby;
+        standby && failover_due(l.was_healthy, l.unhealthy)
     }
 
     /// Give the primary role up over a failing health probe: the container
@@ -2455,30 +2518,16 @@ impl Apps {
                 return self.forward_sticky(req, &rec.app_id, &serving).await;
             }
         }
-        let Some(peer) = placement::primary(&rec.app_id, rec.needs_secrets(), &view)
-            .peer()
-            .map(str::to_string)
-        else {
+        let primary = placement::primary(&rec.app_id, rec.needs_secrets(), &view);
+        let (order, min_epoch) = stateful_order(&rec.app_id, primary.peer(), &view);
+        if order.is_empty() {
             return proxy::unavailable("this app has no running copy right now");
-        };
-        if peer == self.0.me {
-            return proxy::into_response(self.serve_local(&req).await);
         }
-        let Ok(pid) = peer.parse::<c0mpute_net::PeerId>() else {
-            return proxy::unavailable("bad primary peer id");
-        };
-        let Ok(body) = serde_json::to_vec(&req) else {
-            return (StatusCode::BAD_REQUEST, "bad request").into_response();
-        };
-        match self.0.net.rpc(pid, RPC_HTTP, body).await {
-            Ok(b) => match serde_json::from_slice::<proxy::HttpResp>(&b) {
-                Ok(r) => proxy::into_response(r),
-                Err(_) => proxy::unavailable("the primary sent a malformed answer"),
-            },
-            Err(e) => {
-                debug!(app = %rec.app_id, err = %e, "apps: forward failed");
-                proxy::unavailable("the app's primary did not answer; failover may be in progress")
-            }
+        let mut req = req;
+        req.min_epoch = min_epoch;
+        match self.forward_round_robin(&req, &order).await {
+            (resp, Some(_)) => resp,
+            (_, None) => proxy::unavailable("the app's primary did not answer; failover may be in progress"),
         }
     }
 
@@ -2554,23 +2603,20 @@ impl Apps {
     }
 
     async fn serve_local(&self, req: &proxy::HttpReq) -> proxy::HttpResp {
-        let port = {
+        let (port, failing) = {
             let local = self.0.local.read().await;
-            local
+            match local
                 .get(&req.app_id)
-                .filter(|l| l.role == AppRole::Primary && l.running_seq.is_some())
-                .and_then(|l| l.host_port)
+                .filter(|l| l.role == AppRole::Primary && l.running_seq.is_some() && l.epoch >= req.min_epoch)
+            {
+                Some(l) => (l.host_port, fail_fast(l.was_healthy, l.unhealthy, l.standby_ready)),
+                None => (None, false),
+            }
         };
         match port {
+            _ if failing => not_serving("this app's primary is failing its health checks; a standby is taking over"),
             Some(p) => proxy::forward_local(p, req).await,
-            None => proxy::HttpResp {
-                status: 503,
-                headers: vec![
-                    ("retry-after".into(), "10".into()),
-                    (proxy::NOT_SERVING.into(), "1".into()),
-                ],
-                body: b"not the primary for this app".to_vec(),
-            },
+            None => not_serving("not the primary for this app"),
         }
     }
 
@@ -2966,6 +3012,48 @@ mod tests {
         // Itself never counts.
         let v = view(&[("me", held(5, true, true))]);
         assert!(!standby_can_take_over("a", 5, true, "me", &v));
+    }
+
+    #[test]
+    fn a_failing_primary_fails_fast_only_on_the_way_to_a_handover() {
+        assert!(FAIL_FAST_PROBES < HEALTH_FAILOVER_PROBES, "refuse requests before the handover, not after");
+        assert!(fail_fast(true, FAIL_FAST_PROBES, true));
+        assert!(!fail_fast(true, FAIL_FAST_PROBES - 1, true), "one slow probe is not enough");
+        assert!(!fail_fast(true, 100, false), "a lone copy keeps trying its container");
+        assert!(!fail_fast(false, 100, true), "never healthy: no handover follows, so keep serving");
+    }
+
+    #[test]
+    fn a_gateway_tries_the_primary_first_then_holders_not_fenced_out() {
+        let primary = |epoch| HeldApp {
+            role: AppRole::Primary,
+            epoch,
+            ..held(5, true, true)
+        };
+        let standby = |epoch| HeldApp {
+            epoch,
+            ..held(5, true, true)
+        };
+        // The drill on 2026-12-02: the view still names the old primary (b) while
+        // the standbys (c, d) lag on older epochs. Both are tried after it, and the
+        // fence is the primary's epoch, so whichever got promoted (epoch 8) serves.
+        let v = view(&[("b", primary(7)), ("d", standby(6)), ("c", standby(5))]);
+        assert_eq!(
+            stateful_order("a", Some("b"), &v),
+            (vec!["b".to_string(), "c".to_string(), "d".to_string()], 7)
+        );
+        // A partition: an old primary (b, epoch 7) still claims the app while the
+        // new one (c, epoch 8) restores. b is left out and the fence is 8, so a
+        // write never lands on state that is about to be discarded.
+        let v = view(&[("b", primary(7)), ("c", primary(8)), ("d", standby(6))]);
+        assert_eq!(
+            stateful_order("a", Some("c"), &v),
+            (vec!["c".to_string(), "d".to_string()], 8)
+        );
+        // No primary claim at all (an election): every holder, no fence.
+        let v = view(&[("c", standby(5)), ("b", standby(6))]);
+        assert_eq!(stateful_order("a", Some("b"), &v), (vec!["b".to_string(), "c".to_string()], 0));
+        assert_eq!(stateful_order("a", None, &view(&[])), (vec![], 0));
     }
 
     #[test]
