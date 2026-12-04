@@ -4,7 +4,7 @@ import { CodeBlock } from "@/components/CodeBlock";
 export const metadata = {
   title: "become an operator — c0mpute",
   description:
-    "Set a Linux machine up as a c0mpute node operator in one command: storage, site hosting and desktop rentals, linked to your account. One sudo password, about five minutes.",
+    "Set a Linux machine or a Mac up as a c0mpute node operator in one command: storage, site hosting and, on Linux, desktop rentals, linked to your account. About five minutes.",
   alternates: { canonical: "https://c0mpute.com/operator" },
 };
 
@@ -13,7 +13,7 @@ export default function OperatorPage() {
     <div className="max-w-3xl mx-auto px-6 py-16 space-y-10">
       <header className="space-y-2">
         <h1 className="text-2xl font-bold accent">become an operator</h1>
-        <p className="comment">// one command, one sudo password, about five minutes</p>
+        <p className="comment">// one command on Linux or a Mac, about five minutes</p>
       </header>
 
       <section className="space-y-3 text-sm leading-7">
@@ -29,13 +29,34 @@ export default function OperatorPage() {
         <p>As the user the node should run as, not as root:</p>
         <CodeBlock>{`$ curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...`}</CodeBlock>
         <p>
-          It asks for your sudo password once, at the start, then runs to the end without another question and
-          finishes with a checklist: linked, guard trusted, worker hosting. It is safe to run again.
+          On Linux it asks for your sudo password once, at the start, then runs to the end without another question
+          and finishes with a checklist: linked, guard trusted, worker hosting. It is safe to run again.
         </p>
       </section>
 
+      <section className="space-y-3 text-sm leading-7" id="mac">
+        <h2 className="font-bold text-base">On a Mac</h2>
+        <p>The same command, run in Terminal on the Mac while you are logged in at its screen.</p>
+        <ul className="list-disc pl-5 space-y-1">
+          <li>It asks for no password: nothing on a Mac needs root.</li>
+          <li>
+            The Mac stores data and hosts sites. The worker starts when you log in and keeps the Mac awake while it
+            is on power; turn on automatic login if it should come back by itself after a restart.
+          </li>
+          <li>
+            A Mac cannot rent out Linux desktops. <code>--kinds mac</code> makes it a dedicated{" "}
+            <Link href="/rent/mac">rent-a-mac</Link> host instead (Apple silicon only; the Mac then runs nothing
+            else).
+          </li>
+          <li>
+            It needs Apple&apos;s command line tools. If they are missing it stops and says to run{" "}
+            <code>xcode-select --install</code> first.
+          </li>
+        </ul>
+      </section>
+
       <section className="space-y-3 text-sm leading-7">
-        <h2 className="font-bold text-base">What it sets up</h2>
+        <h2 className="font-bold text-base">What it sets up on Linux</h2>
         <ul className="list-disc pl-5 space-y-1">
           <li>Docker if it is missing, and c0mpute itself, linked to your account.</li>
           <li>Storage and site hosting, sized to the free disk (change it with <code>--hosting-gib</code>).</li>
