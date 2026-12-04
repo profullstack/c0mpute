@@ -140,8 +140,18 @@ into hexagons; `pgr_dijkstra(...)` routes over an edge table.
 The app meter's rates, per database: $0.01 per CPU-hour used, $0.002 per
 RAM GiB-hour, $0.004 per disk GiB-month, $0.01 per GiB sent out (inbound
 free). A 512 MiB database at full CPU all month is about $4.40; an idle one
-costs its RAM and disk. The meter runs today; charging your balance from it
-is DIP 0047 phase 3.
+costs its RAM and disk.
+
+Databases made from an account (c0mpute.com `/api/v1/databases`, dbml.db)
+are charged from your c0mpute balance every hour, for hours from
+2026-12-04 17:00 UTC on (DIP 0047 phase 3). The node that ran the hour earns
+95%, the market fee is 5%. What a node reports is cut to what the database
+was sized for and to the rates above before it is charged, and only a node
+the gateway lists as a holder of your database is paid. An hour your balance
+cannot cover is tried again for 7 days; while any is unpaid you cannot create
+another database. `GET /api/v1/databases/<name>` shows `billing`: charged,
+unpaid, hours. A database you deploy with your own key (`c0mpute db create`)
+is still metered only.
 
 ## Limits today (DIP 0047 phase 1)
 
