@@ -30,6 +30,11 @@ Decision of the board meeting of 2026-11-25
 | 3 | Per-account caps: tool steps (120 an hour, 600 a day) and spend ($5 a UTC day) | see chat-plugins.md | "runbook 3" |
 | 4 | Canned key-connection FAQ, in the docs and at c0mpute.com/mcp#key-faq, linked from the key errors | | "runbook 4" keeps it word for word with the errors |
 
+The promotion brake has its own exercise, `mcp-promo-brake-exercise` on dev2:
+15 cases of made-up readings in a scratch directory (quiet, the 70% warning,
+80% once and twice, a streak reset, the SSRF limits, support hours, four blind
+checks, the day-14 review, and that a trip holds until a person clears it).
+
 `bun test src/lib/chat/plugin-runbook.test.ts` runs all four end to end against
 a real MCP server on a local port, the real guard and a real SQLite store. It
 runs in CI on every pull request, so a change that breaks a brake cannot
@@ -67,15 +72,17 @@ these trips the brake:
 |---|---|---|
 | GPU utilization | at or over 80% on 2 checks in a row (15 minutes apart). 70% is the warning line: logged, no trip. | `gpu.utilization` from `/api/v1/chat/plugin-brakes` (inference jobs in flight over GPU nodes x 2 slots) |
 | SSRF blocks | more than 5 `ssrf_block` events in 24 hours, or more than double the 7-day daily average once that average is over 2 | `counts.ssrf_block.events` |
-| Added founder support hours | anything over 0: a number in `~/campaigns/mcp-plugins/support-hours`, or any plugin-related mail in the support inboxes in the last 24 hours | the file; the inbox check |
+| Added founder support hours | anything over 0 in `~/campaigns/mcp-plugins/support-hours` | the file. Nothing measures a founder's hours by itself: whoever spends time on a plugin support question (Anthony, or riotcoder answering one from the bot inbox) writes the hours there, and the next check trips. |
 | The reading itself | the endpoint fails 4 checks in a row (an hour blind) | |
 
 ## What a trip does
 
 1. Writes `~/campaigns/mcp-plugins/PAUSE` with the reason and the readings.
-2. Promotion stops: the social runner skips the `mcp-plugins` campaign while
-   `PAUSE` exists, and the crawlproof ad for c0mpute.com/mcp is paused.
-3. Notifies Anthony once (push), with the reason.
+2. Promotion stops: the `mcp-plugins` campaign is taken out of the social
+   runner (`~/campaigns/social-engage/config.json`), and the crawlproof ad for
+   c0mpute.com/mcp (`crawlproof-ad-1903`) is paused. That ad is in no phase,
+   so every check pauses it again if it is found active.
+3. Notifies Anthony once through `alert` (text or call), with the reason.
 4. Stays tripped until a person reviews and removes `PAUSE`. It does not
    clear itself.
 
@@ -98,3 +105,14 @@ and the next review date at the bottom of this file.
 ## Reviews
 
 - 2026-12-04: thresholds and review date written. Phase 0.
+  - Exercised: `plugin-runbook.test.ts` (all four automations, in CI on #722)
+    and `mcp-promo-brake-exercise` (15 of 15 cases).
+  - Live after the deploy: the endpoint answered, 3 GPU nodes, 0 jobs in
+    flight, utilization 0%. Adding `https://169.254.169.254/mcp` from the CLI
+    was refused with 400 and counted as one `ssrf_block`.
+  - Brought back inside phase 0: the crawlproof ad for /mcp (active since
+    2026-11-25, 101 impressions, 10 clicks, nothing spent) was paused, and a
+    Mastodon launch post queued for that evening was cancelled.
+  - Directories: `com.profullstack/c0mpute` on the official MCP Registry
+    updated to 1.1.0, its description now naming your own MCP servers.
+  - The brake cron runs every 15 minutes on dev2; first check clean.
