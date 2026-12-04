@@ -32,6 +32,13 @@ pub struct HttpReq {
     pub headers: Vec<(String, String)>,
     #[serde(with = "serde_bytes_b64")]
     pub body: Vec<u8>,
+    /// Epoch fence for a stateful app: the highest primary epoch the gateway
+    /// knows. A holder at a lower epoch answers not-serving instead of
+    /// running the request, so a gateway that tries more than one holder
+    /// never writes to a primary that has been superseded. 0 (the default,
+    /// and what an older gateway sends) fences nothing.
+    #[serde(default)]
+    pub min_epoch: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -203,6 +210,7 @@ pub fn wrap(
         },
         headers: h,
         body,
+        min_epoch: 0,
     })
 }
 
@@ -330,6 +338,7 @@ mod tests {
                 ("x-forwarded-prefix".into(), "/a/abc".into()),
             ],
             body: vec![],
+            min_epoch: 0,
         };
         assert_eq!(cookie(&req, AFFINITY_COOKIE).as_deref(), Some("12D3peer"));
         assert_eq!(cookie(&req, "sid").as_deref(), Some("1"));
