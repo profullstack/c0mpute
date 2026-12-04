@@ -36,6 +36,7 @@ mod chat_push;
 mod money;
 mod crack;
 mod crowdgpt;
+mod mcp_cli;
 mod mine;
 mod dm_cli;
 use dm_cli::run_chat;
@@ -674,6 +675,16 @@ enum Cmd {
     /// `models`, `whoami`, `logout`, `mcp`. Run `c0mpute chat --help`.
     #[command(disable_help_flag = true)]
     Chat {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Remote MCP servers for your c0mpute chats, shaped like `claude mcp`:
+    /// `c0mpute mcp add --transport http dbml https://dbml.db.pit.world/mcp`,
+    /// `list`, `get <name>`, `remove <name>`, `on|off <name>`, `serve`.
+    /// The same list as `c0mpute chat plugins`. Run `c0mpute mcp --help`.
+    #[command(disable_help_flag = true)]
+    Mcp {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -2537,6 +2548,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             run_chat(dm.cmd).await
         }
         Cmd::Chat { args } => ai_chat::run(&args).await,
+        Cmd::Mcp { args } => mcp_cli::run(&args).await,
         Cmd::Promo(args) => promo::run(args).await,
         Cmd::Gallery { cmd } => gallery_cli::run(cmd).await,
         Cmd::Experts { cmd } => experts_cli::run(cmd).await,
