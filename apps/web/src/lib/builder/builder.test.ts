@@ -11,6 +11,7 @@ import {
   isCutOff,
   joinContinuation,
   OutOfBalance,
+  relativeRoots,
   wholeLines,
   runMoney,
   siteFiles,
@@ -183,6 +184,38 @@ describe("helpers", () => {
     expect(joinContinuation("a\nb\n", "c\nd")).toBe("a\nb\nc\nd\n");
     // Blank lines alone are not a repeat worth dropping.
     expect(joinContinuation("a\n\n", "\nb\n")).toBe("a\nb\n");
+  });
+
+  test("root references become relative, because hosting serves a site under /s/<id>/", () => {
+    const r = relativeRoots([
+      { path: "public/index.html", text: '<link rel="stylesheet" href="/app.css"><a href="/">home</a><a href="/#menu">menu</a><a href="//cdn.example/x.js">x</a><a href="https://example.com/">e</a><script type="module">import { a } from "/js/menu.js";\nnavigator.serviceWorker.register("/sw.js");</script>' },
+      { path: "public/js/menu.js", text: 'import { b } from "/js/data.js";\nimport "/js/side.js";\nconst m = await import("/js/data.js");\nnavigator.serviceWorker.register("/sw.js");\nfetch("/data/menu.json");\n"a/b".split("/");\nfetch("/api/nope");' },
+      { path: "public/js/data.js", text: "export const b = 1;" },
+      { path: "public/js/side.js", text: "" },
+      { path: "public/data/menu.json", text: "[]" },
+      { path: "public/sw.js", text: 'const FILES = ["/", "/index.html", "/app.css"];' },
+      { path: "public/app.css", text: 'body{background:url("/img/bg.svg")} a{background:url(data:image/png;base64,AA)}' },
+      { path: "public/manifest.webmanifest", text: '{"name":"x","start_url":"/","scope":"/","icons":[{"src":"/icons/icon.svg"}]}' },
+      { path: "test/menu.test.js", text: 'import { b } from "../public/js/data.js"; const p = "/app.css";' },
+    ]);
+    const get = (p: string) => r.files.find((f) => f.path === p)!.text;
+    expect(get("public/index.html")).toBe('<link rel="stylesheet" href="app.css"><a href="./">home</a><a href="./#menu">menu</a><a href="//cdn.example/x.js">x</a><a href="https://example.com/">e</a><script type="module">import { a } from "./js/menu.js";\nnavigator.serviceWorker.register("sw.js");</script>');
+    // Imports are relative to the module; register and fetch are relative to the page. A path that is no file of ours is left alone.
+    expect(get("public/js/menu.js")).toBe('import { b } from "./data.js";\nimport "./side.js";\nconst m = await import("./data.js");\nnavigator.serviceWorker.register("sw.js");\nfetch("data/menu.json");\n"a/b".split("/");\nfetch("/api/nope");');
+    expect(get("public/sw.js")).toBe('const FILES = ["/", "index.html", "app.css"];');
+    expect(get("public/app.css")).toBe('body{background:url("img/bg.svg")} a{background:url(data:image/png;base64,AA)}');
+    expect(JSON.parse(get("public/manifest.webmanifest"))).toEqual({ name: "x", start_url: "./", scope: "./", icons: [{ src: "icons/icon.svg" }] });
+    expect(get("test/menu.test.js")).toContain('"/app.css"');
+    expect(r.changed).toBeGreaterThan(10);
+    // Already relative: nothing to do, the same objects back.
+    expect(relativeRoots(r.files).changed).toBe(0);
+  });
+
+  test("staticProblems finds a service worker that is registered but was never written", () => {
+    const page = { path: "public/index.html", text: "<!doctype html>" };
+    const reg = { path: "public/js/pwa.js", text: 'navigator.serviceWorker.register("sw.js");' };
+    expect(staticProblems([page, reg])).toEqual(["public/js/pwa.js registers the service worker sw.js but public/sw.js does not exist"]);
+    expect(staticProblems([page, reg, { path: "public/sw.js", text: "" }])).toEqual([]);
   });
 
   test("cleanFilePath keeps the app inside public/, test/ and README.md", () => {
