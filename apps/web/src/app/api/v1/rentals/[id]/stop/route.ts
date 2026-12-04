@@ -1,4 +1,4 @@
-import { currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
+import { clientIp, currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
 import { rentalErrorResponse, rentalsService } from "@/lib/rentals/server";
 
 export const dynamic = "force-dynamic";
@@ -12,7 +12,7 @@ export async function POST(req: Request, { params }: Ctx) {
   if (user.token_kind === "session" && !sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
   try {
     const { id } = await params;
-    return json({ rental: await rentalsService().stop({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }, id) });
+    return json({ rental: await rentalsService().stop({ id: user.id, coinpay_sub: user.coinpay_sub ?? null, ip_bucket: clientIp(req) }, id) });
   } catch (e) {
     return rentalErrorResponse(e);
   }

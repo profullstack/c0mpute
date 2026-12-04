@@ -11,13 +11,17 @@
 // that never starts costs nothing; a balance that covers only some chunks
 // gets those days. Extensions are charged at once. No refunds for days left
 // when the renter stops early (said on every surface).
+//
+// A desktop is different (DIP 0048): 120 free minutes a day, then metered in
+// 5-minute blocks at the host's hourly rate, and it goes to the cheapest ready
+// host at or under the renter's price. See the DESKTOP_* constants below.
 
 import { randomBytes } from "node:crypto";
 import { DEFAULT_HOUSE_FEE_RATE, splitHouseFee } from "../billing/house-fee";
 import { browseLink, controlToken, viewToken } from "./browser";
 import { accessToken, desktopLink } from "./desktop";
 import { enabledSlugs, type ExtensionPrefs, parsePrefs, readPrefs } from "./extensions";
-import { ACTIVE, type Rental, type RentalKind, type RentalsStore } from "./store";
+import { ACTIVE, type RentHost, type Rental, type RentalKind, type RentalsStore } from "./store";
 
 export const PRICE_USD_PER_DAY = 5;
 /** A W3BS OS box (an SSH box on the w3bs.org/os:shell image): $1/day. */
@@ -75,6 +79,64 @@ const BROWSER_LEAD_MS = 2 * MINUTE_MS;
 const BROWSER_START_GRACE_MS = 15 * MINUTE_MS;
 export const blockUsd = () => round6(BROWSER_BLOCK_MINUTES * BROWSER_PRICE_USD_PER_MINUTE);
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
+
+// Rent-a-desktop (DIP 0048): free for DESKTOP_FREE_MINUTES_PER_DAY minutes a
+// UTC day (counted per account and per IP bucket), then pay as you go at the
+// host's hourly rate, in the same 5-minute blocks as a browser session, each
+// paid block one idempotent charge (desk:<id>:b<n>). The renter sets a cap in
+// minutes and the most they will pay per hour; the cheapest ready host at or
+// under that price takes the order and its rate is the price.
+export const DESKTOP_FREE_MINUTES_PER_DAY = 120;
+/** A host that reports no rate, and a renter who names no price: the old $5/day, rounded. */
+export const DESKTOP_DEFAULT_USD_PER_HOUR = 0.2;
+export const DESKTOP_BLOCK_MINUTES = BROWSER_BLOCK_MINUTES;
+export const DESKTOP_MIN_MINUTES = 5;
+export const DESKTOP_MAX_MINUTES = MAX_DAYS * 1440;
+export const DESKTOP_DEFAULT_MINUTES = 120;
+/**
+ * How fresh another host's poll must be to outbid the polling host, and how
+ * long an order waits for the cheapest host before any host under the
+ * renter's price may take it.
+ */
+export const DESKTOP_MATCH_MS = 90_000;
+/** A usable hourly rate: a finite number above 0 and at most $100. */
+export const validRate = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0 && n <= 100;
+/** One block at an hourly rate. */
+export const desktopBlockUsd = (usdPerHour: number) => round6((usdPerHour / 60) * DESKTOP_BLOCK_MINUTES);
+/** A desktop sold by the minute. A desktop row with no minute cap is an older one sold by the day: it keeps the day rules. */
+export const metered = (r: Pick<Rental, "kind" | "minutes">) => r.kind === "desktop" && r.minutes > 0;
+/** The most this order pays per hour. */
+export const desktopCap = (r: Pick<Rental, "max_usd_per_hour">) => (validRate(r.max_usd_per_hour) ? r.max_usd_per_hour : DESKTOP_DEFAULT_USD_PER_HOUR);
+/** A host's asking price for a desktop (an older node reports none: the default). */
+export const hostDesktopRate = (h: Pick<RentHost, "desktop_usd_per_hour">) => (validRate(h.desktop_usd_per_hour) ? h.desktop_usd_per_hour : DESKTOP_DEFAULT_USD_PER_HOUR);
+
+/** A desktop's minute cap: a whole number in range, rounded up to a whole block. */
+export function desktopMinutes(raw: unknown): number | null {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < DESKTOP_MIN_MINUTES || n > DESKTOP_MAX_MINUTES) return null;
+  return Math.ceil(n / DESKTOP_BLOCK_MINUTES) * DESKTOP_BLOCK_MINUTES;
+}
+
+/**
+ * May the polling host take this pending desktop order? Its rate must be at
+ * or under the renter's price, and no other eligible host may be strictly
+ * cheaper (equal rates: first to poll wins). `hosts` are the last polls of the
+ * allowed hosts; another host is eligible when it is ready, offers desktops,
+ * reported room, polled within DESKTOP_MATCH_MS and is at or under the price.
+ * An order that has waited longer than DESKTOP_MATCH_MS goes to any host at
+ * or under the price, so a cheap host that never comes back cannot starve it.
+ */
+export function desktopHostFor(order: Pick<Rental, "created_at" | "max_usd_per_hour">, polling: { peer: string; rate: number }, hosts: RentHost[], now: number): boolean {
+  const cap = desktopCap(order);
+  if (!(polling.rate <= cap)) return false;
+  if (now - Date.parse(order.created_at) > DESKTOP_MATCH_MS) return true;
+  return !hosts.some((h) => {
+    if (h.peer === polling.peer || !h.ready || !h.kinds.includes("desktop") || h.free <= 0) return false;
+    if (now - Date.parse(h.seen_at) > DESKTOP_MATCH_MS) return false;
+    const rate = hostDesktopRate(h);
+    return rate <= cap && rate < polling.rate;
+  });
+}
 /**
  * Scallion egress for browser sessions. Off: the Scallion network does not
  * carry client traffic today (no reviewed multi-hop client, carrying is an
@@ -128,7 +190,8 @@ export class RentalError extends Error {
   }
 }
 
-export type Buyer = { id: string; coinpay_sub: string | null };
+/** ip_bucket: the caller's IP bucket (chat/server clientIp), the second key a desktop's free minutes count against. */
+export type Buyer = { id: string; coinpay_sub: string | null; ip_bucket?: string | null };
 export type ChargeResult = { charged: true; balance_usd: number | null } | { charged: false; reason: string; balance_usd: number | null } | { error: string };
 export type Charger = (subject: string, body: { idem_key: string; kind: string; cost_usd: number; provider?: string; meta: Record<string, unknown> }) => Promise<ChargeResult>;
 
@@ -155,6 +218,8 @@ export type RentalsDeps = {
   peerOwner?: (peer: string) => Promise<string | null>;
   /** True once Apple has been given the advance notice its license asks of a lessor. */
   macLeasing?: () => boolean;
+  /** Free desktop minutes per account (and per IP bucket) per UTC day; 0: no free tier. Default DESKTOP_FREE_MINUTES_PER_DAY. */
+  desktopFreeMinutes?: () => number;
   topUpUrl: string;
   now?: () => Date;
 };
@@ -226,7 +291,7 @@ export function view(r: Rental) {
     status: r.status,
     days: r.days,
     days_paid: r.days_paid,
-    price_usd_per_day: priceOf(r),
+    price_usd_per_day: metered(r) ? round2(24 * (r.usd_per_hour > 0 ? r.usd_per_hour : desktopCap(r))) : priceOf(r),
     charged_usd: r.charged_usd,
     created_at: r.created_at,
     started_at: r.started_at,
@@ -248,6 +313,22 @@ export function view(r: Rental) {
           ...(brow ? { browser: brow } : {}),
         }
       : {}),
+    ...(metered(r)
+      ? {
+          // The agreed rate (null until a host takes it), the renter's price cap, the minute
+          // cap, the minutes granted so far (free and paid) and how many of those were free.
+          usd_per_hour: r.usd_per_hour > 0 ? r.usd_per_hour : null,
+          max_usd_per_hour: desktopCap(r),
+          block_minutes: DESKTOP_BLOCK_MINUTES,
+          minutes: r.minutes,
+          minutes_paid: r.minutes_paid,
+          minutes_cap: r.minutes,
+          minutes_used: r.minutes_paid,
+          free_minutes_used: r.free_minutes,
+          /** Free minutes the caller has left today (set by the service, not stored on the rental). */
+          free_minutes_today_left: undefined as number | undefined,
+        }
+      : {}),
     error: r.error,
   };
 }
@@ -262,6 +343,8 @@ export type HostState = {
   free: number;
   /** A Mac host: 1 when it can take a lessee now (DIP 0044). */
   mac_free: number;
+  /** Asking prices, USD per hour (DIP 0048); none: the default rate. */
+  rates?: { desktop?: number };
   rentals: { id: string; status: string; address?: string | null; expires?: number | null; error?: string | null }[];
 };
 
@@ -269,6 +352,7 @@ export function parseHostState(raw: unknown): HostState | null {
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
   const rentals = Array.isArray(o.rentals) ? o.rentals : [];
+  const rates = o.rates && typeof o.rates === "object" ? (o.rates as Record<string, unknown>) : {};
   return {
     ready: o.ready === true,
     reason: typeof o.reason === "string" ? o.reason.slice(0, 300) : null,
@@ -276,6 +360,7 @@ export function parseHostState(raw: unknown): HostState | null {
     kinds: Array.isArray(o.kinds) ? o.kinds.filter((k): k is string => typeof k === "string").slice(0, 8) : [],
     free: Math.max(0, Math.min(1000, Number(o.free) || 0)),
     mac_free: Math.max(0, Math.min(1, Number(o.mac_free) || 0)),
+    rates: validRate(rates.desktop) ? { desktop: rates.desktop } : {},
     rentals: rentals
       .slice(0, 200)
       .filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && typeof (x as Record<string, unknown>).id === "string")
@@ -341,7 +426,116 @@ export function createRentalsService(d: RentalsDeps) {
     return { paid, usd, reason, balance };
   }
 
-  const admin = async (sub: string) => (d.isAdmin ? await d.isAdmin(sub).catch(() => false) : false);
+  const admin = async (sub: string) => (sub && d.isAdmin ? await d.isAdmin(sub).catch(() => false) : false);
+
+  // Free desktop minutes (DIP 0048), per UTC day, counted against the account
+  // and, when known, the IP bucket the order came from.
+  const allowance = () => {
+    const n = d.desktopFreeMinutes?.() ?? DESKTOP_FREE_MINUTES_PER_DAY;
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const utcDay = (t: Date) => iso(t).slice(0, 10);
+  const ipOf = (user: Buyer) => (typeof user.ip_bucket === "string" && user.ip_bucket && user.ip_bucket !== "unknown" ? user.ip_bucket.slice(0, 64) : null);
+  const freeKeys = (userId: string, ip: string | null) => [`u:${userId}`, ...(ip ? [`ip:${ip}`] : [])];
+  /** Free minutes left today (a peek: nothing is taken). */
+  async function freeLeft(userId: string, ip: string | null, t = now()): Promise<number> {
+    const a = allowance();
+    if (a <= 0) return 0;
+    let used = 0;
+    for (const k of freeKeys(userId, ip)) used = Math.max(used, await d.store.freeUsed(k, utcDay(t)));
+    return Math.max(0, a - used);
+  }
+  /** Take one free block: it is free only when every key stays within the allowance; else nothing is taken. */
+  async function takeFreeBlock(r: Rental, t: Date): Promise<boolean> {
+    const a = allowance();
+    if (a <= 0) return false;
+    const day = utcDay(t);
+    const taken: string[] = [];
+    let ok = true;
+    for (const k of freeKeys(r.user_id, r.ip_bucket)) {
+      taken.push(k);
+      if ((await d.store.takeFree(k, day, DESKTOP_BLOCK_MINUTES)) > a) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) for (const k of taken) await d.store.untakeFree(k, day, DESKTOP_BLOCK_MINUTES);
+    return ok;
+  }
+  const noFunds = () => `free minutes used up and no balance: add funds at ${d.topUpUrl} to keep a desktop running`;
+
+  /**
+   * Grant a desktop its next 5-minute block: free while today's allowance
+   * lasts, else one idempotent charge at the agreed rate. `funds: true` when
+   * it failed for want of an account or balance (not a billing outage).
+   */
+  async function grantDesktopBlock(r: Rental, t: Date): Promise<{ ok: true; free: boolean; usd: number } | { ok: false; reason: string; funds: boolean }> {
+    if (await takeFreeBlock(r, t)) return { ok: true, free: true, usd: 0 };
+    if (!r.coinpay_sub) return { ok: false, reason: "no CoinPay account linked", funds: true };
+    const n = Math.floor(r.minutes_paid / DESKTOP_BLOCK_MINUTES);
+    const rate = r.usd_per_hour > 0 ? r.usd_per_hour : DESKTOP_DEFAULT_USD_PER_HOUR;
+    const cost = desktopBlockUsd(rate);
+    const res = await d.charge(r.coinpay_sub, {
+      idem_key: `desk:${r.id}:b${n}`,
+      kind: "rent.desktop",
+      cost_usd: cost,
+      meta: { rental: r.id, block: n, minutes: DESKTOP_BLOCK_MINUTES, usd_per_hour: rate, c0mpute_user: r.user_id, host: r.host_peer },
+    });
+    if ("error" in res) return { ok: false, reason: res.error, funds: false };
+    if (!res.charged) return { ok: false, reason: res.reason, funds: true };
+    return { ok: true, free: false, usd: cost };
+  }
+
+  /** A metered desktop that came up: its first block (the whole cap for our own accounts). */
+  async function startDesktop(r: Rental, t: Date, address: string | null): Promise<void> {
+    if (await admin(r.coinpay_sub)) {
+      await d.store.update(r.id, { status: "running", started_at: iso(t), minutes_paid: r.minutes, expires_at: iso(t.getTime() + r.minutes * MINUTE_MS), address });
+      return;
+    }
+    const g = await grantDesktopBlock(r, t);
+    if (!g.ok) {
+      await d.store.update(r.id, { status: "failed", ended_at: iso(t), error: g.funds ? noFunds() : `not charged: ${g.reason}; the desktop was stopped` });
+      return;
+    }
+    await d.store.update(r.id, {
+      status: "running",
+      started_at: iso(t),
+      minutes_paid: DESKTOP_BLOCK_MINUTES,
+      free_minutes: g.free ? DESKTOP_BLOCK_MINUTES : 0,
+      charged_usd: g.usd,
+      expires_at: iso(t.getTime() + DESKTOP_BLOCK_MINUTES * MINUTE_MS),
+      address,
+      error: null,
+    });
+  }
+
+  /** A running metered desktop near the end of its granted time: the next block (free first), or stop it. */
+  async function topUpDesktop(r: Rental, t: Date): Promise<Rental> {
+    const left = Date.parse(r.expires_at ?? "") - t.getTime();
+    if (!(left < BROWSER_LEAD_MS) || r.minutes_paid >= r.minutes || !r.started_at) return r;
+    const g = await grantDesktopBlock(r, t);
+    if (!g.ok) {
+      // Billing did not answer: try again on the next poll while granted time is left.
+      if (!g.funds && left > 0) return r;
+      return (await d.store.update(r.id, { status: "stopping", error: g.funds ? noFunds() : `stopped after ${r.minutes_paid} minutes: ${g.reason}` }, ["running"])) ?? r;
+    }
+    const paid = r.minutes_paid + DESKTOP_BLOCK_MINUTES;
+    return (
+      (await d.store.update(r.id, {
+        minutes_paid: paid,
+        free_minutes: r.free_minutes + (g.free ? DESKTOP_BLOCK_MINUTES : 0),
+        charged_usd: round6(r.charged_usd + g.usd),
+        expires_at: iso(Date.parse(r.started_at) + paid * MINUTE_MS),
+      }, ["running"])) ?? r
+    );
+  }
+
+  /** A rental as its owner sees it: a metered desktop also says how many free minutes are left today. */
+  async function show(user: Buyer, r: Rental, left?: number): Promise<RentalView> {
+    const v = view(r);
+    if (!metered(r)) return v;
+    return { ...v, free_minutes_today_left: left ?? (await freeLeft(user.id, ipOf(user))) };
+  }
 
   /**
    * Charge browser block n (minutes n*5 .. n*5+5). Idempotent per block, so a
@@ -422,10 +616,13 @@ export function createRentalsService(d: RentalsDeps) {
   return {
     async create(user: Buyer, body: unknown): Promise<RentalView> {
       const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
-      if (!user.coinpay_sub) throw new RentalError(402, "no_account", "rentals are paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
       const kind = b.kind;
+      // A desktop can start on today's free minutes with no CoinPay account (DIP 0048); it is checked below.
+      if (!user.coinpay_sub && kind !== "desktop") throw new RentalError(402, "no_account", "rentals are paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
       if (kind !== "shell" && kind !== "desktop" && kind !== "browser" && kind !== "mac" && kind !== "w3bs") throw new RentalError(400, "bad_request", "kind: shell, desktop, w3bs, mac or browser");
+      const sub = user.coinpay_sub ?? "";
       const browser = kind === "browser";
+      const desktop = kind === "desktop";
       const mac = kind === "mac";
       const price = mac ? macPrice() : kind === "w3bs" ? W3BS_PRICE_USD_PER_DAY : PRICE_USD_PER_DAY;
       if (mac) {
@@ -452,7 +649,16 @@ export function createRentalsService(d: RentalsDeps) {
         } else extensions = readPrefs(await d.store.prefs(user.id));
       }
       const days = browser ? 0 : b.days === undefined ? 1 : Number(b.days);
-      if (!browser && (!Number.isInteger(days) || days < 1 || days > MAX_DAYS)) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
+      // A desktop is metered: `days` is only read from an older client, as its cap.
+      if (!browser && !(desktop && b.days === undefined) && (!Number.isInteger(days) || days < 1 || days > MAX_DAYS)) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
+      let maxRate = 0;
+      if (desktop) {
+        const m = desktopMinutes(b.minutes !== undefined ? b.minutes : b.days !== undefined ? days * 1440 : DESKTOP_DEFAULT_MINUTES);
+        if (m === null) throw new RentalError(400, "bad_request", `minutes: a whole number from ${DESKTOP_MIN_MINUTES} to ${DESKTOP_MAX_MINUTES} (the longest it may run)`);
+        minutes = m;
+        maxRate = b.max_usd_per_hour === undefined || b.max_usd_per_hour === null ? DESKTOP_DEFAULT_USD_PER_HOUR : Number(b.max_usd_per_hour);
+        if (!validRate(maxRate)) throw new RentalError(400, "bad_request", "max_usd_per_hour: the most you will pay per hour, above 0 and at most 100");
+      }
       let sshKey: string | null = null;
       if (sshKind(kind)) {
         if (!validSshKey(b.ssh_key)) throw new RentalError(400, "bad_request", "ssh_key: one OpenSSH public key line (ssh-ed25519 AAAA...)");
@@ -462,29 +668,43 @@ export function createRentalsService(d: RentalsDeps) {
       if (mine.filter((r) => ACTIVE.includes(r.status)).length >= MAX_ACTIVE_PER_USER) {
         throw new RentalError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} rentals at once`);
       }
-      const bal = (await admin(user.coinpay_sub)) ? null : await d.balance(user.coinpay_sub);
+      const house = await admin(sub);
+      const ip = ipOf(user);
+      // A desktop needs an account and a balance only once today's free minutes are gone.
+      const paidNow = !desktop || (!house && (await freeLeft(user.id, ip)) < DESKTOP_BLOCK_MINUTES);
+      if (desktop && paidNow && !sub) {
+        throw new RentalError(402, "no_account", "today's free desktop minutes are used up: sign in with CoinPay and add funds to keep going", { top_up_url: d.topUpUrl });
+      }
+      const bal = house || !paidNow ? null : await d.balance(sub);
+      if (desktop && bal !== null && bal < desktopBlockUsd(maxRate)) {
+        throw new RentalError(402, "insufficient_balance", `today's free desktop minutes are used up and a desktop needs at least $${desktopBlockUsd(maxRate)} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
+      }
       if (browser && bal !== null && bal < blockUsd()) {
         throw new RentalError(402, "insufficient_balance", `a browser session needs at least $${blockUsd()} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
       }
-      if (!browser && bal !== null && bal < price) {
+      if (!browser && !desktop && bal !== null && bal < price) {
         throw new RentalError(402, "insufficient_balance", `a rental needs at least $${price} on your balance (you have $${bal.toFixed(2)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
       }
       const t = iso(now());
       const r = await d.store.insert({
         id: `rent_${randomBytes(12).toString("base64url")}`,
         user_id: user.id,
-        coinpay_sub: user.coinpay_sub,
+        coinpay_sub: sub,
         kind,
         status: "pending",
-        days,
+        days: desktop ? 0 : days,
         days_paid: 0,
         charged_usd: 0,
         minutes,
         minutes_paid: 0,
+        usd_per_hour: 0,
+        max_usd_per_hour: maxRate,
+        free_minutes: 0,
+        ip_bucket: desktop ? ip : null,
         egress: browser ? "direct" : null,
         ssh_key: sshKey,
         password: kind === "desktop" || mac ? randomBytes(12).toString("base64url") : browser ? randomBytes(24).toString("base64url") : null,
-        price_usd_per_day: browser ? 0 : price,
+        price_usd_per_day: browser || desktop ? 0 : price,
         terms: mac ? `${MAC_TERMS_VERSION}:${t}` : null,
         extensions: extensions && (extensions.on.length || extensions.off.length) ? JSON.stringify(extensions) : null,
         host_peer: null,
@@ -497,10 +717,26 @@ export function createRentalsService(d: RentalsDeps) {
         ended_at: null,
         updated_at: t,
       });
-      return view(r);
+      return show(user, r);
     },
 
     macStatus,
+
+    /** What a desktop costs this person right now: free minutes left today and the cheapest ready host's rate. */
+    async desktopStatus(user: Buyer) {
+      const t = now().getTime();
+      const allowed = d.hosts();
+      const rates = (await d.store.hosts())
+        .filter((h) => allowed.includes(h.peer) && h.ready && h.kinds.includes("desktop") && t - Date.parse(h.seen_at) < HOST_FRESH_MS)
+        .map(hostDesktopRate);
+      return {
+        free_minutes_per_day: allowance(),
+        free_minutes_today_left: await freeLeft(user.id, ipOf(user)),
+        usd_per_hour: rates.length ? Math.min(...rates) : DESKTOP_DEFAULT_USD_PER_HOUR,
+        default_usd_per_hour: DESKTOP_DEFAULT_USD_PER_HOUR,
+        block_minutes: DESKTOP_BLOCK_MINUTES,
+      };
+    },
 
     /** The browser plugins new sessions start with (TronBrowser store slugs). */
     async extensionPrefs(user: Buyer): Promise<ExtensionPrefs & { enabled: string[] }> {
@@ -515,11 +751,13 @@ export function createRentalsService(d: RentalsDeps) {
     },
 
     async list(user: Buyer): Promise<RentalView[]> {
-      return (await d.store.forUser(user.id)).map(view);
+      const rows = await d.store.forUser(user.id);
+      const left = rows.some(metered) ? await freeLeft(user.id, ipOf(user)) : 0;
+      return Promise.all(rows.map((r) => show(user, r, left)));
     },
 
     async get(user: Buyer, id: string): Promise<RentalView> {
-      return view(await owned(user, id));
+      return show(user, await owned(user, id));
     },
 
     async extend(user: Buyer, id: string, body: unknown): Promise<RentalView> {
@@ -534,6 +772,17 @@ export function createRentalsService(d: RentalsDeps) {
           return view((await d.store.update(r.id, { minutes: cap, minutes_paid: cap, expires_at: iso(Date.parse(r.started_at!) + cap * MINUTE_MS) }))!);
         }
         return view((await d.store.update(r.id, { minutes: cap }))!);
+      }
+      if (metered(r)) {
+        // Raise the minute cap (an older client's `days` counts as days * 1440); nothing is charged by this.
+        const b = (body ?? {}) as Record<string, unknown>;
+        const add = b.minutes !== undefined ? Number(b.minutes) : b.days !== undefined ? Number(b.days) * 1440 : DESKTOP_DEFAULT_MINUTES;
+        if (!Number.isInteger(add) || add < 1 || r.minutes + add > DESKTOP_MAX_MINUTES) throw new RentalError(400, "bad_request", `minutes: a whole number; a desktop runs at most ${DESKTOP_MAX_MINUTES} minutes (${MAX_DAYS} days)`);
+        const cap = Math.ceil((r.minutes + add) / DESKTOP_BLOCK_MINUTES) * DESKTOP_BLOCK_MINUTES;
+        if (await admin(r.coinpay_sub)) {
+          return show(user, (await d.store.update(r.id, { minutes: cap, minutes_paid: cap, expires_at: iso(Date.parse(r.started_at!) + cap * MINUTE_MS) }))!);
+        }
+        return show(user, (await d.store.update(r.id, { minutes: cap }))!);
       }
       const days = Number((body as Record<string, unknown> | null)?.days ?? 1);
       if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) throw new RentalError(400, "bad_request", `days: a whole number from 1 to ${MAX_DAYS}`);
@@ -553,9 +802,9 @@ export function createRentalsService(d: RentalsDeps) {
     async stop(user: Buyer, id: string): Promise<RentalView> {
       const r = await owned(user, id);
       const t = iso(now());
-      if (r.status === "pending") return view((await d.store.update(r.id, { status: "stopped", ended_at: t, error: "stopped before it started (nothing charged)" }, ["pending"]))!);
-      if (r.status === "starting" || r.status === "running") return view((await d.store.update(r.id, { status: "stopping" }, ["starting", "running"]))!);
-      return view(r);
+      if (r.status === "pending") return show(user, (await d.store.update(r.id, { status: "stopped", ended_at: t, error: "stopped before it started (nothing charged)" }, ["pending"]))!);
+      if (r.status === "starting" || r.status === "running") return show(user, (await d.store.update(r.id, { status: "stopping" }, ["starting", "running"]))!);
+      return show(user, r);
     },
 
     /**
@@ -573,7 +822,9 @@ export function createRentalsService(d: RentalsDeps) {
         state = { ...state, kinds: ["mac"] };
       }
       const t = now();
-      await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t) });
+      // This host's asking price for a desktop (an older node reports none: the default).
+      const deskRate = state.rates?.desktop ?? DESKTOP_DEFAULT_USD_PER_HOUR;
+      await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t), desktop_usd_per_hour: state.rates?.desktop ?? null });
       const reported = new Map(state.rentals.map((x) => [x.id, x]));
       for (let r of await d.store.forHost(peer)) {
         const rep = reported.get(r.id);
@@ -583,6 +834,14 @@ export function createRentalsService(d: RentalsDeps) {
         }
         if (r.kind === "browser" && r.status === "running" && rep?.status === "running") {
           r = await topUpBrowser(r, t);
+          if (r.status !== "running") continue;
+        }
+        if (metered(r) && r.status === "starting" && rep?.status === "running") {
+          await startDesktop(r, t, rep.address ?? null);
+          continue;
+        }
+        if (metered(r) && r.status === "running" && rep?.status === "running") {
+          r = await topUpDesktop(r, t);
           if (r.status !== "running") continue;
         }
         if (r.status === "starting" && rep?.status === "running") {
@@ -613,7 +872,7 @@ export function createRentalsService(d: RentalsDeps) {
         }
         if ((r.status === "running" || r.status === "stopping") && rep && (rep.status === "stopped" || rep.status === "failed")) {
           const expired = r.expires_at && t.getTime() >= Date.parse(r.expires_at) - 60_000;
-          await d.store.update(r.id, { status: r.status === "stopping" ? "stopped" : expired ? "expired" : "stopped", ended_at: iso(t), error: rep.error ?? null });
+          await d.store.update(r.id, { status: r.status === "stopping" ? "stopped" : expired ? "expired" : "stopped", ended_at: iso(t), error: rep.error ?? (metered(r) && r.status === "stopping" ? r.error : null) });
           continue;
         }
         if (r.status === "running" && r.expires_at && t.getTime() >= Date.parse(r.expires_at)) {
@@ -624,10 +883,19 @@ export function createRentalsService(d: RentalsDeps) {
           await d.store.update(r.id, { address: rep.address });
         }
       }
+      // The allowed hosts' last polls: what a desktop order is matched against (DIP 0048).
+      const allowed = d.hosts();
+      const known = (await d.store.hosts()).filter((h) => allowed.includes(h.peer));
       // Old pending rentals nobody took.
       for (const p of await d.store.withStatus(["pending"])) {
         if (t.getTime() - Date.parse(p.created_at) > PENDING_TIMEOUT_MS) {
-          await d.store.update(p.id, { status: "failed", ended_at: iso(t), error: "no host was free (nothing charged); try again" }, ["pending"]);
+          // A desktop whose price was under every desktop host's rate says so.
+          const desks = metered(p) ? known.filter((h) => h.ready && h.kinds.includes("desktop") && t.getTime() - Date.parse(h.seen_at) < HOST_FRESH_MS) : [];
+          const priced = desks.length > 0 && !desks.some((h) => hostDesktopRate(h) <= desktopCap(p));
+          const error = priced
+            ? `no host was at or under your price of $${desktopCap(p)}/hour (nothing charged); raise the price and try again`
+            : "no host was free (nothing charged); try again";
+          await d.store.update(p.id, { status: "failed", ended_at: iso(t), error }, ["pending"]);
         }
       }
       // New work for this host.
@@ -641,8 +909,11 @@ export function createRentalsService(d: RentalsDeps) {
           if (!state.kinds.includes(p.kind)) continue;
           if (p.kind === "browser" && d.browserHosts && !d.browserHosts().includes(peer)) continue;
           if (p.kind === "mac" && macFree <= 0) continue;
-          const until = p.kind === "browser" ? t.getTime() + BROWSER_START_GRACE_MS : t.getTime() + p.days * DAY_MS;
-          const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until) }, ["pending"]);
+          // A metered desktop goes to the cheapest ready host at or under the renter's price.
+          const desk = metered(p);
+          if (desk && !desktopHostFor(p, { peer, rate: deskRate }, known, t.getTime())) continue;
+          const until = p.kind === "browser" || desk ? t.getTime() + BROWSER_START_GRACE_MS : t.getTime() + p.days * DAY_MS;
+          const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until), ...(desk ? { usd_per_hour: deskRate } : {}) }, ["pending"]);
           if (got?.status === "starting" && got.host_peer === peer) {
             free--;
             if (p.kind === "mac") macFree--;

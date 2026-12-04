@@ -6,7 +6,7 @@ import { houseFeeRate } from "../billing/house-fee";
 import { accountStore } from "../accounts/server";
 import { nodeKey } from "../earnings/store";
 import { charge } from "./charge";
-import { createRentalsService, parseHosts, RentalError, type RentalsService } from "./service";
+import { createRentalsService, DESKTOP_FREE_MINUTES_PER_DAY, parseHosts, RentalError, type RentalsService } from "./service";
 import { createRentalsStore } from "./store";
 
 export { charge };
@@ -48,6 +48,12 @@ export const rentalsService = () =>
     macHostUsdPerDay: () => env("C0MPUTE_RENT_MAC_HOST_USD_PER_DAY") || undefined,
     // Apple's license asks a lessor to tell Apple before leasing: set to the date it was sent.
     macLeasing: () => /^\d{4}-\d{2}-\d{2}/.test(env("C0MPUTE_RENT_MAC_APPLE_NOTICE")),
+    // Rent-a-desktop (DIP 0048): free minutes per account and IP bucket per UTC day; 0 turns the free tier off.
+    desktopFreeMinutes: () => {
+      const raw = env("C0MPUTE_RENT_DESKTOP_FREE_MINUTES").trim();
+      const n = Number(raw);
+      return raw !== "" && Number.isFinite(n) && n >= 0 ? n : DESKTOP_FREE_MINUTES_PER_DAY;
+    },
     topUpUrl: `${siteUrl()}/checkout`,
   }));
 

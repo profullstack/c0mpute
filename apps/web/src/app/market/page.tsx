@@ -146,12 +146,12 @@ $ c0mpute transcode submit input.mov --preset hls --max-price 1.25`}</CodeBlock>
         <p>
           <strong className="text-[var(--color-fg)]">Rent-a-shell and rent-a-desktop.</strong>{" "}
           A Linux shell you SSH into, or a Linux desktop in your browser, on a
-          node in this list. $5/day (1-30 days), paid from your c0mpute balance
-          after you sign in with CoinPay. <Link href="/rent/shell">rent a shell</Link> ·{" "}
+          node in this list. A shell is $5/day (1-30 days), paid from your c0mpute balance
+          after you sign in with CoinPay; a desktop is free for 2 hours a day, then from $0.20 an hour. <Link href="/rent/shell">rent a shell</Link> ·{" "}
           <Link href="/rent/desktop">rent a desktop</Link>
         </p>
         <CodeBlock>{`$ c0mpute rent shell --days 1 --ssh-key ~/.ssh/id_ed25519.pub
-$ c0mpute rent desktop --days 1`}</CodeBlock>
+$ c0mpute rent desktop --minutes 120`}</CodeBlock>
         <p>
           <strong className="text-[var(--color-fg)]">Rent-a-dbadmin.</strong>{" "}
           An AI Postgres DBA: a read-only health check of your database on a

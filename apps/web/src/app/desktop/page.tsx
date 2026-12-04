@@ -5,7 +5,7 @@ import "./desktop.css";
 export const metadata: Metadata = {
   title: "c0mpute desktop: your rented Linux desktop, VNC over the network",
   description:
-    "Rent a Linux desktop on a c0mpute worker for $5 a day and use it from your phone or any browser. VNC travels over the c0mpute network: no open ports, wiped when the rental ends.",
+    "Rent a Linux desktop on a c0mpute worker, 2 hours free every day and then pay as you go from $0.20 an hour, and use it from your phone or any browser. VNC travels over the c0mpute network: no open ports, wiped when the rental ends.",
   manifest: "/desktop.webmanifest",
   alternates: { canonical: "https://c0mpute.com/desktop" },
   appleWebApp: { capable: true, title: "cloud desktop", statusBarStyle: "black-translucent" },

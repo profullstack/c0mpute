@@ -3,30 +3,34 @@
 // browser_navigate, browser_screenshot, browser_click, browser_type,
 // browser_text. Thin over the same service as /api/v1/rentals. Anything that
 // spends needs confirm_charge: true, so an agent says the price to its person
-// before it buys.
+// before it buys. A desktop (DIP 0048) that fits in today's free minutes is
+// not a charge and needs no confirmation.
 
 import { BROWSE_GATEWAY } from "./browser";
 import { navigableUrl, withPage, type Page } from "./cdp";
 import { storeExtensions } from "./extensions";
-import { BROWSER_BLOCK_MINUTES, BROWSER_MAX_MINUTES, BROWSER_PRICE_USD_PER_MINUTE, PRICE_USD_PER_DAY, RentalError, W3BS_PRICE_USD_PER_DAY, type Buyer, type RentalsService } from "./service";
+import { BROWSER_BLOCK_MINUTES, BROWSER_MAX_MINUTES, BROWSER_PRICE_USD_PER_MINUTE, DESKTOP_BLOCK_MINUTES, DESKTOP_DEFAULT_MINUTES, DESKTOP_DEFAULT_USD_PER_HOUR, DESKTOP_FREE_MINUTES_PER_DAY, DESKTOP_MAX_MINUTES, PRICE_USD_PER_DAY, RentalError, W3BS_PRICE_USD_PER_DAY, type Buyer, type RentalsService } from "./service";
 
 const BROWSER_PRICE = `$${BROWSER_PRICE_USD_PER_MINUTE}/minute (billed in ${BROWSER_BLOCK_MINUTES}-minute blocks while it runs)`;
+const DESKTOP_PRICE = `${DESKTOP_FREE_MINUTES_PER_DAY / 60} hours free every day, then pay as you go from $${DESKTOP_DEFAULT_USD_PER_HOUR.toFixed(2)}/hour, billed by the ${DESKTOP_BLOCK_MINUTES} minutes`;
 const idArg = { id: { type: "string", description: "the browser session's rental id (rent_...)" } };
 
 export const RENTAL_TOOLS = [
   {
     name: "rent_box",
-    description: `Rent a box on c0mpute by the day, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB) or "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB), $${PRICE_USD_PER_DAY}/day; "w3bs" (a W3BS OS box: SSH in with your public key to zsh, the w3bs CLI, node and git, then install any package from w3bs.org/packages; 1 vCPU, 1 GiB), $${W3BS_PRICE_USD_PER_DAY}/day; or "mac" (a macOS VM on a dedicated Apple silicon Mac, opened the same way, sign in as c0), 2x our cost per day (see c0mpute.com/rent/mac for today's price; 409 no_mac_available when none is free). A Mac is for software development, building and testing only, and the person must agree to Apple's macOS license: pass accept_apple_sla: true only after they do. 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
+    description: `Rent a box on c0mpute, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB), $${PRICE_USD_PER_DAY}/day; "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB): ${DESKTOP_PRICE}, at the cheapest ready host's hourly rate, never above max_usd_per_hour; minutes is the longest it may run (default ${DESKTOP_DEFAULT_MINUTES}), and it stops when the free minutes run out unless the balance covers the next ${DESKTOP_BLOCK_MINUTES} minutes; "w3bs" (a W3BS OS box: SSH in with your public key to zsh, the w3bs CLI, node and git, then install any package from w3bs.org/packages; 1 vCPU, 1 GiB), $${W3BS_PRICE_USD_PER_DAY}/day; or "mac" (a macOS VM on a dedicated Apple silicon Mac, opened the same way, sign in as c0), 2x our cost per day (see c0mpute.com/rent/mac for today's price; 409 no_mac_available when none is free). A Mac is for software development, building and testing only, and the person must agree to Apple's macOS license: pass accept_apple_sla: true only after they do. Day kinds run 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true; a desktop whose minutes fit in today's free minutes is not a charge and needs no confirm_charge. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
     inputSchema: {
       type: "object",
       properties: {
         kind: { type: "string", enum: ["shell", "desktop", "w3bs", "mac"] },
-        days: { type: "integer", minimum: 1, maximum: 30 },
+        days: { type: "integer", minimum: 1, maximum: 30, description: "shell, w3bs and mac" },
+        minutes: { type: "integer", minimum: 5, maximum: DESKTOP_MAX_MINUTES, description: `desktop only: the longest it may run (default ${DESKTOP_DEFAULT_MINUTES})` },
+        max_usd_per_hour: { type: "number", exclusiveMinimum: 0, maximum: 100, description: `desktop only: the most to pay per hour once the free minutes are used (default ${DESKTOP_DEFAULT_USD_PER_HOUR}); the order waits for a host at or under it` },
         ssh_key: { type: "string", description: "shell and w3bs only: one OpenSSH public key line (ssh-ed25519 AAAA...)" },
         accept_apple_sla: { type: "boolean", description: "mac only: true once the person agreed to Apple's macOS Software License Agreement and will use the Mac only for development, building and testing" },
-        confirm_charge: { type: "boolean", description: `true: the person agreed to the day price ($${PRICE_USD_PER_DAY}/day for shell and desktop, $${W3BS_PRICE_USD_PER_DAY}/day for w3bs, the Mac price for mac)` },
+        confirm_charge: { type: "boolean", description: `true: the person agreed to the price ($${PRICE_USD_PER_DAY}/day for shell, $${W3BS_PRICE_USD_PER_DAY}/day for w3bs, the Mac price for mac, the hourly rate for a desktop that may run past today's free minutes)` },
       },
-      required: ["kind", "confirm_charge"],
+      required: ["kind"],
     },
     annotations: { title: "Rent a shell, desktop, W3BS OS box or Mac", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
@@ -44,13 +48,13 @@ export const RENTAL_TOOLS = [
   },
   {
     name: "extend_rental",
-    description: `Add days to a running rental at the day price it was rented at ($${PRICE_USD_PER_DAY}/day for a shell or desktop, $${W3BS_PRICE_USD_PER_DAY}/day for a W3BS OS box), charged now. Pass confirm_charge: true.`,
-    inputSchema: { type: "object", properties: { id: { type: "string" }, days: { type: "integer", minimum: 1, maximum: 30 }, confirm_charge: { type: "boolean" } }, required: ["id", "days", "confirm_charge"] },
+    description: `Add days to a running rental at the day price it was rented at ($${PRICE_USD_PER_DAY}/day for a shell, $${W3BS_PRICE_USD_PER_DAY}/day for a W3BS OS box), charged now. A desktop takes minutes instead: it raises the longest it may run, and the extra time is billed as it runs (free minutes first). Pass confirm_charge: true.`,
+    inputSchema: { type: "object", properties: { id: { type: "string" }, days: { type: "integer", minimum: 1, maximum: 30 }, minutes: { type: "integer", minimum: 1, maximum: DESKTOP_MAX_MINUTES, description: "desktop only" }, confirm_charge: { type: "boolean" } }, required: ["id", "confirm_charge"] },
     annotations: { title: "Extend a rental", readOnlyHint: false, openWorldHint: false },
   },
   {
     name: "stop_rental",
-    description: "End a rental now. The box and everything on it is deleted; days left are not refunded.",
+    description: "End a rental now. The box and everything on it is deleted; days left are not refunded (a desktop is billed by the 5 minutes, so stopping it costs nothing more).",
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
     annotations: { title: "Stop a rental", readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   },
@@ -139,6 +143,17 @@ export async function rentalTool(name: string, args: Record<string, unknown>, us
   try {
     switch (name) {
       case "rent_box":
+        if (args.kind === "desktop") {
+          const minutes = args.minutes ?? (args.days === undefined ? DESKTOP_DEFAULT_MINUTES : Number(args.days) * 1440);
+          if (args.confirm_charge !== true) {
+            // Within today's free minutes nothing can be charged, so there is nothing to confirm.
+            const st = await svc.desktopStatus(user);
+            if (!(Number(minutes) <= st.free_minutes_today_left)) {
+              return { text: `Not rented: ${st.free_minutes_today_left} free minutes are left today and this asks for up to ${minutes}. Past the free minutes a desktop costs about $${st.usd_per_hour}/hour from their c0mpute balance, billed by the ${DESKTOP_BLOCK_MINUTES} minutes. Tell the person, then call again with confirm_charge: true (or ask for fewer minutes).`, isError: true };
+            }
+          }
+          return out(await svc.create(user, { kind: "desktop", minutes, ...(args.max_usd_per_hour !== undefined ? { max_usd_per_hour: args.max_usd_per_hour } : {}) }));
+        }
         if (args.confirm_charge !== true) {
           const price = args.kind === "mac" ? (await svc.macStatus()).price_usd_per_day : args.kind === "w3bs" ? W3BS_PRICE_USD_PER_DAY : PRICE_USD_PER_DAY;
           return { text: `Not rented: tell the person it costs $${price}/day from their c0mpute balance, then call again with confirm_charge: true.`, isError: true };
@@ -150,7 +165,7 @@ export async function rentalTool(name: string, args: Record<string, unknown>, us
         return out(await svc.get(user, String(args.id ?? "")));
       case "extend_rental":
         if (args.confirm_charge !== true) return { text: `Not extended: it costs ${(await svc.get(user, String(args.id ?? "")).catch(() => null))?.price_usd_per_day ?? PRICE_USD_PER_DAY} USD/day; call again with confirm_charge: true.`, isError: true };
-        return out(await svc.extend(user, String(args.id ?? ""), { days: args.days }));
+        return out(await svc.extend(user, String(args.id ?? ""), { ...(args.days !== undefined ? { days: args.days } : {}), ...(args.minutes !== undefined ? { minutes: args.minutes } : {}) }));
       case "stop_rental":
         return out(await svc.stop(user, String(args.id ?? "")));
       case "start_browser":

@@ -7,13 +7,15 @@ Status: live (2026-11-30)
 c0mpute.com sells three boxes by the day, 1 to 30 days:
 
 - **shell** ($5/day): Alpine Linux + OpenSSH, log in as `c0` with the buyer's public key. 1 vCPU, 1 GiB.
-- **desktop** ($5/day): Debian + Xfce with VNC, reached over the c0mpute network (see "Desktop access" below). 2 vCPU, 4 GiB.
+- **desktop** (since DIP 0048: 120 minutes free a day, then by the 5 minutes at the host's hourly rate; was $5/day): Debian + Xfce with VNC, reached over the c0mpute network (see "Desktop access" below). 2 vCPU, 4 GiB.
 - **w3bs** ($1/day, added 2026-12-02): a W3BS OS box. See "W3BS OS boxes" below.
 
 Surfaces: web `/rent`, `/rent/shell`, `/rent/desktop`, `/rent/w3bs`; API `/api/v1/rentals` (+ `/<id>`, `/<id>/extend`, `/<id>/stop`);
 CLI `c0mpute rent shell|desktop|w3bs|list|show|extend|stop`; MCP `rent_box`, `list_rentals`, `rental_status`, `extend_rental`, `stop_rental`.
 
 ## Money
+
+A desktop no longer follows this section: see [DIP 0048](0048-desktop-free-then-metered.md) (free minutes, block metering and price matching). What follows is for shells and W3BS OS boxes.
 
 Paid from the buyer's compute balance, bound to their CoinPay sub (never an email), through Infernet's
 `usage-charge` with house kinds `rent.shell` / `rent.desktop` / `rent.w3bs` (provider `house`: our hardware, house revenue).

@@ -59,10 +59,19 @@ enum Sub {
         #[arg(long)]
         no_wait: bool,
     },
-    /// Rent a desktop: a Linux desktop in your browser ($5/day).
+    /// Rent a desktop: a Linux desktop in your browser. 120 minutes free every
+    /// day, then billed by the 5 minutes at the host's hourly rate.
     Desktop {
-        #[arg(long, default_value_t = 1)]
-        days: u32,
+        /// The longest it may run, in minutes (default 120). You only pay for the time used.
+        #[arg(long)]
+        minutes: Option<u32>,
+        /// The most you will pay per hour, in USD (default: the standard rate). The
+        /// cheapest ready host at or under it takes the order.
+        #[arg(long)]
+        max_price: Option<f64>,
+        /// Older form of --minutes: a cap in days.
+        #[arg(long, hide = true)]
+        days: Option<u32>,
         #[arg(long)]
         no_wait: bool,
     },
@@ -130,12 +139,16 @@ enum Sub {
     List,
     /// One rental with its connection details.
     Show { id: String },
-    /// Add days to a running rental at its own day price (shell and desktop
-    /// $5/day, W3BS OS box $1/day, a Mac its listed price), charged now.
+    /// Add days to a running rental at its own day price (shell $5/day, W3BS
+    /// OS box $1/day, a Mac its listed price), charged now. A desktop is
+    /// metered: this raises how long it may run (--minutes) and charges nothing.
     Extend {
         id: String,
         #[arg(long, default_value_t = 1)]
         days: u32,
+        /// Desktops: minutes to add to the cap instead of days.
+        #[arg(long)]
+        minutes: Option<u32>,
     },
     /// End a rental now (unused days are not refunded).
     Stop { id: String },
@@ -511,8 +524,17 @@ pub async fn run(args: &[String]) -> Result<()> {
             let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "w3bs", "days": days, "ssh_key": key_text}))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
-        Sub::Desktop { days, no_wait } => {
-            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "desktop", "days": days}))).await?;
+        Sub::Desktop { minutes, max_price, days, no_wait } => {
+            let mut body = json!({"kind": "desktop"});
+            match (minutes, days) {
+                (Some(m), _) => body["minutes"] = json!(m),
+                (None, Some(d)) => body["days"] = json!(d),
+                (None, None) => body["minutes"] = json!(120),
+            }
+            if let Some(p) = max_price {
+                body["max_usd_per_hour"] = json!(p);
+            }
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(body)).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
         Sub::Mac { days, accept_apple_sla, no_wait } => {
@@ -596,8 +618,12 @@ pub async fn run(args: &[String]) -> Result<()> {
             let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
             print_rental(&v["rental"], cli.json)
         }
-        Sub::Extend { id, days } => {
-            let v = call(&url, &key, reqwest::Method::POST, &format!("/api/v1/rentals/{}/extend", enc(&id)), Some(json!({"days": days}))).await?;
+        Sub::Extend { id, days, minutes } => {
+            let body = match minutes {
+                Some(m) => json!({"minutes": m}),
+                None => json!({"days": days}),
+            };
+            let v = call(&url, &key, reqwest::Method::POST, &format!("/api/v1/rentals/{}/extend", enc(&id)), Some(body)).await?;
             print_rental(&v["rental"], cli.json)
         }
         Sub::Stop { id } => {

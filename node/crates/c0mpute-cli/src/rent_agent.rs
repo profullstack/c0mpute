@@ -55,7 +55,7 @@ fn site(cfg: &c0mpute_core::Config) -> String {
 /// The JSON state a poll reports. `mac_free` is 1 when this Mac can take a
 /// lessee now (Apple SLA: one at a time, held for the whole paid period).
 pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report], running: usize, mac_free: u32) -> Value {
-    json!({
+    let mut state = json!({
         "v": 1,
         "ready": r.ready(),
         "reason": r.reason,
@@ -65,7 +65,12 @@ pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report
         "mac_free": if r.kinds.contains(&rent::Kind::Mac) { mac_free } else { 0 },
         "version": env!("CARGO_PKG_VERSION"),
         "rentals": reports,
-    })
+    });
+    // This host's asking price for a desktop (DIP 0048); absent means the site's default.
+    if let Some(rate) = cfg.desktop_rate() {
+        state["rates"] = json!({ "desktop": rate });
+    }
+    state
 }
 
 /// Start the host loop (worker start, `rent` role only).
@@ -175,6 +180,12 @@ mod tests {
         let rep = vec![rent::Report { id: "rent_aaaaaaaa".into(), status: "running".into(), address: Some("203.0.113.9:28000".into()), expires: Some(9), error: None }];
         let v = poll_state(&r, &rent::RentConfig::default(), &rep, 1, 1);
         assert_eq!(v["ready"], true);
+        // No desktop rate set: none is reported (the site uses its default).
+        assert!(v.get("rates").is_none());
+        let priced = rent::RentConfig { desktop_usd_per_hour: Some(0.1), ..Default::default() };
+        assert_eq!(poll_state(&r, &priced, &rep, 1, 1)["rates"]["desktop"], 0.1);
+        let bad = rent::RentConfig { desktop_usd_per_hour: Some(-1.0), ..Default::default() };
+        assert!(poll_state(&r, &bad, &rep, 1, 1).get("rates").is_none());
         assert_eq!(v["free"], 3);
         assert_eq!(v["mac_free"], 0, "only a host that offers mac reports a free Mac");
         assert_eq!(v["kinds"], json!(["shell"]));

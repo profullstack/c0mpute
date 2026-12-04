@@ -165,13 +165,25 @@ pub struct RentConfig {
     pub kinds: Vec<Kind>,
     /// The site that sells the rentals.
     pub site: Option<String>,
+    /// This host's asking price for a desktop, USD per hour (DIP 0048). The
+    /// site gives a desktop order to the cheapest ready host at or under the
+    /// renter's price, and this rate is what the renter pays after the free
+    /// minutes. None (or a value outside 0..=100): the site's default rate.
+    pub desktop_usd_per_hour: Option<f64>,
     /// `[rent.mac]`: how a dedicated Mac runs its rented VM (DIP 0044).
     pub mac: crate::rent_mac::MacConfig,
 }
 
+impl RentConfig {
+    /// The desktop rate to report: set, finite, above 0 and at most $100 an hour.
+    pub fn desktop_rate(&self) -> Option<f64> {
+        self.desktop_usd_per_hour.filter(|r| r.is_finite() && *r > 0.0 && *r <= 100.0)
+    }
+}
+
 impl Default for RentConfig {
     fn default() -> Self {
-        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None, mac: Default::default() }
+        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None, desktop_usd_per_hour: None, mac: Default::default() }
     }
 }
 

@@ -12,6 +12,9 @@ type Rental = {
   kind: Kind;
   minutes?: number;
   minutes_paid?: number;
+  /** Metered desktops (DIP 0048). */
+  free_minutes_used?: number;
+  usd_per_hour?: number | null;
   browser?: { link: string; view_link: string };
   status: string;
   days: number;
@@ -34,6 +37,11 @@ const ACTIVE = ["pending", "starting", "running", "stopping"];
 
 /** Browser sessions (DIP 0041): per minute, in 5-minute blocks. */
 const PER_MINUTE = 0.005;
+// Rent-a-desktop (DIP 0048): free minutes a day, then the host's hourly rate (this is the default).
+const DESKTOP_FREE_MINUTES = 120;
+const DESKTOP_USD_PER_HOUR = 0.2;
+/** A desktop sold by the minute (an older one sold by the day has no minute cap). */
+const meteredDesktop = (r: Rental) => r.kind === "desktop" && (r.minutes ?? 0) > 0;
 
 /**
  * Buy a shell, desktop, W3BS OS box, Mac or browser session and manage this
@@ -46,6 +54,7 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
   const [kind, setKind] = useState<Kind>(p.kind ?? "shell");
   const [days, setDays] = useState(1);
   const [minutes, setMinutes] = useState(30);
+  const [deskMinutes, setDeskMinutes] = useState(120);
   const [key, setKey] = useState("");
   const [sla, setSla] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -108,6 +117,7 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
   const total = Math.round(days * price * 100) / 100;
   const browser = kind === "browser";
   const mac = kind === "mac";
+  const desk = kind === "desktop";
   const cap = Math.round(Math.ceil(minutes / 5) * 5 * PER_MINUTE * 1000) / 1000;
   return (
     <div className="space-y-6">
@@ -135,6 +145,11 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
           <label className="block text-sm">
             at most{" "}
             <input type="number" min={5} max={720} step={5} value={minutes} onChange={(e) => setMinutes(Math.max(5, Math.min(720, Math.floor(Number(e.target.value) || 5))))} className="w-24 ml-2 bg-transparent border border-[var(--color-rule)] px-2 py-1" /> minutes
+          </label>
+        ) : desk ? (
+          <label className="block text-sm">
+            run for at most{" "}
+            <input type="number" min={5} max={43200} step={5} value={deskMinutes} onChange={(e) => setDeskMinutes(Math.max(5, Math.min(43200, Math.floor(Number(e.target.value) || 5))))} className="w-24 ml-2 bg-transparent border border-[var(--color-rule)] px-2 py-1" /> minutes
           </label>
         ) : (
         <label className="block text-sm">
@@ -164,6 +179,10 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
           <p className="text-sm">
             <strong className="accent">${PER_MINUTE}/minute</strong>, billed in 5-minute blocks while it runs, from the moment it is up. At most <strong>${cap}</strong> for {Math.ceil(minutes / 5) * 5} minutes; stop it sooner and pay less. Nothing is charged if it does not start.
           </p>
+        ) : desk ? (
+          <p className="text-sm">
+            <strong className="accent">{DESKTOP_FREE_MINUTES} minutes free every day</strong>, no balance needed. After that, pay as you go: from <strong>${DESKTOP_USD_PER_HOUR}/hour</strong>, billed in 5-minute blocks at the rate of the host that takes it (the cheapest one ready). Stop it sooner and pay less; with no balance it stops when the free minutes run out.
+          </p>
         ) : (
           <p className="text-sm">
             <strong className="accent">${total}</strong> for {days} day{days === 1 ? "" : "s"} (${price}/day), charged from your balance once the box is up. Nothing is charged if it does not start.
@@ -173,9 +192,9 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
           <button
             className={btn}
             disabled={busy || (sshKind(kind) && !key.trim()) || (mac && !sla)}
-            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : { kind, days, ...(sshKind(kind) ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}) })}
+            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : desk ? { kind, minutes: deskMinutes } : { kind, days, ...(sshKind(kind) ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}) })}
           >
-            {busy ? "working…" : browser ? `start a browser (up to $${cap})` : `rent a ${label(kind)} for $${total}`}
+            {busy ? "working…" : browser ? `start a browser (up to $${cap})` : desk ? "start a desktop" : `rent a ${label(kind)} for $${total}`}
           </button>
         </p>
         {err && (
@@ -243,7 +262,9 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
                     </>
                   )}
                   <p className="text-xs text-[var(--color-dim)]">
-                    {r.kind === "browser"
+                    {meteredDesktop(r)
+                      ? `${r.minutes_paid} of ${r.minutes} minutes used, ${r.free_minutes_used ?? 0} free ($${r.charged_usd} charged${r.usd_per_hour ? ` at $${r.usd_per_hour}/hour` : ""}) · runs through ${r.expires_at?.replace("T", " ").slice(11, 16)} UTC`
+                      : r.kind === "browser"
                       ? `${r.minutes_paid} of ${r.minutes} minutes paid ($${r.charged_usd}) · paid through ${r.expires_at?.replace("T", " ").slice(11, 16)} UTC`
                       : `until ${r.expires_at?.replace("T", " ").slice(0, 16)} UTC · ${r.days_paid} day${r.days_paid === 1 ? "" : "s"} paid ($${r.charged_usd})`}
                   </p>
@@ -257,7 +278,12 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
                       +30 minutes (cap)
                     </button>
                   )}
-                  {r.status === "running" && r.kind !== "browser" && (
+                  {r.status === "running" && meteredDesktop(r) && (
+                    <button className={quiet} disabled={busy} onClick={() => call(`/api/v1/rentals/${r.id}/extend`, { minutes: 60 })}>
+                      +60 minutes (cap)
+                    </button>
+                  )}
+                  {r.status === "running" && r.kind !== "browser" && !meteredDesktop(r) && (
                     <button className={quiet} disabled={busy} onClick={() => call(`/api/v1/rentals/${r.id}/extend`, { days: 1 })}>
                       +1 day (${r.price_usd_per_day ?? p.price})
                     </button>
