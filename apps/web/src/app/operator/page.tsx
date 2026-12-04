@@ -1,0 +1,82 @@
+import Link from "next/link";
+import { CodeBlock } from "@/components/CodeBlock";
+
+export const metadata = {
+  title: "become an operator — c0mpute",
+  description:
+    "Set a Linux machine up as a c0mpute node operator in one command: storage, site hosting and desktop rentals, linked to your account. One sudo password, about five minutes.",
+  alternates: { canonical: "https://c0mpute.com/operator" },
+};
+
+export default function OperatorPage() {
+  return (
+    <div className="max-w-3xl mx-auto px-6 py-16 space-y-10">
+      <header className="space-y-2">
+        <h1 className="text-2xl font-bold accent">become an operator</h1>
+        <p className="comment">// one command, one sudo password, about five minutes</p>
+      </header>
+
+      <section className="space-y-3 text-sm leading-7">
+        <p>
+          An operator runs a node on purpose: a machine set up to store data, host sites and rent out desktops, linked
+          to an account so its earnings and controls are in one place. The plain{" "}
+          <Link href="/#run">installer</Link> gets a node onto the network; this sets one up to work.
+        </p>
+        <h2 className="font-bold text-base">1. Make a one-time token</h2>
+        <p>On a machine where you are signed in (<code>c0mpute login</code>):</p>
+        <CodeBlock>{`$ c0mpute fleet token create --name my-machine --expires 30m --max-uses 1`}</CodeBlock>
+        <h2 className="font-bold text-base">2. Run one command on the new machine</h2>
+        <p>As the user the node should run as, not as root:</p>
+        <CodeBlock>{`$ curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...`}</CodeBlock>
+        <p>
+          It asks for your sudo password once, at the start, then runs to the end without another question and
+          finishes with a checklist: linked, guard trusted, worker hosting. It is safe to run again.
+        </p>
+      </section>
+
+      <section className="space-y-3 text-sm leading-7">
+        <h2 className="font-bold text-base">What it sets up</h2>
+        <ul className="list-disc pl-5 space-y-1">
+          <li>Docker if it is missing, and c0mpute itself, linked to your account.</li>
+          <li>Storage and site hosting, sized to the free disk (change it with <code>--hosting-gib</code>).</li>
+          <li>
+            The rent role for desktops, sized to the RAM (<code>--max-rentals</code>), at your price per hour (
+            <code>--rate</code>).
+          </li>
+          <li>
+            A root guard that keeps rented boxes off your LAN, off the machine itself and off cloud metadata
+            addresses, and keeps itself in step when c0mpute upgrades.
+          </li>
+          <li>The worker as a service that survives reboots.</li>
+        </ul>
+        <p className="text-xs text-[var(--color-dim)] leading-6">
+          Optional: <code>--name</code>, <code>--no-rent</code> (storage and hosting only),{" "}
+          <code>--tailscale-authkey</code>, <code>--authorize-key</code>. Every flag:{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/docs/node-operator.md">docs/node-operator.md</a>.
+        </p>
+      </section>
+
+      <section className="space-y-3 text-sm leading-7">
+        <h2 className="font-bold text-base">What earns, and for whom</h2>
+        <ul className="list-disc pl-5 space-y-1">
+          <li>
+            <strong>Storage, site hosting and jobs</strong> earn for any operator. Nobody approves you.
+          </li>
+          <li>
+            <strong>Desktop rentals</strong> are sold on c0mpute&apos;s own machines for now: a rented desktop&apos;s
+            password and screen pass through its host, so a host has to be one we run. The script still prepares
+            your node for it and tells you at the end whether the site is taking rentals from your account.
+          </li>
+        </ul>
+        <p>
+          Know what you are agreeing to: a rented desktop is a container on your machine. The guard blocks it from
+          your network, but its internet traffic leaves from that machine&apos;s connection.
+        </p>
+        <p className="text-xs text-[var(--color-dim)]">
+          → <Link href="/providers">what running a node involves</Link> · <Link href="/dashboard/nodes">your nodes</Link>{" "}
+          · <Link href="/rent/desktop">what a rented desktop is</Link>
+        </p>
+      </section>
+    </div>
+  );
+}
