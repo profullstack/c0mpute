@@ -193,10 +193,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     }
     match words.as_slice() {
         [] | ["ls"] | ["list"] => ls(&h).await,
-        ["add", target] | ["install", target] => add(&h, target, None).await,
+        ["add", target] | ["install", target] => add(&h, target, None).await.map(|_| ()),
         ["add", target, "--key"] | ["add", "--key", target] => {
             let key = read_api_key(&format!("API key for {target} (sent as Authorization: Bearer; stored encrypted): "))?;
-            add(&h, target, Some(key)).await
+            add(&h, target, Some(key)).await.map(|_| ())
         }
         [verb, slug] if valid_slug(slug) => match *verb {
             "rm" | "remove" | "delete" => {
@@ -291,7 +291,44 @@ fn read_api_key(prompt: &str) -> Result<String> {
     Ok(key)
 }
 
-async fn add(h: &Http, target: &str, api_key: Option<String>) -> Result<()> {
+/// `c0mpute mcp add [name] <url|catalog name> [--key]` (mcp_cli.rs): the same add as
+/// `chat plugins add`. The server names the plugin from the URL; a different
+/// `name` becomes its label and the reply says which name `rm`/`get` take.
+pub(crate) async fn mcp_add(name: Option<&str>, target: &str, with_key: bool) -> Result<()> {
+    let h = Http { base: base_url(None), key: require_key()?, http: client()? };
+    let api_key = if with_key { Some(read_api_key(&format!("API key for {target} (sent as Authorization: Bearer; stored encrypted): "))?) } else { None };
+    let slug = add(&h, target, api_key).await?;
+    if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&slug)) {
+        h.send(reqwest::Method::PATCH, &format!("/api/v1/chat/plugins/{slug}"), Some(json!({ "title": n }))).await?;
+        println!("labelled \"{n}\"; manage it as {slug} (c0mpute mcp get|rm|on|off {slug})");
+    }
+    Ok(())
+}
+
+/// `c0mpute mcp get <name>`: one plugin, with its tools.
+pub(crate) async fn mcp_get(slug: &str) -> Result<()> {
+    let h = Http { base: base_url(None), key: require_key()?, http: client()? };
+    let v = h.send(reqwest::Method::GET, "/api/v1/chat/plugins", None).await?;
+    let found = v["plugins"].as_array().and_then(|a| a.iter().find(|p| p["slug"].as_str() == Some(slug)).cloned());
+    let Some(p) = found else {
+        bail!("no MCP server named {slug} on your account (c0mpute mcp list)");
+    };
+    println!("{slug}:");
+    println!("  title:  {}", p["title"].as_str().or(p["name"].as_str()).unwrap_or("?"));
+    println!("  url:    {}", p["url"].as_str().unwrap_or(""));
+    println!("  status: {}", p["status"].as_str().unwrap_or("?"));
+    println!("  auth:   {}", p["auth"].as_str().unwrap_or("?"));
+    let tools = p["tools"].as_array().cloned().unwrap_or_default();
+    println!("  tools:  {}", tools.len());
+    for t in tools {
+        let d = t["description"].as_str().unwrap_or("");
+        let d: String = d.chars().take(90).collect();
+        println!("    {:<22} {d}{}", t["name"].as_str().unwrap_or("?"), if t["destructive"].as_bool() == Some(true) { " [asks first]" } else { "" });
+    }
+    Ok(())
+}
+
+async fn add(h: &Http, target: &str, api_key: Option<String>) -> Result<String> {
     let mut body = add_body(target);
     if let Some(k) = api_key {
         body["api_key"] = Value::String(k);
@@ -316,7 +353,7 @@ async fn add(h: &Http, target: &str, api_key: Option<String>) -> Result<()> {
             println!("{slug} added: {} tools ({})", tools.len(), tools.join(", "));
         }
     }
-    Ok(())
+    Ok(slug.to_string())
 }
 
 async fn ls(h: &Http) -> Result<()> {
@@ -349,7 +386,7 @@ async fn ls(h: &Http) -> Result<()> {
             println!("  {:<16} {}", c["slug"].as_str().unwrap_or("?"), c["description"].as_str().unwrap_or(""));
         }
     }
-    println!("\nany remote MCP server: c0mpute chat plugins add https://…/mcp");
+    println!("\nany remote MCP server: c0mpute mcp add https://…/mcp  (a `claude mcp add --transport http <name> <url>` line works as `c0mpute mcp add ...`)");
     Ok(())
 }
 

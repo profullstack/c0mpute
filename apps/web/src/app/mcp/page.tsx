@@ -38,6 +38,23 @@ export default function McpPage() {
       </header>
 
       <section className="space-y-3">
+        <h2 className="text-lg font-bold accent">one line, like claude mcp add</h2>
+        <p className="leading-relaxed">
+          <code>c0mpute mcp add &lt;url&gt;</code> takes the same line you give Claude Code, so a{" "}
+          <code>claude mcp add --transport http</code> command pastes as is. Example: dbml.db, a free DBML schema
+          checker (validate, review, diagram, DBML to SQL and back), no sign-in:
+        </p>
+        <CodeBlock>{`c0mpute mcp add --transport http dbml https://dbml.db.pit.world/mcp
+c0mpute mcp list            # yours, with tool counts
+c0mpute mcp get dbml        # its tools
+c0mpute mcp off dbml | c0mpute mcp remove dbml`}</CodeBlock>
+        <p className="leading-relaxed">
+          Then ask any c0mpute chat to &quot;validate this DBML&quot; and the model calls dbml.db&apos;s tools. No CLI
+          yet? <code>curl -fsSL https://c0mpute.com/install.sh | sh -s -- --minimal</code>
+        </p>
+      </section>
+
+      <section className="space-y-3">
         <h2 className="text-lg font-bold accent">add a server three ways</h2>
         <p className="comment">// in the chat</p>
         <CodeBlock>{`/plugin add https://example.com/mcp
@@ -45,7 +62,8 @@ export default function McpPage() {
 /plugin rename example Example Docs
 /plugin off example | /plugin rm example`}</CodeBlock>
         <p className="comment">// in a terminal</p>
-        <CodeBlock>{`c0mpute chat plugins add https://example.com/mcp --key
+        <CodeBlock>{`c0mpute mcp add https://example.com/mcp
+c0mpute mcp add https://example.com/mcp --key   # if it takes an API key (asked for, never on the command line)
 c0mpute chat "make me an A4 poster for Friday's meetup"`}</CodeBlock>
         <p className="comment">// over the API</p>
         <CodeBlock>{`POST   /api/v1/chat/plugins          {"url": "https://example.com/mcp", "api_key": "…"}

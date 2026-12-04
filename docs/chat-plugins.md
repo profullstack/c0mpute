@@ -41,6 +41,21 @@ first: the card shows what it wants to run with **approve** / **deny**.
 
 **CLI**
 
+`c0mpute mcp` is shaped like `claude mcp`, so a `claude mcp add --transport
+http <name> <url>` line pastes as is (`--transport http|sse` and `--scope` are
+accepted and ignored; stdio servers and `-H` headers are refused). It manages
+the same account-scoped list as `c0mpute chat plugins`. A `<name>` that differs
+from the slug the server derives from the URL becomes the plugin's label.
+
+```text
+c0mpute mcp add --transport http dbml https://dbml.db.pit.world/mcp
+c0mpute mcp add https://example.com/mcp [--key]
+c0mpute mcp list | get <name> | remove <name> | on <name> | off <name>
+c0mpute mcp serve                          # c0mpute itself as a stdio MCP server (= c0mpute chat mcp)
+```
+
+The longer form still works:
+
 ```text
 c0mpute chat plugins ls
 c0mpute chat plugins add threatcrush        # prints the sign-in link and opens it
