@@ -25,7 +25,7 @@ export type AiMessage = { role: "system" | "user" | "assistant"; content: string
 export type PerMillion = { input_per_m_usd: number; output_per_m_usd: number };
 
 /** What the c0mpute leg returns (the network bills these tokens itself). */
-export type C0mputeAnswer = { text: string; model: string; prompt_tokens: number; completion_tokens: number };
+export type C0mputeAnswer = { text: string; model: string; prompt_tokens: number; completion_tokens: number; finish_reason?: string };
 
 export type AiAnswer = C0mputeAnswer & {
   /** "c0mpute", "openai" or "anthropic". */
@@ -138,6 +138,13 @@ export type AiRunRequest = {
   isFinal?: (e: unknown) => boolean;
   /** c0mpute only, with its long waits (nobody would pay for a fallback). */
   noFallback?: boolean;
+  /**
+   * This caller's own c0mpute waits, in place of the shared ones: a background
+   * job (rent-a-builder) that asks for a whole file gets nothing until the
+   * file is done, so 20 s to a first token can never be met.
+   */
+  firstTokenMs?: number;
+  budgetMs?: number;
 };
 
 export function createAiFallback(opts: AiFallbackOptions = {}) {
@@ -180,7 +187,7 @@ export function createAiFallback(opts: AiFallbackOptions = {}) {
    */
   async function run(onC0mpute: (limits: { firstTokenMs: number; deadline: number }) => Promise<C0mputeAnswer>, req: AiRunRequest): Promise<AiAnswer> {
     const now = opts.now ?? Date.now;
-    const limits = { firstTokenMs, deadline: now() + budgetMs };
+    const limits = { firstTokenMs: req.firstTokenMs ?? firstTokenMs, deadline: now() + (req.budgetMs ?? budgetMs) };
     if (!paid.length || req.noFallback) {
       const r = await onC0mpute(paid.length ? { firstTokenMs: NO_FALLBACK_FIRST_TOKEN_MS, deadline: Infinity } : limits);
       return { ...r, provider: "c0mpute", cost_usd: 0, cost_line: null, fallback_reason: null };

@@ -58,7 +58,9 @@ export const MAX_TOTAL_BYTES = 900_000;
 export const MAX_TOKENS = { plan: 1500, pick: 400, file: 6000 } as const;
 /** Bounds one call's input for the cap check (prompts are cut to fit). */
 export const MAX_INPUT_TOKENS = 12_000;
-export const MAX_CALLS_PER_RUN = 40;
+export const MAX_CALLS_PER_RUN = 60;
+/** Times a file whose answer was cut off (the model hit its output limit) is continued before it is kept as it is. */
+export const MAX_CONTINUES = 3;
 export const FIX_ROUNDS = 2;
 export const MAX_FIX_FILES = 4;
 export const MAX_REVISE_FILES = 8;
@@ -198,6 +200,37 @@ export function extractCode(text: string): string {
   const open = /^```[^\n`]*\n([\s\S]*)$/.exec(t);
   if (open) return open[1]!.replace(/\s+$/, "") + "\n";
   return t ? `${t}\n` : "";
+}
+
+/** True when the answer opens a fenced block and never closes it: the model ran out of output mid-file. */
+export function isCutOff(text: string): boolean {
+  const t = text
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/^[\s\S]*?<\/think>/i, "")
+    .trim();
+  const fences = t.match(/^```/gm)?.length ?? 0;
+  return fences % 2 === 1;
+}
+
+/** A cut-off file without its last, half-written line (so a continuation starts on a clean line). */
+export function wholeLines(code: string): string {
+  const body = code.replace(/\s+$/, "");
+  const nl = body.lastIndexOf("\n");
+  return nl < 0 ? "" : `${body.slice(0, nl)}\n`;
+}
+
+/** Join a cut-off file and its continuation, dropping lines the model repeated at the seam. */
+export function joinContinuation(head: string, more: string): string {
+  const a = head.replace(/\s+$/, "").split("\n");
+  const b = more.replace(/^\n+/, "").split("\n");
+  let overlap = 0;
+  for (let n = Math.min(8, a.length, b.length); n > 0; n--) {
+    if (a.slice(-n).every((line, i) => line.trim() === b[i]!.trim()) && a.slice(-n).some((line) => line.trim())) {
+      overlap = n;
+      break;
+    }
+  }
+  return `${a.join("\n")}\n${b.slice(overlap).join("\n").replace(/\s+$/, "")}\n`;
 }
 
 const SEG = "[A-Za-z0-9_-][A-Za-z0-9._-]{0,80}";
@@ -368,7 +401,7 @@ function writeOrder(path: string): number {
   return 2;
 }
 
-const STACK_RULES = `Constraints for this builder (v1): a static web app. HTML, CSS and plain JavaScript ES modules, all under public/ (public/index.html is the home page), no build step, no npm dependencies, no server code, no external CDNs. It may be an installable PWA (public/manifest.webmanifest and a service worker). Put logic worth testing in public/js/*.js modules that do not touch the DOM when imported, and write unit tests in test/*.test.js with node:test and node:assert/strict that import those modules (for example "../public/js/logic.js"). README.md says what it is and how to run the tests (npm test). Plain, specific copy; no lorem ipsum; no em dashes.`;
+const STACK_RULES = `Constraints for this builder (v1): a static web app. HTML, CSS and plain JavaScript ES modules, all under public/ (public/index.html is the home page), no build step, no npm dependencies, no server code, no external CDNs. It may be an installable PWA (public/manifest.webmanifest and a service worker). Put logic worth testing in public/js/*.js modules that do not touch the DOM when imported, and write unit tests in test/*.test.js with node:test and node:assert/strict that import those modules (for example "../public/js/logic.js"). Keep every file short enough to write in one answer: about 250 lines at most, and a test file has at most 10 short tests. README.md says what it is and how to run the tests (npm test). Plain, specific copy; no lorem ipsum; no em dashes.`;
 
 export function createBuilderService(d: BuilderDeps) {
   const now = () => d.now?.() ?? new Date();
@@ -476,7 +509,7 @@ export function createBuilderService(d: BuilderDeps) {
         fallback += Math.max(0, r.cost_usd ?? 0);
         fallbackLines.push(r.cost_line ?? `fallback: ${r.provider} ${r.model}, ${r.prompt_tokens + r.completion_tokens} tokens, ${usd(r.cost_usd ?? 0)}`);
         await step("fallback", `${r.provider} ${r.model} answered (c0mpute did not in time), ${usd(r.cost_usd ?? 0)} at list price`);
-        return r.text;
+        return { text: r.text, cut: r.finish_reason === "length" || r.completion_tokens >= max + FALLBACK_OUTPUT_ALLOWANCE };
       }
       prompt += r.prompt_tokens;
       completion += r.completion_tokens;
@@ -486,7 +519,7 @@ export function createBuilderService(d: BuilderDeps) {
         priceOf = pr;
         inference += (r.prompt_tokens * pr.input_per_m_usd + r.completion_tokens * pr.output_per_m_usd) / 1e6;
       }
-      return r.text;
+      return { text: r.text, cut: r.finish_reason === "length" || r.completion_tokens >= max };
     };
 
     const brief = () =>
@@ -515,12 +548,10 @@ export function createBuilderService(d: BuilderDeps) {
           shown.push(`=== ${f.path} ===\n${body}`);
         }
         const current = files.find((f) => f.path === t.path);
-        const text = await ask(
+        const system = `You are a senior web developer writing one file of a small app. ${STACK_RULES} Answer with only the complete content of the requested file in one fenced code block, no explanation. Reference only files in the plan, with relative paths.`;
+        const first = await ask(
           [
-            {
-              role: "system",
-              content: `You are a senior web developer writing one file of a small app. ${STACK_RULES} Answer with only the complete content of the requested file in one fenced code block, no explanation. Reference only files in the plan, with relative paths.`,
-            },
+            { role: "system", content: system },
             {
               role: "user",
               content: `${brief()}\nFiles in the app:\n${planList()}\n\n${shown.length ? `Already written:\n${shown.join("\n\n")}\n\n` : ""}${current && context ? `Current ${t.path}:\n${current.text.slice(0, 12_000)}\n\n` : ""}${context ? `${context}\n\n` : ""}Write the complete file ${t.path} (${t.purpose}).`,
@@ -528,7 +559,29 @@ export function createBuilderService(d: BuilderDeps) {
           ],
           MAX_TOKENS.file,
         );
-        let code = extractCode(text);
+        let code = extractCode(first.text);
+        // The model ran out of output mid-file: a half-written script fails
+        // its syntax check and a rewrite hits the same limit, so have it carry
+        // on from the last whole line instead (2026-12-04: a 15 KB test file
+        // was cut at the limit three times and the app never deployed).
+        let cut = first.cut || isCutOff(first.text);
+        for (let n = 0; cut && code.trim() && n < MAX_CONTINUES; n++) {
+          const head = wholeLines(code);
+          if (!head.trim() || Buffer.byteLength(head, "utf8") > MAX_FILE_BYTES) break;
+          await step("write", `${t.path}: the answer was cut off at ${Buffer.byteLength(head, "utf8")} bytes; continuing it`);
+          const more = await ask(
+            [
+              { role: "system", content: `You are a senior web developer finishing one file of a small app that was cut off part way. ${STACK_RULES} Answer with only the rest of the file in one fenced code block, starting with the line that comes right after the last line shown. Do not repeat what is already written and do not explain. Finish the file soon: close what is open and stop.` },
+              { role: "user", content: `${brief()}\nFiles in the app:\n${planList()}\n\nThe file ${t.path} (${t.purpose}) so far, cut off after its last line:\n\`\`\`\n${head.length > 20_000 ? `...(start cut)\n${head.slice(-20_000)}` : head}\`\`\`\n\nWrite the rest of ${t.path}.` },
+            ],
+            MAX_TOKENS.file,
+          );
+          const rest = extractCode(more.text);
+          if (!rest.trim()) break;
+          code = joinContinuation(head, rest);
+          cut = more.cut || isCutOff(more.text);
+        }
+        if (cut) await step("write", `${t.path}: still cut off after ${MAX_CONTINUES} continuations; kept as it is`);
         if (Buffer.byteLength(code, "utf8") > MAX_FILE_BYTES) code = code.slice(0, MAX_FILE_BYTES);
         if (!code.trim()) {
           await step("write", `${t.path}: the model wrote nothing; skipped`);
@@ -575,7 +628,7 @@ export function createBuilderService(d: BuilderDeps) {
         ],
         MAX_TOKENS.pick,
       );
-      const o = parseJsonObject(answer) ?? {};
+      const o = parseJsonObject(answer.text) ?? {};
       const change: { path: string; purpose: string }[] = [];
       for (const x of Array.isArray(o.files) ? o.files : []) {
         const r = (x && typeof x === "object" ? x : { path: x }) as Record<string, unknown>;
@@ -600,7 +653,7 @@ export function createBuilderService(d: BuilderDeps) {
           ],
           MAX_TOKENS.plan,
         );
-        const o = parseJsonObject(answer);
+        const o = parseJsonObject(answer.text);
         const listed: { path: string; purpose: string }[] = [];
         for (const x of Array.isArray(o?.files) ? o!.files : []) {
           const r = (x && typeof x === "object" ? x : {}) as Record<string, unknown>;

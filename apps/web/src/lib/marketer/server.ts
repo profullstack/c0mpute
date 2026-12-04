@@ -72,7 +72,7 @@ const tokensOf = (s: string) => Math.ceil(s.length / 4);
  * a cost line; the services put that cost into the 2x fee. A 402 from the
  * network means the balance cannot pay: OutOfBalance (stop, never fall back).
  */
-export function renterLlm(models: () => string[], temperature: number, feature = "rent", ai: AiFallback = aiFallback()) {
+export function renterLlm(models: () => string[], temperature: number, feature = "rent", ai: AiFallback = aiFallback(), waits: { firstTokenMs?: number; budgetMs?: number } = {}) {
   return async (subject: string, messages: LlmMessage[], maxTokens: number): Promise<LlmResult> => {
     const upstream = infernetFor(billingSubject({ coinpay_sub: subject }));
     const onC0mpute = async (limits: { firstTokenMs: number; deadline: number }) => {
@@ -88,6 +88,7 @@ export function renterLlm(models: () => string[], temperature: number, feature =
             model: r.model || model,
             prompt_tokens: Number(r.usage?.prompt_tokens) || Math.ceil(input / 4),
             completion_tokens: Number(r.usage?.completion_tokens) || tokensOf(r.text),
+            finish_reason: r.finishReason,
           };
         } catch (e) {
           if (e instanceof UpstreamError && e.status === 402) throw new OutOfBalance("your balance cannot pay for inference; top up and resume");
@@ -96,8 +97,8 @@ export function renterLlm(models: () => string[], temperature: number, feature =
       }
       throw last instanceof Error ? last : new Error("no c0mpute model answered in time");
     };
-    const r = await ai.run(onC0mpute, { messages, maxTokens, temperature, feature, isFinal: (e) => e instanceof OutOfBalance });
-    return { text: r.text, model: r.model, prompt_tokens: r.prompt_tokens, completion_tokens: r.completion_tokens, provider: r.provider, cost_usd: r.cost_usd, cost_line: r.cost_line };
+    const r = await ai.run(onC0mpute, { messages, maxTokens, temperature, feature, isFinal: (e) => e instanceof OutOfBalance, ...waits });
+    return { text: r.text, model: r.model, prompt_tokens: r.prompt_tokens, completion_tokens: r.completion_tokens, provider: r.provider, cost_usd: r.cost_usd, cost_line: r.cost_line, finish_reason: r.finish_reason };
   };
 }
 

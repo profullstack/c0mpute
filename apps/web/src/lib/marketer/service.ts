@@ -76,6 +76,8 @@ export type LlmResult = {
   cost_usd?: number;
   /** The cost-breakdown line for a paid fallback. */
   cost_line?: string | null;
+  /** Why the model stopped, when the node says: "length" means it hit its output limit mid-answer. */
+  finish_reason?: string;
 };
 /** True when a paid provider answered (its cost is ours, so it goes in the fee). */
 export const isFallback = (r: LlmResult) => !!r.provider && r.provider !== "c0mpute";
