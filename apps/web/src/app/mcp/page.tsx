@@ -90,6 +90,42 @@ DELETE /api/v1/chat/plugins/example`}</CodeBlock>
         </ul>
       </section>
 
+      <section className="space-y-2" id="key-faq">
+        <h2 className="text-lg font-bold accent">connecting with a key: FAQ</h2>
+        <dl className="space-y-2 leading-relaxed">
+          <dt className="font-bold">It says the server &quot;needs a key and has no OAuth sign-in&quot;.</dt>
+          <dd>
+            The server answered 401 and offers no sign-in. Add it with its key: the key box in the plugins panel,{" "}
+            <code>/plugin add &lt;url&gt;</code> (it asks for the key), or <code>c0mpute chat plugins add &lt;url&gt; --key</code>.
+          </dd>
+          <dt className="font-bold">It says the server &quot;refused that API key&quot;.</dt>
+          <dd>
+            The key is sent as <code>Authorization: Bearer &lt;key&gt;</code> and the server answered 401 or 403. Check the key.
+            A server that wants a custom header such as <code>X-API-Key</code> is not supported yet. Nothing was saved.
+          </dd>
+          <dt className="font-bold">How do I paste the key?</dt>
+          <dd>The key alone. A leading &quot;Bearer &quot; is removed for you; spaces or line breaks inside it are refused.</dd>
+          <dt className="font-bold">How do I change or remove a key?</dt>
+          <dd>
+            <code>/plugin key &lt;name&gt;</code> again: the new key is checked before the old one is replaced.{" "}
+            <code>/plugin key &lt;name&gt; clear</code> removes it.
+          </dd>
+          <dt className="font-bold">My MCP server only runs locally (npx, stdio).</dt>
+          <dd>It has no URL to add. Host it behind https with a Bearer check and add that URL with its key.</dd>
+          <dt className="font-bold">My plugin switched itself off.</dt>
+          <dd>
+            Five failed calls in a row, or three calls blocked for pointing at a private or internal address, turn a plugin off.
+            Fix the cause (key, sign-in, server down, a public https address) and run <code>/plugin on &lt;name&gt;</code>.
+          </dd>
+          <dt className="font-bold">It says tool-using chats are on a waitlist, or I hit a cap.</dt>
+          <dd>
+            When the network&apos;s GPUs are busy, new tool-using chats wait and nothing is charged; try again in a few minutes.
+            Each account also has tool-step caps (120 an hour, 600 a day) and a $5 a day cap on what tool-using chats cost.
+            Plain chat keeps working through all of these.
+          </dd>
+        </dl>
+      </section>
+
       <section className="space-y-2">
         <h2 className="text-lg font-bold accent">for developers</h2>
         <p className="leading-relaxed">

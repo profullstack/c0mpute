@@ -1,4 +1,4 @@
-import { addPlugin, catalogFor, connectLink, pluginErr } from "@/lib/chat/plugins";
+import { addPlugin, catalogFor, connectLink, isBlocked, noteBlockedAttempt, pluginErr } from "@/lib/chat/plugins";
 import { publicPlugin } from "@/lib/chat/plugin-store";
 import { currentUser, json, pluginStore, rateLimit, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
 
@@ -42,6 +42,8 @@ export async function POST(req: Request) {
     const pub = publicPlugin(p, siteUrl());
     return json({ plugin: pub, connect_url: pub.connected ? null : connectLink(user.id, p.slug) }, 201);
   } catch (e) {
+    // A server at a private or internal address: refused as before, and counted (launch brakes).
+    if (isBlocked(e)) await noteBlockedAttempt(user.id, target);
     return pluginErr(e);
   }
 }
