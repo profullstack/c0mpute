@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { createApp, VERSION } from './api.ts';
 import { loadConfig, type Config } from './config.ts';
-import { connect, migrate } from './db.ts';
+import { migrate, openDb } from './db.ts';
 import { createStorage } from './storage.ts';
 import { scrub } from './util.ts';
 
@@ -19,12 +19,12 @@ async function loadFooter(host: string): Promise<string> {
 
 export async function startServer(over: Partial<Config> = {}) {
   const cfg = loadConfig(over);
-  const sql = connect(cfg.databaseUrl);
-  const applied = await migrate(sql);
+  const db = openDb(cfg);
+  const applied = await migrate(db);
   if (applied.length) console.log(`[queue] applied migrations: ${applied.join(', ')}`);
   if (cfg.storage === 'local') mkdirSync(cfg.localDir, { recursive: true });
   const storage = createStorage(cfg);
-  const { app, core } = createApp({ sql, cfg, storage }, { footer: await loadFooter(new URL(cfg.publicUrl).host) });
+  const { app, core } = createApp({ db, cfg, storage }, { footer: await loadFooter(new URL(cfg.publicUrl).host) });
 
   // Expiry recovery runs on startup and periodically, including while no workers are polling.
   let stopped = false;
@@ -55,15 +55,15 @@ export async function startServer(over: Partial<Config> = {}) {
     maxRequestBodySize: cfg.maxInputBytes * 4 + 1024 * 1024,
     idleTimeout: 120,
   });
-  console.log(`[queue] c0mpute queue ${VERSION} on ${server.hostname}:${server.port}, public ${cfg.publicUrl}, storage ${storage.driver}`);
+  console.log(`[queue] c0mpute queue ${VERSION} on ${server.hostname}:${server.port}, public ${cfg.publicUrl}, storage ${storage.driver}, database ${db.kind}`);
 
   const stop = async () => {
     stopped = true;
     timers.forEach(clearInterval);
     await server.stop();
-    await sql.end({ timeout: 5 });
+    await db.end();
   };
-  return { cfg, sql, core, server, stop, url: `http://127.0.0.1:${server.port}` };
+  return { cfg, db, core, server, stop, url: `http://127.0.0.1:${server.port}` };
 }
 
 if (import.meta.main) {

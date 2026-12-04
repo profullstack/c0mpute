@@ -46,11 +46,12 @@ export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
     presets: PRESETS.map((p) => ({ id: presetId(p), name: p.name, version: p.version, description: p.description, ext: p.ext })),
     worker_protocols: PROTOCOL_VERSIONS,
     storage: storage.driver,
+    database: ctx.db.kind,
   });
 
   app.get('/healthz', async (c) => {
-    await ctx.sql`select 1`;
-    return c.json({ ok: true, version: VERSION });
+    await ctx.db.call('c0q_auth', { hash: '' });
+    return c.json({ ok: true, version: VERSION, database: ctx.db.kind });
   });
   app.get('/v1/limits', (c) => c.json(limits()));
   app.get('/v1/presets', (c) => c.json({ presets: limits().presets }));
@@ -111,7 +112,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
   });
   admin.get('/overview', async (c) => c.json(await core.overview()));
   admin.post('/tenants', async (c) => c.json(await core.createTenant(await readBody(c)), 201));
-  admin.get('/tenants', async (c) => c.json({ tenants: await ctx.sql`select * from tenants order by created_at` }));
+  admin.get('/tenants', async (c) => c.json({ tenants: await core.listTenants() }));
   admin.patch('/tenants/:id', async (c) => c.json(await core.updateTenant(c.req.param('id'), await readBody(c))));
   admin.post('/keys', async (c) => c.json(await core.createKey(await readBody(c)), 201));
   admin.post('/workers', async (c) => c.json(await core.createWorker(await readBody(c)), 201));

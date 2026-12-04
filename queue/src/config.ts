@@ -5,6 +5,11 @@ export interface Config {
   port: number;
   publicUrl: string;
   databaseUrl: string;
+  /** c0mpute db (PostgreSQL on the c0mpute network) base URL. When set it is used instead of databaseUrl. */
+  c0mputeDbUrl: string;
+  c0mputeDbToken: string;
+  /** Seconds a key lookup may be reused; spares a round trip per request on a remote database. */
+  authCacheSeconds: number;
   /** Bootstrap operator credential. Empty disables it. */
   adminKey: string;
   leaseSeconds: number;
@@ -47,6 +52,9 @@ export function loadConfig(over: Partial<Config> = {}, env: Record<string, strin
     port,
     publicUrl: (env.PUBLIC_URL ?? `http://127.0.0.1:${port}`).replace(/\/+$/, ''),
     databaseUrl: env.DATABASE_URL ?? 'postgres://127.0.0.1:5432/c0mpute_queue',
+    c0mputeDbUrl: (env.C0MPUTE_DB_URL ?? '').replace(/\/+$/, ''),
+    c0mputeDbToken: env.C0MPUTE_DB_TOKEN ?? '',
+    authCacheSeconds: num('AUTH_CACHE_SECONDS', env.C0MPUTE_DB_URL ? 15 : 0),
     adminKey: env.QUEUE_ADMIN_KEY ?? '',
     leaseSeconds: num('LEASE_SECONDS', 90),
     renewSeconds: num('RENEW_SECONDS', 20),

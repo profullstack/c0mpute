@@ -48,4 +48,10 @@ jobs:
         env:
           PGUSER: postgres
           TEST_DATABASE_URL: postgres://127.0.0.1:5432/c0q_test
+      - name: Same suite through the c0mpute db driver
+        run: bun test
+        env:
+          PGUSER: postgres
+          TEST_DB_DRIVER: http
+          TEST_DATABASE_URL: postgres://127.0.0.1:5432/c0q_test
       - run: bun run build:cli
