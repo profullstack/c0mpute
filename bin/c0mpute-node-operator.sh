@@ -275,12 +275,17 @@ fi
 # ---------------------------------------------------------------- 6. extras
 if [ -n "$TS_KEY" ]; then
   say "tailscale"
-  command -v tailscale >/dev/null || curl -fsSL https://tailscale.com/install.sh | sudo sh >/dev/null
+  if ! command -v tailscale >/dev/null; then
+    # Tailscale's own installer, saved to a file first so a cut-off download cannot run half a script as root.
+    TS_SH="$(mktemp)"; curl -fsSL https://tailscale.com/install.sh -o "$TS_SH"
+    sudo sh "$TS_SH" >/dev/null; rm -f "$TS_SH"
+  fi
   sudo tailscale up --authkey "$TS_KEY" ${NAME:+--hostname "$(printf '%s' "$NAME" | cut -d. -f1)"} && tailscale ip -4 | head -1
 fi
 if [ -n "$W3BS_TOKEN" ]; then
   say "w3bs fleet"
-  curl -fsSL https://w3bs.org/install.sh | W3BS_YES=1 sh >/dev/null 2>&1
+  W3_SH="$(mktemp)"; curl -fsSL https://w3bs.org/install.sh -o "$W3_SH"
+  W3BS_YES=1 sh "$W3_SH" >/dev/null 2>&1; rm -f "$W3_SH"
   [ -f "$HOME_DIR/.config/w3bs/fleet.json" ] && echo "already in a fleet" || "$HOME_DIR/.local/bin/w3bs" fleet join "$W3BS_TOKEN" ${NAME:+--name "$(printf '%s' "$NAME" | cut -d. -f1-2)"} 2>&1 | tail -1
 fi
 if [ -n "$AUTH_KEY" ]; then
