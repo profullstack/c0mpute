@@ -11,6 +11,7 @@ const staticPages: MetadataRoute.Sitemap = [
   { url: `${BASE}/protocol`,           priority: 0.9,  changeFrequency: "monthly" },
   { url: `${BASE}/solutions`,          priority: 0.9,  changeFrequency: "weekly"  },
   ...SOLUTIONS.map((s) => ({ url: `${BASE}${solutionPath(s)}`, priority: 0.9, changeFrequency: "weekly" as const })),
+  { url: `${BASE}/backups`,            priority: 0.8,  changeFrequency: "monthly" },
   { url: `${BASE}/scallion`,           priority: 0.8,  changeFrequency: "monthly" },
   { url: `${BASE}/providers`,          priority: 0.9,  changeFrequency: "monthly" },
   { url: `${BASE}/agents`,             priority: 0.8,  changeFrequency: "monthly" },
