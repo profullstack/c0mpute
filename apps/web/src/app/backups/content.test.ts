@@ -23,7 +23,7 @@ test("the competitor claim is a dated quote from their own policy page", () => {
 test("Backblaze policy, company update, and B2 browser test stay distinct and attributed", () => {
   expect(CEO_UPDATE_URL).toContain("reddit.com/r/backblaze/");
   expect(CEO_UPDATE_NOTE).toContain("December 3, 2026");
-  expect(CEO_UPDATE_NOTE).toContain("does not sell data stored with it");
+  expect(CEO_UPDATE_NOTE).toContain("does not sell data customers store with it");
   expect(B2_TRACKING_REPORT_URL).toContain("privacyaffairs.com/backblaze-b2-file-names-linkedin");
   expect(B2_TRACKING_REPORT_NOTE).toContain("one-account, one-browser test");
   expect(B2_TRACKING_REPORT_NOTE).toContain("file names");
