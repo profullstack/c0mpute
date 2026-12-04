@@ -270,6 +270,77 @@ export function packageJson(site: string): BuildFile {
   return { path: "package.json", text: `${JSON.stringify({ name: site, private: true, type: "module", scripts: { test: "node --test" } }, null, 2)}\n` };
 }
 
+/** `/js/app.js` as seen from `public/js/other.js` or `public/index.html`: a path relative to the file that names it. */
+function relativeRef(from: string, ref: string, dotted = false): string {
+  const m = /^([^?#]*)(.*)$/.exec(ref)!;
+  const dir = from.split("/").slice(1, -1);
+  const to = m[1]!.replace(/^\/+/, "").split("/").filter(Boolean);
+  let same = 0;
+  while (same < dir.length && same < to.length - 1 && dir[same] === to[same]) same++;
+  const rel = [...dir.slice(same).map(() => ".."), ...to.slice(same)].join("/") || ".";
+  return `${dotted && !rel.startsWith(".") ? "./" : ""}${rel === "." ? "./" : rel}${m[2]}`;
+}
+
+/**
+ * c0mpute hosting serves a site under /s/<id>/, so a reference that starts
+ * with "/" (which the model writes by habit) points at the gateway's root and
+ * 404s: a build shipped with an empty menu because `import ... from
+ * "/js/menu.js"` never loaded (2026-12-04). Rewrite every root reference we
+ * can see to a relative one: src/href in HTML, imports and the service worker
+ * registration in scripts, url() in CSS, and the manifest's start_url, scope
+ * and icons. Returns the files and how many references changed.
+ */
+export function relativeRoots(files: BuildFile[]): { files: BuildFile[]; changed: number } {
+  let changed = 0;
+  const PAGE = "public/index.html";
+  const have = new Set(files.map((f) => f.path));
+  const root = (ref: string) => /^\/(?!\/)/.test(ref);
+  const out = files.map((f) => {
+    if (!f.path.startsWith("public/")) return f;
+    const ext = f.path.split(".").pop()?.toLowerCase();
+    let text = f.text;
+    // Imports resolve against the file that names them; everything else a
+    // script names (fetch, register, cache lists) resolves against the page,
+    // which v1 keeps at the site's top level.
+    const swap = (re: RegExp, dotted: boolean, base = f.path, only?: (ref: string) => boolean) => {
+      text = text.replace(re, (all: string, pre: string, ref: string, post: string) => {
+        if (!root(ref) || (only && !only(ref))) return all;
+        changed++;
+        return `${pre}${relativeRef(base, ref, dotted)}${post}`;
+      });
+    };
+    const script = () => {
+      swap(/(\bfrom\s*["'])([^"']+)(["'])/g, true);
+      swap(/(\bimport\s*\(?\s*["'])([^"']+)(["'])/g, true);
+      swap(/(\.register\(\s*["'`])([^"'`]+)(["'`])/g, false, PAGE);
+      // Any other quoted root path that names a file of this app ("/index.html" in a cache list).
+      swap(/(["'`])(\/[A-Za-z0-9._~/-]+)(["'`])/g, false, PAGE, (ref) => have.has(`public${ref}`));
+    };
+    if (ext === "html") {
+      swap(/(\b(?:src|href|action|poster)\s*=\s*["'])([^"'<>]+)(["'])/gi, false);
+      script();
+    } else if (ext === "js" || ext === "mjs") {
+      script();
+    } else if (ext === "css") {
+      swap(/(\burl\(\s*["']?)([^"')\s]+)(["']?\s*\))/gi, false);
+    } else if (ext === "webmanifest" || (ext === "json" && /manifest/.test(f.path))) {
+      try {
+        const o = JSON.parse(text) as Record<string, unknown>;
+        const before = changed;
+        for (const k of ["start_url", "scope", "id"]) if (typeof o[k] === "string" && root(o[k] as string)) (o[k] = relativeRef(f.path, o[k] as string, true)), changed++;
+        for (const list of [o.icons, o.screenshots, o.shortcuts]) {
+          for (const x of Array.isArray(list) ? (list as Record<string, unknown>[]) : []) {
+            for (const k of ["src", "url"]) if (x && typeof x[k] === "string" && root(x[k] as string)) (x[k] = relativeRef(f.path, x[k] as string)), changed++;
+          }
+        }
+        if (changed > before) text = `${JSON.stringify(o, null, 2)}\n`;
+      } catch {}
+    }
+    return text === f.text ? f : { path: f.path, text };
+  });
+  return { files: out, changed };
+}
+
 /** Problems a static check finds: a missing index.html, links to files that do not exist, broken JSON, bad imports. */
 export function staticProblems(files: BuildFile[]): string[] {
   const have = new Set(files.map((f) => f.path));
@@ -290,6 +361,13 @@ export function staticProblems(files: BuildFile[]): string[] {
   };
   for (const f of files) {
     const ext = f.path.split(".").pop()?.toLowerCase();
+    if (f.path.startsWith("public/") && (ext === "html" || ext === "js" || ext === "mjs")) {
+      // A service worker is registered against the page, and an app that names one it never wrote is not installable.
+      for (const m of f.text.matchAll(/\.register\(\s*["'`]([^"'`$]+)["'`]/g)) {
+        const p = resolve("public/index.html", m[1]!.trim());
+        if (p && p.startsWith("public/") && !have.has(p)) out.push(`${f.path} registers the service worker ${m[1]} but ${p} does not exist`);
+      }
+    }
     if (ext === "html") {
       for (const m of f.text.matchAll(/\b(?:src|href)\s*=\s*["']([^"'<>]+)["']/gi)) {
         const p = resolve(f.path, m[1]!.trim());
@@ -401,7 +479,7 @@ function writeOrder(path: string): number {
   return 2;
 }
 
-const STACK_RULES = `Constraints for this builder (v1): a static web app. HTML, CSS and plain JavaScript ES modules, all under public/ (public/index.html is the home page), no build step, no npm dependencies, no server code, no external CDNs. It may be an installable PWA (public/manifest.webmanifest and a service worker). Put logic worth testing in public/js/*.js modules that do not touch the DOM when imported, and write unit tests in test/*.test.js with node:test and node:assert/strict that import those modules (for example "../public/js/logic.js"). Keep every file short enough to write in one answer: about 250 lines at most, and a test file has at most 10 short tests. README.md says what it is and how to run the tests (npm test). Plain, specific copy; no lorem ipsum; no em dashes.`;
+const STACK_RULES = `Constraints for this builder (v1): a static web app. HTML, CSS and plain JavaScript ES modules, all under public/ (public/index.html is the home page), no build step, no npm dependencies, no server code, no external CDNs. The site is served from a folder, not from a domain root, so every link, script, import, fetch, manifest entry and service worker path is relative (js/app.js, ./logic.js, ./), never one that starts with "/". It may be an installable PWA (public/manifest.webmanifest and a service worker). Put logic worth testing in public/js/*.js modules that do not touch the DOM when imported, and write unit tests in test/*.test.js with node:test and node:assert/strict that import those modules (for example "../public/js/logic.js"). Keep every file short enough to write in one answer: about 250 lines at most, and a test file has at most 10 short tests. README.md says what it is and how to run the tests (npm test). Plain, specific copy; no lorem ipsum; no em dashes.`;
 
 export function createBuilderService(d: BuilderDeps) {
   const now = () => d.now?.() ?? new Date();
@@ -689,7 +767,14 @@ export function createBuilderService(d: BuilderDeps) {
       if (files.filter((f) => f.path !== "package.json").length > MAX_FILES) throw new Error(`more than ${MAX_FILES} files; ask for something smaller`);
       files = [packageJson(b.site), ...files.filter((f) => f.path !== "package.json")];
 
-      // 3. Check, and fix what fails.
+      // 3. Check, and fix what fails. Root references ("/js/app.js") are made
+      // relative first: the site is served under a folder, not at a root.
+      const relative = async () => {
+        const r = relativeRoots(files);
+        files = r.files;
+        if (r.changed) await step("write", `made ${r.changed} root reference${r.changed === 1 ? "" : "s"} relative (the site is served under a folder)`);
+      };
+      await relative();
       tests = await check();
       for (let round = 0; round < FIX_ROUNDS && !tests.passed && (tests.ran || tests.problems.length); round++) {
         const failure = `These checks failed:\n${tests.problems.map((p) => `- ${p}`).join("\n")}${tests.ran ? `\nContainer output (node --check, then node --test):\n${tail(tests.output, 4000)}` : ""}`;
@@ -698,6 +783,7 @@ export function createBuilderService(d: BuilderDeps) {
         await step("fix", `round ${round + 1}: rewriting ${change.map((c) => c.path).join(", ")}`);
         await writeFiles(change, failure);
         files = [packageJson(b.site), ...files.filter((f) => f.path !== "package.json")];
+        await relative();
         tests = await check();
       }
 
