@@ -20,7 +20,9 @@
 //! * `GET  /storage/v1/sealed/{site_id}` network status (copies), plus upload
 //!   progress when a ticket is sent
 //! * `POST /storage/v1/sealed/{site_id}/finish` body `{"record": SiteRecord}`:
-//!   verify and publish
+//!   verify and publish. 200 `"status": "published"`, or 202
+//!   `"status": "publishing"` when the publish is still running after
+//!   [`FINISH_WAIT`] (it goes on; the GET above shows when it is done)
 //!
 //! Off unless the operator names the ticket issuer's ed25519 public key
 //! (`[hosting] sealed_ingest_issuer`, or `C0MPUTE_SEALED_INGEST_ISSUER`).
@@ -69,6 +71,19 @@ static LEDGER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// At most two objects are hashed and published at once (each up to
 /// [`MAX_OBJECT_BYTES`] in memory).
 static PUBLISH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// How long `finish` waits for the publish before it answers 202
+/// "publishing" (the publish goes on in its own task). Well under what a
+/// proxy in front of the gateway allows a request.
+const FINISH_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// A publish still running after this is given up, so it stops holding one
+/// of the [`PUBLISH`] slots; the staged bytes stay for another `finish`.
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How a publish ended: done, or the response that refuses.
+type PublishOutcome = Result<(), (StatusCode, String)>;
+/// Publishes under way, by `<upload>/<site id>`.
+static PUBLISHING: std::sync::Mutex<BTreeMap<String, tokio::sync::watch::Receiver<Option<PublishOutcome>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 /// Turn app uploads on (a 64-hex ed25519 issuer key) or off (empty). Staged
 /// bytes live under `dir`. Returns false when the key is not usable.
@@ -405,59 +420,139 @@ async fn finish(State(h): State<Hosting>, AxPath(site_id): AxPath<String>, heade
     if !record.verify() {
         return refuse(StatusCode::FORBIDDEN, "record signature does not verify");
     }
-    let path = staged_path(&cfg.dir, &t.upload, &site_id);
     {
         let _g = LEDGER_LOCK.lock().await;
         let l = load_ledger(&cfg.dir, &t.upload).await;
         if l.published.contains_key(&site_id) {
-            return reply(StatusCode::OK, network_status(&h, &site_id).await);
+            return published_reply(&h, &site_id).await;
         }
         if !l.objects.contains(&site_id) {
             return refuse(StatusCode::NOT_FOUND, "nothing was uploaded for this object under this ticket");
         }
     }
-    let _permit = match PUBLISH.acquire().await {
-        Ok(p) => p,
-        Err(_) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "shutting down"),
+    // The publish runs in its own task: it is not cut short when the app's
+    // connection goes away halfway, and this request never waits on it for
+    // longer than `FINISH_WAIT`. A second `finish` for the same object joins
+    // the publish under way.
+    let key = format!("{}/{}", t.upload, site_id);
+    let mut done = {
+        let mut running = PUBLISHING.lock().unwrap_or_else(|e| e.into_inner());
+        match running.get(&key) {
+            Some(rx) => rx.clone(),
+            None => {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                running.insert(key.clone(), rx.clone());
+                let (h, site_id, upload) = (h.clone(), site_id.clone(), t.upload.clone());
+                tokio::spawn(async move {
+                    let out = match tokio::time::timeout(PUBLISH_TIMEOUT, publish_staged(&h, &cfg, &upload, &site_id, record)).await {
+                        Ok(out) => out,
+                        Err(_) => {
+                            warn!(
+                                site = %site_id,
+                                upload = %upload,
+                                secs = PUBLISH_TIMEOUT.as_secs(),
+                                "sealed ingest: a publish did not finish and was given up; the staged bytes are kept"
+                            );
+                            Err((StatusCode::SERVICE_UNAVAILABLE, "publishing took too long on this gateway; send finish again".to_string()))
+                        }
+                    };
+                    PUBLISHING.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                    let _ = tx.send(Some(out));
+                });
+                rx
+            }
+        }
     };
-    let blob = match tokio::fs::read(&path).await {
+    let outcome = match tokio::time::timeout(FINISH_WAIT, done.wait_for(|o| o.is_some())).await {
+        Ok(Ok(out)) => out.clone(),
+        // The task ended without an answer (it panicked).
+        Ok(Err(_)) => Some(Err((StatusCode::INTERNAL_SERVER_ERROR, "publish failed on this gateway".to_string()))),
+        Err(_) => None,
+    };
+    match outcome {
+        Some(Ok(())) => published_reply(&h, &site_id).await,
+        Some(Err((status, msg))) => refuse(status, msg),
+        // Still publishing: say so instead of holding the request open.
+        // `GET /storage/v1/sealed/{site_id}` shows when it is published.
+        None => reply(
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "site_id": site_id,
+                "ref": crate::sealed_store::plain_ref(&site_id),
+                "status": "publishing",
+                "copies": 0,
+                "target": TARGET_REPLICAS,
+            }),
+        ),
+    }
+}
+
+/// The answer for a published object. The copy count is read from the
+/// node's map; should that ever be slow, the answer goes out without it.
+async fn published_reply(h: &Hosting, site_id: &str) -> Response {
+    let mut body = match tokio::time::timeout(Duration::from_secs(5), network_status(h, site_id)).await {
         Ok(b) => b,
-        Err(_) => return refuse(StatusCode::NOT_FOUND, "nothing staged for this object"),
+        Err(_) => serde_json::json!({
+            "site_id": site_id,
+            "ref": crate::sealed_store::plain_ref(site_id),
+            "published": true,
+            "copies": 0,
+            "target": TARGET_REPLICAS,
+        }),
+    };
+    body["status"] = "published".into();
+    reply(StatusCode::OK, body)
+}
+
+/// Check the staged bytes against the record, hold the object and gossip its
+/// record, mark it published in the upload's ledger and drop the staged
+/// file. The error is the response that refuses.
+async fn publish_staged(h: &Hosting, cfg: &Config, upload: &str, site_id: &str, record: SiteRecord) -> PublishOutcome {
+    let refused = |status: StatusCode, msg: &str| Err((status, msg.to_string()));
+    let path = staged_path(&cfg.dir, upload, site_id);
+    let Ok(_permit) = PUBLISH.acquire().await else {
+        return refused(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+    };
+    let Ok(blob) = tokio::fs::read(&path).await else {
+        return refused(StatusCode::NOT_FOUND, "nothing staged for this object");
     };
     if blob.len() as u64 != record.size {
-        return refuse(
+        return Err((
             StatusCode::BAD_REQUEST,
             format!("record says {} bytes but {} arrived; upload the rest first", record.size, blob.len()),
-        );
+        ));
     }
     if !sealed_shape_ok(&blob) {
-        return refuse(StatusCode::BAD_REQUEST, "not a well-formed sealed object (c0mpute-private-v1)");
+        return refused(StatusCode::BAD_REQUEST, "not a well-formed sealed object (c0mpute-private-v1)");
     }
     let built = crate::sealed_store::built_site(&record.name, &blob);
     drop(blob);
     if Hash::of(&built.manifest.to_bytes()).to_hex() != record.manifest {
-        return refuse(
+        return refused(
             StatusCode::BAD_REQUEST,
             "record does not sign this object's manifest (one file \"o\", application/octet-stream, 1 MiB blake3 chunks)",
         );
     }
-    if let Some(cur) = h.record_for(&site_id).await
+    // The very record already known here is a publish that was cut short
+    // (a stuck one used to leave exactly that): it is finished now.
+    if let Some(cur) = h.record_for(site_id).await
         && cur.seq >= record.seq
+        && cur != record
     {
-        return refuse(StatusCode::CONFLICT, "an equal or newer version of this object is already on the network");
+        return refused(StatusCode::CONFLICT, "an equal or newer version of this object is already on the network");
     }
     if let Err(e) = h.publish_site(&built, record.clone()).await {
-        return refuse(StatusCode::CONFLICT, format!("publish refused: {e:#}"));
+        return Err((StatusCode::CONFLICT, format!("publish refused: {e:#}")));
     }
     drop(built);
     {
         let _g = LEDGER_LOCK.lock().await;
-        let mut l = load_ledger(&cfg.dir, &t.upload).await;
-        l.published.insert(site_id.clone(), record.size);
-        let _ = save_ledger(&cfg.dir, &t.upload, &l).await;
+        let mut l = load_ledger(&cfg.dir, upload).await;
+        l.published.insert(site_id.to_string(), record.size);
+        let _ = save_ledger(&cfg.dir, upload, &l).await;
     }
     let _ = tokio::fs::remove_file(&path).await;
-    info!(site = %site_id, bytes = record.size, upload = %t.upload, "sealed ingest: published an app upload");
+    info!(site = %site_id, bytes = record.size, upload = %upload, "sealed ingest: published an app upload");
     // The app does not stay around to re-gossip: this gateway does, until
     // the object has its copies.
     let h2 = h.clone();
@@ -471,9 +566,7 @@ async fn finish(State(h): State<Hosting>, AxPath(site_id): AxPath<String>, heade
             h2.reannounce(&record).await;
         }
     });
-    let mut body = network_status(&h, &site_id).await;
-    body["status"] = "published".into();
-    reply(StatusCode::OK, body)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -536,5 +629,104 @@ mod tests {
         let mut bad = sealed.blob.clone();
         bad[0] ^= 1;
         assert!(!sealed_shape_ok(&bad));
+    }
+
+    async fn json(r: Response) -> serde_json::Value {
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap()
+    }
+
+    /// c0mpute #739: with the node's catalog held by something else (there, a
+    /// copy that never let go of it), `finish` never answered and the upload
+    /// was left half published. It must answer, and the publish must go on
+    /// by itself once the catalog is free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_answers_while_the_publish_is_held_up_and_the_publish_goes_on() {
+        unsafe { std::env::set_var("C0MPUTE_DISABLE_MDNS", "1") };
+        let tmp = tempfile::tempdir().unwrap();
+        let store = c0mpute_store::ChunkStore::open(tmp.path().join("store")).await.unwrap().with_min_free_bytes(0);
+        let net = Arc::new(
+            c0mpute_net::Libp2pNetwork::spawn(
+                c0mpute_net::NetworkConfig::for_dir(tmp.path().join("id")).with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()]),
+            )
+            .await
+            .unwrap(),
+        );
+        let h = Hosting::start(
+            net,
+            store,
+            super::super::Options { hosts: true, disk_override: Some((1 << 40, 2 << 40)), ..Default::default() },
+        )
+        .await
+        .unwrap();
+        let k = Keypair::generate_ed25519();
+        let ingest = tmp.path().join("ingest");
+        assert!(configure(&hex::encode(issuer(&k).to_bytes()), ingest.clone()));
+
+        // Sealed the way an app seals: a fresh per-object key signs the record.
+        let owner = c0mpute_sealed::StorageSecret::generate();
+        let app = c0mpute_sealed::StorageSecret::generate();
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut());
+        let name = c0mpute_sealed::random_name();
+        let sealed = c0mpute_sealed::seal_custodial(
+            &vec![7u8; 64 * 1024],
+            &c0mpute_sealed::SealParams {
+                kind: c0mpute_sealed::Kind::File,
+                name: &name,
+                owner: &app,
+                file_name: None,
+                content_type: None,
+                files: Default::default(),
+                parts: vec![],
+                recipients: &[owner.public()],
+                created: 1,
+                version: 0,
+            },
+            &seed,
+            Some(c0mpute_sealed::wrap_custody(&seed, &owner.public()).unwrap()),
+            None,
+        )
+        .unwrap();
+        let site = sealed.site_id.clone();
+        let built = crate::sealed_store::built_site(&name, &sealed.blob);
+        let record = crate::sealed_store::sign_record_with_seed(seed.clone(), &name, &built, 1_000).unwrap();
+
+        let upload = "up_finish00001";
+        let t = ticket(&k, &Ticket { v: 1, upload: upload.into(), sub: "x".into(), max_bytes: 1 << 20, max_objects: 1, exp: now_secs() + 600 });
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+        let r = put_piece(AxPath(site.clone()), Query(PutQuery { offset: Some(0) }), headers.clone(), Bytes::from(sealed.blob.clone())).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = Bytes::from(serde_json::to_vec(&serde_json::json!({ "record": record })).unwrap());
+        let ask = || finish(State(h.clone()), AxPath(site.clone()), headers.clone(), body.clone());
+
+        let held = h.0.catalog.write().await;
+        let r = tokio::time::timeout(Duration::from_secs(10), ask())
+            .await
+            .expect("finish must answer while the publish is held up");
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert_eq!(json(r).await["status"], "publishing");
+        // Asked again, it joins the publish under way instead of starting another.
+        let r = tokio::time::timeout(Duration::from_secs(10), ask()).await.expect("a second finish answers too");
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert_eq!(PUBLISHING.lock().unwrap().len(), 1);
+        assert!(staged_path(&ingest, upload, &site).exists(), "staged bytes stay until it is published");
+
+        drop(held);
+        let started = std::time::Instant::now();
+        let published = loop {
+            let r = ask().await;
+            if r.status() == StatusCode::OK {
+                break json(r).await;
+            }
+            assert_eq!(r.status(), StatusCode::ACCEPTED);
+            assert!(started.elapsed() < Duration::from_secs(20), "the publish did not go on");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(published["status"], "published", "{published}");
+        assert_eq!(published["published"], true);
+        assert!(h.0.catalog.read().await.sites.contains_key(&site), "the gateway holds the object");
+        assert!(!staged_path(&ingest, upload, &site).exists());
+        h.stop();
     }
 }

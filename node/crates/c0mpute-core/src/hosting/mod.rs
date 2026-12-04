@@ -2046,7 +2046,7 @@ impl Hosting {
         self.store_manifest(rec, &manifest).await?;
         let this_site = std::sync::atomic::AtomicU64::new(layout.bytes_of(&mine));
         let mut added: BTreeSet<u32> = BTreeSet::new();
-        let mut last_announce = Instant::now();
+        let last_announce = std::sync::Mutex::new(Instant::now());
         let mut first_err: Option<anyhow::Error> = None;
         let full = std::sync::atomic::AtomicBool::new(false);
         {
@@ -2058,6 +2058,7 @@ impl Hosting {
                     let layout = layout2.clone();
                     let this_site = &this_site;
                     let full = &full;
+                    let last_announce = &last_announce;
                     async move {
                         if full.load(Ordering::Relaxed) || self.is_stopped() {
                             return (g, Err(anyhow::anyhow!("stopped")));
@@ -2078,41 +2079,63 @@ impl Hosting {
                             .map(|h| (*h, sources.clone()))
                             .collect();
                         let r = self.fetch_into_store(wanted, fetch::BULK_WINDOW).await;
-                        if r.is_err() {
+                        if let Err(e) = r {
                             this_site.fetch_sub(need, Ordering::Relaxed);
+                            return (g, Err(e.context(format!("group {g}"))));
                         }
-                        (
-                            g,
-                            r.map(|_| ()).map_err(|e| e.context(format!("group {g}"))),
-                        )
+                        // Refused while the copy was under way (a peer's
+                        // checked mismatch claim): nothing more is held.
+                        if incremental && !self.policy_refuses(rec) {
+                            // Hold each group as soon as it is complete, so
+                            // the copy counts (and a restart resumes) group
+                            // by group.
+                            //
+                            // This runs here, inside the group's own future,
+                            // and not in the loop that drains the stream:
+                            // while that loop's body awaits, the other
+                            // buffered group is not polled. If that one had
+                            // just queued for the catalog (in `admit`), the
+                            // fair lock handed it the read permit anyway,
+                            // and the body's `catalog.write()` then waited
+                            // on a future that only the body's own return
+                            // could poll: the catalog stayed locked until
+                            // the restart, and with it the announcer, the
+                            // repair loop and every publish (c0mpute #739).
+                            {
+                                let mut cat = self.0.catalog.write().await;
+                                cat.sites.insert(rec.site_id.clone(), rec.clone());
+                                cat.stripes
+                                    .entry(rec.site_id.clone())
+                                    .or_default()
+                                    .insert(g);
+                            }
+                            self.save_catalog().await;
+                            let due = {
+                                let mut last = last_announce.lock().unwrap_or_else(|e| e.into_inner());
+                                let due = last.elapsed() > Duration::from_secs(20);
+                                if due {
+                                    *last = Instant::now();
+                                }
+                                due
+                            };
+                            if due {
+                                self.announce_holding().await;
+                            }
+                        }
+                        (g, Ok(()))
                     }
                 })
                 .buffer_unordered(2);
+            // Nothing in this loop may await: see the note above.
             while let Some((g, r)) = results.next().await {
-                if let Err(e) = r {
-                    if !e.to_string().contains("stopped") {
-                        first_err.get_or_insert(e);
+                match r {
+                    Ok(()) => {
+                        added.insert(g);
                     }
-                    continue;
-                }
-                added.insert(g);
-                // Refused while the copy was under way (a peer's checked
-                // mismatch claim): nothing more is held.
-                if incremental && !self.policy_refuses(rec) {
-                    // Hold each group as soon as it is complete, so the copy
-                    // counts (and a restart resumes) group by group.
-                    {
-                        let mut cat = self.0.catalog.write().await;
-                        cat.sites.insert(rec.site_id.clone(), rec.clone());
-                        cat.stripes
-                            .entry(rec.site_id.clone())
-                            .or_default()
-                            .insert(g);
-                    }
-                    self.save_catalog().await;
-                    if last_announce.elapsed() > Duration::from_secs(20) {
-                        self.announce_holding().await;
-                        last_announce = Instant::now();
+                    Err(e) => {
+                        if !e.to_string().contains("stopped") {
+                            first_err.get_or_insert(e);
+                        }
                     }
                 }
             }
@@ -2414,7 +2437,11 @@ impl Hosting {
         if mh.to_hex() != record.manifest {
             bail!("record does not point at this manifest");
         }
-        if !self.0.map.write().await.apply_record(record.clone()) {
+        // The same record again is accepted: a publish cut short after this
+        // step (the caller went away, the node restarted) is finished by
+        // publishing once more.
+        let applied = self.0.map.write().await.apply_record(record.clone());
+        if !applied && self.record_for(&record.site_id).await.as_ref() != Some(&record) {
             bail!("record rejected (bad signature, or an equal or newer version exists)");
         }
         self.0
