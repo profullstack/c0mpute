@@ -1,11 +1,11 @@
 #!/bin/bash
-# Smoke test for a running c0mpute db API: smoke.sh <base-url> <token>
+# Smoke test for a running c0mpute db API: smoke.sh <base-url> <token> [<read-only token>]
 # Exits non-zero on the first failed check.
 set -euo pipefail
-B=${1:?base url}; T=${2:?token}
+B=${1:?base url}; T=${2:?token}; R=${3:-}
 H=(-H "authorization: Bearer $T" -H 'content-type: application/json')
 # Never print the token: failure lines echo the curl arguments, which carry it.
-fail() { local msg="$*"; echo "FAIL: ${msg//$T/<token>}" >&2; exit 1; }
+fail() { local msg="$*"; msg=${msg//$T/<token>}; [[ -n "$R" ]] && msg=${msg//$R/<ro-token>}; echo "FAIL: $msg" >&2; exit 1; }
 req() { curl -sS -w '\n%{http_code}' "$@"; }
 check() { # check <expected-status> <jq-ish grep> <curl args...>
   local want=$1 grep=$2; shift 2
@@ -45,7 +45,7 @@ check 200 '"ok":true' "${H[@]}" -X DELETE "$B/v1/collections/smoke"
 check 200 '' "${H[@]}" -d '{"query":"DROP TABLE notes"}' "$B/v1/sql"
 
 # readOnly: the agent door (role c0mpute_ro, READ ONLY transaction, one statement)
-check 200 '"capabilities":["readOnly","postgis"]' "${H[@]}" "$B/v1/info"
+check 200 '"readOnly"' "${H[@]}" "$B/v1/info"
 check 200 '"command":"SELECT"' "${H[@]}" -d '{"query":"CREATE TABLE ro_t AS SELECT g AS n FROM generate_series(1,25) g"}' "$B/v1/sql"
 check 200 '"truncated":false' "${H[@]}" -d '{"query":"SELECT count(*)::int AS c FROM ro_t","readOnly":true}' "$B/v1/sql"
 check 200 '"count":25' "${H[@]}" -d '{"query":"SELECT n FROM ro_t","readOnly":true,"maxRows":10}' "$B/v1/sql"
@@ -61,5 +61,15 @@ check 400 'readOnly must be a boolean' "${H[@]}" -d '{"query":"SELECT 1","readOn
 check 200 '"c":25' "${H[@]}" -d '{"query":"SELECT count(*)::int AS c FROM ro_t","readOnly":true}' "$B/v1/sql"
 check 200 'POSTGIS=' "${H[@]}" -d '{"query":"SELECT postgis_full_version() AS v","readOnly":true}' "$B/v1/sql"
 check 200 '"d":' "${H[@]}" -d '{"query":"SELECT round(ST_DistanceSphere(ST_MakePoint(-122.4,37.8), ST_MakePoint(-73.9,40.7))::numeric) AS d","readOnly":true}' "$B/v1/sql"
+if [[ -n "$R" ]]; then
+  # the reader token (DB_RO_TOKEN): reads only, every SQL statement as the read-only role
+  RH=(-H "authorization: Bearer $R" -H 'content-type: application/json')
+  check 200 '"readerToken"' "${RH[@]}" "$B/v1/info"
+  check 200 '"c":25' "${RH[@]}" -d '{"query":"SELECT count(*)::int AS c FROM ro_t"}' "$B/v1/sql"
+  check 400 '' "${RH[@]}" -d '{"query":"INSERT INTO ro_t VALUES (100)"}' "$B/v1/sql"
+  check 403 'readOnly: false' "${RH[@]}" -d '{"query":"SELECT 1","readOnly":false}' "$B/v1/sql"
+  check 403 'only reads' "${RH[@]}" -d '{"dim":3}' "$B/v1/collections/nope"
+  check 403 'only reads' "${RH[@]}" -X DELETE "$B/v1/collections/nope"
+fi
 check 200 '' "${H[@]}" -d '{"query":"DROP TABLE ro_t"}' "$B/v1/sql"
 echo "all checks passed"

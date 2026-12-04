@@ -4,8 +4,9 @@ import { balanceFor, currentUser, json, unauthorized } from "@/lib/chat/server";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
-  // OAuth keys with the "inference" scope may read who they are and the balance they spend.
-  const user = await currentUser(req, { scope: "inference" });
+  // OAuth keys with the "inference" scope may read who they are and the balance they spend;
+  // "db" keys (database managers such as dbml.db) who they are, to bind a sign-in to this id.
+  const user = (await currentUser(req, { scope: "inference" })) ?? (await currentUser(req, { scope: "db" }));
   if (!user) return unauthorized();
   // What this person can spend on inference: money they topped up plus what
   // their nodes earned. Null when Infernet is unreachable or no account is

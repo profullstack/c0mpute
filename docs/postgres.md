@@ -84,6 +84,40 @@ curl ... -d '{"query":"SELECT name FROM places WHERE ST_DWithin(geom::geography,
 - `GET /v1/info` lists `capabilities` (`readOnly`, `postgis`) and `extensions`. A client should
   not send `readOnly` to a database that does not advertise it: an older app ignores the flag.
 
+## The read-only token
+
+Every database also has `DB_RO_TOKEN` (generated with the others; a database
+created before it gets one on its next `c0mpute db create <name>`). With it,
+`POST /v1/sql` always runs as the read-only role `c0mpute_ro` (as if
+`readOnly: true` were sent; `readOnly: false` is a 403), and only
+`GET /v1/info`, `GET /v1/collections` and collection queries answer. Hand it
+to dashboards, agents and anything that only reads. `c0mpute db url <name>`
+prints both tokens (`--json` for scripts); `/v1/info` lists `readerToken` in
+`capabilities`.
+
+## From your c0mpute account (API, OAuth, dbml.db)
+
+No node of your own needed: c0mpute.com creates databases for your account
+through the c0mpute cloud node, which runs `c0mpute db create|destroy` under
+its own key (custodial, like cloud hosting pushes) and reports the app id and
+both tokens back; c0mpute.com keeps them encrypted and shows them only to you.
+
+```
+GET    /api/v1/databases                     {databases: [{name, status, url, replicas, live: {healthy, copies, holders}}]}
+POST   /api/v1/databases                     {name, memory_mb?: 256-2048, cpus?: 0.25-2, replicas?: 2-3} -> 202
+GET    /api/v1/databases/<name>              status, holders (and where they are), Postgres version and size, meter
+GET    /api/v1/databases/<name>/credentials  {url, sql_url, token, ro_token}
+DELETE /api/v1/databases/<name>              deletes it everywhere (irreversible)
+```
+
+A browser session, a full API key, or an OAuth key with the `db` scope (the
+consent page says what it allows). [dbml.db](https://dbml.db.pit.world/databases)
+uses that scope: Sign in with c0mpute, then deploy DBML schemas as reviewed
+migrations, pull live schemas back to DBML and run SQL. Status goes `queued`
+-> `creating` (the cloud node has it; the first build of the template takes a
+few minutes) -> `ready`; `live.healthy` says when a primary answers. At most 3
+databases per account for now (`C0MPUTE_DB_MAX_PER_ACCOUNT`).
+
 ## GIS and GPS
 
 Every database has PostGIS 3.7, pgRouting, H3, cube + earthdistance, pg_trgm, fuzzystrmatch and
@@ -126,8 +160,8 @@ is DIP 0047 phase 3.
 The CLI wraps an ordinary app deploy:
 
 ```sh
-c0mpute apps secrets set shop POSTGRES_PASSWORD=... DB_TOKEN=...
+c0mpute apps secrets set shop POSTGRES_PASSWORD=... DB_TOKEN=... DB_RO_TOKEN=...
 c0mpute apps deploy plugins/postgres/app --name shop --port 8080 --health /health \
   --state /data --snapshot-secs 30 --memory-mb 512 --cpus 0.5 --replicas 3
-bash plugins/postgres/app/smoke.sh "http://127.0.0.1:7777/a/<app_id>" "$DB_TOKEN"
+bash plugins/postgres/app/smoke.sh "http://127.0.0.1:7777/a/<app_id>" "$DB_TOKEN" "$DB_RO_TOKEN"
 ```

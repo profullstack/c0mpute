@@ -16,6 +16,12 @@
 //! node's CoinPay wallet (`[payments] enabled = true, rail = "coinpay"`).
 //! Progress lines stream back to the chat while it runs. `/push hosting rm
 //! <name>` runs `c0mpute hosting rm <name>` here.
+//!
+//! The c0mpute cloud node also runs account databases (`kind: "db"` jobs,
+//! /api/v1/databases on c0mpute.com): `c0mpute db create <app> ...` and
+//! `c0mpute db destroy <app> --yes` as children under the push identity,
+//! then reports the app id and the two Bearer tokens (`c0mpute db url --json`)
+//! to /api/v1/hosting/db-jobs/<id>.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -70,10 +76,49 @@ struct Job {
     rev: i64,
     action: String,
     name: String,
+    /// None: a hosting push. "db": an account database job.
+    #[serde(default)]
+    kind: Option<String>,
     #[serde(default)]
     disks: Option<String>,
     #[serde(default)]
     files: Vec<JobFile>,
+    #[serde(default)]
+    db: Option<DbSpec>,
+}
+
+impl Job {
+    fn is_db(&self) -> bool {
+        self.kind.as_deref() == Some("db")
+    }
+    /// Where progress and the result for this job go.
+    fn report_path(&self) -> String {
+        if self.is_db() {
+            format!("/api/v1/hosting/db-jobs/{}", self.id)
+        } else {
+            format!("/api/v1/hosting/pushes/{}", self.id)
+        }
+    }
+}
+
+/// Resources for a `db-create` job.
+#[derive(Deserialize, Debug, Clone)]
+struct DbSpec {
+    #[serde(default = "default_db_memory")]
+    memory_mb: u32,
+    #[serde(default = "default_db_cpus")]
+    cpus: f64,
+    #[serde(default = "default_db_replicas")]
+    replicas: u8,
+}
+fn default_db_memory() -> u32 {
+    512
+}
+fn default_db_cpus() -> f64 {
+    0.5
+}
+fn default_db_replicas() -> u8 {
+    3
 }
 
 #[derive(Deserialize, Debug)]
@@ -288,7 +333,7 @@ impl Api {
 
     async fn progress(&self, job: &Job, line: &str) {
         let body = json!({"node": self.node, "rev": job.rev, "progress": line});
-        if let Err(e) = self.post(&format!("/api/v1/hosting/pushes/{}", job.id), body).await {
+        if let Err(e) = self.post(&job.report_path(), body).await {
             eprintln!("  (progress not sent: {e:#})");
         }
     }
@@ -296,7 +341,7 @@ impl Api {
     async fn report(&self, job: &Job, mut body: Value) -> Result<()> {
         body["node"] = json!(self.node);
         body["rev"] = json!(job.rev);
-        self.post(&format!("/api/v1/hosting/pushes/{}", job.id), body).await.map(|_| ())
+        self.post(&job.report_path(), body).await.map(|_| ())
     }
 
     /// Stream one media file to disk; returns its size.
@@ -387,9 +432,12 @@ pub async fn run(args: &[String]) -> Result<()> {
                 backoff = a.interval.max(2);
                 for job in jobs {
                     let started = Instant::now();
-                    let r = match job.action.as_str() {
-                        "rm" => rm(&api, &job).await,
-                        _ => publish(&api, &job, &root, a.wait_secs).await,
+                    let r = match (job.is_db(), job.action.as_str()) {
+                        (true, "db-create") => db_create(&api, &job).await,
+                        (true, "db-destroy") => db_destroy(&api, &job).await,
+                        (true, other) => Err(anyhow!("unknown database job {other:?}: update this node")),
+                        (false, "rm") => rm(&api, &job).await,
+                        (false, _) => publish(&api, &job, &root, a.wait_secs).await,
                     };
                     match r {
                         Ok(()) => eprintln!("{} {}: done in {:.0}s", job.action, job.name, started.elapsed().as_secs_f64()),
@@ -502,6 +550,97 @@ async fn rm(api: &Api, job: &Job) -> Result<()> {
     }
     api.report(job, json!({"ok": true, "deleted": true})).await?;
     println!("removed:  {}", job.name);
+    Ok(())
+}
+
+/// The gateway database children talk to (they wait on it for a healthy primary).
+fn db_gateway() -> String {
+    std::env::var("C0MPUTE_GATEWAY")
+        .ok()
+        .filter(|g| !g.trim().is_empty())
+        .unwrap_or_else(|| "https://gateway.c0mpute.com".into())
+}
+
+/// `c0mpute db create <app> --memory-mb .. --cpus .. --replicas .. --gateway .. --wait-secs .. --key machine`.
+pub(crate) fn db_create_args(name: &str, spec: &DbSpec, gateway: &str, wait_secs: u64) -> Vec<std::ffi::OsString> {
+    let mut v: Vec<std::ffi::OsString> = vec!["db".into(), "create".into(), name.into()];
+    for (k, val) in [
+        ("--memory-mb", spec.memory_mb.to_string()),
+        ("--cpus", spec.cpus.to_string()),
+        ("--replicas", spec.replicas.to_string()),
+        ("--gateway", gateway.to_string()),
+        ("--wait-secs", wait_secs.to_string()),
+        ("--key", "machine".to_string()),
+    ] {
+        v.push(k.into());
+        v.push(val.into());
+    }
+    v
+}
+
+/// `c0mpute db url <app> --gateway .. --json`.
+pub(crate) fn db_url_args(name: &str, gateway: &str) -> Vec<std::ffi::OsString> {
+    vec!["db".into(), "url".into(), name.into(), "--gateway".into(), gateway.into(), "--json".into()]
+}
+
+/// `c0mpute db destroy <app> --yes --key machine`.
+pub(crate) fn db_destroy_args(name: &str) -> Vec<std::ffi::OsString> {
+    vec!["db".into(), "destroy".into(), name.into(), "--yes".into(), "--key".into(), "machine".into()]
+}
+
+/// Database names come from c0mpute.com as `db-<8 hex>-<name>`: check the shape before running anything.
+pub(crate) fn valid_db_app_name(s: &str) -> bool {
+    s.len() <= 59 && s.starts_with("db-") && valid_name(s)
+}
+
+async fn db_create(api: &Api, job: &Job) -> Result<()> {
+    if !valid_db_app_name(&job.name) {
+        bail!("bad database name {:?}", job.name);
+    }
+    let spec = job.db.clone().ok_or_else(|| anyhow!("database job without resources"))?;
+    let gw = db_gateway();
+    api.progress(job, "building and deploying Postgres 17 + pgvector + PostGIS").await;
+    let exe = child_exe()?;
+    let mut cmd = tokio::process::Command::new(&exe);
+    // A healthy primary usually answers within minutes; c0mpute.com shows live health after that.
+    cmd.args(db_create_args(&job.name, &spec, &gw, 300));
+    let (ok, _stdout, created) = run_streaming(api, job, cmd).await?;
+    if !ok {
+        bail!("db create failed: {}", created.unwrap_or_else(|| "no output".into()));
+    }
+    let mut cmd = tokio::process::Command::new(&exe);
+    cmd.args(db_url_args(&job.name, &gw));
+    let (ok, stdout, tail) = run_streaming(api, job, cmd).await?;
+    if !ok {
+        bail!("db url failed: {}", tail.unwrap_or_else(|| "no output".into()));
+    }
+    let v: Value = serde_json::from_str(stdout.trim()).context("db url --json")?;
+    let (Some(app_id), Some(token)) = (v["app_id"].as_str(), v["token"].as_str()) else {
+        bail!("db url --json gave no app_id or token");
+    };
+    api.report(
+        job,
+        json!({"ok": true, "app_id": app_id, "token": token, "ro_token": v["ro_token"], "note": created}),
+    )
+    .await?;
+    println!("database: {} -> {app_id}", job.name);
+    Ok(())
+}
+
+async fn db_destroy(api: &Api, job: &Job) -> Result<()> {
+    if !valid_db_app_name(&job.name) {
+        bail!("bad database name {:?}", job.name);
+    }
+    api.progress(job, "deleting the database and its state everywhere").await;
+    let exe = child_exe()?;
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.args(db_destroy_args(&job.name));
+    let (ok, _stdout, tail) = run_streaming(api, job, cmd).await?;
+    if !ok {
+        bail!("db destroy failed: {}", tail.unwrap_or_else(|| "no output".into()));
+    }
+    api.report(job, json!({"ok": true, "deleted": true})).await?;
+    println!("deleted database {}", job.name);
     Ok(())
 }
 
@@ -646,6 +785,29 @@ mod tests {
         parse(publish_args(Path::new("/tmp/site"), "seed2", 600, "auto")).unwrap();
         parse(publish_args(Path::new("/tmp/site"), "seed2", 600, "free")).unwrap();
         parse(rm_args("seed2")).unwrap();
+        let spec = DbSpec { memory_mb: 512, cpus: 0.5, replicas: 3 };
+        parse(db_create_args("db-0123abcd-shop", &spec, "https://gateway.c0mpute.com", 300)).unwrap();
+        parse(db_url_args("db-0123abcd-shop", "https://gateway.c0mpute.com")).unwrap();
+        parse(db_destroy_args("db-0123abcd-shop")).unwrap();
+    }
+
+    #[test]
+    fn database_jobs_parse_and_report_to_their_own_route() {
+        let j: Job = serde_json::from_value(json!({
+            "id": "db_1", "rev": 2, "kind": "db", "action": "db-create", "name": "db-0123abcd-shop",
+            "db": {"engine": "postgres", "memory_mb": 1024, "cpus": 1, "replicas": 2}
+        }))
+        .unwrap();
+        assert!(j.is_db());
+        assert_eq!(j.report_path(), "/api/v1/hosting/db-jobs/db_1");
+        let spec = j.db.unwrap();
+        assert_eq!((spec.memory_mb, spec.replicas), (1024, 2));
+        let p: Job = serde_json::from_value(json!({"id": "p1", "rev": 1, "action": "publish", "name": "site", "files": []})).unwrap();
+        assert!(!p.is_db());
+        assert_eq!(p.report_path(), "/api/v1/hosting/pushes/p1");
+        assert!(valid_db_app_name("db-0123abcd-shop"));
+        assert!(!valid_db_app_name("shop"));
+        assert!(!valid_db_app_name("db-../x"));
     }
 
     #[test]

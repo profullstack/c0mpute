@@ -5,7 +5,7 @@ status: Accepted
 authors:
   - riotcoder@profullstack.com
 created: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-04
 discussion:
 implementation: plugins/postgres, node/crates/c0mpute-cli/src/{db_cli,rag_cli}.rs
 supersedes:
@@ -109,6 +109,29 @@ inference, citing sources.
 **Price**: the app meter's rates, nothing else. A 512 MiB, 0.5 CPU database
 busy around the clock is about $0.0050 CPU + $0.0010 RAM an hour,
 roughly $4.40 a month; idle, the CPU term goes toward zero. No flat fee.
+
+### Phase 1b: databases from an account (2026-12-04)
+
+Anthony 2026-12-04: "oauth to c0mpute and use this [dbml.db] for all my
+databases". Shipped:
+
+- **Reader token**: a third generated secret, `DB_RO_TOKEN`. The door runs
+  every `/v1/sql` with it as the read-only role and refuses anything that
+  writes (403). `c0mpute db url --json` prints both tokens.
+- **`/api/v1/databases` on c0mpute.com** (session, full key, or OAuth scope
+  `db`): create, list, status (gateway `/apps/v1/apps/<id>` + `/v1/info`),
+  credentials, delete. Rows in `c0_databases` (SQLite Cloud), tokens sealed
+  with `C0MPUTE_PLUGIN_KEY` (AAD per database and token).
+- **The cloud node runs them**: `GET /api/v1/hosting/nodes/<id>/jobs` hands the
+  cloud node (only it, and only from `MIN_NODE_VERSION` 0.3.168 on, since an
+  older node would run an unknown action as a hosting publish) `kind: "db"`
+  jobs; it runs `c0mpute db create db-<8 hex of the account>-<name> ... --key
+  machine` and `c0mpute db destroy ... --yes` as children under its push
+  identity and reports to `/api/v1/hosting/db-jobs/<id>` (rev-checked; only
+  the account that runs the cloud node). Custodial by nature, like cloud
+  hosting pushes: producer-only control still needs your own node.
+- A claimed job with no report for 30 min goes back to the queue.
+- Limits: 256-2048 MiB, 0.25-2 CPU, 2-3 copies, 3 databases per account.
 
 ### Phase 2: a real database endpoint
 

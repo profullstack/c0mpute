@@ -53,7 +53,7 @@ async function check(get: (k: string) => string | null) {
     return { error: back(redirect, { error: "invalid_request", error_description: "PKCE S256 required", state }) } as const;
   }
   const scope = parseScope(get("scope"));
-  if (!scope) return { error: back(redirect, { error: "invalid_scope", error_description: "scopes: mcp, storage:write, live:publish, inference, billing", state }) } as const;
+  if (!scope) return { error: back(redirect, { error: "invalid_scope", error_description: "scopes: mcp, storage:write, live:publish, inference, billing, db", state }) } as const;
   if (scope.split(" ").includes("billing") && !billingClientAllowed(client.client_id)) {
     return { error: back(redirect, { error: "invalid_scope", error_description: "billing is only for apps approved by c0mpute", state }) } as const;
   }
@@ -93,6 +93,11 @@ export async function GET(req: Request) {
     can.push(
       "send prompts to AI models on c0mpute and have each answer charged to your compute balance (it can see your balance, not your chats, files, nodes or other keys)",
       "use the private house lane: prompts it sends that way run only on a node Profullstack operates, never a third-party node, and are deleted once answered. That node, and the app itself, can read them",
+    );
+  }
+  if (scopes.includes("db")) {
+    can.push(
+      "create, list and delete your c0mpute databases (Postgres with pgvector and PostGIS, metered on your account) and read their connection tokens, so it can change their schema and data",
     );
   }
   if (scopes.includes("billing")) {

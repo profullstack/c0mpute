@@ -40,8 +40,11 @@ const SERVER_TS: &str = include_str!("../../../../plugins/postgres/app/server.ts
 pub const DEFAULT_GATEWAY: &str = "http://127.0.0.1:7777";
 const PASSWORD_KEY: &str = "POSTGRES_PASSWORD";
 const TOKEN_KEY: &str = "DB_TOKEN";
-/// The secrets a database needs, generated when missing and never replaced.
-pub const SECRET_KEYS: [&str; 2] = [PASSWORD_KEY, TOKEN_KEY];
+/// The reader token: `/v1/sql` always runs as the read-only role with it.
+const RO_TOKEN_KEY: &str = "DB_RO_TOKEN";
+/// The secrets a database needs, generated when missing and never replaced
+/// (a database created before the reader token gets one on its next deploy).
+pub const SECRET_KEYS: [&str; 3] = [PASSWORD_KEY, TOKEN_KEY, RO_TOKEN_KEY];
 const PORT: u16 = 8080;
 const HEALTH: &str = "/health";
 const STATE: &str = "/data";
@@ -83,12 +86,16 @@ pub enum DbCmd {
         #[arg(long, value_enum, default_value_t = KeyArg::Auto)]
         key: KeyArg,
     },
-    /// The database's base URL and Bearer token (from this machine's
-    /// secrets: owner only), with a curl example.
+    /// The database's base URL and Bearer tokens (from this machine's
+    /// secrets: owner only), with a curl example. `token` can do anything;
+    /// `ro_token` only reads.
     Url {
         name: String,
         #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
         gateway: String,
+        /// Print {name, app_id, url, token, ro_token} as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Run one SQL statement (POST /v1/sql) and print the rows as a table.
     ///
@@ -681,10 +688,31 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             eprintln!("  try:                    c0mpute db sql {name} \"select version()\"");
             Ok(())
         }
-        DbCmd::Url { name, gateway } => {
+        DbCmd::Url {
+            name,
+            gateway,
+            json,
+        } => {
             let conn = DbConn::open(&name, &gateway)?;
-            println!("url:   {}/", conn.base);
-            println!("token: {}", conn.token);
+            let ro_token = local_secrets(&name).remove(RO_TOKEN_KEY).filter(|t| !t.is_empty());
+            if json {
+                println!(
+                    "{}",
+                    json!({
+                        "name": name,
+                        "app_id": app_id_here(&name),
+                        "url": format!("{}/", conn.base),
+                        "token": conn.token,
+                        "ro_token": ro_token,
+                    })
+                );
+                return Ok(());
+            }
+            println!("url:      {}/", conn.base);
+            println!("token:    {}", conn.token);
+            if let Some(t) = &ro_token {
+                println!("ro_token: {t}  (reads only)");
+            }
             println!();
             println!(
                 "curl -s {}/v1/sql -H 'authorization: Bearer {}' -H 'content-type: application/json' \\\n  -d '{{\"query\":\"select version()\"}}'",
@@ -948,7 +976,8 @@ mod tests {
             got,
             vec![
                 (PASSWORD_KEY, "new1".to_string()),
-                (TOKEN_KEY, "new2".to_string())
+                (TOKEN_KEY, "new2".to_string()),
+                (RO_TOKEN_KEY, "new3".to_string())
             ]
         );
 
@@ -958,11 +987,12 @@ mod tests {
         let got = missing_secrets(&have, &mut gen_);
         assert_eq!(
             got,
-            vec![(TOKEN_KEY, "new3".to_string())],
+            vec![(TOKEN_KEY, "new4".to_string()), (RO_TOKEN_KEY, "new5".to_string())],
             "the password is never replaced"
         );
 
         have.insert(TOKEN_KEY.to_string(), "old-token".to_string());
+        have.insert(RO_TOKEN_KEY.to_string(), "old-ro".to_string());
         assert!(
             missing_secrets(&have, &mut gen_).is_empty(),
             "a redeploy generates nothing"

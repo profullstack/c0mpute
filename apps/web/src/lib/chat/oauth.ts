@@ -30,8 +30,10 @@ export const SCOPE = "mcp";
  * (POST /api/v1/billing/charge), one charge per call, kinds in
  * BILLING_KINDS only. Only apps listed in C0MPUTE_BILLING_CLIENTS may ask for
  * it: open registration must never let a stranger's app spend a balance.
+ * "db": the person's c0mpute databases (/api/v1/databases: list, create,
+ * delete, read their tokens) and who they are (/api/v1/me). Nothing else.
  */
-export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing"] as const;
+export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing", "db"] as const;
 
 /**
  * What an app holding "billing" may charge for (Infernet usage-charge kinds billed to the house).
