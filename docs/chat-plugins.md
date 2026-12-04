@@ -241,11 +241,29 @@ on a few GPU nodes or a broken server:
 | tool steps per account per day | 600 | `C0MPUTE_PLUGIN_STEPS_PER_DAY` | the same, per day |
 | plugin turns running at once (server) | 12 | `C0MPUTE_PLUGIN_CONCURRENCY` | 503: "at capacity right now; nothing was charged, try again in a minute" |
 | failed calls in a row before a plugin is switched off | 5 | `C0MPUTE_PLUGIN_FAIL_LIMIT` | a `plugin_error` event: "switched off after 5 failed calls in a row; fix it and /plugin on <name>" |
+| calls blocked by the network guard before a plugin is switched off | 3 | `C0MPUTE_PLUGIN_BLOCK_LIMIT` | a `plugin_error` event: "switched off after 3 calls to a private or internal address were blocked; point it at a public https server, then /plugin on <name>" |
+| what an account's tool-using chats may cost per UTC day | $5 | `C0MPUTE_PLUGIN_SPEND_PER_DAY_USD` | 429: "this account's tool-using chats have used their $5.00 for today (UTC); nothing more was charged and plugins work again tomorrow" |
+| inference jobs in flight per GPU node before new plugin turns wait | 4 | `C0MPUTE_PLUGIN_QUEUE_PER_GPU` (`C0MPUTE_PLUGIN_GPU_THROTTLE=0` turns it off) | 503: "the network's GPUs are busy (N jobs in flight on M GPU nodes), so tool-using chats are on a waitlist right now; nothing was charged. Try again in about N min" |
 
 A refused turn makes no model call, so it costs nothing. The step caps are
 counted per server process (in memory) and reset on a deploy; the failure
 count is stored per plugin and reset by any success or by switching the plugin
 back on. Caps bound spend: at most 600 billed tool steps a day per account.
+
+The blocked-call count is stored per plugin and is not reset by a success,
+only by switching the plugin back on. Spend is stored per account per UTC day
+(table `chat_plugin_spend`): each model step of a plugin turn at the network's
+posted price for the model that answered, so it survives a deploy. The GPU
+reading comes from the status aggregator (inference jobs in flight, GPU nodes
+online, cached 15 s); with no reading the turn goes through.
+
+Every time a brake acts it writes one row to `chat_plugin_brake_events`
+(kind `ssrf_block`, `auto_disable`, `step_cap`, `spend_cap`, `waitlist` or
+`capacity`). An attempt to add a server at a private or internal address is
+an `ssrf_block` too. `GET /api/v1/chat/plugin-brakes?hours=24` returns the
+counts per kind (events and distinct accounts, no account ids), the GPU load
+with its utilization, and the limits in force. The promotion brake reads it:
+see [chat-plugins-launch.md](chat-plugins-launch.md).
 
 ## Connecting with a key: FAQ
 
@@ -265,5 +283,16 @@ back on. Caps bound spend: at most 600 billed tool steps a day per account.
 - **A stdio-only MCP server** (one you run with `npx …` locally) has no URL to
   add. Host it behind HTTPS (for example supergateway's Streamable HTTP mode
   behind a Bearer check) and add that URL with its key.
-- **Switched off by itself?** Five failed calls in a row turn a plugin off.
-  Fix the cause (key, sign-in, server down) and `/plugin on <name>`.
+- **Switched off by itself?** Five failed calls in a row turn a plugin off,
+  and so do three calls blocked for pointing at a private or internal
+  address. Fix the cause (key, sign-in, server down, a public https address)
+  and `/plugin on <name>`.
+- **"on a waitlist right now"**: the network's GPUs are busy, so new
+  tool-using chats wait. Nothing was charged. Try again in a few minutes;
+  plain chat keeps working (`plugins: false` or `/plugin off`).
+- **"have used their $5.00 for today"** or **"plugin tool steps an hour"**:
+  the account's daily spend cap or step cap. Plugins work again when the
+  window ends; plain chat keeps working.
+
+The same answers are on https://c0mpute.com/mcp#key-faq, and the key errors
+link there.

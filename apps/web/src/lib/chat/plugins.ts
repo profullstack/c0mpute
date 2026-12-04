@@ -12,7 +12,7 @@ import { streamChatText, type ChatRequest, type Upstream } from "./completions";
 import { contextTokensFromEnv, promptBudget } from "./context-budget";
 import { CONTEXT_SLUG, ContextSession, contextPlugin, contextToolsEnabled, stripLabels } from "./context-tools";
 import { checkPluginUrl, pluginGuard, PluginUrlError } from "./plugin-net";
-import { PluginError, type ChatPlugin, type PluginAuth, type PluginStoreDb, type PluginTokens } from "./plugin-store";
+import { PluginError, type BrakeKind, type ChatPlugin, type PluginAuth, type PluginStoreDb, type PluginTokens } from "./plugin-store";
 import type { PluginEvent } from "./plugin-shared";
 import { applyPolicy, describeAction, DOCS_CATALOG, FINANCE_CATALOG, policyFor, redactLog } from "./plugin-policy";
 import { bareRunArgs, callMoshTool, MOSH_PLUGIN, MOSH_SLUG, runUserTurn, TurnBudget, type MoshDeps } from "../mosh/chat";
@@ -116,7 +116,7 @@ export async function addPlugin(userId: string, target: string, store: PluginSto
   } catch (e) {
     // A server that answers 401 and publishes no OAuth metadata takes a key, not a sign-in.
     if (!(e instanceof cp.PluginError && e.code === "no_oauth_metadata")) throw e;
-    if (!apiKey) throw new PluginError(`${u.host} needs a key and has no OAuth sign-in: add it with its API key (api_key)`);
+    if (!apiKey) throw new PluginError(`${u.host} needs a key and has no OAuth sign-in: add it with its API key (api_key; help: ${siteUrl()}/mcp#key-faq)`);
     const r = await withKey(u.href, apiKey, (conn) => cp.initialize(conn, net));
     const si = (r.info?.serverInfo ?? {}) as { name?: unknown; title?: unknown };
     d = {
@@ -163,7 +163,7 @@ async function withKey<T>(url: string, key: string, fn: (conn: { url: string; to
   try {
     return await fn({ url, token: key });
   } catch (e) {
-    if (e instanceof cp.PluginError && (e.code === "unauthorized" || e.code === "forbidden")) throw new PluginError(`${hostOf(url)} refused that API key`, 400);
+    if (e instanceof cp.PluginError && (e.code === "unauthorized" || e.code === "forbidden")) throw new PluginError(`${hostOf(url)} refused that API key (help: ${siteUrl()}/mcp#key-faq)`, 400);
     throw e;
   }
 }
@@ -397,7 +397,8 @@ export async function livePlugins(
       } catch (e) {
         const reauth = e instanceof cp.PluginError && e.code === "unauthorized";
         emit({ type: "plugin_error", plugin: p.slug, message: reauth ? `${p.slug} needs you to sign in again (/plugin connect ${p.slug})` : `${p.slug} is unavailable: ${e instanceof Error ? e.message : e}` });
-        await noteOutcome(store, userId, p.slug, false, emit);
+        if (isBlocked(e)) await noteBlock(store, userId, p.slug, emit);
+        else await noteOutcome(store, userId, p.slug, false, emit);
         return null;
       }
     }),
@@ -469,6 +470,97 @@ const stepsPerDay = () => intEnv("C0MPUTE_PLUGIN_STEPS_PER_DAY", 600);
 /** Plugin turns running at once on this server; more get a "busy, try again" answer, not a queue that grows. */
 const maxTurns = () => intEnv("C0MPUTE_PLUGIN_CONCURRENCY", 12);
 
+/** Calls the network guard blocked (a private or internal address) before a plugin is switched off. */
+export const blockLimit = () => intEnv("C0MPUTE_PLUGIN_BLOCK_LIMIT", 3);
+const numEnv = (k: string, d: number) => {
+  const n = Number(env(k));
+  return Number.isFinite(n) && n > 0 ? n : d;
+};
+/** What one account's plugin turns may cost in a UTC day: model steps at the network's posted price. */
+export const spendPerDay = () => numEnv("C0MPUTE_PLUGIN_SPEND_PER_DAY_USD", 5);
+/** Inference jobs in flight per GPU node at which a new plugin turn waits instead of joining the queue. */
+export const queuePerGpu = () => intEnv("C0MPUTE_PLUGIN_QUEUE_PER_GPU", 4);
+/** Jobs one GPU node works on at once, for the utilization figure the promotion brake reads. */
+export const gpuSlots = () => intEnv("C0MPUTE_GPU_SLOTS", 2);
+
+export type GpuLoad = { inFlight: number; gpus: number };
+
+/** Inference jobs in flight against the GPU nodes online: 0 idle, 1 every slot busy. */
+export const gpuUtilization = (l: GpuLoad) => (l.gpus > 0 ? Math.min(1, l.inFlight / (l.gpus * gpuSlots())) : l.inFlight > 0 ? 1 : 0);
+
+/**
+ * The GPU queue-depth throttle: with the inference queue at its limit, a new
+ * tool-using turn is told it is on a waitlist (nothing charged) instead of
+ * adding six more model steps to a queue the paying chats are already in.
+ * No reading (the aggregator is down) lets the turn through.
+ */
+export function gpuThrottle(load: GpuLoad | null): { ok: true } | { ok: false; retryAfter: number; message: string } {
+  if (!load) return { ok: true };
+  const limit = Math.max(1, load.gpus) * queuePerGpu();
+  if (load.inFlight < limit) return { ok: true };
+  const retryAfter = Math.min(600, 30 * (load.inFlight - limit + 1));
+  return {
+    ok: false,
+    retryAfter,
+    message: `the network's GPUs are busy (${load.inFlight} jobs in flight on ${load.gpus} GPU node${load.gpus === 1 ? "" : "s"}), so tool-using chats are on a waitlist right now; nothing was charged. Try again in about ${Math.max(1, Math.ceil(retryAfter / 60))} min (plain chat still works: plugins: false or /plugin off)`,
+  };
+}
+
+let loadAt = 0;
+let loadSeen: GpuLoad | null = null;
+/** The network's inference queue and GPU nodes, from the status aggregator (15 s cache). Null when unknown. */
+export async function gpuLoad(at = Date.now()): Promise<GpuLoad | null> {
+  if (process.env.NODE_ENV === "test" || env("C0MPUTE_PLUGIN_GPU_THROTTLE") === "0") return null;
+  if (at - loadAt < 15_000) return loadSeen;
+  loadAt = at;
+  try {
+    const { getStatusPayload } = await import("../status");
+    const st = await getStatusPayload();
+    if (!st.ok || st.source !== "aggregator") return (loadSeen = null);
+    const tags = st.network.workers_with_tag ?? {};
+    const gpus = ["c0mpute:gpu:nvidia", "c0mpute:gpu:amd", "c0mpute:gpu:apple"].reduce((n, t) => n + (Number(tags[t]) || 0), 0);
+    const inFlight = Number(st.network.workload_types?.["infernet.inference"]?.jobs_in_flight ?? st.network.jobs_in_flight) || 0;
+    return (loadSeen = { inFlight, gpus });
+  } catch {
+    return (loadSeen = null);
+  }
+}
+
+const BLOCKED = /private address|points at this machine|not a public (?:address|host)/i;
+/** Did the network guard refuse this call (an SSRF attempt, or DNS that now points inside)? */
+export function isBlocked(e: unknown): boolean {
+  if (e instanceof PluginUrlError) return true;
+  if (e instanceof cp.PluginError && e.code === "private_address") return true;
+  return BLOCKED.test(typeof e === "string" ? e : e instanceof Error ? e.message : "");
+}
+
+const utcDay = (at = Date.now()) => new Date(at).toISOString().slice(0, 10);
+
+/** Log that a brake acted; never fails the turn. */
+async function brake(store: PluginStoreDb, kind: BrakeKind, userId: string, slug: string | null = null, detail: string | null = null) {
+  try {
+    await store.brakeEvent(kind, userId, slug, detail);
+  } catch (e) {
+    console.warn(`chat plugins: brake event ${kind} not saved: ${redactLog(e)}`);
+  }
+}
+
+/** A person tried to add a server at a private or internal address: counted, so a probing spree shows up. */
+export async function noteBlockedAttempt(userId: string, target: string, store: PluginStoreDb = pluginStore()) {
+  let host = "";
+  try {
+    host = new URL(target).hostname;
+  } catch {}
+  await brake(store, "ssrf_block", userId, null, host || "bad url");
+}
+
+type Price = { input_per_m_usd: number; output_per_m_usd: number };
+async function postedPrice(model: string): Promise<Price | null> {
+  if (process.env.NODE_ENV === "test") return null;
+  const { price } = await import("../marketer/server");
+  return price(model);
+}
+
 type StepWindow = { start: number; n: number };
 const stepWindows = new Map<string, StepWindow>();
 let activeTurns = 0;
@@ -511,6 +603,8 @@ export function countStep(userId: string, at = Date.now()) {
 export function resetBrakes() {
   stepWindows.clear();
   activeTurns = 0;
+  loadAt = 0;
+  loadSeen = null;
 }
 
 /**
@@ -523,10 +617,33 @@ async function noteOutcome(store: PluginStoreDb, userId: string, slug: string, o
     if (!ok && n >= failLimit()) {
       await store.setEnabled(userId, slug, false);
       await store.noteCall(userId, slug, true);
+      await brake(store, "auto_disable", userId, slug, `${n} failed calls`);
       emit({ type: "plugin_error", plugin: slug, message: `${slug} was switched off after ${n} failed calls in a row; fix it (/plugin key or /plugin connect) and turn it back on with /plugin on ${slug}` });
     }
   } catch (e) {
     console.warn(`chat plugin ${slug}: failure count not saved: ${redactLog(e)}`);
+  }
+}
+
+/**
+ * The network guard blocked a call to this plugin. Every block is logged; after blockLimit() of
+ * them the plugin is switched off for the account, however many calls succeeded in between.
+ */
+async function noteBlock(store: PluginStoreDb, userId: string, slug: string, emit: (e: PluginEvent) => void) {
+  try {
+    const n = await store.noteBlocked(userId, slug);
+    await brake(store, "ssrf_block", userId, slug);
+    if (n >= blockLimit()) {
+      await store.setEnabled(userId, slug, false);
+      await brake(store, "auto_disable", userId, slug, `${n} blocked calls`);
+      emit({
+        type: "plugin_error",
+        plugin: slug,
+        message: `${slug} was switched off after ${n} calls to a private or internal address were blocked; point it at a public https server, then turn it back on with /plugin on ${slug}`,
+      });
+    }
+  } catch (e) {
+    console.warn(`chat plugin ${slug}: block count not saved: ${redactLog(e)}`);
   }
 }
 
@@ -546,6 +663,10 @@ export async function runPluginChat(opts: {
   net?: cp.NetOptions;
   /** Tests only: the money policy for a local URL. */
   policy?: typeof policyFor;
+  /** Tests only: the network's GPU load, in place of the status aggregator. */
+  gpu?: () => Promise<GpuLoad | null>;
+  /** Tests only: a model's posted price, in place of the network's. */
+  priceOf?: (model: string) => Promise<Price | null>;
   /**
    * moshscript (lib/mosh/chat.ts): the person's own `$(cmd)` and scripts run
    * first, and the model gets the built-in mosh__run / mosh__script tools.
@@ -563,9 +684,28 @@ export async function runPluginChat(opts: {
     return { text: r.text, model: r.model, stopped: "done" };
   }
   const budget = stepBudget(opts.userId);
-  if (!budget.ok) throw new PluginError(budget.message, 429);
-  if (activeTurns >= maxTurns())
+  if (!budget.ok) {
+    await brake(store, "step_cap", opts.userId);
+    throw new PluginError(budget.message, 429);
+  }
+  const cap = spendPerDay();
+  const spent = await store.spendOn(opts.userId, utcDay()).catch(() => ({ usd: 0, steps: 0 }));
+  if (spent.usd >= cap) {
+    await brake(store, "spend_cap", opts.userId, null, `$${spent.usd.toFixed(4)} of $${cap}`);
+    throw new PluginError(
+      `this account's tool-using chats have used their $${cap.toFixed(2)} for today (UTC); nothing more was charged and plugins work again tomorrow (plain chat still works: plugins: false or /plugin off)`,
+      429,
+    );
+  }
+  const wait = gpuThrottle(await (opts.gpu ?? gpuLoad)().catch(() => null));
+  if (!wait.ok) {
+    await brake(store, "waitlist", opts.userId);
+    throw new PluginError(wait.message, 503);
+  }
+  if (activeTurns >= maxTurns()) {
+    await brake(store, "capacity", opts.userId);
     throw new PluginError("tool-using chats on c0mpute are at capacity right now; nothing was charged, try again in a minute (plain chat still works: plugins: false)", 503);
+  }
   activeTurns++;
   try {
     return await pluginTurn(opts, store, net, policy, plugins);
@@ -604,6 +744,16 @@ async function pluginTurn(
     opts.status?.("asking a node…");
     const r = await streamChatText(opts.upstream, { ...opts.req, messages }, { signal: opts.signal, onStatus: opts.status, onRoute: opts.route });
     model = r.model;
+    // Each model step counts toward the account's daily spend cap, at the network's posted price.
+    const inTokens = Number(r.usage?.prompt_tokens) || Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4);
+    const outTokens = Number(r.usage?.completion_tokens) || Math.ceil(r.text.length / 4);
+    outcomes.push(
+      (async () => {
+        const pr = await (opts.priceOf ?? postedPrice)(r.model).catch(() => null);
+        const usd = pr ? (inTokens * pr.input_per_m_usd + outTokens * pr.output_per_m_usd) / 1e6 : 0;
+        await store.addSpend(opts.userId, utcDay(), usd, 1).catch((e) => console.warn(`chat plugins: spend not saved: ${redactLog(e)}`));
+      })(),
+    );
     const text = ctx ? stripLabels(r.text) : r.text;
     // A bare {"cmd": ...} reply is a run call missing its tool name: hand it to the loop as one,
     // not to the person as the answer (2026-12-02 share f-5M5tXyrsO-7FAM).
@@ -670,7 +820,8 @@ async function pluginTurn(
       } else if (e.type === "tool_result") {
         opts.emit({ type: "tool_result", id: e.id, plugin: e.plugin, tool: e.tool, ok: !e.isError, text: (e.text || "").slice(0, UI_TEXT) });
         // The built-in context tools are not a server that can fail or be switched off.
-        if ((e.plugin !== CONTEXT_SLUG || !ctx) && (e.plugin !== MOSH_SLUG || !mosh)) outcomes.push(noteOutcome(store, opts.userId, e.plugin, !e.isError, opts.emit));
+        if ((e.plugin !== CONTEXT_SLUG || !ctx) && (e.plugin !== MOSH_SLUG || !mosh))
+          outcomes.push(e.isError && isBlocked(e.text || "") ? noteBlock(store, opts.userId, e.plugin, opts.emit) : noteOutcome(store, opts.userId, e.plugin, !e.isError, opts.emit));
       } else if (e.type === "approval_needed") {
         const c = e.call;
         const url = plugins.find((p) => p.slug === c.plugin)?.url ?? "";

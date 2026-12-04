@@ -59,6 +59,26 @@ export const PLUGIN_SCHEMA = [
      created_at TEXT NOT NULL,
      PRIMARY KEY (user_id, range)
    )`,
+  // Launch brakes (board meeting PLNQprsDUTFEY_vV, docs/chat-plugins-launch.md):
+  // every time a brake acts, one row, so the promotion brake can count them.
+  // kind: ssrf_block, auto_disable, step_cap, spend_cap, waitlist, capacity.
+  `CREATE TABLE IF NOT EXISTS chat_plugin_brake_events (
+     id      INTEGER PRIMARY KEY AUTOINCREMENT,
+     at      TEXT NOT NULL,
+     user_id TEXT NOT NULL,
+     slug    TEXT,
+     kind    TEXT NOT NULL,
+     detail  TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS chat_plugin_brake_events_at ON chat_plugin_brake_events (at)`,
+  // What an account's plugin turns cost per UTC day, for the daily spend cap.
+  `CREATE TABLE IF NOT EXISTS chat_plugin_spend (
+     user_id TEXT NOT NULL,
+     day     TEXT NOT NULL,
+     usd     REAL NOT NULL DEFAULT 0,
+     steps   INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (user_id, day)
+   )`,
   CLAIMS_SCHEMA,
 ];
 
@@ -190,6 +210,9 @@ export function slugify(name: string): string {
 
 const now = () => new Date().toISOString();
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+export const BRAKE_KINDS = ["ssrf_block", "auto_disable", "step_cap", "spend_cap", "waitlist", "capacity"] as const;
+export type BrakeKind = (typeof BRAKE_KINDS)[number];
 
 export function createPluginStore(sql: Sql, opts: { key: Buffer | null; defaults?: readonly DefaultPlugin[] }) {
   let ready: Promise<void> | null = null;
@@ -370,8 +393,8 @@ export function createPluginStore(sql: Sql, opts: { key: Buffer | null; defaults
     async setEnabled(userId: string, slug: string, enabled: boolean): Promise<ChatPlugin | null> {
       await init();
       await sql.run(`UPDATE chat_plugins SET enabled = ?, updated_at = ? WHERE user_id = ? AND slug = ?`, [enabled ? 1 : 0, now(), userId, slug]);
-      // Switching it back on is a fresh start for the auto-disable brake.
-      if (enabled) await sql.run(`DELETE FROM chat_plugin_prefs WHERE user_id = ? AND slug = ? AND key = 'failures'`, [userId, slug]);
+      // Switching it back on is a fresh start for the auto-disable brakes.
+      if (enabled) await sql.run(`DELETE FROM chat_plugin_prefs WHERE user_id = ? AND slug = ? AND key IN ('failures', 'blocked')`, [userId, slug]);
       return store.get(userId, slug);
     },
 
@@ -397,6 +420,51 @@ export function createPluginStore(sql: Sql, opts: { key: Buffer | null; defaults
       const n = (Number(r?.value) || 0) + 1;
       await sql.run(`INSERT OR REPLACE INTO chat_plugin_prefs (user_id, slug, key, value, updated_at) VALUES (?, ?, 'failures', ?, ?)`, [userId, slug, String(n), now()]);
       return n;
+    },
+
+    /**
+     * Calls to a plugin that the network guard blocked (a private or internal address: an SSRF
+     * attempt, or DNS that now points inside). A success does not reset it. Returns the new count.
+     */
+    async noteBlocked(userId: string, slug: string): Promise<number> {
+      await init();
+      const r = (await sql.all(`SELECT value FROM chat_plugin_prefs WHERE user_id = ? AND slug = ? AND key = 'blocked'`, [userId, slug]))[0];
+      const n = (Number(r?.value) || 0) + 1;
+      await sql.run(`INSERT OR REPLACE INTO chat_plugin_prefs (user_id, slug, key, value, updated_at) VALUES (?, ?, 'blocked', ?, ?)`, [userId, slug, String(n), now()]);
+      return n;
+    },
+
+    /** One brake acted (see chat_plugin_brake_events). */
+    async brakeEvent(kind: BrakeKind, userId: string, slug: string | null = null, detail: string | null = null) {
+      await init();
+      await sql.run(`INSERT INTO chat_plugin_brake_events (at, user_id, slug, kind, detail) VALUES (?, ?, ?, ?, ?)`, [now(), userId, slug, kind, detail ? detail.slice(0, 300) : null]);
+    },
+
+    /** How often each brake acted since `since` (ISO), and for how many accounts. No account ids leave here. */
+    async brakeCounts(since: string): Promise<Record<BrakeKind, { events: number; accounts: number }>> {
+      await init();
+      const out = Object.fromEntries(BRAKE_KINDS.map((k) => [k, { events: 0, accounts: 0 }])) as Record<BrakeKind, { events: number; accounts: number }>;
+      for (const r of await sql.all(`SELECT kind, COUNT(*) AS n, COUNT(DISTINCT user_id) AS u FROM chat_plugin_brake_events WHERE at >= ? GROUP BY kind`, [since])) {
+        const k = String(r.kind) as BrakeKind;
+        if (k in out) out[k] = { events: Number(r.n) || 0, accounts: Number(r.u) || 0 };
+      }
+      return out;
+    },
+
+    /** Add to what this account's plugin turns cost on `day` (UTC, YYYY-MM-DD). */
+    async addSpend(userId: string, day: string, usd: number, steps: number) {
+      await init();
+      await sql.run(
+        `INSERT INTO chat_plugin_spend (user_id, day, usd, steps) VALUES (?, ?, ?, ?)
+         ON CONFLICT (user_id, day) DO UPDATE SET usd = usd + excluded.usd, steps = steps + excluded.steps`,
+        [userId, day, Math.max(0, usd), Math.max(0, Math.floor(steps))],
+      );
+    },
+
+    async spendOn(userId: string, day: string): Promise<{ usd: number; steps: number }> {
+      await init();
+      const r = (await sql.all(`SELECT usd, steps FROM chat_plugin_spend WHERE user_id = ? AND day = ?`, [userId, day]))[0];
+      return { usd: Number(r?.usd) || 0, steps: Number(r?.steps) || 0 };
     },
 
     async setTokens(userId: string, slug: string, t: PluginTokens) {
