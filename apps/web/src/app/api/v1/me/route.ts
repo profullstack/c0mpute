@@ -1,9 +1,10 @@
 import { fleetFor } from "@/lib/accounts/server";
+import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
 import { balanceFor, currentUser, json, unauthorized } from "@/lib/chat/server";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(req: Request) {
+async function read(req: Request) {
   // OAuth keys with the "inference" scope may read who they are and the balance they spend;
   // "db" keys (database managers such as dbml.db) who they are, to bind a sign-in to this id.
   const user = (await currentUser(req, { scope: "inference" })) ?? (await currentUser(req, { scope: "db" }));
@@ -32,4 +33,13 @@ export async function GET(req: Request) {
     // ?nodes=1: the linked nodes too (what `c0mpute whoami` and the TUI show).
     ...(fleet ? { nodes: fleet.nodes.map((n) => ({ node: n.node, label: n.label, online: n.online, verified: n.verified, tags: n.tags, version: n.version })), totals: fleet.totals } : {}),
   });
+}
+
+export async function GET(req: Request) {
+  return withApiCors(await read(req));
+}
+
+/** Browser preflight: an app's own page calls this with its OAuth key (lib/chat/api-cors.ts). */
+export function OPTIONS() {
+  return apiPreflight();
 }

@@ -1,4 +1,5 @@
 import { balanceFor, currentUser, json, siteUrl, unauthorized } from "@/lib/chat/server";
+import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
 
 export const dynamic = "force-dynamic";
 
@@ -13,7 +14,7 @@ export const dynamic = "force-dynamic";
  * Read through our trusted client key, naming the person by their CoinPay
  * subject — the same identity they signed in here with.
  */
-export async function GET(req: Request) {
+async function read(req: Request) {
   // OAuth keys with the "inference" scope may read who they are and the balance they spend.
   const user = await currentUser(req, { scope: "inference" });
   if (!user) return unauthorized();
@@ -38,4 +39,13 @@ export async function GET(req: Request) {
     200,
     { "cache-control": "no-store" },
   );
+}
+
+export async function GET(req: Request) {
+  return withApiCors(await read(req));
+}
+
+/** Browser preflight: an app's own page calls this with its OAuth key (lib/chat/api-cors.ts). */
+export function OPTIONS() {
+  return apiPreflight();
 }

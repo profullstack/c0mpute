@@ -1,4 +1,5 @@
 import { withLiveStats } from "@/lib/chat/live-stats";
+import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
 import { chatText, forwardChat, infernetRouteHeaders, parseChatRequest } from "@/lib/chat/completions";
 import { hasEnabledPlugins } from "@/lib/chat/plugins";
 import { pluginChatResponse } from "@/lib/chat/plugin-http";
@@ -60,7 +61,12 @@ export async function POST(req: Request) {
   // Every path below (house lane, experts, tools, runs, plugins, router,
   // direct) gets live stats: `: stats` SSE comments or `x_c0mpute_stats`.
   const startedAt = Date.now();
-  return withLiveStats(await handle(req), startedAt);
+  return withApiCors(await withLiveStats(await handle(req), startedAt));
+}
+
+/** Browser preflight: an app's own page calls this with its OAuth key (lib/chat/api-cors.ts). */
+export function OPTIONS() {
+  return apiPreflight();
 }
 
 async function handle(req: Request): Promise<Response> {
