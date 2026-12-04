@@ -414,6 +414,13 @@ fn tree_page(r: &Repo, at: Option<(&str, &str)>, path: &str) -> Response {
     };
     let mut body = header_html(r, Some(&name));
     body.push_str(&clone_box(r));
+    if at.is_none() && path.is_empty()
+        && let Ok((oid, Kind::Blob)) = pack::walk(&r.packs, &c.tree, ".c0mpute/coinpay.json")
+        && let Ok((Kind::Blob, bytes)) = r.packs.object(&oid)
+        && coinpay_opt_in(&bytes, &r.owner, &r.repo)
+    {
+        body.push_str(r#"<aside><strong>CoinPay invoice inbox</strong><p>From a verified clone, preview with <code>c0mpute git coinpay preview '/coinpay create @PAYER_ADDRESS 5 USD "docs review"'</code>. Replace PAYER_ADDRESS with a full c0mpute DM address. Use <code>send</code> to request an invoice from this repository's business. Payment is voluntary. Replies arrive by encrypted DM.</p></aside>"#);
+    }
     let _ = write!(
         body,
         r#"<p class="last"><a href="{}">{}</a> {} <span class="dim">· {} · {}</span> · <a href="{}">history</a></p>"#,
@@ -487,6 +494,16 @@ fn tree_page(r: &Repo, at: Option<(&str, &str)>, path: &str) -> Response {
         format!("{path} · {}", r.repo)
     };
     html(StatusCode::OK, &title, &body)
+}
+
+fn coinpay_opt_in(bytes: &[u8], owner: &str, repo: &str) -> bool {
+    if bytes.len() > 4096 { return false; }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return false };
+    let origin = format!("c0mpute://{owner}/{repo}");
+    let cap = |key: &str, max: u64| v.get(key).is_none_or(|x| x.as_u64().is_some_and(|n| (1..=max).contains(&n)));
+    v["enabled"].as_bool() == Some(true) && v["repository"].as_str() == Some(origin.as_str())
+        && v["inbox"].as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+        && cap("maxAmountUsd", 1000) && cap("repositoryHourlyCap", 20)
 }
 
 fn find_readme(entries: &[TreeEntry]) -> Option<&TreeEntry> {
@@ -927,6 +944,15 @@ fn ago(unix: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coinpay_badges_require_matching_repo_and_valid_inbox() {
+        let repo = serde_json::json!({"enabled":true,"repository":"c0mpute://owner/demo","inbox":"a".repeat(64)});
+        let raw = repo.to_string();
+        assert!(coinpay_opt_in(raw.as_bytes(), "owner", "demo"));
+        assert!(!coinpay_opt_in(raw.as_bytes(), "owner", "other"));
+        assert!(!coinpay_opt_in(br#"{"enabled":true}"#, "owner", "demo"));
+    }
 
     #[test]
     fn escaping_and_encoding() {

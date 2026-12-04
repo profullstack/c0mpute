@@ -43,6 +43,7 @@ That is the whole setup. Everything after it is ordinary git.
 | `c0mpute git clone <url> [dir]` | `git clone` with the helper on PATH, so it works before `install`. `--gateway <url>` to pick a gateway. |
 | `c0mpute git push [git args]` | `git push` with the helper on PATH. `--gateway <url>` goes before git's arguments: `c0mpute git push --gateway https://gateway.c0mpute.com origin main`. |
 | `c0mpute git ls` | Repos a gateway knows, with live copy counts (`--gateway <url>`; default your node, else the public gateway). |
+| `c0mpute git coinpay` | Preview or send a signed invoice request to an opted-in repository. See [CoinPay invoices](git-coinpay.md). |
 | `c0mpute git help` / `-h` / `--help` | Help; `--help` adds the full guide. |
 
 ## URLs
@@ -299,3 +300,7 @@ another key, and over dumb HTTP), pushes incrementally and pulls, pushes from a 
 checkout, checks that a divergent push is refused and a forced one accepted, that a stranger
 cannot push, and that an annotated tag survives a fresh clone. `C0MPUTE_GIT_TRACE=1` prints
 push timings.
+
+## CoinPay invoice commands
+
+Owners can enable a [CoinPay invoice inbox](git-coinpay.md) for their repo. The public repo page shows instructions when the signed default branch opts in. A requester sends the slash command from a verified clone. Invoice links are delivered by encrypted c0mpute DM, including for private repos.

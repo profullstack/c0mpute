@@ -1,0 +1,21 @@
+name: P2P Git invoice tests
+on:
+  pull_request:
+    paths:
+      - "packages/git-coinpay/**"
+      - ".github/workflows/git-coinpay.yml"
+  push:
+    branches: [master]
+    paths:
+      - "packages/git-coinpay/**"
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test packages/git-coinpay/*.test.mjs

@@ -252,12 +252,14 @@ pub async fn run_chat(cmd: ChatCmd) -> Result<()> {
             }
             Ok(())
         }
-        ChatCmd::Read { limit, json } => {
-            let mut s = Session::node()?;
+        ChatCmd::Read { limit, json, personal, after } => {
+            let mut s = if personal { Session::open()? } else { Session::node()? };
             let (new, dropped, bad) = pull_all(&mut s).await?;
-            let start = s.state.inbox.len().saturating_sub(limit);
+            let total = s.state.inbox.len();
+            let start = after.unwrap_or_else(|| total.saturating_sub(limit)).min(total);
+            let end = start.saturating_add(limit).min(total);
             if json {
-                let messages: Vec<serde_json::Value> = s.state.inbox[start..]
+                let messages: Vec<serde_json::Value> = s.state.inbox[start..end]
                     .iter()
                     .map(|m| {
                         serde_json::json!({
@@ -270,7 +272,7 @@ pub async fn run_chat(cmd: ChatCmd) -> Result<()> {
                     "{}",
                     serde_json::json!({
                         "address": s.key.address(), "new": new, "dropped": dropped, "rejected": bad,
-                        "total": s.state.inbox.len(), "messages": messages,
+                        "total": total, "next": end, "messages": messages,
                     })
                 );
             } else {
