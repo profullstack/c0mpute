@@ -406,7 +406,14 @@ if [ "$RENT" = 1 ]; then
   done
   if [ "$hosting" = 1 ]; then echo "rentals   hosting ($KINDS, up to $MAXR at once)"
   else echo "rentals   NOT hosting yet: $(logs "-3min" | grep -o 'rent: not hosting yet.*' | tail -1 | cut -c1-200)"; ok=0; fi
-  echo "          the site takes a newly linked node of one of its own accounts within about 5 minutes"
+  # The site decides who may rent: its own nodes, and nodes linked to one of its own accounts.
+  # A refusal shows in the worker log within a poll or two; say it plainly instead of "hosting".
+  sleep 40
+  if logs "-1min" | grep -q "not a rental host"; then
+    echo "rentals   set up here, but $SITE does not take rentals from this account's nodes yet:"
+    echo "          desktops are sold on the site's own machines. Storage and hosting are on and earning."
+    echo "          Nothing to undo: this node starts renting by itself if the site opens it up."
+  fi
 fi
 if [ "$OS" = Darwin ]; then
   running=0

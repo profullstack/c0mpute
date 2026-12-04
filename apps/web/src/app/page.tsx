@@ -96,6 +96,17 @@ export default async function HomePage() {
           </p>
         </div>
 
+        <div className="space-y-2" id="operator">
+          <p className="comment">// become an operator: one command, one sudo password, about five minutes</p>
+          <CodeBlock>{`$ curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...`}</CodeBlock>
+          <p className="text-xs text-[var(--color-dim)] leading-6">
+            For a Linux machine you want working for you: it installs c0mpute and Docker, links the node to your
+            account, turns on storage and site hosting, installs the guard that keeps rented boxes off your
+            network, and starts the worker. It asks for your sudo password once and then runs to the end. Make the
+            token with <code>c0mpute fleet token create</code>. → <Link href="/operator">how to become an operator</Link>
+          </p>
+        </div>
+
         <p className="text-xs text-[var(--color-dim)]">
           Here to buy compute instead? → <Link href="/getting-started">submit a job</Link> ·{" "}
           <Link href="/status">explore the network</Link> ·{" "}
