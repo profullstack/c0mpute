@@ -227,7 +227,7 @@ describe("model -> OpenAI translation", () => {
 
 describe("which models take tools", () => {
   test("allowlist", () => {
-    for (const m of ["qwen3:4b", "qwen2.5-coder:7b", "qwen3-coder:30b", "nemotron-3-nano:4b", "huihui_ai/qwen3.5-abliterated:4b", "devstral:24b", "llama3.1:8b", "qwen2.5:7b"]) expect(supportsTools(m)).toBe(true);
+    for (const m of ["qwen4:35b-a3b-q4_K_M", "qwen3:4b", "qwen2.5-coder:7b", "qwen3-coder:30b", "nemotron-3-nano:4b", "huihui_ai/qwen3.5-abliterated:4b", "devstral:24b", "llama3.1:8b", "qwen2.5:7b"]) expect(supportsTools(m)).toBe(true);
     for (const m of ["gemma3:4b", "deepseek-coder-v2:16b", "qwen2.5:0.5b", "qwen2.5-coder:1.5b", "huihui_ai/qwen3.5-abliterated:0.8b", "openbmb/minicpm-v4.7:1b", "hf.co/profullstack/tax-guy-agent-GGUF:latest"]) expect(supportsTools(m)).toBe(false);
   });
   test("auto order: live, preferred first, never uncensored", () => {

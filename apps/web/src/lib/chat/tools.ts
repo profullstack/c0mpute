@@ -36,6 +36,7 @@ export const MAX_TOOLS = 128;
  * are left out: they answer in prose or invent the result.
  */
 const TOOL_FAMILIES: RegExp[] = [
+  /^qwen4:/,
   /^qwen3(\.\d+)?(-coder)?:/,
   /^qwen2\.5(-coder)?:(3b|7b|14b|32b|72b)/,
   /^huihui_ai\/qwen3(\.\d+)?-abliterated:(2b|4b|9b|27b)/,

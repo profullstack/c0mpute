@@ -65,6 +65,7 @@ describe("classify", () => {
 describe("registry", () => {
   test("parses family, size, tags and specialists from ids", () => {
     expect(parseModel("qwen2.5-coder:14b")).toMatchObject({ paramsB: 14, tags: ["coder"] });
+    expect(parseModel("qwen4:35b-a3b-q4_K_M")).toMatchObject({ paramsB: 35, context: 1_048_576, tags: ["reasoning"] });
     expect(parseModel("huihui_ai/qwen3.5-abliterated:9b").tags).toContain("uncensored");
     expect(parseModel("hf.co/profullstack/tax-guy-agent-GGUF:latest").specialty).toBe("tax");
     expect(parseModel("qwen2.5:0.5b").tags).toContain("tiny");
