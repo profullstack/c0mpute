@@ -157,7 +157,13 @@ const SYSTEM = `You are a senior PostgreSQL DBA reviewing a production database 
 1. Summary: three sentences on the overall health.
 2. Top issues, most important first (at most 8): what, why it matters, and the exact SQL or setting change that fixes it. Prefer CREATE INDEX CONCURRENTLY and DROP INDEX CONCURRENTLY; warn before anything that locks or loses data.
 3. Settings worth changing, if any, with the value and why.
-Use only what the probe shows; say so when data is missing (for example pg_stat_statements off). No em dashes. At most 550 words.`;
+4. Scale and availability, from the replication, standbys, replication_slots, workload and tables sections. Recommend only the next step this database needs, in this order, and say plainly when no step is needed:
+   a. Fix queries, indexes and vacuum first; a pooler (PgBouncer, transaction mode) when connections run high.
+   b. Availability: one read/write primary with two hot standbys on streaming replication (pg_basebackup -R, a replication slot each). Asynchronous by default; synchronous_standby_names = 'ANY 1 (a, b)' only when an acknowledged commit must never be lost. WAL archiving and base backups for point-in-time recovery; a standby is not a backup.
+   c. Read scaling: send read-only queries to the standbys and keep writes and read-your-own-write paths on the primary. Report replica lag and inactive slots holding WAL.
+   d. Big tables: declarative partitioning (by time for append-mostly data, by tenant otherwise) before any sharding.
+   e. Sharding last, and only when one primary cannot take the write volume or hold the data after a to d: hash-distribute by a tenant or account key (Citus), co-locate related tables, keep small lookup tables as reference tables. Replicas never add write capacity. For a database under about 100 GB with modest writes, say that sharding would add cost and failure modes for no gain.
+Use only what the probe shows; say so when data is missing (for example pg_stat_statements off). No em dashes. At most 700 words.`;
 
 export function createDbadminService(d: DbadminDeps) {
   const now = () => d.now?.() ?? new Date();

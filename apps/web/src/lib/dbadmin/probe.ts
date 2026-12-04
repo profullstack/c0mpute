@@ -20,7 +20,8 @@ export const CHECKS: { name: string; sql: string }[] = [
   {
     name: "tables",
     sql: `SELECT schemaname AS schema, relname AS table, n_live_tup AS live_rows, n_dead_tup AS dead_rows, seq_scan, coalesce(idx_scan, 0) AS idx_scan,
-      pg_total_relation_size(relid) AS total_bytes, last_autovacuum, last_autoanalyze, last_analyze
+      pg_total_relation_size(relid) AS total_bytes, last_autovacuum, last_autoanalyze, last_analyze,
+      (SELECT count(*) FROM pg_inherits i WHERE i.inhrelid = relid) AS is_partition
       FROM pg_stat_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 40`,
   },
   {
@@ -64,6 +65,36 @@ export const CHECKS: { name: string; sql: string }[] = [
     sql: `SELECT calls, round(total_exec_time)::bigint AS total_ms, round(mean_exec_time::numeric, 2) AS mean_ms, rows,
       left(regexp_replace(query, '\\s+', ' ', 'g'), 400) AS query FROM pg_stat_statements
       WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) ORDER BY total_exec_time DESC LIMIT 15`,
+  },
+  // Scale and availability (the replication, partitioning and sharding review).
+  {
+    name: "replication",
+    sql: `SELECT pg_is_in_recovery() AS in_recovery, current_setting('wal_level') AS wal_level,
+      current_setting('max_wal_senders')::int AS max_wal_senders, current_setting('max_replication_slots')::int AS max_replication_slots,
+      current_setting('hot_standby') AS hot_standby, current_setting('synchronous_commit') AS synchronous_commit,
+      current_setting('synchronous_standby_names') AS synchronous_standby_names, current_setting('archive_mode') AS archive_mode,
+      (SELECT count(*) FROM pg_stat_replication) AS standbys,
+      CASE WHEN pg_is_in_recovery() THEN extract(epoch FROM now() - pg_last_xact_replay_timestamp())::int END AS own_replay_delay_secs`,
+  },
+  {
+    name: "standbys",
+    sql: `SELECT application_name, client_addr::text AS client, state, sync_state,
+      pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, replay_lsn)::bigint AS replay_lag_bytes,
+      extract(epoch FROM replay_lag)::int AS replay_lag_secs FROM pg_stat_replication`,
+  },
+  {
+    name: "replication_slots",
+    sql: `SELECT slot_name, slot_type, active,
+      pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, restart_lsn)::bigint AS retained_bytes
+      FROM pg_replication_slots`,
+  },
+  {
+    name: "workload",
+    sql: `SELECT tup_returned + tup_fetched AS rows_read, tup_inserted + tup_updated + tup_deleted AS rows_written, xact_commit AS commits,
+      extract(epoch FROM now() - stats_reset)::bigint AS stats_age_secs,
+      (SELECT count(*) FROM pg_partitioned_table) AS partitioned_tables,
+      (SELECT count(*) FROM pg_extension WHERE extname = 'citus') AS has_citus
+      FROM pg_stat_database WHERE datname = current_database()`,
   },
 ];
 
@@ -200,8 +231,126 @@ export function findings(p: Probe): Finding[] {
   if (s && num(s.has_pg_stat_statements) === 0) {
     out.push({ severity: "low", title: "pg_stat_statements is not installed", detail: "Without it the slowest queries cannot be named.", fix: "CREATE EXTENSION pg_stat_statements;  -- also needs shared_preload_libraries" });
   }
+  out.push(...scaleFindings(p));
   const order = { high: 0, medium: 1, low: 2 };
   return out.sort((a, b) => order[a.severity] - order[b.severity]).slice(0, 40);
+}
+
+const GB = 1024 ** 3;
+/** Above this a single table is worth partitioning; above SHARD_BYTES a database is worth a sharding conversation. */
+export const PARTITION_BYTES = 50 * GB;
+export const SHARD_BYTES = 500 * GB;
+
+/**
+ * Availability and scale, in the order a DBA reaches for them: a standby first, then read
+ * replicas, then partitioning, and sharding only when one primary can no longer take the
+ * writes or hold the data. Every fix is text for the owner to run; nothing here is executed.
+ */
+export function scaleFindings(p: Probe): Finding[] {
+  const out: Finding[] = [];
+  const r = rows(p, "replication")[0];
+  const w = rows(p, "workload")[0];
+  const s = rows(p, "server")[0];
+  const standbys = rows(p, "standbys");
+  if (r) {
+    const primary = r.in_recovery === false || r.in_recovery === "f";
+    const n = num(r.standbys);
+    if (primary && String(r.wal_level) === "minimal") {
+      out.push({
+        severity: "high",
+        title: "wal_level is minimal: no standby and no point-in-time recovery are possible",
+        detail: "The write-ahead log does not carry enough to feed a replica or a base backup.",
+        fix: "ALTER SYSTEM SET wal_level = 'replica';  -- needs a restart",
+      });
+    } else if (primary && n === 0) {
+      out.push({
+        severity: "medium",
+        title: "No standby: this primary is the only copy",
+        detail: "A disk or host failure means restoring from the last backup. The usual shape is one read/write primary and two hot standbys that answer read-only queries.",
+        fix: "On each standby host: pg_basebackup -h <primary> -U replicator -D $PGDATA -R -X stream -C -S <slot_name>, then start it (hot_standby = on). Needs a role with REPLICATION and a pg_hba.conf line on the primary.",
+      });
+    } else if (primary && n === 1) {
+      out.push({
+        severity: "low",
+        title: "One standby: failover leaves a single copy again",
+        detail: "With two standbys the cluster survives one failure and still has a replica to read from and fail over to.",
+        fix: null,
+      });
+    }
+    if (primary && n >= 2 && String(r.synchronous_standby_names ?? "").trim() === "") {
+      out.push({
+        severity: "low",
+        title: "Replication is asynchronous: a failover can lose the last commits",
+        detail: "Fine for most workloads. If acknowledged writes must survive a primary failure, make one of the two standbys synchronous at the cost of one network round trip per commit.",
+        fix: "ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (<standby_a>, <standby_b>)';  SELECT pg_reload_conf();",
+      });
+    }
+    if (primary && String(r.archive_mode) === "off") {
+      out.push({
+        severity: "low",
+        title: "No WAL archive: no point-in-time recovery",
+        detail: "A standby repeats a bad delete within seconds. Only a base backup plus archived WAL can go back to the minute before it.",
+        fix: "Set archive_mode = on with an archive_command (pgBackRest or WAL-G), then take a base backup. Needs a restart.",
+      });
+    }
+    if (!primary && num(r.own_replay_delay_secs) > 300) {
+      out.push({ severity: "medium", title: `This standby last replayed a transaction ${Math.round(num(r.own_replay_delay_secs) / 60)} min ago`, detail: "Either the primary is idle or this replica has fallen behind; reads here may be stale.", fix: null });
+    }
+  }
+  for (const x of standbys) {
+    const lagBytes = num(x.replay_lag_bytes);
+    const lagSecs = num(x.replay_lag_secs);
+    if (lagBytes > 256 * 1048576 || lagSecs > 60) {
+      out.push({
+        severity: lagBytes > GB || lagSecs > 600 ? "high" : "medium",
+        title: `Standby ${x.application_name ?? x.client ?? "?"} is ${lagSecs ? `${lagSecs} s` : mb(lagBytes)} behind`,
+        detail: "Reads from it are stale and a failover to it loses that much. Look for a long query on the standby, a slow disk or a saturated link.",
+        fix: null,
+      });
+    }
+  }
+  for (const x of rows(p, "replication_slots")) {
+    if ((x.active === false || x.active === "f") && num(x.retained_bytes) > GB) {
+      out.push({
+        severity: "high",
+        title: `Inactive replication slot ${x.slot_name} is holding ${mb(num(x.retained_bytes))} of WAL`,
+        detail: "The primary keeps every WAL segment the slot has not consumed; pg_wal grows until the disk is full and the database stops.",
+        fix: `SELECT pg_drop_replication_slot('${String(x.slot_name).replace(/'/g, "''")}');  -- only if that replica or subscriber is gone for good`,
+      });
+    }
+  }
+  if (w && r) {
+    const read = num(w.rows_read);
+    const written = num(w.rows_written);
+    if (num(r.standbys) >= 1 && written > 0 && read > written * 50 && num(w.commits) > 1_000_000) {
+      out.push({
+        severity: "low",
+        title: "Read-heavy workload with a standby available",
+        detail: `About ${Math.round(read / written)} rows read for every row written. Send read-only queries to the standbys (a second connection string, or target_session_attrs=read-only) and keep writes and read-your-own-write paths on the primary.`,
+        fix: null,
+      });
+    }
+  }
+  for (const t of rows(p, "tables")) {
+    if (num(t.total_bytes) > PARTITION_BYTES && num(t.is_partition) === 0) {
+      out.push({
+        severity: "medium",
+        title: `Partition candidate: ${t.schema}.${t.table} is ${Math.round(num(t.total_bytes) / GB)} GB in one table`,
+        detail: "Vacuum, index builds and retention deletes all work on the whole table. Declarative partitioning (by time for append-mostly data, by tenant otherwise) keeps each piece small and turns retention into dropping a partition.",
+        fix: null,
+      });
+    }
+  }
+  const dbBytes = s ? num(s.db_bytes) : 0;
+  if (w && dbBytes > SHARD_BYTES && num(w.has_citus) === 0) {
+    out.push({
+      severity: "low",
+      title: `${Math.round(dbBytes / GB)} GB on one primary: plan for sharding`,
+      detail: "Replicas add read capacity, never write capacity. Once tuning, pooling, partitioning and a bigger host are used up, distribute the large tables by a tenant or account key (Citus hash distribution, related tables co-located, small lookup tables as reference tables). Every query must then carry that key.",
+      fix: null,
+    });
+  }
+  return out;
 }
 
 /** A short text of the probe for the model (bounded). */

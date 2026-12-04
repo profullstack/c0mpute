@@ -74,6 +74,52 @@ describe("probe", () => {
     expect(f[0]!.severity).toBe("high");
   });
 
+  test("scale review: standby first, lag and stuck slots, partition before shard, and silence when nothing is needed", () => {
+    const probe = (sections: Record<string, unknown[]>) =>
+      readProbe(Object.entries(sections).map(([k, v]) => `### ${k}\n${JSON.stringify(v)}`).join("\n") + "\n### end\n");
+    const base = { in_recovery: false, wal_level: "replica", synchronous_standby_names: "", archive_mode: "on" };
+    const titles = (s: Record<string, unknown[]>) => findings(probe(s)).map((x) => x.title).join("\n");
+
+    // A lone primary: the first step is a standby, and never sharding.
+    const lone = titles({ server: [{ db_bytes: 4e9, has_pg_stat_statements: 1 }], replication: [{ ...base, standbys: 0, archive_mode: "off" }], workload: [{ rows_read: 10, rows_written: 5, commits: 10, has_citus: 0 }] });
+    expect(lone).toContain("No standby: this primary is the only copy");
+    expect(lone).toContain("No WAL archive");
+    expect(lone).not.toContain("sharding");
+    expect(titles({ replication: [{ ...base, wal_level: "minimal", standbys: 0 }] })).toContain("wal_level is minimal");
+    expect(titles({ replication: [{ ...base, standbys: 1 }] })).toContain("One standby");
+
+    // One primary and two healthy standbys with nothing else wrong: only the async note.
+    const healthy = findings(probe({
+      server: [{ db_bytes: 4e9, has_pg_stat_statements: 1 }],
+      replication: [{ ...base, standbys: 2 }],
+      standbys: [{ application_name: "a", state: "streaming", replay_lag_bytes: 0, replay_lag_secs: 0 }, { application_name: "b", state: "streaming", replay_lag_bytes: 4096, replay_lag_secs: 1 }],
+      replication_slots: [{ slot_name: "a", active: true, retained_bytes: 0 }],
+      workload: [{ rows_read: 100, rows_written: 50, commits: 1000, has_citus: 0 }],
+    }));
+    expect(healthy.map((x) => x.title)).toEqual(["Replication is asynchronous: a failover can lose the last commits"]);
+    expect(healthy[0]!.fix).toContain("ANY 1");
+
+    const sick = findings(probe({
+      server: [{ db_bytes: 700 * 1024 ** 3, has_pg_stat_statements: 1 }],
+      replication: [{ ...base, standbys: 2, synchronous_standby_names: "ANY 1 (a, b)" }],
+      standbys: [{ application_name: "a", replay_lag_bytes: 3 * 1024 ** 3, replay_lag_secs: 900 }],
+      replication_slots: [{ slot_name: "old_replica", active: false, retained_bytes: 40 * 1024 ** 3 }],
+      workload: [{ rows_read: 9e9, rows_written: 1e7, commits: 5e7, has_citus: 0 }],
+      tables: [{ schema: "public", table: "events", live_rows: 5e9, dead_rows: 0, seq_scan: 0, idx_scan: 9, total_bytes: 300 * 1024 ** 3, is_partition: 0 }, { schema: "public", table: "events_2026_12", live_rows: 1e9, dead_rows: 0, seq_scan: 0, idx_scan: 9, total_bytes: 80 * 1024 ** 3, is_partition: 1 }],
+    }));
+    const t = sick.map((x) => x.title).join("\n");
+    expect(t).toContain("Standby a is 900 s behind");
+    expect(t).toContain("Inactive replication slot old_replica is holding");
+    expect(sick.find((x) => x.title.startsWith("Inactive"))!.severity).toBe("high");
+    expect(t).toContain("Read-heavy workload with a standby available");
+    expect(t).toContain("Partition candidate: public.events is 300 GB");
+    expect(t).not.toContain("events_2026_12");
+    expect(t).toContain("700 GB on one primary: plan for sharding");
+    expect(t).not.toContain("asynchronous");
+    // A standby being probed reports its own delay, not a missing standby.
+    expect(titles({ replication: [{ ...base, in_recovery: true, standbys: 0, own_replay_delay_secs: 1800 }] })).toContain("This standby last replayed a transaction 30 min ago");
+  });
+
   test("a connection failure is an error, not findings", () => {
     const p = readProbe('### error\n"FATAL:  password authentication failed for user \\"ro\\""\n');
     expect(p.ok).toBe(false);
