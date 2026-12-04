@@ -58,7 +58,10 @@ export function expertHeaders(m: ExpertManifest, model?: string): Record<string,
 /** Is this upstream failure worth trying the next model for? */
 function retryable(status: number, type: string): boolean {
   if (!type.includes("json")) return true; // an nginx page: Infernet restarting
-  return status >= 500 || status === 404 || status === 408;
+  // 402: this model is paid only and the asker has no balance (the GPU 7B for
+  // an account on its free asks). The smaller preferred models are free to
+  // run, so try them; if they refuse too, the last 402 is what the asker sees.
+  return status >= 500 || status === 404 || status === 408 || status === 402;
 }
 
 export type ExpertAttempt = { model: string; status: number | "error"; error?: string };
@@ -86,11 +89,13 @@ export async function expertComplete(
   req: ChatRequest,
   signal?: AbortSignal,
   budgetMs = 280_000,
+  /** The models to try, in order, instead of the manifest's (the house model first for a house-paid ask). */
+  order?: string[],
 ): Promise<{ text: string; model: string; usage?: unknown; attempts: ExpertAttempt[] }> {
   const attempts: ExpertAttempt[] = [];
   // Every try fits in one route's 300 s: the first model gets most of it, a fallback what is left.
   const deadline = Date.now() + budgetMs;
-  const models = m.model.prefer.slice(0, 3);
+  const models = (order?.length ? order : m.model.prefer).slice(0, 3);
   let lastStatus = 503;
   let lastError = "";
   for (const model of models) {

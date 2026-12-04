@@ -214,6 +214,12 @@ export function createExpertsStore(sql: Sql) {
       const r = await sql.all(`SELECT n FROM expert_free_usage WHERE user_id = ? AND day = ?`, [userId, at.toISOString().slice(0, 10)]);
       return r[0] ? Number(r[0].n) : 0;
     },
+    /** Free asks taken by every account on the UTC day of `at`. */
+    async freeTotal(at: Date): Promise<number> {
+      await ensure();
+      const r = await sql.all(`SELECT COALESCE(SUM(n), 0) AS n FROM expert_free_usage WHERE day = ?`, [at.toISOString().slice(0, 10)]);
+      return Number(r[0]?.n ?? 0);
+    },
     /**
      * Take one of today's free asks. One statement, so two questions at once
      * cannot both take the last one. False when the day's `limit` is used up.

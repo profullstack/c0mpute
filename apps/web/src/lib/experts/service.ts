@@ -195,6 +195,20 @@ export function createExpertsService(deps: ExpertsDeps) {
       );
     },
 
+    /** Free asks taken today across every account (the house pays inference for the first freeHouseAsksPerDay). */
+    freeAsksToday: (): Promise<number> => store.freeTotal(now()),
+
+    /**
+     * Spend one pack ask without trying the free asks first: for a free ask the
+     * network refused because the person's free daily allowance (shared with
+     * chat) was already used. Null when the account has no pack asks.
+     */
+    async takePack(user: Asker): Promise<GatePass | null> {
+      const at = now();
+      if (!(await store.takeAsk(user.id, at))) return null;
+      return { allowed: true, state: "pack", trial: null, plan: null, paid_by: "pack", refund: () => store.returnAsk(user.id, at) };
+    },
+
     /** The account's whole Experts picture (account page, /api/v1/experts/me, CLI). */
     async status(user: Asker) {
       const c = cfg();
