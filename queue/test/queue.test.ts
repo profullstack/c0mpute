@@ -101,7 +101,8 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
           }
         },
       });
-      dbOver = { c0mputeDbUrl: `http://127.0.0.1:${fake.port}/a/test`, c0mputeDbToken: 'db-token' };
+      // The same stand-in doubles as the read replica, so stale-tolerant reads take that path.
+      dbOver = { c0mputeDbUrl: `http://127.0.0.1:${fake.port}/a/test`, c0mputeDbToken: 'db-token', c0mputeDbReadUrl: `http://127.0.0.1:${fake.port}/a/test` };
     }
     dir = mkdtempSync(join(tmpdir(), 'c0q-test-'));
     const port = 20000 + Math.floor(Math.random() * 20000);

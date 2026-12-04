@@ -11,7 +11,14 @@ import { HttpError, sha256 } from './util.ts';
  */
 export interface Db {
   kind: 'postgres' | 'c0mpute';
-  call(fn: string, args?: Record<string, unknown>): Promise<any>;
+  /** True when stale-tolerant reads go to a read replica. */
+  replica: boolean;
+  /**
+   * `stale: true` marks a read that may be a few seconds behind (lists, the operator overview):
+   * it is answered by a read replica when one is configured, and by the primary otherwise or
+   * whenever the replica does not answer. Everything else always goes to the primary.
+   */
+  call(fn: string, args?: Record<string, unknown>, opts?: { stale?: boolean }): Promise<any>;
   /** One or more statements, no parameters, run as a single implicit transaction. */
   exec(text: string): Promise<any[]>;
   end(): Promise<void>;
@@ -29,6 +36,7 @@ export function postgresDb(url: string, max = 10): Db {
   const sql = postgres(url, { max, onnotice: () => {} });
   return {
     kind: 'postgres',
+    replica: false,
     async call(fn, args = {}) {
       const rows = await sql.unsafe(callSql(fn), [JSON.stringify(args)]);
       return rows[0]?.r ?? null;
@@ -46,16 +54,17 @@ export function postgresDb(url: string, max = 10): Db {
  * c0mpute db: PostgreSQL on the c0mpute network (one primary, standbys, failover), reached
  * through a gateway at <url>/v1/sql with a Bearer token. One statement per request.
  */
-export function c0mputeDb(url: string, token: string): Db {
+export function c0mputeDb(url: string, token: string, readUrl = ''): Db {
   const base = url.replace(/\/+$/, '');
-  async function post(body: unknown): Promise<any[]> {
+  const readBase = readUrl.replace(/\/+$/, '');
+  async function post(body: unknown, to = base, timeoutMs = 30_000): Promise<any[]> {
     let res: Response;
     try {
-      res = await fetch(`${base}/v1/sql`, {
+      res = await fetch(`${to}/v1/sql`, {
         method: 'POST',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (e: any) {
       throw new HttpError(503, 'database_unavailable', `the database did not answer: ${e?.name ?? 'network error'}`);
@@ -74,12 +83,23 @@ export function c0mputeDb(url: string, token: string): Db {
     }
     return j?.rows ?? [];
   }
+  const one = (rows: any[]) => {
+    const r = rows[0]?.r ?? null;
+    return typeof r === 'string' ? JSON.parse(r) : r; // jsonb can arrive as text
+  };
   return {
     kind: 'c0mpute',
-    async call(fn, args = {}) {
-      const rows = await post({ query: callSql(fn), params: [JSON.stringify(args)] });
-      const r = rows[0]?.r ?? null;
-      return typeof r === 'string' ? JSON.parse(r) : r; // jsonb can arrive as text
+    replica: !!readBase,
+    async call(fn, args = {}, opts = {}) {
+      const body = { query: callSql(fn), params: [JSON.stringify(args)] };
+      if (opts.stale && readBase) {
+        try {
+          return one(await post(body, readBase, 8000));
+        } catch {
+          // The replica is rebuilding or away: the primary answers instead.
+        }
+      }
+      return one(await post(body));
     },
     exec: (text) => post({ query: text }),
     async end() {},
@@ -87,7 +107,7 @@ export function c0mputeDb(url: string, token: string): Db {
 }
 
 export function openDb(cfg: Config): Db {
-  return cfg.c0mputeDbUrl ? c0mputeDb(cfg.c0mputeDbUrl, cfg.c0mputeDbToken) : postgresDb(cfg.databaseUrl);
+  return cfg.c0mputeDbUrl ? c0mputeDb(cfg.c0mputeDbUrl, cfg.c0mputeDbToken, cfg.c0mputeDbReadUrl) : postgresDb(cfg.databaseUrl);
 }
 
 const LOCK = 'select pg_advisory_xact_lock(7203316);';
