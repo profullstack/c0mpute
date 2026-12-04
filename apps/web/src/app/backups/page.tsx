@@ -1,10 +1,21 @@
 import Link from "next/link";
 import { CodeBlock } from "@/components/CodeBlock";
-import { COMPARE, MIGRATE, POLICY_CHECKED, POLICY_QUOTE, POLICY_URL } from "./content";
+import {
+  B2_TRACKING_REPORT_NOTE,
+  B2_TRACKING_REPORT_URL,
+  CEO_UPDATE_NOTE,
+  CEO_UPDATE_URL,
+  COMPARE,
+  MIGRATE,
+  POLICY_CHECKED,
+  POLICY_QUOTE,
+  POLICY_SCOPE_NOTE,
+  POLICY_URL,
+} from "./content";
 
 // "Your backups, your keys": encrypted backups on c0mpute private storage, plus
-// LogicSRC for the keys and secrets. The Backblaze lines quote that company's
-// own privacy policy (linked, with the date it was read) and nothing else.
+// LogicSRC for the keys and secrets. Backblaze claims are attributed and link to
+// its policy, its CEO's update, and the separately reported B2 browser test.
 
 export const metadata = {
   title: "your backups, your keys: encrypted backups on c0mpute",
@@ -33,7 +44,7 @@ export default function BackupsPage() {
       </header>
 
       <section className="space-y-3 text-sm leading-7">
-        <h2 className="font-semibold text-[var(--color-fg)]">[ why now ]</h2>
+        <h2 className="font-semibold text-[var(--color-fg)]">[ the policy and the reporting ]</h2>
         <p>
           Backblaze&apos;s privacy policy, effective December 1, 2026, says:
         </p>
@@ -46,9 +57,21 @@ export default function BackupsPage() {
           <a href={POLICY_URL} target="_blank" rel="noopener noreferrer">
             Read the policy
           </a>{" "}
-          (checked {POLICY_CHECKED}). This is about account and website data, not the files you back up. The point is
-          the shape of the deal: what happens to your data is whatever the current policy says. With client-side
-          encryption, the part that matters most does not depend on a policy at all.
+          (checked {POLICY_CHECKED}).
+        </p>
+        <p>
+          {POLICY_SCOPE_NOTE} {CEO_UPDATE_NOTE}{" "}
+          <a href={CEO_UPDATE_URL} target="_blank" rel="noopener noreferrer">
+            Read Backblaze&apos;s December 3 update
+          </a>
+          .
+        </p>
+        <p>
+          {B2_TRACKING_REPORT_NOTE}{" "}
+          <a href={B2_TRACKING_REPORT_URL} target="_blank" rel="noopener noreferrer">
+            Read the report
+          </a>
+          .
         </p>
       </section>
 
@@ -129,6 +152,15 @@ export default function BackupsPage() {
             <Link href="/solutions/hosting">c0mpute hosting</Link>, including private sites
           </li>
         </ul>
+        <p>
+          The hosting path keeps three copies of a site, replaces a copy when a node disappears, and can reuse matching
+          1 MiB BLAKE3 chunks across eligible unstriped sites of at least 64 MiB. Private backup storage is separate:
+          its objects are encrypted on your machine before upload.{" "}
+          <a href={`${REPO}/docs/hosting.md`} target="_blank" rel="noopener noreferrer">
+            Read how hosting works
+          </a>
+          .
+        </p>
       </section>
     </div>
   );
