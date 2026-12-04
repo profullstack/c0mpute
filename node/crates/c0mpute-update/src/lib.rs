@@ -79,6 +79,53 @@ pub fn strip_deleted_suffix(exe: std::path::PathBuf) -> std::path::PathBuf {
     }
 }
 
+/// What an executable file looks like on disk: enough to tell that it was
+/// replaced (a new file renamed over it, or rewritten in place).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExeStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    /// The inode on Unix (a rename over the path changes it); 0 elsewhere.
+    ino: u64,
+}
+
+/// The stamp of the file at `path`, or `None` when it cannot be read.
+pub fn exe_stamp(path: &std::path::Path) -> Option<ExeStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        m.ino()
+    };
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some(ExeStamp { len: m.len(), modified: m.modified().ok(), ino })
+}
+
+/// The file's current stamp when it differs from `baseline`, else `None`.
+/// `None` too when either stamp is missing: a file that is briefly absent
+/// mid-replacement is not a reason to restart.
+pub fn exe_changed(baseline: Option<ExeStamp>, path: &std::path::Path) -> Option<ExeStamp> {
+    let was = baseline?;
+    let now = exe_stamp(path)?;
+    (now != was).then_some(now)
+}
+
+/// Whether this user can replace the file at `exe`: its directory accepts a
+/// new file from us. (Opening the running binary for writing fails with
+/// "text file busy" even when we own it, so the directory is what to ask.)
+pub fn exe_dir_writable(exe: &std::path::Path) -> bool {
+    let Some(dir) = exe.parent() else { return false };
+    let probe = dir.join(format!(".c0mpute-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// The path this binary was installed at, usable after a swap: resolve it
 /// before replacing the file and keep the value, or call this at any time.
 pub fn current_exe_path() -> Option<std::path::PathBuf> {
@@ -690,6 +737,18 @@ pub async fn poll_loop(current_version: String, release_feed_url: String, interv
     // Path to re-exec captured up front: after a swap, current_exe() reports
     // the now-unlinked inode ("... (deleted)"), which won't exec.
     let exe = current_exe_path();
+    // What that file looked like when this process started. Another c0mpute
+    // process on the machine, or an operator's own sync of a root-owned copy,
+    // can replace the binary without this process installing anything; without
+    // this check it would run the old code until someone restarted it.
+    let baseline = exe.as_deref().and_then(exe_stamp);
+    let mut replaced_seen: Option<ExeStamp> = None;
+    // A binary this user cannot replace (a root-owned copy in /usr/local/bin)
+    // is never installed over from here: only watched for a replacement.
+    let can_install = exe.as_deref().is_some_and(exe_dir_writable);
+    if !can_install {
+        info!("auto-upgrade: this binary is not writable by this user; watching for it to be replaced instead of installing");
+    }
 
     // Small initial jitter (0–60s) so 1000 nodes don't all hit at once.
     let jitter = fastish_jitter_secs();
@@ -704,6 +763,32 @@ pub async fn poll_loop(current_version: String, release_feed_url: String, interv
     loop {
         tokio::time::sleep(wait).await;
         wait = interval;
+        // The binary on disk is no longer the one this process runs, and it
+        // looked the same on two checks in a row (so it is not half written):
+        // restart into it.
+        #[cfg(unix)]
+        if let Some(exe) = &exe {
+            if !is_dev_build_path(exe) {
+                match exe_changed(baseline, exe) {
+                    Some(now) if replaced_seen == Some(now) => {
+                        info!("auto-upgrade: the binary on disk was replaced; restarting into it");
+                        set_draining(true);
+                        let still = drain(MAX_DRAIN, Duration::from_secs(5)).await;
+                        if still > 0 {
+                            warn!(still, "auto-upgrade: jobs still running after the drain limit; re-executing anyway");
+                        }
+                        let e = reexec(exe);
+                        set_draining(false);
+                        warn!(err = %e, "auto-upgrade: re-exec into the replaced binary failed; it applies on the next restart");
+                        return;
+                    }
+                    changed => replaced_seen = changed,
+                }
+            }
+        }
+        if !can_install {
+            continue;
+        }
         let manifest = match fetch_latest(&release_feed_url).await {
             Ok(m) => m,
             Err(e) => {
@@ -759,6 +844,35 @@ pub async fn poll_loop(current_version: String, release_feed_url: String, interv
                 warn!(err = %format!("{e:#}"), version = %manifest.version, retry_secs = wait.as_secs(), "auto-upgrade: install failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exe_stamp_tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_binary_is_noticed_and_an_untouched_one_is_not() {
+        let dir = std::env::temp_dir().join(format!("c0mpute-exe-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("c0mpute");
+        std::fs::write(&exe, b"old binary").unwrap();
+        let baseline = exe_stamp(&exe);
+        assert!(baseline.is_some());
+        assert_eq!(exe_changed(baseline, &exe), None, "untouched");
+        // A new file renamed over the path, the way an update lands.
+        let staged = dir.join("c0mpute.new");
+        std::fs::write(&staged, b"a newer and longer binary").unwrap();
+        std::fs::rename(&staged, &exe).unwrap();
+        let now = exe_changed(baseline, &exe);
+        assert!(now.is_some(), "replaced");
+        assert_eq!(exe_changed(now, &exe), None, "the new file is its own baseline");
+        // Missing mid-replacement, or never stamped: not a reason to restart.
+        assert_eq!(exe_changed(baseline, &dir.join("gone")), None);
+        assert_eq!(exe_changed(None, &exe), None);
+        assert!(exe_dir_writable(&exe));
+        assert!(!exe_dir_writable(std::path::Path::new("/proc/c0mpute")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
