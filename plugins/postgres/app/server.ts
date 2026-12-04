@@ -463,7 +463,7 @@ async function route(req: Request): Promise<Response> {
       ...(ROLE === 'replica' ? ['replica'] : REPLICATION ? ['replication'] : [])];
     const [r] = await db`SELECT pg_is_in_recovery() AS in_recovery,
       CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END AS lsn,
-      CASE WHEN pg_is_in_recovery() THEN extract(epoch FROM now() - pg_last_xact_replay_timestamp())::float8 END AS replay_delay_secs`;
+      CASE WHEN pg_is_in_recovery() THEN greatest(0, extract(epoch FROM now() - pg_last_xact_replay_timestamp()))::float8 END AS replay_delay_secs`;
     const replication = { role: ROLE, lsn: r.lsn, ...(ROLE === 'replica' ? { replay_delay_secs: r.replay_delay_secs } : { enabled: REPLICATION, incarnation: INCARNATION }) };
     return json({ ...v, postgis, extensions: [...extensions], capabilities, collections, replication });
   }
