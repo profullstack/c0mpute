@@ -85,12 +85,16 @@ pub fn list_lines(v: &Value) -> Vec<String> {
     if let Some(p) = v.get("pricing") {
         let n = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0);
         out.push(String::new());
-        out.push(format!(
-            "{} days free (one trial per CoinPay account, every expert), then the price above or ${} for all, per {} days.",
-            n("trial_days"),
-            n("all_experts_usd"),
-            n("period_days")
-        ));
+        match p.get("free_asks_per_day").and_then(Value::as_f64) {
+            // Ask packs (2026-12-04): free asks a day, then prepaid packs.
+            Some(free) => out.push(format!("{free} free asks a day on every account, then ask packs: https://c0mpute.com/experts")),
+            None => out.push(format!(
+                "{} days free (one trial per CoinPay account, every expert), then the price above or ${} for all, per {} days.",
+                n("trial_days"),
+                n("all_experts_usd"),
+                n("period_days")
+            )),
+        }
         out.push("ask: c0mpute ask <slug> \"your question\"".into());
     }
     out
@@ -99,7 +103,13 @@ pub fn list_lines(v: &Value) -> Vec<String> {
 /// Human lines for `c0mpute experts status`.
 pub fn status_lines(v: &Value) -> Vec<String> {
     let mut out = vec![];
-    if v.get("coinpay").and_then(Value::as_bool) != Some(true) {
+    // Ask packs (2026-12-04): every account has free asks a day and a pack balance.
+    let asks = v.get("asks").filter(|a| !a.is_null());
+    if let Some(a) = asks {
+        let n = |k: &str| a.get(k).and_then(Value::as_i64).unwrap_or(0);
+        out.push(format!("free asks today: {} of {} left (more at 00:00 UTC)", n("free_left"), n("free_per_day")));
+        out.push(format!("pack asks: {} (buy more at https://c0mpute.com/experts)", n("pack_asks")));
+    } else if v.get("coinpay").and_then(Value::as_bool) != Some(true) {
         out.push("CoinPay is not connected: connect it at https://c0mpute.com/account to start the free trial.".into());
         return out;
     }
@@ -113,7 +123,8 @@ pub fn status_lines(v: &Value) -> Vec<String> {
                 out.push(format!("trial: ended {}", s("ends_at")));
             }
         }
-        _ => out.push("trial: not started (your first question starts it)".into()),
+        _ if asks.is_none() => out.push("trial: not started (your first question starts it)".into()),
+        _ => {}
     }
     for p in v.get("subscriptions").and_then(Value::as_array).into_iter().flatten() {
         let plan = p.get("plan").and_then(Value::as_str).unwrap_or("");
@@ -260,5 +271,11 @@ mod tests {
         assert!(st[0].contains("90 days left"));
         assert!(st[0].contains("2027-02-20"));
         assert!(status_lines(&json!({"coinpay":false}))[0].contains("not connected"));
+        let packs = json!({"pricing":{"free_asks_per_day":10,"trial_days":0,"all_experts_usd":29,"period_days":30},"data":[]});
+        assert!(list_lines(&packs).iter().any(|x| x.contains("10 free asks a day")));
+        let free = status_lines(&json!({"coinpay":false,"trial":null,"asks":{"free_per_day":10,"free_left":7,"pack_asks":50},"subscriptions":[],"experts":[{"slug":"tax-info","state":"free"}]}));
+        assert!(free[0].contains("7 of 10 left"));
+        assert!(free[1].contains("pack asks: 50"));
+        assert!(!free.iter().any(|x| x.contains("trial")));
     }
 }

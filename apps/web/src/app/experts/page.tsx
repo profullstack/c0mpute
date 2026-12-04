@@ -1,13 +1,13 @@
 import Link from "next/link";
 import { experts } from "@/lib/experts/catalog";
-import { expertPriceUsd, expertsConfig } from "@/lib/experts/config";
+import { expertsConfig } from "@/lib/experts/config";
 
 export const dynamic = "force-dynamic";
 
 export const metadata = {
   title: "experts: security, sales, automation, legal and tax — c0mpute",
   description:
-    "First-party AI experts on the c0mpute network: a security analyst, a sales coach, an automation engineer, and legal and tax information. 90-day free trial with CoinPay, then a monthly subscription.",
+    "First-party AI experts on the c0mpute network: a security analyst, a sales coach, an automation engineer, and legal and tax information. 10 free asks a day, then prepaid ask packs.",
   alternates: { canonical: "https://c0mpute.com/experts" },
 };
 
@@ -27,8 +27,15 @@ export default function ExpertsPage() {
           <code>c0mpute ask security-analyst &quot;...&quot;</code>).
         </p>
         <p className="text-sm leading-7">
-          <strong className="accent">{cfg.trialDays} days free</strong>, one trial per CoinPay account, covering every expert. Then ${expertPriceUsd(9, cfg)} per expert or ${cfg.bundlePriceUsd} for all of them,
-          per {cfg.periodDays} days, paid with CoinPay.
+          <strong className="accent">{cfg.freeAsksPerDay} free asks a day</strong> for every account, across every expert. Need more? Buy an ask pack with CoinPay and spend one ask per
+          question:{" "}
+          {cfg.packs.map((p, i) => (
+            <span key={p.id}>
+              {i > 0 ? ", " : ""}
+              {p.asks} asks for ${p.price_usd}
+            </span>
+          ))}
+          . Pack asks never expire.
         </p>
       </header>
 
@@ -55,7 +62,7 @@ export default function ExpertsPage() {
             </ul>
             <p className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="text-[var(--color-dim)]">
-                ${expertPriceUsd(m.pricing.monthly_usd, cfg)}/{cfg.periodDays}d after the free trial
+                {cfg.freeAsksPerDay} free asks a day, then ask packs
                 {m.disclaimer ? " · information, not advice" : ""}
               </span>
               <Link href={`/experts/${m.slug}`}>
@@ -69,8 +76,14 @@ export default function ExpertsPage() {
       <section className="text-sm leading-7 max-w-3xl space-y-2">
         <h2 className="font-bold">how it works</h2>
         <ul className="list-disc pl-5 space-y-1">
-          <li>Sign in with CoinPay. Your first question starts the free trial; your account page shows when it ends.</li>
-          <li>Answers come from open-weight models on peer nodes, billed like any c0mpute chat (your compute balance, or the free daily allowance).</li>
+          <li>
+            Sign in (a passkey is enough) and ask. Every account has {cfg.freeAsksPerDay} free asks a day, shared across the experts; the count resets at 00:00 UTC.
+          </li>
+          <li>
+            Past the free asks, each question spends one ask from a pack you bought with CoinPay. An ask that gets no answer is given back. With no asks left you wait for tomorrow or buy a
+            pack: nothing renews on its own.
+          </li>
+          <li>Answers come from open-weight models on peer nodes. A free ask uses your free daily allowance (shared with chat) or your compute balance; a pack ask is already paid for.</li>
           <li>Experts stay in their lane, say when they are unsure, and never invent citations. Legal and tax experts give general information, not advice.</li>
           <li>
             Manifests are public and signed: <a href="/api/v1/experts">/api/v1/experts</a>. The format is the one the open c0mpute app store will use (

@@ -143,9 +143,148 @@ const paid = (sessionId: string, checkoutId: string, amountUsd: number): PaidEve
   metadata: { kind: "experts_subscription", checkout_id: checkoutId },
 });
 
-describe("trial and paywall", () => {
+const TRIALS = { C0MPUTE_EXPERTS_TRIAL_DAYS: "90" };
+
+describe("free asks and ask packs", () => {
+  const pass = { id: "u_passkey", coinpay_sub: null };
+  const packPaid = (sessionId: string, checkoutId: string, amountUsd: number): PaidEvent => ({
+    paid: true,
+    checkoutSessionId: sessionId,
+    accountId: pass.id,
+    amountUsd,
+    metadata: { kind: "experts_ask_pack", checkout_id: checkoutId, asks: 999999 },
+  });
+
+  test("any account, CoinPay or not, gets 10 free asks a day across every expert, and no trial starts", async () => {
+    const h = harness();
+    for (const user of [pass, alice]) {
+      for (let i = 0; i < 10; i++) {
+        const g = await h.svc.gate(user, i % 2 ? security : legal);
+        expect(g.paid_by).toBe("free");
+      }
+      const e = await h.svc.gate(user, security).catch((x) => x);
+      expect(e).toBeInstanceOf(ExpertsError);
+      expect(e.status).toBe(402);
+      expect(e.code).toBe("out_of_asks");
+      expect(e.extra.packs).toEqual([
+        { id: "50", asks: 50, price_usd: 5 },
+        { id: "150", asks: 150, price_usd: 12 },
+        { id: "500", asks: 500, price_usd: 30 },
+      ]);
+      expect(e.extra.resets_at).toBe("2026-11-23T00:00:00.000Z");
+      expect((await h.svc.access(user, "tax-info")).state).toBe("out_of_asks");
+    }
+    expect(await h.store.trial(alice.coinpay_sub)).toBeNull();
+  });
+
+  test("the free asks come back at 00:00 UTC", async () => {
+    const h = harness();
+    for (let i = 0; i < 10; i++) await h.svc.gate(pass, security);
+    expect((await h.svc.asks(pass)).free_left).toBe(0);
+    h.advance(0.5);
+    expect((await h.svc.asks(pass)).free_left).toBe(10);
+    expect((await h.svc.gate(pass, security)).paid_by).toBe("free");
+  });
+
+  test("a pack is bought with CoinPay by a passkey-only account and credited once, from the checkout row", async () => {
+    const h = harness();
+    const c = await h.svc.packCheckout(pass, "50", "p@example.com", "/experts/security-analyst");
+    expect(c).toMatchObject({ amount_usd: 5, asks: 50, pack: "50" });
+    expect(h.sessions[0].metadata).toMatchObject({ kind: "experts_ask_pack", pack: "50", asks: 50 });
+    expect(h.sessions[0].accountId).toBe(pass.id);
+    expect(h.sessions[0].successUrl).toBe("https://c0mpute.com/experts/security-analyst?paid=1");
+    expect((await h.svc.asks(pass)).pack_asks).toBe(0);
+    // The webhook's own metadata claims 999999 asks: the row's 50 is what counts.
+    expect((await h.svc.onPaid(packPaid("cs_1", c.checkout_id, 5))).action).toBe("added 50 asks (balance 50)");
+    expect((await h.svc.onPaid(packPaid("cs_1", c.checkout_id, 5))).action).toBe("already settled");
+    expect((await h.svc.asks(pass)).pack_asks).toBe(50);
+    const again = await h.svc.packCheckout(pass, "150", "p@example.com");
+    await h.svc.onPaid(packPaid("cs_2", again.checkout_id, 12));
+    expect((await h.svc.asks(pass)).pack_asks).toBe(200);
+  });
+
+  test("pack asks are spent only after the day's free asks, one per ask, and do not expire", async () => {
+    const h = harness();
+    const c = await h.svc.packCheckout(pass, "50", "p@example.com");
+    await h.svc.onPaid(packPaid("cs_1", c.checkout_id, 5));
+    for (let i = 0; i < 10; i++) expect((await h.svc.gate(pass, security)).paid_by).toBe("free");
+    expect((await h.svc.access(pass, "security-analyst")).state).toBe("pack");
+    for (let i = 0; i < 3; i++) expect((await h.svc.gate(pass, security)).paid_by).toBe("pack");
+    expect((await h.svc.asks(pass)).pack_asks).toBe(47);
+    h.advance(400);
+    expect(await h.svc.asks(pass)).toMatchObject({ free_left: 10, pack_asks: 47 });
+    expect((await h.svc.gate(pass, security)).paid_by).toBe("free");
+    expect((await h.svc.asks(pass)).pack_asks).toBe(47);
+  });
+
+  test("an unanswered ask is given back, free or pack", async () => {
+    const h = harness({ env: { C0MPUTE_EXPERTS_FREE_ASKS_PER_DAY: "1", C0MPUTE_EXPERTS_PACKS: "2:1" } });
+    const free = await h.svc.gate(pass, security);
+    expect((await h.svc.asks(pass)).free_left).toBe(0);
+    await free.refund();
+    expect((await h.svc.asks(pass)).free_left).toBe(1);
+    await h.svc.gate(pass, security);
+    const c = await h.svc.packCheckout(pass, "2", "p@example.com");
+    await h.svc.onPaid(packPaid("cs_1", c.checkout_id, 1));
+    const paidAsk = await h.svc.gate(pass, security);
+    expect(paidAsk.paid_by).toBe("pack");
+    expect((await h.svc.asks(pass)).pack_asks).toBe(1);
+    await paidAsk.refund();
+    expect((await h.svc.asks(pass)).pack_asks).toBe(2);
+  });
+
+  test("two asks at once cannot both take the last free ask or the last pack ask", async () => {
+    const h = harness({ env: { C0MPUTE_EXPERTS_FREE_ASKS_PER_DAY: "1", C0MPUTE_EXPERTS_PACKS: "1:1" } });
+    const c = await h.svc.packCheckout(pass, "1", "p@example.com");
+    await h.svc.onPaid(packPaid("cs_1", c.checkout_id, 1));
+    const r = await Promise.all([1, 2, 3, 4].map(() => h.svc.gate(pass, security).then((g) => g.paid_by, (e) => e.code)));
+    expect(r.sort()).toEqual(["free", "out_of_asks", "out_of_asks", "pack"]);
+    expect(await h.svc.asks(pass)).toMatchObject({ free_left: 0, pack_asks: 0 });
+  });
+
+  test("a plan covers its expert without spending free or pack asks", async () => {
+    const h = harness();
+    const c = await h.svc.checkout(alice, "security-analyst", "alice@example.com");
+    await h.svc.onPaid(paid("cs_1", c.checkout_id, 9));
+    for (let i = 0; i < 15; i++) expect((await h.svc.gate(alice, security)).paid_by).toBe("plan");
+    expect((await h.svc.asks(alice)).free_left).toBe(10);
+    expect((await h.svc.gate(alice, legal)).paid_by).toBe("free");
+  });
+
+  test("underpaid, unknown pack and bad email change nothing; pack sizes and the free count come from config", async () => {
+    const h = harness();
+    const c = await h.svc.packCheckout(pass, "500", "p@example.com");
+    expect((await h.svc.onPaid(packPaid("cs_1", c.checkout_id, 5))).action).toBe("held: underpaid");
+    expect((await h.svc.onPaid(packPaid("cs_x", "xp_nope", 30))).action).toBe("ignored: unknown checkout");
+    expect((await h.svc.asks(pass)).pack_asks).toBe(0);
+    expect((await h.svc.packCheckout(pass, "7", "p@example.com").catch((e) => e)).code).toBe("bad_pack");
+    expect((await h.svc.packCheckout(pass, "50", "nope").catch((e) => e)).code).toBe("email_required");
+    expect(expertsConfig({ C0MPUTE_EXPERTS_PACKS: "20:2, 100:8" }).packs).toEqual([
+      { id: "20", asks: 20, price_usd: 2 },
+      { id: "100", asks: 100, price_usd: 8 },
+    ]);
+    expect(expertsConfig({ C0MPUTE_EXPERTS_PACKS: "20:two" }).packs.length).toBe(3);
+    expect(expertsConfig({ C0MPUTE_EXPERTS_FREE_ASKS_PER_DAY: "3" }).freeAsksPerDay).toBe(3);
+    expect(expertsConfig({}).trialDays).toBe(0);
+    expect((await h.svc.startTrial(alice).catch((e) => e)).code).toBe("no_trial");
+  });
+
+  test("status shows free asks, pack asks and the packs for any account", async () => {
+    const h = harness();
+    await h.svc.gate(pass, security);
+    const s = await h.svc.status(pass);
+    expect(s.coinpay).toBe(false);
+    expect(s.asks).toMatchObject({ free_per_day: 10, free_used: 1, free_left: 9, pack_asks: 0 });
+    expect(s.packs.length).toBe(3);
+    expect(s.trial_available).toBe(false);
+    expect(s.experts.every((e) => e.state === "free" && e.allowed)).toBe(true);
+    expect(s.usage["security-analyst"]).toBe(1);
+  });
+});
+
+describe("trial and paywall (trials switched on: C0MPUTE_EXPERTS_TRIAL_DAYS)", () => {
   test("the first question starts a 90-day trial covering every expert", async () => {
-    const { svc } = harness();
+    const { svc } = harness({ env: TRIALS });
     expect((await svc.access(alice, "security-analyst")).state).toBe("trial_available");
     const a = await svc.gate(alice, security);
     expect(a.state).toBe("trial");
@@ -155,7 +294,7 @@ describe("trial and paywall", () => {
   });
 
   test("one trial per CoinPay sub: restarting, or another account on the same sub, gets the same trial", async () => {
-    const h = harness();
+    const h = harness({ env: TRIALS });
     const first = await h.svc.startTrial(alice);
     expect(first.created).toBe(true);
     h.advance(30);
@@ -169,30 +308,25 @@ describe("trial and paywall", () => {
     expect(bob.created).toBe(true);
   });
 
-  test("after 90 days the gate is a 402 with subscribe links; the trial never restarts", async () => {
-    const h = harness();
+  test("after 90 days the account is on free asks; the trial never restarts", async () => {
+    const h = harness({ env: TRIALS });
     await h.svc.gate(alice, security);
     h.advance(89);
-    expect((await h.svc.gate(alice, security)).state).toBe("trial");
+    expect((await h.svc.gate(alice, security)).paid_by).toBe("trial");
+    expect((await h.svc.asks(alice)).free_used).toBe(0);
     h.advance(2);
-    const e = await h.svc.gate(alice, security).catch((x) => x);
-    expect(e).toBeInstanceOf(ExpertsError);
-    expect(e.status).toBe(402);
-    expect(e.code).toBe("trial_ended");
-    expect(e.extra.plans).toEqual([
-      { plan: "security-analyst", price_usd: 9 },
-      { plan: "all", price_usd: 29 },
-    ]);
+    expect((await h.svc.gate(alice, security)).paid_by).toBe("free");
     expect((await h.svc.startTrial(alice)).created).toBe(false);
-    expect((await h.svc.access(alice, "security-analyst")).state).toBe("expired");
+    expect((await h.svc.access(alice, "security-analyst")).state).toBe("free");
   });
 
-  test("an account without CoinPay cannot start a trial (403, connect link)", async () => {
-    const { svc } = harness();
-    const e = await svc.gate({ id: "u_passkey", coinpay_sub: null }, security).catch((x) => x);
+  test("an account without CoinPay cannot start a trial (403, connect link) but still has free asks", async () => {
+    const { svc } = harness({ env: TRIALS });
+    const e = await svc.startTrial({ id: "u_passkey", coinpay_sub: null }).catch((x) => x);
     expect(e.status).toBe(403);
     expect(e.code).toBe("coinpay_required");
     expect(String(e.extra.connect)).toContain("/api/auth/coinpay/login?link=1");
+    expect((await svc.gate({ id: "u_passkey", coinpay_sub: null }, security)).paid_by).toBe("free");
   });
 
   test("trial length and prices come from config", async () => {
@@ -208,22 +342,19 @@ describe("trial and paywall", () => {
 describe("subscriptions via CoinPay", () => {
   test("checkout then webhook: a per-expert plan covers that expert only, for 30 days", async () => {
     const h = harness();
-    await h.svc.startTrial(alice);
-    h.advance(91);
     const c = await h.svc.checkout(alice, "security-analyst", "alice@example.com");
     expect(c.amount_usd).toBe(9);
     expect(h.sessions[0].metadata).toMatchObject({ kind: "experts_subscription", plan: "security-analyst" });
     expect(h.sessions[0].accountId).toBe(alice.coinpay_sub);
     expect((await h.svc.onPaid(paid("cs_1", c.checkout_id, 9))).action).toContain("extended security-analyst");
     expect((await h.svc.access(alice, "security-analyst")).state).toBe("subscribed");
-    expect((await h.svc.access(alice, "sales-coach")).state).toBe("expired");
+    expect((await h.svc.access(alice, "sales-coach")).state).toBe("free");
     h.advance(31);
-    expect((await h.svc.access(alice, "security-analyst")).state).toBe("expired");
+    expect((await h.svc.access(alice, "security-analyst")).state).toBe("free");
   });
 
   test("the bundle covers every expert; a retried webhook does not extend twice", async () => {
     const h = harness();
-    await h.svc.startTrial(alice);
     h.advance(100);
     const c = await h.svc.checkout(alice, "all", "alice@example.com");
     expect(c.amount_usd).toBe(29);
@@ -263,7 +394,7 @@ describe("subscriptions via CoinPay", () => {
   });
 
   test("status shows the trial, plans, prices and per-expert access", async () => {
-    const h = harness();
+    const h = harness({ env: TRIALS });
     await h.svc.gate(alice, security);
     const s = await h.svc.status(alice);
     expect(s.trial?.days_left).toBe(90);

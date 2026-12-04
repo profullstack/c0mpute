@@ -2,8 +2,8 @@
 // prompt replaces the caller's, its preferred models are tried in order (fail
 // over on a busy/absent model), and when the person has connected one of the
 // MCP plugins the manifest allows, the plugin tool loop runs with only those.
-// Inference is billed like any chat (the person's compute balance, else the
-// free tier); the Experts subscription is the access fee on top.
+// Inference for a free ask is billed like any chat (the person's compute
+// balance, else their free tier); a pack ask is prepaid (lib/experts/server.ts).
 
 import { forwardChat, isPoisonedTurn, type ChatMessage, type ChatRequest, type Upstream } from "../chat/completions";
 import type { ExpertManifest } from "./manifest";

@@ -18,13 +18,46 @@ export type ExpertsConfig = {
   periodDays: number;
   /** Expert questions per account per hour (on top of the chat rate limit). */
   asksPerHour: number;
+  /** Free asks per account per UTC day, across every expert, for anyone without a plan or a running trial. */
+  freeAsksPerDay: number;
+  /** Prepaid ask packs, smallest first: what an account spends once the day's free asks are gone. */
+  packs: AskPack[];
 };
 
+/** A prepaid bundle of asks. Asks do not expire and work on every expert. */
+export type AskPack = { id: string; asks: number; price_usd: number };
+
+export const DEFAULT_PACKS: AskPack[] = [
+  { id: "50", asks: 50, price_usd: 5 },
+  { id: "150", asks: 150, price_usd: 12 },
+  { id: "500", asks: 500, price_usd: 30 },
+];
+
+/**
+ * "50:5,150:12,500:30" (asks:usd) to packs, smallest first. Anything malformed
+ * (or an empty list) falls back to the defaults: a typo must not switch sales off.
+ */
+export function parsePacks(raw: string | undefined): AskPack[] {
+  if (!raw || !raw.trim()) return DEFAULT_PACKS;
+  const out: AskPack[] = [];
+  for (const part of raw.split(",")) {
+    const [a, u] = part.split(":").map((x) => Number(x.trim()));
+    if (!Number.isInteger(a) || a < 1 || a > 100_000 || !Number.isFinite(u) || u <= 0 || u > 10_000) return DEFAULT_PACKS;
+    if (out.some((p) => p.asks === a)) return DEFAULT_PACKS;
+    out.push({ id: String(a), asks: a, price_usd: u });
+  }
+  return out.length ? out.sort((x, y) => x.asks - y.asks) : DEFAULT_PACKS;
+}
+
 export const EXPERTS_DEFAULTS = {
-  trialDays: 90,
+  // 2026-12-04: no new trials. Every account gets freeAsksPerDay instead, then
+  // spends from an ask pack. A trial already running is honored to its end;
+  // C0MPUTE_EXPERTS_TRIAL_DAYS > 0 turns trials back on.
+  trialDays: 0,
   bundlePriceUsd: 29,
   periodDays: 30,
   asksPerHour: 60,
+  freeAsksPerDay: 10,
 } as const;
 
 export function expertsConfig(env: Record<string, string | undefined> = process.env): ExpertsConfig {
@@ -35,6 +68,8 @@ export function expertsConfig(env: Record<string, string | undefined> = process.
     bundlePriceUsd: num("C0MPUTE_EXPERTS_BUNDLE_PRICE_USD", EXPERTS_DEFAULTS.bundlePriceUsd, env),
     periodDays: Math.max(1, Math.floor(num("C0MPUTE_EXPERTS_PERIOD_DAYS", EXPERTS_DEFAULTS.periodDays, env))),
     asksPerHour: Math.max(1, Math.floor(num("C0MPUTE_EXPERTS_ASKS_PER_HOUR", EXPERTS_DEFAULTS.asksPerHour, env))),
+    freeAsksPerDay: Math.floor(num("C0MPUTE_EXPERTS_FREE_ASKS_PER_DAY", EXPERTS_DEFAULTS.freeAsksPerDay, env)),
+    packs: parsePacks(env.C0MPUTE_EXPERTS_PACKS),
   };
 }
 

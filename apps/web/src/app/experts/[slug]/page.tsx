@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { expertBySlug, experts } from "@/lib/experts/catalog";
-import { expertPriceUsd, expertsConfig } from "@/lib/experts/config";
+import { expertsConfig } from "@/lib/experts/config";
 import { ExpertPanel } from "./expert-panel";
 
 export const dynamic = "force-dynamic";
@@ -22,7 +22,6 @@ export default async function ExpertPage({ params }: { params: Promise<{ slug: s
   const m = expertBySlug(slug);
   if (!m) notFound();
   const cfg = expertsConfig();
-  const price = expertPriceUsd(m.pricing.monthly_usd, cfg);
   const others = experts().filter((x) => x.slug !== m.slug);
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 py-12 sm:py-16 space-y-8">
@@ -53,10 +52,8 @@ export default async function ExpertPage({ params }: { params: Promise<{ slug: s
         name={m.name}
         disclaimer={m.disclaimer ?? null}
         examples={m.example_questions}
-        price={price}
-        bundlePrice={cfg.bundlePriceUsd}
-        periodDays={cfg.periodDays}
-        trialDays={cfg.trialDays}
+        freePerDay={cfg.freeAsksPerDay}
+        packs={cfg.packs}
       />
 
       <section className="text-sm leading-7 space-y-2">
@@ -79,7 +76,8 @@ export default async function ExpertPage({ params }: { params: Promise<{ slug: s
             CLI: <code>c0mpute ask {m.slug} &quot;your question&quot;</code> · MCP: <code>ask_expert</code>
           </li>
           <li>
-            Price: free for {cfg.trialDays} days (one trial per CoinPay account), then ${price} per {cfg.periodDays} days, or ${cfg.bundlePriceUsd} for every expert.
+            Price: {cfg.freeAsksPerDay} free asks a day on every account, then one ask per question from an ask pack ({cfg.packs.map((p) => `${p.asks} for $${p.price_usd}`).join(", ")}; they never
+            expire).
           </li>
         </ul>
       </section>
