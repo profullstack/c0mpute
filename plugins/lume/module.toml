@@ -11,7 +11,7 @@
 [module]
 id          = "lume"
 name        = "Lume: macOS VMs for rent-a-mac"
-version     = "0.3.166"
+version     = "0.3.167"
 kind        = "service"
 category    = "infrastructure"
 status      = "available"
