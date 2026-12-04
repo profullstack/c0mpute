@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 /**
  * OpenAI-shaped model list: what Infernet nodes on the network serve right now. Public.
  * `capabilities.tool_call`: the model takes `tools` on /v1/chat/completions (lib/chat/tools.ts).
- * `expert:<slug>`: the c0mpute Experts (subscription after a free trial; GET /api/v1/experts).
+ * `expert:<slug>`: the c0mpute Experts (free asks a day, then ask packs; GET /api/v1/experts).
  */
 export async function GET() {
   try {

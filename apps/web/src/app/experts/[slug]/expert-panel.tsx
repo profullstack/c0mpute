@@ -1,13 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { SignInOptions } from "@/components/sign-in-options";
 
+type Pack = { id: string; asks: number; price_usd: number };
 type Status = {
   coinpay: boolean;
   trial: { started_at: string; ends_at: string; days_left: number } | null;
-  trial_available: boolean;
   subscriptions: { plan: string; paid_until: string; active: boolean }[];
   experts: { slug: string; state: string; allowed: boolean }[];
+  asks: { free_per_day: number; free_used: number; free_left: number; resets_at: string; pack_asks: number };
+  packs: Pack[];
 };
 type Turn = { role: "user" | "assistant"; content: string; error?: boolean };
 
@@ -15,17 +18,19 @@ const card = "border border-[var(--color-rule)] bg-[var(--color-card)] rounded-l
 const btn = "border border-[var(--color-accent)] px-3 py-1.5 accent hover:bg-[var(--color-accent-dim)] disabled:opacity-50";
 const quiet = "border border-[var(--color-rule)] px-3 py-1.5 text-[var(--color-dim)] hover:text-[var(--color-fg)] disabled:opacity-50 text-left";
 const day = (s: string) => s.slice(0, 10);
+const perAsk = (p: Pack) => `$${(p.price_usd / p.asks).toFixed(2)} an ask`;
 
-/** Trial / plan state, the subscribe form and a small chat with one expert. */
-export function ExpertPanel(p: { slug: string; name: string; disclaimer: string | null; examples: string[]; price: number; bundlePrice: number; periodDays: number; trialDays: number }) {
+/** Free asks and pack asks left, the ask packs to buy, and a small chat with one expert. */
+export function ExpertPanel(p: { slug: string; name: string; disclaimer: string | null; examples: string[]; freePerDay: number; packs: Pack[] }) {
   const [status, setStatus] = useState<Status | null | undefined>(undefined);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [plan, setPlan] = useState<string>(p.slug);
+  const [pack, setPack] = useState<string>(p.packs[0]?.id ?? "");
   const [email, setEmail] = useState("");
   const [payErr, setPayErr] = useState<string | null>(null);
-  const [paywall, setPaywall] = useState(false);
+  const [paying, setPaying] = useState(false);
+  const [out, setOut] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
 
   const load = useCallback(async () => {
@@ -35,7 +40,15 @@ export function ExpertPanel(p: { slug: string; name: string; disclaimer: string 
   }, []);
   useEffect(() => {
     load();
-    if (new URLSearchParams(location.search).get("paid") === "1") setTimeout(load, 4000);
+    // CoinPay confirms a pack a few seconds after the redirect back.
+    if (new URLSearchParams(location.search).get("paid") === "1") {
+      const a = setTimeout(load, 4000);
+      const b = setTimeout(load, 15000);
+      return () => {
+        clearTimeout(a);
+        clearTimeout(b);
+      };
+    }
   }, [load]);
 
   const mine = status?.experts.find((e) => e.slug === p.slug);
@@ -56,25 +69,32 @@ export function ExpertPanel(p: { slug: string; name: string; disclaimer: string 
         body: JSON.stringify({ messages: history.slice(-12).map(({ role, content }) => ({ role, content })) }),
       });
       const j = await r.json().catch(() => ({}));
-      if (r.status === 402) setPaywall(true);
+      if (r.status === 402 && j?.error?.reason === "out_of_asks") setOut(true);
       if (!r.ok) throw new Error(j?.error?.message || `HTTP ${r.status}`);
       const answer = j?.choices?.[0]?.message?.content || "(empty answer: try again or rephrase)";
       setTurns((t) => [...t, { role: "assistant", content: answer }]);
-      load();
     } catch (e) {
       setTurns((t) => [...t, { role: "assistant", content: e instanceof Error ? e.message : String(e), error: true }]);
     } finally {
       setBusy(false);
+      load();
     }
   }
 
-  async function subscribe(e: React.FormEvent) {
+  async function buy(e: React.FormEvent) {
     e.preventDefault();
     setPayErr(null);
-    const r = await fetch("/api/v1/experts/checkout", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ plan, email }) });
-    const j = await r.json().catch(() => ({}));
-    if (r.ok && j.url) location.href = j.url;
-    else setPayErr(j?.error?.message || `could not open checkout (HTTP ${r.status})`);
+    setPaying(true);
+    try {
+      const r = await fetch("/api/v1/experts/packs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pack, email, next }) });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.url) location.href = j.url;
+      else setPayErr(j?.error?.message || `could not open checkout (HTTP ${r.status})`);
+    } catch (err) {
+      setPayErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPaying(false);
+    }
   }
 
   if (status === undefined) return <section className={card}>loading…</section>;
@@ -83,30 +103,18 @@ export function ExpertPanel(p: { slug: string; name: string; disclaimer: string 
     return (
       <section className={card}>
         <h2 className="font-bold">Ask {p.name}</h2>
-        <p className="text-sm">Sign in with CoinPay to start your {p.trialDays}-day free trial. One trial per CoinPay account, covering every expert.</p>
-        <p>
-          <a className={btn} href={`/api/auth/coinpay/login?next=${encodeURIComponent(next)}`}>
-            sign in with CoinPay
-          </a>
+        <p className="text-sm">
+          Sign in to ask: every account gets <strong className="accent">{p.freePerDay} free asks a day</strong>. A passkey is enough, no payment details.
         </p>
+        <SignInOptions next={next} />
         <Examples examples={p.examples} />
       </section>
     );
 
-  if (!status.coinpay)
-    return (
-      <section className={card}>
-        <h2 className="font-bold">Connect CoinPay</h2>
-        <p className="text-sm">Experts trials and subscriptions are bound to a CoinPay account. Connect yours to start the {p.trialDays}-day free trial.</p>
-        <p>
-          <a className={btn} href={`/api/auth/coinpay/login?link=1&next=${encodeURIComponent(next)}`}>
-            connect CoinPay
-          </a>
-        </p>
-      </section>
-    );
-
-  const showPay = paywall || mine?.state === "expired" || (mine?.state === "trial" && (status.trial?.days_left ?? 99) <= 14);
+  const a = status.asks;
+  const covered = active.length > 0 || mine?.state === "trial";
+  const noAsks = !covered && a.free_left === 0 && a.pack_asks === 0;
+  const packs = status.packs.length ? status.packs : p.packs;
 
   return (
     <>
@@ -114,15 +122,26 @@ export function ExpertPanel(p: { slug: string; name: string; disclaimer: string 
         <h2 className="font-bold">Ask {p.name}</h2>
         <p className="text-sm text-[var(--color-dim)]">
           {active.length > 0 ? (
-            <>Subscribed ({active[0].plan === "all" ? "all experts" : p.name}) until {day(active[0].paid_until)}.</>
+            <>Subscribed ({active[0].plan === "all" ? "all experts" : p.name}) until {day(active[0].paid_until)}: asks are not counted.</>
           ) : mine?.state === "trial" && status.trial ? (
             <>
-              Free trial: {status.trial.days_left} days left (ends {day(status.trial.ends_at)}).
+              Free trial: {status.trial.days_left} days left (ends {day(status.trial.ends_at)}). After it: {a.free_per_day} free asks a day, then ask packs.
             </>
-          ) : mine?.state === "trial_available" ? (
-            <>Your first question starts your {p.trialDays}-day free trial.</>
           ) : (
-            <>Your free trial ended{status.trial ? ` on ${day(status.trial.ends_at)}` : ""}. Subscribe below to keep asking.</>
+            <>
+              <strong className={a.free_left > 0 ? "accent" : ""}>
+                {a.free_left} of {a.free_per_day}
+              </strong>{" "}
+              free asks left today (more at 00:00 UTC) · <strong className={a.pack_asks > 0 ? "accent" : ""}>{a.pack_asks.toLocaleString()}</strong> pack asks
+              {a.free_left === 0 && a.pack_asks > 0 ? ": your next question spends one" : ""}
+              {noAsks ? (
+                <>
+                  . <a href="#packs">Buy an ask pack</a> to keep asking.
+                </>
+              ) : (
+                ""
+              )}
+            </>
           )}
         </p>
 
@@ -177,26 +196,37 @@ export function ExpertPanel(p: { slug: string; name: string; disclaimer: string 
         )}
       </section>
 
-      {showPay && (
-        <section id="subscribe" className={card}>
-          <h2 className="font-bold">Subscribe</h2>
-          <form onSubmit={subscribe} className="space-y-3 text-sm">
-            <fieldset className="space-y-1">
-              <legend className="sr-only">Plan</legend>
-              <label className="flex gap-2 items-center">
-                <input type="radio" name="plan" checked={plan === p.slug} onChange={() => setPlan(p.slug)} /> {p.name}: ${p.price} per {p.periodDays} days
-              </label>
-              <label className="flex gap-2 items-center">
-                <input type="radio" name="plan" checked={plan === "all"} onChange={() => setPlan("all")} /> every expert: ${p.bundlePrice} per {p.periodDays} days
-              </label>
+      {!covered && packs.length > 0 && (
+        <section id="packs" className={`${card} ${out || noAsks ? "!border-[var(--color-accent)]" : ""}`}>
+          <h2 className="font-bold">Ask packs</h2>
+          <p className="text-sm text-[var(--color-dim)]">
+            Pay as you go: buy a pack, spend one ask per question once the day&apos;s {a.free_per_day} free asks are gone. Pack asks work on every expert and never expire. Nothing renews.
+          </p>
+          <form onSubmit={buy} className="space-y-3 text-sm">
+            <fieldset className="grid gap-2 sm:grid-cols-3">
+              <legend className="sr-only">Pack</legend>
+              {packs.map((x) => (
+                <label key={x.id} className={`flex flex-col gap-0.5 border px-3 py-2 cursor-pointer ${pack === x.id ? "border-[var(--color-accent)]" : "border-[var(--color-rule)]"}`}>
+                  <span className="flex gap-2 items-center">
+                    <input type="radio" name="pack" checked={pack === x.id} onChange={() => setPack(x.id)} />
+                    <strong className="accent">{x.asks.toLocaleString()} asks</strong>
+                  </span>
+                  <span>${x.price_usd}</span>
+                  <span className="text-xs text-[var(--color-dim)]">{perAsk(x)}</span>
+                </label>
+              ))}
             </fieldset>
             <label className="block">
               Receipt email{" "}
               <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} className="bg-[var(--color-bg)] border border-[var(--color-rule)] px-2 py-1 w-full sm:w-72" />
             </label>
-            <button className={btn}>pay with CoinPay</button>
+            <button className={btn} disabled={paying || !pack}>
+              {paying ? "opening checkout…" : "buy with CoinPay"}
+            </button>
             {payErr && <p style={{ color: "var(--color-warn)" }}>{payErr}</p>}
-            <p className="text-xs text-[var(--color-dim)]">Bound to your CoinPay account. Paying early adds to the time you have left.</p>
+            <p className="text-xs text-[var(--color-dim)]">
+              The asks are added to this c0mpute account when CoinPay confirms the payment, usually within a minute. A question that gets no answer does not cost an ask.
+            </p>
           </form>
         </section>
       )}

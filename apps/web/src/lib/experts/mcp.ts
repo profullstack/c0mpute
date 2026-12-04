@@ -18,14 +18,14 @@ export const EXPERTS_TOOLS = [
   {
     name: "list_experts",
     description:
-      "The c0mpute Experts: first-party AI experts (security analyst, sales coach, automation engineer, legal info, tax info) running on the c0mpute network. Returns each expert's slug, what it does, example questions and price. 90-day free trial per CoinPay account, then a monthly subscription.",
+      "The c0mpute Experts: first-party AI experts (security analyst, sales coach, automation engineer, legal info, tax info) running on the c0mpute network. Returns each expert's slug, what it does, example questions and price. Every account gets 10 free asks a day; after that each question spends one ask from a prepaid ask pack bought on c0mpute.com/experts.",
     inputSchema: { type: "object", properties: {} },
     annotations: { title: "List experts", readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "ask_expert",
     description:
-      "Ask one c0mpute Expert a question (slug from list_experts). The first question starts this account's free trial (one per CoinPay account). Legal and tax experts give general information, not advice: pass their disclaimer on to the person.",
+      "Ask one c0mpute Expert a question (slug from list_experts). Uses one of the account's free asks for the day, then one ask from its ask pack; with none left the error says when the free asks reset and where to buy a pack. Legal and tax experts give general information, not advice: pass their disclaimer on to the person.",
     inputSchema: {
       type: "object",
       properties: {
@@ -43,9 +43,9 @@ export const EXPERTS_TOOLS = [
   },
   {
     name: "experts_status",
-    description: "This account's Experts trial (start, end, days left), subscriptions and prices. Pass start_trial: true to start the free trial now.",
+    description: "This account's Experts picture: free asks left today and when they reset, pack asks left, the ask packs on sale, and any plan or trial still running.",
     inputSchema: { type: "object", properties: { start_trial: { type: "boolean" } } },
-    annotations: { title: "Experts trial and subscriptions", readOnlyHint: false, openWorldHint: false },
+    annotations: { title: "Experts asks and packs", readOnlyHint: false, openWorldHint: false },
   },
 ];
 export const EXPERTS_TOOL_NAMES = new Set(EXPERTS_TOOLS.map((t) => t.name));

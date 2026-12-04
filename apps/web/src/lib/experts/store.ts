@@ -43,7 +43,44 @@ export const EXPERTS_SCHEMA = [
      n           INTEGER NOT NULL,
      PRIMARY KEY (coinpay_sub, slug, day)
    )`,
+  // Free asks and ask packs are bound to the c0mpute account id (never an
+  // email), so a passkey-only account has them too.
+  `CREATE TABLE IF NOT EXISTS expert_free_usage (
+     user_id TEXT NOT NULL,
+     day     TEXT NOT NULL,
+     n       INTEGER NOT NULL,
+     PRIMARY KEY (user_id, day)
+   )`,
+  `CREATE TABLE IF NOT EXISTS expert_ask_balance (
+     user_id    TEXT PRIMARY KEY,
+     asks       INTEGER NOT NULL,
+     bought     INTEGER NOT NULL DEFAULT 0,
+     used       INTEGER NOT NULL DEFAULT 0,
+     updated_at TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS expert_pack_checkouts (
+     id                  TEXT PRIMARY KEY,
+     user_id             TEXT NOT NULL,
+     pack                TEXT NOT NULL,
+     asks                INTEGER NOT NULL,
+     amount_usd          REAL NOT NULL,
+     checkout_session_id TEXT,
+     paid_at             TEXT,
+     created_at          TEXT NOT NULL
+   )`,
 ];
+
+export type PackCheckout = { id: string; user_id: string; pack: string; asks: number; amount_usd: number; checkout_session_id: string | null; paid_at: string | null; created_at: string };
+const toPackCheckout = (r: Row): PackCheckout => ({
+  id: String(r.id),
+  user_id: String(r.user_id),
+  pack: String(r.pack),
+  asks: Number(r.asks),
+  amount_usd: Number(r.amount_usd),
+  checkout_session_id: r.checkout_session_id == null ? null : String(r.checkout_session_id),
+  paid_at: r.paid_at == null ? null : String(r.paid_at),
+  created_at: String(r.created_at),
+});
 
 export type Trial = { coinpay_sub: string; user_id: string; started_at: string; ends_at: string };
 export type Subscription = { coinpay_sub: string; plan: string; user_id: string; paid_until: string; created_at: string; updated_at: string };
@@ -170,6 +207,92 @@ export function createExpertsStore(sql: Sql) {
         `INSERT INTO expert_usage (coinpay_sub, slug, day, n) VALUES (?, ?, ?, 1) ON CONFLICT (coinpay_sub, slug, day) DO UPDATE SET n = n + 1`,
         [sub, slug, at.toISOString().slice(0, 10)],
       );
+    },
+    /** Free asks this account used on the UTC day of `at`. */
+    async freeUsed(userId: string, at: Date): Promise<number> {
+      await ensure();
+      const r = await sql.all(`SELECT n FROM expert_free_usage WHERE user_id = ? AND day = ?`, [userId, at.toISOString().slice(0, 10)]);
+      return r[0] ? Number(r[0].n) : 0;
+    },
+    /**
+     * Take one of today's free asks. One statement, so two questions at once
+     * cannot both take the last one. False when the day's `limit` is used up.
+     */
+    async takeFree(userId: string, at: Date, limit: number): Promise<boolean> {
+      if (limit < 1) return false;
+      await ensure();
+      const r = await sql.all(
+        `INSERT INTO expert_free_usage (user_id, day, n) VALUES (?, ?, 1)
+         ON CONFLICT (user_id, day) DO UPDATE SET n = n + 1 WHERE n < ?
+         RETURNING n`,
+        [userId, at.toISOString().slice(0, 10), limit],
+      );
+      return r.length > 0;
+    },
+    /** Give back a free ask that got no answer (the network could not serve it). */
+    async returnFree(userId: string, at: Date): Promise<void> {
+      await ensure();
+      await sql.run(`UPDATE expert_free_usage SET n = n - 1 WHERE user_id = ? AND day = ? AND n > 0`, [userId, at.toISOString().slice(0, 10)]);
+    },
+    /** Asks left from packs this account bought. */
+    async askBalance(userId: string): Promise<number> {
+      await ensure();
+      const r = await sql.all(`SELECT asks FROM expert_ask_balance WHERE user_id = ?`, [userId]);
+      return r[0] ? Number(r[0].asks) : 0;
+    },
+    /** Spend one pack ask. One statement: the balance never goes below zero. False when there is none. */
+    async takeAsk(userId: string, at: Date): Promise<boolean> {
+      await ensure();
+      const r = await sql.all(`UPDATE expert_ask_balance SET asks = asks - 1, used = used + 1, updated_at = ? WHERE user_id = ? AND asks > 0 RETURNING asks`, [at.toISOString(), userId]);
+      return r.length > 0;
+    },
+    /** Give back a pack ask that got no answer. */
+    async returnAsk(userId: string, at: Date): Promise<void> {
+      await ensure();
+      await sql.run(`UPDATE expert_ask_balance SET asks = asks + 1, used = used - 1, updated_at = ? WHERE user_id = ? AND used > 0`, [at.toISOString(), userId]);
+    },
+    /** Add a paid pack's asks; returns the new balance. */
+    async addAsks(userId: string, asks: number, at: Date): Promise<number> {
+      await ensure();
+      await sql.run(
+        `INSERT INTO expert_ask_balance (user_id, asks, bought, used, updated_at) VALUES (?, ?, ?, 0, ?)
+         ON CONFLICT (user_id) DO UPDATE SET asks = asks + excluded.asks, bought = bought + excluded.bought, updated_at = excluded.updated_at`,
+        [userId, asks, asks, at.toISOString()],
+      );
+      return this.askBalance(userId);
+    },
+    async createPackCheckout(c: { user_id: string; pack: string; asks: number; amount_usd: number }, at: Date): Promise<PackCheckout> {
+      await ensure();
+      const id = `xp_${randomBytes(9).toString("base64url")}`;
+      await sql.run(`INSERT INTO expert_pack_checkouts (id, user_id, pack, asks, amount_usd, checkout_session_id, paid_at, created_at) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)`, [
+        id,
+        c.user_id,
+        c.pack,
+        c.asks,
+        c.amount_usd,
+        at.toISOString(),
+      ]);
+      return (await this.packCheckout(id))!;
+    },
+    async packCheckout(id: string): Promise<PackCheckout | null> {
+      await ensure();
+      const r = await sql.all(`SELECT * FROM expert_pack_checkouts WHERE id = ?`, [id]);
+      return r[0] ? toPackCheckout(r[0]) : null;
+    },
+    async packCheckoutBySession(sessionId: string): Promise<PackCheckout | null> {
+      await ensure();
+      const r = await sql.all(`SELECT * FROM expert_pack_checkouts WHERE checkout_session_id = ?`, [sessionId]);
+      return r[0] ? toPackCheckout(r[0]) : null;
+    },
+    async setPackCheckoutSession(id: string, sessionId: string): Promise<void> {
+      await ensure();
+      await sql.run(`UPDATE expert_pack_checkouts SET checkout_session_id = ? WHERE id = ?`, [sessionId, id]);
+    },
+    /** Mark a pack checkout paid once; false when it already was (a webhook retry). */
+    async markPackPaid(id: string, at: Date): Promise<boolean> {
+      await ensure();
+      const r = await sql.all(`UPDATE expert_pack_checkouts SET paid_at = ? WHERE id = ? AND paid_at IS NULL RETURNING id`, [at.toISOString(), id]);
+      return r.length > 0;
     },
     async usage(sub: string): Promise<Record<string, number>> {
       await ensure();

@@ -16,14 +16,27 @@ validator whoever signs them.
 
 ## Pricing
 
-- **90 days free**, one trial per CoinPay account (bound to the CoinPay `sub`, never an email),
-  covering every expert. The first question starts it; `POST /api/v1/experts/trial` starts it
-  explicitly. A second account on the same CoinPay sub gets the same trial.
-- Then **$9 per expert** or **$29 for every expert**, per 30 days, paid through CoinPay
-  checkout. Paying early adds to the time left.
-- Inference itself is billed like any c0mpute chat (the person's compute balance, or the free
-  daily allowance). The subscription is the access fee.
-- Knobs (env, read at request time): `C0MPUTE_EXPERTS_TRIAL_DAYS`, `C0MPUTE_EXPERTS_PRICE_USD`
+Since 2026-12-04 (Anthony: "free users 10 asks/day ... beyond that ask packs, pay as you go"):
+
+- **10 free asks a day** for every signed-in account (a passkey is enough, no CoinPay needed),
+  across every expert. The count is per c0mpute account id and resets at 00:00 UTC.
+- Past those, each question spends **one ask from an ask pack**: 50 asks for $5, 150 for $12,
+  500 for $30, bought through CoinPay checkout (`POST /api/v1/experts/packs`). Pack asks are
+  bound to the account id, work on every expert and never expire. Nothing renews.
+- With no free asks and no pack asks the answer is a 402 `out_of_asks` that lists the packs
+  and says when the free asks reset.
+- An ask that gets no answer (no node could serve it, the request was cancelled) is given
+  back, free or pack.
+- Inference: a free ask is billed like any c0mpute chat (the person's compute balance, or
+  their free daily allowance, which chat shares). A pack ask is prepaid, so its inference is
+  billed to the house account in `C0MPUTE_EXPERTS_PACK_SUBJECT`; unset, it falls back to the
+  person's own subject, and a buyer with no compute balance can then be refused by Infernet
+  once their free allowance is gone.
+- No new trials or subscriptions are sold. A trial already running, or a paid plan, still
+  covers its experts without spending asks until it ends. `C0MPUTE_EXPERTS_TRIAL_DAYS` > 0
+  turns the one-per-CoinPay-account trial back on.
+- Knobs (env, read at request time): `C0MPUTE_EXPERTS_FREE_ASKS_PER_DAY`, `C0MPUTE_EXPERTS_PACKS`
+  (`asks:usd` pairs, e.g. `50:5,150:12,500:30`), `C0MPUTE_EXPERTS_TRIAL_DAYS`, `C0MPUTE_EXPERTS_PRICE_USD`
   (overrides every manifest's list price), `C0MPUTE_EXPERTS_BUNDLE_PRICE_USD`,
   `C0MPUTE_EXPERTS_PERIOD_DAYS`, `C0MPUTE_EXPERTS_ASKS_PER_HOUR`. Defaults in
   `apps/web/src/lib/experts/config.ts`.
@@ -32,18 +45,20 @@ validator whoever signs them.
 
 | surface | how |
 |---|---|
-| Web | `/experts`, `/experts/<slug>` (ask, trial state, subscribe), `/account` (Experts card) |
+| Web | `/experts`, `/experts/<slug>` (ask, asks left, buy a pack), `/account` (Experts card) |
 | OpenAI API | `POST /v1/chat/completions` with `"model": "expert:<slug>"` (JSON or SSE). Listed in `/v1/models`. |
 | REST | `GET /api/v1/experts` (public catalog, signed manifests), `GET /api/v1/experts/<slug>`, `POST /api/v1/experts/<slug>/ask` `{question}` or `{messages}`, `GET /api/v1/experts/me`, `POST /api/v1/experts/trial`, `POST /api/v1/experts/checkout` `{plan: "all" or slug, email}` |
 | MCP | `list_experts`, `ask_expert`, `experts_status` on `https://c0mpute.com/api/mcp` |
 | CLI | `c0mpute experts [status, trial, subscribe <plan> --email]`, `c0mpute ask <slug> "question"` |
 
-Errors: 401 signed out, 403 `coinpay_required` (with a `connect` link), 402 `trial_ended`
-(with `subscribe` and `plans`), 429 rate limit. Answers carry `x-c0mpute-expert: <slug>@<version>`,
+Ask packs: `GET /api/v1/experts/packs` (public: packs and the free count), `POST /api/v1/experts/packs`
+`{pack, email, next?}` returns a CoinPay checkout `url`.
+
+Errors: 401 signed out, 402 `out_of_asks` (with `buy`, `packs`, `resets_at`), 429 rate limit. Answers carry `x-c0mpute-expert: <slug>@<version>`,
 `x-c0mpute-disclaimer` (URI-encoded, legal/tax) and `x_c0mpute_expert` in the JSON body.
 
 CoinPay payments arrive at the c0mpute.com business webhook
-(`/api/v1/gallery/webhook`), which hands `metadata.kind = "experts_subscription"` events to the
+(`/api/v1/gallery/webhook`), which hands `metadata.kind = "experts_ask_pack"` (and legacy `"experts_subscription"`) events to the
 Experts service before the gallery.
 
 ## How an expert answers

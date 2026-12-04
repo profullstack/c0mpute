@@ -17,7 +17,19 @@ export function GET() {
     JSON.stringify({
       object: "list",
       count: data.length,
-      pricing: { trial_days: cfg.trialDays, trial: "one free trial per CoinPay account, covering every expert", all_experts_usd: cfg.bundlePriceUsd, period_days: cfg.periodDays, currency: "USD", pay_with: "CoinPay" },
+      pricing: {
+        free_asks_per_day: cfg.freeAsksPerDay,
+        free: "every account, across every expert; resets at 00:00 UTC",
+        packs: cfg.packs,
+        pack: "one ask per question once the day's free asks are used; pack asks never expire",
+        buy: "POST /api/v1/experts/packs",
+        // Kept for clients older than ask packs (they read these two).
+        trial_days: cfg.trialDays,
+        all_experts_usd: cfg.bundlePriceUsd,
+        period_days: cfg.periodDays,
+        currency: "USD",
+        pay_with: "CoinPay",
+      },
       data,
     }),
     { headers: { "content-type": "application/json", "cache-control": "public, max-age=300", "access-control-allow-origin": "*" } },
