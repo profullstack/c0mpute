@@ -1,8 +1,9 @@
 # Set up a node as an operator, in one command
 
-`bin/c0mpute-node-operator.sh` (served at <https://c0mpute.com/operator.sh>) turns a Linux machine into a
-c0mpute node that stores, hosts sites and rents out desktops. It asks for the sudo password once, at the
-start, and then runs to the end without another question.
+`bin/c0mpute-node-operator.sh` (served at <https://c0mpute.com/operator.sh>) turns a Linux machine or a Mac
+into a c0mpute node. On Linux the node stores, hosts sites and rents out desktops: the script asks for the
+sudo password once, at the start, and then runs to the end without another question. On a Mac the node
+stores and hosts sites, and nothing needs root, so it asks for no password ([On a Mac](#on-a-mac)).
 
 On a machine where you are signed in to c0mpute, make a one-time enrollment token:
 
@@ -46,6 +47,36 @@ Useful flags (all optional; `--help` lists every one):
 7. Checks: linked, guard trusted, worker hosting. It exits non-zero and names the line if one fails.
 
 It is safe to run again: every step checks what is already there.
+
+## On a Mac
+
+The same command. What differs:
+
+- **No sudo.** c0mpute installs under your home folder and the worker runs as a launchd agent in your
+  login session (`~/Library/LaunchAgents/com.c0mpute.worker.plist`, log in
+  `~/Library/Logs/c0mpute-worker.log`). It runs under `caffeinate -s`, so the Mac does not go to sleep
+  while it serves on power. It starts when you log in: turn on automatic login if the Mac should come
+  back by itself after a restart. Run the script at the Mac itself or in a session where you are logged
+  in at its screen; launchd will not load an agent for a user who is only connected over SSH.
+- **Storage and hosting by default.** Linux desktops, shells and browsers are containers behind a Linux
+  firewall guard, so a Mac cannot offer them, and `--kinds desktop` is refused there.
+- **`--kinds mac`** makes it a dedicated rent-a-mac host instead ([DIP 0044](../dips/0044-rent-mac.md)):
+  the script runs `c0mpute rent host enable mac`, which installs the VM tool and sets the node to the
+  rent role alone, because Apple's license gives the lessee sole use of the Mac. Apple silicon only. The
+  check at the end prints `c0mpute rent host status`; a Mac is leased only once that says ready and once
+  c0mpute.com has opened rent-a-mac.
+- **python3** is needed for the config. A Mac without Apple's command line tools has only a stub that
+  opens an install dialog, so the script stops and says to run `xcode-select --install` first.
+- `--tailscale-authkey` uses a Tailscale that is already installed (it is an app on a Mac).
+
+Config and data live in `~/Library/Application Support/com.c0mpute.c0mpute/`.
+
+## Tests
+
+`apps/web/src/lib/operator-sh.test.ts` runs the whole script on a made-up Linux machine and a made-up Mac:
+every system command is a stub that records what it was asked to do. It covers a first run, a second run
+(nothing doubled), `--no-rent`, the Mac default, `--kinds mac`, the refused kinds and `--help`. It cannot
+prove a real machine: the first run on each new kind of machine is still worth reading line by line.
 
 ## Which nodes may rent
 
