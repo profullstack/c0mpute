@@ -1420,9 +1420,9 @@ mod tests {
         assert_eq!(
             Workload::CrawlScreenshot.required_capabilities(&adult),
             vec![
-                "c0mpute:role:crawl.screenshot",
-                "c0mpute:adult",
-                "c0mpute:crawl:adult"
+                crate::screenshot::ROLE_TAG.to_string(),
+                crate::content_policy::ADULT_TAG.to_string(),
+                crate::crawl::ADULT_TAG.to_string(),
             ]
         );
     }
