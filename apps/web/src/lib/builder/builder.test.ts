@@ -8,7 +8,10 @@ import {
   cleanFilePath,
   createBuilderService,
   extractCode,
+  isCutOff,
+  joinContinuation,
   OutOfBalance,
+  wholeLines,
   runMoney,
   siteFiles,
   startUsd,
@@ -56,7 +59,7 @@ const FILES: Record<string, string> = {
   "README.md": "# Tip Jar\n\nnpm test",
 };
 
-type Opts = { balance?: number | null; funds?: number; admin?: boolean; llmFails?: "balance"; price?: typeof PRICE | null; exec?: "fail-once" | "fail" | "no-host"; brokenHtml?: boolean; deployFails?: boolean; fallbackPlan?: boolean };
+type Opts = { balance?: number | null; funds?: number; admin?: boolean; llmFails?: "balance"; price?: typeof PRICE | null; exec?: "fail-once" | "fail" | "no-host"; brokenHtml?: boolean; deployFails?: boolean; fallbackPlan?: boolean; cutTest?: boolean };
 
 function setup(o: Opts = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
@@ -97,7 +100,15 @@ function setup(o: Opts = {}) {
         fixedHtml = true;
         return { text: '{"files": [{"path": "public/index.html", "purpose": "fix the links"}]}', model: "qwen3:4b", prompt_tokens: 600, completion_tokens: 30 };
       }
+      if (sys.includes("finishing one file")) {
+        // The continuation repeats the last line it was shown, as models do.
+        return { text: '```js\nimport { tip } from "../public/js/tip.js";\ntest("tip", () => assert.equal(tip(100, 15), 15));\n```', model: "qwen3:4b", prompt_tokens: 900, completion_tokens: 60 };
+      }
       const path = /Write the complete file (\S+)/.exec(user)![1]!;
+      if (o.cutTest && path === "test/tip.test.js") {
+        // Out of output mid-file: the fence never closes and the last line is half written.
+        return { text: '```js\nimport { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { tip } from "../public/js/tip.js";\ntest("tip", () => assert.eq', model: "qwen3:4b", prompt_tokens: 1000, completion_tokens: 6000, finish_reason: "length" };
+      }
       let body = FILES[path] ?? "x";
       if (path === "public/index.html" && !fixedHtml) body = '<!doctype html><script src="js/missing.js"></script>';
       return { text: `Here it is:\n\`\`\`${path.split(".").pop()}\n${body}\n\`\`\`\nDone.`, model: "qwen3:4b", prompt_tokens: 1000, completion_tokens: 200 };
@@ -162,6 +173,18 @@ describe("helpers", () => {
     expect(extractCode("```html\n<p>cut")).toBe("<p>cut\n");
     expect(extractCode("plain")).toBe("plain\n");
   });
+  test("a cut-off answer is spotted, trimmed to whole lines and joined without the repeated seam", () => {
+    expect(isCutOff("```js\nconst a = 1;\nconst b")).toBe(true);
+    expect(isCutOff("<think>hm</think>```js\nconst a = 1;\n```\nDone.")).toBe(false);
+    expect(isCutOff("const a = 1;")).toBe(false);
+    expect(wholeLines("const a = 1;\nconst b = 2;\nconst c")).toBe("const a = 1;\nconst b = 2;\n");
+    expect(wholeLines("const c")).toBe("");
+    expect(joinContinuation("a\nb\nc\n", "b\nc\nd\ne\n")).toBe("a\nb\nc\nd\ne\n");
+    expect(joinContinuation("a\nb\n", "c\nd")).toBe("a\nb\nc\nd\n");
+    // Blank lines alone are not a repeat worth dropping.
+    expect(joinContinuation("a\n\n", "\nb\n")).toBe("a\nb\n");
+  });
+
   test("cleanFilePath keeps the app inside public/, test/ and README.md", () => {
     expect(cleanFilePath("public/index.html")).toBe("public/index.html");
     expect(cleanFilePath("./public/js/a.js")).toBe("public/js/a.js");
@@ -259,6 +282,23 @@ describe("a build", () => {
     // The network billed none of the plan's tokens.
     expect(r.tokens.prompt).toBeLessThan(s.llmCalls.length * 1000);
     expect(r.report).toContain("fallback: openai");
+  });
+
+  test("a file cut off at the model's output limit is continued from its last whole line, not kept half written", async () => {
+    const s = setup({ cutTest: true });
+    const b = await s.svc.create(buyer, { description: DESC });
+    expect(await s.svc.tick({ wait: true })).toBe(1);
+    const run = (await s.svc.get(buyer, b.id)).runs[0]!;
+    const cont = s.llmCalls.filter((c) => c.messages[0]!.content.includes("finishing one file"));
+    expect(cont.length).toBe(1);
+    // It is shown the whole lines only, never the half-written one.
+    expect(cont[0]!.messages[1]!.content).toContain('import { tip } from "../public/js/tip.js";\n```');
+    expect(cont[0]!.messages[1]!.content).not.toContain("assert.eq\n");
+    const sent = JSON.parse(s.execs[0]!.job.stdin) as { path: string; text: string }[];
+    expect(sent.find((f) => f.path === "test/tip.test.js")!.text).toBe(FILES["test/tip.test.js"] + "\n");
+    expect(run.steps.some((x) => x.step === "write" && x.detail.includes("cut off") && x.detail.includes("continuing"))).toBe(true);
+    expect(run.status).toBe("done");
+    expect(s.deploys.length).toBe(1);
   });
 
   test("a failing check gets fixed, re-checked and only then deployed", async () => {
