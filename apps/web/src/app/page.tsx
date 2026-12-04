@@ -100,10 +100,12 @@ export default async function HomePage() {
           <p className="comment">// become an operator: one command on Linux or a Mac, about five minutes</p>
           <CodeBlock>{`$ curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...`}</CodeBlock>
           <p className="text-xs text-[var(--color-dim)] leading-6">
-            For a machine you want working for you. On Linux it installs c0mpute and Docker, links the node to your
-            account, turns on storage and site hosting, installs the guard that keeps rented boxes off your
-            network, and starts the worker; it asks for your sudo password once and then runs to the end. On a Mac
-            the same command sets up storage and site hosting and asks for no password. Make the token with{" "}
+            For a machine you want working for you: it turns on everything the hardware can do (the network&apos;s
+            standard jobs, storage, site hosting, desktop rentals) and asks first
+            when you run it in a terminal. On Linux it installs c0mpute and Docker, links the node to your account,
+            installs the guard that keeps rented boxes off your network, keeps the machine awake and starts the
+            worker; it asks for your sudo password once and then runs to the end. On a Mac the same command sets up
+            the standard jobs, storage and site hosting and asks for no password. Make the token with{" "}
             <code>c0mpute fleet token create</code>. → <Link href="/operator">how to become an operator</Link> ·{" "}
             <Link href="/operator#mac">on a Mac</Link>
           </p>

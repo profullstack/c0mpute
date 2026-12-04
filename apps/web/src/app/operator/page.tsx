@@ -29,8 +29,10 @@ export default function OperatorPage() {
         <p>As the user the node should run as, not as root:</p>
         <CodeBlock>{`$ curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...`}</CodeBlock>
         <p>
-          On Linux it asks for your sudo password once, at the start, then runs to the end without another question
-          and finishes with a checklist: linked, guard trusted, worker hosting. It is safe to run again.
+          It turns on everything the machine can do, and asks first when you run it in a terminal (answer{" "}
+          <code>n</code> to pick; <code>--yes</code> skips the question). On Linux it asks for your sudo password
+          once, at the start, then runs to the end and finishes with a checklist: linked, guard trusted, worker
+          hosting. It is safe to run again.
         </p>
       </section>
 
@@ -58,6 +60,15 @@ export default function OperatorPage() {
       <section className="space-y-3 text-sm leading-7">
         <h2 className="font-bold text-base">What it sets up on Linux</h2>
         <ul className="list-disc pl-5 space-y-1">
+          <li>
+            The network&apos;s standard jobs: chat inference, speech, images, music, embeddings, crawl and more.
+            Each one runs only where the RAM, disk or GPU fits.
+          </li>
+          <li>App backends and sandboxed commands in containers, behind the same guard as rentals.</li>
+          <li>
+            Sleep turned off, so closing a laptop&apos;s lid does not take the node offline (
+            <code>--allow-sleep</code> keeps it).
+          </li>
           <li>Docker if it is missing, and c0mpute itself, linked to your account.</li>
           <li>Storage and site hosting, sized to the free disk (change it with <code>--hosting-gib</code>).</li>
           <li>
@@ -71,7 +82,8 @@ export default function OperatorPage() {
           <li>The worker as a service that survives reboots.</li>
         </ul>
         <p className="text-xs text-[var(--color-dim)] leading-6">
-          Optional: <code>--name</code>, <code>--no-rent</code> (storage and hosting only),{" "}
+          Optional: <code>--name</code>, <code>--services ai,storage,hosting</code> (exactly these),{" "}
+          <code>--no-rent</code> (nothing in containers),{" "}
           <code>--tailscale-authkey</code>, <code>--authorize-key</code>. Every flag:{" "}
           <a href="https://github.com/profullstack/c0mpute/blob/master/docs/node-operator.md">docs/node-operator.md</a>.
         </p>
