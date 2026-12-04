@@ -26,6 +26,9 @@ import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 
 const PORT = Number(process.env.PORT || 8080);
 const TOKEN = process.env.DB_TOKEN || '';
+// Optional reader token: GET /v1/info, POST /v1/sql (always as readOnly), GET /v1/collections
+// and collection queries. Nothing that writes. (`c0mpute db url <name>` prints it.)
+const RO_TOKEN = process.env.DB_RO_TOKEN || '';
 const MAX_ITEMS = 1000;
 const MAX_K = 100;
 const MAX_DIM = 16000;
@@ -198,9 +201,14 @@ const json = (body: unknown, status = 200) =>
   });
 
 const sha = (s: string) => createHash('sha256').update(s).digest();
-function authorized(req: Request): boolean {
+/** 'rw' for the owner token, 'ro' for the reader token, null otherwise. */
+function access(req: Request): 'rw' | 'ro' | null {
   const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') || '');
-  return !!TOKEN && !!m && timingSafeEqual(sha(m[1]), sha(TOKEN));
+  if (!m) return null;
+  const given = sha(m[1]);
+  if (TOKEN && timingSafeEqual(given, sha(TOKEN))) return 'rw';
+  if (RO_TOKEN && timingSafeEqual(given, sha(RO_TOKEN))) return 'ro';
+  return null;
 }
 
 const NAME = /^[a-z][a-z0-9_]{0,40}$/;
@@ -293,7 +301,17 @@ async function route(req: Request): Promise<Response> {
     }
   }
   if (!path.startsWith('/v1/')) throw new HttpError(404, 'not found');
-  if (!authorized(req)) throw new HttpError(401, 'missing or wrong Bearer token (c0mpute db url <name> prints it)');
+  const who = access(req);
+  if (!who) throw new HttpError(401, 'missing or wrong Bearer token (c0mpute db url <name> prints it)');
+  if (who === 'ro') {
+    const reads =
+      (path === '/v1/info' && method === 'GET') ||
+      (path === '/v1/sql' && method === 'POST') ||
+      (path === '/v1/collections' && method === 'GET') ||
+      (/^\/v1\/collections\/[^/]+\/query$/.test(path) && method === 'POST');
+    if (!reads) throw new HttpError(403, 'the read-only token only reads: /v1/info, /v1/sql (read-only), collection queries');
+    if (!ro) throw new HttpError(503, 'this database has no read-only role yet; redeploy it (c0mpute db create <name>)');
+  }
 
   if (path === '/v1/info' && method === 'GET') {
     const [v] = await db`SELECT version() AS version, current_setting('server_version') AS server_version,
@@ -305,7 +323,7 @@ async function route(req: Request): Promise<Response> {
     const collections = await db`SELECT name, dim, metric FROM c0mpute_collections ORDER BY name`;
     const extensions = await db`SELECT extname AS name, extversion AS version FROM pg_extension ORDER BY extname`;
     const postgis = extensions.find((e: any) => e.name === 'postgis')?.version ?? null;
-    const capabilities = [...(ro ? ['readOnly'] : []), ...(postgis ? ['postgis'] : [])];
+    const capabilities = [...(ro ? ['readOnly'] : []), ...(ro && RO_TOKEN ? ['readerToken'] : []), ...(postgis ? ['postgis'] : [])];
     return json({ ...v, postgis, extensions: [...extensions], capabilities, collections });
   }
 
@@ -315,7 +333,8 @@ async function route(req: Request): Promise<Response> {
     const params = b.params === undefined ? undefined : b.params;
     if (params !== undefined && !Array.isArray(params)) throw new HttpError(400, 'params must be an array');
     if (b.readOnly !== undefined && typeof b.readOnly !== 'boolean') throw new HttpError(400, 'readOnly must be a boolean');
-    if (b.readOnly === true) return readOnlySql(b, params);
+    if (who === 'ro' && b.readOnly === false) throw new HttpError(403, 'the read-only token cannot run readOnly: false');
+    if (b.readOnly === true || who === 'ro') return readOnlySql(b, params);
     const started = performance.now();
     const rows = params && params.length ? await db.unsafe(b.query, params) : await db.unsafe(b.query);
     return json({ rows: [...rows], count: rows.count ?? rows.length, command: rows.command ?? null, ms: Math.round(performance.now() - started) });
