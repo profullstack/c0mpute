@@ -61,7 +61,7 @@ export async function POST(req: Request) {
   // Every path below (house lane, experts, tools, runs, plugins, router,
   // direct) gets live stats: `: stats` SSE comments or `x_c0mpute_stats`.
   const startedAt = Date.now();
-  return withApiCors(withLiveStats(await handle(req), startedAt));
+  return withApiCors(await withLiveStats(await handle(req), startedAt));
 }
 
 /** Browser preflight: an app's own page calls this with its OAuth key (lib/chat/api-cors.ts). */
