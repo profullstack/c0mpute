@@ -193,8 +193,8 @@ command -v bun >/dev/null 2>&1 || { echo "c0q needs bun: curl -fsSL https://bun.
 BIN="\${C0Q_BIN_DIR:-$HOME/.local/bin}"
 mkdir -p "$BIN"
 TMP="$(mktemp)"
-printf '#!/usr/bin/env bun\\n' > "$TMP"
-curl -fsSL "${cfg.publicUrl}/cli.js" >> "$TMP"
+# The bundle starts with its own "#!/usr/bin/env bun" line.
+curl -fsSL "${cfg.publicUrl}/cli.js" > "$TMP"
 chmod +x "$TMP"
 mv "$TMP" "$BIN/c0q"
 echo "installed $BIN/c0q"

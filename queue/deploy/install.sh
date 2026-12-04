@@ -8,7 +8,13 @@ ROOT="${C0Q_ROOT:-/mnt/vdb/c0q}"
 DOMAIN="${C0Q_DOMAIN:-queue.vienna.profullstack.com}"
 REMOTE="${C0Q_REMOTE:-https://github.com/profullstack/c0mpute.git}"
 PORT="${C0Q_PORT:-8790}"
-BUN="${C0Q_BUN:-$(command -v bun)}"
+# Real binaries, not version-manager shims: systemd units run without a login shell.
+real() {
+  p="$(find "$HOME/.local/share/mise/installs/$1" -maxdepth 4 -type f -name "$1" -perm -u+x 2>/dev/null | sort -V | tail -1)"
+  [ -n "$p" ] || p="$(readlink -f "$(command -v "$1")")"
+  echo "$p"
+}
+BUN="${C0Q_BUN:-$(real bun)}"
 UNITS="$HOME/.config/systemd/user"
 
 mkdir -p "$ROOT/blobs" "$ROOT/work" "$UNITS"
@@ -47,7 +53,7 @@ ENV
   umask 022
 fi
 
-TOOLS="$(dirname "$BUN"):$(dirname "$(readlink -f "$(command -v ffmpeg)")"):/usr/local/bin:/usr/bin:/bin"
+TOOLS="$(dirname "$BUN"):$(dirname "$(real ffmpeg)"):/usr/local/bin:/usr/bin:/bin"
 
 cat > "$UNITS/c0mpute-queue.service" <<UNIT
 [Unit]
