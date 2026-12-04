@@ -78,6 +78,11 @@ export const CLAIM_TIMEOUT_MS = 30 * 60_000;
 /** The first c0mpute release whose `chat connect hosting` runs database jobs; older nodes are never handed one. */
 export const MIN_NODE_VERSION = "0.3.168";
 
+/** What every database view says about its bill (DIP 0047 phase 3: the meter is charged). */
+export const METER_NOTE =
+  "charged every hour from your c0mpute balance for what the database used (the node that runs it earns 95%); idle CPU costs nothing";
+const usd = (micros: number) => "$" + (micros / 1e6).toFixed(4);
+
 export class DbError extends Error {
   constructor(
     public status: number,
@@ -247,6 +252,11 @@ export type DbDeps = {
   maxPerAccount: number;
   /** peer id -> where it is ("Vienna, AT"), for the holders list. */
   regions: Record<string, string>;
+  /** Charging (lib/databases/billing.ts): what an account owes, and one database's charges. Absent: metered only. */
+  billing?: {
+    owedMicros: (userId: string) => Promise<number>;
+    summary: (userId: string, appId: string) => Promise<Record<string, unknown>>;
+  };
 };
 
 export function createDbService(d: DbDeps) {
@@ -310,7 +320,7 @@ export function createDbService(d: DbDeps) {
               : null,
           }
         : {}),
-      meter: { billed_by: "c0mpute apps meter", rates: "$0.01 per CPU-hour, $0.002 per RAM GiB-hour, $0.004 per disk GiB-month, $0.01 per egress GiB", note: "metered, not charged yet (DIP 0047 phase 3)" },
+      meter: { billed_by: "c0mpute apps meter", rates: "$0.01 per CPU-hour, $0.002 per RAM GiB-hour, $0.004 per disk GiB-month, $0.01 per egress GiB", note: METER_NOTE },
     };
   }
 
@@ -332,6 +342,8 @@ export function createDbService(d: DbDeps) {
       if (await d.store.get(userId, c.name)) throw new DbError(409, "exists", `you already have a database named ${c.name}`);
       if ((await d.store.forUser(userId)).length >= d.maxPerAccount) throw new DbError(409, "limit", `at most ${d.maxPerAccount} databases per account for now`);
       if (!d.sealer) throw new DbError(503, "unavailable", "saving database tokens is not configured on this server");
+      const owed = d.billing ? await d.billing.owedMicros(userId) : 0;
+      if (owed > 0) throw new DbError(402, "unpaid", `your databases have ${usd(owed)} of unpaid usage: add to your c0mpute balance (it is charged within the hour), then create another`);
       const node = await usableNode();
       return view(await d.store.insert(userId, node.id, c));
     },
@@ -339,8 +351,12 @@ export function createDbService(d: DbDeps) {
       const r = await mine(userId, name);
       if (!r.app_id) return view(r, null, null);
       const token = d.sealer && r.token_sealed ? d.sealer.open(r.token_sealed, aad(r, "rw")) : null;
-      const [live, info] = await Promise.all([d.live(r.app_id).catch(() => null), token ? d.info(urlFor(r.app_id), token).catch(() => null) : Promise.resolve(null)]);
-      return view(r, live, info);
+      const [live, info, billing] = await Promise.all([
+        d.live(r.app_id).catch(() => null),
+        token ? d.info(urlFor(r.app_id), token).catch(() => null) : Promise.resolve(null),
+        d.billing ? d.billing.summary(userId, r.app_id).catch(() => null) : Promise.resolve(null),
+      ]);
+      return { ...view(r, live, info), ...(billing ? { billing } : {}) };
     },
     async credentials(userId: string, name: string) {
       const r = await mine(userId, name);

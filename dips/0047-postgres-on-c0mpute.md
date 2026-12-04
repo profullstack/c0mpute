@@ -210,6 +210,20 @@ are also the failover targets) and keeps the read-replica surface.
    the holder as provider (95% node, 5% market fee). Needs a binding from
    the owner key to a c0mpute.com account (the account key DIP 0031 already
    derives) and holder-signed reports a second holder can dispute.
+
+   **Shipped 2026-12-04 for account databases** (`apps/web/src/lib/databases/billing.ts`),
+   where the binding already exists (`c0_databases` ties the app id to the
+   account). Every hour the recorder files for such a database, from
+   2026-12-04 17:00 UTC on, is charged once: idempotency key
+   `apps.usage:<app id>:<holder>:<hour>`. In place of disputes, nothing is
+   charged on a report's word alone: only a node the gateway lists as a
+   holder is paid, usage is cut to the database's size (its CPUs and memory,
+   4 GiB of disk, 20 GiB out an hour) and rates to the house rates. An hour
+   the balance cannot cover is retried for 7 days, then written off; an
+   account with unpaid hours cannot create another database. Not done:
+   charging apps and databases deployed with a person's own key (needs the
+   owner key binding), suspending a database that stays unpaid, and the
+   final partial hour of a destroyed database.
 2. **Autoscale** (no flat tiers): a controller (in `c0mpute autoscale`, which
    today scales only rented GPU boxes) reads `/v1/info` and the meter and
    moves `memory_mb` and `millicpus` up on sustained CPU above 70% or a
@@ -227,7 +241,8 @@ are also the failover targets) and keeps the read-replica surface.
 - Up to 30 s of writes can be lost on failover; a healed partition can run
   two primaries briefly (the lower epoch stops).
 - Snapshots stop working above 1 GiB of `/data`.
-- Metered but not yet charged.
+- Charged only for databases made from an account (phase 3, item 1); a
+  database deployed with your own key is still metered only.
 - Three copies needs three app-hosting nodes with room. On 2026-12-02 the
   network has two that take our deploys (vienna2, vienna) plus dev2 at its
   4-app cap.

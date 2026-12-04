@@ -4,6 +4,7 @@
 
 import { pluginKey, seal, unseal } from "../chat/plugin-store";
 import { cloudSql, env, json, pushStore } from "../chat/server";
+import { dbBilling } from "./billing-runner";
 import { createDbService, createDbStore, DbError, type DbService } from "./service";
 
 export const gatewayUrl = () => (env("C0MPUTE_DB_GATEWAY") || "https://gateway.c0mpute.com").replace(/\/+$/, "");
@@ -45,6 +46,7 @@ export const dbService = () =>
       info: (url, token) => getJson(`${url}/v1/info`, { headers: { authorization: `Bearer ${token}` } }),
       maxPerAccount: Number(env("C0MPUTE_DB_MAX_PER_ACCOUNT")) > 0 ? Number(env("C0MPUTE_DB_MAX_PER_ACCOUNT")) : 3,
       regions: regions(),
+      billing: dbBilling(),
     });
   })());
 
