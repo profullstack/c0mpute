@@ -2547,7 +2547,15 @@ async fn run_app(cli: Cli) -> Result<()> {
                 .unwrap_or_else(|e| e.exit());
             run_chat(dm.cmd).await
         }
-        Cmd::Chat { args } => ai_chat::run(&args).await,
+        Cmd::Chat { args } => {
+            // `chat connect ...` runs for as long as the machine is up (the cloud node is one):
+            // it must follow updates like a worker does, or it serves from an old version.
+            if args.first().map(String::as_str) == Some("connect") {
+                let cfg = Config::load_or_default(&config_path)?;
+                start_auto_update_poller(cfg.update_auto);
+            }
+            ai_chat::run(&args).await
+        }
         Cmd::Mcp { args } => mcp_cli::run(&args).await,
         Cmd::Promo(args) => promo::run(args).await,
         Cmd::Gallery { cmd } => gallery_cli::run(cmd).await,
@@ -2581,6 +2589,11 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Workspace { cmd } => workspace_cli::workspace(cmd).await,
         Cmd::Webhook { args } => webhook::run(&args).await,
         Cmd::Infernet { args } if args.first().map(String::as_str) == Some("text") => {
+            // `infernet text serve` is a long-running service too.
+            if args.get(1).map(String::as_str) == Some("serve") {
+                let cfg = Config::load_or_default(&config_path)?;
+                start_auto_update_poller(cfg.update_auto);
+            }
             text::run(&args[1..]).await
         }
         Cmd::Infernet { args } if args.first().map(String::as_str) == Some("temporal") => {
