@@ -2048,7 +2048,13 @@ enum ChatCmd {
     /// the node's own (`node-dm.secret`). Use sudo if the worker runs as a
     /// system service.
     Read {
-        /// Most recent N messages.
+        /// Read the personal identity used by dm send instead of the node identity.
+        #[arg(long)]
+        personal: bool,
+        /// Read forward starting at this local inbox offset (for durable consumers).
+        #[arg(long, requires = "json")]
+        after: Option<usize>,
+        /// Most recent N messages, or up to N from the offset when --after is set.
         #[arg(long, default_value_t = 20)]
         limit: usize,
         /// Machine-readable output (the TUI uses it).
@@ -2076,8 +2082,12 @@ enum ContactsCmd {
         #[arg(long)]
         name: Option<String>,
     },
-    /// List contacts.
-    Ls,
+    /// List contacts from this identity's local address book.
+    Ls {
+        /// Emit JSON containing the local name, full address and blocked status.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a contact.
     Rm { who: String },
 }
