@@ -10,6 +10,16 @@ export const POLICY_CHECKED = "2026-12-04";
 /** Verbatim from the policy above, section "What We Sell to Third Parties or Share with Third Parties ...". */
 export const POLICY_QUOTE =
   "We have sold or shared with third parties for cross-context behavioral advertising (e.g., targeted advertising) the following categories of personal information to advertising networks and analytics providers in the preceding 12 months: Identifiers; Internet or Other Similar Network Activity; Commercial Information; Geolocation Data.";
+export const POLICY_SCOPE_NOTE =
+  "This disclosure concerns personal information. It does not itself say that stored file contents were sold.";
+export const CEO_UPDATE_URL =
+  "https://www.reddit.com/r/backblaze/comments/1ybmz4f/an_update_on_customer_privacy_from_gleb_backblaze/";
+export const CEO_UPDATE_NOTE =
+  "On December 3, 2026, Backblaze CEO Gleb Budman said the company does not sell data customers store with it. He said Backblaze would clarify the privacy notice and had taken immediate action to investigate and remediate a separate third-party tool issue.";
+export const B2_TRACKING_REPORT_URL =
+  "https://www.privacyaffairs.com/backblaze-b2-file-names-linkedin/";
+export const B2_TRACKING_REPORT_NOTE =
+  "A report published December 1, 2026 described a one-account, one-browser test of the signed-in B2 file browser. The tester reported clicked file names being sent to HubSpot, including after optional cookies were rejected. The report said its captured requests contained no file contents and did not establish how broadly or for how long this happened.";
 
 export type CompareRow = { q: string; them: string; us: string };
 
