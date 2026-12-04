@@ -133,6 +133,52 @@ databases". Shipped:
 - A claimed job with no report for 30 min goes back to the queue.
 - Limits: 256-2048 MiB, 0.25-2 CPU, 2-3 copies, 3 databases per account.
 
+### Phase 1c: read replicas over the HTTP door (2026-12-04)
+
+One read/write primary, read-only hot standbys beside it, with no change to the node runtime.
+
+App containers can reach the public gateway but not each other, so there is no TCP path for
+Postgres streaming replication between holders yet (phase 2, item 2). Until there is, replicas
+use log shipping over the API the database already has:
+
+- **Primary**, deployed with `DB_REPLICATION=1`: serves a base backup (`pg_basebackup`, in 3 MiB
+  ranges) and every finished WAL segment (gzipped) under `/v1/replication/...`, owner token only.
+  It closes its WAL segment every `DB_WAL_SWITCH_SECS` (5) while there are writes and keeps
+  `PG_WAL_KEEP_MB` (96) of finished segments for replicas to fetch.
+- **Replica**, a second app from the same image with `DB_ROLE=replica` and
+  `DB_PRIMARY_URL=https://<gateway>/a/<primary id>`: stateless, so it runs on every holder at
+  once. Each start takes a fresh base backup and comes up as a hot standby whose
+  `restore_command` pulls the next segment from the primary. It answers `/v1/sql` and collection
+  queries, refuses writes, and reports its role and replay delay in `/v1/info`.
+
+```sh
+c0mpute apps deploy plugins/postgres/app --name notes --port 8080 --health /health --state /data \
+  --snapshot-secs 10 --replicas 3 --env DB_REPLICATION=1
+c0mpute apps secrets set notes-ro DB_TOKEN=<the primary's token> POSTGRES_PASSWORD=unused
+c0mpute apps deploy plugins/postgres/app --name notes-ro --port 8080 --health /health --replicas 2 \
+  --env DB_ROLE=replica --env DB_PRIMARY_URL=https://gateway.c0mpute.com/a/<notes app id>
+```
+
+What to expect, measured with `plugins/postgres/app/replica-test.sh` (one primary, two replicas):
+a replica is ready a few seconds after it starts, shows a new write within about 4 s, and
+rebuilds itself in about 13 s after the primary restarts.
+
+Limits, honestly:
+
+- **Lag is seconds, not milliseconds**: a write reaches replicas when its WAL segment closes.
+  Read your own writes from the primary.
+- **A replica is not a failover target.** Failover is still the primary app's snapshot standbys
+  (up to `--snapshot-secs` of writes at risk). A primary that restarts gets a new incarnation id
+  and every replica re-bootstraps, because the primary may have come back from a snapshot on a
+  history the replica did not replay.
+- **Small databases**: a replica keeps its copy in the container layer (the node's
+  `max_disk_mb`), and each bootstrap copies the whole database.
+- Replicas add read capacity only. Sharding is not offered and, at the 1 GiB phase 1 ceiling, is
+  never the right answer: partition large tables, and move to a bigger primary first.
+
+Phase 2 replaces the transport (WAL streamed between holders, synchronous option, standbys that
+are also the failover targets) and keeps the read-replica surface.
+
 ### Phase 2: a real database endpoint
 
 1. **TCP ingress for apps**: an optional `tcp_port` in `AppRecord` (a new
