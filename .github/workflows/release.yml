@@ -81,15 +81,14 @@ jobs:
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
-          # Both Mac targets cross-built from the arm64 runner — Intel
-          # mac runners (macos-13) have minimal capacity and queue
-          # indefinitely. Apple's Xcode toolchain cross-compiles
-          # x86_64-apple-darwin natively from arm64.
+          # Use the current Intel pool for both Darwin targets. macos-latest
+          # ARM runners can remain queued during capacity spikes; Rust's Apple
+          # toolchain cross-compiles the other architecture on macOS.
           - platform: darwin-x86_64
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
           - platform: darwin-aarch64
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
           - platform: windows-x86_64
             os: windows-latest
