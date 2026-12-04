@@ -504,18 +504,18 @@ c0mpute apps destroy api --yes            # from anywhere`,
   {
     slug: "desktop",
     label: "c0mpute cloud desktop",
-    desc: "a Linux desktop for $5/day, VNC over the network",
+    desc: "a Linux desktop, 2 hours free a day, VNC over the network",
     summary:
-      "Rent a Linux desktop (Debian + Xfce, 2 vCPU, 4 GiB) for $5 a day from your c0mpute balance and use it from a phone or any browser with the c0mpute.com/desktop app. VNC travels over the c0mpute network: the desktop's port is never on the internet, and the desktop and its files are wiped when the rental ends.",
+      "Rent a Linux desktop (Debian + Xfce, 2 vCPU, 4 GiB), free for 2 hours every day and then pay as you go from $0.20 an hour (billed by the 5 minutes from your c0mpute balance), and use it from a phone or any browser with the c0mpute.com/desktop app. VNC travels over the c0mpute network: the desktop's port is never on the internet, and the desktop and its files are wiped when the rental ends.",
     install: INSTALL,
-    example: `c0mpute rent desktop --days 1`,
+    example: `c0mpute rent desktop --minutes 120`,
     result:
-      "You are charged only once the desktop is up. The CLI (and c0mpute.com/rent/desktop) gives you a c0mpute.com/desktop link: open it on any device and tap connect. Anyone with the link can use the desktop until it ends, so keep it private.",
+      "The first 2 hours of the day cost nothing; after that you pay only for the time it runs. The CLI (and c0mpute.com/rent/desktop) gives you a c0mpute.com/desktop link: open it on any device and tap connect. Anyone with the link can use the desktop until it ends, so keep it private.",
     useCases: [
       {
         title: "A full desktop on your phone",
         text: "Open the link on your phone and add the desktop app to your home screen. The toolbar has a keyboard, ctrl, alt, esc, tab, right click and clipboard paste. Browser sessions go over TLS to a gateway, which relays the VNC bytes to the host over an encrypted libp2p stream.",
-        example: `c0mpute rent desktop --days 3
+        example: `c0mpute rent desktop --minutes 480
 # open the printed https://c0mpute.com/desktop#d=... link on the phone
 c0mpute rent show <id>        # print the link again later`,
       },
@@ -524,7 +524,7 @@ c0mpute rent show <id>        # print the link again later`,
         text: "connect forwards a local port to the desktop over the c0mpute network with no gateway in the path. Point any VNC client at it with the password the rental shows.",
         example: `c0mpute rent connect <id>
 # then open vnc://127.0.0.1:5901
-c0mpute rent extend <id> --days 2   # $5/day, charged now
+c0mpute rent extend <id> --minutes 120   # raise how long it may run; nothing is charged by this
 c0mpute rent stop <id>              # end early; files are wiped`,
       },
       {
