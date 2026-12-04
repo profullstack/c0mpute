@@ -1,0 +1,206 @@
+import { Hono, type Context } from 'hono';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { publicLimits } from './config.ts';
+import { createCore, type Ctx, type Principal } from './core.ts';
+import { mcpHandler } from './mcp.ts';
+import { PRESETS, PROTOCOL_VERSIONS, WORKLOAD, presetId } from './presets.ts';
+import { LocalStorage } from './storage.ts';
+import { HttpError, scrub } from './util.ts';
+
+export const VERSION = '0.1.0';
+const PUBLIC_DIR = join(import.meta.dir, '..', 'public');
+const DIST_CLI = join(import.meta.dir, '..', 'dist', 'c0q.js');
+
+type Env = { Variables: { principal: Principal; workerId: string } };
+
+async function readBody(c: Context): Promise<any> {
+  const text = await c.req.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, 'bad_json', 'request body is not valid JSON');
+  }
+}
+
+export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
+  const core = createCore(ctx);
+  const { cfg, storage } = ctx;
+  const app = new Hono<Env>();
+
+  app.onError((err, c) => {
+    if (err instanceof HttpError) {
+      return c.json({ error: { code: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) } }, err.status as any);
+    }
+    console.error('[queue] internal error:', scrub((err as any)?.stack ?? err));
+    return c.json({ error: { code: 'internal', message: 'internal error' } }, 500);
+  });
+  app.notFound((c) => c.json({ error: { code: 'not_found', message: 'not found' } }, 404));
+
+  const bearer = (c: Context) => (c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '').trim();
+  const limits = () => ({
+    version: VERSION,
+    limits: publicLimits(cfg),
+    workload: WORKLOAD,
+    presets: PRESETS.map((p) => ({ id: presetId(p), name: p.name, version: p.version, description: p.description, ext: p.ext })),
+    worker_protocols: PROTOCOL_VERSIONS,
+    storage: storage.driver,
+  });
+
+  app.get('/healthz', async (c) => {
+    await ctx.sql`select 1`;
+    return c.json({ ok: true, version: VERSION });
+  });
+  app.get('/v1/limits', (c) => c.json(limits()));
+  app.get('/v1/presets', (c) => c.json({ presets: limits().presets }));
+
+  // ------------------------------------------------------------ tenant API
+  const user = new Hono<Env>();
+  user.use('*', async (c, next) => {
+    const who = await core.authenticate(bearer(c));
+    if (!who?.principal) throw new HttpError(401, 'unauthorized', 'missing or invalid API key');
+    c.set('principal', who.principal);
+    await next();
+  });
+  const P = (c: Context<Env>) => c.get('principal');
+  user.get('/whoami', (c) => c.json(P(c)));
+  user.post('/inputs', async (c) => c.json(await core.createInput(P(c), await readBody(c)), 201));
+  user.get('/inputs/:id', async (c) => c.json(await core.getInput(P(c), c.req.param('id'))));
+  user.post('/inputs/:id/finalize', async (c) => c.json(await core.finalizeInput(P(c), c.req.param('id'))));
+  user.post('/groups', async (c) => {
+    const body = await readBody(c);
+    const key = c.req.header('idempotency-key') ?? body?.idempotency_key ?? null;
+    const g = await core.submitGroup(P(c), key ? String(key) : null, body);
+    return c.json(g, g.replayed ? 200 : 201);
+  });
+  user.get('/groups', async (c) => c.json({ groups: await core.listGroups(P(c), Number(c.req.query('limit') ?? 30)) }));
+  user.get('/groups/:id', async (c) => c.json(await core.getGroup(P(c), c.req.param('id'))));
+  user.post('/groups/:id/cancel', async (c) => c.json(await core.cancelGroup(P(c), c.req.param('id'))));
+  user.post('/groups/:id/rerun', async (c) => c.json(await core.rerun(P(c), c.req.param('id'), await readBody(c)), 201));
+  user.get('/jobs/:id', async (c) => c.json(await core.getJob(P(c), c.req.param('id'))));
+  user.get('/jobs/:id/attempts', async (c) => c.json({ attempts: await core.listAttempts(P(c), c.req.param('id')) }));
+  user.post('/jobs/:id/cancel', async (c) => c.json(await core.cancelJob(P(c), c.req.param('id'))));
+  user.post('/jobs/:id/result-url', async (c) => c.json(await core.resultUrl(P(c), c.req.param('id'))));
+
+  // ------------------------------------------------------- worker protocol
+  const worker = new Hono<Env>();
+  worker.use('*', async (c, next) => {
+    const who = await core.authenticate(bearer(c));
+    if (!who?.workerId) throw new HttpError(401, 'unauthorized', 'missing, invalid or revoked worker token');
+    c.set('workerId', who.workerId);
+    await next();
+  });
+  const W = (c: Context<Env>) => c.get('workerId');
+  worker.post('/enroll', async (c) => c.json(await core.enroll(W(c), await readBody(c))));
+  worker.post('/claim', async (c) => c.json(await core.claim(W(c), await readBody(c))));
+  worker.post('/renew', async (c) => c.json(await core.renew(W(c), await readBody(c))));
+  worker.post('/progress', async (c) => c.json(await core.progress(W(c), await readBody(c))));
+  worker.post('/upload-url', async (c) => c.json(await core.uploadUrl(W(c), await readBody(c))));
+  worker.post('/complete', async (c) => c.json(await core.complete(W(c), await readBody(c))));
+  worker.post('/fail', async (c) => c.json(await core.fail(W(c), await readBody(c))));
+  worker.post('/drain', async (c) => c.json(await core.setDraining(W(c), (await readBody(c))?.draining !== false)));
+
+  // -------------------------------------------------------------- operator
+  const admin = new Hono<Env>();
+  admin.use('*', async (c, next) => {
+    const who = await core.authenticate(bearer(c));
+    if (who?.principal?.role !== 'operator') throw new HttpError(403, 'operator_required', 'operator key required');
+    c.set('principal', who.principal);
+    await next();
+  });
+  admin.get('/overview', async (c) => c.json(await core.overview()));
+  admin.post('/tenants', async (c) => c.json(await core.createTenant(await readBody(c)), 201));
+  admin.get('/tenants', async (c) => c.json({ tenants: await ctx.sql`select * from tenants order by created_at` }));
+  admin.patch('/tenants/:id', async (c) => c.json(await core.updateTenant(c.req.param('id'), await readBody(c))));
+  admin.post('/keys', async (c) => c.json(await core.createKey(await readBody(c)), 201));
+  admin.post('/workers', async (c) => c.json(await core.createWorker(await readBody(c)), 201));
+  admin.get('/workers', async (c) => c.json({ workers: await core.listWorkers() }));
+  admin.patch('/workers/:id', async (c) => c.json(await core.updateWorker(c.req.param('id'), await readBody(c))));
+  admin.post('/reap', async (c) => c.json({ expired: await core.reapExpired() }));
+  admin.post('/gc', async (c) => c.json(await core.gc()));
+
+  app.route('/v1/worker', worker);
+  app.route('/v1/admin', admin);
+  app.route('/v1', user);
+
+  // ------------------------------------------------------------------- MCP
+  app.post('/mcp', async (c) => {
+    const who = await core.authenticate(bearer(c));
+    const out = await mcpHandler(core, limits, who?.principal ?? null, await readBody(c));
+    return out === null ? c.body(null, 202) : c.json(out);
+  });
+  app.get('/mcp', (c) => c.json({ error: { code: 'method_not_allowed', message: 'POST JSON-RPC to this endpoint' } }, 405));
+
+  // ------------------------------------------- coordinator-hosted objects
+  if (storage instanceof LocalStorage) {
+    const keyOf = (c: Context) => decodeURIComponent(new URL(c.req.url).pathname.slice('/blob/'.length));
+    app.put('/blob/*', async (c) => {
+      const key = keyOf(c);
+      const q = new URL(c.req.url).searchParams;
+      storage.verify('PUT', key, q);
+      const meta = await storage.put(key, c.req.raw.body, key.startsWith('inputs/') ? cfg.maxInputBytes : cfg.maxInputBytes * 4);
+      return c.json(meta, 200, { ETag: `"${meta.md5}"` });
+    });
+    app.get('/blob/*', async (c) => {
+      const key = keyOf(c);
+      const q = new URL(c.req.url).searchParams;
+      storage.verify('GET', key, q);
+      const file = storage.file(key);
+      if (!(await file.exists())) throw new HttpError(404, 'no_object', 'no such object');
+      const headers: Record<string, string> = { 'accept-ranges': 'bytes', 'cache-control': 'private, no-store' };
+      const name = q.get('f');
+      if (name) headers['content-disposition'] = `attachment; filename="${name.replace(/[^A-Za-z0-9._-]/g, '_')}"`;
+      if (/\.mp4$/.test(key)) headers['content-type'] = 'video/mp4';
+      const m = /^bytes=(\d+)-(\d*)$/.exec(c.req.header('range') ?? '');
+      if (m) {
+        const size = file.size;
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+        if (start <= end && start < size) {
+          headers['content-range'] = `bytes ${start}-${end}/${size}`;
+          return new Response(file.slice(start, end + 1), { status: 206, headers });
+        }
+      }
+      return new Response(file, { headers });
+    });
+  }
+
+  // ------------------------------------------------------- PWA and CLI
+  const types: Record<string, string> = {
+    html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8',
+    svg: 'image/svg+xml', webmanifest: 'application/manifest+json', md: 'text/markdown; charset=utf-8',
+  };
+  const asset = (name: string) => {
+    const p = join(PUBLIC_DIR, name);
+    if (!existsSync(p)) return null;
+    let body = readFileSync(p, 'utf8');
+    if (name === 'index.html') body = body.replace('<!--footer-->', opts.footer ?? '');
+    return new Response(body, { headers: { 'content-type': types[name.split('.').pop()!] ?? 'text/plain', 'cache-control': 'no-cache' } });
+  };
+  app.get('/', () => asset('index.html')!);
+  for (const f of ['app.js', 'app.css', 'sw.js', 'manifest.webmanifest', 'icon.svg']) app.get(`/${f}`, (c) => asset(f) ?? c.notFound());
+  app.get('/cli.js', (c) =>
+    existsSync(DIST_CLI)
+      ? new Response(Bun.file(DIST_CLI), { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' } })
+      : c.json({ error: { code: 'not_built', message: 'run `bun run build:cli` on the coordinator' } }, 404),
+  );
+  app.get('/install.sh', (c) =>
+    c.text(`#!/bin/sh
+# c0mpute queue CLI and worker (c0q). Needs bun (https://bun.sh) and, for workers, ffmpeg.
+set -e
+command -v bun >/dev/null 2>&1 || { echo "c0q needs bun: curl -fsSL https://bun.sh/install | bash" >&2; exit 1; }
+BIN="\${C0Q_BIN_DIR:-$HOME/.local/bin}"
+mkdir -p "$BIN"
+TMP="$(mktemp)"
+printf '#!/usr/bin/env bun\\n' > "$TMP"
+curl -fsSL "${cfg.publicUrl}/cli.js" >> "$TMP"
+chmod +x "$TMP"
+mv "$TMP" "$BIN/c0q"
+echo "installed $BIN/c0q"
+echo "next: c0q login --url ${cfg.publicUrl} --key <api key>"
+`),
+  );
+
+  return { app, core };
+}

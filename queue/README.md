@@ -1,0 +1,127 @@
+# c0mpute distributed job queue
+
+Submit 100 videos for transcoding, close the laptop, come back to 100 individual outcomes.
+Workers pull jobs as slots open. If a machine disconnects, the others finish its work. Finished
+videos can be downloaded while the rest are still running.
+
+Pilot scope: independent background jobs for approved tenants, run by an operator's trusted
+machines. The first workload is FFmpeg whole-file transcoding: one job is one immutable input
+and one versioned output preset. A group is a submission convenience with per-job status.
+
+| Piece | Where |
+| --- | --- |
+| Coordinator (Hono API on PostgreSQL) | `src/server.ts`, `src/api.ts`, `src/core.ts` |
+| Worker (pulls, so it runs behind NAT) | `src/worker.ts`, started with `c0q worker run` |
+| CLI with a live terminal view | `src/cli.ts` (`c0q`) |
+| MCP (stateless streamable HTTP) | `POST /mcp`, `src/mcp.ts` |
+| Mobile-first PWA | `public/` |
+| Schema | `migrations/001_init.sql` |
+
+Only the coordinator writes queue state. Not in the pilot: public node enrollment, provider
+payouts, splitting one video across nodes, job dependency graphs. `workload_type` and
+`workload_version` on every job are reserved for a later Infernet inference adapter.
+
+## Use it
+
+```sh
+curl -fsSL https://<coordinator>/install.sh | sh     # needs bun
+c0q login --url https://<coordinator> --key <api key>
+c0q limits                                            # published limits and presets
+c0q submit *.mov --preset h264-720p --watch
+c0q submit --manifest jobs.json                       # [{"file": "a.mov", "preset": "h264-480p"}, ...]
+c0q fetch <group> -o out/                             # safe to repeat while jobs still run
+c0q rerun <group>                                     # failed or canceled jobs, as new linked jobs
+```
+
+Every command takes `--json`. `c0q submit` keeps its idempotency key and finished uploads on
+disk until the coordinator has answered, so running the same command again after a crash or a
+network failure continues that submission instead of creating a second group.
+
+Agents use the same tenant key at `POST /mcp`: `queue_create_input`, `queue_finalize_input`,
+`queue_submit`, `queue_status`, `queue_cancel`, `queue_result`, `queue_list_groups`,
+`queue_limits`. Tools return IDs and artifact references, so an agent can poll later.
+
+## HTTP API
+
+Bearer key on everything except `/v1/limits`. Errors are `{"error": {"code", "message", "details"}}`.
+
+| Call | What it does |
+| --- | --- |
+| `POST /v1/inputs` `{filename, size_bytes, md5}` | Returns `input_id` and a scoped, time-limited upload URL |
+| `POST /v1/inputs/:id/finalize` | Verifies size and checksum; the input is then immutable and usable |
+| `POST /v1/groups` `{name?, jobs: [{input_id, preset, preset_version?}]}` + `Idempotency-Key` | Up to 100 pairs, created in one transaction. An invalid entry returns its index and reason. Same tenant, key and body returns the original IDs; a changed body is `409 idempotency_conflict` |
+| `GET /v1/groups`, `GET /v1/groups/:id` | Counts for queued, running, succeeded, failed, canceled; a delayed retry counts as queued and shows `next_eligible_at` |
+| `GET /v1/jobs/:id`, `GET /v1/jobs/:id/attempts` | One job, its waiting reason or last error, and its attempt history |
+| `POST /v1/jobs/:id/cancel`, `POST /v1/groups/:id/cancel` | Ends queued or running jobs and revokes leases. A job whose completion already committed keeps its state |
+| `POST /v1/jobs/:id/result-url` | Time-limited download URL, size, md5 and retention expiry |
+| `POST /v1/groups/:id/rerun` `{job_ids?}` | New jobs linked to the originals (`rerun_of`), in a new group |
+
+## How a job is owned
+
+- **Claim.** One short transaction: lock the worker row, pick the oldest eligible compatible
+  jobs with `FOR UPDATE SKIP LOCKED`, create one attempt per job with a unique token and a
+  server-time expiry. Capped by free slots, the enrolled ceiling and `CLAIM_LIMIT` (default 1).
+- **Renew.** Every 20 s against a 90 s lease. Only the current, unexpired token renews.
+  Progress is reported on its own call and never extends a lease.
+- **Worker disappears.** Recovery runs at startup and every 5 s whether or not anyone is
+  polling. The job is eligible again at once; lease loss counts against the attempt budget. A
+  worker that reconnects is told its lease is gone and drops the work.
+- **Complete.** The worker uploads to its own attempt key (`attempts/<job>/<attempt>/output.ext`).
+  The coordinator checks the stored object's size and md5, then in one transaction checks the
+  lease and job state, publishes that object reference and records success. Replaying the
+  winning completion returns the recorded success. Stale or superseded attempts get `409` and
+  are counted, never published.
+- **Fail.** `corrupt_input` and `unsupported_input` fail the job at once. Anything else retries
+  with jittered exponential backoff up to three attempts in total, then surfaces the last cause.
+- **Cancel.** Revokes the lease; the worker stops at its next renewal. A cancellation that
+  commits first prevents publication.
+
+Execution can happen more than once. Clients see one committed outcome per job. Losing attempt
+objects are deleted after `GC_GRACE_SECONDS` (one hour); published results are kept for
+`RETENTION_DAYS` and the expiry is shown with the result.
+
+## Storage
+
+One interface, two drivers. With `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY` set, media lives in a private R2 bucket and everyone gets presigned URLs
+for exactly one object and one method. Without them the coordinator hosts objects itself under
+`STORAGE_DIR` behind HMAC-signed URLs with the same shape. Either way a worker can read only
+its claimed input and write only its own attempt destination. Uploads are single-part, so the
+object's MD5 can be checked without downloading it.
+
+## Workers
+
+```sh
+c0q admin worker add <name> --slots 4      # the operator approves a machine; prints its token
+c0q worker run --url https://<coordinator> --token <token> --slots 4 --threads 2
+```
+
+A slot is one transcode: `--threads` CPUs, an optional `--memory-mb` cap, temporary disk of
+three times the input, and the published wall-clock limit. Presets are a versioned allowlist
+compiled into the worker (`src/presets.ts`); arguments never arrive over the wire. Playlists
+and stream descriptions are refused and FFmpeg is held to the `file` protocol. The protocol is
+versioned and an unsupported version is refused at enrollment. `SIGTERM` drains: the worker
+takes no new claims and exits when its active jobs finish. `c0q admin worker drain <name>`
+does the same from the operator's side.
+
+## Operating
+
+`c0q admin overview` (or `GET /v1/admin/overview`) shows ready jobs by preset, oldest ready
+age, compatible workers online, active slots, lease expirations, stale completions, retry
+reasons, bytes transferred, and queue delay apart from download, CPU and upload time.
+
+Before production the product owner sets `MAX_INPUT_BYTES`, `MAX_RUNTIME_SECONDS`,
+`RETENTION_DAYS` and per-tenant concurrency (`max_running`) from pilot costs. They are published
+at `/v1/limits`, in `c0q limits` and on the PWA sign-in page.
+
+## Develop
+
+```sh
+bun install
+TEST_DATABASE_URL=postgres://.../c0q_test bun test    # database name must contain "test"; needs ffmpeg for the end-to-end test
+DATABASE_URL=postgres://.../c0mpute_queue QUEUE_ADMIN_KEY=dev bun src/server.ts
+```
+
+`deploy/install.sh` sets up a coordinator (systemd user units, nginx, certificate) and
+`deploy/pull.sh` redeploys it from `origin/master` when `queue/` changes.
+`scripts/bench.ts` measures throughput for the scaling and claim-limit gates.
