@@ -10,14 +10,16 @@ and one versioned output preset. A group is a submission convenience with per-jo
 
 | Piece | Where |
 | --- | --- |
-| Coordinator (Hono API on PostgreSQL) | `src/server.ts`, `src/api.ts`, `src/core.ts` |
+| Coordinator (Hono API, stateless) | `src/server.ts`, `src/api.ts`, `src/core.ts` |
+| Queue logic (one database function per operation) | `sql/functions.sql` |
+| Database drivers: c0mpute db or a PostgreSQL server | `src/db.ts` |
 | Worker (pulls, so it runs behind NAT) | `src/worker.ts`, started with `c0q worker run` |
 | CLI with a live terminal view | `src/cli.ts` (`c0q`) |
 | MCP (stateless streamable HTTP) | `POST /mcp`, `src/mcp.ts` |
 | Mobile-first PWA | `public/` |
 | Schema | `migrations/001_init.sql` |
 
-Only the coordinator writes queue state. Not in the pilot: public node enrollment, provider
+Only coordinators write queue state, and they keep none of it themselves. Not in the pilot: public node enrollment, provider
 payouts, splitting one video across nodes, job dependency graphs. `workload_type` and
 `workload_version` on every job are reserved for a later Infernet inference adapter.
 
@@ -58,7 +60,7 @@ Bearer key on everything except `/v1/limits`. Errors are `{"error": {"code", "me
 
 ## How a job is owned
 
-- **Claim.** One short transaction: lock the worker row, pick the oldest eligible compatible
+- **Claim.** One short transaction (`c0q_claim`): lock the worker row, pick the oldest eligible compatible
   jobs with `FOR UPDATE SKIP LOCKED`, create one attempt per job with a unique token and a
   server-time expiry. Capped by free slots, the enrolled ceiling and `CLAIM_LIMIT` (default 1).
 - **Renew.** Every 20 s against a 90 s lease. Only the current, unexpired token renews.
@@ -79,6 +81,29 @@ Bearer key on everything except `/v1/limits`. Errors are `{"error": {"code", "me
 Execution can happen more than once. Clients see one committed outcome per job. Losing attempt
 objects are deleted after `GC_GRACE_SECONDS` (one hour); published results are kept for
 `RETENTION_DAYS` and the expiry is shown with the result.
+
+## Database
+
+Queue state lives in PostgreSQL. Every operation that changes it (submit, claim, renew, complete,
+fail, cancel, rerun, expiry recovery) is one `c0q_*` function in `sql/functions.sql`, called as a
+single statement. One call is one transaction, with the row locks and `SKIP LOCKED` inside it.
+
+That is what lets the queue run on **c0mpute db**, PostgreSQL on the c0mpute network (one primary,
+standbys on other nodes, failover), which is reached over HTTP one statement at a time:
+
+```sh
+c0mpute db create c0q --replicas 3 --snapshot-secs 10
+C0MPUTE_DB_URL=https://<gateway>/a/<app id>   C0MPUTE_DB_TOKEN=<owner token>
+```
+
+Without `C0MPUTE_DB_URL` the coordinator talks to `DATABASE_URL` directly; the logic is the same
+functions either way, and CI runs the whole suite through both drivers. `scripts/copy-db.ts` moves
+an existing queue from a PostgreSQL server onto c0mpute db.
+
+Know the trade: c0mpute db standbys are restored from state snapshots, so a failover can lose
+the last `--snapshot-secs` (10 s at the minimum) of committed writes. For the queue that means a
+submission acknowledged in that window can disappear and a job completed in it can run again.
+Clients that keep their idempotency key and resubmit get the same group back or a fresh one.
 
 ## Storage
 
@@ -120,6 +145,7 @@ at `/v1/limits`, in `c0q limits` and on the PWA sign-in page.
 bun install
 TEST_DATABASE_URL=postgres://.../c0q_test bun test    # database name must contain "test"; needs ffmpeg for the end-to-end test
 DATABASE_URL=postgres://.../c0mpute_queue QUEUE_ADMIN_KEY=dev bun src/server.ts
+TEST_DB_DRIVER=http TEST_DATABASE_URL=... bun test    # the same suite through the c0mpute db driver
 ```
 
 `deploy/install.sh` sets up a coordinator (systemd user units, nginx, certificate) and

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { connect } from '../src/db.ts';
+import postgres from 'postgres';
 import { startServer } from '../src/server.ts';
 import { runWorker } from '../src/worker.ts';
 import { sleep } from '../src/util.ts';
@@ -14,9 +14,14 @@ if (!DB) console.warn('TEST_DATABASE_URL not set: integration tests skipped');
 
 const ADMIN = 'test-admin-key';
 const md5 = (b: Uint8Array | string) => new Bun.CryptoHasher('md5').update(b).digest('hex');
+// TEST_DB_DRIVER=http runs the same suite through the c0mpute db driver against a stand-in
+// for its /v1/sql endpoint (one statement per request, jsonb answered as text).
+const VIA_HTTP = process.env.TEST_DB_DRIVER === 'http';
 const hasFfmpeg = !!Bun.which('ffmpeg') && !!Bun.which('ffprobe');
 
-run('c0mpute queue', () => {
+run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () => {
+  let raw: postgres.Sql<{}>;
+  let fake: ReturnType<typeof Bun.serve> | null = null;
   let s: Awaited<ReturnType<typeof startServer>>;
   let dir: string;
   let n = 0;
@@ -63,33 +68,60 @@ run('c0mpute queue', () => {
   const reap = () => ok('POST', '/v1/admin/reap', ADMIN);
   /** Finish every queued or running job so one test's backlog never reaches the next. */
   async function settle() {
-    await s.sql`update attempts set state = 'canceled', finished_at = now() where state = 'leased'`;
-    await s.sql`update jobs set state = 'canceled', finished_at = now() where state in ('queued', 'running')`;
-    await s.sql`update workers set status = 'revoked'`;
+    await raw`update attempts set state = 'canceled', finished_at = now() where state = 'leased'`;
+    await raw`update jobs set state = 'canceled', finished_at = now() where state in ('queued', 'running')`;
+    await raw`update workers set status = 'revoked'`;
   }
 
   beforeAll(async () => {
     const name = new URL(DB).pathname.slice(1);
     if (!name.includes('test')) throw new Error(`refusing to reset database "${name}": its name must contain "test"`);
-    const admin = connect(DB, 1);
-    await admin.unsafe('drop schema public cascade; create schema public;');
-    await admin.end();
+    raw = postgres(DB, {
+      max: 4, onnotice: () => {},
+      types: { int8: { to: 20, from: [20], serialize: (x: number) => String(x), parse: (x: string) => Number(x) } },
+    }) as unknown as postgres.Sql<{}>;
+    await raw.unsafe('drop schema public cascade; create schema public;');
+    let dbOver = {};
+    if (VIA_HTTP) {
+      const pg = postgres(DB, { max: 10, onnotice: () => {} });
+      fake = Bun.serve({
+        port: 0,
+        hostname: '127.0.0.1',
+        async fetch(req) {
+          const u = new URL(req.url);
+          if (req.method !== 'POST' || u.pathname !== '/a/test/v1/sql') return Response.json({ error: 'not found' }, { status: 404 });
+          if (req.headers.get('authorization') !== 'Bearer db-token') return Response.json({ error: 'unauthorized' }, { status: 401 });
+          const b: any = await req.json();
+          try {
+            const r: any = b.params?.length ? await pg.unsafe(b.query, b.params) : await pg.unsafe(b.query);
+            const rows = Array.isArray(r[0]) ? [...r[r.length - 1]] : [...r];
+            return Response.json({ rows: rows.map((x: any) => ('r' in x && x.r !== null && typeof x.r === 'object' ? { ...x, r: JSON.stringify(x.r) } : x)), count: rows.length });
+          } catch (e: any) {
+            return Response.json({ error: String(e?.message ?? e) }, { status: 400 });
+          }
+        },
+      });
+      dbOver = { c0mputeDbUrl: `http://127.0.0.1:${fake.port}/a/test`, c0mputeDbToken: 'db-token' };
+    }
     dir = mkdtempSync(join(tmpdir(), 'c0q-test-'));
     const port = 20000 + Math.floor(Math.random() * 20000);
     s = await startServer({
-      port, publicUrl: `http://127.0.0.1:${port}`, databaseUrl: DB, adminKey: ADMIN, storage: 'local', localDir: join(dir, 'blobs'),
+      ...dbOver, port, publicUrl: `http://127.0.0.1:${port}`, databaseUrl: DB, adminKey: ADMIN, storage: 'local', localDir: join(dir, 'blobs'),
       blobSecret: 'test-secret', leaseSeconds: 1.5, renewSeconds: 0.4, backoffBaseSeconds: 0.2, claimLimit: 8,
       reapIntervalMs: 3_600_000, gcIntervalMs: 3_600_000, maxInputBytes: 64 * 1024 * 1024,
     });
   });
   afterAll(async () => {
     await s?.stop();
+    fake?.stop(true);
+    await raw?.end({ timeout: 2 });
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
   test('publishes limits and presets without a key', async () => {
     const l = await ok('GET', '/v1/limits', '');
     expect(l.limits.max_group_jobs).toBe(100);
+    expect(l.database).toBe(VIA_HTTP ? 'c0mpute' : 'postgres');
     expect(l.presets.map((p: any) => p.id)).toContain('h264-720p@1');
     expect((await http('GET', '/v1/groups', '')).status).toBe(401);
   });
@@ -125,7 +157,7 @@ run('c0mpute queue', () => {
     const c = await http('POST', '/v1/groups', key, body, h);
     expect(c.status).toBe(200);
     expect(c.body.replayed).toBe(true);
-    const [{ count }] = await s.sql`select count(*) as count from jobs where group_id = ${a.body.id}`;
+    const [{ count }] = await raw`select count(*) as count from jobs where group_id = ${a.body.id}`;
     expect(count).toBe(100);
     // Same key, different body: conflict.
     const d = await http('POST', '/v1/groups', key, { ...body, jobs: body.jobs.slice(0, 5) }, h);
@@ -161,7 +193,7 @@ run('c0mpute queue', () => {
     expect(leases.length).toBe(24); // 6 workers x ceiling 4, although each asked twice
     expect(new Set(leases.map((l) => l.job_id)).size).toBe(24);
     for (const w of ws) {
-      const [{ c }] = await s.sql`select count(*) as c from attempts where worker_id = ${w.id} and state = 'leased'`;
+      const [{ c }] = await raw`select count(*) as c from attempts where worker_id = ${w.id} and state = 'leased'`;
       expect(c).toBe(4);
     }
     const order = g.jobs.map((j: any) => j.id);
@@ -231,7 +263,7 @@ run('c0mpute queue', () => {
     expect(rb.status).toBe(200);
     expect(ra.status).toBe(409);
     expect(ra.body.error.code).toBe('lease_lost');
-    const [{ value }] = await s.sql`select value from counters where name = 'stale_completions'`;
+    const [{ value }] = await raw`select value from counters where name = 'stale_completions'`;
     expect(value).toBeGreaterThanOrEqual(1);
     const dl = await ok('POST', `/v1/jobs/${jobId}/result-url`, key);
     expect(await (await fetch(dl.url)).text()).toBe('winning output');
@@ -241,10 +273,10 @@ run('c0mpute queue', () => {
 
     // Nothing is collected inside the grace period; afterwards only the loser goes.
     expect((await ok('POST', '/v1/admin/gc', ADMIN)).attempts).toBe(0);
-    await s.sql`update attempts set finished_at = now() - interval '2 hours' where job_id = ${jobId}`;
+    await raw`update attempts set finished_at = now() - interval '2 hours' where job_id = ${jobId}`;
     expect((await ok('POST', '/v1/admin/gc', ADMIN)).attempts).toBe(1);
     expect(await (await fetch(dl.url)).text()).toBe('winning output');
-    const [{ output_key }] = await s.sql`select output_key from attempts where id = ${la.attempt_id}`;
+    const [{ output_key }] = await raw`select output_key from attempts where id = ${la.attempt_id}`;
     expect(await Bun.file(join(dir, 'blobs', output_key)).exists()).toBe(false);
     await settle();
   });
@@ -369,7 +401,7 @@ run('c0mpute queue', () => {
     const g2 = await submit(free, 2);
     const ws = await Promise.all(Array.from({ length: 4 }, () => worker(4)));
     const leases = (await Promise.all(ws.map((w) => claim(w, 4, 4)))).flat();
-    const [{ c }] = await s.sql`select count(*) as c from jobs j join tenants t on t.id = j.tenant_id where j.state = 'running' and t.max_running = 2`;
+    const [{ c }] = await raw`select count(*) as c from jobs j join tenants t on t.id = j.tenant_id where j.state = 'running' and t.max_running = 2`;
     expect(c).toBe(2);
     // The uncapped tenant is not starved by the capped tenant's older backlog.
     expect(leases.filter((l) => g2.jobs.some((j: any) => j.id === l.job_id)).length).toBe(2);
@@ -491,7 +523,7 @@ run('c0mpute queue', () => {
     const dec = Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', outFile, '-f', 'null', '-']);
     expect(dec.exitCode).toBe(0);
     expect(dec.stderr.toString()).toBe('');
-    const attempts = (await s.sql`select a.state from attempts a join jobs j on j.id = a.job_id where j.group_id = ${g.id}`).map((a) => a.state);
+    const attempts = (await raw`select a.state from attempts a join jobs j on j.id = a.job_id where j.group_id = ${g.id}`).map((a) => a.state);
     expect(attempts.filter((x) => x === 'expired').length).toBe(1); // the killed worker's job, finished by another
     await Promise.all([w1.drain(), w2.drain()]);
     const o = await ok('GET', '/v1/admin/overview', ADMIN);
