@@ -126,6 +126,12 @@ enum KeyCmd {
 
 #[derive(Subcommand, Debug)]
 enum Sub {
+    /// Send or process a signed invoice request for this P2P Git repository.
+    Coinpay {
+        /// Arguments for the optional @profullstack/c0mpute-git-coinpay companion.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Print the c0mpute:// URL of a repo under this machine's key and, inside
     /// a git work tree, add it as a remote. Nothing is published until you push.
     #[command(after_help = "Example:\n  cd my-project && c0mpute git init my-project && git push origin main")]
@@ -356,6 +362,12 @@ pub async fn run(args: &[String]) -> Result<()> {
     )
     .unwrap_or_else(|e| e.exit());
     match cli.cmd {
+        Sub::Coinpay { args } => {
+            let status = Command::new("c0mpute-git-coinpay").args(args).status()
+                .context("install the c0mpute-git-coinpay companion from packages/git-coinpay; see docs/git-coinpay.md")?;
+            anyhow::ensure!(status.success(), "git coinpay command failed");
+            Ok(())
+        }
         Sub::Init {
             repo,
             remote,

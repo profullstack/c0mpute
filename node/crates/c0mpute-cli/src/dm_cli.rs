@@ -252,12 +252,14 @@ pub async fn run_chat(cmd: ChatCmd) -> Result<()> {
             }
             Ok(())
         }
-        ChatCmd::Read { limit, json } => {
-            let mut s = Session::node()?;
+        ChatCmd::Read { limit, json, personal, after } => {
+            let mut s = if personal { Session::open()? } else { Session::node()? };
             let (new, dropped, bad) = pull_all(&mut s).await?;
-            let start = s.state.inbox.len().saturating_sub(limit);
+            let total = s.state.inbox.len();
+            let start = after.unwrap_or_else(|| total.saturating_sub(limit)).min(total);
+            let end = start.saturating_add(limit).min(total);
             if json {
-                let messages: Vec<serde_json::Value> = s.state.inbox[start..]
+                let messages: Vec<serde_json::Value> = s.state.inbox[start..end]
                     .iter()
                     .map(|m| {
                         serde_json::json!({
@@ -270,7 +272,7 @@ pub async fn run_chat(cmd: ChatCmd) -> Result<()> {
                     "{}",
                     serde_json::json!({
                         "address": s.key.address(), "new": new, "dropped": dropped, "rejected": bad,
-                        "total": s.state.inbox.len(), "messages": messages,
+                        "total": total, "next": end, "messages": messages,
                     })
                 );
             } else {
@@ -312,9 +314,16 @@ pub async fn run_chat(cmd: ChatCmd) -> Result<()> {
             println!("identity    : {}", id.to_share_string());
             Ok(())
         }
-        ChatCmd::Contacts { cmd } => match cmd.unwrap_or(ContactsCmd::Ls) {
-            ContactsCmd::Ls => {
+        ChatCmd::Contacts { cmd } => match cmd.unwrap_or(ContactsCmd::Ls { json: false }) {
+            ContactsCmd::Ls { json } => {
                 let s = Session::open()?;
+                if json {
+                    let rows: Vec<_> = s.state.contacts.iter().map(|(addr, c)| serde_json::json!({
+                        "address": addr, "name": c.name, "blocked": s.state.blocked.contains(addr),
+                    })).collect();
+                    println!("{}", serde_json::to_string(&rows)?);
+                    return Ok(());
+                }
                 if s.state.contacts.is_empty() {
                     println!("no contacts (add one: c0mpute dm contacts add <address|fingerprint> --name alice)");
                 }

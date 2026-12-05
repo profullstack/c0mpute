@@ -20,7 +20,7 @@
     },
     "apps/desktop": {
       "name": "@c0mpute/desktop",
-      "version": "0.3.147",
+      "version": "0.3.168",
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@types/bun": "latest",
@@ -36,7 +36,7 @@
     },
     "apps/tui": {
       "name": "@c0mpute/tui",
-      "version": "0.3.147",
+      "version": "0.3.168",
       "bin": {
         "c0mpute-tui": "./src/index.ts",
       },
@@ -50,7 +50,7 @@
     },
     "apps/web": {
       "name": "c0mpute",
-      "version": "0.3.147",
+      "version": "0.3.168",
       "dependencies": {
         "@c0mpute/dbml-engine": "workspace:*",
         "@c0mpute/shared": "workspace:*",
@@ -88,21 +88,28 @@
     },
     "packages/captcha": {
       "name": "@profullstack/c0mpute-captcha",
-      "version": "0.3.147",
+      "version": "0.3.168",
       "bin": {
         "c0mpute-captcha": "./bin/c0mpute-captcha.js",
       },
     },
     "packages/dbml-engine": {
       "name": "@c0mpute/dbml-engine",
-      "version": "0.3.147",
+      "version": "0.3.168",
       "dependencies": {
         "@dbml/core": "13.1.0",
       },
     },
+    "packages/git-coinpay": {
+      "name": "@profullstack/c0mpute-git-coinpay",
+      "version": "0.1.0",
+      "bin": {
+        "c0mpute-git-coinpay": "cli.mjs",
+      },
+    },
     "packages/sealed": {
       "name": "@profullstack/c0mpute-sealed",
-      "version": "0.3.147",
+      "version": "0.3.168",
       "dependencies": {
         "@noble/curves": "^1.9.7",
         "@noble/hashes": "^1.8.0",
@@ -110,7 +117,7 @@
     },
     "packages/shared": {
       "name": "@c0mpute/shared",
-      "version": "0.3.147",
+      "version": "0.3.168",
       "devDependencies": {
         "typescript": "^7.0.2",
       },
@@ -374,6 +381,8 @@
     "@profullstack/ai-providers": ["@profullstack/ai-providers@0.3.3", "", { "bin": { "ai-providers": "src/cli.js" } }, "sha512-8nams0QzinxZ6vcycOvQXp2h10pVRTj5dk6Z7sX2xY0RdWwwb1KO+7MhqJsW9WRyNNKOApt0lGd+N2FxO+f6MQ=="],
 
     "@profullstack/c0mpute-captcha": ["@profullstack/c0mpute-captcha@workspace:packages/captcha"],
+
+    "@profullstack/c0mpute-git-coinpay": ["@profullstack/c0mpute-git-coinpay@workspace:packages/git-coinpay"],
 
     "@profullstack/c0mpute-sealed": ["@profullstack/c0mpute-sealed@workspace:packages/sealed"],
 
