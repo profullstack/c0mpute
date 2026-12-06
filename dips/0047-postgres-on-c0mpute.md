@@ -231,6 +231,24 @@ are also the failover targets) and keeps the read-replica surface.
    are added under read load (phase 2). Every step is a record re-sign plus a
    restart on the primary (a few seconds of unavailability until phase 2's
    switchover makes it a promote).
+
+   **Shipped 2026-12-06 for account databases** (`apps/web/src/lib/databases/autoscale.ts`),
+   as a controller on c0mpute.com rather than in `c0mpute autoscale`: the
+   cloud node holds the owner key of those databases, and a resize is the job
+   it already runs (`c0mpute db create` redeploys an existing database at the
+   size given and keeps its data and tokens), so no node release was needed.
+   Once per metered hour: CPU one step up when the hour averaged over 70%,
+   memory one step up when it averaged over 85% or the buffer cache hit ratio
+   (pg_stat_database, read through the database's own read-only SQL door) was
+   under 95%; after an idle hour (under 10% CPU) CPU one step down, and
+   memory too when under 40% of it was used. Steps are 256/512/1024/2048 MiB
+   and 0.25/0.5/1/2 CPU, between the smallest size and the database's own
+   max. Nothing goes down within 6 hours of the last resize, an hour must run
+   entirely at the new size before it is judged, and an account with unpaid
+   usage is not made bigger. `PATCH /api/v1/databases/<name>` turns it off,
+   sets the max, or resizes by hand. Not done: read replicas under read load,
+   databases deployed with a person's own key (they use `c0mpute db scale`),
+   and reacting faster than the hourly meter allows.
 3. **Scale to near zero**: an idle database keeps disk and RAM only; the
    CPU term of its bill goes to zero.
 
