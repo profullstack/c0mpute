@@ -34,6 +34,7 @@ case "$1" in -m) [ "$FAKE_OS" = Darwin ] && echo arm64 || echo x86_64 ;; *) echo
 echo "sudo $*" >> "$STUB_LOG"
 [ "$1" = "-v" ] && exit 0
 [ "$1" = "-n" ] && exit 0
+[ "$1 $2 $3" = "launchctl print system/com.openssh.sshd" ] && exit 1
 while [ $# -gt 0 ]; do case "$1" in *=*) shift ;; *) break ;; esac; done
 if [ "$1" = tee ]; then mkdir -p "$(dirname "$FAKE_ROOT$2")"; cat > "$FAKE_ROOT$2"; fi
 exit 0
@@ -50,6 +51,9 @@ echo "rent: hosting shells, desktops and browser sessions for c0mpute.com kinds=
 echo "launchctl $*" >> "$STUB_LOG"
 [ "$1" = print ] && echo "	state = running"
 exit 0
+`,
+  ipconfig: `#!/bin/sh
+echo 192.168.1.50
 `,
   loginctl: `#!/bin/sh
 exit 0
@@ -274,6 +278,31 @@ describe("operator.sh on a Mac", () => {
     expect(r.log).toMatch(/launchctl bootstrap gui\/\d+ .*com\.c0mpute\.worker\.plist/);
     expect(r.out).toContain("worker    running under launchd");
     expect(r.out).toContain("storage   on, hosting on (90 GiB)");
+  });
+
+  test("--authorize-key on a Mac adds the key and turns Remote Login on, with one sudo prompt; --no-ssh leaves it alone", () => {
+    const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIEGfzpbNqzdqKussu3QRaoO3mLP0OC63pTjTgebwLNo me@box";
+    const r = run("Darwin", ["--enroll", "c0e_test", "--authorize-key", key]);
+    expect(r.code).toBe(0);
+    expect(readFileSync(join(r.home, ".ssh/authorized_keys"), "utf8")).toContain(key);
+    expect(r.log).toContain("sudo -v");
+    expect(r.log).toContain("sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist");
+    expect(r.out).toContain("Remote Login is on");
+    expect(r.out).toContain("reach it with: ssh ");
+    const off = run("Darwin", ["--enroll", "c0e_test", "--authorize-key", key, "--no-ssh"]);
+    expect(off.code).toBe(0);
+    expect(off.log).not.toContain("sudo ");
+    expect(readFileSync(join(off.home, ".ssh/authorized_keys"), "utf8")).toContain(key);
+    // --ssh alone: the server on, no key added.
+    const on = run("Darwin", ["--enroll", "c0e_test", "--ssh"]);
+    expect(on.log).toContain("sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist");
+    expect(existsSync(join(on.home, ".ssh/authorized_keys"))).toBe(false);
+  });
+
+  test("--authorize-key on Linux turns the SSH server on too", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--authorize-key", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIEGfzpbNqzdqKussu3QRaoO3mLP0OC63pTjTgebwLNo me@box"]);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatch(/the SSH server is on \((ssh|sshd)\)|could not turn the SSH server on/);
   });
 
   test("--kinds mac: a dedicated rent-a-mac host, set up by the CLI, with nothing else written to the config", () => {

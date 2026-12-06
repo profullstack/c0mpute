@@ -40,7 +40,11 @@ export default function OperatorPage() {
         <h2 className="font-bold text-base">On a Mac</h2>
         <p>The same command, run in Terminal on the Mac while you are logged in at its screen.</p>
         <ul className="list-disc pl-5 space-y-1">
-          <li>It asks for no password: nothing on a Mac needs root.</li>
+          <li>
+            It asks for no password: nothing on a Mac needs root. The one exception is <code>--authorize-key</code>{" "}
+            (or <code>--ssh</code>), which turns Remote Login on so you can SSH in, and asks for your sudo password
+            once.
+          </li>
           <li>
             The Mac stores data and hosts sites. The worker starts when you log in and keeps the Mac awake while it
             is on power; turn on automatic login if it should come back by itself after a restart.
