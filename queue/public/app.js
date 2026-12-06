@@ -1,4 +1,5 @@
-// c0mpute queue PWA: counts, queue age, recent progress, failure details and downloads.
+// c0mpute queue PWA: drop videos to convert them, follow every job, download each result.
+import { md5File } from '/md5.js';
 const view = document.getElementById('view');
 const signout = document.getElementById('signout');
 const dialog = document.getElementById('confirm');
@@ -8,16 +9,23 @@ const store = {
 };
 let timer = null;
 let me = null;
+let uploading = false;
+
+// A sign-in link carries the key after the # (never sent to the server): keep it, then hide it.
+{
+  const m = /[#&]key=([\w-]+)/.exec(location.hash);
+  if (m) { store.key = m[1]; history.replaceState(null, '', location.pathname); }
+}
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const dur = (s) => (s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
 const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
 const ago = (t) => `${dur((Date.now() - new Date(t).getTime()) / 1000)} ago`;
 
-async function api(method, path, body) {
+async function api(method, path, body, headers = {}) {
   const r = await fetch(path, {
     method,
-    headers: { authorization: `Bearer ${store.key}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    headers: { authorization: `Bearer ${store.key}`, ...(body ? { 'content-type': 'application/json' } : {}), ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const j = await r.json().catch(() => ({}));
@@ -38,23 +46,23 @@ function bar(c, total) {
 async function login() {
   const lim = await fetch('/v1/limits').then((r) => r.json()).catch(() => null);
   view.innerHTML = `
-    <h1>Distributed job queue</h1>
-    <p class="dim">Submit media, close the laptop, come back to one outcome per job. Workers pull jobs as slots open and finish each other's work if a machine drops out.</p>
+    <h1>Convert videos</h1>
+    <p class="dim">Drop in up to ${lim ? lim.limits.max_group_jobs : 100} videos. They are converted to H.264 720p MP4 on the c0mpute network and you download the results here. You can close the page while they run.</p>
     <form id="f" class="card">
-      <label for="k">API key</label>
+      <label for="k">Your key</label>
       <input id="k" type="password" autocomplete="current-password" placeholder="c0q_..." required>
-      <button>Open my jobs</button>
-      <p class="dim" id="msg"></p>
+      <button>Sign in</button>
+      <p class="dim" id="msg">Have a sign-in link? Open it and you are in: no key to paste.</p>
     </form>
     ${lim ? `<h2>Published limits</h2><div class="card dim">
       Input up to ${mb(lim.limits.max_input_bytes)} · runtime up to ${dur(lim.limits.max_runtime_seconds)} · results kept ${lim.limits.retention_days} days<br>
       Up to ${lim.limits.max_group_jobs} jobs per group · ${lim.limits.max_attempts} attempts per job<br>
       Presets: ${lim.presets.map((p) => esc(p.id)).join(', ')}</div>` : ''}
-    <h2>Submit from a terminal</h2>
+    <details><summary>For developers: terminal and agents</summary>
     <pre>curl -fsSL ${esc(location.origin)}/install.sh | sh
 c0q login --url ${esc(location.origin)} --key &lt;api key&gt;
 c0q submit *.mov --preset h264-720p --watch</pre>
-    <p class="dim">Agents: MCP endpoint at <span class="mono">${esc(location.origin)}/mcp</span> with the same key.</p>`;
+    <p class="dim">Agents: MCP endpoint at <span class="mono">${esc(location.origin)}/mcp</span> with the same key.</p></details>`;
   document.getElementById('f').onsubmit = async (e) => {
     e.preventDefault();
     store.key = document.getElementById('k').value.trim();
@@ -64,7 +72,12 @@ c0q submit *.mov --preset h264-720p --watch</pre>
 
 async function home() {
   const [{ groups }, ov] = await Promise.all([api('GET', '/v1/groups'), me.role === 'operator' ? api('GET', '/v1/admin/overview') : null]);
-  let html = '';
+  let html = me.role === 'tenant' ? `<h1>Convert videos</h1>
+    <label class="drop" id="drop" for="pick">
+      <input id="pick" type="file" accept="video/*,audio/*,.mkv,.mov,.mp4,.webm,.avi" multiple hidden>
+      <b>Drop videos here</b><span>or click to choose files · converted to H.264 720p MP4</span>
+    </label>
+    <div id="up"></div>` : '';
   if (ov) {
     html += `<h2>Operator</h2><div class="card">
       <div class="row"><span>Slots in use</span><b>${ov.slots.active} / ${ov.slots.capacity}</b></div>
@@ -75,8 +88,8 @@ async function home() {
       <details><summary>Retry reasons (24h)</summary><div class="dim">${Object.entries(ov.retry_reasons_24h).map(([k, v]) => `${esc(k)}: ${v}`).join(' · ') || 'none'}</div></details>
     </div>`;
   }
-  html += `<h2>Recent groups</h2>`;
-  if (!groups.length) html += `<div class="card dim">No submissions yet. Use <span class="mono">c0q submit</span> or the MCP tools to send your first group.</div>`;
+  html += `<h2>${me.role === 'tenant' ? 'Your conversions' : 'Recent groups'}</h2>`;
+  if (!groups.length) html += `<div class="card dim">Nothing yet. Drop a video above to start.</div>`;
   for (const g of groups) {
     const c = g.counts;
     html += `<a class="card" href="#/g/${esc(g.id)}">
@@ -85,6 +98,63 @@ async function home() {
       ${bar(c, g.job_count)}</a>`;
   }
   view.innerHTML = html;
+  const drop = document.getElementById('drop');
+  if (drop) {
+    document.getElementById('pick').onchange = (e) => upload([...e.target.files]);
+    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+    drop.ondragleave = () => drop.classList.remove('over');
+    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); upload([...e.dataTransfer.files]); };
+  }
+}
+
+/** Hash, upload and submit the chosen files as one group, then open that group. */
+async function upload(files) {
+  if (uploading || !files.length) return;
+  const lim = await fetch('/v1/limits').then((r) => r.json());
+  const max = lim.limits.max_group_jobs;
+  const up = document.getElementById('up');
+  const tooBig = files.filter((f) => f.size > lim.limits.max_input_bytes || !f.size);
+  files = files.filter((f) => !tooBig.includes(f)).slice(0, max);
+  if (!files.length) { up.innerHTML = `<div class="card err">Those files are empty or over the ${mb(lim.limits.max_input_bytes)} limit.</div>`; return; }
+  uploading = true;
+  clearTimeout(timer); // the page must not redraw under the progress list
+  document.getElementById('drop').hidden = true;
+  up.innerHTML = files.map((f, i) => `<div class="card"><div class="row"><b>${esc(f.name)}</b><span class="dim" id="u${i}">waiting</span></div><div class="bar"><i class="r" id="b${i}" style="width:0"></i></div></div>`).join('')
+    + (tooBig.length ? `<div class="card err">Skipped ${tooBig.length} file(s) that are empty or over ${mb(lim.limits.max_input_bytes)}.</div>` : '');
+  const say = (i, text, frac) => { document.getElementById(`u${i}`).textContent = text; if (frac != null) document.getElementById(`b${i}`).style.width = `${frac * 100}%`; };
+  const jobs = [];
+  let failed = 0;
+  for (const [i, f] of files.entries()) {
+    try {
+      const md5 = await md5File(f, (p) => say(i, `checking ${Math.round(p * 100)}%`, p * 0.2));
+      const inp = await api('POST', '/v1/inputs', { filename: f.name, size_bytes: f.size, md5, content_type: f.type || undefined });
+      await put(inp.upload.url, f, (p) => say(i, `uploading ${Math.round(p * 100)}%`, 0.2 + p * 0.8));
+      await api('POST', `/v1/inputs/${inp.input_id}/finalize`);
+      jobs.push({ input_id: inp.input_id, preset: 'h264-720p' });
+      say(i, 'uploaded', 1);
+    } catch (e) {
+      failed++;
+      say(i, `failed: ${e.message}`, 0);
+    }
+  }
+  uploading = false;
+  if (!jobs.length) { up.insertAdjacentHTML('beforeend', `<p><button id="again">Try again</button></p>`); document.getElementById('again').onclick = route; return; }
+  const name = files.length === 1 ? files[0].name : `${jobs.length} videos, ${new Date().toLocaleString()}`;
+  const g = await api('POST', '/v1/groups', { name, jobs }, { 'idempotency-key': `web-${crypto.randomUUID()}` });
+  location.hash = `#/g/${g.id}`;
+  if (failed) alert(`${failed} file(s) could not be uploaded; the other ${jobs.length} are converting.`);
+}
+
+/** PUT with upload progress (fetch cannot report it). */
+function put(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open('PUT', url);
+    x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+    x.onload = () => (x.status < 300 ? resolve() : reject(new Error(`upload failed (${x.status})`)));
+    x.onerror = () => reject(new Error('upload failed: connection lost'));
+    x.send(file);
+  });
 }
 
 function jobCard(j) {
@@ -115,7 +185,7 @@ async function group(id) {
     <div class="dim mono">${esc(g.id)} · submitted ${ago(g.created_at)}${g.rerun_of ? ` · rerun of <a href="#/g/${esc(g.rerun_of)}">${esc(g.rerun_of)}</a>` : ''}</div>
     ${chips(c)}${bar(c, g.job_count)}
     <p class="dim">${g.done ? 'Every job has finished.' : `${open} unfinished`}${c.queued ? ` · oldest queued ${dur(g.oldest_queued_age_seconds)}` : ''}${g.next_eligible_at ? ` · next retry ${new Date(g.next_eligible_at).toLocaleTimeString()}` : ''}</p>
-    <p>${open ? `<button class="danger small" id="cancel">Cancel ${open} unfinished</button> ` : ''}${c.failed + c.canceled ? `<button class="ghost small" id="rerun">Rerun ${c.failed + c.canceled} failed or canceled</button>` : ''}</p>
+    <p>${c.succeeded ? `<button id="dlall">Download ${c.succeeded === 1 ? 'the result' : `all ${c.succeeded} results`}</button> ` : ''}${open ? `<button class="danger small" id="cancel">Cancel ${open} unfinished</button> ` : ''}${c.failed + c.canceled ? `<button class="ghost small" id="rerun">Rerun ${c.failed + c.canceled} failed or canceled</button>` : ''}</p>
     ${[...g.jobs].sort((a, b) => order[a.state] - order[b.state] || a.index - b.index).map(jobCard).join('')}`;
 
   const loadAttempts = async (d) => {
@@ -130,6 +200,16 @@ async function group(id) {
     const r = await api('POST', `/v1/jobs/${b.dataset.dl}/result-url`);
     location.href = r.url;
   }));
+  const dlall = document.getElementById('dlall');
+  if (dlall) dlall.onclick = async () => {
+    // One download at a time: browsers block a burst of them.
+    for (const j of g.jobs.filter((x) => x.state === 'succeeded' && !x.result.expired)) {
+      const r = await api('POST', `/v1/jobs/${j.id}/result-url`);
+      const a = Object.assign(document.createElement('a'), { href: r.url, download: r.filename });
+      document.body.append(a); a.click(); a.remove();
+      await new Promise((ok) => setTimeout(ok, 700));
+    }
+  };
   const cancel = document.getElementById('cancel');
   if (cancel) cancel.onclick = () => {
     // Confirm with the number of jobs the cancellation affects.
@@ -149,11 +229,12 @@ async function route() {
   try {
     if (!me) me = await api('GET', '/v1/whoami');
     const m = /^#\/g\/([\w-]+)/.exec(location.hash);
-    if (dialog.open) { /* leave the page alone while confirming */ } else if (m) await group(m[1]); else await home();
+    if (dialog.open || uploading) { /* leave the page alone while confirming or uploading */ } else if (m) await group(m[1]); else await home();
   } catch (e) {
     if (store.key) view.innerHTML = `<div class="card err">${esc(e.message)}</div><p><a href="#/">Back</a></p>`;
   }
-  if (store.key && !document.hidden) timer = setTimeout(route, 3000);
+  // The home page holds the file picker, so it is redrawn less often than a running group.
+  if (store.key && !document.hidden) timer = setTimeout(route, /^#\/g\//.test(location.hash) ? 3000 : 15000);
 }
 
 signout.onclick = () => { store.key = ''; me = null; location.hash = '#/'; route(); };

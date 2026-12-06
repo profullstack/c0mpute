@@ -1,6 +1,6 @@
 // App shell only. API, MCP and media responses are never cached.
-const SHELL = 'c0q-shell-v1';
-const FILES = ['/', '/app.js', '/app.css', '/icon.svg', '/manifest.webmanifest'];
+const SHELL = 'c0q-shell-v2';
+const FILES = ['/', '/app.js', '/md5.js', '/app.css', '/icon.svg', '/manifest.webmanifest'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) =>
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== SHELL).map((k) => caches.delete(k)))).then(() => self.clients.claim())),

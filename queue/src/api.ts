@@ -180,7 +180,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
     return new Response(body, { headers: { 'content-type': types[name.split('.').pop()!] ?? 'text/plain', 'cache-control': 'no-cache' } });
   };
   app.get('/', () => asset('index.html')!);
-  for (const f of ['app.js', 'app.css', 'sw.js', 'manifest.webmanifest', 'icon.svg']) app.get(`/${f}`, (c) => asset(f) ?? c.notFound());
+  for (const f of ['app.js', 'md5.js', 'app.css', 'sw.js', 'manifest.webmanifest', 'icon.svg']) app.get(`/${f}`, (c) => asset(f) ?? c.notFound());
   app.get('/cli.js', (c) =>
     existsSync(DIST_CLI)
       ? new Response(Bun.file(DIST_CLI), { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' } })

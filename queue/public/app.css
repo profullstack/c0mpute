@@ -47,3 +47,11 @@ footer { border-top: 1px solid var(--line); padding: 16px; text-align: center; c
 footer a { color: var(--dim); }
 .ring { display: flex; gap: 12px; justify-content: center; margin-bottom: 8px; }
 @media (max-width: 420px) { .chip b { font-size: 1.05rem; } .chip span { font-size: 0.6rem; } }
+
+/* The drop zone: the one thing to do on the page. */
+.drop { display: grid; gap: .35rem; place-items: center; text-align: center; padding: 2.5rem 1rem; margin: 1rem 0;
+  border: 2px dashed currentColor; border-radius: 14px; cursor: pointer; opacity: .85; }
+.drop:hover, .drop.over, .drop:focus-within { opacity: 1; background: rgba(127, 127, 127, .12); }
+.drop b { font-size: 1.25rem; }
+.drop span { font-size: .9rem; opacity: .7; }
+.drop[hidden] { display: none; }
