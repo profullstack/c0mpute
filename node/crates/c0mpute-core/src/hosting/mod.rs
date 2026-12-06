@@ -768,14 +768,29 @@ impl Hosting {
             }
         }
         if opts.restore_in_background {
+            // The catalog as it was saved counts at once, and the loops
+            // start at once; the check then takes out what is no longer
+            // complete. Before, a node said nothing until every chunk of
+            // every held site had been looked at: 209 s on seed.vienna
+            // after each auto-update (2026-12-06, c0mpute#751), longer than
+            // the holder TTL, so the network counted all its copies gone
+            // and its own gateway reported 0 copies of everything.
+            {
+                let mut cat = h.0.catalog.write().await;
+                let mut map = h.0.map.write().await;
+                for rec in catalog.sites.values() {
+                    map.apply_record(rec.clone());
+                }
+                *cat = catalog.clone();
+            }
+            if let Err(e) = h.start_loops().await {
+                tracing::warn!(err = %e, "hosting: not started");
+            }
             let bg = h.clone();
             tokio::spawn(async move {
                 let started = Instant::now();
-                bg.restore_catalog(catalog).await;
-                info!(secs = started.elapsed().as_secs(), "hosting: sites held before the restart checked");
-                if let Err(e) = bg.start_loops().await {
-                    tracing::warn!(err = %e, "hosting: not started");
-                }
+                let dropped = bg.verify_catalog(catalog).await;
+                info!(secs = started.elapsed().as_secs(), dropped, "hosting: sites held before the restart checked");
             });
         } else {
             h.restore_catalog(catalog).await;
@@ -808,6 +823,61 @@ impl Hosting {
             }
             h.0.map.write().await.apply_record(rec);
         }
+    }
+
+    /// Check the sites of `saved` (the catalog this node came up with, see
+    /// [`Options::restore_in_background`]) against the chunk store, and take
+    /// out of the live catalog the sites and groups whose chunks are not all
+    /// here. Only what is still held in the version that was checked is
+    /// taken out: a site that moved to a new version meanwhile was fetched
+    /// whole just now. Returns how many sites lost their copy or groups.
+    async fn verify_catalog(&self, saved: Catalog) -> usize {
+        let mut dropped = 0;
+        for (id, rec) in &saved.sites {
+            if self.is_stopped() {
+                break;
+            }
+            let same = |cat: &Catalog| cat.sites.get(id).is_some_and(|r| r.manifest == rec.manifest);
+            match saved.stripes.get(id) {
+                Some(groups) => {
+                    let kept = self.complete_groups(rec, groups).await;
+                    if kept.len() == groups.len() {
+                        continue;
+                    }
+                    let mut cat = self.0.catalog.write().await;
+                    if !same(&cat) {
+                        continue;
+                    }
+                    let Some(now) = cat.stripes.get_mut(id) else {
+                        continue;
+                    };
+                    now.retain(|g| kept.contains(g) || !groups.contains(g));
+                    if now.is_empty() {
+                        cat.stripes.remove(id);
+                        cat.sites.remove(id);
+                        cat.shared.remove(id);
+                    }
+                    dropped += 1;
+                }
+                None => {
+                    if self.has_complete_copy(rec).await {
+                        continue;
+                    }
+                    let mut cat = self.0.catalog.write().await;
+                    if !same(&cat) || cat.stripes.contains_key(id) {
+                        continue;
+                    }
+                    cat.sites.remove(id);
+                    cat.shared.remove(id);
+                    dropped += 1;
+                }
+            }
+        }
+        if dropped > 0 {
+            self.save_catalog().await;
+            self.announce_holding().await;
+        }
+        dropped
     }
 
     /// Join the hosting topic and start the gossip, announce, repair,
@@ -4773,6 +4843,66 @@ mod tests {
         for c in &shared_chunks {
             assert!(!store.has(c).await, "unused chunks are collected");
         }
+    }
+
+    /// c0mpute#751: after an auto-update a worker said nothing until it had
+    /// looked at every chunk it holds (minutes on a big node), so the
+    /// network counted its copies gone and its gateway showed 0 copies.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_worker_holds_its_sites_at_once_and_then_drops_the_broken_ones() {
+        unsafe { std::env::set_var("C0MPUTE_DISABLE_MDNS", "1") };
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ChunkStore::open(tmp.path().join("store")).await.unwrap().with_min_free_bytes(0);
+        let net = |dir: &str| {
+            let dir = tmp.path().join(dir);
+            async move {
+                Arc::new(
+                    Libp2pNetwork::spawn(
+                        c0mpute_net::NetworkConfig::for_dir(dir).with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()]),
+                    )
+                    .await
+                    .unwrap(),
+                )
+            }
+        };
+        let opts = |background: bool| Options {
+            hosts: true,
+            disk_override: Some((1 << 40, 2 << 40)),
+            catalog_path: Some(tmp.path().join("catalog.json")),
+            restore_in_background: background,
+            ..Default::default()
+        };
+        let h = Hosting::start(net("id1").await, store.clone(), opts(false)).await.unwrap();
+        let build = |name: &str| {
+            let d = tmp.path().join(format!("src-{name}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("index.html"), format!("<p>{name}</p>")).unwrap();
+            let built = site::build_from_dir(&d, name).unwrap();
+            let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+            let rec = SiteRecord::sign(&kp, name, &built.manifest_hash(), 1, built.manifest.total_bytes(), vec![]).unwrap();
+            (built, rec)
+        };
+        let (good, rec_good) = build("good");
+        let (broken, rec_broken) = build("broken");
+        h.publish_site(&good, rec_good.clone()).await.unwrap();
+        h.publish_site(&broken, rec_broken.clone()).await.unwrap();
+        h.stop();
+        // A chunk of one site is lost while the node is down.
+        let lost = Hash::from_hex(&broken.manifest.files["index.html"].chunks[0]).unwrap();
+        store.delete(&lost).await.unwrap();
+
+        let h2 = Hosting::start(net("id2").await, store.clone(), opts(true)).await.unwrap();
+        // Both count the moment the node is up...
+        assert!(h2.0.catalog.read().await.sites.contains_key(&rec_good.site_id));
+        // ...and the check takes the broken one out.
+        let started = Instant::now();
+        while h2.0.catalog.read().await.sites.contains_key(&rec_broken.site_id) {
+            assert!(started.elapsed() < Duration::from_secs(20), "the incomplete copy is still held");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(h2.0.catalog.read().await.sites.contains_key(&rec_good.site_id));
+        assert_eq!(h2.holders(&rec_good.site_id).await.len(), 1);
+        assert!(h2.holders(&rec_broken.site_id).await.is_empty());
     }
 
     #[tokio::test]
