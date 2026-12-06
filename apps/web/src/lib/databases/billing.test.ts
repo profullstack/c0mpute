@@ -157,6 +157,23 @@ describe("database billing pass", () => {
     expect((await t.rows())[0]).toMatchObject({ status: "charged", tries: 2, amount_micros: 6000 });
   });
 
+  test("an empty balance costs one billing call a pass, however many hours are unpaid; a top-up then pays them all", async () => {
+    const t = await setup();
+    await t.usage.record([report(), report({ hour: H0 + 3600 }), report({ hour: H0 + 7200 })]);
+    t.answer.next = { charged: false, reason: "insufficient_balance" };
+    expect(await t.billing.pass()).toMatchObject({ charged: 0, unpaid: 3 });
+    expect(t.calls).toHaveLength(1);
+    expect(await t.billing.owedMicros("u1")).toBe(18000);
+    expect(await t.billing.pass()).toMatchObject({ unpaid: 3 });
+    expect(t.calls).toHaveLength(2);
+    // Only the hour that was sent counts a try.
+    expect((await t.rows()).map((r) => r.tries)).toEqual([2, 1, 1]);
+    t.answer.next = { charged: true, balance_usd: 1 };
+    expect(await t.billing.pass()).toMatchObject({ charged: 3, charged_micros: 18000, unpaid: 0 });
+    expect(t.calls).toHaveLength(5);
+    expect(await t.billing.owedMicros("u1")).toBe(0);
+  });
+
   test("an unpaid hour is written off after the retry window", async () => {
     const t = await setup();
     await t.usage.record([report()]);
