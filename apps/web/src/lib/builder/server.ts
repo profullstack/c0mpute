@@ -71,8 +71,10 @@ const rate = (name: string, fallback: number) => {
 async function runExec(ownerId: string, ref: string, job: { cmd: string; image: "node"; stdin: string; env: Record<string, string>; timeout_secs: number }): Promise<ExecOutcome> {
   const svc = execService();
   const owner = { id: ownerId, coinpay_sub: null };
-  const j = await svc.create(owner, { ...job, max_usd: 5, network: false, wait: false }, { house: ref });
-  const deadline = Date.now() + (job.timeout_secs + 150) * 1000;
+  // Checks wait for a free host instead of being skipped when the pool is busy.
+  const maxWait = 600;
+  const j = await svc.create(owner, { ...job, max_usd: 5, network: false, wait: false, max_wait_secs: maxWait }, { house: ref });
+  const deadline = Date.now() + (job.timeout_secs + 150 + maxWait) * 1000;
   for (;;) {
     const v = await svc.wait(owner, j.id, Math.min(50_000, Math.max(1000, deadline - Date.now())));
     if (v.status === "done") {

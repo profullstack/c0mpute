@@ -100,7 +100,7 @@ describe("exec pricing", () => {
 describe("parseExecRequest", () => {
   test("defaults: alpine, $0.01 cap, 60 s, no network, wait", () => {
     const r = parseExecRequest({ cmd: "uname -sm" });
-    expect(r).toEqual({ ok: true, value: { cmd: "uname -sm", image: "alpine", stdin: "", env: {}, timeout_secs: 60, max_usd: 0.01, network: false, wait: true } });
+    expect(r).toEqual({ ok: true, value: { cmd: "uname -sm", image: "alpine", stdin: "", env: {}, timeout_secs: 60, max_usd: 0.01, network: false, wait: true, max_wait_secs: 600 } });
   });
 
   test("accepts an image by name or by its pinned ref, nothing else", () => {
@@ -160,9 +160,11 @@ describe("exec jobs", () => {
   test("needs an account, a live host and the cap on the balance", async () => {
     const { svc } = setup();
     expect(await err(svc.create({ id: "u2", coinpay_sub: null }, { cmd: "true" }))).toEqual([402, "no_account"]);
-    expect(await err(svc.create(buyer, { cmd: "true" }))).toEqual([503, "no_host"]);
+    // Only a caller that asked not to wait is refused when no host is online.
+    expect(await err(svc.create(buyer, { cmd: "true", max_wait_secs: 0 }))).toEqual([503, "no_host"]);
     await svc.hostPoll(HOST, hostState());
-    expect(await err(svc.create(buyer, { cmd: "true", network: true }))).toEqual([503, "no_host"]);
+    expect(await err(svc.create(buyer, { cmd: "true", network: true, max_wait_secs: 0 }))).toEqual([503, "no_host"]);
+    expect(await err(svc.create(buyer, { cmd: "true", max_wait_secs: 3601 }))).toEqual([400, "bad_request"]);
     expect(await err(svc.create(buyer, { cmd: "" }))).toEqual([400, "bad_request"]);
 
     const poor = setup({ balance: 0.005 });
@@ -178,7 +180,36 @@ describe("exec jobs", () => {
     expect(svc.hostsOnline()).toBe(1);
     advance(61_000);
     expect(svc.hostsOnline()).toBe(0);
-    expect(await err(svc.create(buyer, { cmd: "true" }))).toEqual([503, "no_host"]);
+    expect(await err(svc.create(buyer, { cmd: "true", max_wait_secs: 0 }))).toEqual([503, "no_host"]);
+  });
+
+  test("with no host online a job waits in the queue and runs when one comes back", async () => {
+    const { svc, advance, charges } = setup();
+    const j = await svc.create(buyer, { cmd: "echo hi" });
+    expect(j.status).toBe("queued");
+    expect((await svc.get(buyer, j.id)).queue_until).not.toBeNull();
+    // Well past the old 30 s limit, still waiting.
+    advance(5 * 60_000);
+    expect((await svc.get(buyer, j.id)).status).toBe("queued");
+    const got = await svc.hostPoll(HOST, hostState());
+    expect(got.jobs.map((x) => x.id)).toEqual([j.id]);
+    await svc.hostPoll(HOST, hostState({ results: [result(j.id)] }));
+    expect((await svc.get(buyer, j.id)).status).toBe("done");
+    expect(charges.length).toBe(1);
+  });
+
+  test("max_wait_secs sets how long a job waits before no_host", async () => {
+    const { svc, advance } = setup();
+    await svc.hostPoll(HOST, hostState({ free: 0 }));
+    const short = await svc.create(buyer, { cmd: "true", max_wait_secs: 20 });
+    const long = await svc.create(buyer, { cmd: "true", max_wait_secs: 3600 });
+    advance(21_000);
+    await svc.hostPoll(HOST, hostState({ free: 0 }));
+    expect((await svc.get(buyer, short.id)).error).toContain("no exec host was free within 20s");
+    expect((await svc.get(buyer, long.id)).status).toBe("queued");
+    advance(3600_000);
+    await svc.hostPoll(HOST, hostState({ free: 0 }));
+    expect((await svc.get(buyer, long.id)).status).toBe("failed");
   });
 
   test("runs, charges once per execution, then releases the output", async () => {
@@ -222,7 +253,14 @@ describe("exec jobs", () => {
     await svc.hostPoll(HOST, hostState());
     const j = await svc.create(buyer, { cmd: "true" });
     await svc.hostPoll(HOST, hostState());
-    await svc.hostPoll(HOST, hostState({ results: [result(j.id, { started: false, exit_code: null, error: "image pull failed" })] }));
+    // A host that could not start it hands it back: it is offered again, three times in all.
+    const nope = { results: [result(j.id, { started: false, exit_code: null, error: "image pull failed" })] };
+    const again = await svc.hostPoll(HOST, hostState(nope));
+    expect(again.jobs.map((x) => x.id)).toEqual([j.id]);
+    expect((await svc.get(buyer, j.id)).attempts).toBe(2);
+    await svc.hostPoll(HOST, hostState(nope));
+    expect((await svc.get(buyer, j.id)).attempts).toBe(3);
+    await svc.hostPoll(HOST, hostState(nope));
     expect(await svc.get(buyer, j.id)).toMatchObject({ status: "failed", cost_usd: 0, stdout: null });
     expect((await svc.get(buyer, j.id)).error).toContain("nothing charged");
     expect(charges).toEqual([]);

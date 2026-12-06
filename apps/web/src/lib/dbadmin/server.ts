@@ -46,8 +46,11 @@ const runProbe: ExecRunner = async (ownerId, ref, job) => {
   const owner = { id: ownerId, coinpay_sub: null };
   const empty = { started: false, exit_code: null, stdout: "", stderr: "", duration_ms: 0 };
   try {
-    const j = await svc.create(owner, { ...job, stdin: "", max_usd: 1, network: true, wait: false }, { house: ref });
-    const deadline = Date.now() + (job.timeout_secs + 150) * 1000;
+    // A busy pool used to cost the renter a whole cadence (a day or a week):
+    // the probe now waits up to half an hour for a free host.
+    const maxWait = 1800;
+    const j = await svc.create(owner, { ...job, stdin: "", max_usd: 1, network: true, wait: false, max_wait_secs: maxWait }, { house: ref });
+    const deadline = Date.now() + (job.timeout_secs + 150 + maxWait) * 1000;
     for (;;) {
       const v = await svc.wait(owner, j.id, Math.min(50_000, Math.max(1000, deadline - Date.now())));
       if (v.status === "done") return { started: true, exit_code: v.exit_code, stdout: v.stdout ?? "", stderr: v.stderr ?? "", duration_ms: v.duration_ms ?? 0, error: v.error };

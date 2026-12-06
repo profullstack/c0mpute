@@ -26,8 +26,17 @@ export const MAX_ENV_VALUE = 4096;
 export const MAX_OPEN_PER_USER = 10;
 export const CPUS = 1;
 export const MEMORY_MB = 512;
-/** A job no host took within this fails (nothing charged). */
-export const QUEUE_TIMEOUT_MS = 30_000;
+/**
+ * How long a job waits for a free host before it fails `no_host` (nothing
+ * charged). It used to be 30 s on a pool of about four slots, so a burst (or
+ * one long builder test) turned every other command into "no exec host".
+ * Callers pick their own with `max_wait_secs`; 0 keeps the old fail-fast.
+ */
+export const DEFAULT_QUEUE_WAIT_SECS = 600;
+export const MAX_QUEUE_WAIT_SECS = 3600;
+export const QUEUE_TIMEOUT_MS = DEFAULT_QUEUE_WAIT_SECS * 1000;
+/** A host that could not start a job hands it back; it is offered this many times in all. */
+export const MAX_ATTEMPTS = 3;
 /** A taken job with no result by timeout + this fails `host_lost` (nothing charged). */
 export const LOST_GRACE_MS = 90_000;
 /** A host counts as online this long after its last poll. */
@@ -92,6 +101,8 @@ export function priceCard() {
     max_max_usd: MAX_MAX_USD,
     default_timeout_secs: DEFAULT_TIMEOUT_SECS,
     max_timeout_secs: MAX_TIMEOUT_SECS,
+    default_max_wait_secs: DEFAULT_QUEUE_WAIT_SECS,
+    max_max_wait_secs: MAX_QUEUE_WAIT_SECS,
     cpus: CPUS,
     memory_mb: MEMORY_MB,
     network_default: false,
@@ -110,6 +121,8 @@ export type ExecRequest = {
   max_usd: number;
   network: boolean;
   wait: boolean;
+  /** Seconds the job may wait in the queue for a free host. */
+  max_wait_secs: number;
 };
 
 const bytes = (s: string) => Buffer.byteLength(s, "utf8");
@@ -144,6 +157,10 @@ export function parseExecRequest(body: unknown): { ok: true; value: ExecRequest 
   }
   const want = b.timeout_secs === undefined || b.timeout_secs === null ? DEFAULT_TIMEOUT_SECS : Number(b.timeout_secs);
   if (!Number.isInteger(want) || want < 1 || want > MAX_TIMEOUT_SECS) return { ok: false, error: `timeout_secs: a whole number from 1 to ${MAX_TIMEOUT_SECS}` };
+  const maxWait = b.max_wait_secs === undefined || b.max_wait_secs === null ? DEFAULT_QUEUE_WAIT_SECS : Number(b.max_wait_secs);
+  if (!Number.isInteger(maxWait) || maxWait < 0 || maxWait > MAX_QUEUE_WAIT_SECS) {
+    return { ok: false, error: `max_wait_secs: a whole number from 0 to ${MAX_QUEUE_WAIT_SECS} (how long to wait for a free host; 0 fails at once when none is online)` };
+  }
   return {
     ok: true,
     value: {
@@ -155,6 +172,7 @@ export function parseExecRequest(body: unknown): { ok: true; value: ExecRequest 
       max_usd: round6(maxUsd),
       network: b.network === true,
       wait: b.wait !== false,
+      max_wait_secs: maxWait,
     },
   };
 }
@@ -183,6 +201,9 @@ export function view(j: ExecJob) {
     created_at: j.created_at,
     finished_at: j.finished_at,
     error: j.error,
+    // While queued: until when it waits for a host, and how often one was tried.
+    queue_until: j.status === "queued" ? j.queue_until : null,
+    attempts: j.attempts,
   };
 }
 export type ExecView = ReturnType<typeof view>;
@@ -319,8 +340,10 @@ export function createExecService(d: ExecDeps) {
   /** Time out queued jobs nobody took and taken jobs that never came back. */
   async function expire(t: number) {
     for (const j of await d.store.withStatus(OPEN)) {
-      if (j.status === "queued" && t - Date.parse(j.created_at) > QUEUE_TIMEOUT_MS) {
-        await d.store.update(j.id, { status: "failed", finished_at: iso(t), error: "no_host: no exec host took it in time (nothing charged); try again" }, ["queued"]);
+      const until = j.queue_until ? Date.parse(j.queue_until) : Date.parse(j.created_at) + QUEUE_TIMEOUT_MS;
+      if (j.status === "queued" && t > until) {
+        const waited = Math.round((until - Date.parse(j.created_at)) / 1000);
+        await d.store.update(j.id, { status: "failed", finished_at: iso(t), error: `no_host: no exec host was free within ${waited}s (nothing charged); try again` }, ["queued"]);
       } else if (j.status === "running" && t - Date.parse(j.assigned_at ?? j.created_at) > j.timeout_secs * 1000 + LOST_GRACE_MS) {
         await d.store.update(j.id, { status: "failed", finished_at: iso(t), error: "host_lost: the host never reported back (nothing charged)" }, ["running"]);
       }
@@ -336,6 +359,13 @@ export function createExecService(d: ExecDeps) {
     const j = await d.store.get(r.id);
     if (!j || j.host_peer !== peer || j.status !== "running") return;
     if (!r.started) {
+      // Nothing ran, so offering it to a host again cannot repeat any effect:
+      // back to the queue while it has tries and waiting time left.
+      const until = j.queue_until ? Date.parse(j.queue_until) : 0;
+      if (j.attempts < MAX_ATTEMPTS && t < until) {
+        await d.store.update(j.id, { status: "queued", host_peer: null, assigned_at: null, error: `retrying: ${r.error ?? "the host could not start it"}` }, ["running"]);
+        return;
+      }
       await d.store.update(j.id, { status: "failed", finished_at: iso(t), duration_ms: r.duration_ms, error: `nothing ran: ${r.error ?? "the host could not start it"} (nothing charged)` }, ["running"]);
       return;
     }
@@ -390,7 +420,7 @@ export function createExecService(d: ExecDeps) {
     for (const j of await d.store.withStatus(["queued"], 100)) {
       if (free <= 0) break;
       if (!s.images.includes(j.image) || (j.network && !s.network)) continue;
-      const got = await d.store.update(j.id, { status: "running", host_peer: peer, assigned_at: iso(t) }, ["queued"]);
+      const got = await d.store.update(j.id, { status: "running", host_peer: peer, assigned_at: iso(t), attempts: j.attempts + 1 }, ["queued"]);
       if (got?.status !== "running" || got.host_peer !== peer) continue;
       free--;
       out.push({ id: j.id, cmd: j.cmd, image: IMAGES[j.image]!, stdin: j.stdin, env: j.env, timeout_secs: j.timeout_secs, cpus: CPUS, memory_mb: MEMORY_MB, network: j.network });
@@ -412,7 +442,9 @@ export function createExecService(d: ExecDeps) {
       const req = p.value;
       const t = now().getTime();
       const online = onlineHosts(t).filter((s) => s.images.includes(req.image) && (!req.network || s.network));
-      if (!online.length) {
+      // With no host online the job still queues and waits for one (a host
+      // restarting is back in seconds); only `max_wait_secs: 0` fails at once.
+      if (!online.length && req.max_wait_secs === 0) {
         throw new ExecError(503, "no_host", req.network ? "no exec host with network access is online; try without network" : "no exec host is online right now; try again in a minute");
       }
       if ((await d.store.openForUser(user.id)) >= MAX_OPEN_PER_USER) throw new ExecError(429, "too_many", `at most ${MAX_OPEN_PER_USER} commands at once`);
@@ -450,6 +482,8 @@ export function createExecService(d: ExecDeps) {
         assigned_at: null,
         finished_at: null,
         updated_at: ts,
+        queue_until: iso(t + req.max_wait_secs * 1000),
+        attempts: 0,
       });
       wakeAll();
       return j;
