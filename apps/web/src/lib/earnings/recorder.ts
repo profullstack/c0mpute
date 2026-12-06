@@ -2,7 +2,7 @@
 // so node earnings outlive the aggregators' in-memory 24h window. Started
 // from instrumentation.ts; no "server-only" import so it loads there.
 import { aggregatorUrls } from "../aggregators";
-import { cloudSql } from "../chat/server";
+import { balanceFor, cloudSql } from "../chat/server";
 import { cleanJob, createEarningsStore, type AggregatorJob, type EarningsStore } from "./store";
 import { liveStore } from "../chat/server";
 import { liveCharge, settlementOn } from "../live/http";
@@ -20,6 +20,17 @@ export const marketStore = () => (_market ??= createMarketStore(cloudSql));
  * switching it on settles what is still open.
  */
 export const marketSettlementOn = () => (process.env.C0MPUTE_MARKET_SETTLE ?? "").trim() === "1";
+/**
+ * One of our own accounts (C0MPUTE_ADMIN_SUBS, or an Infernet admin): market settlement
+ * never charges these. Throws when Infernet cannot be asked, so the job is retried
+ * instead of being charged to an account that might be ours.
+ */
+async function isHouseSubject(sub: string): Promise<boolean> {
+  if ((process.env.C0MPUTE_ADMIN_SUBS ?? "").split(",").map((x) => x.trim()).includes(sub)) return true;
+  const b = (await balanceFor(sub)) as { admin?: unknown } | null;
+  if (!b) throw new Error("balance unavailable");
+  return b.admin === true;
+}
 
 // ── recorder ─────────────────────────────────────────────────────────────────
 
@@ -85,7 +96,7 @@ export function startRecorder(everyMs = 120_000) {
       await recordAll();
       if (settlementOn()) await settlePass(liveStore(), liveCharge);
       if (marketSettlementOn()) {
-        const r = await settleMarketPass(marketStore(), ownerLookup(cloudSql), liveCharge);
+        const r = await settleMarketPass(marketStore(), ownerLookup(cloudSql), liveCharge, Date.now(), isHouseSubject);
         if (r.charged || r.unpaid || r.retry) console.log("market settlement:", JSON.stringify(r));
       }
     } catch (e) {

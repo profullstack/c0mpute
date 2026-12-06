@@ -17,6 +17,9 @@
 //     external_ref). Chat and other bridged jobs are paid through Infernet.
 //   - live relays (settled per stream) and anything typed `infernet.*`.
 //   - a buyer buying from their own node: nothing to move.
+//   - a house account as the buyer. The house never pays for capacity unless a customer's
+//     cleared payment covers it (../billing/house-spend.ts), and an auction job our own
+//     gateway bought has no such payment behind it.
 //
 // No "server-only" import: the recorder loads this from instrumentation.ts.
 import type { Row, Sql } from "../chat/store";
@@ -170,7 +173,14 @@ export function ownerLookup(sql: Sql): OwnerOf {
  * Infernet could not be asked about stays open for the next pass, up to
  * MAX_OPEN_MS.
  */
-export async function settleMarketPass(store: MarketStore, ownerOf: OwnerOf, charge: Charge, now = Date.now()): Promise<{ charged: number; unpaid: number; own: number; retry: number }> {
+export async function settleMarketPass(
+  store: MarketStore,
+  ownerOf: OwnerOf,
+  charge: Charge,
+  now = Date.now(),
+  /** True for one of our own (house) CoinPay subjects: never charged here. */
+  isHouse: (coinpaySub: string) => Promise<boolean> = async () => false,
+): Promise<{ charged: number; unpaid: number; own: number; retry: number }> {
   const out = { charged: 0, unpaid: 0, own: 0, retry: 0 };
   for (const u of await store.open()) {
     const buyer = await ownerOf(u.buyer_peer);
@@ -187,6 +197,25 @@ export async function settleMarketPass(store: MarketStore, ownerOf: OwnerOf, cha
     }
     if (!buyer.coinpay_sub) {
       await store.close(u.job_id, UNPAID, "the buyer has no CoinPay account to pay from", buyer.user_id);
+      out.unpaid++;
+      continue;
+    }
+    let house = false;
+    try {
+      house = await isHouse(buyer.coinpay_sub);
+    } catch {
+      // Could not tell whether this is a house account: do not risk charging one. Try again
+      // next pass, and give up unpaid after a week like any other job billing cannot answer for.
+      if (now - u.at > MAX_OPEN_MS) {
+        await store.close(u.job_id, UNPAID, "billing could not be reached for 7 days", buyer.user_id);
+        out.unpaid++;
+      } else {
+        out.retry++;
+      }
+      continue;
+    }
+    if (house) {
+      await store.close(u.job_id, UNPAID, "a house account bought it: the house does not pay for capacity without a customer's payment", buyer.user_id);
       out.unpaid++;
       continue;
     }

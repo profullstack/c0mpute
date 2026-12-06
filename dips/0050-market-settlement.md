@@ -31,6 +31,9 @@ run a node for that, and the pricing pages had to say "not collected today".
      key, matched on the full peer id, not the 8-character board id);
    - no linked account, or no CoinPay account: closed unpaid, with the reason;
    - the buyer's own node ran it: closed, nothing moves;
+   - the buyer is a house account: closed unpaid. The house never pays for capacity without a customer's
+     cleared payment behind it (`docs/house-spend.md`); if it cannot be told whether the account is ours,
+     the job waits for the next pass;
    - over the buyer's hourly cap: closed unpaid;
    - otherwise one charge on Infernet: `idem_key = mkt:<job id>`, `kind = market.<type>`,
      `provider = c0mpute:<node peer>`. Charged closes it paid; refused (no balance) closes it unpaid;
