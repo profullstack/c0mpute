@@ -175,6 +175,27 @@ describe("market settlement", () => {
     expect((await w.store.get("j2"))!.reason).toBe("billing could not be reached for 7 days");
   });
 
+  test("a house account is never charged, and an unknown one waits instead of being charged", async () => {
+    const w = await buyerAndSeller();
+    await fileMarketJobs([job({ job_id: "j1" })], w.store);
+    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0, async (sub) => sub === "cp_buyer")).toEqual({ charged: 0, unpaid: 1, own: 0, retry: 0 });
+    expect(w.charges).toHaveLength(0);
+    expect((await w.store.get("j1"))!.reason).toContain("house account");
+
+    // Billing cannot say whether the buyer is one of ours: the job stays open, then expires unpaid.
+    await fileMarketJobs([job({ job_id: "j2" })], w.store);
+    const unknown = async () => {
+      throw new Error("balance unavailable");
+    };
+    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0, unknown)).toEqual({ charged: 0, unpaid: 0, own: 0, retry: 1 });
+    expect((await w.store.get("j2"))!.state).toBe(0);
+    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0 + MAX_OPEN_MS + 1, unknown)).toMatchObject({ unpaid: 1, retry: 0 });
+    expect(w.charges).toHaveLength(0);
+    // Once it can be told the buyer is a customer, a fresh job is charged as usual.
+    await fileMarketJobs([job({ job_id: "j3" })], w.store);
+    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0, async () => false)).toMatchObject({ charged: 1 });
+  });
+
   test("one job is capped, and so is what a buyer is charged in an hour", async () => {
     const w = await buyerAndSeller();
     await fileMarketJobs([job({ job_id: "huge", paid_usd: 900 })], w.store);
