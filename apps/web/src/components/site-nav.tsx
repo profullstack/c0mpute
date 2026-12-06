@@ -22,7 +22,6 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/gallery/submit", label: "get listed", desc: "add your build to the gallery" },
       { href: "/train", label: "train an AI agent", desc: "fine-tune on rented nodes" },
       { href: "/apps", label: "apps & hosting", desc: "sites and backends, 3 copies" },
-      { href: "https://queue.vienna.profullstack.com", label: "job queue", desc: "batch video transcodes across worker nodes (pilot)" },
       { href: "/market", label: "market", desc: "humans, agents, compute, hosting" },
       { href: "/rent/shell", label: "rent-a-shell", desc: "a Linux shell over SSH, $5/day" },
       { href: "/rent/desktop", label: "rent-a-desktop", desc: "a Linux desktop in your browser, 2 hours free a day" },
