@@ -177,6 +177,27 @@ describe("operator.sh on Linux", () => {
     }
   });
 
+  test("a node set up by hand with only storage, hosting and rent gets the standard jobs when everything is on", () => {
+    const first = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting,rent"]);
+    expect(first.code).toBe(0);
+    const cfgPath = join(first.home, ".config/c0mpute/config.toml");
+    // What a hand-made config looks like: a roles list with none of the standard jobs.
+    writeFileSync(cfgPath, readFileSync(cfgPath, "utf8").replace(/^roles = .*$/m, 'roles = [\n    "storage",\n    "hosting",\n    "rent",\n]'));
+    const p = Bun.spawnSync(["bash", SCRIPT, "--yes"], {
+      env: { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" },
+    });
+    expect(p.exitCode).toBe(0);
+    const after = readFileSync(cfgPath, "utf8");
+    expect(after.match(/^roles = /gm)!.length).toBe(1);
+    for (const r of ["storage", "hosting", "rent", "inference", "tts", "stt", "crawl", "embed", "mailbox", "gateway", "verifier", "apps", "exec"]) expect(after).toContain(`"${r}"`);
+    // And a second run changes nothing more.
+    const again = Bun.spawnSync(["bash", SCRIPT, "--yes"], {
+      env: { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" },
+    });
+    expect(again.exitCode).toBe(0);
+    expect(readFileSync(cfgPath, "utf8").match(/^roles = .*$/m)![0]).toBe(after.match(/^roles = .*$/m)![0]);
+  }, 30_000);
+
   test("--services picks exactly those: storage and hosting alone drops the standard jobs and needs no Docker or guard", () => {
     const r = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting"]);
     expect(r.code).toBe(0);
