@@ -295,7 +295,7 @@ import os, re
 p = os.environ["CFG"]; s = open(p).read()
 rent = os.environ["RENT"] == "1"
 services = os.environ["SERVICES"].split()
-# The standard jobs "ai" stands for. Deselecting it takes these out; selecting it leaves the node's own list alone.
+# The standard jobs "ai" stands for. Deselecting it takes these out; selecting it makes sure they are in.
 AI = ["inference", "tts", "stt", "diffusion", "music", "embed", "ocr", "captcha", "render", "video", "transcode"]
 DEFAULTS = ["storage", "gateway", "verifier", "tts", "stt", "workflow-step", "diffusion", "music", "video", "crawl", "hosting", "ocr", "embed", "captcha", "live-stream", "render", "inference", "mailbox", "dbml"]
 m = re.search(r"^roles\s*=\s*\[(.*?)\]", s, re.S | re.M)
@@ -303,7 +303,15 @@ if m:
     roles = re.findall(r'"([^"]+)"', m.group(1))
 else:
     roles = [r for r in os.environ["BASE_ROLES"].split(",") if r] or list(DEFAULTS)
-if "ai" not in services:
+if "ai" in services:
+    # "ai" means the standard jobs are on. A config that names its roles (a node set up by hand
+    # with storage, hosting and rent, say) has them off, so add the ones it lacks: the node's own
+    # defaults when it reported them, else the list above.
+    base = [r for r in os.environ["BASE_ROLES"].split(",") if r] if not m else []
+    for r in (base or DEFAULTS):
+        if r not in roles and r not in ("storage", "hosting"):
+            roles.append(r)
+else:
     roles = [r for r in roles if r not in AI]
 for name in ("storage", "hosting"):
     if name in services and name not in roles: roles.append(name)
