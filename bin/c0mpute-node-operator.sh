@@ -45,7 +45,7 @@
 #                             disk for each image
 #   --rate <usd>              your price for a desktop per hour (default: the site's rate)
 #   --max-rentals <n>         rentals at once (default: by RAM, 1 to 4)
-#   --hosting-gib <n>         disk offered for site hosting (default: a quarter of the
+#   --hosting-gib <n>         disk offered for site hosting, and again for storage (default: a quarter of the
 #                             free space, at most 100)
 #   --services <a,b>          exactly these, in place of everything supported:
 #                               ai       the network's standard jobs (inference, speech, images, ...)
@@ -179,8 +179,8 @@ fi
 about() {
   case "$1" in
     ai)      echo "the network's standard jobs: chat inference, speech, images, music, embeddings, crawl (each runs only where the hardware fits${GPU:+; GPU: $GPU})" ;;
-    storage) echo "keep other people's encrypted data" ;;
-    hosting) echo "keep and serve copies of sites (${HOSTING_GIB} GiB)" ;;
+    storage) echo "keep other people's encrypted data (up to ${HOSTING_GIB} GiB)" ;;
+    hosting) echo "keep and serve copies of sites (up to ${HOSTING_GIB} GiB)" ;;
     rent)    echo "rent out desktops, up to $MAXR at once (a container each; their traffic leaves from this connection)" ;;
     vm)      echo "rent out VM desktops too: GNOME, KDE or Xfce, the renter has root in their own VM" ;;
     apps)    echo "run app backends for the network in containers" ;;
@@ -351,8 +351,17 @@ def set_in(table, key, value):
 if not s.endswith("\n"): s += "\n"
 if "update_auto" not in s:
     s = re.sub(r"^(roles = \[.*\])$", r'\1\nupdate_channel = "stable"\nupdate_auto = true\nupdate_interval_secs = 60', s, count=1, flags=re.M)
+# Storage and hosting each get the same size (--hosting-gib, default a quarter of the free
+# disk, at most 100 GiB). Storage with no cap takes other people's data until the disk is full:
+# that is how a 460 GB Mac got to 11 GiB free in two days (2026-12-06).
+cap = int(float(os.environ["HOSTING_GIB"])) * 1024 ** 3
 if "storage" in services and not has("storage"):
-    s += '\n[storage]\nenabled = true\nroot = "%s"\nprice_usd_per_gib_month = 0.004\n' % os.environ["DATA_DIR"]
+    s += '\n[storage]\nenabled = true\ncap_bytes = %d\nroot = "%s"\nprice_usd_per_gib_month = 0.004\n' % (cap, os.environ["DATA_DIR"])
+elif "storage" in services:
+    t = re.search(r"^\[storage\]\s*$", s, re.M)
+    nxt = re.search(r"^\[", s[t.end():], re.M)
+    if not re.search(r"^cap_bytes\s*=", s[t.end():(t.end() + nxt.start()) if nxt else len(s)], re.M):
+        set_in("storage", "cap_bytes", str(cap))
 if "hosting" in services and not has("hosting"):
     s += '\n[hosting]\nenabled = true\nmax_bytes = %d\nprice_usd_per_gib_month = 0.004\n' % (int(float(os.environ["HOSTING_GIB"])) * 1024 ** 3)
 if rent:
