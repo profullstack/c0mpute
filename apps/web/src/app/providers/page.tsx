@@ -188,9 +188,9 @@ $ c0mpute worker start --roles tts,stt`}</CodeBlock>
           tested; storage payouts (<a href="https://github.com/profullstack/c0mpute/blob/master/docs/prds/006-challenges-metering-payouts.md">CIP-006</a>)
           are not paying yet. A direct protocol deal has{" "}
           <strong className="text-[var(--color-fg)]">no protocol fee</strong>. Jobs
-          bought through the <Link href="/market">market</Link> will pay you{" "}
-          <strong className="text-[var(--color-fg)]">95%</strong> once market
-          settlement launches (a 5% market fee); no fee is collected today.
+          bought through the <Link href="/market">market</Link> pay you{" "}
+          <strong className="text-[var(--color-fg)]">95%</strong> when they
+          settle (a 5% market fee): the buyer needs a linked account and a balance.
           Paid Infernet inference charges the same 5% house fee, so it also
           pays you 95%; the two fees never stack.
         </p>

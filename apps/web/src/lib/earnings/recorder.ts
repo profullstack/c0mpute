@@ -7,9 +7,19 @@ import { cleanJob, createEarningsStore, type AggregatorJob, type EarningsStore }
 import { liveStore } from "../chat/server";
 import { liveCharge, settlementOn } from "../live/http";
 import { fileReceipts, settlePass } from "../live/settle";
+import { createMarketStore, fileMarketJobs, ownerLookup, settleMarketPass, type MarketStore } from "../market/settle";
 
 let _store: EarningsStore | null = null;
 export const earningsStore = () => (_store ??= createEarningsStore(cloudSql));
+
+let _market: MarketStore | null = null;
+export const marketStore = () => (_market ??= createMarketStore(cloudSql));
+/**
+ * Market settlement (../market/settle.ts): buyers are charged and nodes paid for auction
+ * jobs only once this is switched on for the deployment. Jobs are filed either way, so
+ * switching it on settles what is still open.
+ */
+export const marketSettlementOn = () => (process.env.C0MPUTE_MARKET_SETTLE ?? "").trim() === "1";
 
 // ── recorder ─────────────────────────────────────────────────────────────────
 
@@ -37,6 +47,8 @@ export async function recordFrom(base: string, store: EarningsStore = earningsSt
     if (jobs.length) await store.recordJobs(jobs);
     // Live relay receipts are also filed against their stream, to be charged to the streamer.
     if (jobs.length && store === earningsStore()) await fileReceipts(jobs, liveStore()).catch((e) => console.error("live receipts: filing failed", e));
+    // Auction jobs with a proven buyer are filed to be charged to that buyer and paid to the node.
+    if (jobs.length && store === earningsStore()) await fileMarketJobs(jobs, marketStore()).catch((e) => console.error("market settlement: filing failed", e));
     read += jobs.length;
     const next = typeof body.next_since === "number" && Number.isFinite(body.next_since) ? body.next_since : since;
     // The aggregator restarted with a slower clock, or lost its state: start over
@@ -72,6 +84,10 @@ export function startRecorder(everyMs = 120_000) {
     try {
       await recordAll();
       if (settlementOn()) await settlePass(liveStore(), liveCharge);
+      if (marketSettlementOn()) {
+        const r = await settleMarketPass(marketStore(), ownerLookup(cloudSql), liveCharge);
+        if (r.charged || r.unpaid || r.retry) console.log("market settlement:", JSON.stringify(r));
+      }
     } catch (e) {
       console.error("node earnings recorder: pass failed", e);
     } finally {

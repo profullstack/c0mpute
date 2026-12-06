@@ -7,7 +7,7 @@ import { MarketGuide } from "./guide";
 
 export const metadata = {
   title: "market — c0mpute",
-  description: `Buy and sell humans, agents, compute, hosting, doofboxes and our agency. Rent GPU and CPU time from the c0mpute nodes online right now. When market settlement launches, the node operator keeps ${OPERATOR_SHARE_PCT}% of every market job and c0mpute takes a ${MARKET_FEE_PCT}% market fee; direct protocol deals pay 0%.`,
+  description: `Buy and sell humans, agents, compute, hosting, doofboxes and our agency. Rent GPU and CPU time from the c0mpute nodes online right now. The node operator keeps ${OPERATOR_SHARE_PCT}% of every market job that settles and c0mpute takes a ${MARKET_FEE_PCT}% market fee; direct protocol deals pay 0%.`,
   alternates: { canonical: "https://c0mpute.com/market" },
 };
 
@@ -42,14 +42,16 @@ export default async function MarketPage() {
       <section className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ the split ]</h2>
         <p>
-          When market settlement launches, every job bought through the market
-          will pay the node operator{" "}
+          Every job bought through the market that settles pays the node operator{" "}
           <strong className="text-[var(--color-fg)]">{OPERATOR_SHARE_PCT}%</strong> of
-          the price, and c0mpute will keep a{" "}
+          the price, and c0mpute keeps a{" "}
           <strong className="text-[var(--color-fg)]">{MARKET_FEE_PCT}% market fee</strong>{" "}
-          for matching, billing, settlement and support. No fee is collected
-          today: market settlement is not live yet. Payment-processor fees
-          will come out of the payment, not out of the operator&apos;s share on top.
+          for matching, billing, settlement and support. A job settles when the
+          buyer&apos;s node is linked to a c0mpute account (<code>c0mpute node link</code>)
+          with a balance: the agreed price is charged to that balance once the
+          node&apos;s receipt is in. A job from a buyer with no linked account is
+          agreed but not paid. Payment-processor fees come out of the payment,
+          not out of the operator&apos;s share on top.
         </p>
         <table className="w-full text-left border-collapse text-xs">
           <thead className="text-[var(--color-dim)]">
@@ -206,9 +208,8 @@ $ c0mpute worker stop && c0mpute worker start -d   # apply`}</CodeBlock>
         <p className="text-xs text-[var(--color-dim)] leading-6">
           Your listing (mode and minimum) rides in the node&apos;s capability
           ad and shows in the table above and in <a href="/api/nodes">/api/nodes</a>.
-          Once market settlement launches, the {MARKET_FEE_PCT}% market fee will
-          come out of the price you win a market job at; direct protocol deals
-          pay 0%.
+          The {MARKET_FEE_PCT}% market fee comes out of the price you win a
+          market job at when it settles; direct protocol deals pay 0%.
         </p>
         <p className="text-xs text-[var(--color-dim)]">
           → <Link href="/providers">running a node</Link>

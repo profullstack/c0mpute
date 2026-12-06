@@ -188,6 +188,13 @@ struct InFlight {
     worker: String,
     /// The price the buyer agreed to, in dollars (0 for free jobs).
     price_usd: f64,
+    /// The buyer's full peer id, but only when the accept arrived signed by
+    /// that same peer. Anyone can gossip an accept naming another buyer, so a
+    /// settlement system may charge only a buyer proven this way.
+    buyer: Option<String>,
+    /// The accept carried an `external_ref`: another billing system (Infernet,
+    /// for bridged jobs) issued it and settles the job itself.
+    billed_elsewhere: bool,
 }
 
 struct Completed {
@@ -203,6 +210,10 @@ struct Completed {
     /// came from the accepted winner. `None` otherwise: the job still counts
     /// network-wide but is credited to no node.
     credit: Option<(String, f64)>,
+    /// The proven buyer and whether another system bills the job, carried
+    /// over from the accept (see [`InFlight`]). Only set with `credit`.
+    buyer: Option<String>,
+    billed_elsewhere: bool,
 }
 
 /// Highest agreed price we credit to a node for one job. Anyone can gossip an
@@ -235,6 +246,15 @@ struct JobState {
 impl JobState {
     /// A buyer awarded a job — start tracking it as in-flight.
     async fn on_accept(&self, a: JobAccept) {
+        self.on_accept_from(a, None).await
+    }
+
+    /// As [`Self::on_accept`], with the peer that signed the gossip message
+    /// carrying the accept. The buyer is recorded only when that signer is
+    /// the buyer the accept names.
+    async fn on_accept_from(&self, a: JobAccept, source: Option<String>) {
+        let buyer = source.filter(|s| !s.is_empty() && *s == a.buyer_peer_id);
+        let billed_elsewhere = a.external_ref.as_deref().is_some_and(|r| !r.is_empty());
         let mut in_flight = self.in_flight.write().await;
         // Anyone can gossip an accept: a full table takes no new jobs until
         // eviction makes room.
@@ -249,6 +269,8 @@ impl JobState {
                 accepted_at_ms: a.published_at_ms.min(now_ms()),
                 worker: a.winning_bidder_peer_id,
                 price_usd: credited_price(a.agreed_price_usd),
+                buyer,
+                billed_elsewhere,
             },
         );
     }
@@ -279,6 +301,11 @@ impl JobState {
             .as_ref()
             .filter(|inf| inf.worker == r.worker_peer_id)
             .map(|inf| (inf.worker.clone(), inf.price_usd));
+        let (buyer, billed_elsewhere) = started
+            .as_ref()
+            .filter(|inf| inf.worker == r.worker_peer_id)
+            .map(|inf| (inf.buyer.clone(), inf.billed_elsewhere))
+            .unwrap_or((None, false));
         let workload_type = started
             .map(|inf| inf.workload_type)
             .unwrap_or_else(|| "unknown".to_string());
@@ -296,6 +323,8 @@ impl JobState {
             seen_at_ms,
             latency_s,
             credit,
+            buyer,
+            billed_elsewhere,
         });
     }
 
@@ -316,6 +345,9 @@ impl JobState {
             // Relaying is not time a node was busy.
             latency_s: None,
             credit: Some((c.peer, credited_price(c.paid_usd))),
+            // Live relays are settled per stream by the site (DIP-0019).
+            buyer: None,
+            billed_elsewhere: false,
         });
     }
 
@@ -939,6 +971,14 @@ struct CreditedJob {
     busy_s: f64,
     /// What the buyer agreed to pay, in dollars, before the house fee.
     paid_usd: f64,
+    /// The buyer's full peer id, present only when the accept was signed by
+    /// that peer: the account a settlement system may charge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buyer: Option<String>,
+    /// True when another billing system issued the job and settles it
+    /// (the accept carried an `external_ref`): do not charge it again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    billed_elsewhere: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -981,6 +1021,8 @@ fn credited_jobs_since<'a>(
             seen_at_ms: c.seen_at_ms,
             busy_s: c.latency_s.unwrap_or(0.0).max(0.0),
             paid_usd: *price,
+            buyer: c.buyer.clone(),
+            billed_elsewhere: c.billed_elsewhere,
         });
     }
     (out, false)
@@ -1127,7 +1169,7 @@ async fn run_job_tracker(net: Arc<Libp2pNetwork>, jobs: Arc<JobState>) {
         if let Ok(accept) = serde_json::from_slice::<JobAccept>(&msg.data) {
             debug!(job_id = %accept.job_id, "aggregator: job accepted");
             jobs.demand.write().await.on_accept(&accept.job_id, &accept.winning_bidder_peer_id, now_ms());
-            jobs.on_accept(accept).await;
+            jobs.on_accept_from(accept, msg.source.map(|s| s.to_base58())).await;
             continue;
         }
         if let Ok(receipt) = serde_json::from_slice::<JobReceipt>(&msg.data) {
@@ -1426,6 +1468,64 @@ mod tests {
         assert_eq!(iso8601_utc(946_684_800_000), "2000-01-01T00:00:00Z");
     }
 
+    /// A settlement system charges the buyer a job names, so the buyer is
+    /// only reported when the accept was signed by that same peer, and a job
+    /// another system bills (an `external_ref`) is flagged.
+    #[tokio::test]
+    async fn the_buyer_is_reported_only_when_it_signed_the_accept() {
+        let jobs = JobState::default();
+        let now = now_ms();
+        let accept = |id: &str, external_ref: Option<&str>| JobAccept {
+            job_id: id.into(),
+            buyer_peer_id: "buyer".into(),
+            winning_bidder_peer_id: "worker".into(),
+            agreed_price_usd: 1.0,
+            workload_type: "ffmpeg.transcode".into(),
+            spec_inline: None,
+            published_at_ms: now - 5_000,
+            external_ref: external_ref.map(str::to_string),
+            buyer_addrs: Vec::new(),
+            e2e: None,
+            sealed_spec: None,
+            result_key: None,
+            winning_instance: None,
+        };
+        let receipt = |id: &str| JobReceipt {
+            job_id: id.into(),
+            worker_peer_id: "worker".into(),
+            worker_did: None,
+            buyer_peer_id: "buyer".into(),
+            output_hash: None,
+            status: JobStatus::Completed,
+            completed_at_ms: now,
+            signature: None,
+            external_ref: None,
+            instance: None,
+            fault: None,
+        };
+        // Signed by the buyer it names.
+        jobs.on_accept_from(accept("own", None), Some("buyer".into())).await;
+        // Names the buyer, but someone else gossiped it.
+        jobs.on_accept_from(accept("forged", None), Some("mallory".into())).await;
+        // No signer known.
+        jobs.on_accept_from(accept("unsigned", None), None).await;
+        // Issued by another billing system.
+        jobs.on_accept_from(accept("bridged", Some("inf-123")), Some("buyer".into())).await;
+        for id in ["own", "forged", "unsigned", "bridged"] {
+            jobs.on_receipt(receipt(id)).await;
+        }
+        let completed = jobs.completed.read().await;
+        let by_id = |id: &str| completed.iter().find(|c| c.job_id == id).expect("completed");
+        assert_eq!(by_id("own").buyer.as_deref(), Some("buyer"));
+        assert!(!by_id("own").billed_elsewhere);
+        assert_eq!(by_id("forged").buyer, None);
+        assert_eq!(by_id("unsigned").buyer, None);
+        assert_eq!(by_id("bridged").buyer.as_deref(), Some("buyer"));
+        assert!(by_id("bridged").billed_elsewhere);
+        // Every one of them is still credited to the node that ran it.
+        assert!(completed.iter().all(|c| c.credit.is_some()));
+    }
+
     #[tokio::test]
     async fn job_lifecycle_counts_and_latency() {
         let jobs = JobState::default();
@@ -1569,6 +1669,8 @@ mod tests {
                 accepted_at_ms: now - 2 * 60 * 60 * 1000,
                 worker: "worker".into(),
                 price_usd: 0.0,
+                buyer: None,
+                billed_elsewhere: false,
             },
         );
         jobs.completed.write().await.push_back(Completed {
@@ -1578,6 +1680,8 @@ mod tests {
             seen_at_ms: now - 25 * 60 * 60 * 1000,
             latency_s: Some(3.0),
             credit: None,
+            buyer: None,
+            billed_elsewhere: false,
         });
         jobs.evict(now).await;
         assert_eq!(jobs.in_flight.read().await.len(), 0);
