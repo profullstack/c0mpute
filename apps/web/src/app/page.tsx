@@ -101,7 +101,7 @@ export default async function HomePage() {
           <CodeBlock>{`$ curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...`}</CodeBlock>
           <p className="text-xs text-[var(--color-dim)] leading-6">
             For a machine you want working for you: it turns on everything the hardware can do (the network&apos;s
-            standard jobs, storage, site hosting, desktop rentals) and asks first
+            standard jobs, storage, site hosting, desktop rentals, VM desktops where there is KVM) and asks first
             when you run it in a terminal. On Linux it installs c0mpute and Docker, links the node to your account,
             installs the guard that keeps rented boxes off your network, keeps the machine awake and starts the
             worker; it asks for your sudo password once and then runs to the end. On a Mac the same command sets up
