@@ -43,6 +43,14 @@ export const EXEC_SCHEMA = [
  * charged). unpaid: it ran but the charge was refused, so its output is gone.
  */
 export type ExecStatus = "queued" | "running" | "done" | "failed" | "unpaid";
+
+/** Columns added after the table first shipped: added one by one, "duplicate column" ignored. */
+export const EXEC_ADDED_COLUMNS = [
+  // Until when a queued job may wait for a free host (it fails `no_host` after).
+  `ALTER TABLE exec_jobs ADD COLUMN queue_until TEXT`,
+  // Times it was handed to a host (a host that could not start it gives it back).
+  `ALTER TABLE exec_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+];
 export const OPEN: ExecStatus[] = ["queued", "running"];
 
 export type ExecJob = {
@@ -73,6 +81,8 @@ export type ExecJob = {
   assigned_at: string | null;
   finished_at: string | null;
   updated_at: string;
+  queue_until: string | null;
+  attempts: number;
 };
 
 const s = (v: unknown) => (v === null || v === undefined ? null : String(v));
@@ -114,12 +124,14 @@ const toJob = (r: Row): ExecJob => ({
   assigned_at: s(r.assigned_at),
   finished_at: s(r.finished_at),
   updated_at: String(r.updated_at),
+  queue_until: s(r.queue_until),
+  attempts: Number(r.attempts ?? 0),
 });
 
 const COLS = [
   "user_id", "coinpay_sub", "status", "cmd", "image", "stdin", "env", "timeout_secs", "max_usd", "network", "host_peer",
   "exit_code", "stdout", "stderr", "stdout_truncated", "stderr_truncated", "duration_ms", "timed_out", "oom_killed",
-  "cost_usd", "balance_usd", "error", "created_at", "assigned_at", "finished_at", "updated_at",
+  "cost_usd", "balance_usd", "error", "created_at", "assigned_at", "finished_at", "updated_at", "queue_until", "attempts",
 ] as const;
 type Col = (typeof COLS)[number];
 
@@ -136,6 +148,11 @@ export function createExecStore(sql: Sql) {
   const ensure = () =>
     (ready ??= (async () => {
       for (const q of EXEC_SCHEMA) await sql.run(q);
+      for (const q of EXEC_ADDED_COLUMNS) {
+        await sql.run(q).catch((e) => {
+          if (!/duplicate column/i.test(String((e as Error)?.message ?? e))) throw e;
+        });
+      }
     })().catch((e) => {
       ready = null;
       throw e;

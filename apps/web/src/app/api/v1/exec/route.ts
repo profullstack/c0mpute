@@ -13,11 +13,14 @@ const WAIT_MS = 50_000;
  * c0mpute balance; nothing is charged if nothing ran.
  *
  *   GET  /api/v1/exec      your recent commands
- *   POST /api/v1/exec {cmd, image?, stdin?, env?, timeout_secs?, max_usd?, network?, wait?}
+ *   POST /api/v1/exec {cmd, image?, stdin?, env?, timeout_secs?, max_usd?, network?, wait?, max_wait_secs?}
  *     200 {id, status: "done", exit_code, stdout, stderr, cost_usd, ...}
- *     202 {id, status: "queued" | "running"}: poll GET /api/v1/exec/<id>
+ *     202 {id, status: "queued" | "running", queue_until}: poll GET /api/v1/exec/<id>
  *     402 {error: {code: "no_account" | "insufficient_balance", top_up_url}}
- *     503 {error: {code: "no_host"}}
+ *     503 {error: {code: "no_host"}}: only with max_wait_secs: 0
+ *
+ * A command waits in the queue for a free host for max_wait_secs (default
+ * 600, at most 3600) instead of being refused when the hosts are busy.
  *
  * A browser session or a full API key (`c0mpute login`); OAuth app keys are
  * refused (spending needs the person, not an app).
