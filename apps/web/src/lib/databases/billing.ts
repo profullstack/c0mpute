@@ -235,6 +235,7 @@ export function createDbBilling(d: BillingDeps) {
     const due = await d.store.due(since, retryFrom, limit);
     const holdersOf = new Map<string, Promise<string[] | null>>();
     const subjects = new Map<string, Promise<string | null>>();
+    const broke = new Set<string>();
     for (const h of due) {
       // A retried hour keeps the amount it was first priced at: the key is bound to it.
       const amount = h.prior_amount ?? billableMicros(h, h);
@@ -261,6 +262,14 @@ export function createDbBilling(d: BillingDeps) {
         out.unpaid++;
         continue;
       }
+      // One refusal a pass is enough to know the balance is empty: the rest of
+      // that account's hours wait (a new one is filed unpaid so it is owed),
+      // instead of one billing call per unpaid hour every pass.
+      if (broke.has(h.user_id)) {
+        if (h.prior_amount === null) await d.store.file(h, amount, "unpaid", "insufficient_balance");
+        out.unpaid++;
+        continue;
+      }
       const res = await d.charge(subject, {
         idem_key: idemKeyFor(h.app_id, h.holder, h.hour),
         kind: USAGE_KIND,
@@ -284,6 +293,7 @@ export function createDbBilling(d: BillingDeps) {
       } else {
         await d.store.file(h, amount, "unpaid", res.reason.slice(0, 200));
         out.unpaid++;
+        broke.add(h.user_id);
       }
     }
     return out;
