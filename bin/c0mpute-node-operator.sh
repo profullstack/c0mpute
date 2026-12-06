@@ -64,7 +64,10 @@
 #                             then re-run this script after every c0mpute upgrade
 #   --tailscale-authkey <k>   join your tailnet (installs Tailscale if missing)
 #   --w3bs-token <fj_...>     join your fleet on w3bs.org/fleet under --name
-#   --authorize-key "<key>"   add this public SSH key to your authorized_keys
+#   --authorize-key "<key>"   add this public SSH key to your authorized_keys, and turn the
+#                             SSH server on so the key can be used (on a Mac: Remote Login)
+#   --ssh                     turn the SSH server on without adding a key
+#   --no-ssh                  never touch the SSH server, even with --authorize-key
 #
 # A rented desktop is a container on this machine. The guard blocks it from
 # your LAN and from this host, but its internet traffic leaves from this
@@ -74,7 +77,7 @@ set -euo pipefail
 
 OS="$(uname -s)"
 ENROLL="${C0MPUTE_ENROLL:-}"; NAME="${C0MPUTE_NAME:-}"; KINDS=""; RATE=""; MAXR=""; HOSTING_GIB=""
-RENT=1; GUARD_SYNC=1; TS_KEY=""; W3BS_TOKEN=""; AUTH_KEY=""; DESKTOPS=""; SERVICES=""; ASSUME_YES=0; ALLOW_SLEEP=0
+RENT=1; GUARD_SYNC=1; TS_KEY=""; W3BS_TOKEN=""; AUTH_KEY=""; DESKTOPS=""; SERVICES=""; ASSUME_YES=0; ALLOW_SLEEP=0; SSH=auto
 SITE="${C0MPUTE_URL:-https://c0mpute.com}"
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -102,6 +105,8 @@ while [ $# -gt 0 ]; do
     --yes|-y) ASSUME_YES=1; shift ;;
     --services) need "$@"; SERVICES="$2"; shift 2 ;;
     --allow-sleep) ALLOW_SLEEP=1; shift ;;
+    --ssh) SSH=1; shift ;;
+    --no-ssh) SSH=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
@@ -231,7 +236,12 @@ EOF
 [ "$RENT" = 0 ] || echo "  note      renters' internet traffic will leave from this machine's connection"
 
 # ---------------------------------------------------------------- 1. sudo, once
-if [ "$OS" = Darwin ]; then
+# A key nobody can connect with is no use: an authorized key turns the SSH server on too.
+if [ "$SSH" = auto ]; then SSH=0; [ -z "$AUTH_KEY" ] || SSH=1; fi
+if [ "$OS" = Darwin ] && [ "$SSH" = 1 ]; then
+  say "sudo (asked once, to turn Remote Login on; nothing else on a Mac runs as root)"
+  sudo -v </dev/tty 2>/dev/null || sudo -v || die "sudo is needed to turn the SSH server on (or pass --no-ssh)"
+elif [ "$OS" = Darwin ]; then
   say "sudo: not needed on a Mac (nothing here runs as root)"
 else
   say "sudo (asked once)"
@@ -514,6 +524,24 @@ if [ -n "$AUTH_KEY" ]; then
   case "$AUTH_KEY" in ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-*\ *|sk-*\ *) ;; *) die "--authorize-key: not a public SSH key" ;; esac
   mkdir -p "$HOME_DIR/.ssh"; chmod 700 "$HOME_DIR/.ssh"; touch "$HOME_DIR/.ssh/authorized_keys"; chmod 600 "$HOME_DIR/.ssh/authorized_keys"
   grep -qF "$(printf '%s' "$AUTH_KEY" | cut -d' ' -f2)" "$HOME_DIR/.ssh/authorized_keys" && echo "already authorized" || { printf '%s\n' "$AUTH_KEY" >> "$HOME_DIR/.ssh/authorized_keys"; echo "authorized"; }
+fi
+if [ "$SSH" = 1 ]; then
+  say "ssh server"
+  if [ "$OS" = Darwin ]; then
+    # Remote Login. launchctl works without the Full Disk Access that `systemsetup` needs on current macOS.
+    if sudo launchctl print system/com.openssh.sshd >/dev/null 2>&1; then echo "Remote Login is already on"
+    elif sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null || sudo systemsetup -setremotelogin on >/dev/null 2>&1; then echo "Remote Login is on"
+    else echo "warning: could not turn Remote Login on (System Settings > General > Sharing > Remote Login)"; fi
+    echo "reach it with: ssh $ME@$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || hostname)"
+  else
+    unit=""; for u in ssh sshd; do systemctl cat "$u.service" >/dev/null 2>&1 && { unit="$u"; break; }; done
+    if [ -z "$unit" ]; then
+      if command -v apt-get >/dev/null; then sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server && unit=ssh
+      elif command -v dnf >/dev/null; then sudo dnf install -y -q openssh-server && unit=sshd; fi
+    fi
+    if [ -n "$unit" ] && sudo systemctl enable --now "$unit.service" >/dev/null 2>&1; then echo "the SSH server is on ($unit)"
+    else echo "warning: could not turn the SSH server on (install openssh-server)"; fi
+  fi
 fi
 
 # ---------------------------------------------------------------- 7. checks

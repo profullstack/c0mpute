@@ -60,7 +60,7 @@ Useful flags (all optional; `--help` lists every one):
 | `--no-rent` | nothing in containers: no rentals, apps or exec, no Docker, no guard |
 | `--tailscale-authkey tskey-...` | join your tailnet |
 | `--w3bs-token fj_...` | join your fleet on w3bs.org/fleet |
-| `--authorize-key "ssh-ed25519 ..."` | let that key SSH in as you |
+| `--authorize-key "ssh-ed25519 ..."` | let that key SSH in as you, and turn the SSH server on (`--no-ssh` to leave it; `--ssh` to turn it on with no key) |
 
 ## What it sets up
 
@@ -83,7 +83,10 @@ It is safe to run again: every step checks what is already there.
 
 The same command. What differs:
 
-- **No sudo.** c0mpute installs under your home folder and the worker runs as a launchd agent in your
+- **SSH.** `--authorize-key "ssh-ed25519 ..."` adds the key and turns Remote Login (the SSH server) on, so the
+  key can be used; that is the one thing on a Mac that asks for your sudo password. `--ssh` turns it on
+  without a key and `--no-ssh` leaves it alone. On Linux the same flags install and start the SSH server.
+- **No sudo otherwise.** c0mpute installs under your home folder and the worker runs as a launchd agent in your
   login session (`~/Library/LaunchAgents/com.c0mpute.worker.plist`, log in
   `~/Library/Logs/c0mpute-worker.log`). It runs under `caffeinate -s`, so the Mac does not go to sleep
   while it serves on power. It starts when you log in: turn on automatic login if the Mac should come
