@@ -1009,9 +1009,43 @@ impl Hosting {
 
     /// Announce what this node holds, and count itself in its own map.
     pub async fn announce_holding(&self) {
+        let (price, payout) = if self.0.hosts {
+            (self.0.price, self.0.payout.clone())
+        } else {
+            (None, None)
+        };
+        let room = if self.0.hosts {
+            Some(self.room().await)
+        } else {
+            None
+        };
+        let room_striped = if self.0.hosts { Some(self.room_striped().await) } else { None };
+        // The disk's d1sks listing states the same room (not for a pretend
+        // disk: tests run many nodes in one process).
+        if let (Some(r), None) = (room, self.0.disk_override) {
+            crate::opendisk::note_hosting_room(r);
+        }
+        let full = room.is_some_and(|r| r < FULL_HEADROOM_BYTES);
+        let room_gib = room.map(|r| r / GIB_BYTES);
+        let addrs: Vec<String> = self
+            .0
+            .net
+            .advertised_addrs()
+            .await
+            .into_iter()
+            .filter(|a| {
+                !a.to_string().contains("/ip4/0.0.0.0") && !a.to_string().contains("/ip6/::/")
+            })
+            .take(8)
+            .map(|a| a.to_string())
+            .collect();
+        // A pretend disk (tests running many nodes in one process) is no
+        // failure domain: those nodes are told apart by address.
+        let machine = self.machine().await;
         // One list at a time, in the order they were read from the catalog:
         // this is called from the announcer and after every copy taken or
         // let go, and the parts of two lists must not go out interleaved.
+        // (Everything slow is worked out above, before the turn is taken.)
         let mut ann = self.0.announcing.lock().await;
         *ann = ann.wrapping_add(1);
         let ann_id = *ann;
@@ -1039,39 +1073,9 @@ impl Hosting {
                 .collect();
             (held, mine, cat.stripes.clone())
         };
-        let (price, payout) = if self.0.hosts {
-            (self.0.price, self.0.payout.clone())
-        } else {
-            (None, None)
-        };
-        let room = if self.0.hosts {
-            Some(self.room().await)
-        } else {
-            None
-        };
-        let room_striped = if self.0.hosts { Some(self.room_striped().await) } else { None };
-        // The disk's d1sks listing states the same room (not for a pretend
-        // disk: tests run many nodes in one process).
-        if let (Some(r), None) = (room, self.0.disk_override) {
-            crate::opendisk::note_hosting_room(r);
-        }
-        let full = room.is_some_and(|r| r < FULL_HEADROOM_BYTES);
-        let room_gib = room.map(|r| r / GIB_BYTES);
         if !self.0.hosts && mine.is_empty() {
             return;
         }
-        let addrs: Vec<String> = self
-            .0
-            .net
-            .advertised_addrs()
-            .await
-            .into_iter()
-            .filter(|a| {
-                !a.to_string().contains("/ip4/0.0.0.0") && !a.to_string().contains("/ip6/::/")
-            })
-            .take(8)
-            .map(|a| a.to_string())
-            .collect();
         self.0.map.write().await.apply_holding_full(
             &self.0.me,
             mine,
@@ -1083,9 +1087,6 @@ impl Hosting {
             room,
             addrs.clone(),
         );
-        // A pretend disk (tests running many nodes in one process) is no
-        // failure domain: those nodes are told apart by address.
-        let machine = self.machine().await;
         {
             let mut map = self.0.map.write().await;
             map.set_full(&self.0.me, full);
@@ -1474,7 +1475,7 @@ impl Hosting {
                     standing.push((r.clone(), due));
                 }
                 if a == Action::Nothing
-                    && can_take
+                    && my_room.is_some_and(|m| m >= r.size.max(1))
                     && r.size >= self.0.volunteer_min_bytes
                     && !holders.is_empty()
                     && holders.len() < MAX_REPLICAS
