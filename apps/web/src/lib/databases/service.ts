@@ -39,9 +39,38 @@ export const DB_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_c0_databases_pending ON c0_databases(node_id, pending)`,
 ];
 
-/** queued: waiting for the cloud node. creating/destroying: the node has it. ready: up (or coming up: see live). failed: the last job failed. */
-export type DbStatus = "queued" | "creating" | "ready" | "failed" | "destroying";
-export type DbAction = "create" | "destroy";
+/**
+ * Columns added after the table shipped (autoscaling, DIP 0047 phase 3 item
+ * 2). Each runs once per process; "duplicate column" means it already ran.
+ * autoscale: the controller may resize it. max_*: how far up it may go.
+ * prev_*: the size before the resize in flight (put back if it fails).
+ * scaled_at / scale_reason: the last resize. scale_state: the controller's
+ * notes (JSON: the hour it last judged, the cache counters it last read).
+ */
+export const DB_MIGRATIONS = [
+  `ALTER TABLE c0_databases ADD COLUMN autoscale INTEGER NOT NULL DEFAULT 1`,
+  `ALTER TABLE c0_databases ADD COLUMN max_memory_mb INTEGER NOT NULL DEFAULT 2048`,
+  `ALTER TABLE c0_databases ADD COLUMN max_millicpus INTEGER NOT NULL DEFAULT 2000`,
+  `ALTER TABLE c0_databases ADD COLUMN prev_memory_mb INTEGER`,
+  `ALTER TABLE c0_databases ADD COLUMN prev_millicpus INTEGER`,
+  `ALTER TABLE c0_databases ADD COLUMN scaled_at TEXT`,
+  `ALTER TABLE c0_databases ADD COLUMN scale_reason TEXT`,
+  `ALTER TABLE c0_databases ADD COLUMN scale_state TEXT`,
+];
+
+/** Run DB_SCHEMA and DB_MIGRATIONS (every store that reads c0_databases calls this). */
+export async function ensureDbSchema(sql: Sql): Promise<void> {
+  for (const q of DB_SCHEMA) await sql.run(q);
+  for (const q of DB_MIGRATIONS) {
+    await sql.run(q).catch((e: unknown) => {
+      if (!/duplicate column/i.test(String((e as Error)?.message ?? e))) throw e;
+    });
+  }
+}
+
+/** queued: waiting for the cloud node. creating/destroying: the node has it. ready: up (or coming up: see live). scaling: up, and being resized (it restarts once). failed: the last job failed. */
+export type DbStatus = "queued" | "creating" | "ready" | "scaling" | "failed" | "destroying";
+export type DbAction = "create" | "destroy" | "scale";
 
 export type DbRow = {
   id: string;
@@ -64,6 +93,14 @@ export type DbRow = {
   error: string | null;
   created_at: string;
   updated_at: string;
+  autoscale: boolean;
+  max_memory_mb: number;
+  max_millicpus: number;
+  prev_memory_mb: number | null;
+  prev_millicpus: number | null;
+  scaled_at: string | null;
+  scale_reason: string | null;
+  scale_state: string | null;
 };
 
 /** A database name: what the person calls it (the app name on the network is derived from it). */
@@ -132,6 +169,49 @@ export function parseCreate(body: unknown): CreateInput {
   return { name, memory_mb, millicpus: Math.round(cpus * 1000), replicas };
 }
 
+/** What every database view says about autoscaling. */
+export const AUTOSCALE_NOTE =
+  "when on, memory and CPU step up after an hour of sustained load (CPU over 70%, memory over 85%, or a buffer cache hit ratio under 95%) and step down after an idle hour, between the minimum size and your max; every step restarts the database once";
+
+type UpdateInput = { autoscale?: boolean; max_memory_mb?: number; max_millicpus?: number; memory_mb: number; millicpus: number };
+
+/** Validate a PATCH body against the row it changes. Sizes default to the current ones. */
+export function parseUpdate(body: unknown, r: Pick<DbRow, "memory_mb" | "millicpus" | "max_memory_mb" | "max_millicpus">): UpdateInput {
+  const b = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
+  const has = (k: string) => b[k] !== undefined && b[k] !== null && b[k] !== "";
+  const known = ["autoscale", "max_memory_mb", "max_cpus", "memory_mb", "cpus"];
+  if (!known.some(has)) throw new DbError(400, "bad_request", `nothing to change: send one of ${known.join(", ")}`);
+  const out: UpdateInput = { memory_mb: r.memory_mb, millicpus: r.millicpus };
+  if (has("autoscale")) {
+    if (typeof b.autoscale !== "boolean") throw new DbError(400, "bad_request", "autoscale: true or false");
+    out.autoscale = b.autoscale;
+  }
+  const mem = (k: string) => {
+    const v = Math.round(Number(b[k]));
+    if (!(v >= LIMITS.memory_mb.min && v <= LIMITS.memory_mb.max)) throw new DbError(400, "bad_request", `${k}: ${LIMITS.memory_mb.min}-${LIMITS.memory_mb.max}`);
+    return v;
+  };
+  const cpu = (k: string) => {
+    const v = Number(b[k]);
+    if (!(v >= LIMITS.cpus.min && v <= LIMITS.cpus.max)) throw new DbError(400, "bad_request", `${k}: ${LIMITS.cpus.min}-${LIMITS.cpus.max}`);
+    return Math.round(v * 1000);
+  };
+  if (has("memory_mb")) out.memory_mb = mem("memory_mb");
+  if (has("cpus")) out.millicpus = cpu("cpus");
+  if (has("max_memory_mb")) out.max_memory_mb = mem("max_memory_mb");
+  if (has("max_cpus")) out.max_millicpus = cpu("max_cpus");
+  // A max below the size it has (or is being given) would be undone by the next step up: refuse it.
+  if ((out.max_memory_mb ?? r.max_memory_mb) < out.memory_mb && (has("max_memory_mb") || has("memory_mb"))) {
+    if (has("max_memory_mb")) throw new DbError(400, "bad_request", "max_memory_mb is below the database's memory_mb");
+    out.max_memory_mb = out.memory_mb;
+  }
+  if ((out.max_millicpus ?? r.max_millicpus) < out.millicpus && (has("max_cpus") || has("cpus"))) {
+    if (has("max_cpus")) throw new DbError(400, "bad_request", "max_cpus is below the database's cpus");
+    out.max_millicpus = out.millicpus;
+  }
+  return out;
+}
+
 const toRow = (r: Row): DbRow => ({
   id: String(r.id),
   user_id: String(r.user_id),
@@ -153,14 +233,20 @@ const toRow = (r: Row): DbRow => ({
   error: (r.error ?? null) as string | null,
   created_at: String(r.created_at),
   updated_at: String(r.updated_at),
+  autoscale: r.autoscale == null ? true : Number(r.autoscale) !== 0,
+  max_memory_mb: Number(r.max_memory_mb) || LIMITS.memory_mb.max,
+  max_millicpus: Number(r.max_millicpus) || LIMITS.cpus.max * 1000,
+  prev_memory_mb: r.prev_memory_mb == null ? null : Number(r.prev_memory_mb),
+  prev_millicpus: r.prev_millicpus == null ? null : Number(r.prev_millicpus),
+  scaled_at: (r.scaled_at ?? null) as string | null,
+  scale_reason: (r.scale_reason ?? null) as string | null,
+  scale_state: (r.scale_state ?? null) as string | null,
 });
 
 export function createDbStore(sql: Sql, now: () => Date = () => new Date()) {
   let ready: Promise<void> | null = null;
   const ensure = () =>
-    (ready ??= (async () => {
-      for (const q of DB_SCHEMA) await sql.run(q);
-    })().catch((e) => {
+    (ready ??= ensureDbSchema(sql).catch((e) => {
       ready = null;
       throw e;
     }));
@@ -202,6 +288,47 @@ export function createDbStore(sql: Sql, now: () => Date = () => new Date()) {
       );
       return (await store.byId(id))!;
     },
+    /**
+     * Queue a resize of a database that is up: the new size is written now
+     * (the job carries it), the old one kept to put back if the job fails.
+     * False when it is not ready or already has a job.
+     */
+    async resize(id: string, memory_mb: number, millicpus: number, reason: string): Promise<boolean> {
+      await ensure();
+      const before = await store.byId(id);
+      if (!before || before.status !== "ready" || before.pending || !before.app_id) return false;
+      if (before.memory_mb === memory_mb && before.millicpus === millicpus) return false;
+      const t = iso();
+      await sql.run(
+        `UPDATE c0_databases SET prev_memory_mb = memory_mb, prev_millicpus = millicpus, memory_mb = ?, millicpus = ?, pending = 'scale', status = 'scaling',
+           rev = rev + 1, claimed_at = NULL, error = NULL, progress = ?, scale_reason = ?, updated_at = ?
+         WHERE id = ? AND rev = ? AND pending IS NULL AND status = 'ready'`,
+        [memory_mb, millicpus, "resizing: waiting for the c0mpute cloud node", reason.slice(0, 300), t, id, before.rev],
+      );
+      const after = await store.byId(id);
+      return !!after && after.pending === "scale" && after.rev === before.rev + 1;
+    },
+    /** Change what the controller may do with a database. */
+    async settings(id: string, p: { autoscale?: boolean; max_memory_mb?: number; max_millicpus?: number }): Promise<void> {
+      await ensure();
+      const sets: string[] = [];
+      const vals: unknown[] = [];
+      if (p.autoscale !== undefined) (sets.push("autoscale = ?"), vals.push(p.autoscale ? 1 : 0));
+      if (p.max_memory_mb !== undefined) (sets.push("max_memory_mb = ?"), vals.push(p.max_memory_mb));
+      if (p.max_millicpus !== undefined) (sets.push("max_millicpus = ?"), vals.push(p.max_millicpus));
+      if (!sets.length) return;
+      await sql.run(`UPDATE c0_databases SET ${sets.join(", ")}, updated_at = ? WHERE id = ?`, [...vals, iso(), id]);
+    },
+    /** The controller's notes for a database (JSON). */
+    async setScaleState(id: string, state: string): Promise<void> {
+      await ensure();
+      await sql.run(`UPDATE c0_databases SET scale_state = ? WHERE id = ?`, [state, id]);
+    },
+    /** Databases the controller may look at: on, up, with no job in flight. */
+    async autoscalable(): Promise<DbRow[]> {
+      await ensure();
+      return (await sql.all(`SELECT * FROM c0_databases WHERE autoscale = 1 AND status = 'ready' AND pending IS NULL AND app_id IS NOT NULL ORDER BY created_at LIMIT 500`)).map(toRow);
+    },
     async remove(id: string): Promise<void> {
       await ensure();
       await sql.run(`DELETE FROM c0_databases WHERE id = ?`, [id]);
@@ -216,13 +343,13 @@ export function createDbStore(sql: Sql, now: () => Date = () => new Date()) {
       const t = iso();
       const out: DbRow[] = [];
       for (const r of rows) {
-        const status: DbStatus = r.pending === "destroy" ? "destroying" : "creating";
+        const status: DbStatus = r.pending === "destroy" ? "destroying" : r.pending === "scale" ? "scaling" : "creating";
         await sql.run(`UPDATE c0_databases SET status = ?, claimed_at = ?, progress = ?, updated_at = ? WHERE id = ? AND rev = ?`, [status, t, "the cloud node picked it up", t, r.id, r.rev]);
         out.push({ ...r, status, claimed_at: t, progress: "the cloud node picked it up" });
       }
       return out;
     },
-    async patch(id: string, rev: number, p: Partial<Pick<DbRow, "status" | "pending" | "claimed_at" | "app_id" | "token_sealed" | "ro_token_sealed" | "progress" | "error">>): Promise<boolean> {
+    async patch(id: string, rev: number, p: Partial<Pick<DbRow, "status" | "pending" | "claimed_at" | "app_id" | "token_sealed" | "ro_token_sealed" | "progress" | "error" | "memory_mb" | "millicpus" | "prev_memory_mb" | "prev_millicpus" | "scaled_at">>): Promise<boolean> {
       await ensure();
       const keys = Object.keys(p) as (keyof typeof p)[];
       const before = await store.byId(id);
@@ -293,6 +420,14 @@ export function createDbService(d: DbDeps) {
       error: r.error,
       created_at: r.created_at,
       updated_at: r.updated_at,
+      autoscale: {
+        enabled: r.autoscale,
+        max_memory_mb: r.max_memory_mb,
+        max_cpus: r.max_millicpus / 1000,
+        last_scaled_at: r.scaled_at,
+        last_reason: r.scale_reason,
+        note: AUTOSCALE_NOTE,
+      },
       ...(live !== undefined
         ? {
             live: app
@@ -360,7 +495,7 @@ export function createDbService(d: DbDeps) {
     },
     async credentials(userId: string, name: string) {
       const r = await mine(userId, name);
-      if (r.status !== "ready" || !r.app_id) throw new DbError(409, "not_ready", `${r.name} is ${r.status}; credentials come once it is ready`);
+      if ((r.status !== "ready" && r.status !== "scaling") || !r.app_id) throw new DbError(409, "not_ready", `${r.name} is ${r.status}; credentials come once it is ready`);
       const open = (s: string | null, w: "rw" | "ro") => (s && d.sealer ? d.sealer.open(s, aad(r, w)) : null);
       const token = open(r.token_sealed, "rw");
       if (!token) throw new DbError(500, "sealed", "this database's token cannot be opened on this server");
@@ -373,6 +508,27 @@ export function createDbService(d: DbDeps) {
         ro_token: open(r.ro_token_sealed, "ro"),
         curl: `curl -s ${urlFor(r.app_id)}/v1/sql -H 'authorization: Bearer <token>' -H 'content-type: application/json' -d '{"query":"select version()"}'`,
       };
+    },
+    /**
+     * PATCH: {autoscale?, max_memory_mb?, max_cpus?, memory_mb?, cpus?}. The
+     * first three say what the controller may do; a memory_mb or cpus that
+     * differs from the current size resizes now (one restart).
+     */
+    async update(userId: string, name: string, body: unknown) {
+      const r = await mine(userId, name);
+      const u = parseUpdate(body, r);
+      if (u.autoscale !== undefined || u.max_memory_mb !== undefined || u.max_millicpus !== undefined) {
+        await d.store.settings(r.id, { autoscale: u.autoscale, max_memory_mb: u.max_memory_mb, max_millicpus: u.max_millicpus });
+      }
+      if (u.memory_mb !== r.memory_mb || u.millicpus !== r.millicpus) {
+        if (r.status !== "ready" || r.pending || !r.app_id) throw new DbError(409, "not_ready", `${r.name} is ${r.status}; it can be resized once it is ready`);
+        const bigger = u.memory_mb > r.memory_mb || u.millicpus > r.millicpus;
+        const owed = bigger && d.billing ? await d.billing.owedMicros(userId) : 0;
+        if (owed > 0) throw new DbError(402, "unpaid", `your databases have ${usd(owed)} of unpaid usage: add to your c0mpute balance before making one bigger`);
+        await usableNode();
+        if (!(await d.store.resize(r.id, u.memory_mb, u.millicpus, "resized by its owner"))) throw new DbError(409, "not_ready", `${r.name} could not be resized right now; try again`);
+      }
+      return view((await d.store.byId(r.id))!);
     },
     async destroy(userId: string, name: string) {
       const r = await mine(userId, name);
@@ -396,6 +552,8 @@ export function createDbService(d: DbDeps) {
         id: r.id,
         rev: r.rev,
         kind: "db",
+        // A resize is the same job as a create: `c0mpute db create` redeploys an
+        // existing database at the size given and keeps its data and tokens.
         action: r.pending === "destroy" ? "db-destroy" : "db-create",
         name: r.app_name,
         db: { engine: r.engine, memory_mb: r.memory_mb, cpus: r.millicpus / 1000, replicas: r.replicas },
@@ -416,6 +574,22 @@ export function createDbService(d: DbDeps) {
         return { ok: true };
       }
       if (b.ok !== true) {
+        if (r.pending === "scale") {
+          // The database is still up at its old size: put that back and say why.
+          await d.store.patch(r.id, rev, {
+            status: "ready",
+            pending: null,
+            claimed_at: null,
+            memory_mb: r.prev_memory_mb ?? r.memory_mb,
+            millicpus: r.prev_millicpus ?? r.millicpus,
+            prev_memory_mb: null,
+            prev_millicpus: null,
+            scaled_at: new Date().toISOString(),
+            error: `the resize failed: ${text(b.error, 500) ?? "the job failed"}`,
+            progress: null,
+          });
+          return { ok: true };
+        }
         await d.store.patch(r.id, rev, { status: "failed", pending: null, claimed_at: null, error: text(b.error, 600) ?? "the job failed", progress: null });
         return { ok: true };
       }
@@ -437,6 +611,7 @@ export function createDbService(d: DbDeps) {
         ro_token_sealed: ro ? d.sealer.seal(ro, aad(r, "ro")) : null,
         error: null,
         progress: text(b.note, 300),
+        ...(r.pending === "scale" ? { scaled_at: new Date().toISOString(), prev_memory_mb: null, prev_millicpus: null } : {}),
       });
       return { ok: true };
     },

@@ -21,7 +21,7 @@
 
 import type { Row, Sql } from "../chat/store";
 import { APPS_SCHEMA } from "../disk/apps";
-import { DB_SCHEMA } from "./service";
+import { ensureDbSchema } from "./service";
 
 export const BILLING_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS c0_database_charges (
@@ -112,7 +112,8 @@ export function createBillingStore(sql: Sql, now: () => Date = () => new Date())
   let ready: Promise<void> | null = null;
   const ensure = () =>
     (ready ??= (async () => {
-      for (const q of [...DB_SCHEMA, ...APPS_SCHEMA, ...BILLING_SCHEMA]) await sql.run(q);
+      await ensureDbSchema(sql);
+      for (const q of [...APPS_SCHEMA, ...BILLING_SCHEMA]) await sql.run(q);
     })().catch((e) => {
       ready = null;
       throw e;

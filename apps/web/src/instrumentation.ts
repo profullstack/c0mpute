@@ -83,6 +83,13 @@ export async function register() {
   } catch (e) {
     console.error("database billing: could not start", e);
   }
+  // Account databases (DIP 0047 phase 3): step memory and CPU with the load.
+  try {
+    const { startDbAutoscale } = await import("./lib/databases/autoscale-runner");
+    startDbAutoscale();
+  } catch (e) {
+    console.error("database autoscale: could not start", e);
+  }
   // Rent-a-dbadmin (DIP 0045): run the database checks that are due.
   try {
     const { startDbadmins } = await import("./lib/dbadmin/server");

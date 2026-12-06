@@ -153,6 +153,34 @@ another database. `GET /api/v1/databases/<name>` shows `billing`: charged,
 unpaid, hours. A database you deploy with your own key (`c0mpute db create`)
 is still metered only.
 
+## Autoscaling
+
+A database made from an account sizes itself (DIP 0047 phase 3). Once an
+hour c0mpute.com looks at what it used of the size it has:
+
+- **Up one step** when the hour averaged over 70% of its CPU, over 85% of its
+  memory, or Postgres found under 95% of the pages it wanted in memory.
+- **Down one step** after an idle hour (under 10% CPU): CPU first, memory too
+  when under 40% of it was in use.
+
+Steps are 256, 512, 1024, 2048 MiB and 0.25, 0.5, 1, 2 CPU. It never goes
+past the max you set (default: the largest size) and never goes down within
+6 hours of the last resize. Every step restarts the database once, on the
+same data and the same tokens. You pay for what it uses at the size it has,
+so a bigger size only costs more when the database is actually busier.
+
+```
+PATCH /api/v1/databases/<name>
+  {"autoscale": false}                      leave it at the size it has
+  {"max_memory_mb": 1024, "max_cpus": 1}    how far up it may go
+  {"memory_mb": 1024, "cpus": 1}            resize now
+```
+
+`GET /api/v1/databases/<name>` shows `autoscale`: on or off, the max, and
+when and why it last resized. While a resize is in flight the status is
+`scaling` and the database keeps answering until it restarts. A database you
+deployed with your own key is resized with `c0mpute db scale`.
+
 ## Limits today (DIP 0047 phase 1)
 
 - **HTTP only.** No `postgres://` URL yet (phase 2), so no `psql` or
