@@ -136,6 +136,8 @@ describe("operator.sh on Linux", () => {
     expect(cfg).toContain("desktop_usd_per_hour = 0.06");
     expect(cfg).toContain(`max_bytes = ${50 * 1024 ** 3}`);
     expect(cfg).toContain(`root = "${r.home}/.local/share/c0mpute"`);
+    // Storage is capped at the same size as hosting: uncapped, it takes data until the disk is full.
+    expect(cfg).toContain(`cap_bytes = ${50 * 1024 ** 3}`);
     // The root-owned guard copy, and the unit that re-copies it when c0mpute upgrades itself.
     expect(r.log).toContain(`install -m 0755 -o root -g root ${r.home}/.c0mpute/bin/c0mpute /usr/local/libexec/c0mpute-guard/c0mpute`);
     const sync = readFileSync(join(r.root, "etc/systemd/system/c0mpute-guard-sync.path"), "utf8");
@@ -200,6 +202,22 @@ describe("operator.sh on Linux", () => {
     });
     expect(again.exitCode).toBe(0);
     expect(readFileSync(cfgPath, "utf8").match(/^roles = .*$/m)![0]).toBe(after.match(/^roles = .*$/m)![0]);
+  }, 30_000);
+
+  test("a storage table with no cap gets one; a cap that is already set is left alone", () => {
+    const first = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting", "--hosting-gib", "20"]);
+    const cfgPath = join(first.home, ".config/c0mpute/config.toml");
+    const env = { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" };
+    // An older config: storage on, no cap.
+    writeFileSync(cfgPath, readFileSync(cfgPath, "utf8").replace(/^cap_bytes = .*\n/m, ""));
+    expect(readFileSync(cfgPath, "utf8")).not.toContain("cap_bytes");
+    expect(Bun.spawnSync(["bash", SCRIPT, "--services", "storage,hosting", "--hosting-gib", "30"], { env }).exitCode).toBe(0);
+    expect(readFileSync(cfgPath, "utf8")).toContain(`cap_bytes = ${30 * 1024 ** 3}`);
+    // Run again with another size: the cap you have is yours.
+    expect(Bun.spawnSync(["bash", SCRIPT, "--services", "storage,hosting", "--hosting-gib", "90"], { env }).exitCode).toBe(0);
+    const after = readFileSync(cfgPath, "utf8");
+    expect(after).toContain(`cap_bytes = ${30 * 1024 ** 3}`);
+    expect(after.match(/^cap_bytes/gm)!.length).toBe(1);
   }, 30_000);
 
   test("--services picks exactly those: storage and hosting alone drops the standard jobs and needs no Docker or guard", () => {
