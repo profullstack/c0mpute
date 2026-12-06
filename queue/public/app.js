@@ -12,10 +12,11 @@ let me = null;
 let uploading = false;
 
 // A sign-in link carries the key after the # (never sent to the server): keep it, then hide it.
-{
+function takeKey() {
   const m = /[#&]key=([\w-]+)/.exec(location.hash);
-  if (m) { store.key = m[1]; history.replaceState(null, '', location.pathname); }
+  if (m) { store.key = m[1]; me = null; history.replaceState(null, '', location.pathname); }
 }
+takeKey();
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const dur = (s) => (s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
@@ -238,7 +239,7 @@ async function route() {
 }
 
 signout.onclick = () => { store.key = ''; me = null; location.hash = '#/'; route(); };
-addEventListener('hashchange', route);
+addEventListener('hashchange', () => { takeKey(); route(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) route(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 route();
