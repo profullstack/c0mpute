@@ -312,7 +312,7 @@ pub fn plan_counting(
             .iter()
             .filter(|p| !all.contains(p) && !takers.contains(p))
             .filter(|p| !hs.iter().any(|h| same_machine(&machines, h, p)))
-            .filter(|p| map.room_of(p).is_some_and(|r| r >= need))
+            .filter(|p| map.striped_room_of(p).is_some_and(|r| r >= need))
             .cloned()
             .collect();
         // One candidate per machine too, or two nodes on one box would
@@ -321,7 +321,7 @@ pub fn plan_counting(
         if !candidates.iter().any(|p| p == me) {
             // Not announced yet (or too full): only count ourselves when we
             // have not said we are full.
-            if map.room_of(me).is_some_and(|r| r < need) {
+            if map.striped_room_of(me).is_some_and(|r| r < need) {
                 continue;
             }
             // Or another node on this box stands for it.

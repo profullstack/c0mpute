@@ -132,11 +132,102 @@ pub const DROP_STANDING_SPAN: Duration = Duration::from_secs(6 * 3600);
 const MAX_PARTIAL_HOLDINGS: usize = 1024;
 const PARTIAL_HOLDING_TTL: Duration = Duration::from_secs(120);
 
-/// Whether part `part` of a `parts`-part holding list may be added to one
-/// that has `got` parts so far.
-fn holding_part_fits(part: u32, parts: u32, got: u32) -> bool {
-    part < parts && got < parts
+/// One peer's holding list, put together from its parts.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HoldingList {
+    sites: HashMap<String, (String, u64)>,
+    groups: HashMap<String, BTreeSet<u32>>,
+    shared: HashSet<String>,
 }
+
+/// A list under way: which announcement, when it began, how many parts it
+/// has, and the parts so far.
+struct PartialHolding {
+    ann: Option<u64>,
+    began: Instant,
+    parts: u32,
+    got: BTreeSet<u32>,
+    list: HoldingList,
+}
+
+/// Multi-part holding lists being put together, one per announcing peer.
+///
+/// A list counts only when every one of its parts is in. Before, the last
+/// part completed a list whatever came before it, so a tail part that
+/// arrived without its head (the head lost, two announcements of one node
+/// interleaved, parts overtaking each other between mesh paths) replaced the
+/// peer's whole list with the tail alone: a node holding 232 sites was heard
+/// to hold 32 for as long as it took the next list to arrive, and every site
+/// in the head lost a copy in the meantime (2026-12-06, c0mpute#751).
+///
+/// Parts that carry an announcement id (`ann`) may arrive in any order; a
+/// part of another announcement starts over. Parts without one (older nodes)
+/// count only in order, 0 first. Each list is a peer's word, so neither the
+/// number of lists under way nor the time one may take is open-ended.
+#[derive(Default)]
+struct HoldingParts {
+    lists: HashMap<String, PartialHolding>,
+}
+
+impl HoldingParts {
+    /// Add one part. Returns the whole list when this part completes it.
+    fn add(
+        &mut self,
+        source: &str,
+        ann: Option<u64>,
+        part: u32,
+        parts: u32,
+        sites: Vec<Held>,
+        now: Instant,
+    ) -> Option<HoldingList> {
+        let parts = parts.clamp(1, 1000);
+        self.lists.retain(|_, l| now.duration_since(l.began) < PARTIAL_HOLDING_TTL);
+        if part >= parts {
+            self.lists.remove(source);
+            return None;
+        }
+        let continues = self.lists.get(source).is_some_and(|l| {
+            l.parts == parts
+                && l.ann == ann
+                && !l.got.contains(&part)
+                // Without an id nothing ties a part to its list but its place.
+                && (ann.is_some() || part == l.got.len() as u32)
+        });
+        if !continues {
+            self.lists.remove(source);
+            // A list starts with any part when its parts say which list
+            // they are of, else with part 0 only.
+            if (ann.is_none() && part != 0) || self.lists.len() >= MAX_PARTIAL_HOLDINGS {
+                return None;
+            }
+            self.lists.insert(
+                source.to_string(),
+                PartialHolding { ann, began: now, parts, got: BTreeSet::new(), list: HoldingList::default() },
+            );
+        }
+        let l = self.lists.get_mut(source)?;
+        l.got.insert(part);
+        for s in sites.into_iter().take(SITES_PER_MESSAGE) {
+            if let Some(g) = &s.groups {
+                // An unreadable bitmap: skip the entry rather than count
+                // the peer as holding everything.
+                let Some(gs) = stripe::decode_groups(g) else {
+                    continue;
+                };
+                l.list.groups.insert(s.site_id.clone(), gs);
+            }
+            if s.shared {
+                l.list.shared.insert(s.site_id.clone());
+            }
+            l.list.sites.insert(s.site_id, (s.manifest, s.seq));
+        }
+        if l.got.len() as u32 == l.parts {
+            return self.lists.remove(source).map(|l| l.list);
+        }
+        None
+    }
+}
+
 /// Bytes of site entries per holding message (group bitmaps make entries of
 /// striped sites larger than the rest).
 const HOLDING_MESSAGE_BYTES: usize = 40 * 1024;
@@ -220,6 +311,18 @@ pub enum HostingMsg {
         /// nodes (they are told apart by address only).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
+        /// Which announcement this part belongs to: the same number on every
+        /// part of one list, another on the next list. With it a receiver
+        /// puts a list together whatever order the parts arrive in, and never
+        /// mixes two lists. Absent from older nodes: their parts count only
+        /// in order ([`HoldingParts`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ann: Option<u64>,
+        /// Bytes of `room` it gives to groups of striped sites: it keeps
+        /// part of its budget for whole sites ([`striped_room`]). Absent
+        /// from older nodes (all of `room`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_striped: Option<u64>,
     },
     /// A signed availability receipt (proof-of-storage challenge result).
     /// Older nodes do not know this variant and skip it.
@@ -318,6 +421,9 @@ struct Inner {
     reserving: std::sync::atomic::AtomicU64,
     /// Serializes admission (check, then reserve).
     admit: tokio::sync::Mutex<()>,
+    /// Serializes holding announcements: the parts of two lists sent at once
+    /// would arrive interleaved. Holds the id of the last one sent.
+    announcing: tokio::sync::Mutex<u64>,
     /// Per-peer speed and load for multi-source fetching.
     stats: fetch::Stats,
     /// Group layouts of striped manifests, by manifest hash.
@@ -427,6 +533,26 @@ pub const RPC_RECORD: &str = "hosting.record";
 /// The hosting service: one per node. Cheap to clone.
 #[derive(Clone)]
 pub struct Hosting(Arc<Inner>);
+
+/// One hosting peer as this node last heard it ([`Hosting::peer_table`]).
+#[derive(Clone, Debug, Serialize)]
+pub struct PeerInfo {
+    pub peer: String,
+    /// It hosts (its copies count); false for a publisher seeding a site.
+    pub hosts: bool,
+    /// It said it cannot take another copy.
+    pub full: bool,
+    /// Whole GiB it said it can still take.
+    pub room_gib: Option<u64>,
+    /// Bytes it said it can still take.
+    pub room: Option<u64>,
+    /// Its failure domain (machine and disk), when it says.
+    pub machine: Option<String>,
+    /// Site versions it announced holding.
+    pub sites: usize,
+    pub heard_secs_ago: Option<u64>,
+    pub addrs: Vec<String>,
+}
 
 /// Options for [`Hosting::start`].
 pub struct Options {
@@ -601,6 +727,7 @@ impl Hosting {
             admit: tokio::sync::Mutex::new(()),
             stats: fetch::Stats::default(),
             layouts: RwLock::new(HashMap::new()),
+            announcing: tokio::sync::Mutex::new(rand::random()),
             short_since: std::sync::Mutex::new(HashMap::new()),
             over_since: std::sync::Mutex::new(HashMap::new()),
             unproven_since: std::sync::Mutex::new(HashMap::new()),
@@ -716,11 +843,8 @@ impl Hosting {
         let h = self.clone();
         let mut rx = self.0.net.messages();
         tokio::spawn(async move {
-            // Partial holding lists from multi-part announcements.
-            type Part = (u32, HashMap<String, (String, u64)>, HashMap<String, BTreeSet<u32>>, HashSet<String>);
-            let mut partial: HashMap<String, Part> = HashMap::new();
-            // When each unfinished list began: one that never completes goes.
-            let mut partial_at: HashMap<String, Instant> = HashMap::new();
+            // Unfinished multi-part holding lists.
+            let mut partial = HoldingParts::default();
             loop {
                 let msg: GossipMessage = match rx.recv().await {
                     Ok(m) => m,
@@ -756,6 +880,8 @@ impl Hosting {
                         room_gib,
                         room,
                         machine,
+                        ann,
+                        room_striped,
                     } => {
                         if let Some(pid) = msg.source {
                             for a in addrs.iter().take(8) {
@@ -764,66 +890,29 @@ impl Hosting {
                                 }
                             }
                         }
-                        let parts = parts.clamp(1, 1000);
-                        partial_at.retain(|_, at| at.elapsed() < PARTIAL_HOLDING_TTL);
-                        partial.retain(|s, _| partial_at.contains_key(s));
-                        let got = if part == 0 { 0 } else { partial.get(&source).map(|e| e.0).unwrap_or(0) };
-                        // A part past the count it states, more parts than it
-                        // states, or one more unfinished list than we keep:
-                        // the list so far is dropped, not grown.
-                        if !holding_part_fits(part, parts, got)
-                            || (!partial.contains_key(&source) && partial.len() >= MAX_PARTIAL_HOLDINGS)
-                        {
-                            partial.remove(&source);
-                            partial_at.remove(&source);
+                        let Some(list) = partial.add(&source, ann, part, parts, sites, Instant::now()) else {
                             continue;
-                        }
-                        let entry = partial
-                            .entry(source.clone())
-                            .or_insert((0, HashMap::new(), HashMap::new(), HashSet::new()));
-                        if part == 0 {
-                            *entry = (0, HashMap::new(), HashMap::new(), HashSet::new());
-                            partial_at.insert(source.clone(), Instant::now());
-                        }
-                        partial_at.entry(source.clone()).or_insert_with(Instant::now);
-                        for s in sites.into_iter().take(SITES_PER_MESSAGE) {
-                            if let Some(g) = &s.groups {
-                                // An unreadable bitmap: skip the entry rather
-                                // than count the peer as holding everything.
-                                let Some(gs) = stripe::decode_groups(g) else {
-                                    continue;
-                                };
-                                entry.2.insert(s.site_id.clone(), gs);
-                            }
-                            if s.shared {
-                                entry.3.insert(s.site_id.clone());
-                            }
-                            entry.1.insert(s.site_id, (s.manifest, s.seq));
-                        }
-                        entry.0 += 1;
-                        if part + 1 >= parts {
-                            let (_, all, groups, shared) = partial.remove(&source).unwrap_or_default();
-                            partial_at.remove(&source);
-                            let price = price.as_deref().and_then(|p| crate::payments::parse_usd(p).ok());
-                            let payout = payout.filter(|p| p.valid());
-                            let addrs: Vec<String> = addrs.into_iter().take(8).collect();
-                            let mut map = h.0.map.write().await;
-                            map.apply_holding_full(
-                                &source,
-                                all,
-                                groups,
-                                Instant::now(),
-                                hosts,
-                                price,
-                                payout,
-                                room,
-                                addrs,
-                            );
-                            map.set_full(&source, full);
-                            map.set_room(&source, room_gib);
-                            map.set_machine(&source, machine.filter(|m| m.len() <= 64));
-                            map.set_shared(&source, shared);
-                        }
+                        };
+                        let price = price.as_deref().and_then(|p| crate::payments::parse_usd(p).ok());
+                        let payout = payout.filter(|p| p.valid());
+                        let addrs: Vec<String> = addrs.into_iter().take(8).collect();
+                        let mut map = h.0.map.write().await;
+                        map.apply_holding_full(
+                            &source,
+                            list.sites,
+                            list.groups,
+                            Instant::now(),
+                            hosts,
+                            price,
+                            payout,
+                            room,
+                            addrs,
+                        );
+                        map.set_full(&source, full);
+                        map.set_room(&source, room_gib);
+                        map.set_room_striped(&source, room_striped);
+                        map.set_machine(&source, machine.filter(|m| m.len() <= 64));
+                        map.set_shared(&source, list.shared);
                     }
                     HostingMsg::Receipt { receipt } => {
                         h.0.map.write().await.apply_receipt(receipt);
@@ -850,6 +939,12 @@ impl Hosting {
 
     /// Announce what this node holds, and count itself in its own map.
     pub async fn announce_holding(&self) {
+        // One list at a time, in the order they were read from the catalog:
+        // this is called from the announcer and after every copy taken or
+        // let go, and the parts of two lists must not go out interleaved.
+        let mut ann = self.0.announcing.lock().await;
+        *ann = ann.wrapping_add(1);
+        let ann_id = *ann;
         let (held, mine, my_groups): (
             Vec<Held>,
             HashMap<String, (String, u64)>,
@@ -884,6 +979,12 @@ impl Hosting {
         } else {
             None
         };
+        let room_striped = if self.0.hosts { Some(self.room_striped().await) } else { None };
+        // The disk's d1sks listing states the same room (not for a pretend
+        // disk: tests run many nodes in one process).
+        if let (Some(r), None) = (room, self.0.disk_override) {
+            crate::opendisk::note_hosting_room(r);
+        }
         let full = room.is_some_and(|r| r < FULL_HEADROOM_BYTES);
         let room_gib = room.map(|r| r / GIB_BYTES);
         if !self.0.hosts && mine.is_empty() {
@@ -919,6 +1020,7 @@ impl Hosting {
             let mut map = self.0.map.write().await;
             map.set_full(&self.0.me, full);
             map.set_room(&self.0.me, room_gib);
+            map.set_room_striped(&self.0.me, room_striped);
             map.set_machine(&self.0.me, machine.clone());
             let shared = held.iter().filter(|h| h.shared).map(|h| h.site_id.clone()).collect();
             map.set_shared(&self.0.me, shared);
@@ -952,6 +1054,8 @@ impl Hosting {
                 room_gib,
                 room,
                 machine: machine.clone(),
+                ann: Some(ann_id),
+                room_striped,
             })
             .await;
         }
@@ -981,23 +1085,36 @@ impl Hosting {
 
     /// Bytes this node holds for the network (striped sites: the groups held).
     async fn held_bytes(&self) -> u64 {
+        let (whole, striped) = self.held_split().await;
+        whole + striped
+    }
+
+    /// Bytes held of sites held whole, and of groups of striped sites.
+    async fn held_split(&self) -> (u64, u64) {
         let (recs, stripes): (Vec<SiteRecord>, HashMap<String, BTreeSet<u32>>) = {
             let cat = self.0.catalog.read().await;
             (cat.sites.values().cloned().collect(), cat.stripes.clone())
         };
-        let mut total = 0;
+        let (mut whole, mut striped) = (0u64, 0u64);
         for r in recs {
-            total += match stripes.get(&r.site_id) {
-                Some(gs) => match self.layout(&r).await {
-                    Ok(l) => l.bytes_of(gs),
-                    Err(_) => {
-                        gs.len() as u64 * (stripe::GROUP_CHUNKS * site::FILE_CHUNK_BYTES) as u64
+            match stripes.get(&r.site_id) {
+                Some(gs) => {
+                    striped += match self.layout(&r).await {
+                        Ok(l) => l.bytes_of(gs),
+                        Err(_) => gs.len() as u64 * (stripe::GROUP_CHUNKS * site::FILE_CHUNK_BYTES) as u64,
                     }
-                },
-                None => r.size,
-            };
+                }
+                None => whole += r.size,
+            }
         }
-        total
+        (whole, striped)
+    }
+
+    /// Bytes this node can still take of striped sites ([`striped_room`]).
+    pub async fn room_striped(&self) -> u64 {
+        let (whole, striped) = self.held_split().await;
+        let budget = self.budget_with(whole + striped);
+        striped_room(budget, striped, self.room().await)
     }
 
     /// (free, total) bytes of the disk the chunk store is on.
@@ -1108,7 +1225,7 @@ impl Hosting {
             let mut short: Vec<&SiteRecord> = map
                 .records
                 .values()
-                .filter(|r| !held.contains(&r.site_id) && map.holders(&r.site_id).len() < TARGET_REPLICAS)
+                .filter(|r| !held.contains(&r.site_id) && map.distinct_holders(&r.site_id).len() < TARGET_REPLICAS)
                 .collect();
             short.sort_by(|a, b| b.seq.cmp(&a.seq));
             recs.extend(short.into_iter().take(SHORT_RECORDS_PER_ROUND).cloned());
@@ -1180,9 +1297,12 @@ impl Hosting {
 
     /// One pass: prune silent peers, then replicate, update or drop.
     pub async fn repair_once(&self) {
-        // A full node does not put itself forward for new copies (it would be
-        // chosen, fail, and hold the slot from the next ranked node).
-        let can_take = self.0.hosts && !self.is_full().await;
+        // A node puts itself forward for the copies it has room for (one
+        // without room would be chosen, fail, and hold the slot from the
+        // next ranked node): placement reads that from the map, where this
+        // node's own entry gets its room as of now.
+        let can_take = self.0.hosts;
+        let my_room = if can_take { Some(self.room().await) } else { None };
         let mut asks = Asks::new(self.0.proving.lock().expect("proving").clone());
         let (whole, striped, volunteer): (Vec<(SiteRecord, Action)>, Vec<SiteRecord>, Vec<SiteRecord>) = {
             let mut map = self.0.map.write().await;
@@ -1192,6 +1312,16 @@ impl Hosting {
             let gap = self.standing_gap();
             map.prune(now, self.0.timing.holder_ttl);
             map.prune_proofs(now, ttl.max(self.standing_span()));
+            if let Some(r) = my_room {
+                map.set_room_bytes(&self.0.me, Some(r));
+                map.set_room(&self.0.me, Some(r / GIB_BYTES));
+                map.set_full(&self.0.me, r < FULL_HEADROOM_BYTES);
+            }
+            self.0
+                .short_since
+                .lock()
+                .expect("short_since")
+                .retain(|(s, _), _| map.records.contains_key(s));
             self.0
                 .over_since
                 .lock()
@@ -1217,10 +1347,14 @@ impl Hosting {
                 }
                 let holders = map.holders(&r.site_id);
                 let trim = self.trim_due(&r.site_id, WHOLE, holders.len(), now);
+                // A site short of copies (on distinct machines) for a while
+                // lets in one more candidate per period, so a chosen node
+                // that never takes its copy does not stall it.
+                let widen = self.widen_whole(&r.site_id, map.distinct_holders(&r.site_id).len(), now);
                 // An announced holder fills a slot once it has proven its
                 // copy; announcing alone is free.
                 let proven = |p: &str| p == self.0.me || map.proven(&r.site_id, p, now, now_secs, ttl);
-                let a = replicas::decide_counting(
+                let a = replicas::decide_widening(
                     &map,
                     &r.site_id,
                     &self.0.me,
@@ -1228,11 +1362,21 @@ impl Hosting {
                     TARGET_REPLICAS,
                     MAX_REPLICAS,
                     trim,
+                    widen,
                     &proven,
                 );
                 let short_on_claims = || {
-                    replicas::decide(&map, &r.site_id, &self.0.me, can_take, TARGET_REPLICAS, MAX_REPLICAS, trim)
-                        == Action::Replicate
+                    replicas::decide_widening(
+                        &map,
+                        &r.site_id,
+                        &self.0.me,
+                        can_take,
+                        TARGET_REPLICAS,
+                        MAX_REPLICAS,
+                        trim,
+                        widen,
+                        &|_| true,
+                    ) == Action::Replicate
                 };
                 if a == Action::Replicate && !short_on_claims() {
                     // Only unproven announcements stand between this node
@@ -1561,6 +1705,21 @@ impl Hosting {
         }
     }
 
+    /// How many more candidates than a whole site is short of may take a
+    /// copy now: one more for every [`WIDEN_AFTER`] it has stayed under
+    /// [`TARGET_REPLICAS`] `copies` without a break (as for a group of a
+    /// striped site).
+    fn widen_whole(&self, site_id: &str, copies: usize, now: Instant) -> usize {
+        let mut short = self.0.short_since.lock().expect("short_since");
+        let key = (site_id.to_string(), WHOLE);
+        if copies >= TARGET_REPLICAS {
+            short.remove(&key);
+            return 0;
+        }
+        let since = *short.entry(key).or_insert(now);
+        widen_by(now.duration_since(since), self.0.timing.holder_ttl)
+    }
+
     /// Whether a site ([`WHOLE`]) or one group of a striped site, now at
     /// `copies` live copies, may shed a free copy down toward the target.
     ///
@@ -1800,6 +1959,17 @@ impl Hosting {
                 held / GIB_BYTES,
                 budget / GIB_BYTES
             );
+        }
+        if stripe::is_striped(rec.size) {
+            let (_, striped) = self.held_split().await;
+            if striped.saturating_add(reserving).saturating_add(extra) > budget.saturating_sub(whole_site_reserve(budget)) {
+                bail!(
+                    "the rest of this node's hosting budget is kept for sites under {} GiB ({} GiB of {} GiB)",
+                    site::STRIPE_ABOVE / GIB_BYTES,
+                    whole_site_reserve(budget) / GIB_BYTES,
+                    budget / GIB_BYTES
+                );
+            }
         }
         let (disk_free, disk_total) = self.disk();
         if !leaves_free_floor(disk_free, disk_total, extra.saturating_add(reserving)) {
@@ -2539,6 +2709,12 @@ impl Hosting {
         self.0.map.read().await.holders(site_id)
     }
 
+    /// Copies of a whole site's current version: its holders, one per
+    /// machine (two nodes on one box are one copy).
+    pub async fn copies(&self, site_id: &str) -> usize {
+        self.0.map.read().await.distinct_holders(site_id).len()
+    }
+
     /// Hosting peers heard announcing themselves on the gossip within the
     /// holder TTL, sorted (this node included when it hosts).
     pub async fn live_hosts(&self) -> Vec<String> {
@@ -2649,9 +2825,34 @@ impl Hosting {
         let mut v: Vec<(SiteRecord, usize)> = map
             .records
             .values()
-            .map(|r| (r.clone(), map.holders(&r.site_id).len()))
+            .map(|r| (r.clone(), map.distinct_holders(&r.site_id).len()))
             .collect();
         v.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        v
+    }
+
+    /// What this node has heard each hosting peer announce, biggest room
+    /// first: the facts placement works from ([`replicas::decide_counting`]).
+    /// For operators asking why a site is short of copies.
+    pub async fn peer_table(&self) -> Vec<PeerInfo> {
+        let map = self.0.map.read().await;
+        let now = Instant::now();
+        let mut v: Vec<PeerInfo> = map
+            .peers
+            .iter()
+            .map(|(p, h)| PeerInfo {
+                peer: p.clone(),
+                hosts: h.hosts,
+                full: h.full,
+                room_gib: h.room_gib,
+                room: h.room,
+                machine: h.machine.clone(),
+                sites: h.sites.len(),
+                heard_secs_ago: h.seen.map(|t| now.duration_since(t).as_secs()),
+                addrs: h.addrs.clone(),
+            })
+            .collect();
+        v.sort_by(|a, b| b.room_gib.cmp(&a.room_gib).then(a.peer.cmp(&b.peer)));
         v
     }
 
@@ -3763,6 +3964,7 @@ impl Hosting {
         Router::new()
             .route("/hosting/v1/sites", get(list_sites))
             .route("/hosting/v1/dues", get(list_dues))
+            .route("/hosting/v1/peers", get(list_peers))
             .route("/hosting/v1/sites/{site}/resolve", get(edge_api::resolve))
             .route("/hosting/v1/sites/{site}/chunks/{hash}", get(edge_api::chunk))
             .route("/s/{site}", get(redirect_site_root))
@@ -3854,6 +4056,19 @@ fn answer_passes(right_bytes: bool, read_from_us_meanwhile: bool) -> bool {
     right_bytes && !read_from_us_meanwhile
 }
 
+/// How far the fill of a whole site that has been short for `short_for` is
+/// widened: by one more candidate per [`WIDEN_AFTER`]. Tests shrink
+/// [`Timing`] to seconds; there the period is three holder TTLs, long enough
+/// that a copy under way is not joined by a fourth node.
+fn widen_by(short_for: Duration, holder_ttl: Duration) -> usize {
+    let period = if holder_ttl >= Timing::default().holder_ttl {
+        WIDEN_AFTER
+    } else {
+        (holder_ttl * 3).max(Duration::from_secs(1))
+    };
+    (short_for.as_millis() / period.as_millis()) as usize
+}
+
 /// [`Hosting::fill_due`] on its table of clocks: true once `site_id`'s clock
 /// has run for `grace`. The clock starts the first round the site's unproven
 /// holders were all asked (`asked`): a site only some of whose holders could
@@ -3933,6 +4148,30 @@ const MAX_SAVED_RECORDS: usize = 20_000;
 
 /// Room a node must have beyond its floor/budget to call itself not full.
 const FULL_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The most of a node's hosting budget kept for whole sites.
+const WHOLE_SITE_RESERVE_MAX: u64 = 16 * GIB_BYTES;
+
+/// The part of a hosting budget striped sites do not get: a fifth of it, at
+/// most [`WHOLE_SITE_RESERVE_MAX`].
+///
+/// A striped site is many GiB and takes every byte a node offers; two of
+/// them (about 930 GiB, three copies wanted) had filled every node of the
+/// network but two to the last MiB, and from then on no site of any size got
+/// a third copy (2026-12-06, c0mpute#751). Whole sites are small (under
+/// [`site::STRIPE_ABOVE`]) and many: this is the room they always find.
+fn whole_site_reserve(budget: u64) -> u64 {
+    (budget / 5).min(WHOLE_SITE_RESERVE_MAX)
+}
+
+/// Bytes a node can still take of striped sites: they fill its `budget` up
+/// to the [`whole_site_reserve`], and never more than its `room`.
+fn striped_room(budget: u64, held_striped: u64, room: u64) -> u64 {
+    budget
+        .saturating_sub(whole_site_reserve(budget))
+        .saturating_sub(held_striped)
+        .min(room)
+}
 
 /// Free space a node keeps on the disk it stores on: 5% of it, between
 /// 10 and 50 GiB. Hosting and seeding both stop taking data below it.
@@ -4157,6 +4396,14 @@ async fn list_dues(State(h): State<Hosting>, Query(q): Query<DuesQuery>) -> Resp
     axum::Json(serde_json::json!({ "from": from, "to": to, "dues": dues })).into_response()
 }
 
+/// What this node has heard each hosting peer announce: who hosts, the room
+/// each says it has, its machine, how many sites it holds. The same facts
+/// travel on the public gossip; here they answer "why is this site short of
+/// copies" without joining it.
+async fn list_peers(State(h): State<Hosting>) -> Response {
+    axum::Json(serde_json::json!({ "target_copies": TARGET_REPLICAS, "peers": h.peer_table().await })).into_response()
+}
+
 async fn list_sites(State(h): State<Hosting>) -> Response {
     let mut sites: Vec<serde_json::Value> = Vec::new();
     for (r, copies) in h.sites().await {
@@ -4181,6 +4428,10 @@ async fn list_sites(State(h): State<Hosting>) -> Response {
         if !refused.is_empty() {
             v["refused"] = serde_json::json!(refused.iter().map(|t| t.count).sum::<usize>());
             v["refused_by"] = serde_json::json!(refused);
+        }
+        if health.is_none() && copies < TARGET_REPLICAS {
+            // A whole site short of copies: which nodes hold it.
+            v["holders"] = serde_json::json!(h.holders(&r.site_id).await);
         }
         if let Some(x) = health {
             v["striped"] = serde_json::json!(true);
@@ -4595,13 +4846,86 @@ mod tests {
 
     #[test]
     fn a_holding_part_past_its_own_count_does_not_grow_the_list() {
-        assert!(holding_part_fits(0, 1, 0));
-        assert!(holding_part_fits(2, 3, 2));
-        assert!(!holding_part_fits(3, 3, 0), "part index past the count it states");
-        assert!(!holding_part_fits(1, 1000, 1000), "more parts than it states");
+        let now = Instant::now();
+        let mut p = HoldingParts::default();
+        assert_eq!(p.add("a", None, 0, 1, held(0..3), now).map(|l| l.sites.len()), Some(3));
+        assert!(p.add("a", None, 3, 3, held(0..3), now).is_none(), "part index past the count it states");
+        assert!(p.lists.is_empty());
         // The repeat-forever shape: part 1 of 3, again and again.
-        assert!(holding_part_fits(1, 3, 2));
-        assert!(!holding_part_fits(1, 3, 3));
+        assert!(p.add("a", None, 0, 3, held(0..3), now).is_none());
+        assert!(p.add("a", None, 1, 3, held(3..6), now).is_none());
+        for _ in 0..10 {
+            assert!(p.add("a", None, 1, 3, held(6..9), now).is_none());
+        }
+        assert!(p.lists.is_empty(), "a repeated part drops the list instead of growing it");
+        // A list nobody finishes does not stay.
+        assert!(p.add("a", Some(1), 0, 2, held(0..3), now).is_none());
+        assert!(p.add("b", Some(1), 0, 1, held(0..1), now + PARTIAL_HOLDING_TTL).is_some());
+        assert!(p.lists.is_empty());
+    }
+
+    fn held(ids: std::ops::Range<usize>) -> Vec<Held> {
+        ids.map(|i| Held {
+            site_id: format!("site{i}"),
+            manifest: "m".into(),
+            seq: 1,
+            groups: None,
+            shared: false,
+        })
+        .collect()
+    }
+
+    /// c0mpute#751: a node holding more than [`SITES_PER_MESSAGE`] sites
+    /// announces in parts, and the last part used to complete a list on its
+    /// own. Heard without the first part, it replaced the peer's 232 sites
+    /// with the 32 of the tail, and every site in the head lost a copy until
+    /// the next list came.
+    #[test]
+    fn the_tail_of_a_holding_list_is_never_taken_for_the_whole_list() {
+        let now = Instant::now();
+        // An older node (no announcement id): the tail alone, the head lost.
+        let mut p = HoldingParts::default();
+        assert!(p.add("a", None, 1, 2, held(200..232), now).is_none());
+        assert!(p.lists.is_empty());
+        // Head then tail: the whole list.
+        assert!(p.add("a", None, 0, 2, held(0..200), now).is_none());
+        let l = p.add("a", None, 1, 2, held(200..232), now).expect("complete");
+        assert_eq!(l.sites.len(), 232);
+        // Two lists of an older node sent at once: head, head, tail, tail.
+        // The first tail completes one list; the stray second tail is no list.
+        assert!(p.add("a", None, 0, 2, held(0..200), now).is_none());
+        assert!(p.add("a", None, 0, 2, held(0..200), now).is_none());
+        assert_eq!(p.add("a", None, 1, 2, held(200..232), now).map(|l| l.sites.len()), Some(232));
+        assert!(p.add("a", None, 1, 2, held(200..232), now).is_none());
+        assert!(p.lists.is_empty());
+        // Parts that overtook each other: without an id the list is lost
+        // (and the peer keeps what it said last), never cut short.
+        assert!(p.add("a", None, 1, 2, held(200..232), now).is_none());
+        assert!(p.add("a", None, 0, 2, held(0..200), now).is_none());
+        assert_eq!(p.lists.len(), 1, "waiting for a tail that already went by");
+    }
+
+    #[test]
+    fn holding_parts_with_an_announcement_id_arrive_in_any_order() {
+        let now = Instant::now();
+        let mut p = HoldingParts::default();
+        // Tail first, then head.
+        assert!(p.add("a", Some(7), 2, 3, held(400..432), now).is_none());
+        assert!(p.add("a", Some(7), 0, 3, held(0..200), now).is_none());
+        // Another peer's parts do not mix in.
+        assert!(p.add("b", Some(7), 1, 3, held(900..910), now).is_none());
+        let l = p.add("a", Some(7), 1, 3, held(200..400), now).expect("complete");
+        assert_eq!(l.sites.len(), 432);
+        // A part of the next announcement starts over: parts of two lists
+        // never add up to one.
+        assert!(p.add("a", Some(8), 0, 2, held(0..200), now).is_none());
+        assert!(p.add("a", Some(9), 1, 2, held(200..232), now).is_none());
+        assert!(p.add("a", Some(8), 1, 2, held(200..232), now).is_none(), "8 was dropped when 9 began");
+        assert!(p.add("a", Some(8), 0, 2, held(0..200), now).map(|l| l.sites.len()) == Some(232));
+        // The same part twice is not two parts.
+        assert!(p.add("a", Some(10), 0, 2, held(0..200), now).is_none());
+        assert!(p.add("a", Some(10), 0, 2, held(0..200), now).is_none());
+        assert_eq!(p.add("a", Some(10), 1, 2, held(200..232), now).map(|l| l.sites.len()), Some(232));
     }
 
     #[test]
@@ -4734,6 +5058,38 @@ mod tests {
         assert_eq!(retry_wait(u32::MAX, base, cap), cap);
     }
 
+    /// c0mpute#751: striped sites had filled every node but two to the last
+    /// MiB, and no whole site got a third copy.
+    #[test]
+    fn striped_sites_leave_part_of_the_budget_to_whole_sites() {
+        let g = GIB_BYTES;
+        // A 100 GiB budget keeps 16 GiB for whole sites.
+        assert_eq!(whole_site_reserve(100 * g), 16 * g);
+        assert_eq!(striped_room(100 * g, 0, 100 * g), 84 * g);
+        assert_eq!(striped_room(100 * g, 80 * g, 20 * g), 4 * g);
+        // Striped groups already past their share: none take more, while
+        // whole sites still have the 5 GiB that is left.
+        assert_eq!(striped_room(100 * g, 93 * g, 5 * g), 0);
+        // A small budget keeps a fifth.
+        assert_eq!(whole_site_reserve(5 * g), g);
+        assert_eq!(striped_room(5 * g, 0, 5 * g), 4 * g);
+        // Never more than the node's room (the disk floor, whole sites held).
+        assert_eq!(striped_room(3000 * g, 0, 7 * g), 7 * g);
+        assert_eq!(striped_room(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn a_whole_site_short_of_copies_lets_in_one_more_candidate_per_period() {
+        let ttl = Timing::default().holder_ttl;
+        assert_eq!(widen_by(Duration::from_secs(0), ttl), 0);
+        assert_eq!(widen_by(WIDEN_AFTER - Duration::from_secs(1), ttl), 0);
+        assert_eq!(widen_by(WIDEN_AFTER, ttl), 1);
+        assert_eq!(widen_by(WIDEN_AFTER * 3, ttl), 3);
+        // Tests with a 2 s holder TTL: every 6 s.
+        assert_eq!(widen_by(Duration::from_secs(5), Duration::from_secs(2)), 0);
+        assert_eq!(widen_by(Duration::from_secs(13), Duration::from_secs(2)), 2);
+    }
+
     #[test]
     fn auto_budget_follows_the_disk() {
         let g = GIB_BYTES;
@@ -4775,6 +5131,8 @@ mod tests {
             room_gib: Some(u64::MAX),
             room: Some(u64::MAX),
             machine: None,
+            ann: None,
+            room_striped: None,
         })
         .unwrap();
         assert!(bytes.len() < 64 * 1024, "{} bytes", bytes.len());
@@ -4830,6 +5188,8 @@ mod tests {
             room_gib: Some(3000),
             room: None,
             machine: None,
+            ann: None,
+            room_striped: None,
         };
         let bytes = serde_json::to_vec(&m).unwrap();
         assert!(bytes.len() < 1024);
@@ -4869,6 +5229,8 @@ mod tests {
             room_gib: Some(u64::MAX),
             room: Some(u64::MAX),
             machine: None,
+            ann: None,
+            room_striped: None,
         })
         .unwrap();
         assert!(bytes.len() < 64 * 1024, "{} bytes", bytes.len());
@@ -5895,7 +6257,7 @@ fn other_room(map: &replicas::ReplicaMap, me: &str) -> (u64, usize) {
     // the same free space; adding both would count it twice).
     let mut seen: Vec<(String, u64)> = Vec::new();
     for p in peers {
-        let r = map.room_of(&p).unwrap_or(0);
+        let r = map.striped_room_of(&p).unwrap_or(0);
         match seen.iter_mut().find(|(q, _)| replicas::same_machine(&machines, q, &p)) {
             Some(e) => e.1 = e.1.max(r),
             None => seen.push((p, r)),

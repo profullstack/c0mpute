@@ -156,6 +156,18 @@ The count comes from the size in the signed record, and every group is placed on
   with that much room each; `--copies 5` cuts each host's share to 60% of the site.
 * `c0mpute hosting ls` and `/hosting/v1/sites` show, for a striped site, `copies` = the
   fewest copies of any group, plus `groups`, `short_groups` and `missing_groups`.
+* Striped sites fill a node's budget up to a reserve kept for whole sites (a fifth of
+  the budget, at most 16 GiB), so small sites always find room next to multi-GiB ones.
+
+Copies of a whole site count per machine too: two nodes on one box are one copy, a
+second node on a box that holds the site is no candidate for it, and it is the first
+to let go once the site is over three. A node is a candidate for a site when the room
+it announces (in bytes) fits that site, whatever its `full` flag says: a node with
+30 MiB left still takes a 64 KiB object. A site that stays short lets in the next
+ranked node every three minutes, so a chosen node that never takes its copy does not
+hold the slot. `/hosting/v1/sites` lists `holders` for a whole site under three copies,
+and `/hosting/v1/peers` shows what a gateway has heard every hosting node announce
+(room, `full`, machine, sites held): the facts placement works from.
 
 Manifests: up to 5,000 files and 1 GiB the manifest is one chunk, byte for byte what
 older nodes read. Above either, it is a root listing parts (by first path) of at most

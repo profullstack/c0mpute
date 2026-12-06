@@ -101,6 +101,27 @@ fn resolve_root(root: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Bytes this process's hosting node can still take, as it last announced
+/// on the hosting gossip (`u64::MAX`: it has not said yet).
+static HOSTING_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Record what the hosting node can still take, for the disk's listing.
+///
+/// The listing used to state the budget (`max_gib`) and the disk's free
+/// space only: a node whose 100 GiB budget was used to the last MiB still
+/// read "100 GiB free" in `c0mpute hosting disks`, and was still picked as a
+/// preferred host (2026-12-06, c0mpute#751).
+pub fn note_hosting_room(bytes: u64) {
+    HOSTING_ROOM.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn hosting_room() -> Option<u64> {
+    match HOSTING_ROOM.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => None,
+        b => Some(b),
+    }
+}
+
 /// What this node offers: the operator's cap when set (minus what is already
 /// held), never more than the disk really has free.
 pub fn capacity(storage: &StorageConfig, used_bytes: u64) -> Capacity {
@@ -214,6 +235,10 @@ pub fn descriptor(
             "max_gib": gib(hosting_budget(config)),
             "publish": "c0mpute hosting publish <dir> --name <site> --disks auto",
         });
+        // What is left of that budget, once the hosting node has said.
+        if let Some(room) = hosting_room() {
+            doc["c0mpute"]["hosting"]["free_gib"] = json!(gib(room));
+        }
     }
     if let Some(k) = key_hex {
         doc["key"] = Value::String(format!("ed25519:{k}"));

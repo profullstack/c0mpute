@@ -347,7 +347,7 @@ async fn put_piece(AxPath(site_id): AxPath<String>, Query(q): Query<PutQuery>, h
 
 async fn network_status(h: &Hosting, site_id: &str) -> serde_json::Value {
     let rec = h.record_for(site_id).await;
-    let copies = h.holders(site_id).await.len();
+    let copies = h.copies(site_id).await;
     serde_json::json!({
         "site_id": site_id,
         "ref": crate::sealed_store::plain_ref(site_id),
@@ -560,7 +560,7 @@ async fn publish_staged(h: &Hosting, cfg: &Config, upload: &str, site_id: &str, 
         let started = std::time::Instant::now();
         while started.elapsed() < REGOSSIP_FOR {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            if h2.holders(&record.site_id).await.len() >= TARGET_REPLICAS {
+            if h2.copies(&record.site_id).await >= TARGET_REPLICAS {
                 break;
             }
             h2.reannounce(&record).await;

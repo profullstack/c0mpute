@@ -53,6 +53,10 @@ pub struct Holding {
     /// Bytes it can still take. Present only from nodes that place striped
     /// sites, so older nodes are never counted on for a group.
     pub room: Option<u64>,
+    /// Bytes of `room` it will give to groups of striped sites (it keeps
+    /// part of its budget for whole sites, see `striped_room`). Absent from
+    /// older nodes: they give striped sites all of `room`.
+    pub room_striped: Option<u64>,
     /// Where to dial it (announced multiaddrs).
     pub addrs: Vec<String>,
     /// Its failure-domain id (machine + disk), when it says.
@@ -290,6 +294,7 @@ impl ReplicaMap {
                 room_gib: None,
                 groups,
                 room,
+                room_striped: None,
                 addrs,
                 machine: None,
                 shared: HashSet::new(),
@@ -617,16 +622,63 @@ impl ReplicaMap {
         }
     }
 
-    /// Live hosting peers that can take a new copy, sorted.
-    pub fn candidate_peers(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .peers
-            .iter()
-            .filter(|(_, h)| h.hosts && !h.full)
-            .map(|(p, _)| p.clone())
-            .collect();
+    /// Whether `peer` hosts and has said it can take `size` more bytes.
+    ///
+    /// A node that announces its room in bytes is judged on that, for this
+    /// site: its `full` flag only says the room is under a fixed headroom,
+    /// and a node with 30 MiB left is still a home for a 64 KiB object.
+    /// (Counting such nodes out left every small object two copies when all
+    /// but two nodes of the network were "full".) A node with no room at
+    /// all is never one. An older node that does not say is taken at its
+    /// `full` flag.
+    pub fn has_room_for(&self, peer: &str, size: u64) -> bool {
+        self.peers.get(peer).is_some_and(|h| {
+            h.hosts
+                && match h.room {
+                    Some(r) => r >= size.max(1),
+                    None => !h.full,
+                }
+        })
+    }
+
+    /// Live hosting peers that can take a copy of `size` bytes
+    /// ([`Self::has_room_for`]), sorted.
+    pub fn candidates_for(&self, size: u64) -> Vec<String> {
+        let mut v: Vec<String> = self.peers.keys().filter(|p| self.has_room_for(p, size)).cloned().collect();
         v.sort();
         v
+    }
+
+    /// Holders of the current version of `site_id` with at most one per
+    /// machine ([`one_per_machine`]), sorted: what a copy count means. Two
+    /// nodes on one box are one copy (the box going away takes both).
+    pub fn distinct_holders(&self, site_id: &str) -> Vec<String> {
+        let holders = self.holders(site_id);
+        if holders.len() < 2 {
+            return holders;
+        }
+        one_per_machine(&self.machines(), site_id, &holders, &self.effective_preferred(site_id)).0
+    }
+
+    /// Record what `peer` can still take, in bytes (see [`Holding::room`]).
+    pub fn set_room_bytes(&mut self, peer: &str, room: Option<u64>) {
+        if let Some(h) = self.peers.get_mut(peer) {
+            h.room = room;
+        }
+    }
+
+    /// Record what `peer` can still take of striped sites, in bytes (see
+    /// [`Holding::room_striped`]).
+    pub fn set_room_striped(&mut self, peer: &str, room: Option<u64>) {
+        if let Some(h) = self.peers.get_mut(peer) {
+            h.room_striped = room;
+        }
+    }
+
+    /// The room `peer` announced for groups of striped sites: what it says
+    /// it keeps for them, else (an older node) all its room.
+    pub fn striped_room_of(&self, peer: &str) -> Option<u64> {
+        self.peers.get(peer).and_then(|h| h.room_striped.or(h.room))
     }
 
     /// Live hosting peers, sorted.
@@ -970,14 +1022,47 @@ pub fn decide_counting(
     trim: bool,
     counts: &dyn Fn(&str) -> bool,
 ) -> Action {
-    let holders = map.holders(site_id);
-    let i_hold = holders.iter().any(|p| p == me);
+    decide_widening(map, site_id, me, i_host, target, max, trim, 0, counts)
+}
+
+/// [`decide_counting`], with `widen` more candidates let in than the site is
+/// short of. The caller raises it by one for every stretch a site has stayed
+/// short: a chosen node that never takes its copy (it cannot reach a source,
+/// it runs a version that counts itself full, it is switched off but still
+/// heard through a relay) would otherwise hold its slot from the next ranked
+/// node for good.
+///
+/// Copies count per machine ([`one_per_machine`]): a second node on a box
+/// that already holds the site adds nothing, is not a candidate, and is the
+/// first to let go once the site is over the target.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_widening(
+    map: &ReplicaMap,
+    site_id: &str,
+    me: &str,
+    i_host: bool,
+    target: usize,
+    max: usize,
+    trim: bool,
+    widen: usize,
+    counts: &dyn Fn(&str) -> bool,
+) -> Action {
+    let all = map.holders(site_id);
+    let i_hold = all.iter().any(|p| p == me);
     let preferred = map.effective_preferred(site_id);
+    let machines = map.machines();
+    let (holders, extra) = one_per_machine(&machines, site_id, &all, &preferred);
     if i_hold {
         // Free copies make room for paid ones and settle at `target` in
         // total; a preferred host keeps its copy whatever the count.
         if preferred.iter().any(|p| p == me) {
             return Action::Nothing;
+        }
+        if extra.iter().any(|p| p == me) {
+            // A duplicate on a machine already counted: it goes once the
+            // site has been over the target for the grace period (so a real
+            // copy elsewhere is in place first).
+            return if trim { Action::Drop } else { Action::Nothing };
         }
         let free: Vec<String> = holders.iter().filter(|p| !preferred.contains(p)).cloned().collect();
         let shared = |p: &str| map.is_shared(site_id, p);
@@ -1001,31 +1086,37 @@ pub fn decide_counting(
     if counted >= target {
         return Action::Nothing;
     }
+    // This box already holds the site.
+    if all.iter().any(|h| same_machine(&machines, h, me)) {
+        return Action::Nothing;
+    }
     // The rendezvous fill. Preferred hosts that do not hold yet are left out:
     // they replicate on their own, and counting on them would leave the site
     // short if one never manages to.
-    // Full peers are left out too: one that ranks first but cannot take the
-    // copy would otherwise hold the slot from the next ranked node forever.
-    // Peers that announced too little room for the site are skipped, so a
-    // full node ranked first cannot leave a site short forever. Older nodes
-    // do not announce room and stay candidates.
+    // Peers without room for this site are left out too ([`ReplicaMap::has_room_for`]):
+    // one that ranks first but cannot take the copy would otherwise hold the
+    // slot from the next ranked node. So are peers on a machine that holds
+    // the site already, and all but one peer per machine.
     let size = map.records.get(site_id).map(|r| r.size).unwrap_or(0);
     let mut candidates: Vec<String> = map
-        .candidate_peers()
+        .candidates_for(size)
         .into_iter()
-        .filter(|p| !holders.contains(p) && !preferred.contains(p))
-        .filter(|p| map.room_of(p).is_none_or(|r| r >= size))
+        .filter(|p| !all.contains(p) && !preferred.contains(p))
         // A peer that refuses the site under its own policy would be chosen
         // and never take the copy: the next ranked node takes it instead.
         .filter(|p| !map.refuses(site_id, p))
+        .filter(|p| !all.iter().any(|h| same_machine(&machines, h, p)))
         .collect();
+    candidates = one_per_machine(&machines, site_id, &candidates, &[]).0;
     if !candidates.iter().any(|p| p == me) {
-        if map.room_of(me).is_some_and(|r| r < size) {
+        // Announced and still left out: it said it has no room for this
+        // site, or another node on this box stands for it.
+        if map.peers.contains_key(me) {
             return Action::Nothing;
         }
         candidates.push(me.to_string());
     }
-    if chosen_by_space(map, site_id, &candidates, target - counted)
+    if chosen_by_space(map, site_id, &candidates, target - counted + widen)
         .iter()
         .any(|p| p == me)
     {
@@ -1355,6 +1446,143 @@ mod tests {
         assert!(!takers.iter().any(|p| *p == "peer0"));
         // A node that does not host never takes one.
         assert_eq!(decide(&m, &site, "outsider", false, 3, 5, true), Action::Nothing);
+    }
+
+    /// A hosting peer as the gossip reports it: what it holds, the bytes it
+    /// can still take, and its machine.
+    fn host(m: &mut ReplicaMap, peer: &str, holds: Option<&SiteRecord>, room: u64, machine: Option<&str>) {
+        let sites: HashMap<String, (String, u64)> =
+            holds.map(|r| (r.site_id.clone(), (r.manifest.clone(), r.seq))).into_iter().collect();
+        m.apply_holding_full(peer, sites, HashMap::new(), Instant::now(), true, None, None, Some(room), vec![]);
+        // What a node announces with its room: full under 256 MiB, whole GiB.
+        m.set_full(peer, room < 256 << 20);
+        m.set_room(peer, Some(room >> 30));
+        m.set_machine(peer, machine.map(|s| s.to_string()));
+    }
+
+    fn takers_of(m: &ReplicaMap, site: &str, widen: usize) -> Vec<String> {
+        let mut v: Vec<String> = m
+            .peers
+            .keys()
+            .filter(|p| decide_widening(m, site, p, true, 3, 5, false, widen, &|_| true) == Action::Replicate)
+            .cloned()
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// c0mpute#751, the network of 2026-12-06: two nodes with hundreds of
+    /// GiB, every other node within MiB of its budget and so announcing
+    /// `full`. A 64 KiB object stayed at two copies for good, because a
+    /// "full" node was no candidate whatever the size.
+    #[test]
+    fn a_small_site_gets_its_third_copy_from_a_node_with_little_room() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let small = SiteRecord::sign(&kp, "object", &Hash::of(b"o"), 1, 69_497, vec![]).unwrap();
+        let site = small.site_id.clone();
+        let mut m = ReplicaMap::default();
+        m.apply_record(small.clone());
+        host(&mut m, "seed", Some(&small), 199 << 30, Some("m-seed"));
+        host(&mut m, "inference", Some(&small), 2634 << 30, Some("m-inference"));
+        host(&mut m, "wiley", None, 34_703_932, Some("m-wiley"));
+        host(&mut m, "cappy", None, 8_388_600, Some("m-cappy"));
+        host(&mut m, "bonita", None, 0, Some("m-bonita"));
+        host(&mut m, "buffalo", None, 0, Some("m-buffalo"));
+        assert!(m.peers["wiley"].full, "under the headroom, so it says full");
+        let takers = takers_of(&m, &site, 0);
+        assert_eq!(takers.len(), 1, "one node takes the third copy: {takers:?}");
+        assert!(["wiley", "cappy"].contains(&takers[0].as_str()), "{takers:?}");
+        assert!(!m.has_room_for("bonita", 69_497), "no room at all is no candidate");
+        assert!(!m.has_room_for("bonita", 0));
+
+        // A 37 MiB object fits none of them: nobody is chosen for a copy it
+        // would fail to take, and a node with the room gets it.
+        let big = SiteRecord::sign(&kp, "big", &Hash::of(b"b"), 1, 37 << 20, vec![]).unwrap();
+        m.apply_record(big.clone());
+        for p in ["seed", "inference"] {
+            let h = m.peers.get_mut(p).unwrap();
+            h.sites.insert(big.site_id.clone(), (big.manifest.clone(), big.seq));
+        }
+        assert!(takers_of(&m, &big.site_id, 0).is_empty());
+        host(&mut m, "roomy", None, 64 << 20, Some("m-roomy"));
+        assert_eq!(takers_of(&m, &big.site_id, 0), vec!["roomy".to_string()]);
+    }
+
+    /// Two nodes on one box are one copy: the box going away takes both.
+    #[test]
+    fn copies_of_a_whole_site_go_to_distinct_machines() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let r = rec(&kp, 1);
+        let site = r.site_id.clone();
+        let mut m = ReplicaMap::default();
+        m.apply_record(r.clone());
+        let g = 1u64 << 30;
+        // Three announced holders, two of them on box A.
+        host(&mut m, "a1", Some(&r), 10 * g, Some("box-a"));
+        host(&mut m, "a2", Some(&r), 10 * g, Some("box-a"));
+        host(&mut m, "b1", Some(&r), 10 * g, Some("box-b"));
+        // Candidates: a third node on box A, one on box B, two on box C.
+        host(&mut m, "a3", None, 10 * g, Some("box-a"));
+        host(&mut m, "b2", None, 10 * g, Some("box-b"));
+        host(&mut m, "c1", None, 10 * g, Some("box-c"));
+        host(&mut m, "c2", None, 10 * g, Some("box-c"));
+        assert_eq!(m.holders(&site).len(), 3);
+        assert_eq!(m.distinct_holders(&site).len(), 2, "box A counts once");
+        let takers = takers_of(&m, &site, 0);
+        assert_eq!(takers.len(), 1, "one node of box C takes the third copy: {takers:?}");
+        assert!(takers[0].starts_with('c'), "{takers:?}");
+        // Widening lets in the next machine, never a second node of a box
+        // that holds the site or is already chosen.
+        assert_eq!(takers_of(&m, &site, 5), takers);
+
+        // Box C took it: four announced holders on three machines. Once the
+        // site has been over the target for the grace (`trim`), the node
+        // that lets go is the duplicate on box A, not a real copy.
+        let taker = takers[0].clone();
+        host(&mut m, &taker, Some(&r), 10 * g, Some("box-c"));
+        assert_eq!(m.distinct_holders(&site).len(), 3);
+        fn drops(m: &ReplicaMap, site: &str, trim: bool) -> Vec<String> {
+            let mut v: Vec<String> = m
+                .holders(site)
+                .into_iter()
+                .filter(|p| decide(m, site, p, true, 3, 5, trim) == Action::Drop)
+                .collect();
+            v.sort();
+            v
+        }
+        assert!(drops(&m, &site, false).is_empty());
+        let d = drops(&m, &site, true);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0] == "a1" || d[0] == "a2", "{d:?}");
+        // With the duplicate gone nobody else lets go and nobody takes.
+        let gone = d[0].clone();
+        host(&mut m, &gone, None, 10 * g, Some("box-a"));
+        assert!(drops(&m, &site, true).is_empty());
+        assert!(takers_of(&m, &site, 0).is_empty());
+    }
+
+    /// A chosen node that never takes its copy (it cannot reach a source, it
+    /// runs a version that counts itself full) held the slot for good.
+    #[test]
+    fn a_site_that_stays_short_lets_in_the_next_ranked_node() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let r = rec(&kp, 1);
+        let site = r.site_id.clone();
+        let mut m = ReplicaMap::default();
+        m.apply_record(r.clone());
+        let g = 1u64 << 30;
+        host(&mut m, "h1", Some(&r), 10 * g, None);
+        host(&mut m, "h2", Some(&r), 10 * g, None);
+        let spare: Vec<String> = (0..4).map(|i| format!("s{i}")).collect();
+        for p in &spare {
+            host(&mut m, p, None, 10 * g, None);
+        }
+        let ranked = chosen(&site, &spare, spare.len());
+        assert_eq!(takers_of(&m, &site, 0), vec![ranked[0].clone()]);
+        let mut two = ranked[..2].to_vec();
+        two.sort();
+        assert_eq!(takers_of(&m, &site, 1), two, "the next ranked node joins after one period short");
+        assert_eq!(takers_of(&m, &site, 9).len(), 4);
     }
 
     #[test]
