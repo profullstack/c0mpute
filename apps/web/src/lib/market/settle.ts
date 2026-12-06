@@ -1,0 +1,225 @@
+// Market settlement: paying nodes for the jobs buyers awarded them in the auction.
+//
+// A buyer accepts a bid at an agreed price; the node runs the job and gossips a
+// receipt; a status aggregator credits the node and reports the job in its
+// `GET /jobs` feed. The earnings recorder copies those jobs here. This module
+// files each one that is ours to settle and charges the buyer's balance on
+// Infernet, which credits the node (95%), the house (5%) and any referral
+// commission out of the house fee: the same rail live relays are paid on
+// (../live/settle.ts). One job settles once: its id is the idempotency key on
+// both sides.
+//
+// What is NOT settled here, on purpose:
+//   - a job with no proven buyer. The aggregator reports `buyer` only when the
+//     accept was signed by the peer it names; anyone can gossip an accept
+//     naming someone else, and that must never reach a balance.
+//   - a job another system bills (`billed_elsewhere`: the accept carried an
+//     external_ref). Chat and other bridged jobs are paid through Infernet.
+//   - live relays (settled per stream) and anything typed `infernet.*`.
+//   - a buyer buying from their own node: nothing to move.
+//
+// No "server-only" import: the recorder loads this from instrumentation.ts.
+import type { Row, Sql } from "../chat/store";
+import { nodeKey, type AggregatorJob } from "../earnings/store";
+import type { Charge, ChargeResult } from "../live/settle";
+
+/** The most one job may charge. A forged or fat-fingered price stops here. */
+export const MAX_JOB_USD = 25;
+/** The most one buyer is charged in an hour, across all their jobs. */
+export const MAX_BUYER_USD_PER_HOUR = 50;
+/** An open job older than this is closed unpaid instead of retried forever. */
+export const MAX_OPEN_MS = 7 * 86_400_000;
+
+/** Closed states of a filed job. 0 is open (not yet settled). */
+export const CHARGED = 1;
+export const UNPAID = 2;
+export const OWN_NODE = 3;
+
+export const MARKET_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS market_usage (
+     job_id      TEXT PRIMARY KEY,
+     type        TEXT NOT NULL,
+     node        TEXT NOT NULL,
+     peer        TEXT NOT NULL,
+     buyer_peer  TEXT NOT NULL,
+     buyer_user  TEXT,
+     cost_usd    REAL NOT NULL,
+     state       INTEGER NOT NULL DEFAULT 0,
+     reason      TEXT,
+     at          INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS market_usage_state ON market_usage (state, at)`,
+  `CREATE INDEX IF NOT EXISTS market_usage_buyer ON market_usage (buyer_user, at)`,
+];
+
+/** Job types this module leaves to another settlement. */
+export const settledElsewhere = (type: string) => type === "live.relay" || type.startsWith("infernet.");
+
+export interface MarketUsage {
+  job_id: string;
+  type: string;
+  node: string;
+  peer: string;
+  buyer_peer: string;
+  cost_usd: number;
+  at: number;
+}
+
+export function createMarketStore(sql: Sql) {
+  let ready: Promise<void> | null = null;
+  const init = () =>
+    (ready ??= (async () => {
+      for (const q of MARKET_SCHEMA) await sql.run(q, []);
+    })());
+  const usage = (r: Row): MarketUsage => ({
+    job_id: String(r.job_id),
+    type: String(r.type),
+    node: String(r.node),
+    peer: String(r.peer),
+    buyer_peer: String(r.buyer_peer),
+    cost_usd: Number(r.cost_usd),
+    at: Number(r.at),
+  });
+  return {
+    /** File one job. False when it was already filed: a job settles once. */
+    async file(u: MarketUsage): Promise<boolean> {
+      await init();
+      const [seen] = await sql.all(`SELECT job_id FROM market_usage WHERE job_id = ?`, [u.job_id]);
+      if (seen) return false;
+      await sql.run(`INSERT INTO market_usage (job_id, type, node, peer, buyer_peer, cost_usd, state, at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)`, [
+        u.job_id,
+        u.type,
+        u.node,
+        u.peer,
+        u.buyer_peer,
+        u.cost_usd,
+        u.at,
+      ]);
+      return true;
+    },
+    /** Filed and not yet settled, oldest first (a charge Infernet could not answer is retried). */
+    async open(limit = 200): Promise<MarketUsage[]> {
+      await init();
+      return (await sql.all(`SELECT job_id, type, node, peer, buyer_peer, cost_usd, at FROM market_usage WHERE state = 0 ORDER BY at ASC LIMIT ?`, [limit])).map(usage);
+    },
+    /** Close a job with its outcome, and who the buyer turned out to be. */
+    async close(jobId: string, state: 1 | 2 | 3, reason: string | null, buyerUser: string | null): Promise<void> {
+      await init();
+      await sql.run(`UPDATE market_usage SET state = ?, reason = ?, buyer_user = ? WHERE job_id = ? AND state = 0`, [state, reason, buyerUser, jobId]);
+    },
+    /** What a buyer was charged since `since` (the hourly cap reads this). */
+    async spentSince(buyerUser: string, since: number): Promise<number> {
+      await init();
+      const [r] = await sql.all(`SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM market_usage WHERE buyer_user = ? AND state = 1 AND at >= ?`, [buyerUser, since]);
+      return Number(r?.usd ?? 0);
+    },
+    /** Totals since `since`, for the public pages: what was paid, and what closed unpaid. */
+    async totals(since = 0): Promise<{ charged_jobs: number; charged_usd: number; unpaid_jobs: number; open_jobs: number }> {
+      await init();
+      const rows = await sql.all(`SELECT state, COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS usd FROM market_usage WHERE at >= ? GROUP BY state`, [since]);
+      const by = new Map(rows.map((r) => [Number(r.state), { n: Number(r.n), usd: Number(r.usd) }]));
+      return { charged_jobs: by.get(CHARGED)?.n ?? 0, charged_usd: by.get(CHARGED)?.usd ?? 0, unpaid_jobs: by.get(UNPAID)?.n ?? 0, open_jobs: by.get(0)?.n ?? 0 };
+    },
+    async get(jobId: string): Promise<{ state: number; reason: string | null; buyer_user: string | null; cost_usd: number } | null> {
+      await init();
+      const [r] = await sql.all(`SELECT state, reason, buyer_user, cost_usd FROM market_usage WHERE job_id = ?`, [jobId]);
+      return r ? { state: Number(r.state), reason: r.reason == null ? null : String(r.reason), buyer_user: r.buyer_user == null ? null : String(r.buyer_user), cost_usd: Number(r.cost_usd) } : null;
+    },
+  };
+}
+export type MarketStore = ReturnType<typeof createMarketStore>;
+
+/** File the jobs in a page of credited jobs that are ours to settle. Returns how many were new. */
+export async function fileMarketJobs(jobs: AggregatorJob[], store: MarketStore): Promise<number> {
+  let filed = 0;
+  for (const j of jobs) {
+    if (!j.buyer || !j.peer || j.billed_elsewhere === true) continue;
+    if (settledElsewhere(j.type) || !(j.paid_usd > 0)) continue;
+    const cost = Math.min(j.paid_usd, MAX_JOB_USD);
+    if (await store.file({ job_id: j.job_id, type: j.type, node: j.node, peer: j.peer, buyer_peer: j.buyer, cost_usd: cost, at: j.completed_at_ms })) filed++;
+  }
+  return filed;
+}
+
+/** The account a node is linked to (`c0mpute node link`, proven with its identity key), or null. */
+export type Owner = { user_id: string; coinpay_sub: string | null };
+export type OwnerOf = (peer: string) => Promise<Owner | null>;
+
+/** Look a peer's linked account up straight from the tables (the accounts module is server-only). */
+export function ownerLookup(sql: Sql): OwnerOf {
+  return async (peer) => {
+    const k = nodeKey(peer);
+    if (!k) return null;
+    try {
+      const [link] = await sql.all(`SELECT user_id, peer_id FROM fleet_node_meta WHERE node = ?`, [k.node]);
+      // The short board id can collide: only the full peer id proves the link.
+      if (!link || String(link.peer_id) !== peer) return null;
+      const [user] = await sql.all(`SELECT coinpay_sub FROM chat_users WHERE id = ?`, [String(link.user_id)]);
+      return { user_id: String(link.user_id), coinpay_sub: user?.coinpay_sub ? String(user.coinpay_sub) : null };
+    } catch {
+      // A table that does not exist yet (no node was ever linked): nobody owns it.
+      return null;
+    }
+  };
+}
+
+/**
+ * Settle every open job. The buyer is the account the buyer's node is linked
+ * to. A buyer with no linked account, no CoinPay account, no balance, or past
+ * the hourly cap is not charged: the job closes unpaid with the reason. A job
+ * Infernet could not be asked about stays open for the next pass, up to
+ * MAX_OPEN_MS.
+ */
+export async function settleMarketPass(store: MarketStore, ownerOf: OwnerOf, charge: Charge, now = Date.now()): Promise<{ charged: number; unpaid: number; own: number; retry: number }> {
+  const out = { charged: 0, unpaid: 0, own: 0, retry: 0 };
+  for (const u of await store.open()) {
+    const buyer = await ownerOf(u.buyer_peer);
+    if (!buyer) {
+      await store.close(u.job_id, UNPAID, "the buyer's node is not linked to an account", null);
+      out.unpaid++;
+      continue;
+    }
+    const seller = await ownerOf(u.peer);
+    if (seller && seller.user_id === buyer.user_id) {
+      await store.close(u.job_id, OWN_NODE, "the buyer's own node ran it", buyer.user_id);
+      out.own++;
+      continue;
+    }
+    if (!buyer.coinpay_sub) {
+      await store.close(u.job_id, UNPAID, "the buyer has no CoinPay account to pay from", buyer.user_id);
+      out.unpaid++;
+      continue;
+    }
+    if ((await store.spentSince(buyer.user_id, now - 3_600_000)) + u.cost_usd > MAX_BUYER_USD_PER_HOUR) {
+      await store.close(u.job_id, UNPAID, `over the buyer's hourly cap of $${MAX_BUYER_USD_PER_HOUR}`, buyer.user_id);
+      out.unpaid++;
+      continue;
+    }
+    let res: ChargeResult;
+    try {
+      res = await charge(buyer.coinpay_sub, {
+        idem_key: `mkt:${u.job_id}`,
+        kind: `market.${u.type}`,
+        cost_usd: u.cost_usd,
+        provider: `c0mpute:${u.peer}`,
+        meta: { job: u.job_id, type: u.type, node: u.node, buyer_peer: u.buyer_peer },
+      });
+    } catch {
+      if (now - u.at > MAX_OPEN_MS) {
+        await store.close(u.job_id, UNPAID, "billing could not be reached for 7 days", buyer.user_id);
+        out.unpaid++;
+      } else {
+        out.retry++;
+      }
+      continue;
+    }
+    if (res.charged) {
+      await store.close(u.job_id, CHARGED, null, buyer.user_id);
+      out.charged++;
+    } else {
+      await store.close(u.job_id, UNPAID, res.reason ?? "not charged", buyer.user_id);
+      out.unpaid++;
+    }
+  }
+  return out;
+}

@@ -18,7 +18,7 @@ export const dynamic = "force-dynamic";
 
 /**
  * Real earnings for the estimator: settled money only (Infernet credits). c0mpute
- * auction prices are agreed, not paid, until market settlement launches.
+ * auction prices are agreed, and paid when the buyer has a linked account and a balance.
  */
 function observedFrom(e: NetworkEarnings | null): ObservedEarnings | null {
   if (!e?.infernet) return null;

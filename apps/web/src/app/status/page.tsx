@@ -29,7 +29,7 @@ export default async function StatusPage() {
   const usd = (n: number) => (n >= 100 ? `$${n.toFixed(0)}` : n >= 0.01 || n === 0 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
   const windowLabel: Record<WindowKey, string> = { "24h": "last 24h", "7d": "last 7 days", "30d": "last 30 days", all: "all time" };
   // "Paid" is settled money only: Infernet credits. c0mpute auction prices are
-  // agreed, not settled, until market settlement launches (same split as the
+  // agreed; settled only for buyers with a linked account and a balance (same split as the
   // operator dashboard), so they get their own card and column.
   const earned = (k: WindowKey) => earnings?.infernet?.[k]?.earned_usd ?? 0;
   const agreed = (k: WindowKey) => earnings?.c0mpute?.[k]?.earned_usd ?? 0;
@@ -45,7 +45,7 @@ export default async function StatusPage() {
         {
           label: "Agreed on c0mpute jobs",
           value: usd(agreed("all")),
-          note: `${(allC0?.paid_jobs ?? 0).toLocaleString()} priced jobs after the ${MARKET_FEE_PCT}% fee · paid out when market settlement launches`,
+          note: `${(allC0?.paid_jobs ?? 0).toLocaleString()} priced jobs after the ${MARKET_FEE_PCT}% fee · paid when the buyer has a linked account and a balance`,
         },
         {
           label: "House commission",
@@ -202,7 +202,7 @@ export default async function StatusPage() {
             <OverviewGrid cards={earningCards} />
             <ResourceTable
               title="[ earnings by window ]"
-              description="Paid is settled money in the operator's balance. Agreed is what c0mpute buyers accepted, which settles once market settlement launches. Median is the typical paid node in that window."
+              description="Paid is settled money in the operator's balance. Agreed is what c0mpute buyers accepted; it is paid when the buyer's node is linked to an account with a balance (chat is paid through Infernet either way). Median is the typical paid node in that window."
               columns={[
                 { key: "window", label: "Window" },
                 { key: "infernet", label: "Paid (Infernet inference)" },
@@ -224,8 +224,8 @@ export default async function StatusPage() {
           accepted on speech, image, music and other jobs, from the signed accept and receipt
           each node gossips
           {earnings?.history_from ? ` (on file since ${new Date(earnings.history_from).toISOString().slice(0, 10)})` : ""},
-          after the {MARKET_FEE_PCT}% fee, as on <Link href="/nodes#jobs">/nodes</Link>. It is not paid out
-          until market settlement launches. Referral commissions come out of the house
+          after the {MARKET_FEE_PCT}% fee, as on <Link href="/nodes#jobs">/nodes</Link>. A job is paid out
+          when its buyer&apos;s node is linked to an account with a balance; the rest stays agreed. Referral commissions come out of the house
           commission. No node, account or wallet is named. Demand is early: these are real
           numbers, not a promise.
         </p>

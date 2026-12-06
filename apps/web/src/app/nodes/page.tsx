@@ -252,7 +252,7 @@ export default async function NodesPage() {
             <p className="text-sm leading-7">
               <span className="accent font-bold">{earningNodes}</span> nodes ran{" "}
               <span className="accent font-bold">{totalJobs.toLocaleString()}</span> jobs at an agreed{" "}
-              <span className="accent font-bold">{usd(totalEarned)}</span> after the {MARKET_FEE_PCT}% fee (settles when market settlement launches; chat is paid through Infernet, above).
+              <span className="accent font-bold">{usd(totalEarned)}</span> after the {MARKET_FEE_PCT}% fee. Chat is paid through Infernet (above). Every other job is charged to the buyer and paid to the node when the buyer&apos;s node is linked to an account with a balance; a job from an unlinked buyer stays agreed, not paid.
             </p>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">

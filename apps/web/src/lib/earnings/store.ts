@@ -52,6 +52,13 @@ export interface AggregatorJob {
   paid_usd: number;
   /** The worker's full libp2p peer id, when the aggregator sends it (0.3.105+). */
   peer?: string;
+  /**
+   * The buyer's full peer id. The aggregator sends it only when the accept was
+   * signed by that peer, so it is safe to charge (market settlement).
+   */
+  buyer?: string;
+  /** Another billing system issued the job and settles it (chat and other bridged jobs). */
+  billed_elsewhere?: boolean;
 }
 
 /**
@@ -121,6 +128,8 @@ export function cleanJob(j: unknown): AggregatorJob | null {
     busy_s: num(r.busy_s, 86_400) ?? 0,
     paid_usd: num(r.paid_usd, 1_000) ?? 0,
     ...(typeof r.peer === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,64}$/.test(r.peer) ? { peer: r.peer } : {}),
+    ...(typeof r.buyer === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,64}$/.test(r.buyer) ? { buyer: r.buyer } : {}),
+    ...(r.billed_elsewhere === true ? { billed_elsewhere: true } : {}),
   };
 }
 
