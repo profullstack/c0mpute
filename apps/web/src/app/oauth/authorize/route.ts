@@ -53,7 +53,7 @@ async function check(get: (k: string) => string | null) {
     return { error: back(redirect, { error: "invalid_request", error_description: "PKCE S256 required", state }) } as const;
   }
   const scope = parseScope(get("scope"));
-  if (!scope) return { error: back(redirect, { error: "invalid_scope", error_description: "scopes: mcp, storage:write, live:publish, inference, billing, db", state }) } as const;
+  if (!scope) return { error: back(redirect, { error: "invalid_scope", error_description: "scopes: mcp, storage:write, live:publish, inference, billing, db, profile", state }) } as const;
   if (scope.split(" ").includes("billing") && !billingClientAllowed(client.client_id)) {
     return { error: back(redirect, { error: "invalid_scope", error_description: "billing is only for apps approved by c0mpute", state }) } as const;
   }
@@ -99,6 +99,9 @@ export async function GET(req: Request) {
     can.push(
       "create, list and delete your c0mpute databases (Postgres with pgvector and PostGIS, metered on your account) and read their connection tokens, so it can change their schema and data",
     );
+  }
+  if (scopes.includes("profile")) {
+    can.push("see who you are on c0mpute (your account id, DID and name). It cannot spend, see your balance, or reach anything else on your account");
   }
   if (scopes.includes("billing")) {
     can.push(

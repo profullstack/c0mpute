@@ -1,20 +1,24 @@
 import { fleetFor } from "@/lib/accounts/server";
 import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
+import { meShowsBalance } from "@/lib/chat/oauth";
 import { balanceFor, currentUser, json, unauthorized } from "@/lib/chat/server";
 
 export const dynamic = "force-dynamic";
 
 async function read(req: Request) {
   // OAuth keys with the "inference" scope may read who they are and the balance they spend;
-  // "db" keys (database managers such as dbml.db) who they are, to bind a sign-in to this id.
-  const user = (await currentUser(req, { scope: "inference" })) ?? (await currentUser(req, { scope: "db" }));
+  // "db" keys (database managers such as dbml.db) who they are, to bind a sign-in to this id;
+  // "profile" keys only who they are (no balance): identity-only "Sign in with c0mpute".
+  const user =
+    (await currentUser(req, { scope: "inference" })) ?? (await currentUser(req, { scope: "db" })) ?? (await currentUser(req, { scope: "profile" }));
   if (!user) return unauthorized();
+  const money = meShowsBalance(user);
   // What this person can spend on inference: money they topped up plus what
   // their nodes earned. Null when Infernet is unreachable or no account is
   // linked yet, which is not an error - chat then runs on the free tier.
   // An app-held (OAuth) key never sees the fleet.
   const nodesWanted = new URL(req.url).searchParams.get("nodes") === "1" && user.token_kind !== "oauth";
-  const [balance, fleet] = await Promise.all([balanceFor(user.coinpay_sub), nodesWanted ? fleetFor(user.id).catch(() => null) : Promise.resolve(null)]);
+  const [balance, fleet] = await Promise.all([money ? balanceFor(user.coinpay_sub) : Promise.resolve(null), nodesWanted ? fleetFor(user.id).catch(() => null) : Promise.resolve(null)]);
   return json({
     id: user.id,
     did: user.did,
