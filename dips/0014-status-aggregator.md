@@ -313,5 +313,7 @@ central backend: it is the network's own storage, and DIP-0011 stands.
   aggregator behaves as before. Nothing waits on the database.
 - Several aggregators may share one database: rows carry the peer id of the
   aggregator that filed them and each reads back only its own, so a job
-  every aggregator heard is not counted once per aggregator.
+  every aggregator heard is not counted once per aggregator. One whose
+  identity does not survive a restart (the web container's) names its rows
+  with `C0MPUTE_AGGREGATOR_DB_SCOPE` instead.
 - Rows are deleted after 48h. Only what `/jobs` already publishes is stored.

@@ -23,7 +23,10 @@
 //! Several aggregators may share one database: every row carries the peer id
 //! of the aggregator that filed it, and an aggregator reads back only its
 //! own. Each one heard the same receipts, so reading the others' rows too
-//! would count every job once per aggregator.
+//! would count every job once per aggregator. An aggregator whose identity
+//! does not survive a restart (one in a container that is rebuilt on deploy)
+//! names its rows itself: `C0MPUTE_AGGREGATOR_DB_SCOPE`, or `"scope"` in the
+//! file.
 
 use std::path::Path;
 use std::time::Duration;
@@ -74,19 +77,32 @@ pub(crate) struct StoredJob {
 struct Settings {
     url: String,
     token: String,
+    /// Whose rows these are, when not the aggregator's peer id.
+    #[serde(default)]
+    scope: Option<String>,
 }
 
-fn settings_from(env_url: Option<String>, env_token: Option<String>, file: Option<&str>) -> Option<Settings> {
+fn settings_from(
+    env_url: Option<String>,
+    env_token: Option<String>,
+    env_scope: Option<String>,
+    file: Option<&str>,
+) -> Option<Settings> {
     let clean = |s: String| {
         let s = s.trim().trim_end_matches('/').to_string();
         (!s.is_empty()).then_some(s)
     };
     let found = match (env_url.and_then(clean), env_token.and_then(clean)) {
-        (Some(url), Some(token)) => Some(Settings { url, token }),
+        (Some(url), Some(token)) => Some(Settings {
+            url,
+            token,
+            scope: env_scope.and_then(clean),
+        }),
         _ => file.and_then(|text| serde_json::from_str::<Settings>(text).ok()).and_then(|s| {
             Some(Settings {
                 url: clean(s.url)?,
                 token: clean(s.token)?,
+                scope: s.scope.and_then(clean),
             })
         }),
     };
@@ -160,13 +176,14 @@ impl JobStore {
         let s = settings_from(
             std::env::var("C0MPUTE_AGGREGATOR_DB_URL").ok(),
             std::env::var("C0MPUTE_AGGREGATOR_DB_TOKEN").ok(),
+            std::env::var("C0MPUTE_AGGREGATOR_DB_SCOPE").ok(),
             file.as_deref(),
         )?;
         let http = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().ok()?;
         Some(Self {
             base: s.url,
             token: s.token,
-            scope: scope.to_string(),
+            scope: s.scope.unwrap_or_else(|| scope.to_string()),
             http,
         })
     }
@@ -352,18 +369,20 @@ mod tests {
     fn settings_prefer_the_environment_then_the_file() {
         let file = r#"{"url":"https://gw.example/a/abc/","token":"file-token"}"#;
         assert_eq!(
-            settings_from(Some("https://gw.example/a/env".into()), Some("env-token".into()), Some(file)),
-            Some(Settings { url: "https://gw.example/a/env".into(), token: "env-token".into() })
+            settings_from(Some("https://gw.example/a/env".into()), Some("env-token".into()), Some(" web ".into()), Some(file)),
+            Some(Settings { url: "https://gw.example/a/env".into(), token: "env-token".into(), scope: Some("web".into()) })
         );
         // Half an environment is no environment.
         assert_eq!(
-            settings_from(Some("https://gw.example/a/env".into()), None, Some(file)),
-            Some(Settings { url: "https://gw.example/a/abc".into(), token: "file-token".into() })
+            settings_from(Some("https://gw.example/a/env".into()), None, None, Some(file)),
+            Some(Settings { url: "https://gw.example/a/abc".into(), token: "file-token".into(), scope: None })
         );
-        assert_eq!(settings_from(None, None, None), None);
-        assert_eq!(settings_from(None, None, Some("not json")), None);
-        assert_eq!(settings_from(None, None, Some(r#"{"url":"","token":"t"}"#)), None);
-        assert_eq!(settings_from(Some("ftp://x".into()), Some("t".into()), None), None);
+        assert_eq!(settings_from(None, None, None, None), None);
+        assert_eq!(settings_from(None, None, None, Some("not json")), None);
+        assert_eq!(settings_from(None, None, None, Some(r#"{"url":"","token":"t"}"#)), None);
+        assert_eq!(settings_from(Some("ftp://x".into()), Some("t".into()), None, None), None);
+        let named = r#"{"url":"https://gw.example/a/abc","token":"t","scope":"web"}"#;
+        assert_eq!(settings_from(None, None, None, Some(named)).unwrap().scope.as_deref(), Some("web"));
     }
 
     #[test]
