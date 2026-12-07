@@ -15,7 +15,10 @@
 //     naming someone else, and that must never reach a balance.
 //   - a job another system bills (`billed_elsewhere`: the accept carried an
 //     external_ref). Chat and other bridged jobs are paid through Infernet.
-//   - live relays (settled per stream) and anything typed `infernet.*`.
+//   - live relays (settled per stream) and anything typed `infernet.*`, except
+//     adapter jobs (`infernet.text.train`, `infernet.text.infer`): those are plain
+//     auction jobs between two peers that no other system bills, so they settle
+//     here. A bridged one still carries `billed_elsewhere` and is skipped.
 //   - a buyer buying from their own node: nothing to move.
 //   - a house account as the buyer. The house never pays for capacity unless a customer's
 //     cleared payment covers it (../billing/house-spend.ts), and an auction job our own
@@ -55,8 +58,10 @@ export const MARKET_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS market_usage_buyer ON market_usage (buyer_user, at)`,
 ];
 
+/** Adapter jobs (LoRA training and answers from an adapter): peer to peer, billed nowhere else. */
+export const isAdapterJob = (type: string) => type.startsWith("infernet.text.");
 /** Job types this module leaves to another settlement. */
-export const settledElsewhere = (type: string) => type === "live.relay" || type.startsWith("infernet.");
+export const settledElsewhere = (type: string) => type === "live.relay" || (type.startsWith("infernet.") && !isAdapterJob(type));
 
 export interface MarketUsage {
   job_id: string;
