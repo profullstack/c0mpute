@@ -54,6 +54,14 @@ type Rfb = EventTarget & {
 };
 type RfbCtor = new (target: HTMLElement, channel: WebSocket, opts: { credentials: { password: string; username?: string }; shared?: boolean }) => Rfb;
 
+/** A mouse or trackpad is attached (a laptop, even one with a touch screen). */
+function hasFinePointer() {
+  return typeof window !== "undefined" && window.matchMedia?.("(any-pointer: fine)").matches === true;
+}
+
+/** How long the VNC handshake may take after the gateway's "ok" before we call it stuck. */
+const HANDSHAKE_MS = 30_000;
+
 function nowSecs() {
   return Math.floor(Date.now() / 1000);
 }
@@ -358,6 +366,8 @@ function Viewer({
     let cancelled = false;
     let closeReason = "";
     let wakeLock: { release(): Promise<void> } | null = null;
+    let handshake: number | undefined;
+    let sizer: ResizeObserver | null = null;
     setPhase("connecting");
     setStatus("reaching the gateway...");
 
@@ -412,11 +422,41 @@ function Viewer({
         rfb.resizeSession = false;
         rfb.clipViewport = false;
         rfb.showDotCursor = true;
-        rfb.focusOnClick = false;
+        // With a mouse or trackpad the keyboard goes where the pointer clicks:
+        // noVNC only takes keys while its canvas has focus. Touch-only devices
+        // type through the soft-keyboard textarea, which a focusing tap would
+        // close, so they keep focus where it is.
+        const fine = hasFinePointer();
+        rfb.focusOnClick = fine;
         rfbRef.current = rfb;
+        // A relayed host can accept the stream and then never finish the VNC
+        // handshake: say so instead of spinning forever.
+        handshake = window.setTimeout(() => {
+          closeReason = "the host did not answer in time: tap reconnect";
+          try {
+            rfb.disconnect();
+          } catch {
+            /* already closed */
+          }
+        }, HANDSHAKE_MS);
         rfb.addEventListener("connect", async () => {
+          window.clearTimeout(handshake);
           setPhase("connected");
           setStatus("");
+          if (fine) rfb.focus();
+          // On touch devices noVNC draws the remote pointer as its own canvas on
+          // <body> at the desktop's pixel size, while the desktop is scaled to
+          // fit: scale the pointer the same way (desktop.css reads the factor).
+          const screen = target.querySelector("canvas");
+          if (screen) {
+            const fit = () => {
+              const s = screen.width > 0 ? screen.clientWidth / screen.width : 1;
+              document.documentElement.style.setProperty("--dk-cursor-scale", String(Math.min(2, Math.max(0.5, s))));
+            };
+            fit();
+            sizer = new ResizeObserver(fit);
+            sizer.observe(screen);
+          }
           try {
             const nav = navigator as Navigator & { wakeLock?: { request(t: "screen"): Promise<{ release(): Promise<void> }> } };
             wakeLock = (await nav.wakeLock?.request("screen")) ?? null;
@@ -432,6 +472,7 @@ function Viewer({
           if (typeof text === "string") navigator.clipboard?.writeText(text).catch(() => {});
         });
         rfb.addEventListener("disconnect", (e) => {
+          window.clearTimeout(handshake);
           rfbRef.current = null;
           if (cancelled) return;
           setPhase("dropped");
@@ -444,6 +485,9 @@ function Viewer({
 
     return () => {
       cancelled = true;
+      window.clearTimeout(handshake);
+      sizer?.disconnect();
+      document.documentElement.style.removeProperty("--dk-cursor-scale");
       wakeLock?.release().catch(() => {});
       try {
         rfbRef.current?.disconnect();
@@ -506,6 +550,10 @@ function Viewer({
       setAlt(false);
     }
   };
+
+  // Toolbar buttons must not take focus from the desktop on mousedown, or the
+  // physical keyboard stops reaching it after the first toolbar click.
+  const keepFocus = (e: React.MouseEvent) => e.preventDefault();
 
   const tap = (keysym: number, code: string | null = null) => {
     const rfb = rfbRef.current;
@@ -664,7 +712,7 @@ function Viewer({
       />
 
       {more && (
-        <div className="dk-more">
+        <div className="dk-more" onMouseDown={keepFocus}>
           <button className="dk-key" onClick={() => tap(XK.Super_L, "MetaLeft")}>
             super
           </button>
@@ -692,7 +740,7 @@ function Viewer({
         </div>
       )}
 
-      <nav className="dk-toolbar" aria-label="desktop controls">
+      <nav className="dk-toolbar" aria-label="desktop controls" onMouseDown={keepFocus}>
         <button className={`dk-key ${kbOpen ? "on" : ""}`} onClick={toggleKeyboard} aria-pressed={kbOpen}>
           ⌨
         </button>
