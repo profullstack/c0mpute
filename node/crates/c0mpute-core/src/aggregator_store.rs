@@ -146,13 +146,18 @@ fn job_from_row(row: &Value) -> Option<StoredJob> {
     })
 }
 
+/// The parameter is bound as text and cast in SQL: bound as jsonb, the
+/// database API's client encodes the string a second time and Postgres sees
+/// a jsonb string, not an array ("cannot call jsonb_to_recordset on a
+/// non-array").
+///
 /// The insert for a batch: one statement, the rows as a single jsonb
 /// parameter, so a job id or workload name is never spliced into SQL.
 fn insert_statement(rows: &[StoredJob]) -> Result<(String, Value)> {
     let query = format!(
         "INSERT INTO {TABLE} (aggregator, job_id, seen_at_ms, completed_at_ms, workload_type, latency_s, worker, price_usd, buyer, billed_elsewhere) \
          SELECT $2::text, job_id, seen_at_ms, completed_at_ms, workload_type, latency_s, worker, price_usd, buyer, coalesce(billed_elsewhere, false) \
-         FROM jsonb_to_recordset($1::jsonb) AS r(job_id text, seen_at_ms bigint, completed_at_ms bigint, workload_type text, \
+         FROM jsonb_to_recordset(($1::text)::jsonb) AS r(job_id text, seen_at_ms bigint, completed_at_ms bigint, workload_type text, \
          latency_s double precision, worker text, price_usd double precision, buyer text, billed_elsewhere boolean) \
          ON CONFLICT DO NOTHING"
     );
@@ -419,7 +424,7 @@ mod tests {
     fn a_batch_travels_as_one_parameter_and_round_trips() {
         let rows = vec![job("a'); DROP TABLE aggregator_jobs; --", 10), job("b", 20)];
         let (query, param) = insert_statement(&rows).unwrap();
-        assert!(query.contains("jsonb_to_recordset($1::jsonb)"));
+        assert!(query.contains("jsonb_to_recordset(($1::text)::jsonb)"));
         assert!(query.contains("SELECT $2::text, job_id"));
         assert!(query.contains("ON CONFLICT DO NOTHING"));
         assert!(!query.contains("DROP TABLE"));
