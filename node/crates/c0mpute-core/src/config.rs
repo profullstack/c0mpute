@@ -1264,8 +1264,19 @@ impl Config {
         self.apply_default_roles(self.storage_enabled(), self.hosting_enabled(), live);
     }
 
+    /// A rent-a-mac host (DIP 0044): `roles = ["rent"]` and `[rent] kinds =
+    /// ["mac"]`, nothing else. Apple's SLA 3A(iii) gives the lessee the whole
+    /// Mac, so no default role may join it (`rent::mac_dedicated` refuses to
+    /// host otherwise, and the Mac would never be offered).
+    pub fn dedicated_mac_host(&self) -> bool {
+        self.roles == [Role::Rent] && self.rent.kinds == [crate::rent::Kind::Mac]
+    }
+
     /// [`Config::apply_disk_provider_defaults`] with each switch given.
     pub fn apply_default_roles(&mut self, storage: bool, hosting: bool, live: bool) {
+        if self.dedicated_mac_host() {
+            return;
+        }
         let wanted = [
             (Role::Storage, storage),
             (Role::Hosting, hosting),
@@ -1483,6 +1494,22 @@ mod tests {
         assert!(cfg.live_enabled_with(Some("1")));
         assert!(!cfg.live_enabled_with(Some("")));
         assert!(Config::default().live_enabled_with(None));
+    }
+
+    #[test]
+    fn a_dedicated_mac_host_gets_no_default_roles() {
+        // oscar 12-07: storage, hosting and live-stream joined roles = ["rent"],
+        // so rent::mac_dedicated failed and the Mac was never offered.
+        let mut cfg: Config = toml::from_str("roles = [\"rent\"]\n[rent]\nkinds = [\"mac\"]\n").unwrap();
+        assert!(cfg.dedicated_mac_host());
+        cfg.apply_disk_provider_defaults();
+        assert_eq!(cfg.roles, vec![Role::Rent]);
+        assert!(crate::rent::mac_dedicated(&cfg).is_ok());
+        // A rent host for Linux kinds still provides disk.
+        let mut linux: Config = toml::from_str("roles = [\"rent\"]\n[rent]\nkinds = [\"desktop\"]\n").unwrap();
+        assert!(!linux.dedicated_mac_host());
+        linux.apply_default_roles(true, true, true);
+        assert!(linux.roles.contains(&Role::Storage));
     }
 
     #[test]
