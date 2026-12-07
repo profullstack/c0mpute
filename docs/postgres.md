@@ -275,6 +275,43 @@ c0mpute db status shop      # each copy's WAL position, and each standby's lag a
   reserved). Standby containers are not metered in this release; only the
   primary's use is billed, as before.
 
+## Point-in-time restore (WAL archive)
+
+```sh
+c0mpute db create shop --replication stream --archive on          # 7 days kept
+c0mpute db create shop --archive-days 14                          # change it later (1-35)
+c0mpute db restore shop --to 2026-12-07T09:30:00Z --as shop-0930  # a new database, as of then
+c0mpute db restore shop --to latest --as shop-copy                # everything archived
+```
+
+- **Archive.** The primary's Postgres archives every finished WAL segment
+  (at least once a minute while there are writes, `archive_timeout`) and
+  takes a base backup a day (`pg_basebackup`, and one at once when the
+  archive is turned on or after a restore). Its node moves each into an
+  encrypted c0mpute storage volume: three self-healing copies of ciphertext,
+  sealed under a key derived from the database's app key, so only you and
+  the database's holders can open it. A failover hands the archive to the
+  new primary, which keeps writing it.
+- **Retention.** Bases older than the window go, except the newest of them
+  (a restore to the start of the window needs it), and so does the WAL from
+  before the oldest base kept.
+- **Restore** runs on the machine that created the database (it has the key):
+  it reads the archive, picks the newest base at or before the time and the
+  WAL after it, creates a new database with the same size and settings,
+  stages the files into it through its API and lets Postgres replay to the
+  time (`recovery_target_time`), then promote. The source is never touched.
+  A target newer than the archive's newest segment restores everything
+  archived (and says so).
+- **Cost.** The archive's size counts as the database's disk, at the same
+  rate as its other disk (no new price).
+- **Limits.** If the node falls far behind (64 files waiting), Postgres skips
+  segments rather than fill the primary's disk: a gap in what can be
+  restored. A restore whose target falls after the last commit the archive
+  holds can end before reaching it (Postgres stops with "recovery ended
+  before configured recovery target was reached"); use `--to latest` then.
+  The followers of a restored database rebuild themselves from it (within
+  about 10 minutes). Base backups are capped at 1.5 GiB.
+
 ## Private access from apps on c0mpute
 
 An app running on c0mpute can reach its database without the public gateway:

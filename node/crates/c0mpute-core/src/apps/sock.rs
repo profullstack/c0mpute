@@ -8,7 +8,7 @@
 //! c0mpute connection between the two nodes. Nothing listens on a network
 //! port: each side sees a Unix socket in a directory the node bind-mounts.
 //!
-//! Per app, under `<apps dir>/ctl/<app id>/`, three directories, each its own
+//! Per app, under `<apps dir>/ctl/<app id>/`, four directories, each its own
 //! bind mount (so the container cannot swap one for a link):
 //!
 //! * `pg` (read-write, `/run/c0mpute/pg`): the primary's Postgres puts its
@@ -20,6 +20,9 @@
 //!   (`primary_conninfo host=/run/c0mpute/up`) becomes one [`PROTOCOL`]
 //!   stream to the current primary's node, which admits it only from a live
 //!   holder of the app, for the epoch it runs at ([`admit`]).
+//! * `arch` (read-write, `/run/c0mpute/arch`): with the WAL archive on, the
+//!   primary's finished WAL segments and base backups, which its node moves
+//!   into encrypted c0mpute storage ([`super::archive`]).
 //! * `io` (read-write, `/run/c0mpute/io`): the container writes
 //!   `status.json` (role, WAL position, standbys and their lag), which the
 //!   node reads ([`read_status`]) and gossips ([`super::placement::WalPos`]);
@@ -76,6 +79,11 @@ impl CtlDir {
     pub fn io(&self) -> PathBuf {
         self.root.join("io")
     }
+    /// WAL segments and base backups the primary's Postgres archives
+    /// (read-write, `/run/c0mpute/arch`; see [`super::archive`]).
+    pub fn arch(&self) -> PathBuf {
+        self.root.join("arch")
+    }
     /// An app's private database sockets: `db/<name>/.s.PGSQL.5432`, mounted
     /// read-only at `/run/c0mpute/db` ([`db_mount_args`](Self::db_mount_args)).
     pub fn db(&self) -> PathBuf {
@@ -114,7 +122,7 @@ impl CtlDir {
     /// user (whatever uid it runs as), `up` only by this node.
     pub fn prepare(&self) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        for (dir, mode) in [(self.pg(), 0o777), (self.io(), 0o777), (self.up(), 0o755)] {
+        for (dir, mode) in [(self.pg(), 0o777), (self.io(), 0o777), (self.arch(), 0o777), (self.up(), 0o755)] {
             // A link where a directory belongs is not ours: replace it.
             if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
                 std::fs::remove_file(&dir)?;
@@ -128,7 +136,7 @@ impl CtlDir {
     /// `docker create` arguments that mount the three directories.
     pub fn mount_args(&self) -> Vec<String> {
         let mut a = Vec::new();
-        for (dir, name, ro) in [(self.pg(), "pg", false), (self.up(), "up", true), (self.io(), "io", false)] {
+        for (dir, name, ro) in [(self.pg(), "pg", false), (self.up(), "up", true), (self.io(), "io", false), (self.arch(), "arch", false)] {
             a.push("--volume".to_string());
             a.push(format!("{}:{MOUNT_ROOT}/{name}{}", dir.display(), if ro { ":ro" } else { "" }));
         }
@@ -606,7 +614,7 @@ mod tests {
     fn mounts_are_three_separate_dirs_and_up_is_read_only() {
         let c = CtlDir::new(Path::new("/var/lib/c0/apps"), "0123456789abcdef0123");
         let a = c.mount_args();
-        assert_eq!(a.len(), 6);
+        assert_eq!(a.len(), 8);
         assert!(a.contains(&"/var/lib/c0/apps/ctl/0123456789abcdef0123/pg:/run/c0mpute/pg".to_string()));
         assert!(a.contains(&"/var/lib/c0/apps/ctl/0123456789abcdef0123/up:/run/c0mpute/up:ro".to_string()));
         assert!(a.contains(&"/var/lib/c0/apps/ctl/0123456789abcdef0123/io:/run/c0mpute/io".to_string()));
