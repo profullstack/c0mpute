@@ -101,8 +101,10 @@ are sealed and uploaded as they happen. At the end the box seals
 `adapter_model.safetensors`, `adapter_config.json`, `manifest.json` (and the
 OpenModel record when present) **on the box** to the owner's linked storage
 identity, using `/agent/api/v1/storage/*` as the storage:write API scoped to
-the job owner, then posts the refs to `/agent/finish`. Plaintext weights never
-pass through c0mpute.com. A job therefore needs a linked storage identity
+the job owner, then posts the refs (and each file's data key, kept sealed for
+serving; see Serving) to `/agent/finish`. Plaintext weights are never uploaded
+through c0mpute.com; the site opens them in memory only to serve chats. A job
+therefore needs a linked storage identity
 (409 `storage_not_linked` otherwise).
 
 ### State machine
@@ -119,11 +121,55 @@ live.
 
 ### Serving
 
-`model: "ft:<base>:<id>"` on `/v1/chat/completions` resolves the job: not the
-caller's (or unknown) -> 404, not done -> 409, done -> **501
-`adapter_serving_not_live`** with the adapter's storage ref. The network can
-train adapters and `c0mpute infernet text chat --adapter` serves one locally,
-but no node serves an account's adapter behind the web completions router yet.
+`model: "ft:<base>:<id>"` on `/v1/chat/completions` (and `/v1/messages`,
+which maps into it) resolves the job: not the caller's (or unknown) -> 404
+`model_not_found`, not done -> 409, done -> an answer from the adapter on a
+c0mpute worker (`lib/train/serving.ts`).
+
+Keys. At `/agent/finish` the box also reports each adapter file's storage
+data key (the c0mpute-private-v1 object key `uploadSealed` returns). The site
+keeps them in `train_serving`, sealed (AES-256-GCM, job id as associated
+data) under `C0MPUTE_TRAIN_KEY`, else a key derived from
+`C0MPUTE_STORAGE_TICKET_KEY`; they are never part of a job view. Jobs that
+finished before this answer 409 `adapter_key_missing` until the owner grants
+them: `POST /api/v1/train/<id>/serving-key` with
+`{"keys": {"adapter_model.safetensors": "<link>", "adapter_config.json": "<link>"}}`,
+each link what `c0mpute storage link <ref>` prints; each key must open its
+object before it is kept.
+
+Path. The site reads the sealed objects back from the storage gateway and
+opens them in memory, server side only. It hands the files to the speech
+gateway (`c0mpute speech serve`, `POST /v1/text/infer`) once, naming the
+adapter by its digest (`text.rs adapter_cache_key`); later chats send the
+digest only, and a gateway that forgot it answers 409 `adapter_unknown`, so
+the site resends. The gateway stores the files as pieces sealed under a
+fresh key (DIP 0032) and auctions `infernet.text.infer` with the key inside
+the spec sealed to the winner (the offer shows only `base_model` and
+`max_new_tokens`), preferring the worker that served the adapter last. With
+`adapter_cache: true` the worker keeps the opened adapter under sha256(manifest
+hash, key), so only a buyer that holds the key hits the entry, and repeat
+chats move no weights; idle entries go after 7 days. No other peer sees the
+adapter or the prompt.
+
+Workers. Any node running `c0mpute infernet text serve` with Infernet >=
+0.1.80 (`infernet model runtime setup --peft --yes`) and the base model in
+`[text] base_models` serves it. When none bids the caller gets 503
+`no_adapter_worker` naming what is missing. A fine-tune never falls back to
+a paid model.
+
+Streaming. The worker answers in one piece; with `stream: true` the whole
+answer is one SSE chunk, then a stop chunk (with usage when
+`stream_options.include_usage`) and `[DONE]`.
+
+Money. Serving is billed as normal inference: prompt and completion tokens
+at the network's posted price for the base model (Infernet
+`/api/v1/pricing`: the model's row, else the default price), one Infernet
+usage charge per answer on the owner's balance (`kind: chat.adapter`,
+provider `c0mpute:<serving node>` so the node earns it minus the house fee
+like any chat, idem `ft:<job>:<network job>`; the kind needs Infernet
+PR #296). A request whose balance
+cannot cover prompt + `max_tokens` is 402 before anything runs. Training
+keeps its terms: no setup fee by default, the GPU at the 25% rental margin.
 
 ## Alternatives considered
 
@@ -146,8 +192,8 @@ if a staged start is wanted; remove it to take paid jobs.
 ## Open questions
 
 - Pricing: margin and setup fee (Anthony).
-- Adapter serving: a node role that loads an account's adapter on request
-  (needs the owner to grant a key, since the adapter is sealed to them).
+- Adapter serving: the worker generates in one piece (no token streaming),
+  and a long answer on a CPU worker can take minutes.
 - `storage_ref` datasets: the owner would have to share the object key with
   the job (or the box) for it to be readable.
 - The box-side script is exercised only with fakes in CI; the first live job

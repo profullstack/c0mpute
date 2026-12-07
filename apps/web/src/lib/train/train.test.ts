@@ -11,6 +11,7 @@ import { agentModule, bootScript, jobConfig, runScript } from "./agent";
 import { normalizeDataset } from "./dataset";
 import { TRAIN_TOOL_NAMES, TRAIN_TOOLS, trainTool } from "./mcp";
 import { AGENT_STALL_MS, createTrainService, modelIdFor, parseModelId, throwawaySshKey, TrainError } from "./service";
+import { openKeys } from "./serving";
 import { createTrainStore } from "./store";
 import { parseTrainBody, validBaseModel } from "./validate";
 
@@ -25,6 +26,8 @@ function memSql(): Sql {
 }
 
 const BASE = "Qwen/Qwen2.5-0.5B-Instruct";
+const SERVING_MASTER = Buffer.alloc(32, 7);
+const GOOD_KEY = "A".repeat(43);
 const JSONL = ['{"prompt":"What is 2+2?","completion":"4"}', '{"text":"c0mpute rents GPUs.","title":"About"}', '{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"}]}'].join("\n");
 const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 const LIMITS = { maxCostUsd: 100, maxDatasetBytes: 1024 * 1024, baseModels: [] as string[] };
@@ -113,6 +116,12 @@ function setup(o: { funds?: number; linked?: boolean; fee?: number; forceDry?: b
     forceDryRun: () => !!o.forceDry,
     now,
     log: () => {},
+    serving: {
+      master: () => SERVING_MASTER,
+      verify: async (_ref, key) => {
+        if (key !== GOOD_KEY) throw new Error("wrong key");
+      },
+    },
   });
   const tokenOf = (i = 0) => /'(c0t_[A-Za-z0-9_-]+)'/.exec(prov.created[i]?.boot ?? "")?.[1] ?? "";
   return { svc, gpu, prov, store, charges, uploads, funds: () => funds, tokenOf, advance: (ms: number) => (t += ms), tick: async () => (await gpu.tick(), await svc.tick()) };
@@ -310,7 +319,14 @@ describe("state machine (fake provider, no real GPU)", () => {
     expect(s.uploads).toEqual(["u1"]);
 
     expect(await err(s.svc.agent.finish(r.job.id, token, { artifacts: [] }))).toEqual([400, "bad_request", "artifacts must include adapter_model.safetensors with its c0p1: ref"]);
-    const fin = await s.svc.agent.finish(r.job.id, token, { artifacts: [{ name: "adapter_model.safetensors", ref: "c0p1:0123456789abcdef0123", bytes: 1000 }, { name: "adapter_config.json", ref: "c0p1:1123456789abcdef0123" }, { name: "../evil", ref: "c0p1:2123456789abcdef0123" }] });
+    const fin = await s.svc.agent.finish(r.job.id, token, { artifacts: [{ name: "adapter_model.safetensors", ref: "c0p1:0123456789abcdef0123", bytes: 1000, key: GOOD_KEY }, { name: "adapter_config.json", ref: "c0p1:1123456789abcdef0123", key: GOOD_KEY }, { name: "../evil", ref: "c0p1:2123456789abcdef0123" }] });
+    // The data keys are kept sealed for serving, never on the job.
+    const kept = await s.store.serving(r.job.id);
+    expect(openKeys(SERVING_MASTER, r.job.id, kept!.sealed)).toEqual({
+      "adapter_model.safetensors": { ref: "c0p1:0123456789abcdef0123", key: GOOD_KEY },
+      "adapter_config.json": { ref: "c0p1:1123456789abcdef0123", key: GOOD_KEY },
+    });
+    expect(JSON.stringify(await s.svc.get(buyer, r.job.id))).not.toContain(GOOD_KEY);
     expect(fin.model).toBe(modelIdFor(BASE, r.job.id));
     j = await s.svc.get(buyer, r.job.id);
     expect(j.status).toBe("done");
@@ -325,6 +341,25 @@ describe("state machine (fake provider, no real GPU)", () => {
     expect(s.charges.map((c) => c.kind)).toEqual(["rent.gpu"]);
     // The model id resolves for its owner only.
     expect((await s.svc.resolveModel(buyer, fin.model)).id).toBe(r.job.id);
+  });
+
+  test("an owner grants serving keys for an adapter sealed only to them", async () => {
+    const s = setup();
+    const r = await s.svc.create(buyer, body());
+    if (r.dry_run) throw new Error("expected a job");
+    const keys = { keys: { "adapter_model.safetensors": GOOD_KEY, "adapter_config.json": `https://gateway.c0mpute.com/p/1123456789abcdef0123/#k=${GOOD_KEY}` } };
+    expect((await err(s.svc.grantServing(buyer, r.job.id, keys)))?.slice(0, 2)).toEqual([409, "model_not_ready"]);
+    s.prov.up("i1");
+    await s.tick();
+    // Finished by a box from before serving keys: no keys reported.
+    await s.svc.agent.finish(r.job.id, s.tokenOf(), { artifacts: [{ name: "adapter_model.safetensors", ref: "c0p1:0123456789abcdef0123" }, { name: "adapter_config.json", ref: "c0p1:1123456789abcdef0123" }] });
+    expect(await s.store.serving(r.job.id)).toBeNull();
+    expect((await err(s.svc.grantServing({ id: "u2", coinpay_sub: "x" }, r.job.id, keys)))?.slice(0, 2)).toEqual([404, "not_found"]);
+    expect((await err(s.svc.grantServing(buyer, r.job.id, { keys: { "adapter_model.safetensors": GOOD_KEY } })))?.slice(0, 2)).toEqual([400, "bad_request"]);
+    expect((await err(s.svc.grantServing(buyer, r.job.id, { keys: { "adapter_model.safetensors": "B".repeat(43), "adapter_config.json": GOOD_KEY } })))?.slice(0, 2)).toEqual([400, "bad_key"]);
+    const g = await s.svc.grantServing(buyer, r.job.id, keys);
+    expect(g).toEqual({ id: r.job.id, model: modelIdFor(BASE, r.job.id), files: ["adapter_model.safetensors", "adapter_config.json"] });
+    expect(openKeys(SERVING_MASTER, r.job.id, (await s.store.serving(r.job.id))!.sealed)["adapter_config.json"]).toEqual({ ref: "c0p1:1123456789abcdef0123", key: GOOD_KEY });
   });
 
   test("a rental that never starts fails the job and the box is deleted, nothing charged", async () => {
@@ -500,6 +535,8 @@ describe("the box", () => {
     expect(mod).toContain('const DIR = "/opt/c0train"');
     expect(mod).toContain('"adapter_model.safetensors"');
     expect(mod).not.toContain("${");
+    // Each file's storage data key goes to /finish (kept sealed for serving).
+    expect(mod).toContain("key: up.key");
   });
 
   test("job config matches c0mpute train lora", () => {

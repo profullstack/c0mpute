@@ -28,6 +28,7 @@ import { ADAPTER_FILES, agentModule, bootScript, jobConfig, runScript } from "./
 import { DatasetError, normalizeDataset, type DatasetReport } from "./dataset";
 import { ACTIVE, TERMINAL, type Artifact, type LogLine, type TrainJob, type TrainStatus, type TrainStore } from "./store";
 import { parseTrainBody, TrainError, type DatasetSource, type Limits, type TrainSpec } from "./validate";
+import { keysFromFinish, parseGrant, sealKeys, type ServingKeys } from "./serving";
 
 export { TrainError };
 
@@ -88,6 +89,8 @@ export type TrainDeps = {
   sshKey?: () => string;
   now?: () => Date;
   log?: (line: string) => void;
+  /** Adapter serving (lib/train/serving.ts): the master key serving keys are sealed under, and a check that a key opens its object. */
+  serving?: { master: () => Buffer | null; verify: (ref: string, key: string) => Promise<void> };
 };
 
 /** `ft:<base>:<job id>`, the model id a finished adapter answers to. */
@@ -443,6 +446,33 @@ export function createTrainService(d: TrainDeps) {
     },
 
     /** Resolve `ft:<base>:<id>` for chat: the owner's finished job, or a TrainError (404 / 409). */
+    /**
+     * The owner lets c0mpute.com serve a finished adapter: the data keys of
+     * its files (or the links `c0mpute storage link <ref>` prints). Each key
+     * must open its object before anything is kept.
+     */
+    async grantServing(user: Buyer, id: string, body: unknown): Promise<{ id: string; model: string; files: string[] }> {
+      const j = await owned(user, id);
+      if (j.status !== "done") throw new TrainError(409, "model_not_ready", `fine-tuning job ${j.id} is ${j.status}, not done`);
+      const master = d.serving?.master() ?? null;
+      if (!d.serving || !master) throw new TrainError(503, "adapter_serving_not_configured", "this server keeps no master key for adapter serving");
+      let keys: ServingKeys;
+      try {
+        keys = parseGrant(body, j.artifacts.filter((a) => a.kind !== "checkpoint"));
+      } catch (e) {
+        throw new TrainError(400, "bad_request", e instanceof Error ? e.message : String(e));
+      }
+      for (const [name, k] of Object.entries(keys)) {
+        try {
+          await d.serving.verify(k!.ref, k!.key);
+        } catch (e) {
+          throw new TrainError(400, "bad_key", `${name}: the key does not open ${k!.ref} (${e instanceof Error ? e.message : e})`);
+        }
+      }
+      await d.store.putServing(j.id, sealKeys(master, j.id, keys));
+      return { id: j.id, model: modelIdFor(j.base_model, j.id), files: Object.keys(keys) };
+    },
+
     async resolveModel(user: Buyer, model: string): Promise<TrainJob> {
       const p = parseModelId(model);
       if (!p) throw new TrainError(400, "bad_model", "a fine-tuned model id looks like ft:<org/base>:<job id>");
@@ -580,6 +610,12 @@ export function createTrainService(d: TrainDeps) {
         }
         const adapter = got.find((a) => a.kind === "adapter");
         if (!adapter) throw new TrainError(400, "bad_request", "artifacts must include adapter_model.safetensors with its c0p1: ref");
+        // The box also reports each adapter file's storage data key: kept
+        // sealed under the site's master key so the adapter can be served
+        // (lib/train/serving.ts). Never stored with the job or shown.
+        const keys = keysFromFinish(list.slice(0, 20));
+        const master = d.serving?.master() ?? null;
+        if (keys && master) await d.store.putServing(j.id, sealKeys(master, j.id, keys)).catch((e) => log(`train: ${j.id}: could not keep serving keys: ${e instanceof Error ? e.message : e}`));
         const done = await finish(j, "done", null, { adapter_ref: adapter.ref, artifacts: [...j.artifacts.filter((a) => a.kind === "checkpoint"), ...got], agent_seen_at: iso() });
         return { ok: true, status: done.status, model: modelIdFor(done.base_model, done.id) };
       },
