@@ -159,10 +159,11 @@ the gateway serves. It is namespaced so it never shadows a hosted site's own
   since the node started, per app and per bot. Counts only.
 - With `report = true` the same counts go to CrawlProof once a minute
   (`POST /api/tracker/v1/bot-hits`): `bot:<crawler>` and `x402:offer` for a
-  402, `bot:paid`, `bot:allowed`, `x402:attempt`, `x402:settled`. A request
-  that came in on a public name is filed under that name's CrawlProof site; a
-  request on the gateway's own host under `report_site` (default: the
-  gateway's host). A site CrawlProof does not track is dropped there. People
+  402, `bot:paid`, `bot:allowed`, `x402:attempt`, `x402:settled`. Every
+  request is filed under `report_site` (default: the gateway's host) with its
+  full `/a/<app>/...` path, so one CrawlProof site has every app; a request
+  that came in on a public name is filed under that name's site too. A site
+  CrawlProof does not track is dropped there. People
   and anything not on a charged list are never counted.
 
 ## Limits, on purpose

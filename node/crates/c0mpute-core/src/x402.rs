@@ -575,15 +575,21 @@ impl HostingGate {
             Scope::Site(id) => format!("s/{id}"),
             Scope::Host => if named { host.clone() } else { "gateway".into() },
         };
-        // CrawlProof files a request under the public name it came in on,
-        // with the path people see; on the gateway's own host, under the
-        // gateway's site with the full /a/<id>/... path.
-        let (site, seen_path) = if named {
-            (host.clone(), inner)
-        } else {
-            (self.report_site.clone().unwrap_or_else(|| if own.is_empty() { host.clone() } else { own.clone() }), path)
+        // CrawlProof files every request under the gateway's own site with
+        // the full /a/<id>/... path (one place that has every app), and a
+        // request that came in on a public name under that name too, with
+        // the path people see (a site CrawlProof does not track is dropped
+        // there).
+        let gateway_site = self
+            .report_site
+            .clone()
+            .unwrap_or_else(|| if own.is_empty() { host.clone() } else { own.clone() });
+        let count = |o: Outcome| {
+            self.stats.record(&label, &gateway_site, path, &token, o);
+            if named && host != gateway_site {
+                self.stats.file(&host, inner, &token, o);
+            }
         };
-        let count = |o: Outcome| self.stats.record(&label, &site, seen_path, &token, o);
 
         if h.contains_key("x-payment") {
             count(Outcome::Attempt);

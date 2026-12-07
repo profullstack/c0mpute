@@ -452,7 +452,15 @@ impl Stats {
         if c.total.len() < TOTAL_MAX || c.total.contains_key(&(label.to_string(), token.to_string(), outcome)) {
             *c.total.entry((label.to_string(), token.to_string(), outcome)).or_default() += 1;
         }
-        let buckets: &[String] = &match outcome {
+        drop(c);
+        self.file(site, path, token, outcome);
+    }
+
+    /// Queue one request for CrawlProof under `site` without adding to the
+    /// local totals (the same request filed under a second site).
+    pub fn file(&self, site: &str, path: &str, token: &str, outcome: Outcome) {
+        let Ok(mut c) = self.0.lock() else { return };
+        let buckets: Vec<String> = match outcome {
             Outcome::Challenged => vec![bucket_for(token), "x402:offer".to_string()],
             Outcome::Paid => vec!["bot:paid".to_string()],
             Outcome::Allowed => vec!["bot:allowed".to_string()],
@@ -462,7 +470,7 @@ impl Stats {
         let path = if c.pending.len() >= PENDING_MAX { "/" } else { path.split('?').next().unwrap_or("/") };
         let path: String = path.chars().take(256).collect();
         for b in buckets {
-            *c.pending.entry((site.to_string(), b.clone(), path.clone())).or_default() += 1;
+            *c.pending.entry((site.to_string(), b, path.clone())).or_default() += 1;
         }
     }
 
