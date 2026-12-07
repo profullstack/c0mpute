@@ -8,7 +8,7 @@ import { RunLimitError, SSE_HEADERS } from "@/lib/chat/runs";
 import { pinRoutedModel, routeRequest, routedChat, routerEnabled } from "@/lib/chat/routed";
 import { toolChatResponse } from "@/lib/chat/tools-http";
 import { houseLaneChat, wantsHouseLane } from "@/lib/chat/house-lane";
-import { balanceFor, currentUser, env, infernetFor, json, modelRouter, rateLimit, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
+import { balanceFor, bearer, currentUser, env, infernetFor, json, modelRouter, rateLimit, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
 import { recordUsage } from "@/lib/leaderboard/server";
 import { expertSlugOf } from "@/lib/experts/chat";
 import { expertChatResponse } from "@/lib/experts/server";
@@ -20,6 +20,9 @@ import { commandOnlyTurn, moshChatText, moshEnabled, moshStream } from "@/lib/mo
 import { chatMosh } from "@/lib/mosh/server";
 import { shellNodeOf } from "@/lib/chat/shell-connect";
 import { storeChatTurn } from "@/lib/store/server";
+import { gridGate, gridMeter, paidFallbackChat, wantsPaidFallback, type GridCtx } from "@/lib/grid/gateway";
+import { gridDeps } from "@/lib/grid/server";
+import { aiTextDeps } from "@/lib/ai/server";
 import { fineTunedChatResponse } from "@/lib/train/server";
 
 export const dynamic = "force-dynamic";
@@ -91,6 +94,20 @@ async function handle(req: Request): Promise<Response> {
   const parsed = parseChatRequest(raw);
   if (typeof parsed === "string") return err(400, parsed);
 
+  // Grid gateway (lib/grid, DIP 0054): an API key's allowed models (403),
+  // monthly spend cap and team cap (429), and per-model metering. /v1/messages
+  // comes through here too. A key with no policy is untouched.
+  const grid = await gridGate(gridDeps(), { token: bearer(req), tokenKind: user.token_kind, raw });
+  if (grid instanceof Response) return grid;
+  const res = await serve(req, user, raw, parsed, grid);
+  return grid ? gridMeter(gridDeps(), grid, raw, res) : res;
+}
+
+type ChatUser = NonNullable<Awaited<ReturnType<typeof currentUser>>>;
+type Parsed = Exclude<ReturnType<typeof parseChatRequest>, string>;
+
+async function serve(req: Request, user: ChatUser, raw: Record<string, unknown> | null, parsed: Parsed, grid: GridCtx | null): Promise<Response> {
+
   // House lane (lib/chat/house-lane.ts): Profullstack-operated node only,
   // paid only, nothing stored, no fallback. Checked before every other path
   // so no plugin, run store, router or open-network route ever sees it.
@@ -140,6 +157,15 @@ async function handle(req: Request): Promise<Response> {
   // runs the tool loop; each model step is billed like a normal turn.
   const approvals = Array.isArray(raw?.approvals) ? raw.approvals : [];
   const withPlugins = !appKey && raw?.plugins !== false && (approvals.length > 0 || (await hasEnabledPlugins(user.id)));
+
+  // Paid fallback (DIP 0054): a key with fallback "paid" (or a body with
+  // c0mpute_fallback: "paid") gets plain text chats c0mpute first, then OpenAI
+  // or Claude when the network fails or is slow (lib/ai/fallback.ts), billed
+  // to the person at 2x list price. Tool calls, plugins and runs stay on c0mpute.
+  if (raw && wantsPaidFallback(grid, raw) && !parsed.tooling && !withPlugins && raw.resumable !== true && raw.mosh !== true) {
+    const r = await paidFallbackChat(aiTextDeps(), { id: user.id, coinpay_sub: user.coinpay_sub ?? null }, raw, { stream: !!parsed.stream });
+    if (r) return r;
+  }
 
   // Network tools by default (lib/tools/toolkits/chat.ts): a question about
   // c0mpute or one of Profullstack's properties gets the c0mpute and

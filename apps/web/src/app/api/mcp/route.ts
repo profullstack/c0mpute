@@ -21,6 +21,7 @@ import { earningsStore } from "@/lib/earnings/server";
 import { isNetworkOperator, opBan, opBans, opKick, opUnban } from "@/lib/network/server";
 import { connectList, startRun, workspaceService } from "@/lib/workspace/server";
 import { sandboxService } from "@/lib/sandbox/server";
+import { gridService } from "@/lib/grid/server";
 import { recordUsage } from "@/lib/leaderboard/server";
 import { clientIp, convoStore, currentUser, env, infernetFor, json, liveStore, mcpUnauthorized, ownsJob, pluginStore, pushStore, rateLimit, recordJob, siteUrl } from "@/lib/chat/server";
 import { billingSubject } from "@/lib/chat/billed-subject";
@@ -70,7 +71,7 @@ export async function POST(req: Request) {
     hasEnabled: (userId: string) => hasEnabledPlugins(userId),
     run: runPluginChat,
   };
-  const out = (await Promise.all(batch.map((m) => handleRpc(m, { user, upstream, push: pushStore(), plugins, signal: req.signal, convos: convoStore(), jobs: { record: (u, k, j) => recordJob(u, k, j), owns: ownsJob }, gallery: gallery(), experts: { list: () => experts(), price: (m) => expertPriceUsd(m.pricing.monthly_usd, expertsConfig()), ask: expertAnswer, status: (u) => expertsService().status(u), startTrial: (u) => expertsService().startTrial(u) }, fleet: fleetDeps(user), network: networkDeps(user), workspace: { connectList, start: startRun, view: (u, i, a) => workspaceService().view(u, i, a) }, sandboxes: sandboxService(), live: { store: liveStore(), site: siteUrl() }, rentals: rentalsService(), ip: clientIp(req), gpus: gpuService(), train: trainService(), marketers: marketerService(), builders: builderService(), doofbox: doofboxService(), dbadmins: dbadminService(), dbml: { service: dbmlService(), rules: () => staticAnswer("rules"), syntax: () => String(staticAnswer("syntax")) }, tools: { caller: callerFor(user, { mcp: true }), deps: toolDeps() }, store: serviceCtx(user), mosh: moshEnabled(env) ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }) : null })))).filter(Boolean);
+  const out = (await Promise.all(batch.map((m) => handleRpc(m, { user, upstream, push: pushStore(), plugins, signal: req.signal, convos: convoStore(), jobs: { record: (u, k, j) => recordJob(u, k, j), owns: ownsJob }, gallery: gallery(), experts: { list: () => experts(), price: (m) => expertPriceUsd(m.pricing.monthly_usd, expertsConfig()), ask: expertAnswer, status: (u) => expertsService().status(u), startTrial: (u) => expertsService().startTrial(u) }, fleet: fleetDeps(user), network: networkDeps(user), workspace: { connectList, start: startRun, view: (u, i, a) => workspaceService().view(u, i, a) }, sandboxes: sandboxService(), grid: gridService(), live: { store: liveStore(), site: siteUrl() }, rentals: rentalsService(), ip: clientIp(req), gpus: gpuService(), train: trainService(), marketers: marketerService(), builders: builderService(), doofbox: doofboxService(), dbadmins: dbadminService(), dbml: { service: dbmlService(), rules: () => staticAnswer("rules"), syntax: () => String(staticAnswer("syntax")) }, tools: { caller: callerFor(user, { mcp: true }), deps: toolDeps() }, store: serviceCtx(user), mosh: moshEnabled(env) ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }) : null })))).filter(Boolean);
   if (out.length === 0) return new Response(null, { status: 202 });
   return json(Array.isArray(body) ? out : out[0]);
 }
