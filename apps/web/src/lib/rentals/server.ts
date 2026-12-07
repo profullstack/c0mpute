@@ -51,6 +51,11 @@ async function houseOwned(peer: string): Promise<boolean> {
   return ok;
 }
 
+/** One of our own rental hosts: listed in C0MPUTE_RENT_HOSTS (or the default list), or linked to one of our accounts. */
+export async function isHouseHost(peer: string): Promise<boolean> {
+  return parseHosts(env("C0MPUTE_RENT_HOSTS") || DEFAULT_RENT_HOSTS).includes(peer) || (await houseOwned(peer).catch(() => false));
+}
+
 let _svc: RentalsService | null = null;
 export const rentalsService = () =>
   (_svc ??= createRentalsService({

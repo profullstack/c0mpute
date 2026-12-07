@@ -450,7 +450,7 @@ mod tests {
     use crate::rent::{Kind, Local, State};
 
     fn local(id: &str, status: &str, expires: u64, error: Option<&str>) -> Local {
-        Local { id: id.into(), kind: Kind::Mac, port: 0, addr: None, expires, status: status.into(), error: error.map(str::to_string), ended_at: None }
+        Local { id: id.into(), kind: Kind::Mac, port: 0, addr: None, expires, status: status.into(), error: error.map(str::to_string), ended_at: None, sbx: None }
     }
 
     #[test]

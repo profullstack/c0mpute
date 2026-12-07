@@ -72,6 +72,9 @@ pub enum Kind {
     /// A W3BS OS box (DIP 0038): the shell's image and contract plus W3BS OS
     /// (zsh, the w3bs CLI, node, git). Behaves exactly like [`Kind::Shell`].
     W3bs,
+    /// A long-running sandbox process (DIP 0055): a command in an exec image
+    /// with the sandbox's /work, run by [`crate::rent_sandbox`].
+    Sandbox,
 }
 
 /// `w3bs.org/os:shell`: linuxserver's openssh-server at the same digest as
@@ -88,6 +91,7 @@ impl Kind {
             Kind::Browser => "browser",
             Kind::Mac => "mac",
             Kind::W3bs => "w3bs",
+            Kind::Sandbox => "sandbox",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
@@ -97,6 +101,7 @@ impl Kind {
             "browser" => Some(Kind::Browser),
             "mac" => Some(Kind::Mac),
             "w3bs" => Some(Kind::W3bs),
+            "sandbox" => Some(Kind::Sandbox),
             _ => None,
         }
     }
@@ -120,6 +125,8 @@ impl Kind {
             // Not a container: a clone of the host's base VM.
             Kind::Mac => "",
             Kind::W3bs => W3BS_IMAGE,
+            // The process's own exec image is pulled at start; readiness pulls the default.
+            Kind::Sandbox => crate::exec::DEFAULT_IMAGE,
         }
     }
     /// The port inside the container: sshd, or VNC.
@@ -129,6 +136,8 @@ impl Kind {
             Kind::Desktop => crate::desktop::VNC_PORT,
             Kind::Browser => crate::browse::CDP_PORT,
             Kind::Mac => crate::rent_mac::VNC_PORT,
+            // The port the process listens on, from its spec.
+            Kind::Sandbox => 0,
         }
     }
     pub fn memory_mb(self) -> u64 {
@@ -137,6 +146,7 @@ impl Kind {
             Kind::Desktop => 4096,
             Kind::Browser => 2048,
             Kind::Mac => 0,
+            Kind::Sandbox => crate::rent_sandbox::MEMORY_MB,
         }
     }
     pub fn cpus(self) -> f64 {
@@ -145,6 +155,7 @@ impl Kind {
             Kind::Desktop => 2.0,
             Kind::Browser => 1.0,
             Kind::Mac => 0.0,
+            Kind::Sandbox => crate::rent_sandbox::CPUS,
         }
     }
     /// Reached over the c0mpute network only: published on loopback.
@@ -152,7 +163,7 @@ impl Kind {
         !self.ssh()
     }
     /// The container kinds, offered by default. `mac` is opt-in (a dedicated Mac).
-    pub const ALL: [Kind; 4] = [Kind::Shell, Kind::Desktop, Kind::Browser, Kind::W3bs];
+    pub const ALL: [Kind; 5] = [Kind::Shell, Kind::Desktop, Kind::Browser, Kind::W3bs, Kind::Sandbox];
 }
 
 /// `[rent]`: the opt-in host side of rent-a-shell / rent-a-desktop.
@@ -165,8 +176,10 @@ pub struct RentConfig {
     /// Host ports handed out (TCP), one per rental. Open them in the firewall.
     pub port_min: u16,
     pub port_max: u16,
-    /// Rentals running here at once.
+    /// Rentals running here at once (sandbox processes count separately).
     pub max_rentals: u32,
+    /// Sandbox processes running here at once (DIP 0055).
+    pub max_sandboxes: u32,
     /// Kinds this node runs.
     pub kinds: Vec<Kind>,
     /// The site that sells the rentals.
@@ -198,7 +211,7 @@ impl RentConfig {
 
 impl Default for RentConfig {
     fn default() -> Self {
-        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None, desktop_usd_per_hour: None, desktops: Vec::new(), mac: Default::default(), loopback_shells: false }
+        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, max_sandboxes: 8, kinds: Kind::ALL.to_vec(), site: None, desktop_usd_per_hour: None, desktops: Vec::new(), mac: Default::default(), loopback_shells: false }
     }
 }
 
@@ -230,6 +243,9 @@ pub struct Desired {
     /// account). None: `c0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Sandbox processes (DIP 0055): what to run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::rent_sandbox::SandboxSpec>,
 }
 
 // ── VM desktops (DIP 0049) ──────────────────────────────────────────────
@@ -327,11 +343,20 @@ pub fn valid_password(p: &str) -> bool {
 
 /// Why a desired rental cannot run here, or None.
 pub fn refuse(d: &Desired, cfg: &RentConfig, now: u64) -> Option<String> {
+    if !cfg.kinds.contains(&d.kind) {
+        return Some(format!("{} is not offered on this node", d.kind.name()));
+    }
+    if d.kind == Kind::Sandbox {
+        if d.expires <= now {
+            return Some("already expired".into());
+        }
+        return crate::rent_sandbox::refuse(&d.id, d.sandbox.as_ref(), d.expires, now);
+    }
     if !valid_id(&d.id) {
         return Some("bad rental id".into());
     }
-    if !cfg.kinds.contains(&d.kind) {
-        return Some(format!("{} is not offered on this node", d.kind.name()));
+    if d.sandbox.is_some() {
+        return Some("a sandbox spec is for sandbox processes only".into());
     }
     if d.expires <= now {
         return Some("already expired".into());
@@ -472,8 +497,8 @@ pub fn create_argv_on(d: &Desired, host_port: u16, loopback: bool) -> Vec<String
                 env.push(("TRON_EXTENSIONS_OFF".into(), d.extensions_off.join(",")));
             }
         }
-        // Never a container (rent_mac runs it).
-        Kind::Mac => {}
+        // Never a container (rent_mac runs it); sandbox processes have their own argv.
+        Kind::Mac | Kind::Sandbox => {}
     }
     for (ek, ev) in env {
         a.push("-e".into());
@@ -509,6 +534,9 @@ pub struct Local {
     pub error: Option<String>,
     #[serde(default)]
     pub ended_at: Option<u64>,
+    /// Sandbox processes: the preview name, exit code and log tail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbx: Option<crate::rent_sandbox::SbxLocal>,
 }
 
 /// What a poll reports for one rental.
@@ -522,6 +550,9 @@ pub struct Report {
     pub expires: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Sandbox processes: exit code and the tail of stdout and stderr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::rent_sandbox::SbxReport>,
 }
 
 pub type State = BTreeMap<String, Local>;
@@ -561,6 +592,7 @@ pub fn reports(state: &mut State, host: Option<&str>, now: u64) -> Vec<Report> {
             address: (l.status == "running" && l.kind.ssh()).then(|| host.map(|h| host_port_str(h, l.port))).flatten(),
             expires: Some(l.expires),
             error: l.error.clone(),
+            sandbox: (l.kind == Kind::Sandbox).then(|| l.sbx.as_ref().map(Into::into)).flatten(),
         })
         .collect()
 }
@@ -582,7 +614,8 @@ pub enum Step {
 pub fn plan(desired: &[Desired], state: &State, cfg: &RentConfig, now: u64) -> Vec<Step> {
     let mut steps = Vec::new();
     let wanted: HashSet<&str> = desired.iter().filter(|d| d.action == "run").map(|d| d.id.as_str()).collect();
-    let mut running = state.values().filter(|l| l.status == "running").count();
+    let mut running = state.values().filter(|l| l.status == "running" && l.kind != Kind::Sandbox).count();
+    let mut sandboxes = state.values().filter(|l| l.status == "running" && l.kind == Kind::Sandbox).count();
     let mut mac_free = crate::rent_mac::free_slots(state, now);
     for d in desired {
         let local = state.get(&d.id);
@@ -590,6 +623,13 @@ pub fn plan(desired: &[Desired], state: &State, cfg: &RentConfig, now: u64) -> V
             ("run", None) => {
                 if let Some(why) = refuse(d, cfg, now) {
                     steps.push(Step::Refuse { d: d.clone(), why });
+                } else if d.kind == Kind::Sandbox {
+                    if sandboxes >= cfg.max_sandboxes as usize {
+                        steps.push(Step::Refuse { d: d.clone(), why: "this node is full".into() });
+                    } else {
+                        sandboxes += 1;
+                        steps.push(Step::Start(d.clone()));
+                    }
                 } else if running >= cfg.max_rentals as usize {
                     steps.push(Step::Refuse { d: d.clone(), why: "this node is full".into() });
                 } else if d.kind == Kind::Mac && mac_free == 0 {
@@ -771,7 +811,7 @@ fn port_free(p: u16) -> bool {
 }
 
 fn failed(d: &Desired, port: u16, why: String, now: u64) -> Local {
-    Local { id: d.id.clone(), kind: d.kind, port, addr: None, expires: d.expires, status: "failed".into(), error: Some(why), ended_at: Some(now) }
+    Local { id: d.id.clone(), kind: d.kind, port, addr: None, expires: d.expires, status: "failed".into(), error: Some(why), ended_at: Some(now), sbx: None }
 }
 
 /// Start one container rental; the host port it got.
@@ -820,6 +860,49 @@ async fn start_container(d: &Desired, state: &State, cfg: &RentConfig) -> std::r
     }
 }
 
+/// Keep a sandbox process's latest stdout and stderr tail on its [`Local`].
+async fn keep_logs(state: &mut State, id: &str) {
+    if let Some((out, err)) = crate::rent_sandbox::logs(&container_name(id)).await
+        && let Some(l) = state.get_mut(id)
+    {
+        let s = l.sbx.get_or_insert_with(Default::default);
+        s.stdout = out;
+        s.stderr = err;
+    }
+}
+
+/// Start one sandbox process (DIP 0055): create, copy /work in, write the
+/// expiry, start. The host port its preview is published on (0: none).
+async fn start_sandbox(d: &Desired, state: &State, cfg: &RentConfig) -> std::result::Result<u16, (u16, String)> {
+    let Some(spec) = d.sandbox.as_ref() else { return Err((0, "a sandbox process needs its spec".into())) };
+    let port = if spec.port.is_some() {
+        let used: HashSet<u16> = state.values().filter(|l| l.status == "running").map(|l| l.port).collect();
+        match pick_port(cfg.port_min, cfg.port_max, &used, port_free) {
+            Some(p) => p,
+            None => return Err((0, "no free port".into())),
+        }
+    } else {
+        0
+    };
+    let name = container_name(&d.id);
+    remove(&name).await;
+    let res: Result<()> = async {
+        docker(&crate::rent_sandbox::create_argv(&d.id, spec, (port != 0).then_some(port)), Duration::from_secs(1800)).await?;
+        crate::rent_sandbox::load_work(&name, spec.snapshot_url.as_deref()).await?;
+        write_expiry(&name, d.expires).await?;
+        docker(&sv(&["start", &name]), Duration::from_secs(120)).await?;
+        Ok(())
+    }
+    .await;
+    match res {
+        Ok(()) => Ok(port),
+        Err(e) => {
+            remove(&name).await;
+            Err((port, format!("{e:#}")))
+        }
+    }
+}
+
 /// Carry out one reconcile step against docker (and the Mac VM tool). Updates `state`.
 pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig, now: u64) {
     for step in plan(desired, state, cfg, now) {
@@ -832,7 +915,7 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                 match crate::rent_mac::start(&cfg.mac, &d.id, d.password.as_deref().unwrap_or_default()).await {
                     Ok(vnc) => {
                         tracing::info!(id = d.id, %vnc, "rent: Mac VM started");
-                        state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: vnc.port(), addr: Some(vnc.to_string()), expires: d.expires, status: "running".into(), error: None, ended_at: None });
+                        state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: vnc.port(), addr: Some(vnc.to_string()), expires: d.expires, status: "running".into(), error: None, ended_at: None, sbx: None });
                     }
                     Err(e) => {
                         tracing::warn!(id = d.id, err = %format!("{e:#}"), "rent: could not start a Mac VM");
@@ -840,10 +923,21 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                     }
                 }
             }
+            Step::Start(d) if d.kind == Kind::Sandbox => match start_sandbox(&d, state, cfg).await {
+                Ok(port) => {
+                    tracing::info!(id = d.id, port, "rent: sandbox process started");
+                    let sbx = crate::rent_sandbox::SbxLocal { app_name: d.sandbox.as_ref().and_then(|s| s.app_name.clone()), ..Default::default() };
+                    state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port, addr: None, expires: d.expires, status: "running".into(), error: None, ended_at: None, sbx: Some(sbx) });
+                }
+                Err((port, e)) => {
+                    tracing::warn!(id = d.id, err = %e, "rent: could not start a sandbox process");
+                    state.insert(d.id.clone(), failed(&d, port, e.chars().take(300).collect(), now));
+                }
+            },
             Step::Start(d) => match start_container(&d, state, cfg).await {
                 Ok(port) => {
                     tracing::info!(id = d.id, kind = d.kind.name(), port, "rent: started");
-                    state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port, addr: None, expires: d.expires, status: "running".into(), error: None, ended_at: None });
+                    state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port, addr: None, expires: d.expires, status: "running".into(), error: None, ended_at: None, sbx: None });
                 }
                 Err((port, e)) => {
                     tracing::warn!(id = d.id, err = %e, "rent: could not start");
@@ -861,6 +955,9 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                 }
             }
             Step::Stop { id, why } => {
+                if state.get(&id).is_some_and(|l| l.kind == Kind::Sandbox) {
+                    keep_logs(state, &id).await;
+                }
                 if state.get(&id).is_some_and(|l| l.kind == Kind::Mac) {
                     crate::rent_mac::remove(&cfg.mac, &crate::rent_mac::vm_name(&id)).await;
                 } else {
@@ -880,6 +977,22 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
     for (id, kind) in ids {
         let up = if kind == Kind::Mac { crate::rent_mac::alive(&cfg.mac, &id).await } else { running(&container_name(&id)).await };
         if !up {
+            if kind == Kind::Sandbox {
+                // A process that ended on its own: keep its exit code and last output.
+                let code = crate::rent_sandbox::exit_code(&container_name(&id)).await;
+                keep_logs(state, &id).await;
+                remove(&container_name(&id)).await;
+                if let Some(l) = state.get_mut(&id) {
+                    let expired = l.expires <= now || code == Some(crate::rent_sandbox::EXPIRED_EXIT);
+                    l.status = if expired { "stopped".into() } else { "exited".into() };
+                    l.error = expired.then(|| "its paid time ran out".to_string());
+                    l.ended_at = Some(now);
+                    if let Some(s) = l.sbx.as_mut() {
+                        s.exit_code = code;
+                    }
+                }
+                continue;
+            }
             if kind == Kind::Mac {
                 crate::rent_mac::remove(&cfg.mac, &crate::rent_mac::vm_name(&id)).await;
             } else {
@@ -891,6 +1004,11 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                 l.ended_at = Some(now);
             }
         }
+    }
+    // Running sandbox processes: the latest tail of their output, for the next report.
+    let live: Vec<String> = state.values().filter(|l| l.status == "running" && l.kind == Kind::Sandbox).map(|l| l.id.clone()).collect();
+    for id in live {
+        keep_logs(state, &id).await;
     }
     // Labelled containers this node does not track (lost state): remove.
     if cfg.kinds.iter().any(|k| k.docker())
@@ -919,7 +1037,7 @@ mod tests {
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl me@laptop";
 
     fn shell(id: &str, exp: u64) -> Desired {
-        Desired { id: id.into(), kind: Kind::Shell, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: None, extensions: vec![], extensions_off: vec![], desktop: None, user: None }
+        Desired { id: id.into(), kind: Kind::Shell, action: "run".into(), expires: exp, ssh_key: Some(KEY.into()), password: None, extensions: vec![], extensions_off: vec![], desktop: None, user: None, sandbox: None }
     }
 
     #[test]
@@ -937,13 +1055,13 @@ mod tests {
         assert!(Kind::Shell.image().contains("@sha256:") && Kind::Desktop.image().contains("@sha256:"));
         // The CMD waits on the expiry file, so the box ends itself at expiry.
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
-        let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None };
+        let d = Desired { id: "rent_desk0001".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None, sandbox: None };
         let a = create_argv(&d, 28002);
         let j = a.join(" ");
         assert!(j.contains("--shm-size 1g") && j.contains("-p 127.0.0.1:28002:5901/tcp") && j.contains("VNC_PW=Correct-Horse-9") && j.contains("--memory 4096m"));
         assert!(!a.iter().any(|x| x == "--cap-add"), "the desktop keeps no capabilities");
         assert!(a.last().unwrap().contains(EXPIRES_FILE));
-        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None };
+        let b = Desired { id: "rent_brow0001".into(), kind: Kind::Browser, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None, sandbox: None };
         let a = create_argv(&b, 28003);
         let j = a.join(" ");
         assert!(j.contains("-p 127.0.0.1:28003:9222/tcp") && j.contains("--shm-size 1g") && j.contains("--memory 2048m") && j.contains("TRON_WINDOW=1280,800"), "{j}");
@@ -993,7 +1111,7 @@ mod tests {
         assert_eq!(Kind::W3bs.name(), "w3bs");
         assert!(Kind::W3bs.ssh() && !Kind::W3bs.loopback_only() && Kind::W3bs.docker());
         let mut st = State::new();
-        st.insert("rent_w3bs0001".into(), Local { id: "rent_w3bs0001".into(), kind: Kind::W3bs, port: 28004, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
+        st.insert("rent_w3bs0001".into(), Local { id: "rent_w3bs0001".into(), kind: Kind::W3bs, port: 28004, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None, sbx: None });
         let r = reports(&mut st, Some("203.0.113.9"), 5);
         assert_eq!(r[0].address.as_deref(), Some("203.0.113.9:28004"), "a W3BS OS box has a public SSH address");
     }
@@ -1008,7 +1126,7 @@ mod tests {
         assert!(create_argv(&d, 28007).join(" ").contains("-p 28007:2222/tcp"), "a public host publishes as before");
         // Reported with no address: the site shows the network way in.
         let mut st = State::new();
-        st.insert(d.id.clone(), Local { id: d.id.clone(), kind: Kind::Shell, port: 28007, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
+        st.insert(d.id.clone(), Local { id: d.id.clone(), kind: Kind::Shell, port: 28007, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None, sbx: None });
         assert_eq!(reports(&mut st, None, 5)[0].address, None);
         // Never read from a config file.
         let c: RentConfig = toml::from_str("loopback_shells = true").unwrap();
@@ -1047,7 +1165,7 @@ mod tests {
         let steps = plan(&[shell("rent_aaaaaaaa", now + 86_400), shell("rent_bbbbbbbb", now + 86_400)], &st, &cfg, now);
         assert!(matches!(&steps[0], Step::Start(d) if d.id == "rent_aaaaaaaa"));
         assert!(matches!(&steps[1], Step::Refuse { why, .. } if why.contains("full")));
-        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28000, addr: None, expires: now + 86_400, status: "running".into(), error: None, ended_at: None });
+        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28000, addr: None, expires: now + 86_400, status: "running".into(), error: None, ended_at: None, sbx: None });
         // Extension.
         let steps = plan(&[shell("rent_aaaaaaaa", now + 2 * 86_400)], &st, &cfg, now);
         assert_eq!(steps, vec![Step::Extend { id: "rent_aaaaaaaa".into(), expires: now + 2 * 86_400 }]);
@@ -1064,12 +1182,12 @@ mod tests {
     #[test]
     fn reports_carry_the_address_and_age_out() {
         let mut st = State::new();
-        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28005, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
-        st.insert("rent_old00000".into(), Local { id: "rent_old00000".into(), kind: Kind::Shell, port: 0, addr: None, expires: 9, status: "stopped".into(), error: None, ended_at: Some(0) });
+        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28005, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None, sbx: None });
+        st.insert("rent_old00000".into(), Local { id: "rent_old00000".into(), kind: Kind::Shell, port: 0, addr: None, expires: 9, status: "stopped".into(), error: None, ended_at: Some(0), sbx: None });
         let r = reports(&mut st, Some("203.0.113.9"), 10_000);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].address.as_deref(), Some("203.0.113.9:28005"));
-        st.insert("rent_desk0000".into(), Local { id: "rent_desk0000".into(), kind: Kind::Desktop, port: 28006, addr: None, expires: 20_000, status: "running".into(), error: None, ended_at: None });
+        st.insert("rent_desk0000".into(), Local { id: "rent_desk0000".into(), kind: Kind::Desktop, port: 28006, addr: None, expires: 20_000, status: "running".into(), error: None, ended_at: None, sbx: None });
         let r = reports(&mut st, Some("203.0.113.9"), 10_000);
         assert_eq!(r.iter().find(|x| x.id == "rent_desk0000").unwrap().address, None, "desktops are never published");
         assert_eq!(pick_port(28000, 28002, &HashSet::from([28000]), |p| p != 28001), Some(28002));
@@ -1077,7 +1195,7 @@ mod tests {
 
     #[test]
     fn a_vm_desktop_gets_kvm_its_image_and_the_renters_user() {
-        let d = Desired { id: "rent_desk0002".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: Some("kde".into()), user: Some("alice".into()) };
+        let d = Desired { id: "rent_desk0002".into(), kind: Kind::Desktop, action: "run".into(), expires: 2_000_000_000, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: Some("kde".into()), user: Some("alice".into()), sandbox: None };
         assert_eq!(vm_flavor(&d), Some("kde"));
         let a = create_argv(&d, 28004);
         let j = a.join(" ");
@@ -1114,7 +1232,7 @@ mod tests {
     }
 
     fn mac(id: &str, exp: u64) -> Desired {
-        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None }
+        Desired { id: id.into(), kind: Kind::Mac, action: "run".into(), expires: exp, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None, sandbox: None }
     }
 
     #[test]
@@ -1127,7 +1245,7 @@ mod tests {
         assert!(matches!(&steps[1], Step::Refuse { why, .. } if why.contains("leased")), "{steps:?}");
         assert!(refuse(&Desired { password: None, ..mac("rent_mac00003", now + 86_400) }, &cfg, now).is_some(), "a Mac needs its password");
         // The renter stops an hour in: the Mac stays theirs until the day they paid for ends.
-        st.insert("rent_mac00001".into(), Local { id: "rent_mac00001".into(), kind: Kind::Mac, port: 5900, addr: Some("192.168.64.7:5900".into()), expires: now + 86_400, status: "stopped".into(), error: Some("stopped by the renter".into()), ended_at: Some(now + 3_600) });
+        st.insert("rent_mac00001".into(), Local { id: "rent_mac00001".into(), kind: Kind::Mac, port: 5900, addr: Some("192.168.64.7:5900".into()), expires: now + 86_400, status: "stopped".into(), error: Some("stopped by the renter".into()), ended_at: Some(now + 3_600), sbx: None });
         let later = now + 5 * 3_600;
         assert!(matches!(&plan(&[mac("rent_mac00002", later + 86_400)], &st, &cfg, later)[0], Step::Refuse { why, .. } if why.contains("leased")));
         let r = reports(&mut st, None, later);
@@ -1150,5 +1268,78 @@ mod tests {
         c.roles = vec![c0mpute_proto::Role::Rent];
         c.rent.kinds.push(Kind::Desktop);
         assert!(mac_dedicated(&c).is_err());
+    }
+
+    fn process(id: &str, exp: u64) -> Desired {
+        let spec = crate::rent_sandbox::SandboxSpec { image: "alpine".into(), env: Default::default(), network: true, cmd: "python3 -m http.server 8000".into(), port: Some(8000), app_name: Some("sbx-0123456789abcdef-8000".into()), snapshot_url: None };
+        Desired { id: id.into(), kind: Kind::Sandbox, action: "run".into(), expires: exp, ssh_key: None, password: None, extensions: vec![], extensions_off: vec![], desktop: None, user: None, sandbox: Some(spec) }
+    }
+
+    #[test]
+    fn sandbox_processes_are_offered_by_default_and_refused_when_wrong() {
+        let now = 1_000_000;
+        let cfg = RentConfig::default();
+        assert!(Kind::ALL.contains(&Kind::Sandbox) && cfg.kinds.contains(&Kind::Sandbox), "every rent host offers sandbox processes unless its kinds say otherwise");
+        assert_eq!(Kind::parse("sandbox"), Some(Kind::Sandbox));
+        assert_eq!(refuse(&process("sbp_abcdef12", now + 300), &cfg, now), None);
+        assert!(refuse(&process("sbp_abcdef12", now), &cfg, now).unwrap().contains("expired"));
+        assert!(refuse(&process("rent_abcdef12", now + 300), &cfg, now).unwrap().contains("process id"));
+        assert!(refuse(&Desired { sandbox: None, ..process("sbp_abcdef12", now + 300) }, &cfg, now).unwrap().contains("spec"));
+        let only_shell = RentConfig { kinds: vec![Kind::Shell], ..Default::default() };
+        assert!(refuse(&process("sbp_abcdef12", now + 300), &only_shell, now).unwrap().contains("not offered"));
+        let mut sh = shell("rent_aaaaaaa1", now + 3600);
+        sh.sandbox = process("sbp_abcdef12", 0).sandbox;
+        assert!(refuse(&sh, &cfg, now).unwrap().contains("sandbox processes only"));
+    }
+
+    #[test]
+    fn sandbox_processes_have_their_own_cap() {
+        let now = 1_000_000;
+        let cfg = RentConfig { max_rentals: 1, max_sandboxes: 2, ..Default::default() };
+        let mut st = State::new();
+        st.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28000, addr: None, expires: now + 86_400, status: "running".into(), error: None, ended_at: None, sbx: None });
+        let want = vec![shell("rent_aaaaaaaa", now + 86_400), process("sbp_aaaaaaaa", now + 300), process("sbp_bbbbbbbb", now + 300), process("sbp_cccccccc", now + 300)];
+        let steps = plan(&want, &st, &cfg, now);
+        let started: Vec<&str> = steps.iter().filter_map(|s| if let Step::Start(d) = s { Some(d.id.as_str()) } else { None }).collect();
+        assert_eq!(started, vec!["sbp_aaaaaaaa", "sbp_bbbbbbbb"], "a full shell slot does not block processes");
+        assert!(steps.iter().any(|s| matches!(s, Step::Refuse { d, why } if d.id == "sbp_cccccccc" && why == "this node is full")));
+    }
+
+    #[test]
+    fn a_process_is_extended_stopped_and_reported_with_its_output() {
+        let now = 1_000_000;
+        let mut st = State::new();
+        let sbx = crate::rent_sandbox::SbxLocal { app_name: Some("sbx-0123456789abcdef-8000".into()), exit_code: None, stdout: "Serving HTTP on 0.0.0.0 port 8000".into(), stderr: String::new() };
+        st.insert("sbp_aaaaaaaa".into(), Local { id: "sbp_aaaaaaaa".into(), kind: Kind::Sandbox, port: 28010, addr: None, expires: now + 120, status: "running".into(), error: None, ended_at: None, sbx: Some(sbx) });
+        // The site paid another block: extend.
+        let steps = plan(&[process("sbp_aaaaaaaa", now + 420)], &st, &RentConfig::default(), now);
+        assert_eq!(steps, vec![Step::Extend { id: "sbp_aaaaaaaa".into(), expires: now + 420 }]);
+        // Stopped there, or gone from the list: stop here.
+        assert!(matches!(&plan(&[Desired { action: "stop".into(), ..process("sbp_aaaaaaaa", now + 120) }], &st, &RentConfig::default(), now)[..], [Step::Stop { why: "stopped by the renter", .. }]));
+        assert!(matches!(&plan(&[], &st, &RentConfig::default(), now)[..], [Step::Stop { why: "ended by c0mpute.com", .. }]));
+        // Paid time passed: stop.
+        assert!(matches!(&plan(&[process("sbp_aaaaaaaa", now + 120)], &st, &RentConfig::default(), now + 121)[..], [Step::Stop { why: "expired", .. }]));
+        let r = reports(&mut st, Some("203.0.113.9"), now);
+        assert_eq!(r[0].address, None, "a process has no public address: its preview is on the gateway");
+        let v = serde_json::to_value(&r[0]).unwrap();
+        assert_eq!(v["sandbox"]["stdout"], "Serving HTTP on 0.0.0.0 port 8000");
+        // An exited process reports its exit code.
+        let l = st.get_mut("sbp_aaaaaaaa").unwrap();
+        l.status = "exited".into();
+        l.sbx.as_mut().unwrap().exit_code = Some(3);
+        assert_eq!(serde_json::to_value(&reports(&mut st, None, now)[0]).unwrap()["sandbox"]["exit_code"], 3);
+        // Shells report no sandbox block.
+        let mut sh = State::new();
+        sh.insert("rent_aaaaaaaa".into(), Local { id: "rent_aaaaaaaa".into(), kind: Kind::Shell, port: 28000, addr: None, expires: now + 9, status: "running".into(), error: None, ended_at: None, sbx: None });
+        assert!(serde_json::to_value(&reports(&mut sh, None, now)[0]).unwrap().get("sandbox").is_none());
+    }
+
+    #[test]
+    fn the_site_answer_with_a_process_parses() {
+        let v = serde_json::json!([{"id": "sbp_aaaaaaaa", "kind": "sandbox", "action": "run", "expires": 2_000_000_000u64, "sandbox": {"image": "node", "env": {"A": "1"}, "network": true, "cmd": "npm start", "port": 3000, "app_name": "sbx-0123456789abcdef-3000", "snapshot_url": null}}, {"id": "rent_aaaaaaaa", "kind": "shell", "action": "run", "expires": 2_000_000_000u64, "ssh_key": KEY}]);
+        let d: Vec<Desired> = serde_json::from_value(v).unwrap();
+        assert_eq!(d[0].kind, Kind::Sandbox);
+        assert_eq!(d[0].sandbox.as_ref().unwrap().port, Some(3000));
+        assert!(d[1].sandbox.is_none());
     }
 }

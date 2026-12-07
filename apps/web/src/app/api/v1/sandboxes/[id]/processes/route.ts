@@ -8,7 +8,8 @@ type Ctx = { params: Promise<{ id: string }> };
 /**
  * POST /api/v1/sandboxes/<id>/processes {cmd, port?, max_minutes?: 5..1440 (default 60)}
  *   201 {object: "sandbox.process", id, state: "starting" | "running", preview_url, usd_per_minute, ...}
- *   501 not_implemented: no host on the network runs sandbox processes yet (DIP 0055)
+ *   501 not_implemented: no host on the network is offering sandbox processes right now (DIP 0055)
+ *   503 hosts_full: every host that runs them is full
  * A command that keeps running past one exec (a dev server, a worker),
  * billed per minute in 5-minute blocks while it runs, up to max_minutes.
  * With `port`, its HTTPS preview is preview_url on the apps gateway.

@@ -932,7 +932,7 @@ async fn host_cmd(cmd: HostCmd) -> Result<()> {
     let peer = c0mpute_net::identity::load_or_create(&dir)?.public().to_peer_id().to_string();
     match cmd {
         HostCmd::Enable { kind } => {
-            let Some(k) = Kind::parse(kind.trim()) else { bail!("kind: shell, desktop, w3bs, browser or mac") };
+            let Some(k) = Kind::parse(kind.trim()) else { bail!("kind: shell, desktop, w3bs, browser, sandbox or mac") };
             if k == Kind::Mac {
                 let model = c0mpute_core::rent_mac::apple_hardware().map_err(|e| anyhow::anyhow!(e))?;
                 // Apple SLA 3A(iii): the lessee has the Mac to themselves, so a Mac host runs only this.

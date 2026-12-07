@@ -3,12 +3,14 @@
 // job), encrypted snapshot storage, scoped sandbox tokens and long-running
 // processes.
 
-import { cloudSql, currentUser, bearer, env, json, sameOrigin, siteUrl, storageIngestUrl, unauthorized } from "../chat/server";
+import { cloudSql, currentUser, bearer, env, json, sameOrigin, siteUrl, storageIngestUrl, store as chatStore, unauthorized } from "../chat/server";
 import { execErrorResponse, execService } from "../exec/server";
 import { charge } from "../rentals/charge";
 import { dbSnapshotStore, networkSnapshotStore, routedSnapshotStore, type SnapshotStore } from "./blobs";
 import { masterKey } from "./crypto";
-import { createProcessService, PROCESS_USD_PER_MINUTE_DEFAULT, unavailableBackend, type ProcessBackend, type ProcessService } from "./processes";
+import { createHostBackend, type HostBackend, type HostDesired } from "./host";
+import { createProcessService, PROCESS_USD_PER_MINUTE_DEFAULT, type ProcessBackend, type ProcessService } from "./processes";
+import { createStorageBilling, type StorageBilling } from "./storage-billing";
 import { createSandboxService, DEFAULT_FILES_MAX_BYTES, DEFAULT_MAX_BYTES, type SandboxService } from "./service";
 import { checkGrant, createTokenStore, isSandboxToken, type TokenScope, type TokenStore } from "./tokens";
 
@@ -17,6 +19,10 @@ const G = globalThis as typeof globalThis & {
   __c0SandboxTokens?: TokenStore;
   __c0SandboxProcesses?: ProcessService;
   __c0SandboxProcessBackend?: ProcessBackend;
+  __c0SandboxHostBackend?: HostBackend;
+  __c0SandboxStorageBilling?: StorageBilling;
+  __c0SandboxTicker?: ReturnType<typeof setInterval>;
+  __c0SandboxLastTick?: number;
 };
 
 const num = (name: string, dflt: number) => {
@@ -62,8 +68,66 @@ export const sandboxService = (): SandboxService => {
   return G.__c0SandboxService;
 };
 
-/** The host side of long-running processes. None runs on the network yet: every start answers 501 (DIP 0055). */
-export const processBackend = (): ProcessBackend => G.__c0SandboxProcessBackend ?? unavailableBackend;
+const previewGateway = () => env("C0MPUTE_SANDBOX_PREVIEW_GATEWAY") || "https://gateway.c0mpute.com";
+
+/** Our rent hosts that offer the `sandbox` kind (DIP 0055): processes ride their signed rentals poll. */
+export const hostBackend = (): HostBackend => (G.__c0SandboxHostBackend ??= createHostBackend({ sql: cloudSql, previewGateway: previewGateway() }));
+
+/**
+ * The host side of long-running processes: our rent hosts. A start with no
+ * host offering the sandbox kind in the last two minutes is a clear 501.
+ */
+export const processBackend = (): ProcessBackend => G.__c0SandboxProcessBackend ?? hostBackend();
+
+/** Bill and refresh live processes at most this often from host polls. */
+const TICK_EVERY_MS = 20_000;
+
+async function tickProcesses(force = false) {
+  const t = Date.now();
+  if (!force && t - (G.__c0SandboxLastTick ?? 0) < TICK_EVERY_MS) return;
+  G.__c0SandboxLastTick = t;
+  await sandboxProcesses().tick();
+}
+
+/**
+ * The sandbox part of one rental host poll (POST /api/v1/nodes/rentals):
+ * apply the host's process reports, bill what is running, and answer the
+ * processes it should run (merged into its `rentals`). Never throws: a
+ * problem here must not break the host's rentals.
+ */
+export async function sandboxHostPoll(peer: string, rawState: unknown, house: boolean): Promise<HostDesired[]> {
+  try {
+    const offers = await hostBackend().applyPoll(peer, rawState, house);
+    // Bill before answering, so an extended paid_until goes out in this answer.
+    await tickProcesses().catch((e) => console.error("sandbox processes: tick failed", e));
+    return offers ? await hostBackend().desiredFor(peer) : [];
+  } catch (e) {
+    console.error("sandbox processes: host poll failed", e);
+    return [];
+  }
+}
+
+/** Snapshot storage over the free GiB, charged daily (DIP 0055). */
+export const sandboxStorageBilling = () =>
+  (G.__c0SandboxStorageBilling ??= createStorageBilling({
+    sql: cloudSql,
+    charge,
+    subFor: async (userId) => (await chatStore().userById(userId))?.coinpay_sub ?? null,
+  }));
+
+/** Hourly: bill live processes (also when no host polls) and charge the day's snapshot storage. */
+export function startSandboxTicker() {
+  if (G.__c0SandboxTicker) return;
+  const run = async () => {
+    await tickProcesses(true).catch((e) => console.error("sandbox processes: tick failed", e));
+    await sandboxStorageBilling()
+      .run()
+      .catch((e) => console.error("sandbox storage billing failed", e));
+  };
+  G.__c0SandboxTicker = setInterval(run, 60 * 60_000);
+  G.__c0SandboxTicker.unref?.();
+  setTimeout(run, 60_000).unref?.();
+}
 
 export const sandboxProcesses = () =>
   (G.__c0SandboxProcesses ??= createProcessService({
@@ -71,7 +135,7 @@ export const sandboxProcesses = () =>
     backend: processBackend(),
     charge,
     usdPerMinute: num("C0MPUTE_SANDBOX_PROCESS_USD_PER_MINUTE", PROCESS_USD_PER_MINUTE_DEFAULT),
-    previewGateway: env("C0MPUTE_SANDBOX_PREVIEW_GATEWAY") || "https://gateway.c0mpute.com",
+    previewGateway: previewGateway(),
     previewOwner: env("C0MPUTE_SANDBOX_APPS_OWNER") || "0757886f2033d8037a8ff7d99641727c0f0bd9f4ef5da174f59039dbc4f4346c",
     snapshotUrl: async (s) => sandboxService().readUrl(s),
   }));
