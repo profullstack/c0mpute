@@ -20,7 +20,7 @@
     },
     "apps/desktop": {
       "name": "@c0mpute/desktop",
-      "version": "0.3.176",
+      "version": "0.3.182",
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@types/bun": "latest",
@@ -36,7 +36,7 @@
     },
     "apps/tui": {
       "name": "@c0mpute/tui",
-      "version": "0.3.176",
+      "version": "0.3.182",
       "bin": {
         "c0mpute-tui": "./src/index.ts",
       },
@@ -50,13 +50,15 @@
     },
     "apps/web": {
       "name": "c0mpute",
-      "version": "0.3.176",
+      "version": "0.3.182",
       "dependencies": {
         "@c0mpute/dbml-engine": "workspace:*",
         "@c0mpute/shared": "workspace:*",
         "@dbml/core": "13.1.0",
+        "@noble/hashes": "^1.8.0",
         "@novnc/novnc": "1.7.0",
         "@profullstack/ai-providers": "^0.3.3",
+        "@profullstack/c0mpute-sealed": "workspace:*",
         "@profullstack/chat-plugins": "^0.5.0",
         "@profullstack/checkout": "^0.1.0",
         "@profullstack/coinpay-onboard": "^0.5.1",
@@ -88,28 +90,28 @@
     },
     "packages/captcha": {
       "name": "@profullstack/c0mpute-captcha",
-      "version": "0.3.176",
+      "version": "0.3.182",
       "bin": {
         "c0mpute-captcha": "./bin/c0mpute-captcha.js",
       },
     },
     "packages/dbml-engine": {
       "name": "@c0mpute/dbml-engine",
-      "version": "0.3.176",
+      "version": "0.3.182",
       "dependencies": {
         "@dbml/core": "13.1.0",
       },
     },
     "packages/git-coinpay": {
       "name": "@profullstack/c0mpute-git-coinpay",
-      "version": "0.3.176",
+      "version": "0.3.182",
       "bin": {
         "c0mpute-git-coinpay": "cli.mjs",
       },
     },
     "packages/sealed": {
       "name": "@profullstack/c0mpute-sealed",
-      "version": "0.3.176",
+      "version": "0.3.182",
       "dependencies": {
         "@noble/curves": "^1.9.7",
         "@noble/hashes": "^1.8.0",
@@ -117,7 +119,7 @@
     },
     "packages/shared": {
       "name": "@c0mpute/shared",
-      "version": "0.3.176",
+      "version": "0.3.182",
       "devDependencies": {
         "typescript": "^7.0.2",
       },

@@ -20,6 +20,7 @@ import { FLEET_TOOL_NAMES, FLEET_TOOLS, fleetTool, type FleetMcpDeps } from "../
 import { NETWORK_TOOL_NAMES, NETWORK_TOOLS, networkTool, type NetworkMcpDeps } from "../network/mcp";
 import { WORKSPACE_TOOL_NAMES, WORKSPACE_TOOLS, workspaceTool, type WorkspaceMcpDeps } from "../workspace/mcp";
 import { SANDBOX_TOOL_NAMES, SANDBOX_TOOLS, sandboxTool } from "../sandbox/mcp";
+import type { SandboxExtras } from "../sandbox/mcp";
 import type { SandboxService } from "../sandbox/service";
 import { EXPERTS_TOOL_NAMES, EXPERTS_TOOLS, expertsTool, type ExpertsMcpDeps } from "../experts/mcp";
 import { RENTAL_TOOL_NAMES, RENTAL_TOOLS, rentalTool } from "../rentals/mcp";
@@ -150,6 +151,8 @@ export type McpCtx = {
   workspace?: WorkspaceMcpDeps;
   /** Agent sandboxes (sandbox_create, sandbox_exec, sandbox_files, ...), when wired. */
   sandboxes?: SandboxService;
+  /** Sandbox processes and tokens (sandbox_process_*, sandbox_token_create, DIP 0055), when wired. */
+  sandboxExtras?: SandboxExtras;
   /** The Experts store (list_experts, ask_expert, experts_status), when wired. */
   experts?: ExpertsMcpDeps;
   /** Rent-a-shell / rent-a-desktop (DIP 0038). */
@@ -330,7 +333,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         }
         if (SANDBOX_TOOL_NAMES.has(name)) {
           if (!ctx.sandboxes) return fail(id, -32602, `unknown tool: ${name}`);
-          const r = await sandboxTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.sandboxes);
+          const r = await sandboxTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.sandboxes, ctx.sandboxExtras);
           return ok(id, text(r.text, r.isError));
         }
         if (WORKSPACE_TOOL_NAMES.has(name)) {
