@@ -1351,6 +1351,15 @@ impl Config {
         }
     }
 
+    /// Drop every size cap so the node shares all its disk but the 20 GiB
+    /// reserve (the fleet's `disk --share all`). Like
+    /// [`Config::apply_disk_share`], only on the worker's own copy.
+    pub fn share_whole_disk(&mut self) {
+        self.disk.share_bytes = None;
+        self.storage.cap_bytes = None;
+        self.hosting.max_bytes = 0;
+    }
+
     pub fn load_or_default(path: &Path) -> Result<Self> {
         let mut cfg = Self::load_raw(path)?;
         cfg.apply_disk_provider_defaults();
@@ -1526,6 +1535,14 @@ mod tests {
         assert_eq!(cfg.seeding.max_bytes, 25 * gib);
         assert_eq!(cfg.storage.cap_bytes, Some(75 * gib));
         assert_eq!(cfg.hosting.max_bytes, 75 * gib);
+
+        // The fleet's "all": no caps at all, the disk decides.
+        let mut cfg = Config::default();
+        cfg.disk.share_bytes = Some(100 * gib);
+        cfg.storage.cap_bytes = Some(40 * gib);
+        cfg.hosting.max_bytes = 500 * gib;
+        cfg.share_whole_disk();
+        assert_eq!((cfg.disk.share(), cfg.storage.cap_bytes, cfg.hosting.max_bytes), (None, None, 0));
 
         // No allotment: nothing changes.
         let mut cfg = Config::default();

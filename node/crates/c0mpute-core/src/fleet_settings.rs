@@ -52,6 +52,11 @@ pub struct FleetSettings {
     /// `[disk] share_bytes`). None: config.toml decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_share_bytes: Option<u64>,
+    /// Share the whole disk but the 20 GiB reserve, ignoring the size caps
+    /// in config.toml (`[disk] share_bytes`, `[storage] cap_bytes`,
+    /// `[hosting] max_bytes`): `c0mpute fleet disk --share all`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_all: Option<bool>,
 }
 
 /// The smallest allotment a fleet command may set: below this a node can
@@ -106,14 +111,16 @@ pub fn applied(cur: &FleetSettings, action: &str, args: &Value) -> Result<FleetS
         return Ok(next);
     }
     if action == "disk" {
-        next.disk_share_bytes = match &args["share_bytes"] {
+        (next.disk_share_bytes, next.disk_all) = match &args["share_bytes"] {
             // `{"share_bytes": null}` hands the allotment back to config.toml.
-            Value::Null if args.get("share_bytes").is_some() => None,
+            Value::Null if args.get("share_bytes").is_some() => (None, None),
+            // Everything but the reserve, whatever config.toml caps it at.
+            Value::String(s) if s == "all" => (None, Some(true)),
             Value::Number(n) => match n.as_u64() {
-                Some(b) if b >= MIN_DISK_SHARE_BYTES => Some(b),
+                Some(b) if b >= MIN_DISK_SHARE_BYTES => (Some(b), None),
                 _ => return Err("disk: share_bytes is at least 1 GiB (1073741824)".into()),
             },
-            _ => return Err("disk: args {\"share_bytes\": <bytes>|null}".into()),
+            _ => return Err("disk: args {\"share_bytes\": <bytes>|\"all\"|null}".into()),
         };
         return Ok(next);
     }
@@ -281,6 +288,13 @@ mod tests {
         assert_eq!(a.disk_share_bytes, Some(500 * gib));
         assert!(needs_restart("disk"));
         assert_eq!(applied(&a, "disk", &json!({"share_bytes": null})).unwrap().disk_share_bytes, None);
+        // "all": no size, the config's caps ignored; a size or null replaces it.
+        let all = applied(&a, "disk", &json!({"share_bytes": "all"})).unwrap();
+        assert_eq!((all.disk_share_bytes, all.disk_all), (None, Some(true)));
+        let sized = applied(&all, "disk", &json!({"share_bytes": 2 * gib})).unwrap();
+        assert_eq!((sized.disk_share_bytes, sized.disk_all), (Some(2 * gib), None));
+        assert_eq!(applied(&all, "disk", &json!({"share_bytes": null})).unwrap().disk_all, None);
+        assert!(applied(&s(), "disk", &json!({"share_bytes": "most"})).is_err());
         assert!(applied(&s(), "disk", &json!({"share_bytes": 1024})).is_err(), "under 1 GiB");
         assert!(applied(&s(), "disk", &json!({"share_bytes": -1})).is_err());
         assert!(applied(&s(), "disk", &json!({"share_bytes": "500GiB"})).is_err());

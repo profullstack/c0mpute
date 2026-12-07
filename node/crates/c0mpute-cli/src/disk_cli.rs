@@ -41,10 +41,13 @@ pub async fn run(cmd: Option<DiskCmd>, config_path: &Path) -> Result<()> {
 
 /// The allotment the next worker start uses, and where it comes from.
 fn in_force(cfg: &Config, fleet: &fleet_settings::FleetSettings) -> (Option<u64>, &'static str) {
+    if fleet.disk_all == Some(true) {
+        return (None, "all but 20 GiB free (fleet setting; caps in config.toml are ignored)");
+    }
     match (fleet.disk_share_bytes, cfg.disk.share()) {
         (Some(b), _) => (Some(b), "fleet setting (c0mpute.com/dashboard/nodes)"),
         (None, Some(b)) => (Some(b), "[disk] share_bytes"),
-        (None, None) => (None, "none: storage, hosting and seeding size themselves from the disk"),
+        (None, None) => (None, "everything but 20 GiB free, within any [storage] or [hosting] cap in config.toml"),
     }
 }
 
@@ -111,8 +114,9 @@ fn share(config_path: &Path, raw: &str) -> Result<()> {
     cfg.save(config_path)?;
     // The newest choice wins: a share set here replaces one set from the fleet.
     let mut fleet = fleet_settings::current();
-    if fleet.disk_share_bytes.is_some() {
+    if fleet.disk_share_bytes.is_some() || fleet.disk_all.is_some() {
         fleet.disk_share_bytes = None;
+        fleet.disk_all = None;
         fleet_settings::save(&fleet)?;
     }
     match want {
@@ -130,7 +134,7 @@ fn share(config_path: &Path, raw: &str) -> Result<()> {
                 );
             }
         }
-        None => println!("[disk] share_bytes removed from {}: storage, hosting and seeding size themselves from the disk", config_path.display()),
+        None => println!("[disk] share_bytes removed from {}: the node shares everything but 20 GiB free", config_path.display()),
     }
     println!("Restart the worker to apply it (a running worker keeps what it started with); a node holding more than the new share gives copies back, never below two on the network.");
     Ok(())
@@ -175,6 +179,9 @@ mod tests {
         assert_eq!(in_force(&cfg, &fleet).0, Some(100 * gib));
         fleet.disk_share_bytes = Some(300 * gib);
         assert_eq!(in_force(&cfg, &fleet).0, Some(300 * gib));
+        fleet.disk_all = Some(true);
+        assert_eq!(in_force(&cfg, &fleet).0, None);
+        assert!(in_force(&cfg, &fleet).1.contains("all but 20 GiB"));
     }
 
     #[test]

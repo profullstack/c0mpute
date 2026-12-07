@@ -7131,6 +7131,9 @@ fn effective_worker_roles(
     if let Some(bytes) = fleet.disk_share_bytes {
         cfg.disk.share_bytes = Some(bytes);
     }
+    if fleet.disk_all == Some(true) {
+        cfg.share_whole_disk();
+    }
     if no_storage {
         cfg.storage.enabled = false;
     }

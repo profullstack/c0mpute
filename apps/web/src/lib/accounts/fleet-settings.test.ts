@@ -109,6 +109,8 @@ describe("node setting args", () => {
     expect(nodeArgs("disk", { share: "1.5gb" })).toEqual({ share_bytes: 1.5 * gib });
     expect(nodeArgs("disk", { share_bytes: null })).toEqual({ share_bytes: null });
     expect(nodeArgs("disk", { share_bytes: "auto" })).toEqual({ share_bytes: null });
+    expect(nodeArgs("disk", { share_bytes: "all" })).toEqual({ share_bytes: "all" });
+    expect(nodeArgs("disk", { share_bytes: "ALL" })).toEqual({ share_bytes: "all" });
     expect(typeof nodeArgs("disk", { share_bytes: "100MiB" })).toBe("string");
     expect(typeof nodeArgs("disk", { share_bytes: 1024 })).toBe("string");
     expect(typeof nodeArgs("disk", { share_bytes: "lots" })).toBe("string");
