@@ -110,6 +110,12 @@ describe("the profile scope", () => {
     expect(meShowsBalance({ token_kind: "session", token_scope: null })).toBe(true);
   });
 
+  test("GET /api/v1/me shows a profile-only key who it is and nothing else", async () => {
+    const { profileOnlyMe } = await import("./oauth");
+    const me = profileOnlyMe({ id: "u_1", did: "did:x", name: "Ann", token_kind: "oauth", coinpay_sub: "cp", adult_verified_at: "2026-01-01" } as never);
+    expect(me).toEqual({ id: "u_1", did: "did:x", name: "Ann", auth: "oauth", balance: null });
+  });
+
   test("a profile key is a user only where profile is accepted", async () => {
     const { scopedUser } = await import("./server");
     const key = { token_kind: "oauth", token_scope: "profile" };

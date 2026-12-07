@@ -51,6 +51,15 @@ export function meShowsBalance(user: { token_kind: string; token_scope?: string 
 }
 
 /**
+ * What GET /api/v1/me shows a key that may not see the balance (a "profile"-only key): who
+ * the account is and nothing more, as its consent screen promises. No CoinPay link state,
+ * no payout readiness, no age verification.
+ */
+export function profileOnlyMe(user: { id: string; did?: string | null; name?: string | null; token_kind: string }) {
+  return { id: user.id, did: user.did ?? null, name: user.name ?? null, auth: user.token_kind, balance: null };
+}
+
+/**
  * What an app holding "billing" may charge for (Infernet usage-charge kinds billed to the house).
  * "board.meeting": Board as a Service. "social.plan": a 30-day Myna Studio plan (the social
  * scheduler at mynaposter.com/studio and crawlproof.com/studio). "call.relay": relayed
