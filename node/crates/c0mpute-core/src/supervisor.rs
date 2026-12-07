@@ -151,6 +151,12 @@ impl Supervisor {
         crate::video::set_configured_runner(self.config.video.runner);
         info!("adult jobs: served by every node (advertising c0mpute:adult); the child-safety guard stays on");
 
+        // The network operator's kick/ban list (c0mpute.com): refuse listed
+        // peers, ignore their bids. And after the swarm reconnects to the
+        // seeds (a kick, a seed restart), re-advertise at once.
+        crate::network_bans::start(self.libp2p.clone());
+        crate::network_bans::reregister_on_reconnect(self.libp2p.clone());
+
         // Capability registry: subscribe to c0mpute/cap/v1 and keep a
         // map of seen peers + their advertised capabilities.
         self.registry.run(self.libp2p.clone());

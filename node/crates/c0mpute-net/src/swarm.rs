@@ -37,7 +37,7 @@ use libp2p::{
         dial_opts::{DialOpts, PeerCondition},
     },
 };
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::{ChunkSource, Network, identity as id_mod};
@@ -340,6 +340,100 @@ fn dial_plan(addr: &Multiaddr, open: Option<&HashMap<ConnectionId, bool>>) -> Di
     }
 }
 
+/// Keep the node on the network: when it holds no connection to any
+/// bootstrap seed, redial them on [`crate::reconnect::Backoff`] (1 s
+/// doubling to 5 min, jittered; at the cap it keeps retrying every ~5 min
+/// for as long as the node runs). Each attempt dials ONE address per seed,
+/// only when no dial to that seed is already under way (a stale dial is
+/// never stacked), then waits [`crate::reconnect::DIAL_SETTLE`] for it to
+/// land: a few SYNs per seed host per minute at most, far below what an IDS
+/// counts as a flood or a scan. A reconnect after a loss bumps `reconnects`.
+async fn reconnect_loop(
+    cmd: mpsc::WeakSender<Cmd>,
+    seeds: Vec<crate::reconnect::SeedGroup>,
+    reconnects: Arc<watch::Sender<u64>>,
+    ban_note: Arc<std::sync::Mutex<Option<String>>>,
+) {
+    use crate::reconnect::{Backoff, DIAL_SETTLE, STABLE_AFTER, STARTUP_GRACE, human};
+    async fn connected(tx: &mpsc::Sender<Cmd>, seeds: &[crate::reconnect::SeedGroup]) -> bool {
+        let named: Vec<PeerId> = seeds.iter().filter_map(|s| s.peer).collect();
+        if named.is_empty() {
+            let (r, rx) = oneshot::channel();
+            if tx.send(Cmd::ConnectedPeers { reply: r }).await.is_err() {
+                return false;
+            }
+            return rx.await.map(|v| !v.is_empty()).unwrap_or(false);
+        }
+        for peer in named {
+            let (r, rx) = oneshot::channel();
+            if tx.send(Cmd::IsConnected { peer, reply: r }).await.is_err() {
+                return false;
+            }
+            if rx.await.unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The start-up dials get a moment before the loop calls them lost.
+    tokio::time::sleep(STARTUP_GRACE).await;
+    let mut backoff = Backoff::default();
+    let mut up_since: Option<tokio::time::Instant> = None;
+    let mut lost = false;
+    let mut round: usize = 0;
+    loop {
+        let Some(tx) = cmd.upgrade() else { return };
+        if connected(&tx, &seeds).await {
+            let since = *up_since.get_or_insert_with(tokio::time::Instant::now);
+            if lost {
+                lost = false;
+                reconnects.send_modify(|n| *n += 1);
+                info!(attempts = backoff.attempt(), "reconnected to the network seeds; re-registering");
+            }
+            if since.elapsed() >= STABLE_AFTER {
+                backoff.reset();
+            }
+            drop(tx);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        up_since = None;
+        if !lost {
+            info!("no connection to any network seed; reconnecting with backoff");
+            lost = true;
+        }
+        let wait = backoff.next_delay();
+        let note = ban_note.lock().ok().and_then(|n| n.clone());
+        match note {
+            Some(reason) => warn!("banned by network operator: {reason}, retrying in {}", human(wait)),
+            None => info!(attempt = backoff.attempt(), "network seeds unreachable, retrying in {}", human(wait)),
+        }
+        drop(tx);
+        tokio::time::sleep(wait).await;
+        let Some(tx) = cmd.upgrade() else { return };
+        for seed in &seeds {
+            let Some(addr) = seed.pick(round) else { continue };
+            let (r, rx) = oneshot::channel();
+            if tx.send(Cmd::Dial { addr: addr.clone(), reply: r }).await.is_err() {
+                return;
+            }
+            if let Ok(Err(e)) = rx.await {
+                debug!(%addr, err = %e, "reconnect: seed dial not started");
+            }
+        }
+        round = round.wrapping_add(1);
+        // Let the dials land before judging the attempt.
+        let settle = tokio::time::Instant::now() + DIAL_SETTLE;
+        while tokio::time::Instant::now() < settle {
+            if connected(&tx, &seeds).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
 /// What the swarm task accepts from the public API.
 enum Cmd {
     Listen {
@@ -443,6 +537,14 @@ enum Cmd {
         peer: PeerId,
         reply: oneshot::Sender<Vec<Multiaddr>>,
     },
+    /// Replace the network operator's ban/kick list (peer ids or 8-character
+    /// board ids). Matching peers are disconnected now and on every new
+    /// connection; their gossip is dropped. Replies with how many connected
+    /// peers were dropped.
+    SetBans {
+        patterns: Vec<String>,
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 /// A gossipsub message delivered to a subscribed topic.
@@ -522,6 +624,12 @@ pub struct Libp2pNetwork {
     identity_dir: PathBuf,
     /// Opens and accepts raw protocol streams ([`Self::stream_control`]).
     stream_control: libp2p_stream::Control,
+    /// Bumped on every reconnect to the seeds after losing them
+    /// ([`Self::reconnects`]).
+    reconnects: Arc<watch::Sender<u64>>,
+    /// Why the network operator banned this node, when it is banned
+    /// ([`Self::set_ban_note`]); the reconnect loop says so in its log line.
+    ban_note: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// A fresh instance id: zero-padded unix-ms start time, `-`, 8 random hex
@@ -585,15 +693,22 @@ impl Libp2pNetwork {
                 .listen_on(addr.clone())
                 .with_context(|| format!("listen on {addr}"))?;
         }
+        // One dial per bootstrap address. A seed that cannot be dialed now is
+        // never fatal: the node starts anyway and the reconnect loop below
+        // keeps trying on its backoff.
         for addr in &config.bootstrap {
-            task.swarm
-                .lock()
-                .await
-                .dial(addr.clone())
-                .with_context(|| format!("dial bootstrap {addr}"))?;
+            if let Err(e) = task.swarm.lock().await.dial(addr.clone()) {
+                warn!(%addr, err = %e, "bootstrap seed not dialed now; retrying on the reconnect backoff");
+            }
         }
 
         let stream_control = task.swarm.lock().await.behaviour().stream.new_control();
+        let reconnects = Arc::new(watch::channel(0u64).0);
+        let ban_note: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let seeds = crate::reconnect::seed_groups(&config.bootstrap, peer_id);
+        if !seeds.is_empty() {
+            tokio::spawn(reconnect_loop(cmd_tx.downgrade(), seeds, reconnects.clone(), ban_note.clone()));
+        }
         tokio::spawn(task.run(cmd_rx));
 
         if let Ok(mut h) = rpc_handlers.write() {
@@ -615,6 +730,8 @@ impl Libp2pNetwork {
             instance_id: new_instance_id(),
             identity_dir,
             stream_control,
+            reconnects,
+            ban_note,
         })
     }
 
@@ -730,6 +847,34 @@ impl Libp2pNetwork {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// Counts reconnects to the bootstrap seeds after the node lost them (a
+    /// kick, a seed restart, a network blip). Watch it to re-register:
+    /// re-advertise capabilities, re-publish keys. Starts at 0.
+    pub fn reconnects(&self) -> watch::Receiver<u64> {
+        self.reconnects.subscribe()
+    }
+
+    /// Record that the network operator banned this node (`Some(reason)`) or
+    /// lifted it (`None`). Only changes what the reconnect loop logs.
+    pub fn set_ban_note(&self, note: Option<String>) {
+        if let Ok(mut n) = self.ban_note.lock() {
+            *n = note;
+        }
+    }
+
+    /// Replace the network operator's ban/kick list: peer ids or the
+    /// 8-character ids c0mpute.com/nodes shows (the last 8 characters of the
+    /// peer id). Matching peers are disconnected now and refused on every
+    /// new connection, and their gossip is dropped. Returns how many
+    /// connected peers were dropped.
+    pub async fn set_bans(&self, patterns: Vec<String>) -> usize {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(Cmd::SetBans { patterns, reply: tx }).await.is_err() {
+            return 0;
+        }
+        rx.await.unwrap_or(0)
     }
 
     /// Publish bytes to a gossipsub topic. The topic must have been
@@ -1141,6 +1286,10 @@ struct SwarmTask {
     relay_ready: Arc<std::sync::atomic::AtomicBool>,
     /// Open connections per peer: connection id -> relayed.
     conns: HashMap<PeerId, HashMap<ConnectionId, bool>>,
+    /// The network operator's ban/kick list ([`Cmd::SetBans`]).
+    bans: Vec<String>,
+    /// Peers we put on gossipsub's blacklist for a ban, to take back off.
+    blacklisted: std::collections::HashSet<PeerId>,
 }
 
 /// How long a relay that refused or dropped our reservation is left alone.
@@ -1297,7 +1446,27 @@ impl SwarmTask {
             last_public: None,
             relay_ready,
             conns: HashMap::new(),
+            bans: Vec::new(),
+            blacklisted: std::collections::HashSet::new(),
         })
+    }
+
+    /// Is `peer` on the network operator's ban/kick list?
+    fn is_banned(&self, peer: &PeerId) -> bool {
+        if self.bans.is_empty() {
+            return false;
+        }
+        let id = peer.to_base58();
+        self.bans.iter().any(|p| crate::reconnect::ban_matches(p, &id))
+    }
+
+    /// Drop every connection to a banned `peer` and ignore its gossip.
+    async fn refuse(&mut self, peer: PeerId) {
+        let mut sw = self.swarm.lock().await;
+        sw.behaviour_mut().gossipsub.blacklist_peer(&peer);
+        let _ = sw.disconnect_peer_id(peer);
+        drop(sw);
+        self.blacklisted.insert(peer);
     }
 
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<Cmd>) {
@@ -1509,6 +1678,30 @@ impl SwarmTask {
                 let id = self.swarm.lock().await.behaviour_mut().kad.get_closest_peers(peer);
                 self.pending_find_peers.insert(id, (peer, reply));
             }
+            Cmd::SetBans { patterns, reply } => {
+                let me = self.swarm.lock().await.local_peer_id().to_base58();
+                // Never ourselves, whatever the list says.
+                self.bans = patterns
+                    .into_iter()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty() && !crate::reconnect::ban_matches(p, &me))
+                    .collect();
+                // Lifted or expired: off gossipsub's blacklist again.
+                let lifted: Vec<PeerId> = self.blacklisted.iter().filter(|p| !self.is_banned(p)).copied().collect();
+                if !lifted.is_empty() {
+                    let mut sw = self.swarm.lock().await;
+                    for p in &lifted {
+                        sw.behaviour_mut().gossipsub.remove_blacklisted_peer(p);
+                        self.blacklisted.remove(p);
+                    }
+                }
+                let connected: Vec<PeerId> = self.conns.keys().filter(|p| self.is_banned(p)).copied().collect();
+                for p in &connected {
+                    info!(peer = %p, "network operator ban/kick: disconnecting");
+                    self.refuse(*p).await;
+                }
+                let _ = reply.send(connected.len());
+            }
             Cmd::KadFindNode { key, reply } => {
                 let _ = self
                     .swarm
@@ -1532,6 +1725,12 @@ impl SwarmTask {
                 open.insert(connection_id, endpoint.is_relayed());
                 debug!(%peer_id, open = open.len(), relayed = endpoint.is_relayed(), "connection established");
                 self.note_addrs(peer_id, [endpoint.get_remote_address().clone()]);
+                // The network operator's connection gate: a banned or kicked
+                // peer is dropped as soon as it connects.
+                if self.is_banned(&peer_id) {
+                    debug!(%peer_id, "network operator ban/kick: refusing connection");
+                    self.refuse(peer_id).await;
+                }
             }
             SwarmEvent::Behaviour(C0mputeBehaviourEvent::Identify(identify::Event::Received {
                 peer_id,

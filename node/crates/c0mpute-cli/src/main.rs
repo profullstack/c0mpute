@@ -42,6 +42,7 @@ mod dm_cli;
 use dm_cli::run_chat;
 mod gameserver;
 mod git_cli;
+mod op_cli;
 mod peers;
 mod private_storage;
 mod promo;
@@ -651,6 +652,14 @@ enum Cmd {
     Fleet {
         #[command(subcommand)]
         cmd: account_cli::FleetCmd,
+    },
+    /// Network operator commands, IRC style (c0mpute.com admins only):
+    /// `kick <node> [reason]`, `ban <node> [reason] [--for 7d]`, `unban <node>`,
+    /// `bans`. `<node>` is the 8-character id on c0mpute.com/nodes or a peer id.
+    #[command(alias = "operator")]
+    Op {
+        #[command(subcommand)]
+        cmd: op_cli::OpCmd,
     },
     /// Your nodes, the apps on them and your hosting sites: `c0mpute connect list`.
     Connect {
@@ -2660,6 +2669,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Whoami { json, url } => account_cli::whoami(url.as_deref(), json).await,
         Cmd::Node { cmd } => account_cli::node(cmd).await,
         Cmd::Fleet { cmd } => account_cli::fleet(cmd).await,
+        Cmd::Op { cmd } => op_cli::run(cmd).await,
         Cmd::Connect { cmd } => workspace_cli::connect(cmd).await,
         Cmd::Files { node, cmd } => workspace_cli::files(node, cmd).await,
         Cmd::Workspace { cmd } => workspace_cli::workspace(cmd).await,
