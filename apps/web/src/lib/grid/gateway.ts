@@ -91,14 +91,16 @@ export function gridMeter(d: GridDeps, ctx: GridCtx, raw: unknown, res: Response
     return new Response(body, { status: res.status, headers });
   }
   if (type.includes("json")) {
-    void res
-      .clone()
+    // tee, not clone(): re-wrapping the original body after clone() came out empty on some runtimes.
+    const [out, copy] = res.body.tee();
+    void new Response(copy)
       .json()
       .then((j) => {
         const m = usageFromJson(j, model);
         if (m) return record(d, ctx, m.prompt_tokens ? m : { ...m, prompt_tokens: Math.ceil(promptChars(raw) / 4) });
       })
       .catch(() => {});
+    return new Response(out, { status: res.status, headers });
   }
   return new Response(res.body, { status: res.status, headers });
 }
