@@ -3,9 +3,16 @@ import { Database } from "bun:sqlite";
 import type { Sql } from "../chat/store";
 import { BUILDER_TOOLS, builderTool } from "./mcp";
 import {
+  applyEdits,
+  browserBoundTests,
   BuilderError,
   CHECK_CMD,
   cleanFilePath,
+  ensureTestTarget,
+  loosePick,
+  MAX_PLAN_FILES,
+  MAX_TOKENS,
+  namedFiles,
   createBuilderService,
   extractCode,
   isCutOff,
@@ -60,7 +67,18 @@ const FILES: Record<string, string> = {
   "README.md": "# Tip Jar\n\nnpm test",
 };
 
-type Opts = { balance?: number | null; funds?: number; admin?: boolean; llmFails?: "balance"; price?: typeof PRICE | null; exec?: "fail-once" | "fail" | "no-host"; brokenHtml?: boolean; deployFails?: boolean; fallbackPlan?: boolean; cutTest?: boolean };
+type Opts = { balance?: number | null; funds?: number; admin?: boolean; llmFails?: "balance"; price?: typeof PRICE | null; exec?: "fail-once" | "fail" | "no-host"; brokenHtml?: boolean; deployFails?: boolean; fallbackPlan?: boolean; cutTest?: boolean } & {
+  /** The plan the model answers with, in place of PLAN. */
+  plan?: string;
+  /** Raw answers to "which files?" calls, in order; after them the usual answers. */
+  picks?: string[];
+  /** File bodies on top of FILES. */
+  files?: Record<string, string>;
+  /** The answer to an "edit this file" call. */
+  edits?: string;
+  /** Checks fail for as long as this file is in the app. */
+  failWhile?: string;
+};
 
 function setup(o: Opts = {}) {
   let t = Date.parse("2026-12-01T00:00:00Z");
@@ -95,7 +113,9 @@ function setup(o: Opts = {}) {
       const user = messages[1]!.content;
       if (sys.includes("planning a small app") && o.fallbackPlan)
         return { text: `\`\`\`json\n${PLAN}\n\`\`\``, model: "gpt-5-mini-2025-08-07", prompt_tokens: 800, completion_tokens: 900, provider: "openai", cost_usd: 0.002, cost_line: "fallback: openai gpt-5-mini-2025-08-07, 1700 tokens (800 in, 900 out) at list price, $0.002000" };
-      if (sys.includes("planning a small app")) return { text: `<think>ok</think>\`\`\`json\n${PLAN}\n\`\`\``, model: "qwen3:4b", prompt_tokens: 800, completion_tokens: 300 };
+      if (sys.includes("planning a small app")) return { text: `<think>ok</think>\`\`\`json\n${o.plan ?? PLAN}\n\`\`\``, model: "qwen3:4b", prompt_tokens: 800, completion_tokens: 300 };
+      if (sys.includes("Decide which files to write") && o.picks?.length) return { text: o.picks.shift()!, model: "qwen3:4b", prompt_tokens: 500, completion_tokens: 40 };
+      if (sys.includes("changing one file")) return { text: o.edits ?? "I would rather not.", model: "qwen3:4b", prompt_tokens: 2500, completion_tokens: 80 };
       if (sys.includes("Decide which files to write")) {
         if (user.includes("change the owner asked for")) return { text: '{"files": [{"path": "public/js/tip.js", "purpose": "round to cents"}], "delete": []}', model: "qwen3:4b", prompt_tokens: 500, completion_tokens: 40 };
         fixedHtml = true;
@@ -110,7 +130,7 @@ function setup(o: Opts = {}) {
         // Out of output mid-file: the fence never closes and the last line is half written.
         return { text: '```js\nimport { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { tip } from "../public/js/tip.js";\ntest("tip", () => assert.eq', model: "qwen3:4b", prompt_tokens: 1000, completion_tokens: 6000, finish_reason: "length" };
       }
-      let body = FILES[path] ?? "x";
+      let body = o.files?.[path] ?? FILES[path] ?? "x";
       if (path === "public/index.html" && !fixedHtml) body = '<!doctype html><script src="js/missing.js"></script>';
       return { text: `Here it is:\n\`\`\`${path.split(".").pop()}\n${body}\n\`\`\`\nDone.`, model: "qwen3:4b", prompt_tokens: 1000, completion_tokens: 200 };
     },
@@ -121,7 +141,8 @@ function setup(o: Opts = {}) {
       execN++;
       t += 5_000;
       if (o.exec === "no-host") return { started: false, exit_code: null, stdout: "", stderr: "", duration_ms: 0, timed_out: false, error: "no_host: no exec host is online" };
-      const fail = o.exec === "fail" || (o.exec === "fail-once" && execN === 1);
+      const has = (path: string) => (JSON.parse(job.stdin) as { path: string }[]).some((f) => f.path === path);
+      const fail = o.exec === "fail" || (o.exec === "fail-once" && execN === 1) || (!!o.failWhile && has(o.failWhile));
       return { started: true, exit_code: fail ? 1 : 0, stdout: fail ? "not ok 1 - tip\n# fail 1" : "ok 1 - tip\n# pass 1", stderr: "", duration_ms: 3400, timed_out: false, error: null };
     },
     deploy: async (userId, site, files): Promise<Deploy> => {
@@ -497,5 +518,254 @@ describe("mcp", () => {
     const id = JSON.parse(yes.text).id as string;
     expect((await builderTool("builder_status", { id }, buyer, s.svc)).text).toContain(id);
     expect((await builderTool("builder_status", { id: "bld_nope" }, buyer, s.svc)).isError).toBe(true);
+  });
+});
+
+// Issue #719: follow-ups from a real build on the GPU-served 9B.
+describe("issue 719", () => {
+  const paths = Object.keys(FILES);
+
+  test("loosePick reads a JSON answer cut off at the limit, and prose that names paths, but never a deletion", () => {
+    const cutJson = '{"files": [{"path": "public/index.html", "purpose": "add the \\"install\\" button"}, {"path": "public/sw.js", "purpose": "cache the shell"}, {"path": "public/js/ap';
+    expect(loosePick(cutJson, 8)).toEqual([
+      { path: "public/index.html", purpose: 'add the "install" button' },
+      { path: "public/sw.js", purpose: "cache the shell" },
+    ]);
+    expect(loosePick("I would change public/js/tip.js, and then test/tip.test.js. Nothing in ../etc/passwd.", 8).map((c) => c.path)).toEqual(["public/js/tip.js", "test/tip.test.js"]);
+    expect(loosePick('{"files": [], "delete": ["test/tip.test.js"]', 8)).toEqual([]);
+    expect(loosePick("<think>maybe public/index.html, maybe not", 8)).toEqual([]);
+    expect(loosePick("public/a.js public/b.js public/c.js", 2)).toHaveLength(2);
+  });
+
+  test("namedFiles finds the app's files a request or a failure names", () => {
+    expect(namedFiles("Make the heading in index.html bigger and round in tip.js.", paths, true)).toEqual(["public/index.html", "public/js/tip.js"]);
+    expect(namedFiles("add public/sw.js and register it from js/tip.js", paths, true)).toEqual(["public/js/tip.js", "public/sw.js"]);
+    // A failure names files by path only: "tip" or "style" in an error message is not a file.
+    expect(namedFiles("not ok 1 - tip\n  at file:///work/app/test/tip.test.js:4:1\n  style is fine", paths)).toEqual(["test/tip.test.js"]);
+    expect(namedFiles("make it nicer", paths, true)).toEqual([]);
+    expect(namedFiles("see mytip.js and README.mdx", paths, true)).toEqual([]);
+  });
+
+  test("ensureTestTarget adds a test to a plan that lists none", () => {
+    const withLogic = ensureTestTarget([
+      { path: "public/index.html", purpose: "page" },
+      { path: "public/js/app.js", purpose: "wires the page" },
+      { path: "public/js/menu.js", purpose: "menu data" },
+      { path: "README.md", purpose: "readme" },
+    ]);
+    expect(withLogic.added).toEqual(["test/menu.test.js"]);
+    expect(withLogic.files.find((f) => f.path === "public/js/menu.js")!.purpose).toBe("menu data; no DOM access when imported, so its functions can be unit tested");
+    expect(withLogic.files.at(-1)).toEqual({ path: "test/menu.test.js", purpose: "unit tests (node:test, node:assert/strict) for the pure functions public/js/menu.js exports" });
+    // Only page-bound scripts: a small logic module is added too, ahead of them so they can import it.
+    const pageOnly = ensureTestTarget([
+      { path: "public/index.html", purpose: "page" },
+      { path: "public/js/app.js", purpose: "wires the page" },
+      { path: "public/sw.js", purpose: "offline" },
+    ]);
+    expect(pageOnly.added).toEqual(["public/js/logic.js", "test/logic.test.js"]);
+    expect(pageOnly.files[0]!.path).toBe("public/js/logic.js");
+    // A plan that has a test is left alone.
+    const has = [{ path: "public/index.html", purpose: "" }, { path: "test/x.test.js", purpose: "" }];
+    expect(ensureTestTarget(has)).toEqual({ files: has, added: [] });
+    // A full plan makes room without losing the page, the readme or the test.
+    const full = ensureTestTarget([{ path: "public/index.html", purpose: "" }, ...Array.from({ length: MAX_PLAN_FILES - 2 }, (_, i) => ({ path: `public/img/${i}.svg`, purpose: "" })), { path: "README.md", purpose: "" }]);
+    expect(full.files).toHaveLength(MAX_PLAN_FILES);
+    for (const p of ["public/index.html", "README.md", "public/js/logic.js", "test/logic.test.js"]) expect(full.files.some((f) => f.path === p)).toBe(true);
+  });
+
+  test("browserBoundTests spots tests of browser-only APIs and leaves pure ones", () => {
+    const files = [
+      { path: "test/tip.test.js", text: FILES["test/tip.test.js"]! },
+      { path: "test/sw.test.js", text: 'import { test } from "node:test";\nglobalThis.caches = { open: async () => ({}) };\ntest("precache", async () => { const cache = await caches.open("v1"); await cache.put("/", 1); });' },
+      { path: "test/worker.test.js", text: 'import "../public/sw.js";' },
+      { path: "test/dom.test.js", text: 'globalThis.document = { querySelector() {} };\ndocument.querySelector("h1");' },
+      { path: "public/sw.js", text: "self.addEventListener('install', () => {});" },
+    ];
+    expect(browserBoundTests(files)).toEqual(["test/sw.test.js", "test/worker.test.js", "test/dom.test.js"]);
+    // A test of a script that itself needs a browser counts only when node said a browser global was missing.
+    const page = [
+      { path: "test/menu.test.js", text: 'import { items } from "../public/js/menu.js";' },
+      { path: "public/js/menu.js", text: 'export const items = [];\ndocument.querySelector("#menu").textContent = items.join();' },
+      { path: "test/tip.test.js", text: FILES["test/tip.test.js"]! },
+      { path: "public/js/tip.js", text: FILES["public/js/tip.js"]! },
+    ];
+    expect(browserBoundTests(page, "not ok 1 - tip\nAssertionError: 15 !== 16")).toEqual([]);
+    expect(browserBoundTests(page, "file:///work/app/public/js/menu.js:2\nReferenceError: document is not defined")).toEqual(["test/menu.test.js"]);
+  });
+
+  test("applyEdits applies edit blocks exactly, then by trimmed lines, and refuses anything unclear", () => {
+    const file = "<main>\n  <h1>Tip Jar</h1>\n  <p>Split a bill.</p>\n  <p>Split a bill.</p>\n</main>\n";
+    const block = (a: string, b: string) => `<<<<<<< SEARCH\n${a}\n=======\n${b}\n>>>>>>> REPLACE`;
+    expect(applyEdits(file, `Sure:\n\`\`\`\n${block("  <h1>Tip Jar</h1>", "  <h1>Tip Jar Pro</h1>\n  <h2>New</h2>")}\n\`\`\``)).toEqual({
+      text: "<main>\n  <h1>Tip Jar Pro</h1>\n  <h2>New</h2>\n  <p>Split a bill.</p>\n  <p>Split a bill.</p>\n</main>\n",
+      edits: 1,
+    });
+    // Indentation the model got wrong still matches, line by line.
+    expect(applyEdits(file, block("<h1>Tip Jar</h1>", "  <h1>Tips</h1>"))!.text).toContain("  <h1>Tips</h1>\n  <p>");
+    // Two blocks; an empty replacement deletes.
+    expect(applyEdits(file, `${block("  <h1>Tip Jar</h1>", "  <h1>A</h1>")}\n${block("<main>", "<main class=\"x\">")}`)!.edits).toBe(2);
+    expect(applyEdits(file, "<<<<<<< SEARCH\n  <h1>Tip Jar</h1>\n=======\n>>>>>>> REPLACE")!.text).toBe("<main>\n  <p>Split a bill.</p>\n  <p>Split a bill.</p>\n</main>\n");
+    // Matches twice, is not there, changes nothing, or is no edit block at all.
+    expect(applyEdits(file, block("  <p>Split a bill.</p>", "  <p>x</p>"))).toBeNull();
+    expect(applyEdits(file, block("  <h3>nope</h3>", "  <h3>x</h3>"))).toBeNull();
+    expect(applyEdits(file, block("  <h1>Tip Jar</h1>", "  <h1>Tip Jar</h1>"))).toBeNull();
+    expect(applyEdits(file, "```html\n<main></main>\n```")).toBeNull();
+    // One bad block undoes the lot.
+    expect(applyEdits(file, `${block("  <h1>Tip Jar</h1>", "  <h1>A</h1>")}\n${block("zzz", "y")}`)).toBeNull();
+  });
+
+  const built = async (o: Opts = {}) => {
+    const s = setup(o);
+    const b = await s.svc.create(buyer, { description: DESC });
+    await s.svc.tick({ wait: true });
+    s.advance(120_000);
+    return { s, b };
+  };
+  const change = async (x: Awaited<ReturnType<typeof built>>, instruction: string) => {
+    const before = x.s.llmCalls.length;
+    await x.s.svc.control(buyer, x.b.id, { action: "run", instruction });
+    await x.s.svc.tick({ wait: true });
+    const v = await x.s.svc.get(buyer, x.b.id);
+    return { v, run: v.runs[0]!, calls: x.s.llmCalls.slice(before) };
+  };
+
+  test("item 1: a pick the model spent on thinking is asked once more with more room", async () => {
+    const x = await built({ picks: ["<think>Two parts. First the rounding, then", '{"files": [{"path": "public/js/tip.js", "purpose": "round to cents"}]}'] });
+    const { run, calls } = await change(x, "round to cents and then show the total per person");
+    expect(run.status).toBe("done");
+    expect(calls.map((c) => c.max)).toEqual([MAX_TOKENS.pick, MAX_TOKENS.pickRetry, MAX_TOKENS.file]);
+    expect(calls[1]!.messages[0]!.content).toContain("Start the answer with {");
+    expect(run.steps.some((st) => st.detail.includes("asking once more"))).toBe(true);
+    expect(run.steps.some((st) => st.detail === `rewrote public/js/tip.js (${Buffer.byteLength(FILES["public/js/tip.js"]!) + 1} bytes)`)).toBe(true);
+  });
+
+  test("item 1: a JSON pick cut off at the limit is still read, with no second call", async () => {
+    const x = await built({ picks: ['```json\n{"files": [{"path": "public/js/tip.js", "purpose": "round to cents"}, {"path": "public/index.ht'] });
+    const { run, calls } = await change(x, "round to cents and then show the total per person");
+    expect(run.status).toBe("done");
+    expect(calls.map((c) => c.max)).toEqual([MAX_TOKENS.pick, MAX_TOKENS.file]);
+    expect(calls[1]!.messages[1]!.content).toContain("Write the complete file public/js/tip.js (round to cents)");
+  });
+
+  test("item 1: when the model names nothing twice, the files the request itself names are changed", async () => {
+    const x = await built({ picks: ["Sure, happy to help with that!", "<think>hmm"] });
+    const { run, calls } = await change(x, "In style.css make the body dark, and in tip.js round to cents.");
+    expect(run.status).toBe("done");
+    expect(calls).toHaveLength(4); // two picks, two rewrites
+    const wrote = calls.slice(2).map((c) => /Write the complete file (\S+)/.exec(c.messages[1]!.content)![1]);
+    expect(wrote.sort()).toEqual(["public/js/tip.js", "public/style.css"]);
+    expect(run.steps.some((st) => st.detail.includes("going by the files the request itself names: public/js/tip.js, public/style.css"))).toBe(true);
+  });
+
+  test("item 1: only when nothing names a file does the run stop, with the request kept for a retry", async () => {
+    const x = await built({ picks: ["Sure!", "Of course."] });
+    const { v, run } = await change(x, "make it nicer please");
+    expect(run.status).toBe("failed");
+    expect(run.error).toContain("did not name any file");
+    expect(v.request).toBe("make it nicer please");
+  });
+
+  const SW_PLAN = JSON.stringify({
+    title: "Tip Jar",
+    summary: "Splits a bill. Works offline.",
+    files: [
+      { path: "public/index.html", purpose: "the page" },
+      { path: "public/js/tip.js", purpose: "tip math" },
+      { path: "public/style.css", purpose: "styles" },
+      { path: "public/sw.js", purpose: "offline cache" },
+      { path: "test/tip.test.js", purpose: "unit tests" },
+      { path: "test/sw.test.js", purpose: "service worker tests" },
+      { path: "README.md", purpose: "readme" },
+    ],
+  });
+  const SW_FILES = {
+    "public/sw.js": 'self.addEventListener("install", (e) => e.waitUntil(caches.open("v1")));',
+    "test/sw.test.js": 'import { test } from "node:test";\nglobalThis.caches = { open: async () => ({}) };\ntest("precache", async () => { const cache = await caches.open("v1"); await cache.put("/", 1); });',
+  };
+
+  test("item 2: a test of browser-only APIs that still fails after the fix rounds is dropped, and the working app ships", async () => {
+    const { s, b } = await built({ plan: SW_PLAN, files: SW_FILES, failWhile: "test/sw.test.js" });
+    const v = await s.svc.get(buyer, b.id);
+    const run = v.runs[0]!;
+    expect(s.execs).toHaveLength(4); // first check, two fix rounds, once more without the test
+    expect(run.steps.some((st) => st.step === "fix" && st.detail.startsWith("deleted test/sw.test.js: it tests browser-only APIs"))).toBe(true);
+    expect(run.tests!.passed).toBe(true);
+    expect(s.deploys).toHaveLength(1);
+    expect(v.files.map((f) => f.path)).not.toContain("test/sw.test.js");
+    expect(v.files.map((f) => f.path)).toContain("test/tip.test.js");
+    expect(v.plan!.files.map((f) => f.path)).not.toContain("test/sw.test.js");
+    // The fix rounds told the model it may shrink or delete a test that fails inside itself.
+    const fixPick = s.llmCalls.find((c) => c.messages[1]!.content.includes("These checks failed"))!;
+    expect(fixPick.messages[1]!.content).toContain('list it under "delete"');
+  });
+
+  test("item 2: a fix round may delete a test file the model blames, but never a file of the site", async () => {
+    const { s, b } = await built({ plan: SW_PLAN, files: SW_FILES, failWhile: "test/sw.test.js", picks: ['{"files": [], "delete": ["test/sw.test.js", "public/sw.js", "public/index.html"]}'] });
+    const v = await s.svc.get(buyer, b.id);
+    expect(s.execs).toHaveLength(2);
+    expect(v.runs[0]!.steps.some((st) => st.detail === "deleted test/sw.test.js: the model judged the failure to be in the test itself")).toBe(true);
+    expect(v.files.map((f) => f.path)).toContain("public/sw.js");
+    expect(v.files.map((f) => f.path)).not.toContain("test/sw.test.js");
+    expect(s.deploys).toHaveLength(1);
+  });
+
+  test("item 2: a failing test of pure logic still blocks the deploy", async () => {
+    const { s } = await built({ failWhile: "test/tip.test.js" });
+    expect(s.deploys).toHaveLength(0);
+    expect(s.execs).toHaveLength(3);
+  });
+
+  test("item 2: the prompt tells the model not to test browser-only APIs", async () => {
+    const { s } = await built();
+    expect(s.llmCalls[0]!.messages[0]!.content).toContain("never test, import or mock browser-only APIs");
+  });
+
+  test("item 3: a plan with no test file gets a test target, and it is written", async () => {
+    const plan = JSON.stringify({ title: "Tip Jar", summary: "Splits a bill.", files: [{ path: "public/index.html", purpose: "the page" }, { path: "public/js/tip.js", purpose: "tip math" }, { path: "public/style.css", purpose: "styles" }] });
+    const { s, b } = await built({ plan });
+    const v = await s.svc.get(buyer, b.id);
+    expect(v.plan!.test).toBe(true);
+    expect(v.plan!.files.map((f) => f.path)).toEqual(["public/index.html", "public/js/tip.js", "public/style.css", "README.md", "test/tip.test.js"]);
+    expect(v.files.map((f) => f.path)).toContain("test/tip.test.js");
+    expect(v.runs[0]!.steps.find((st) => st.step === "plan" && st.detail.includes("files ("))!.detail).toContain("the plan listed no test, so test/tip.test.js was added");
+    expect(s.deploys).toHaveLength(1);
+  });
+
+  const BIG = `<!doctype html><html><head><link rel="stylesheet" href="style.css"></head><body>\n<h1>Tip Jar</h1>\n${Array.from({ length: 150 }, (_, i) => `<p class="row">Row ${i} of the long menu table</p>`).join("\n")}\n<script type="module" src="js/tip.js"></script></body></html>`;
+  const EDIT = "<<<<<<< SEARCH\n<h1>Tip Jar</h1>\n=======\n<h1>Tip Jar Pro</h1>\n>>>>>>> REPLACE";
+  const INDEX_PICK = '{"files": [{"path": "public/index.html", "purpose": "the page"}]}';
+
+  test("item 5: a change to a big file is made with edit blocks, not a whole rewrite", async () => {
+    const x = await built({ files: { "public/index.html": BIG }, picks: [INDEX_PICK], edits: `\`\`\`\n${EDIT}\n\`\`\`` });
+    const { run, calls } = await change(x, "call it Tip Jar Pro");
+    expect(run.status).toBe("done");
+    expect(calls.map((c) => c.max)).toEqual([MAX_TOKENS.pick, MAX_TOKENS.patch]);
+    expect(calls[1]!.messages[1]!.content).toContain(BIG);
+    const files = (await x.s.svc.files(buyer, x.b.id)).files;
+    const index = files.find((f) => f.path === "public/index.html")!.text;
+    expect(index).toContain("<h1>Tip Jar Pro</h1>");
+    expect(index).toContain("Row 149 of the long menu table");
+    expect(run.steps.some((st) => st.detail.startsWith("edited public/index.html in place (1 edit, "))).toBe(true);
+  });
+
+  test("item 5: edits that do not apply fall back to the whole-file rewrite, with a smaller prompt than a first write", async () => {
+    const style = `body{font-family:sans-serif}\n${".row{color:#123456}\n".repeat(110)}`;
+    const x = await built({ files: { "public/index.html": BIG, "public/style.css": style }, picks: [INDEX_PICK], edits: "<<<<<<< SEARCH\n<h1>Not there</h1>\n=======\n<h1>x</h1>\n>>>>>>> REPLACE" });
+    const firstWrite = x.s.llmCalls.find((c) => c.messages[1]!.content.includes("Write the complete file README.md"))!;
+    const { run, calls } = await change(x, "call it Tip Jar Pro");
+    expect(run.status).toBe("done");
+    expect(calls.map((c) => c.max)).toEqual([MAX_TOKENS.pick, MAX_TOKENS.patch, MAX_TOKENS.file]);
+    expect(run.steps.some((st) => st.detail.includes("the edits did not apply cleanly"))).toBe(true);
+    // A first write shows 2500 characters of each other file; a rewrite, which has the file itself to go on, 1200.
+    const css = (c: (typeof calls)[number]) => /=== public\/style\.css ===\n([\s\S]*?)(?:\n\n===|\n\nCurrent |\n\nWrite the complete)/.exec(c.messages[1]!.content)![1]!;
+    expect(css(firstWrite)).toBe(style);
+    expect(css(calls[2]!)).toBe(`${style.slice(0, 1200)}\n...(cut)`);
+    expect(calls[2]!.messages[1]!.content).toContain("Current public/index.html:");
+  });
+
+  test("small files are still rewritten whole (no edit call)", async () => {
+    const x = await built();
+    const { calls } = await change(x, "round to cents");
+    expect(calls.map((c) => c.max)).toEqual([MAX_TOKENS.pick, MAX_TOKENS.file]);
   });
 });

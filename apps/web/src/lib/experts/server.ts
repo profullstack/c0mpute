@@ -4,6 +4,7 @@
 // the one HTTP handler both /v1/chat/completions (model "expert:<slug>") and
 // /api/v1/experts/<slug>/ask go through.
 
+import { orderByServed, servedModels } from "@/lib/ai/served";
 import { CoinPay } from "@profullstack/coinpay-onboard";
 import type { ChatRequest } from "../chat/completions";
 import { labelerFromEnv, moderatePush } from "../chat/moderation";
@@ -61,12 +62,20 @@ type User = Asker & { token_kind?: string };
  * ask bills the asker.
  */
 async function askRoute(user: User, m: ExpertManifest, paidBy: PaidBy): Promise<{ subject: string | null; models: string[] }> {
-  const own = { subject: billingSubject(user), models: m.model.prefer };
+  // The manifest's own models (and the house one), in the order worth trying
+  // right now: the ones a GPU node serves first, the ones no node serves
+  // dropped. Never a model the signed manifest or the house did not name.
+  const served = await servedModels().catch(() => null);
+  const live = (models: string[]) => orderByServed(models, served, { extra: 0 });
+  const own = { subject: billingSubject(user), models: live(m.model.prefer) };
   const house = (env("C0MPUTE_EXPERTS_HOUSE_SUBJECT") || env("C0MPUTE_EXPERTS_PACK_SUBJECT")).trim();
   if (!house) return own;
   const c = expertsConfig();
   if (paidBy === "free" && (await expertsService().freeAsksToday().catch(() => 0)) > c.freeHouseAsksPerDay) return own;
-  return { subject: house, models: c.houseModel ? [c.houseModel, ...m.model.prefer.filter((x) => x !== c.houseModel)] : m.model.prefer };
+  // The house model keeps its lead when it is served at all (it is the one the house pays for).
+  const list = c.houseModel ? [c.houseModel, ...m.model.prefer.filter((x) => x !== c.houseModel)] : m.model.prefer;
+  const ordered = live(list);
+  return { subject: house, models: c.houseModel && ordered.includes(c.houseModel) ? [c.houseModel, ...ordered.filter((x) => x !== c.houseModel)] : ordered };
 }
 
 /**

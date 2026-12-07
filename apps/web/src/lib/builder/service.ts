@@ -34,6 +34,7 @@
 // (lib/builder/server.ts wires them), so it runs under bun:test.
 
 import { randomBytes } from "node:crypto";
+import { NETWORK_MAX_TOKENS } from "../ai/fallback";
 import { FALLBACK_OUTPUT_ALLOWANCE, OutOfBalance, isFallback, parseJsonObject, worstOf, type Charger, type LlmMessage, type LlmResult, type Price } from "../marketer/service";
 import type { BuildFile, Builder, BuilderStatus, BuilderStore, Deploy, Plan, Run, Step, Tests } from "./store";
 
@@ -55,7 +56,16 @@ export const MAX_PLAN_FILES = 12;
 export const MAX_FILES = 24;
 export const MAX_FILE_BYTES = 120_000;
 export const MAX_TOTAL_BYTES = 900_000;
-export const MAX_TOKENS = { plan: 1500, pick: 400, file: 6000 } as const;
+/**
+ * Output asked for per call. `file` is more than one network answer holds
+ * (NETWORK_MAX_TOKENS, lib/ai/fallback.ts): the network returns what fits and
+ * the file is continued; a paid fallback may use all of it.
+ */
+export const MAX_TOKENS = { plan: 1500, pick: 400, pickRetry: 1200, patch: 1500, file: 6000 } as const;
+/** An existing file this size or bigger is changed with edit blocks first, not rewritten whole (a whole 10 KB page is 4000 tokens out, over two minutes on a GPU node). */
+export const PATCH_MIN_BYTES = 6000;
+/** Past this the file does not fit a prompt whole, so it is rewritten from its first part as before. */
+export const PATCH_MAX_BYTES = 24_000;
 /** Bounds one call's input for the cap check (prompts are cut to fit). */
 export const MAX_INPUT_TOKENS = 12_000;
 export const MAX_CALLS_PER_RUN = 60;
@@ -233,6 +243,58 @@ export function joinContinuation(head: string, more: string): string {
   return `${a.join("\n")}\n${b.slice(overlap).join("\n").replace(/\s+$/, "")}\n`;
 }
 
+/** An answer without the model's thinking: closed <think> blocks, a stray closing tag, and a block that never closed. */
+function stripThink(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/^[\s\S]*?<\/think>/i, "")
+    .replace(/<think>[\s\S]*$/i, "")
+    .trim();
+}
+
+/**
+ * Apply SEARCH/REPLACE edit blocks to a file. All or nothing: null when the
+ * answer has no block, a SEARCH is not in the file (compared exactly, then
+ * line by line ignoring indentation), or it matches in more than one place.
+ * The caller then rewrites the whole file, as before.
+ *
+ *   <<<<<<< SEARCH
+ *   lines copied from the file
+ *   =======
+ *   the new lines
+ *   >>>>>>> REPLACE
+ */
+export function applyEdits(text: string, answer: string): { text: string; edits: number } | null {
+  const blocks = [...stripThink(answer).matchAll(/^<{5,9} ?SEARCH[ \t]*\n([\s\S]*?)\n?^={5,9}[ \t]*\n([\s\S]*?)\n?^>{5,9} ?REPLACE/gm)];
+  if (!blocks.length) return null;
+  let out = text;
+  for (const b of blocks) {
+    const search = b[1]!;
+    const replace = b[2]!;
+    if (!search.trim()) return null;
+    const at = out.indexOf(search);
+    if (at >= 0) {
+      if (out.indexOf(search, at + 1) >= 0) return null;
+      // Deleting whole lines takes their line break with them.
+      const end = at + search.length + (replace === "" && out[at + search.length] === "\n" ? 1 : 0);
+      out = out.slice(0, at) + replace + out.slice(end);
+      continue;
+    }
+    const lines = out.split("\n");
+    const want = search.split("\n").map((l) => l.trim());
+    while (want.length && !want[0]) want.shift();
+    while (want.length && !want[want.length - 1]) want.pop();
+    const hits: number[] = [];
+    for (let i = 0; i + want.length <= lines.length; i++) {
+      if (want.every((w, k) => lines[i + k]!.trim() === w)) hits.push(i);
+    }
+    if (hits.length !== 1) return null;
+    out = [...lines.slice(0, hits[0]!), ...(replace === "" ? [] : replace.split("\n")), ...lines.slice(hits[0]! + want.length)].join("\n");
+  }
+  if (out === text) return null;
+  return { text: out.endsWith("\n") ? out : `${out}\n`, edits: blocks.length };
+}
+
 const SEG = "[A-Za-z0-9_-][A-Za-z0-9._-]{0,80}";
 const PATH = new RegExp(`^${SEG}(?:/${SEG}){0,4}$`);
 /** A file the builder may write: under public/ or test/, or README.md (package.json is ours). */
@@ -244,6 +306,119 @@ export function cleanFilePath(raw: unknown): string | null {
   if (/^public\/./.test(p) && p.split("/").length <= 5) return p;
   if (/^test\/[^/]+\.test\.(?:js|mjs)$/.test(p)) return p;
   return null;
+}
+
+const PATH_IN_TEXT = /(?<![A-Za-z0-9_.\/-])(?:(?:public|test)\/[A-Za-z0-9._\/-]+|README\.md(?![A-Za-z0-9_\/-]))/g;
+
+/**
+ * The files a "which files?" answer names when it is not the JSON asked for:
+ * a JSON answer cut off at the output limit (every whole "path" entry before
+ * the cut counts), or prose that names paths. Deletions are never read
+ * loosely. The 9B answered a two-part change this way and the run stopped
+ * with "the model did not name any file to change" (issue #719).
+ */
+export function loosePick(text: string, max: number): { path: string; purpose: string }[] {
+  const body = stripThink(text).split(/"delete"\s*:/)[0]!;
+  const out: { path: string; purpose: string }[] = [];
+  const add = (raw: string, purpose: string) => {
+    const p = cleanFilePath(raw.replace(/[.,;:)\]]+$/, ""));
+    if (p && !out.some((c) => c.path === p)) out.push({ path: p, purpose: purpose.slice(0, 300) });
+  };
+  for (const m of body.matchAll(/"path"\s*:\s*"([^"\n]+)"(?:\s*,\s*"purpose"\s*:\s*"((?:[^"\\\n]|\\.)*)")?/g)) add(m[1]!, (m[2] ?? "").replace(/\\(.)/g, "$1"));
+  if (!out.length) for (const m of body.matchAll(PATH_IN_TEXT)) add(m[0], "");
+  return out.slice(0, max);
+}
+
+/**
+ * The app's files that `text` names: by full path ("public/js/app.js", also
+ * inside "/work/app/public/js/app.js"), by the path the site serves it at
+ * ("js/app.js"), and with `byName` by a file name that only one file has
+ * ("index.html", "sw.js"). With `byName`, new paths under public/ or test/
+ * that the text spells out count too.
+ */
+export function namedFiles(text: string, paths: string[], byName = false): string[] {
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const has = (needle: string) => new RegExp(`(?<![A-Za-z0-9_.-])${esc(needle)}(?![A-Za-z0-9_/-]|\\.[A-Za-z0-9])`).test(text);
+  const base = (p: string) => p.split("/").pop()!;
+  const out: string[] = [];
+  for (const p of paths) {
+    if (p === "package.json") continue;
+    const served = p.startsWith("public/") ? p.slice("public/".length) : p;
+    const unique = paths.filter((q) => base(q) === base(p)).length === 1;
+    if (has(p) || (served.includes("/") && has(served)) || (byName && unique && has(base(p)))) out.push(p);
+  }
+  if (byName) {
+    for (const m of text.matchAll(PATH_IN_TEXT)) {
+      const p = cleanFilePath(m[0].replace(/[.,;:)\]]+$/, ""));
+      if (p && !out.includes(p)) out.push(p);
+    }
+  }
+  return out;
+}
+
+/** Scripts that touch the page or the browser when imported: not what a node unit test can load. */
+const DOM_BOUND = /^(?:app|main|index|ui|dom|view|render|sw|service-worker|register-sw|pwa|install)\.m?js$/;
+
+/**
+ * A plan with no test file gets one: unit tests for a logic module the plan
+ * already has, or for a small new one (public/js/logic.js) when every script
+ * it lists is tied to the page. The prompt asks for a test file and the model
+ * still left it out, so the build "passed" on a syntax check alone (issue
+ * #719). Returns the plan's files (never more than `max`) and what was added.
+ */
+export function ensureTestTarget(listed: { path: string; purpose: string }[], max = MAX_PLAN_FILES): { files: { path: string; purpose: string }[]; added: string[] } {
+  if (listed.some((f) => f.path.startsWith("test/"))) return { files: listed.slice(0, max), added: [] };
+  const out = [...listed];
+  const added: string[] = [];
+  const i = out.findIndex((f) => /^public\/.+\.m?js$/.test(f.path) && !DOM_BOUND.test(f.path.split("/").pop()!));
+  let mod = i >= 0 ? out[i]!.path : null;
+  // The module the test will import has to load in plain node.
+  if (i >= 0) out[i] = { path: out[i]!.path, purpose: `${out[i]!.purpose}${out[i]!.purpose ? "; " : ""}no DOM access when imported, so its functions can be unit tested`.slice(0, 300) };
+  if (!mod) {
+    mod = "public/js/logic.js";
+    // First, so the scripts written after it can import it.
+    out.unshift({ path: mod, purpose: "the app's pure functions (calculations, formatting, validation) that the page's script imports; no DOM access when imported, so they can be unit tested" });
+    added.push(mod);
+  }
+  const test = `test/${mod.split("/").pop()!.replace(/\.m?js$/, "")}.test.js`;
+  out.push({ path: test, purpose: `unit tests (node:test, node:assert/strict) for the pure functions ${mod} exports` });
+  added.push(test);
+  const keep = new Set(["public/index.html", "README.md", mod, test]);
+  for (let i = out.length - 1; i >= 0 && out.length > max; i--) if (!keep.has(out[i]!.path)) out.splice(i, 1);
+  return { files: out.slice(0, max), added };
+}
+
+/** Browser-only APIs (and the service worker file itself) that node's test runner does not have. */
+const BROWSER_ONLY =
+  /\b(?:caches|CacheStorage|serviceWorker|ServiceWorker\w*|skipWaiting|clients\.claim|indexedDB|localStorage|sessionStorage|document\.|window\.|navigator\.|Notification|jsdom)\b|\bself\.|(?:^|[/"'`])(?:sw|service-worker)\.js\b/;
+
+/** Node saying a browser global is missing: the test (or a module it loads) needs a browser. */
+const NO_BROWSER = /ReferenceError: (?:document|window|navigator|self|caches|localStorage|sessionStorage|indexedDB|Notification|location|history) is not defined/;
+
+/**
+ * Test files that exercise browser-only APIs: a service worker, the Cache
+ * API, storage, the DOM. Node has none of them, so such a test fails on its
+ * own mocks ("cache.put is not a function") whatever the app does; a build
+ * lost a working app to one (issue #719). When the test run's `output` shows
+ * node missing a browser global, tests that import a script which uses those
+ * APIs count too: that script cannot load outside a browser.
+ */
+export function browserBoundTests(files: BuildFile[], output = ""): string[] {
+  const byPath = new Map(files.map((f) => [f.path, f.text]));
+  const loadsBrowserCode = (f: BuildFile) => {
+    if (!NO_BROWSER.test(output)) return false;
+    for (const m of f.text.matchAll(/\b(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+      const parts = f.path.split("/").slice(0, -1);
+      for (const seg of m[1]!.split("/")) {
+        if (seg === "..") parts.pop();
+        else if (seg !== ".") parts.push(seg);
+      }
+      const text = byPath.get(parts.join("/"));
+      if (text && BROWSER_ONLY.test(text)) return true;
+    }
+    return false;
+  };
+  return files.filter((f) => f.path.startsWith("test/") && (BROWSER_ONLY.test(f.text) || loadsBrowserCode(f))).map((f) => f.path);
 }
 
 const TYPES: Record<string, string> = {
@@ -479,7 +654,7 @@ function writeOrder(path: string): number {
   return 2;
 }
 
-const STACK_RULES = `Constraints for this builder (v1): a static web app. HTML, CSS and plain JavaScript ES modules, all under public/ (public/index.html is the home page), no build step, no npm dependencies, no server code, no external CDNs. The site is served from a folder, not from a domain root, so every link, script, import, fetch, manifest entry and service worker path is relative (js/app.js, ./logic.js, ./), never one that starts with "/". It may be an installable PWA (public/manifest.webmanifest and a service worker). Put logic worth testing in public/js/*.js modules that do not touch the DOM when imported, and write unit tests in test/*.test.js with node:test and node:assert/strict that import those modules (for example "../public/js/logic.js"). Keep every file short enough to write in one answer: about 250 lines at most, and a test file has at most 10 short tests. README.md says what it is and how to run the tests (npm test). Plain, specific copy; no lorem ipsum; no em dashes.`;
+const STACK_RULES = `Constraints for this builder (v1): a static web app. HTML, CSS and plain JavaScript ES modules, all under public/ (public/index.html is the home page), no build step, no npm dependencies, no server code, no external CDNs. The site is served from a folder, not from a domain root, so every link, script, import, fetch, manifest entry and service worker path is relative (js/app.js, ./logic.js, ./), never one that starts with "/". It may be an installable PWA (public/manifest.webmanifest and a service worker). Put logic worth testing in public/js/*.js modules that do not touch the DOM when imported, and write unit tests in test/*.test.js with node:test and node:assert/strict that import those modules (for example "../public/js/logic.js"). Tests run in plain node, which has no browser: test pure functions only, and never test, import or mock browser-only APIs (service workers, the Cache API, caches, fetch, document, window, navigator, localStorage, IndexedDB, notifications); the service worker and the scripts that touch the page get no test. Keep every file short enough to write in one answer: about 250 lines at most, and a test file has at most 10 short tests. README.md says what it is and how to run the tests (npm test). Plain, specific copy; no lorem ipsum; no em dashes.`;
 
 export function createBuilderService(d: BuilderDeps) {
   const now = () => d.now?.() ?? new Date();
@@ -597,7 +772,8 @@ export function createBuilderService(d: BuilderDeps) {
         priceOf = pr;
         inference += (r.prompt_tokens * pr.input_per_m_usd + r.completion_tokens * pr.output_per_m_usd) / 1e6;
       }
-      return { text: r.text, cut: r.finish_reason === "length" || r.completion_tokens >= max };
+      // The network holds an answer to NETWORK_MAX_TOKENS whatever was asked for.
+      return { text: r.text, cut: r.finish_reason === "length" || r.completion_tokens >= Math.min(max, NETWORK_MAX_TOKENS) };
     };
 
     const brief = () =>
@@ -614,18 +790,45 @@ export function createBuilderService(d: BuilderDeps) {
       const order = [...targets].sort((a, b2) => writeOrder(a.path) - writeOrder(b2.path));
       for (const t of order) {
         const others = files.filter((f) => f.path !== t.path && f.path !== "package.json");
+        const current = files.find((f) => f.path === t.path);
+        // A change to a file that exists already has that file to go on, so
+        // it gets a third of the other files' text: the fix round's prompt
+        // was 10k tokens, most of it excerpts the rewrite did not need, and
+        // the network could not finish it in time (issue #719).
+        const rewrite = !!current && !!context;
         // Tests see the modules they import in full; everything else sees short excerpts.
-        let budget = 24_000;
+        let budget = rewrite ? 8_000 : 24_000;
         const shown: string[] = [];
         const rank = (f: BuildFile) => (t.path.startsWith("test/") ? (f.path.endsWith(".js") && f.path.startsWith("public/") ? 0 : 1) : f.path.endsWith(".html") ? 0 : 1);
         for (const f of [...others].sort((a, c) => rank(a) - rank(c))) {
-          const cut = t.path.startsWith("test/") && rank(f) === 0 ? 8000 : 2500;
+          const cut = t.path.startsWith("test/") && rank(f) === 0 ? (rewrite ? 4000 : 8000) : rewrite ? 1200 : 2500;
           const body = f.text.length > cut ? `${f.text.slice(0, cut)}\n...(cut)` : f.text;
           if (budget - body.length < 0) break;
           budget -= body.length;
           shown.push(`=== ${f.path} ===\n${body}`);
         }
-        const current = files.find((f) => f.path === t.path);
+        // A big file that only needs a change: ask for the edits, not the
+        // whole file again. A few hundred tokens out instead of thousands.
+        const size = current ? Buffer.byteLength(current.text, "utf8") : 0;
+        if (current && context && size >= PATCH_MIN_BYTES && size <= PATCH_MAX_BYTES) {
+          const edits = await ask(
+            [
+              {
+                role: "system",
+                content: `You are a senior web developer changing one file of a small app. ${STACK_RULES} Answer with edit blocks only, no explanation. Each block replaces lines of the current file:\n<<<<<<< SEARCH\n(lines copied exactly from the current file)\n=======\n(the lines that replace them)\n>>>>>>> REPLACE\nCopy only the few lines that change, with one more line of context when they would otherwise match in two places. To add code, SEARCH for the line it goes after and repeat that line first in the replacement. To delete lines, leave the replacement empty. Use as many blocks as the change needs.`,
+              },
+              { role: "user", content: `${brief()}\nFiles in the app:\n${planList()}\n\n${context}\n\nCurrent ${t.path} (${t.purpose}):\n\`\`\`\n${current.text}\`\`\`\n\nWrite the edit blocks that change ${t.path}.` },
+            ],
+            MAX_TOKENS.patch,
+          );
+          const done = edits.cut ? null : applyEdits(current.text, edits.text);
+          if (done && Buffer.byteLength(done.text, "utf8") <= MAX_FILE_BYTES) {
+            files[files.findIndex((f) => f.path === t.path)] = { path: t.path, text: done.text };
+            await step("write", `edited ${t.path} in place (${done.edits} edit${done.edits === 1 ? "" : "s"}, ${Buffer.byteLength(done.text, "utf8")} bytes)`);
+            continue;
+          }
+          await step("write", `${t.path}: the edits did not apply cleanly; rewriting the whole file`);
+        }
         const system = `You are a senior web developer writing one file of a small app. ${STACK_RULES} Answer with only the complete content of the requested file in one fenced code block, no explanation. Reference only files in the plan, with relative paths.`;
         const first = await ask(
           [
@@ -694,27 +897,49 @@ export function createBuilderService(d: BuilderDeps) {
       return { ran: true, passed, exit_code: r.exit_code, output, problems };
     };
 
-    /** Which files to change (and delete) for a request, from the model. */
-    const pick = async (task: string, max: number): Promise<{ change: { path: string; purpose: string }[]; remove: string[] }> => {
-      const answer = await ask(
-        [
-          {
-            role: "system",
-            content: `You are a senior web developer maintaining a small app. ${STACK_RULES} Decide which files to write. Answer with JSON only: {"files": [{"path": "<path>", "purpose": "<what it must do>"}], "delete": ["<path>"]}. At most ${max} files. Paths are under public/ or test/ (test files end in .test.js), or README.md.`,
-          },
-          { role: "user", content: `${brief()}\nFiles in the app:\n${planList()}\n\n${task}` },
-        ],
-        MAX_TOKENS.pick,
-      );
-      const o = parseJsonObject(answer.text) ?? {};
-      const change: { path: string; purpose: string }[] = [];
-      for (const x of Array.isArray(o.files) ? o.files : []) {
-        const r = (x && typeof x === "object" ? x : { path: x }) as Record<string, unknown>;
-        const p = cleanFilePath(r.path);
-        if (p && !change.some((c) => c.path === p)) change.push({ path: p, purpose: typeof r.purpose === "string" ? r.purpose.slice(0, 300) : "fix it" });
+    /**
+     * Which files to change (and delete) for a request, from the model. An
+     * answer we cannot read as the JSON asked for is read loosely (a JSON
+     * answer cut off at the limit, or prose naming paths); if that names
+     * nothing the model is asked once more with three times the room; and if
+     * that names nothing either, the files `named()` finds in the request
+     * itself are used. Only then does the caller stop.
+     */
+    const pick = async (task: string, max: number, named: () => string[] = () => []): Promise<{ change: { path: string; purpose: string }[]; remove: string[] }> => {
+      const system = `You are a senior web developer maintaining a small app. ${STACK_RULES} Decide which files to write. Answer with JSON only: {"files": [{"path": "<path>", "purpose": "<what it must do>"}], "delete": ["<path>"]}. At most ${max} files. Paths are under public/ or test/ (test files end in .test.js), or README.md.`;
+      const user = `${brief()}\nFiles in the app:\n${planList()}\n\n${task}`;
+      const read = (text: string) => {
+        const o = parseJsonObject(text) ?? {};
+        const change: { path: string; purpose: string }[] = [];
+        for (const x of Array.isArray(o.files) ? o.files : []) {
+          const r = (x && typeof x === "object" ? x : { path: x }) as Record<string, unknown>;
+          const p = cleanFilePath(r.path);
+          if (p && !change.some((c) => c.path === p)) change.push({ path: p, purpose: typeof r.purpose === "string" ? r.purpose.slice(0, 300) : "" });
+        }
+        const remove = (Array.isArray(o.delete) ? o.delete : []).map(cleanFilePath).filter((p): p is string => !!p && p !== "public/index.html");
+        return { change: change.length || remove.length ? change : loosePick(text, max), remove };
+      };
+      let got = read((await ask([{ role: "system", content: system }, { role: "user", content: user }], MAX_TOKENS.pick)).text);
+      if (!got.change.length && !got.remove.length) {
+        await step("plan", "the model named no file in a form that could be read; asking once more with more room");
+        const again = await ask(
+          [
+            { role: "system", content: `${system} Start the answer with { and write nothing but the JSON: no reasoning, no explanation, short purposes.` },
+            { role: "user", content: user },
+          ],
+          MAX_TOKENS.pickRetry,
+        );
+        got = read(again.text);
       }
-      const remove = (Array.isArray(o.delete) ? o.delete : []).map(cleanFilePath).filter((p): p is string => !!p && p !== "public/index.html");
-      return { change: change.slice(0, max), remove };
+      if (!got.change.length && !got.remove.length) {
+        const paths = named().slice(0, max);
+        if (paths.length) {
+          await step("plan", `the model still named no file; going by the files the request itself names: ${paths.join(", ")}`);
+          got = { change: paths.map((path) => ({ path, purpose: "" })), remove: [] };
+        }
+      }
+      const purposes = new Map((plan?.files ?? []).map((f) => [f.path, f.purpose]));
+      return { change: got.change.slice(0, max).map((c) => ({ path: c.path, purpose: c.purpose || purposes.get(c.path) || "do what was asked" })), remove: got.remove };
     };
 
     try {
@@ -740,21 +965,25 @@ export function createBuilderService(d: BuilderDeps) {
         }
         if (!listed.some((f) => f.path === "public/index.html")) listed.unshift({ path: "public/index.html", purpose: "the home page" });
         if (!listed.some((f) => f.path === "README.md")) listed.push({ path: "README.md", purpose: "what the app is and how to run its tests" });
+        // The prompt asks for a test file; a plan without one gets it here.
+        const planned = ensureTestTarget(listed);
         plan = {
           title: typeof o?.title === "string" && o.title.trim() ? o.title.trim().slice(0, 80) : b.name,
           summary: typeof o?.summary === "string" ? o.summary.trim().slice(0, 600) : "",
           surfaces: Array.isArray(o?.surfaces) ? o!.surfaces.filter((s): s is string => typeof s === "string").map((s) => s.slice(0, 20)).slice(0, 8) : ["web"],
-          files: listed.slice(0, MAX_PLAN_FILES),
-          test: listed.some((f) => f.path.startsWith("test/")),
+          files: planned.files,
+          test: planned.files.some((f) => f.path.startsWith("test/")),
         };
-        await step("plan", `${plan.title}: ${plan.files.length} files (${plan.files.map((f) => f.path).join(", ")})`);
+        await step("plan", `${plan.title}: ${plan.files.length} files (${plan.files.map((f) => f.path).join(", ")})${planned.added.length ? `; the plan listed no test, so ${planned.added.join(" and ")} ${planned.added.length === 1 ? "was" : "were"} added` : ""}`);
         // 2. Write every file.
         files = files.filter((f) => f.path === "package.json");
         await writeFiles(plan.files, null);
       } else {
         // 1. Revise: pick what the request touches, then rewrite it.
         await step("plan", `revising: ${instruction}`);
-        const { change, remove } = await pick(`The change the owner asked for:\n${instruction}`, MAX_REVISE_FILES);
+        const { change, remove } = await pick(`The change the owner asked for:\n${instruction}`, MAX_REVISE_FILES, () =>
+          namedFiles(instruction ?? "", files.map((f) => f.path), true),
+        );
         if (!change.length && !remove.length) throw new Error("the model did not name any file to change; rephrase the request and run again");
         if (remove.length) {
           files = files.filter((f) => !remove.includes(f.path));
@@ -776,15 +1005,43 @@ export function createBuilderService(d: BuilderDeps) {
       };
       await relative();
       tests = await check();
+      const dropTests = async (paths: string[], why: string) => {
+        files = files.filter((f) => !paths.includes(f.path));
+        plan = plan ? { ...plan, files: plan.files.filter((f) => !paths.includes(f.path)), test: files.some((f) => f.path.startsWith("test/")) } : plan;
+        await step("fix", `deleted ${paths.join(", ")}: ${why}`);
+      };
       for (let round = 0; round < FIX_ROUNDS && !tests.passed && (tests.ran || tests.problems.length); round++) {
         const failure = `These checks failed:\n${tests.problems.map((p) => `- ${p}`).join("\n")}${tests.ran ? `\nContainer output (node --check, then node --test):\n${tail(tests.output, 4000)}` : ""}`;
-        const { change } = await pick(`${failure}\n\nName the files to rewrite so every check passes.`, MAX_FIX_FILES);
-        if (!change.length) break;
-        await step("fix", `round ${round + 1}: rewriting ${change.map((c) => c.path).join(", ")}`);
-        await writeFiles(change, failure);
+        const { change, remove } = await pick(
+          `${failure}\n\nName the files to rewrite so every check passes. A test that fails for a reason inside the test itself (a mock that is wrong, a browser-only API that node does not have such as caches, navigator, document or a service worker, a wrong import path) is the file to fix, not the app: rewrite that test smaller so it only tests pure functions, or list it under "delete" when nothing in it can run in node. Only test files may be deleted.`,
+          MAX_FIX_FILES,
+          () => namedFiles(failure, files.map((f) => f.path)),
+        );
+        // A fix round may delete a test, never a file of the site.
+        const gone = remove.filter((p) => p.startsWith("test/") && files.some((f) => f.path === p));
+        const todo = change.filter((c) => !gone.includes(c.path));
+        if (!todo.length && !gone.length) break;
+        if (gone.length) await dropTests(gone, "the model judged the failure to be in the test itself");
+        if (todo.length) {
+          await step("fix", `round ${round + 1}: rewriting ${todo.map((c) => c.path).join(", ")}`);
+          await writeFiles(todo, failure);
+        }
         files = [packageJson(b.site), ...files.filter((f) => f.path !== "package.json")];
         await relative();
         tests = await check();
+      }
+      // Still failing, and some tests exercise browser-only APIs that node
+      // does not have: those fail on their own mocks whatever the app does
+      // (a working app was not deployed over "cache.put is not a function",
+      // issue #719). Drop them and check once more; anything else that fails
+      // still blocks the deploy.
+      if (!tests.passed && tests.ran) {
+        const bound = browserBoundTests(files, tests.output);
+        if (bound.length) {
+          await dropTests(bound, `${bound.length === 1 ? "it tests" : "they test"} browser-only APIs (service worker, Cache API, storage or the DOM) that the node test runner does not have, so the failure is in the test, not the app`);
+          await relative();
+          tests = await check();
+        }
       }
 
       // 4. Deploy the site when its checks pass (or could not run, with no static problem).

@@ -72,9 +72,22 @@ export function outTokensFor(f: Features, maxTokens?: number): number {
 function speedMsPerToken(m: ModelProfile, stats: Stats): number {
   const learned = stats.msPerToken(m.id);
   if (learned !== undefined) return learned;
-  // CPU-heavy network: ~6 ms/token for 0.5B up to ~60 ms/token for 16B.
-  return 6 + 3.4 * (m.paramsB ?? 7);
+  const b = m.paramsB ?? 7;
+  // When the node board says what serves it: a GPU node writes the house 9B
+  // at 30 to 55 tokens a second; a CPU node manages about 10 a second on a 4B
+  // and under 2 on a 30B. "auto" picked nemotron-3-nano:30b off the old
+  // one-size estimate and sat "waiting for a free inference slot" for 60 s
+  // while two GPUs served the 9B (issue #719).
+  if (m.gpuNodes !== undefined) return m.gpuNodes > 0 ? 4 + 1.6 * b : 20 + 20 * b;
+  // Unknown: ~6 ms/token for 0.5B up to ~60 ms/token for 16B.
+  return 6 + 3.4 * b;
 }
+
+/** A GPU node serves it right now (false when not, or when nobody told us). */
+export const onGpu = (m: ModelProfile): boolean => (m.gpuNodes ?? 0) > 0;
+
+/** The biggest model a CPU node writes fast enough to be worth a try (the same line lib/ai/served.ts draws). */
+const CPU_MAX_PARAMS_B = 8;
 
 /** Every provider of this model is busy (known only when the market reports it). */
 export function saturated(m: ModelProfile): boolean {
@@ -101,6 +114,10 @@ export function viewModels(models: ModelProfile[], f: Features, stats: Stats, op
       // Every node serving it is busy: the job queues behind them on CPU nodes and
       // often ends "Network is busy" (2026-11-30), so this weighs heavily.
       if (saturated(m)) p *= 0.6;
+      // A big model that only CPU nodes hold writes under 2 tokens a second:
+      // a few hundred tokens run into the worker's 300 s limit, so it mostly
+      // does not answer at all (issue #719).
+      if (m.gpuNodes === 0 && (m.paramsB ?? 7) > CPU_MAX_PARAMS_B) p *= 0.5;
       p = Math.max(0.01, Math.min(0.99, p));
       // "Thinking" models write their reasoning out first: on anything but
       // math/reasoning that is ~3x the tokens for the same answer (qwen3:4b
@@ -230,7 +247,8 @@ export function plan(models: ModelProfile[], f: Features, stats: Stats, opts: Ro
   const freeSlots = (m: ModelProfile) => (m.providers === undefined || m.busy === undefined ? 0.5 : Math.max(0, m.providers - m.busy));
   const good = rest
     .filter((v) => v.p >= bestSingle * 0.7)
-    .sort((a, b) => Math.min(3, freeSlots(b.m)) - Math.min(3, freeSlots(a.m)) || a.latencyMs - b.latencyMs);
+    // Models a GPU node serves right now lead: the fallback exists to answer.
+    .sort((a, b) => Number(onGpu(b.m)) - Number(onGpu(a.m)) || Math.min(3, freeSlots(b.m)) - Math.min(3, freeSlots(a.m)) || a.latencyMs - b.latencyMs);
   const others = rest.filter((v) => v.p < bestSingle * 0.7);
   const ordered = [...good, ...others];
   const fallbacks = [...ordered.filter((v) => !saturated(v.m)), ...ordered.filter((v) => saturated(v.m))].slice(0, 3).map((v) => v.m.id);

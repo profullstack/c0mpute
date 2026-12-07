@@ -9,9 +9,9 @@ import { validatePushFiles } from "../chat/push";
 import { pickNode } from "../chat/push-http";
 import { balanceFor, cloudSql, env, infernet, json, pushStore, siteUrl } from "../chat/server";
 import { execService } from "../exec/server";
-import { DEFAULT_MODELS, price, renterLlm } from "../marketer/server";
-import { aiFallback } from "../ai/fallback";
-import { HOUSE_GPU_MODEL } from "../router/registry";
+import { DEFAULT_MODELS, price, renterLlm, staticModels } from "../marketer/server";
+import { aiFallback, scaledWaits } from "../ai/fallback";
+import { autoModels } from "../ai/served";
 import { BuilderError, createBuilderService, DEFAULT_BOX_USD_PER_HOUR, DEFAULT_HOST_USD_PER_HOUR, type BuilderService, type Charger, type ExecOutcome } from "./service";
 import { createBuilderStore, type Deploy } from "./store";
 
@@ -34,31 +34,33 @@ const charge: Charger = async (subject, body) => {
 };
 
 /**
- * Models a builder writes with, best first (C0MPUTE_BUILDER_MODELS, comma
- * separated). The default leads with the model the network's GPU nodes
- * actually serve: the marketer's list alone named models only CPU nodes hold,
- * so every builder call sat "waiting for a free inference slot" and a paid
- * fallback wrote the whole app (2026-12-04).
+ * Models a builder writes with, best first. C0MPUTE_BUILDER_MODELS (comma
+ * separated) is used as written; otherwise the shared default list, ordered at
+ * every call by what the network serves right now (lib/ai/served.ts): the
+ * models GPU nodes hold first, models nobody serves dropped. A hardcoded list
+ * alone named models only CPU nodes held, so every builder call sat "waiting
+ * for a free inference slot" and a paid fallback wrote the whole app
+ * (2026-12-04).
  */
-const models = () => {
-  const m = env("C0MPUTE_BUILDER_MODELS")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return m.length ? m : [HOUSE_GPU_MODEL, ...DEFAULT_MODELS.filter((x) => x !== HOUSE_GPU_MODEL)];
-};
+const models = () => autoModels(env("C0MPUTE_BUILDER_MODELS"), DEFAULT_MODELS);
 
 /**
  * How long the network gets per model call before a paid fallback writes the
- * step. A node hands a file back whole, at about 30 tokens a second, so the
- * shared 20 s first-token wait can never be met for a file; a build is a
- * background job, not a person watching a spinner.
- * C0MPUTE_BUILDER_FIRST_TOKEN_MS / C0MPUTE_BUILDER_BUDGET_MS.
+ * step. A node hands an answer back whole, so the wait has to cover reading
+ * the prompt and writing the whole answer: it scales with both
+ * (lib/ai/fallback.ts scaledWaits), from 45 s for a short pick to 240 s for a
+ * full file on a long prompt. A fixed 150 s was too short for exactly the
+ * biggest calls: a 10k-token prompt rewriting index.html fell back to a paid
+ * model twice (issue #719). A build is a background job, not a person
+ * watching a spinner, and the paid fallback still takes over after the wait.
+ * C0MPUTE_BUILDER_FIRST_TOKEN_MS / C0MPUTE_BUILDER_BUDGET_MS set fixed waits
+ * instead.
  */
-const waits = () => {
+const waits = (messages: { content: string }[], maxTokens: number) => {
   const first = Number(env("C0MPUTE_BUILDER_FIRST_TOKEN_MS"));
   const budget = Number(env("C0MPUTE_BUILDER_BUDGET_MS"));
-  const firstTokenMs = Number.isFinite(first) && first > 0 ? first : 150_000;
+  const scaled = scaledWaits(messages.reduce((n, m) => n + m.content.length, 0), maxTokens);
+  const firstTokenMs = Number.isFinite(first) && first > 0 ? first : scaled.firstTokenMs;
   return { firstTokenMs, budgetMs: Number.isFinite(budget) && budget > 0 ? budget : firstTokenMs + 30_000 };
 };
 
@@ -103,10 +105,10 @@ export const builderService = () =>
       const b = (await balanceFor(sub)) as { admin?: unknown } | null;
       return b?.admin === true;
     },
-    llm: renterLlm(models, 0.3, "rent.builder", aiFallback(), waits()),
+    llm: renterLlm(models, 0.3, "rent.builder", aiFallback(), waits),
     fallbackPrice: aiFallback().worstPrice(),
     price,
-    models: models(),
+    models: staticModels(env("C0MPUTE_BUILDER_MODELS")),
     exec: runExec,
     deploy: async (userId, site, files) => {
       const clean = validatePushFiles(files);
