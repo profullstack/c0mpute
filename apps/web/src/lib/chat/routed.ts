@@ -5,6 +5,7 @@
 // Infernet's price table as the pool, SQLite Cloud for what it learns, and
 // OpenAI-shaped responses with the routing receipt attached.
 
+import { servedModels, type Served } from "../ai/served";
 import { Router, buildProfiles, classify, parseAutoModel, type CallFn, type Effort, type ModelProfile, type Msg, type PriceTable, type Receipt, type RouteOptions, type Snapshot, type StatsStore } from "@/lib/router";
 import { forwardChat, isPoisonedTurn, listModels, streamChatText, type ChatRequest, type Upstream } from "./completions";
 import type { Sql } from "./store";
@@ -94,20 +95,22 @@ export function sqlStatsStore(sql: Sql, id = "global"): StatsStore {
 // ── the pool ─────────────────────────────────────────────────────────────
 
 /** Live models + prices, refreshed at most once a minute. */
-export function modelPool(upstream: Upstream, ttlMs = 60_000) {
+export function modelPool(upstream: Upstream, ttlMs = 60_000, served: () => Promise<Served | null> = servedModels) {
   let cached: { at: number; models: ModelProfile[] } | null = null;
   let inflight: Promise<ModelProfile[]> | null = null;
   return async (): Promise<ModelProfile[]> => {
     if (cached && Date.now() - cached.at < ttlMs) return cached.models;
     inflight ??= (async () => {
       try {
-        const [ids, prices] = await Promise.all([
+        const [ids, prices, on] = await Promise.all([
           listModels(upstream),
           upstream("/api/v1/pricing", { signal: AbortSignal.timeout(10_000) })
             .then((r) => (r.ok ? (r.json() as Promise<PriceTable>) : undefined))
             .catch(() => undefined),
+          // Which nodes serve each model right now (GPU or not), from the node board.
+          served().catch(() => null),
         ]);
-        const models = buildProfiles(ids, prices);
+        const models = buildProfiles(ids, prices, on);
         if (models.length) cached = { at: Date.now(), models };
         return models.length ? models : cached?.models ?? [];
       } catch (e) {

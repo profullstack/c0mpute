@@ -12,7 +12,9 @@ import { balanceFor, cloudSql, env, infernet, infernetFor, json, siteUrl } from 
 import { readPublicPage } from "../chat/web-grounding";
 import { createMarketerService, DEFAULT_HOST_USD_PER_HOUR, MarketerError, OutOfBalance, type Charger, type LlmMessage, type LlmResult, type MarketerService, type Price } from "./service";
 import { createMarketerStore } from "./store";
-import { aiFallback, type AiFallback } from "../ai/fallback";
+import { aiFallback, scaledWaits, type AiFallback } from "../ai/fallback";
+import { autoModels } from "../ai/served";
+import { HOUSE_GPU_MODEL } from "../router/registry";
 
 const charge: Charger = async (subject, body) => {
   try {
@@ -32,15 +34,28 @@ const charge: Charger = async (subject, body) => {
   }
 };
 
-/** Models a marketer writes with, best first (C0MPUTE_MARKETER_MODELS, comma separated). */
-export const DEFAULT_MODELS = ["qwen3.8:27b", "qwen3:4b", "nemotron-3-nano:4b"];
-const models = () => {
-  const m = env("C0MPUTE_MARKETER_MODELS")
+/**
+ * The models a rented agent writes with when nothing says otherwise, best
+ * first: the house model the GPU nodes serve, then the small models most CPU
+ * nodes hold, then the big one. This is only the fallback order: at call time
+ * the list is re-ordered by what the network is serving right now
+ * (lib/ai/served.ts), because a hardcoded list goes stale. The old default
+ * (qwen3.8:27b, qwen3:4b, nemotron-3-nano:4b) named no model a GPU served, so
+ * calls sat "waiting for a free inference slot" (2026-12-04, issue #719).
+ */
+export const DEFAULT_MODELS = [HOUSE_GPU_MODEL, "qwen3:4b", "nemotron-3-nano:4b", "qwen3.8:27b"];
+
+/** `fromEnv` (a comma list an operator set) as written, else `defaults`: the static order, for price estimates. */
+export function staticModels(fromEnv: string, defaults: string[] = DEFAULT_MODELS): string[] {
+  const m = fromEnv
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  return m.length ? m : DEFAULT_MODELS;
-};
+  return m.length ? m : defaults;
+}
+
+/** Models a marketer writes with, best first (C0MPUTE_MARKETER_MODELS, comma separated; else the default list ordered by what is served now). */
+const models = () => autoModels(env("C0MPUTE_MARKETER_MODELS"), DEFAULT_MODELS);
 
 const prices = new Map<string, { at: number; p: Price | null }>();
 /** The network's posted price for a model (cached 5 minutes); rent-a-builder uses it too. */
@@ -61,6 +76,13 @@ export async function price(model: string): Promise<Price | null> {
   return p;
 }
 
+/**
+ * The network's wait for one call of a background agent (marketer, dbadmin):
+ * sized to the prompt and the answer asked for, because a node hands the
+ * answer back whole and the shared 20 s wait only fits a few hundred tokens.
+ */
+export const agentWaits = (messages: LlmMessage[], maxTokens: number) => scaledWaits(messages.reduce((n, m) => n + m.content.length, 0), maxTokens);
+
 /** A token estimate when the node does not report usage. */
 const tokensOf = (s: string) => Math.ceil(s.length / 4);
 
@@ -72,12 +94,20 @@ const tokensOf = (s: string) => Math.ceil(s.length / 4);
  * a cost line; the services put that cost into the 2x fee. A 402 from the
  * network means the balance cannot pay: OutOfBalance (stop, never fall back).
  */
-export function renterLlm(models: () => string[], temperature: number, feature = "rent", ai: AiFallback = aiFallback(), waits: { firstTokenMs?: number; budgetMs?: number } = {}) {
+export type Waits = { firstTokenMs?: number; budgetMs?: number };
+export function renterLlm(
+  models: () => string[] | Promise<string[]>,
+  temperature: number,
+  feature = "rent",
+  ai: AiFallback = aiFallback(),
+  /** This caller's own c0mpute waits: fixed, or worked out per call from the prompt and the answer asked for. */
+  waits: Waits | ((messages: LlmMessage[], maxTokens: number) => Waits) = {},
+) {
   return async (subject: string, messages: LlmMessage[], maxTokens: number): Promise<LlmResult> => {
     const upstream = infernetFor(billingSubject({ coinpay_sub: subject }));
     const onC0mpute = async (limits: { firstTokenMs: number; deadline: number }) => {
       let last: unknown = null;
-      for (const model of models()) {
+      for (const model of await models()) {
         if (Date.now() >= limits.deadline) break;
         try {
           const r = await streamChatText(upstream, { model, messages, max_tokens: maxTokens, temperature }, { firstByteMs: Math.min(limits.firstTokenMs, Math.max(1000, limits.deadline - Date.now())), idleMs: 90_000 });
@@ -97,7 +127,7 @@ export function renterLlm(models: () => string[], temperature: number, feature =
       }
       throw last instanceof Error ? last : new Error("no c0mpute model answered in time");
     };
-    const r = await ai.run(onC0mpute, { messages, maxTokens, temperature, feature, isFinal: (e) => e instanceof OutOfBalance, ...waits });
+    const r = await ai.run(onC0mpute, { messages, maxTokens, temperature, feature, isFinal: (e) => e instanceof OutOfBalance, ...(typeof waits === "function" ? waits(messages, maxTokens) : waits) });
     return { text: r.text, model: r.model, prompt_tokens: r.prompt_tokens, completion_tokens: r.completion_tokens, provider: r.provider, cost_usd: r.cost_usd, cost_line: r.cost_line, finish_reason: r.finish_reason };
   };
 }
@@ -119,10 +149,10 @@ export const marketerService = () =>
         const b = (await balanceFor(sub)) as { admin?: unknown } | null;
         return b?.admin === true;
       },
-      llm: renterLlm(models, 0.7, "rent.marketer"),
+      llm: renterLlm(models, 0.7, "rent.marketer", aiFallback(), agentWaits),
       price,
       fallbackPrice: aiFallback().worstPrice(),
-      models: models(),
+      models: staticModels(env("C0MPUTE_MARKETER_MODELS")),
       readPage: (u) => readPublicPage(u),
       checkUrl: (u) => {
         try {

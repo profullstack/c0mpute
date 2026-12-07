@@ -46,6 +46,42 @@ export const NO_FALLBACK_FIRST_TOKEN_MS = 240_000;
 export const PAID_OUTPUT_ALLOWANCE = 2048;
 
 /**
+ * The most one answer on the network can hold, in tokens, whatever the caller
+ * asks for. Two places set it and both must change together:
+ *   - node/crates/c0mpute-core/src/inference.rs `MAX_TOKENS` (a worker refuses
+ *     a spec that asks for more), and
+ *   - Infernet's jobs bridge, apps/web/lib/chat/c0mpute-inference.js
+ *     `MAX_TOKENS` in profullstack/infernet-protocol (it lowers a bigger ask
+ *     to this without saying so).
+ * This site's own edge allows 8192 (lib/chat/completions.ts), so an ask for
+ * 6000 comes back cut at 4096 with finish_reason "length": about 10.5 KB of
+ * HTML at 2.6 characters a token (issue #719). The cap is tied to the
+ * worker's 300 s generation timeout (4096 tokens at 30 a second is 137 s;
+ * 8192 would be 273 s, past the 270 s a worker may bid for), so callers that
+ * need more continue the answer instead.
+ */
+export const NETWORK_MAX_TOKENS = 4096;
+
+/**
+ * How long to give the network for one whole answer when nothing streams (a
+ * node hands a file back in one piece): time to win the job and load, to
+ * read the prompt, and to write the answer, at speeds a GPU node meets
+ * (the house 9B wrote about 30 tokens a second on a rented RTX 3060,
+ * 2026-12-04). Between 45 s and 240 s: under the worker's own 300 s timeout,
+ * so a paid fallback still takes over while the caller is waiting.
+ */
+export function scaledWaits(promptChars: number, maxTokens: number): { firstTokenMs: number; budgetMs: number } {
+  const START_MS = 30_000;
+  const READ_TOKENS_PER_S = 500;
+  const WRITE_TOKENS_PER_S = 25;
+  const promptTokens = Math.max(0, promptChars) / 3;
+  const out = Math.min(Math.max(1, maxTokens), NETWORK_MAX_TOKENS);
+  const ms = START_MS + (promptTokens / READ_TOKENS_PER_S) * 1000 + (out / WRITE_TOKENS_PER_S) * 1000;
+  const firstTokenMs = Math.round(Math.min(240_000, Math.max(45_000, ms)));
+  return { firstTokenMs, budgetMs: firstTokenMs + 30_000 };
+}
+
+/**
  * List prices, USD per million tokens (OpenAI and Anthropic price pages,
  * checked 2026-11-30). Matched by prefix, so dated ids (gpt-5-mini-2025-08-07)
  * hit their family. AI_FALLBACK_PRICES (JSON, same shape) adds or overrides.

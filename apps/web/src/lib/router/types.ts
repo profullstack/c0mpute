@@ -56,6 +56,14 @@ export type ModelProfile = {
   /** Serving nodes and how many are busy, when known. */
   providers?: number;
   busy?: number;
+  /**
+   * Online nodes whose capability ad lists this model, and how many of them
+   * are GPU nodes, when the status aggregators answered (lib/ai/served.ts).
+   * `providers` counts every node that holds the model, loaded CPU boxes
+   * included; a model with no GPU node behind it answers in minutes.
+   */
+  nodes?: number;
+  gpuNodes?: number;
 };
 
 export type PlanKind = "single" | "cascade" | "critique" | "fuse";

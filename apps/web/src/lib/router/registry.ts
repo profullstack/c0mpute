@@ -80,7 +80,7 @@ export function parseModel(id: string): Omit<ModelProfile, "priceIn" | "priceOut
   return { id, family, paramsB, context, tags, specialty };
 }
 
-export function buildProfiles(liveIds: string[], prices?: PriceTable): ModelProfile[] {
+export function buildProfiles(liveIds: string[], prices?: PriceTable, served?: { gpu: Record<string, number>; any: Record<string, number> } | null): ModelProfile[] {
   const def = prices?.default_model_price ?? { input_per_m_usd: 0.03, output_per_m_usd: 0.12 };
   const byId = new Map((prices?.models ?? []).map((r) => [r.model, r]));
   return liveIds.map((id) => {
@@ -92,6 +92,7 @@ export function buildProfiles(liveIds: string[], prices?: PriceTable): ModelProf
       live: row?.live ?? true,
       providers: row?.market?.providers,
       busy: row?.market?.busy,
+      ...(served && Object.keys(served.any).length ? { nodes: served.any[id] ?? 0, gpuNodes: served.gpu[id] ?? 0 } : {}),
     };
   });
 }

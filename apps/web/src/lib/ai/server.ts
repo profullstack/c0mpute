@@ -6,21 +6,17 @@ import { billingSubject } from "@/lib/chat/billed-subject";
 import { streamChatText, UpstreamError } from "@/lib/chat/completions";
 import { balanceFor, env, infernet, infernetFor, siteUrl } from "@/lib/chat/server";
 import { DEFAULT_MODELS } from "@/lib/marketer/server";
+import { autoModels } from "@/lib/ai/served";
 
-const models = () => {
-  const m = env("C0MPUTE_AI_TEXT_MODELS")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return m.length ? m : DEFAULT_MODELS;
-};
+/** C0MPUTE_AI_TEXT_MODELS as written, else the shared default list ordered by what the network serves right now. */
+const models = () => autoModels(env("C0MPUTE_AI_TEXT_MODELS"), DEFAULT_MODELS);
 
 export const aiTextDeps = (): AiTextDeps => ({
   ai: aiFallback(),
   c0mpute: async (user, body, limits) => {
     const upstream = infernetFor(billingSubject(user));
     let last: unknown = null;
-    for (const model of body.model ? [body.model] : models()) {
+    for (const model of body.model ? [body.model] : await models()) {
       if (Date.now() >= limits.deadline) break;
       try {
         const r = await streamChatText(

@@ -9,7 +9,8 @@ import { pluginKey, seal, unseal } from "../chat/plugin-store";
 import { balanceFor, cloudSql, env, infernet, json, siteUrl } from "../chat/server";
 import { execService } from "../exec/server";
 import { BASE_USD, PER_SECOND_USD } from "../exec/service";
-import { DEFAULT_MODELS, price, renterLlm } from "../marketer/server";
+import { agentWaits, DEFAULT_MODELS, price, renterLlm, staticModels } from "../marketer/server";
+import { autoModels } from "../ai/served";
 import { createDbadminService, DbadminError, type Charger, type DbadminService, type ExecRunner } from "./service";
 import { createDbadminStore } from "./store";
 
@@ -31,14 +32,8 @@ const charge: Charger = async (subject, body) => {
   }
 };
 
-/** Models the dbadmin writes with, best first (C0MPUTE_DBADMIN_MODELS, comma separated; default: the marketer's). */
-const models = () => {
-  const m = env("C0MPUTE_DBADMIN_MODELS")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return m.length ? m : DEFAULT_MODELS;
-};
+/** Models the dbadmin writes with, best first (C0MPUTE_DBADMIN_MODELS, comma separated; else the shared default list ordered by what is served now). */
+const models = () => autoModels(env("C0MPUTE_DBADMIN_MODELS"), DEFAULT_MODELS);
 
 /** The probe as a house exec job with network on (the host's egress guard keeps it off private networks), waited on until it ends. */
 const runProbe: ExecRunner = async (ownerId, ref, job) => {
@@ -79,9 +74,9 @@ export const dbadminService = () =>
         const b = (await balanceFor(sub)) as { admin?: unknown } | null;
         return b?.admin === true;
       },
-      llm: renterLlm(models, 0.2, "rent.dbadmin"),
+      llm: renterLlm(models, 0.2, "rent.dbadmin", undefined, agentWaits),
       price,
-      models: models(),
+      models: staticModels(env("C0MPUTE_DBADMIN_MODELS")),
       exec: runProbe,
       execPrice: { base_usd: BASE_USD, per_second_usd: PER_SECOND_USD },
       sealer: key ? { seal: (p, aad) => seal(key, p, `dbadmin:${aad}`), open: (s, aad) => unseal(key, s, `dbadmin:${aad}`) } : null,

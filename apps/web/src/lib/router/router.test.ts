@@ -271,3 +271,37 @@ describe("live capacity (2026-11-30)", () => {
     if (firstSat >= 0) expect(lastFree).toBeLessThan(firstSat);
   });
 });
+
+// Issue #719: "auto" picked nemotron-3-nano:30b (CPU nodes only) and waited
+// 60 s for a free slot while two GPU nodes served the house 9B.
+describe("auto knows which models a GPU serves", () => {
+  const live = [HOUSE_GPU_MODEL, "nemotron-3-nano:30b", "qwen3.8:27b", "qwen3:4b", "nemotron-3-nano:4b", "qwen2.5-coder:7b"];
+  const flat: PriceTable = { default_model_price: { input_per_m_usd: 0.015, output_per_m_usd: 0.06 }, models: live.map((model) => ({ model, input_per_m_usd: 0.015, output_per_m_usd: 0.06, live: true, market: { providers: 2, busy: 0 } })) };
+  const served = {
+    gpu: { [HOUSE_GPU_MODEL]: 2, "qwen2.5-coder:7b": 1 },
+    any: { [HOUSE_GPU_MODEL]: 3, "nemotron-3-nano:30b": 2, "qwen3.8:27b": 2, "qwen3:4b": 4, "nemotron-3-nano:4b": 4, "qwen2.5-coder:7b": 3 },
+  };
+  const ask = user("Explain step by step why the sky is blue, then compare Rayleigh and Mie scattering and reason about sunsets on Mars in detail.");
+  const routed = (pool: ReturnType<typeof buildProfiles>, effort: "standard" | "high" | "max") => new Router({ call: async () => ({ text: "", model: "" }) as never, models: async () => pool, store: new MemoryStore(), saveEveryMs: 1 }).route(ask, { effort, allowUncensored: true });
+
+  test("profiles carry the node counts only when the board answered", () => {
+    const withBoard = buildProfiles(live, flat, served);
+    expect(withBoard.find((m) => m.id === HOUSE_GPU_MODEL)).toMatchObject({ nodes: 3, gpuNodes: 2 });
+    expect(withBoard.find((m) => m.id === "nemotron-3-nano:30b")).toMatchObject({ nodes: 2, gpuNodes: 0 });
+    expect(buildProfiles(live, flat).find((m) => m.id === HOUSE_GPU_MODEL)!.gpuNodes).toBeUndefined();
+    expect(buildProfiles(live, flat, { gpu: {}, any: {} }).find((m) => m.id === HOUSE_GPU_MODEL)!.gpuNodes).toBeUndefined();
+  });
+
+  test("without the board a big CPU-only model can win; with it, auto goes to a model a GPU serves, at every effort", async () => {
+    const blind = await routed(buildProfiles(live, flat), "max");
+    expect(["nemotron-3-nano:30b", "qwen3.8:27b"]).toContain(blind.plan.primary);
+    for (const effort of ["standard", "high", "max"] as const) {
+      const d = await routed(buildProfiles(live, flat, served), effort);
+      expect([HOUSE_GPU_MODEL, "qwen2.5-coder:7b"]).toContain(d.plan.primary);
+      expect(d.plan.primary).not.toBe("nemotron-3-nano:30b");
+      // The first fallback is on a GPU too, when one is left.
+      const gpuLeft = [HOUSE_GPU_MODEL, "qwen2.5-coder:7b"].filter((m) => m !== d.plan.primary && m !== d.plan.escalate && !(d.plan.drafters ?? []).includes(m));
+      if (gpuLeft.length && d.plan.fallbacks.length) expect(gpuLeft).toContain(d.plan.fallbacks[0]!);
+    }
+  });
+});
