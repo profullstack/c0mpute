@@ -144,6 +144,13 @@ jobs:
       - name: Protocol docs match the implementation
         run: python3 scripts/check-protocol-docs.py
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3"
+
+      - name: c0mpute db image (pure TypeScript parts)
+        run: bun test plugins/postgres/app
+
   lint:
     name: fmt + clippy (advisory)
     runs-on: ubuntu-latest

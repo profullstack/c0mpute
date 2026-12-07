@@ -11,6 +11,10 @@
 //!   and the other stops. With no live claimant, the ready holder with the
 //!   newest snapshot is elected at `epoch + 1`; the epoch fences the old
 //!   primary should it come back.
+//! * **Streaming copies** (DIP 0047 phase 2, [`WalPos`]). When every holder
+//!   that could take over reports how much of the last primary's write-ahead
+//!   log it has replayed, the one holding the most is elected instead, so a
+//!   failover loses at most the replication lag, not a snapshot interval.
 
 use std::collections::HashMap;
 
@@ -62,6 +66,102 @@ pub struct HeldApp {
     /// The image is loaded: it could start now.
     #[serde(default)]
     pub ready: bool,
+    /// Streaming replication state (DIP 0047 phase 2): only from nodes that
+    /// stream this app's state between holders. Older nodes neither send nor
+    /// read it (serde ignores the unknown field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal: Option<WalPos>,
+}
+
+/// How far one copy of a streaming app is, in the primary's write-ahead log.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalPos {
+    /// The primary epoch this WAL belongs to: the epoch a standby last
+    /// streamed from, or the epoch the primary runs at.
+    pub epoch: u64,
+    /// The last WAL position written (primary) or replayed (standby), as the
+    /// 64-bit LSN (`0/3000060` is `0x3000060`).
+    pub lsn: u64,
+    /// A standby: receiving WAL from the primary right now.
+    #[serde(default)]
+    pub streaming: bool,
+    /// Unix seconds this standby last received WAL from the primary of
+    /// `epoch` (0 = never). A standby that stopped long before the newest
+    /// snapshot was taken is not trusted over that snapshot.
+    #[serde(default)]
+    pub streamed_at: u64,
+    /// Primary: the standbys connected to it, as Postgres sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standbys: Vec<StandbyLag>,
+    /// Primary: commits wait for a standby ("on", "strict"), or "off", or
+    /// "degraded" (sync asked for, no standby streaming, commits go async).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<String>,
+}
+
+/// One standby as the primary's Postgres reports it (`pg_stat_replication`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandbyLag {
+    /// The standby's tag ([`standby_tag`] of its peer id).
+    pub tag: String,
+    /// WAL replayed there.
+    pub lsn: u64,
+    /// Bytes of WAL the primary has written that the standby has not replayed.
+    pub lag_bytes: u64,
+    /// Postgres' replay lag (time for a commit to be replayed there), ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag_ms: Option<u64>,
+    /// `sync`, `quorum`, `potential` or `async`.
+    #[serde(default)]
+    pub sync_state: String,
+}
+
+/// The name a standby of `peer` uses toward the primary (its Postgres
+/// `application_name`, and the name in `synchronous_standby_names`): stable,
+/// short, and not the peer id itself.
+pub fn standby_tag(peer: &str) -> String {
+    let h = Hash::of(format!("c0mpute-pg-standby\n{peer}").as_bytes()).to_hex();
+    format!("c0_{}", &h[..12])
+}
+
+/// Slack for clocks between nodes when a standby's last streamed time is
+/// compared with a snapshot's time ([`WalPos::streamed_at`]).
+pub const STREAM_CLOCK_SLACK_SECS: u64 = 30;
+
+/// Among `candidates` (ready holders that could run the app), the one holding
+/// the most WAL of the last primary (epoch `last_epoch`), when that choice is
+/// safe to make: every candidate reports a [`WalPos`] (an older node does not,
+/// and it elects by snapshot, so everyone must), and the winner streamed from
+/// that primary no earlier than the newest snapshot was taken. `None` falls
+/// back to the snapshot rule.
+pub fn elect_by_wal<'a>(
+    app_id: &str,
+    candidates: &[(&'a String, &'a HeldApp)],
+    last_epoch: u64,
+    newest_snapshot_at: u64,
+) -> Option<&'a String> {
+    if candidates.is_empty() || candidates.iter().any(|(_, a)| a.wal.is_none()) {
+        return None;
+    }
+    candidates
+        .iter()
+        .filter(|(_, a)| {
+            a.wal.as_ref().is_some_and(|w| {
+                w.epoch == last_epoch
+                    && w.streamed_at > 0
+                    && w.streamed_at + STREAM_CLOCK_SLACK_SECS >= newest_snapshot_at
+            })
+        })
+        .max_by(|a, b| {
+            let wa = a.1.wal.as_ref().map(|w| w.lsn).unwrap_or(0);
+            let wb = b.1.wal.as_ref().map(|w| w.lsn).unwrap_or(0);
+            let sa = a.1.snapshot.as_ref().map(|s| s.order()).unwrap_or((0, 0));
+            let sb = b.1.snapshot.as_ref().map(|s| s.order()).unwrap_or((0, 0));
+            wa.cmp(&wb)
+                .then(sa.cmp(&sb))
+                .then(score(app_id, a.0).cmp(&score(app_id, b.0)))
+        })
+        .map(|(p, _)| *p)
 }
 
 /// One live apps node, as last heard.
@@ -192,18 +292,33 @@ pub fn primary(app_id: &str, needs_secrets: bool, nodes: &HashMap<String, NodeVi
         .map(|(_, a)| {
             a.epoch
                 .max(a.snapshot.as_ref().map(|s| s.epoch).unwrap_or(0))
+                .max(a.wal.as_ref().map(|w| w.epoch).unwrap_or(0))
         })
         .max()
         .unwrap_or(0);
-    let best = held
+    let candidates: Vec<(&String, &HeldApp)> = held
         .iter()
         .filter(|(_, a)| a.ready && (a.has_secrets || !needs_secrets))
-        .max_by(|a, b| {
-            let sa = a.1.snapshot.as_ref().map(|s| s.order()).unwrap_or((0, 0));
-            let sb = b.1.snapshot.as_ref().map(|s| s.order()).unwrap_or((0, 0));
-            sa.cmp(&sb)
-                .then(score(app_id, a.0).cmp(&score(app_id, b.0)))
-        });
+        .copied()
+        .collect();
+    let newest_snapshot_at = held
+        .iter()
+        .filter_map(|(_, a)| a.snapshot.as_ref())
+        .max_by_key(|s| s.order())
+        .map(|s| s.taken_at)
+        .unwrap_or(0);
+    if let Some(p) = elect_by_wal(app_id, &candidates, top_epoch, newest_snapshot_at) {
+        return Primary::Elect {
+            peer: p.clone(),
+            epoch: top_epoch + 1,
+        };
+    }
+    let best = candidates.iter().max_by(|a, b| {
+        let sa = a.1.snapshot.as_ref().map(|s| s.order()).unwrap_or((0, 0));
+        let sb = b.1.snapshot.as_ref().map(|s| s.order()).unwrap_or((0, 0));
+        sa.cmp(&sb)
+            .then(score(app_id, a.0).cmp(&score(app_id, b.0)))
+    });
     match best {
         Some((p, _)) => Primary::Elect {
             peer: (*p).clone(),
@@ -391,6 +506,7 @@ mod tests {
             healthy: true,
             has_secrets: true,
             ready,
+            wal: None,
         }
     }
 
@@ -579,6 +695,73 @@ mod tests {
             .has_secrets = false;
         assert_eq!(primary("a", true, &nodes), Primary::None);
         assert!(matches!(primary("a", false, &nodes), Primary::Elect { .. }));
+    }
+
+    fn streaming(epoch: u64, snap: (u64, u64), snap_at: u64, wal_epoch: u64, lsn: u64, streamed_at: u64) -> HeldApp {
+        let mut h = held("a", AppRole::Standby, epoch, Some(snap), true);
+        h.snapshot.as_mut().unwrap().taken_at = snap_at;
+        h.wal = Some(WalPos { epoch: wal_epoch, lsn, streamed_at, streaming: true, ..Default::default() });
+        h
+    }
+
+    #[test]
+    fn failover_elects_the_standby_with_the_most_wal_not_the_newest_snapshot() {
+        let mut nodes = view(3);
+        nodes.remove("peer1"); // the primary at epoch 4 is gone
+        // peer0 has the newer snapshot, peer2 replayed more of the primary's WAL.
+        nodes.get_mut("peer0").unwrap().apps.insert("a".into(), streaming(0, (4, 9), 1000, 4, 0x3000000, 1010));
+        nodes.get_mut("peer2").unwrap().apps.insert("a".into(), streaming(0, (4, 8), 990, 4, 0x3000400, 1010));
+        assert_eq!(primary("a", true, &nodes), Primary::Elect { peer: "peer2".into(), epoch: 5 });
+        // The same LSN: the newer snapshot, then rank, decide (every node the same way).
+        nodes.get_mut("peer0").unwrap().apps.get_mut("a").unwrap().wal.as_mut().unwrap().lsn = 0x3000400;
+        assert_eq!(primary("a", true, &nodes), Primary::Elect { peer: "peer0".into(), epoch: 5 });
+    }
+
+    #[test]
+    fn wal_election_falls_back_to_snapshots_with_an_older_holder_or_a_stale_standby() {
+        let mut nodes = view(3);
+        nodes.remove("peer1");
+        nodes.get_mut("peer0").unwrap().apps.insert("a".into(), held("a", AppRole::Standby, 0, Some((4, 9)), true));
+        nodes.get_mut("peer2").unwrap().apps.insert("a".into(), streaming(0, (4, 8), 990, 4, 0x9000000, 1010));
+        // peer0 is an older node (no WAL state): it elects by snapshot, so everyone must.
+        assert_eq!(primary("a", true, &nodes), Primary::Elect { peer: "peer0".into(), epoch: 5 });
+        // A candidate that is not ready does not count either way.
+        nodes.get_mut("peer0").unwrap().apps.get_mut("a").unwrap().ready = false;
+        assert_eq!(primary("a", true, &nodes), Primary::Elect { peer: "peer2".into(), epoch: 5 });
+
+        // Both stream, but peer2 stopped receiving WAL long before the newest snapshot (taken at
+        // 5000): its copy may be older than the snapshot, so the snapshot rule decides.
+        let mut nodes = view(3);
+        nodes.remove("peer1");
+        nodes.get_mut("peer0").unwrap().apps.insert("a".into(), streaming(0, (4, 9), 5000, 4, 0x100, 4990));
+        nodes.get_mut("peer2").unwrap().apps.insert("a".into(), streaming(0, (4, 8), 4000, 4, 0x9000000, 1000));
+        assert_eq!(primary("a", true, &nodes), Primary::Elect { peer: "peer0".into(), epoch: 5 }, "only the fresh standby is trusted");
+        nodes.get_mut("peer0").unwrap().apps.get_mut("a").unwrap().wal.as_mut().unwrap().streamed_at = 100;
+        assert_eq!(primary("a", true, &nodes), Primary::Elect { peer: "peer0".into(), epoch: 5 }, "neither fresh: newest snapshot");
+    }
+
+    #[test]
+    fn wal_from_an_older_primary_does_not_win_and_its_epoch_still_fences() {
+        let mut nodes = view(3);
+        nodes.remove("peer1");
+        // peer0 streamed from the primary at epoch 6 (promoted before any snapshot of its own);
+        // peer2 still holds WAL of epoch 5 with a bigger LSN: a different history.
+        nodes.get_mut("peer0").unwrap().apps.insert("a".into(), streaming(0, (5, 3), 100, 6, 0x10, 200));
+        nodes.get_mut("peer2").unwrap().apps.insert("a".into(), streaming(5, (5, 3), 100, 5, 0x99999, 200));
+        assert_eq!(
+            primary("a", true, &nodes),
+            Primary::Elect { peer: "peer0".into(), epoch: 7 },
+            "the WAL of the last primary wins, and the new epoch is above every epoch heard"
+        );
+    }
+
+    #[test]
+    fn standby_tags_are_stable_short_and_distinct() {
+        let a = standby_tag("12D3KooWA");
+        assert_eq!(a, standby_tag("12D3KooWA"));
+        assert_ne!(a, standby_tag("12D3KooWB"));
+        assert!(a.starts_with("c0_") && a.len() == 15);
+        assert!(a[3..].chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]

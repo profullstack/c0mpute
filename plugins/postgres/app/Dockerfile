@@ -18,9 +18,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       postgresql-17 postgresql-17-postgis-3 postgresql-17-postgis-3-scripts postgresql-17-pgrouting postgresql-17-h3 \
  && rm -rf /var/lib/apt/lists/*
-COPY entrypoint.sh server.ts replica.ts /app/
+COPY entrypoint.sh server.ts replica.ts stream.ts /app/
 # Explicit modes: COPY keeps the build context's (often 0600), and everything runs as postgres.
-RUN chmod 0755 /app /app/entrypoint.sh && chmod 0644 /app/server.ts /app/replica.ts
+RUN chmod 0755 /app /app/entrypoint.sh && chmod 0644 /app/server.ts /app/replica.ts /app/stream.ts
 ENV PGDATA=/data/pg \
     PORT=8080
 EXPOSE 8080
