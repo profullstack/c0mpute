@@ -1,6 +1,6 @@
 {
   "name": "@c0mpute/shared",
-  "version": "0.3.177",
+  "version": "0.3.178",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
