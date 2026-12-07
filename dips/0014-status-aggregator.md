@@ -291,3 +291,27 @@ Phase 3 — deploy (operator step):
 - Public job receipts / attestations — that's a CoinPay surface.
 - Authentication (the page is fully public).
 - Real-time websocket updates — 15-30s cache is fine.
+
+## Addendum (2026-12-07): completed jobs outlive a restart
+
+The 24h of completed jobs behind `/nodes` (`jobs_24h`) and `/jobs` were
+memory only. The aggregator re-executes on every release, so on a day with
+three releases the board's "jobs 24h" covered four hours: 2 nodes and 39
+jobs where the buyers' logs had 6 nodes and 166.
+
+A receipt is gossiped once, so that window cannot be rebuilt from the
+network. When a c0mpute database is configured the aggregator writes each
+job it files there and reads the last 24h back on start
+(`c0mpute-core/src/aggregator_store.rs`). The database is an ordinary
+`c0mpute db` (Postgres with copies on several nodes), so this adds no
+central backend: it is the network's own storage, and DIP-0011 stands.
+
+- Configure with `C0MPUTE_AGGREGATOR_DB_URL` + `C0MPUTE_AGGREGATOR_DB_TOKEN`,
+  or `<config dir>/aggregator-db.json` (`{"url": "...", "token": "..."}`).
+- Best effort both ways: a failed write is retried with the next batch, a
+  failed load is retried until it succeeds once, and with no database the
+  aggregator behaves as before. Nothing waits on the database.
+- Several aggregators may share one database: rows carry the peer id of the
+  aggregator that filed them and each reads back only its own, so a job
+  every aggregator heard is not counted once per aggregator.
+- Rows are deleted after 48h. Only what `/jobs` already publishes is stored.
