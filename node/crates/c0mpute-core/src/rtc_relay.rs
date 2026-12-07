@@ -77,7 +77,12 @@ const HEALTH_WINDOW_SECS: u64 = 180;
 /// CGNAT, loopback, link-local (169.254.169.254 cloud metadata included),
 /// IETF and documentation ranges, benchmarking, multicast and reserved, and
 /// the IPv6 equivalents (ULA covers fd00:ec2::254). The list coturn's own
-/// sample config recommends, plus `::` and `0.0.0.0/8`.
+/// sample config recommends, plus `0.0.0.0/8`.
+///
+/// Never `::` (or any range bounded by it): coturn treats an all-zero bound
+/// as "no bound", so `denied-peer-ip=::` denies every peer, IPv4 included,
+/// and every relayed packet fails with `403 Forbidden IP`. coturn already
+/// refuses the unspecified address (and loopback) as a peer on its own.
 pub const DENIED_PEER_RANGES: &[&str] = &[
     "0.0.0.0-0.255.255.255",
     "10.0.0.0-10.255.255.255",
@@ -93,7 +98,6 @@ pub const DENIED_PEER_RANGES: &[&str] = &[
     "198.51.100.0-198.51.100.255",
     "203.0.113.0-203.0.113.255",
     "224.0.0.0-255.255.255.255",
-    "::",
     "::1",
     "64:ff9b::-64:ff9b::ffff:ffff",
     "::ffff:0.0.0.0-::ffff:255.255.255.255",
@@ -517,6 +521,11 @@ pub fn turnserver_conf(
     line("no-software-attribute".into());
     line("log-file=stdout".into());
     line("simple-log".into());
+    // The meter (allocations, bandwidth, `call.relay` receipts) reads the
+    // `ALLOCATE processed`, `usage:` and `closed` lines, and coturn prints
+    // every one of them only in verbose mode. Verbose logs requests, not
+    // relayed packets: a usage line comes every 4096 packets and at close.
+    line("verbose".into());
     line(format!("pidfile={}", pidfile.display()));
     c
 }
@@ -644,9 +653,14 @@ impl Meter {
                 self.active.remove(&session);
             }
             Some(TurnEvent::Usage {
-                username, bytes, ..
+                session,
+                username,
+                bytes,
             }) => {
-                if bytes == 0 {
+                // Only sessions that allocated: coturn also prints usage for a
+                // session refused at auth (its 401 replies), under whatever
+                // username the client sent.
+                if bytes == 0 || !self.active.contains(&session) {
                     return;
                 }
                 self.epoch_total = self.epoch_total.saturating_add(bytes);
@@ -1619,6 +1633,30 @@ mod tests {
         );
     }
 
+    /// coturn's `ioa_addr_in_range` treats an all-zero bound as open: a range
+    /// whose bounds are both zero matches every address, and one starting at
+    /// `::` matches every IPv4 address too (it orders by family first). Only
+    /// an IPv4 range may start at 0.0.0.0, and only with a real upper bound.
+    #[test]
+    fn no_denied_range_is_open_ended_in_coturn() {
+        for r in DENIED_PEER_RANGES {
+            let (lo, hi) = r.split_once('-').unwrap_or((r, r));
+            let lo: IpAddr = lo.parse().unwrap_or_else(|_| panic!("{r}: bad low bound"));
+            let hi: IpAddr = hi.parse().unwrap_or_else(|_| panic!("{r}: bad high bound"));
+            assert_eq!(lo.is_ipv4(), hi.is_ipv4(), "{r}: one family");
+            assert!(
+                !hi.is_unspecified(),
+                "{r}: an all-zero high bound denies everything"
+            );
+            if lo.is_unspecified() {
+                assert!(
+                    lo.is_ipv4(),
+                    "{r}: a range from :: denies every IPv4 peer too"
+                );
+            }
+        }
+    }
+
     #[test]
     fn config_denies_private_peers_and_needs_the_secret() {
         let rc = RtcRelayConfig::default();
@@ -1634,6 +1672,10 @@ mod tests {
         assert!(has("no-loopback-peers"));
         assert!(has("no-tcp-relay"));
         assert!(has("no-cli"));
+        assert!(
+            has("verbose"),
+            "coturn prints allocation and usage lines only when verbose"
+        );
         assert!(has("listening-port=3478"));
         assert!(has("min-port=49160") && has("max-port=49359"));
         assert!(has("external-ip=198.51.100.7/10.0.0.5"));
@@ -1771,6 +1813,28 @@ mod tests {
             r.iter().all(|(t, b)| valid_tag(t) && *b <= 1000),
             "tagged and bounded"
         );
+    }
+
+    #[test]
+    fn usage_counts_only_sessions_that_allocated() {
+        let mut m = Meter::default();
+        for l in [
+            "9: : session 006000000000000002: realm <c0mpute.com> user <1800000600:someoneelse>: incoming packet message processed, error 401: Unauthorized",
+            "9: : session 006000000000000002: usage: realm=<c0mpute.com>, username=<1800000600:someoneelse>, rp=32, rb=4256, sp=32, sb=2688",
+            "9: : session 005000000000000002: usage: realm=<c0mpute.com>, username=<>, rp=1, rb=20, sp=1, sb=40",
+            "9: : session 007000000000000003: realm <c0mpute.com> user <1800000600:acct_a>: incoming packet ALLOCATE processed, success",
+            "9: : session 007000000000000003: usage: realm=<c0mpute.com>, username=<1800000600:acct_a>, rp=1049, rb=213392, sp=1006, sb=204248",
+        ] {
+            m.on_line(l);
+        }
+        let per = m.take_epoch();
+        assert_eq!(
+            per.len(),
+            1,
+            "refused and unauthenticated sessions are not metered"
+        );
+        assert_eq!(per["acct_a"], 213392 + 204248);
+        assert_eq!(m.bps(), (213392 + 204248) * 8 / 60);
     }
 
     #[test]
