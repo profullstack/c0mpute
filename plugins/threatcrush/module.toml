@@ -19,7 +19,7 @@
 [module]
 id          = "threatcrush"
 name        = "ThreatCrush — protect this node"
-version     = "0.3.178"
+version     = "0.3.179"
 kind        = "service"
 category    = "infrastructure"
 status      = "available"
