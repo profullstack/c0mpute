@@ -35,6 +35,7 @@ mod chat_plugins;
 mod chat_push;
 mod money;
 mod crack;
+mod rtc_relay_cli;
 mod crowdgpt;
 mod mcp_cli;
 mod mine;
@@ -309,6 +310,13 @@ enum Cmd {
     Crack {
         #[command(subcommand)]
         cmd: crack::CrackCmd,
+    },
+    /// TURN/STUN relay for calls (coturn, supervised by the worker; DIP 0051).
+    /// Opt-in, off by default: `c0mpute rtc-relay on|off|status|doctor|setup|credential`.
+    #[command(name = "rtc-relay", alias = "turn")]
+    RtcRelay {
+        #[command(subcommand)]
+        cmd: rtc_relay_cli::RtcRelayCmd,
     },
     /// Mine crypto on this node's idle GPU/CPU to the c0mpute house pool,
     /// settled through the earnings ledger minus the 5% house fee. Opt-in,
@@ -2525,6 +2533,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Video { cmd } => run_video(cmd).await,
         Cmd::Crowdgpt { cmd } => crowdgpt::run(cmd, &config_path).await,
         Cmd::Crack { cmd } => crack::run(cmd, &config_path).await,
+        Cmd::RtcRelay { cmd } => rtc_relay_cli::run(cmd, &config_path).await,
         Cmd::Mine { cmd } => mine::run(cmd, &config_path).await,
         Cmd::Status { json } => run_worker(WorkerCmd::Status { json }, &config_path).await,
         Cmd::Speech { cmd } => {
@@ -7160,6 +7169,7 @@ fn parse_role(s: &str) -> Option<Role> {
         "rent" | "rentals" | "rent-a-shell" | "rent-a-desktop" => Some(Role::Rent),
         "exec" => Some(Role::Exec),
         "dbml" | "schema" | "schemas" => Some(Role::Dbml),
+        "rtc-relay" | "rtc_relay" | "rtcrelay" | "turn" | "stun" => Some(Role::RtcRelay),
         other => {
             eprintln!("warning: unknown role '{other}' ignored");
             None

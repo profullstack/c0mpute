@@ -53,7 +53,7 @@ async function check(get: (k: string) => string | null) {
     return { error: back(redirect, { error: "invalid_request", error_description: "PKCE S256 required", state }) } as const;
   }
   const scope = parseScope(get("scope"));
-  if (!scope) return { error: back(redirect, { error: "invalid_scope", error_description: "scopes: mcp, storage:write, live:publish, inference, billing, db, profile", state }) } as const;
+  if (!scope) return { error: back(redirect, { error: "invalid_scope", error_description: "scopes: mcp, storage:write, live:publish, inference, billing, db, profile, call", state }) } as const;
   if (scope.split(" ").includes("billing") && !billingClientAllowed(client.client_id)) {
     return { error: back(redirect, { error: "invalid_scope", error_description: "billing is only for apps approved by c0mpute", state }) } as const;
   }
@@ -102,6 +102,9 @@ export async function GET(req: Request) {
   }
   if (scopes.includes("profile")) {
     can.push("see who you are on c0mpute (your account id, DID and name). It cannot spend, see your balance, or reach anything else on your account");
+  }
+  if (scopes.includes("call")) {
+    can.push("get short-lived credentials for c0mpute call relays (TURN), so your calls connect when a direct path fails. The relay sees only encrypted media; it cannot reach anything else on your account");
   }
   if (scopes.includes("billing")) {
     can.push(

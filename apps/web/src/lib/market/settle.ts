@@ -60,8 +60,8 @@ export const MARKET_SCHEMA = [
 
 /** Adapter jobs (LoRA training and answers from an adapter): peer to peer, billed nowhere else. */
 export const isAdapterJob = (type: string) => type.startsWith("infernet.text.");
-/** Job types this module leaves to another settlement. */
-export const settledElsewhere = (type: string) => type === "live.relay" || (type.startsWith("infernet.") && !isAdapterJob(type));
+/** Job types this module leaves to another settlement. `call.relay` (DIP 0051) is billed per account, never as a market job. */
+export const settledElsewhere = (type: string) => type === "live.relay" || type === "call.relay" || (type.startsWith("infernet.") && !isAdapterJob(type));
 
 export interface MarketUsage {
   job_id: string;

@@ -97,6 +97,9 @@ const KNOWN_WORKLOADS: &[&str] = &[
     // signed receipt per stream per minute here (`live::meter`), credited to
     // it as one job.
     crate::live::meter::WORKLOAD,
+    // DIP 0051: TURN relays for calls. Not an auction either: each relay
+    // gossips a signed receipt per account per minute (`rtc_relay`).
+    crate::rtc_relay::WORKLOAD,
 ];
 
 /// Roles we always surface (even at zero) so the "workers by role" table
@@ -289,6 +292,8 @@ struct JobState {
     /// Live streams seen (from their signed records) and relay receipts
     /// already credited.
     live: RwLock<crate::live::meter::Book>,
+    /// TURN relay receipts already credited (DIP 0051).
+    calls: RwLock<crate::rtc_relay::Book>,
     /// Where each filed job is also written, when a database is configured
     /// ([`crate::aggregator_store`]).
     store: Option<tokio::sync::mpsc::Sender<StoredJob>>,
@@ -412,6 +417,26 @@ impl JobState {
     /// checked and bounded by the live book: file it as a completed
     /// `live.relay` job credited to that relay.
     async fn on_live_credit(&self, c: crate::live::meter::Credit) {
+        self.on_relay_credit(c, crate::live::meter::WORKLOAD).await
+    }
+
+    /// A TURN relay's signed receipt for one account and one minute: file it
+    /// as a completed `call.relay` job credited to that relay (DIP 0051).
+    async fn on_call_message(&self, source: Option<String>, data: &[u8]) {
+        let Some(receipt) = crate::rtc_relay::parse_receipt(data) else {
+            return;
+        };
+        if source.is_some_and(|s| s != receipt.peer) {
+            return;
+        }
+        let credit = self.calls.write().await.on_receipt(&receipt, now_ms());
+        if let Some(c) = credit {
+            debug!(job_id = %c.job_id, bytes = c.bytes, "aggregator: call relay receipt");
+            self.on_relay_credit(c, crate::rtc_relay::WORKLOAD).await;
+        }
+    }
+
+    async fn on_relay_credit(&self, c: crate::live::meter::Credit, workload: &str) {
         let mut completed = self.completed.write().await;
         if completed.len() >= MAX_COMPLETED {
             completed.pop_front();
@@ -419,13 +444,14 @@ impl JobState {
         let seen_at_ms = completed.back().map_or(0, |c| c.seen_at_ms).max(now_ms());
         let job = Completed {
             job_id: c.job_id,
-            workload_type: crate::live::meter::WORKLOAD.to_string(),
+            workload_type: workload.to_string(),
             completed_at_ms: c.completed_at_ms.min(now_ms()),
             seen_at_ms,
             // Relaying is not time a node was busy.
             latency_s: None,
             credit: Some((c.peer, credited_price(c.paid_usd))),
-            // Live relays are settled per stream by the site (DIP-0019).
+            // Live relays are settled per stream by the site (DIP-0019);
+            // call relays per account by the site, once charged (DIP 0051).
             buyer: None,
             billed_elsewhere: false,
         };
@@ -457,6 +483,7 @@ impl JobState {
     /// Drop stale in-flight entries and completions outside the 24h window.
     async fn evict(&self, now: u64) {
         self.live.write().await.evict(now);
+        self.calls.write().await.evict(now);
         let max_age = MAX_IN_FLIGHT_AGE.as_millis() as u64;
         self.in_flight
             .write()
@@ -692,6 +719,11 @@ struct NodeRow {
     /// What the node offers as storage (`free_bytes`, `total_bytes`,
     /// `per_gib_month`), when it runs the storage role. Numbers only.
     storage: Option<serde_json::Value>,
+    /// The TURN/STUN relay the node runs (DIP 0051): its operator-published
+    /// address, ports, public key, health and capacity. Re-validated; absent
+    /// unless the relay is healthy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rtc_relay: Option<serde_json::Value>,
     /// The public origin of the node's gateway (`http://host:7777`), only
     /// when its operator announced one. Opt-in, so it does not break the rule
     /// above: the operator published this address themselves. Re-validated to
@@ -920,6 +952,41 @@ fn storage_offer(hardware: &serde_json::Value) -> Option<serde_json::Value> {
     }))
 }
 
+/// The TURN relay a node advertises (`rtc_relay`), re-validated: a public
+/// host, sane ports, a 64-hex key and plain numbers only.
+fn rtc_relay_offer(hardware: &serde_json::Value) -> Option<serde_json::Value> {
+    let r = hardware.get(crate::rtc_relay::AD_FIELD)?;
+    let host = r.get("host")?.as_str()?;
+    let host_ok = crate::gameserver::public_host(Some(host), None, None).is_some_and(|h| h == host.to_ascii_lowercase() || h == host);
+    let port = u16::try_from(r.get("port")?.as_u64()?).ok().filter(|p| *p != 0)?;
+    let key = r.get("key")?.as_str()?;
+    if !host_ok || crate::rtc_relay::parse_key_hex(key).is_none() || key.len() != 64 {
+        return None;
+    }
+    let n = |k: &str| r.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut out = serde_json::json!({
+        "host": host.to_ascii_lowercase(),
+        "port": port,
+        "key": key.to_ascii_lowercase(),
+        "gen": n("gen").min(u64::from(u32::MAX)),
+        "allocations": n("allocations"),
+        "max_allocations": n("max_allocations"),
+        "bps": n("bps"),
+        "capacity_bps": n("capacity_bps"),
+        "session_kbps": n("session_kbps"),
+    });
+    if let Some(p) = r.get("tls_port").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0) {
+        out["tls_port"] = serde_json::json!(p);
+    }
+    if let Some(realm) = r.get("realm").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && s.len() <= 253 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')) {
+        out["realm"] = serde_json::json!(realm);
+    }
+    if let Some(region) = r.get("region").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        out["region"] = serde_json::json!(region.to_ascii_lowercase());
+    }
+    Some(out)
+}
+
 fn build_nodes(ads: &[(String, c0mpute_net::topics::CapabilityAd)], now: u64) -> NodesPayload {
     let mut nodes: Vec<NodeRow> = ads
         .iter()
@@ -963,6 +1030,7 @@ fn build_nodes(ads: &[(String, c0mpute_net::topics::CapabilityAd)], now: u64) ->
                 .and_then(c0mpute_secure_chat::identity::normalize_query),
             pricing: listing(&ad.hardware),
             storage: storage_offer(&ad.hardware),
+            rtc_relay: rtc_relay_offer(&ad.hardware),
             gateway: ad
                 .hardware
                 .get("gateway")
@@ -1224,6 +1292,7 @@ async fn run_job_tracker(net: Arc<Libp2pNetwork>, jobs: Arc<JobState>) {
         warn!(err = %e, "aggregator: live topic subscribe failed");
     }
     let live_receipts = crate::live::meter::topic();
+    let call_receipts = crate::rtc_relay::topic();
 
     let mut rx = net.messages();
     loop {
@@ -1240,6 +1309,10 @@ async fn run_job_tracker(net: Arc<Libp2pNetwork>, jobs: Arc<JobState>) {
         };
         if msg.topic == crate::live::TOPIC || msg.topic == live_receipts {
             jobs.on_live_message(&msg.topic, msg.source.map(|s| s.to_base58()), &msg.data).await;
+            continue;
+        }
+        if msg.topic == call_receipts {
+            jobs.on_call_message(msg.source.map(|s| s.to_base58()), &msg.data).await;
             continue;
         }
         if !msg.topic.starts_with("c0mpute/jobs/") {
@@ -2028,6 +2101,51 @@ mod tests {
         // And it shows on the node's 24h stats under its own type.
         let stats = node_job_stats(completed.iter());
         assert!((stats[&node].by_type["live.relay"].paid_usd - 0.02).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn call_relay_receipts_become_credited_jobs_at_zero() {
+        use crate::rtc_relay::{CallRelayReceipt, epoch_of, topic};
+        use c0mpute_net::libp2p::identity::Keypair;
+        assert!(KNOWN_WORKLOADS.contains(&"call.relay"));
+        assert_eq!(topic(), "c0mpute/jobs/call.relay");
+        let jobs = JobState::default();
+        let relay = Keypair::generate_ed25519();
+        let peer = relay.public().to_peer_id().to_base58();
+        let tag = "0123456789abcdef0123456789abcdef";
+        let epoch = epoch_of(now_ms()) - 1;
+        let wire = serde_json::to_vec(&CallRelayReceipt::sign_with(&relay, tag, 3_000_000, epoch, 1).unwrap()).unwrap();
+        jobs.on_call_message(Some("12D3KooWsomeoneElse".into()), &wire).await;
+        assert!(jobs.completed.read().await.is_empty(), "relayed under another peer's name");
+        jobs.on_call_message(Some(peer.clone()), &wire).await;
+        jobs.on_call_message(Some(peer.clone()), &wire).await;
+        let completed = jobs.completed.read().await;
+        let (rows, _) = credited_jobs_since(completed.iter(), 0, 100);
+        assert_eq!(rows.len(), 1, "a replay is one job");
+        assert_eq!(rows[0].workload_type, "call.relay");
+        assert_eq!(rows[0].job_id, format!("call:{tag}:{}:{epoch}", short_id(&peer)));
+        assert_eq!(rows[0].paid_usd, 0.0, "nothing charges relay minutes yet");
+    }
+
+    #[test]
+    fn rtc_relay_offers_are_revalidated() {
+        let key = "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f";
+        let hw = serde_json::json!({"rtc_relay": {"v": 1, "host": "Turn.Example.com", "port": 3478, "key": key, "gen": 1, "realm": "c0mpute.com", "region": "EU", "allocations": 2, "max_allocations": 100, "bps": 10, "capacity_bps": 100, "session_kbps": 4000, "evil": "<script>"}});
+        let o = rtc_relay_offer(&hw).unwrap();
+        assert_eq!(o["host"], "turn.example.com");
+        assert_eq!(o["region"], "eu");
+        assert_eq!(o["key"], key);
+        assert!(o.get("evil").is_none());
+        for bad in [
+            serde_json::json!({"rtc_relay": {"host": "10.0.0.1", "port": 3478, "key": key}}),
+            serde_json::json!({"rtc_relay": {"host": "relay.local", "port": 3478, "key": key}}),
+            serde_json::json!({"rtc_relay": {"host": "turn.example.com", "port": 0, "key": key}}),
+            serde_json::json!({"rtc_relay": {"host": "turn.example.com", "port": 70000, "key": key}}),
+            serde_json::json!({"rtc_relay": {"host": "turn.example.com", "port": 3478, "key": "nothex"}}),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(rtc_relay_offer(&bad), None, "{bad}");
+        }
     }
 
     #[tokio::test]

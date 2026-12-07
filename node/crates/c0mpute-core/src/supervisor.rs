@@ -210,6 +210,12 @@ impl Supervisor {
         );
         crate::seeding_node::start(&self.config.seeding, &seeding);
 
+        // TURN/STUN relay for calls (opt-in `rtc-relay` role, DIP 0051):
+        // supervise coturn, advertise health and capacity, sign receipts.
+        if self.config.roles.contains(&c0mpute_proto::Role::RtcRelay) {
+            crate::rtc_relay::start(net.clone(), self.config.clone());
+        }
+
         // Job dispatch: subscribe to c0mpute/jobs/<workload> for each
         // workload our roles imply. Today: only ffmpeg.transcode if
         // the Transcode role is enabled.

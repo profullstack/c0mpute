@@ -100,6 +100,9 @@ pub struct Config {
     /// validate/review/convert calls c0mpute.com sells per call.
     #[serde(default)]
     pub dbml: crate::dbml::DbmlConfig,
+    /// TURN/STUN relay for calls (`rtc-relay` role, opt-in; DIP 0051).
+    #[serde(default)]
+    pub rtc_relay: crate::rtc_relay::RtcRelayConfig,
     /// Money movement (hosting settlement; ads billing later). Off unless
     /// `enabled = true` and the rail's key is in the environment.
     #[serde(default)]
@@ -1009,6 +1012,7 @@ impl Default for Config {
             rent: Default::default(),
             exec: Default::default(),
             dbml: Default::default(),
+            rtc_relay: Default::default(),
             payments: Default::default(),
             crowdgpt: Default::default(),
             mine: Default::default(),
