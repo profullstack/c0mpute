@@ -77,6 +77,10 @@ c0mpute chat login   # the same thing, kept for scripts that use it`}
 {`curl -H "authorization: Bearer $C0MPUTE_API_KEY" https://c0mpute.com/api/v1/me?nodes=1
 curl -H "authorization: Bearer $C0MPUTE_API_KEY" https://c0mpute.com/api/v1/account`}
         </Code>
+        <P>
+          Sign in with c0mpute: an app that only needs to know who signed in asks OAuth for scope <code>profile</code>. Its key reads{" "}
+          <code>GET /api/v1/me</code> (id, DID, name; <code>balance</code> is null) and nothing else: it cannot spend or reach any other route.
+        </P>
       </Section>
 
       <Section h="link-node" title="[ link your node ]">

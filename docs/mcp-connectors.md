@@ -28,6 +28,20 @@ The client then:
 The access token is an ordinary c0mpute API key labelled `<app> (OAuth)`. It
 does not expire. Revoke it with your other keys in c0mpute chat.
 
+### Scopes
+
+| Scope | What the key can do |
+|---|---|
+| `mcp` (default) | the MCP server at `/api/mcp` |
+| `profile` | `GET /api/v1/me`: who signed in (id, DID, name; `balance` is null). Nothing else, nothing that spends. Use it for "Sign in with c0mpute" |
+| `inference` | chat completions billed to the person, plus `/api/v1/me` and `/api/v1/balance` (docs/house-lane.md) |
+| `db` | the person's databases (docs/postgres.md), plus `/api/v1/me` |
+| `storage:write` | encrypted uploads into the person's private storage (docs/private-storage.md) |
+| `live:publish` | create and end live streams (docs/live.md) |
+| `billing` | `POST /api/v1/billing/charge`, only for clients in `C0MPUTE_BILLING_CLIENTS` |
+
+There is no `openid` scope: c0mpute issues no id_token. Ask for `profile` and read `/api/v1/me`.
+
 Tables: `oauth_clients`, `oauth_codes` (hashed, single use, 5 minutes), in the
 same SQLite Cloud database as `chat_tokens`. Code: `apps/web/src/lib/chat/oauth.ts`.
 

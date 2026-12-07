@@ -96,3 +96,26 @@ describe("the inference scope", () => {
     expect(m.revocation_endpoint).toBe("https://c0mpute.com/api/oauth/revoke");
   });
 });
+
+describe("the profile scope", () => {
+  test("is offered, advertised, and never shows the balance on its own", async () => {
+    const { parseScope, meShowsBalance } = await import("./oauth");
+    expect(parseScope("profile")).toBe("profile");
+    expect(parseScope("profile inference")).toBe("inference profile");
+    expect(parseScope("openid")).toBeNull();
+    expect(authServerMetadata("https://c0mpute.com").scopes_supported).toContain("profile");
+    expect(meShowsBalance({ token_kind: "oauth", token_scope: "profile" })).toBe(false);
+    expect(meShowsBalance({ token_kind: "oauth", token_scope: "profile inference" })).toBe(true);
+    expect(meShowsBalance({ token_kind: "oauth", token_scope: "db" })).toBe(true);
+    expect(meShowsBalance({ token_kind: "session", token_scope: null })).toBe(true);
+  });
+
+  test("a profile key is a user only where profile is accepted", async () => {
+    const { scopedUser } = await import("./server");
+    const key = { token_kind: "oauth", token_scope: "profile" };
+    expect(scopedUser(key, { scope: "profile" })).toBe(key);
+    expect(scopedUser(key, { scope: "inference" })).toBeNull();
+    expect(scopedUser(key, { scope: "db" })).toBeNull();
+    expect(scopedUser(key, { oauth: true })).toBeNull();
+  });
+});

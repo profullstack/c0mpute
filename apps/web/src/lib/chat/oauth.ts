@@ -32,8 +32,23 @@ export const SCOPE = "mcp";
  * it: open registration must never let a stranger's app spend a balance.
  * "db": the person's c0mpute databases (/api/v1/databases: list, create,
  * delete, read their tokens) and who they are (/api/v1/me). Nothing else.
+ * "profile": who signed in (GET /api/v1/me: id, did, name) and nothing else.
+ * It cannot spend, read the balance, or reach any other route: for an app
+ * that only needs "Sign in with c0mpute". (No "openid": c0mpute issues no
+ * id_token, so advertising it would promise OIDC we do not speak.)
  */
-export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing", "db"] as const;
+export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing", "db", "profile"] as const;
+
+/**
+ * Whether GET /api/v1/me may show this caller the balance: a session or full
+ * API key, or an OAuth key that can spend it ("inference") or already saw it
+ * ("db"). A "profile"-only key gets identity and no money.
+ */
+export function meShowsBalance(user: { token_kind: string; token_scope?: string | null }): boolean {
+  if (user.token_kind !== "oauth") return true;
+  const scopes = (user.token_scope || "mcp").split(/\s+/);
+  return scopes.includes("inference") || scopes.includes("db");
+}
 
 /**
  * What an app holding "billing" may charge for (Infernet usage-charge kinds billed to the house).
