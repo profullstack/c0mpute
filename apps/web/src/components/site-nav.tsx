@@ -197,6 +197,11 @@ export function SiteNav() {
           </Link>
         </li>
         <li>
+          <Link href="/advisor/finance" aria-current={current("/advisor/finance")} className={`${linkCls("/advisor/finance")} px-3 py-1.5 rounded inline-flex items-center`}>
+            advisor
+          </Link>
+        </li>
+        <li>
           <Link href="/store" aria-current={current("/store")} className={`${linkCls("/store")} px-3 py-1.5 rounded inline-flex items-center`}>
             store
           </Link>
