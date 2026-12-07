@@ -25,9 +25,11 @@
 //! JSON contract. The output shape matches `apps/web/src/lib/status.ts`
 //! (`StatusPayload` minus `source`, which the web layer overwrites).
 //!
-//! State is in-memory only. On restart the 24h counters reconstruct from the
-//! live network within a few minutes — acceptable for a real-time status
-//! surface (there is no database, per DIP-0011).
+//! The node list reconstructs from the live network within a few minutes of
+//! a restart. The 24h of completed jobs cannot (a receipt is gossiped once),
+//! so when a c0mpute database is configured they are also written there and
+//! read back on start: see [`crate::aggregator_store`]. Without one they are
+//! in memory only, and a restart starts the window over.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -43,6 +45,7 @@ use serde::Serialize;
 use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, info, warn};
 
+use crate::aggregator_store::{JobStore, StoredJob};
 use crate::capabilities::Registry;
 use crate::config;
 
@@ -112,6 +115,11 @@ const KNOWN_TAGS: &[&str] = &[
     "c0mpute:gpu:apple",
     "c0mpute:cpu",
 ];
+
+/// The clock the aggregator files jobs by.
+pub(crate) fn unix_ms() -> u64 {
+    now_ms()
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -228,6 +236,39 @@ struct Completed {
 const MAX_CREDITED_PRICE_USD: f64 = 1_000.0;
 
 /// An accept's price as we credit it: finite, non-negative, capped.
+impl Completed {
+    fn to_stored(&self) -> StoredJob {
+        StoredJob {
+            job_id: self.job_id.clone(),
+            seen_at_ms: self.seen_at_ms,
+            completed_at_ms: self.completed_at_ms,
+            workload_type: self.workload_type.clone(),
+            latency_s: self.latency_s,
+            worker: self.credit.as_ref().map(|(w, _)| w.clone()),
+            price_usd: self.credit.as_ref().map(|(_, p)| *p),
+            buyer: self.buyer.clone(),
+            billed_elsewhere: self.billed_elsewhere,
+        }
+    }
+
+    /// A job read back from the store. Prices pass the same cap as a fresh
+    /// accept: the database is ours, but the board never shows a fantasy.
+    fn from_stored(j: StoredJob) -> Self {
+        let credit = j.worker.map(|w| (w, credited_price(j.price_usd.unwrap_or(0.0))));
+        let credited = credit.is_some();
+        Completed {
+            job_id: j.job_id,
+            workload_type: j.workload_type,
+            completed_at_ms: j.completed_at_ms,
+            seen_at_ms: j.seen_at_ms,
+            latency_s: j.latency_s.filter(|l| l.is_finite() && *l >= 0.0),
+            credit,
+            buyer: j.buyer.filter(|_| credited),
+            billed_elsewhere: j.billed_elsewhere && credited,
+        }
+    }
+}
+
 fn credited_price(usd: f64) -> f64 {
     if usd.is_finite() && usd > 0.0 { usd.min(MAX_CREDITED_PRICE_USD) } else { 0.0 }
 }
@@ -248,9 +289,40 @@ struct JobState {
     /// Live streams seen (from their signed records) and relay receipts
     /// already credited.
     live: RwLock<crate::live::meter::Book>,
+    /// Where each filed job is also written, when a database is configured
+    /// ([`crate::aggregator_store`]).
+    store: Option<tokio::sync::mpsc::Sender<StoredJob>>,
 }
 
 impl JobState {
+    /// File a completed job on the board and hand it to the store.
+    fn file(&self, completed: &mut VecDeque<Completed>, job: Completed) {
+        if let Some(store) = &self.store {
+            // Never waits: a full queue costs the database a row, not the board.
+            let _ = store.try_send(job.to_stored());
+        }
+        completed.push_back(job);
+    }
+
+    /// Put jobs read back from the store under the ones filed since start.
+    /// Returns how many the board holds afterwards.
+    async fn restore(&self, loaded: Vec<StoredJob>, now: u64) -> usize {
+        let cutoff = now.saturating_sub(COMPLETED_WINDOW.as_millis() as u64);
+        let loaded: Vec<Completed> = loaded
+            .into_iter()
+            .filter(|j| j.completed_at_ms >= cutoff && j.completed_at_ms <= now)
+            .map(Completed::from_stored)
+            .collect();
+        let mut completed = self.completed.write().await;
+        let current: Vec<Completed> = completed.drain(..).collect();
+        let mut merged = crate::aggregator_store::merge(loaded, current, |c| (c.seen_at_ms, c.job_id.clone()));
+        if merged.len() > MAX_COMPLETED {
+            merged.drain(..merged.len() - MAX_COMPLETED);
+        }
+        *completed = merged.into();
+        completed.len()
+    }
+
     /// A buyer awarded a job — start tracking it as in-flight.
     async fn on_accept(&self, a: JobAccept) {
         self.on_accept_from(a, None).await
@@ -321,7 +393,7 @@ impl JobState {
             completed.pop_front();
         }
         let seen_at_ms = completed.back().map_or(0, |c| c.seen_at_ms).max(now_ms());
-        completed.push_back(Completed {
+        let job = Completed {
             job_id: r.job_id,
             workload_type,
             // Filed in arrival order at no later than now: a far-future time
@@ -332,7 +404,8 @@ impl JobState {
             credit,
             buyer,
             billed_elsewhere,
-        });
+        };
+        self.file(&mut completed, job);
     }
 
     /// A relay's signed receipt for one stream and one minute, already
@@ -344,7 +417,7 @@ impl JobState {
             completed.pop_front();
         }
         let seen_at_ms = completed.back().map_or(0, |c| c.seen_at_ms).max(now_ms());
-        completed.push_back(Completed {
+        let job = Completed {
             job_id: c.job_id,
             workload_type: crate::live::meter::WORKLOAD.to_string(),
             completed_at_ms: c.completed_at_ms.min(now_ms()),
@@ -355,7 +428,8 @@ impl JobState {
             // Live relays are settled per stream by the site (DIP-0019).
             buyer: None,
             billed_elsewhere: false,
-        });
+        };
+        self.file(&mut completed, job);
     }
 
     /// A message on the live record topic or the relay receipt topic.
@@ -1198,6 +1272,29 @@ async fn run_job_tracker(net: Arc<Libp2pNetwork>, jobs: Arc<JobState>) {
 /// is fire-and-forget: results land in the routing table (and, transitively,
 /// warm the gossipsub mesh), surfacing peers we'd never hear from on
 /// gossipsub alone. Bitmagnet-style.
+/// Read the last 24h of completed jobs back from the store, retrying until
+/// it answers once. Jobs filed meanwhile are kept: the two are merged.
+async fn run_restore(store: JobStore, jobs: Arc<JobState>) {
+    let mut wait = Duration::from_secs(5);
+    loop {
+        let now = now_ms();
+        let cutoff = now.saturating_sub(COMPLETED_WINDOW.as_millis() as u64);
+        match store.load_since(cutoff).await {
+            Ok(loaded) => {
+                let read = loaded.len();
+                let held = jobs.restore(loaded, now).await;
+                info!(read, held, "aggregator: completed jobs restored from the database");
+                return;
+            }
+            Err(e) => {
+                warn!(err = %e, retry_secs = wait.as_secs(), "aggregator: could not read completed jobs back; will retry");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(300));
+            }
+        }
+    }
+}
+
 async fn run_dht_crawl(net: Arc<Libp2pNetwork>) {
     let mut ticker = tokio::time::interval(DHT_CRAWL_INTERVAL);
     loop {
@@ -1218,6 +1315,7 @@ async fn run_dht_crawl(net: Arc<Libp2pNetwork>) {
 pub async fn run(bind: SocketAddr) -> Result<()> {
     // Persistent identity (stable peer-id) at ~/.config/c0mpute/identity.key.
     let identity_dir = config::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let store_dir = identity_dir.clone();
 
     // Best-effort bootstrap from c0mpute.com/bootstrap.json; mDNS covers LAN.
     let bootstrap_addrs =
@@ -1258,11 +1356,23 @@ pub async fn run(bind: SocketAddr) -> Result<()> {
     let registry = Registry::new();
     registry.run(net.clone());
 
+    // The 24h of completed jobs outlive a restart when a database is set up.
+    // Rows are kept per aggregator (by peer id): several may share a database.
+    let store = JobStore::from_env(Some(&store_dir), &net.peer_id().to_string());
+
     // Job counting + DHT crawl.
     let jobs = Arc::new(JobState {
         live: RwLock::new(crate::live::meter::Book::from_env()),
+        store: store.clone().map(JobStore::spawn_writer),
         ..Default::default()
     });
+    match store {
+        Some(store) => {
+            info!("aggregator: completed jobs are kept in a c0mpute database");
+            tokio::spawn(run_restore(store, jobs.clone()));
+        }
+        None => info!("aggregator: no database configured; completed jobs are in memory only"),
+    }
     tokio::spawn(run_job_tracker(net.clone(), jobs.clone()));
     tokio::spawn(run_dht_crawl(net.clone()));
 
@@ -1693,6 +1803,67 @@ mod tests {
         jobs.evict(now).await;
         assert_eq!(jobs.in_flight.read().await.len(), 0);
         assert_eq!(jobs.completed.read().await.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn filed_jobs_go_to_the_store_and_come_back_after_a_restart() {
+        let worker = "12D3KooWworkerAAAAAAAAAAAAAAAAworkerXYZ12345";
+        let now = now_ms();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let before = JobState { store: Some(tx), ..Default::default() };
+        let mut a = accept_for("j1", "infernet.inference");
+        a.winning_bidder_peer_id = worker.into();
+        a.agreed_price_usd = 0.004;
+        a.published_at_ms = now - 3_000;
+        before.on_accept(a).await;
+        let mut r = receipt_for("j1", now);
+        r.worker_peer_id = worker.into();
+        before.on_receipt(r).await;
+        // A receipt nobody was accepted for: counted, credited to no node.
+        before.on_receipt(receipt_for("orphan", now)).await;
+        let stored = vec![rx.try_recv().unwrap(), rx.try_recv().unwrap()];
+        assert_eq!(stored[0].job_id, "j1");
+        assert_eq!(stored[0].worker.as_deref(), Some(worker));
+        assert_eq!(stored[0].price_usd, Some(0.004));
+        assert_eq!((stored[1].worker.clone(), stored[1].price_usd), (None, None));
+
+        // The restarted aggregator has filed one new job when the load lands.
+        let after = JobState::default();
+        let mut a = accept_for("j2", "infernet.inference");
+        a.winning_bidder_peer_id = worker.into();
+        a.agreed_price_usd = 0.0;
+        after.on_accept(a).await;
+        let mut r = receipt_for("j2", now_ms());
+        r.worker_peer_id = worker.into();
+        after.on_receipt(r).await;
+        let mut loaded = stored.clone();
+        // Older than the window, and from the future: neither comes back.
+        let mut old = stored[0].clone();
+        old.job_id = "old".into();
+        old.completed_at_ms = now - COMPLETED_WINDOW.as_millis() as u64 - 60_000;
+        old.seen_at_ms = old.completed_at_ms;
+        let mut future = stored[0].clone();
+        future.job_id = "future".into();
+        future.completed_at_ms = now_ms() + 3_600_000;
+        // A forged price in the database is capped like a forged accept.
+        let mut rich = stored[0].clone();
+        rich.job_id = "rich".into();
+        rich.seen_at_ms += 1;
+        rich.price_usd = Some(f64::MAX);
+        loaded.extend([old, future, rich]);
+        assert_eq!(after.restore(loaded.clone(), now_ms()).await, 4);
+        // Loading twice (a retry) adds nothing.
+        assert_eq!(after.restore(loaded, now_ms()).await, 4);
+
+        let completed = after.completed.read().await;
+        let ids: Vec<&str> = completed.iter().map(|c| c.job_id.as_str()).collect();
+        assert!(ids.contains(&"j1") && ids.contains(&"orphan") && ids.contains(&"rich") && ids.contains(&"j2"));
+        let filed: Vec<u64> = completed.iter().map(|c| c.seen_at_ms).collect();
+        assert!(filed.windows(2).all(|w| w[0] <= w[1]));
+        let stats = node_job_stats(completed.iter());
+        let n = &stats[&short_id(worker)];
+        assert_eq!(n.jobs, 3);
+        assert!((n.paid_usd - (0.004 + MAX_CREDITED_PRICE_USD)).abs() < 1e-6);
     }
 
     #[tokio::test]
