@@ -58,7 +58,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/account", label: "account", desc: "sign-in, keys, payouts, link nodes" },
       { href: "/nodes", label: "nodes online", desc: "the live network" },
       { href: "/leaderboard", label: "leaderboard", desc: "top nodes, earners, referrers" },
-      { href: "/benchmark", label: "benchmarks", desc: "how fast nodes are" },
+      { href: "/benchmark/nodes", label: "node benchmarks", desc: "how fast nodes are" },
     ],
   },
   {
@@ -80,6 +80,7 @@ const NAV_GROUPS: NavGroup[] = [
     links: [
       { href: "/about", label: "about", desc: "why c0mpute exists" },
       { href: "/pricing", label: "pricing", desc: "fees and free tier" },
+      { href: "/benchmark", label: "storage benchmark", desc: "c0mpute vs S3, Dropbox, MEGA, iCloud" },
       { href: "/status", label: "status", desc: "network health" },
       { href: "/leaderboard", label: "leaderboard", desc: "top performers, anonymous" },
       { href: "/blog", label: "blog", desc: "news and write-ups" },
