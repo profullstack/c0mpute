@@ -119,6 +119,14 @@ pub fn free_space_at(root: &Path) -> (u64, u64) {
         .unwrap_or((u64::MAX, u64::MAX))
 }
 
+/// The free-disk floor for a disk of `total` bytes: `C0MPUTE_STORAGE_MIN_FREE_GB`
+/// when set (0: none), else [`DEFAULT_MIN_FREE_BYTES`] or a tenth of a small
+/// disk. A store refuses writes that would go under it; the hosting role also
+/// gives copies back when the disk falls under it for any other reason.
+pub fn min_free_floor(total: u64) -> u64 {
+    min_free_from_env().unwrap_or_else(|| DEFAULT_MIN_FREE_BYTES.min(total / 10))
+}
+
 fn min_free_from_env() -> Option<u64> {
     std::env::var("C0MPUTE_STORAGE_MIN_FREE_GB")
         .ok()

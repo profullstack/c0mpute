@@ -61,6 +61,7 @@ use tracing::{debug, info, warn};
 
 use crate::payments::{Micros, Payee};
 use proof::Receipt;
+pub mod pressure;
 use replicas::{Action, ReplicaMap};
 use site::{Manifest, ManifestPart, PartRef, SiteManifest, SiteRecord};
 
@@ -433,6 +434,9 @@ struct Inner {
     /// When each site ([`WHOLE`]) or group was first seen over the target,
     /// for trimming (see [`Hosting::trim_due`]).
     over_since: std::sync::Mutex<HashMap<(String, u32), Instant>>,
+    /// When this node last let copies go because the disk was under its
+    /// floor (see [`Hosting::relieve_disk_pressure`]).
+    pressure_at: std::sync::Mutex<Option<Instant>>,
     /// When this node first asked the announced holders of a site to prove
     /// their copies because it would otherwise take one itself (see
     /// [`Hosting::fill_due`]).
@@ -734,6 +738,7 @@ impl Hosting {
             announcing: tokio::sync::Mutex::new(rand::random()),
             short_since: std::sync::Mutex::new(HashMap::new()),
             over_since: std::sync::Mutex::new(HashMap::new()),
+            pressure_at: std::sync::Mutex::new(None),
             unproven_since: std::sync::Mutex::new(HashMap::new()),
             proving: std::sync::Mutex::new(HashSet::new()),
             prove_slots: Semaphore::new(PROOF_SLOTS),
@@ -1552,6 +1557,96 @@ impl Hosting {
         }
         for rec in striped {
             self.repair_striped(rec).await;
+        }
+        self.relieve_disk_pressure().await;
+    }
+
+    /// Give disk back when the machine runs short of it.
+    ///
+    /// The chunk store refuses a write that would leave less than its floor
+    /// free (20 GiB, or a tenth of a small disk), but that only stops new
+    /// copies. Once anything else on the machine fills the disk, the copies
+    /// already here stay: a 460 GB Mac sat at 11 GiB free (2026-12-06). So
+    /// when free space is under the floor this node lets copies go until it
+    /// is back above it: the ones other nodes hold too, most-held first, then
+    /// largest. It never gives up the last copy of anything; when only last
+    /// copies are left it says so and keeps them.
+    ///
+    /// A copy let go is announced first and its chunks deleted one holder TTL
+    /// later ([`Self::drop_site`]), so the next pass comes only after that:
+    /// otherwise the same shortfall would be released twice.
+    async fn relieve_disk_pressure(&self) {
+        if !self.0.hosts {
+            return;
+        }
+        let (free, total) = self.disk();
+        if free == u64::MAX || total == u64::MAX || total == 0 {
+            return;
+        }
+        let floor = c0mpute_store::min_free_floor(total);
+        if floor == 0 || free >= floor {
+            return;
+        }
+        let wait = self.0.timing.holder_ttl * 2;
+        if self.0.pressure_at.lock().expect("pressure_at").is_some_and(|t| t.elapsed() < wait) {
+            return;
+        }
+        let need = floor - free;
+        let (recs, stripes): (Vec<SiteRecord>, HashMap<String, BTreeSet<u32>>) = {
+            let cat = self.0.catalog.read().await;
+            (cat.sites.values().cloned().collect(), cat.stripes.clone())
+        };
+        let mut held: Vec<pressure::Held> = Vec::new();
+        for rec in &recs {
+            match stripes.get(&rec.site_id) {
+                None => {
+                    let others = self.0.map.read().await.distinct_holders(&rec.site_id).iter().filter(|p| **p != self.0.me).count();
+                    held.push(pressure::Held { site: rec.site_id.clone(), group: None, bytes: rec.size, others });
+                }
+                Some(mine) => {
+                    let Ok(layout) = self.layout(rec).await else { continue };
+                    let holders = self.0.map.read().await.distinct_group_holders(&rec.site_id, layout.len());
+                    for g in mine {
+                        let others = holders.get(*g as usize).map_or(0, |hs| hs.iter().filter(|p| **p != self.0.me).count());
+                        held.push(pressure::Held { site: rec.site_id.clone(), group: Some(*g), bytes: layout.bytes_of([g]), others });
+                    }
+                }
+            }
+        }
+        let picks = pressure::plan(need, &held);
+        let freed: u64 = picks.iter().map(|h| h.bytes).sum();
+        if picks.is_empty() {
+            warn!(
+                free_gib = free / GIB_BYTES,
+                floor_gib = floor / GIB_BYTES,
+                "hosting: the disk is under its free-space floor, and every copy here is the last one: keeping them (free space some other way)"
+            );
+            return;
+        }
+        *self.0.pressure_at.lock().expect("pressure_at") = Some(Instant::now());
+        warn!(
+            free_gib = free / GIB_BYTES,
+            floor_gib = floor / GIB_BYTES,
+            releasing_gib = freed / GIB_BYTES,
+            copies = picks.len(),
+            "hosting: the disk is under its free-space floor; letting go of copies other nodes also hold"
+        );
+        let mut groups: HashMap<String, Vec<u32>> = HashMap::new();
+        for h in picks {
+            match h.group {
+                Some(g) => groups.entry(h.site.clone()).or_default().push(g),
+                None => {
+                    if let Err(e) = self.drop_site(&h.site).await {
+                        warn!(site = %h.site, err = %e, "hosting: drop failed");
+                    }
+                }
+            }
+        }
+        for (site, gs) in groups {
+            self.drop_groups(&site, &gs).await;
+        }
+        if freed < need {
+            warn!(short_gib = (need - freed) / GIB_BYTES, "hosting: still under the floor after that; what is left are last copies");
         }
     }
 
