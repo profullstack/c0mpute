@@ -255,6 +255,15 @@ are also the failover targets) and keeps the read-replica surface.
    pattern 1: `archive_command` to a storage volume; `db restore --at`).
 6. **Snapshot ceiling**: the runtime caps a state tar at 1 GiB, so phase 1
    databases are small. Incremental base backups via WAL (item 2) lift it.
+7. **Multi-statement transactions over HTTP.** **Shipped 2026-12-07 (#782, `plugins/postgres/app/tx.ts`).**
+   `POST /v1/sql {statements: [...]}` runs up to 100 parameterized statements in one transaction
+   (`db.begin`), the first error rolling back all and naming the statement. `POST /v1/tx` opens a
+   transaction that spans calls: a reserved connection pinned to a random id, `BEGIN` with optional
+   isolation and read-only, `/v1/tx/<id>/sql`, `/commit`, `/rollback`; rolled back after
+   `idleTimeoutMs` idle (30 s default, 120 s max) or 5 minutes in all, at most `DB_TX_MAX` (4) open
+   so ordinary queries keep pooled connections. Transaction control inside either is refused. A
+   session lives in the primary's process, so a failover or restart rolls it back (404 after).
+   Image-only change: existing databases get it on their next redeploy.
 
 ### Phase 3: usage billing and autoscaling
 

@@ -49,6 +49,10 @@ curl ... -d '{"vector":[0.1,0.2,0.3],"k":5,"filter":{"lang":"en"}}' "$DB/v1/coll
 | `GET /v1/info` | versions, size, connections, collections |
 | `POST /v1/sql` | `{query, params?}`: any SQL, `$1..$n` params |
 | `POST /v1/sql` + `readOnly` | `{query, params?, readOnly: true, maxRows?, timeoutMs?}`: one statement as the read-only role, see below |
+| `POST /v1/sql` + `statements` | `{statements: [{query, params?}, ...], readOnly?}`: up to 100 statements in one transaction, see below |
+| `POST /v1/tx` | `{readOnly?, isolation?, idleTimeoutMs?}`: open a transaction that spans calls (owner token) |
+| `POST /v1/tx/<id>/sql` | `{query, params?}`: one statement inside it |
+| `POST /v1/tx/<id>/commit`, `/rollback` | end it |
 | `GET /v1/collections` | each collection's dim, metric and count |
 | `POST /v1/collections/<name>` | `{dim, metric}` (cosine, l2, ip) |
 | `POST /v1/collections/<name>/upsert` | `{items:[{id, vector, text?, metadata?}]}`, up to 1000 |
@@ -59,6 +63,44 @@ curl ... -d '{"vector":[0.1,0.2,0.3],"k":5,"filter":{"lang":"en"}}' "$DB/v1/coll
 Collections are ordinary tables (`vec_<name>`: `id`, `embedding vector(n)`,
 `text`, `metadata jsonb`) with an HNSW index, so plain SQL works on them too.
 Pass vectors to `/v1/sql` as text and cast: `$1::vector` with `"[0.1,0.2]"`.
+
+## Transactions
+
+A single `{query}` without params already runs as one implicit transaction
+(Postgres' simple query protocol), but its statements cannot have params and
+you cannot see the results in between. Two ways to do more:
+
+**An array of statements, one transaction.** All commit or none do; the
+first error rolls everything back and names the statement:
+
+```sh
+curl ... -d '{"statements":[
+  {"query":"INSERT INTO orders (total) VALUES ($1) RETURNING id","params":[19.99]},
+  {"query":"UPDATE stock SET n = n - 1 WHERE sku = $1","params":["abc"]}
+]}' "$DB/v1/sql"
+# {"results":[{"rows":[{"id":7}],"count":1,"command":"INSERT"},{"rows":[],"count":1,"command":"UPDATE"}],"ms":4}
+# on error: 400 {"error":"...","code":"23505","statement":1,"rolled_back":true}
+```
+
+`BEGIN`/`COMMIT`/`ROLLBACK` inside the array are refused (the array is the
+transaction). With `readOnly: true` (or the reader token) every statement
+runs read-only as the read-only role.
+
+**A transaction across calls.** For logic that reads, decides, then writes:
+
+```sh
+tx=$(curl ... -X POST "$DB/v1/tx" -d '{"isolation":"serializable"}' | jq -r .tx)
+curl ... -d '{"query":"SELECT n FROM stock WHERE sku = $1 FOR UPDATE","params":["abc"]}' "$DB/v1/tx/$tx/sql"
+curl ... -d '{"query":"UPDATE stock SET n = n - 1 WHERE sku = $1","params":["abc"]}' "$DB/v1/tx/$tx/sql"
+curl ... -X POST "$DB/v1/tx/$tx/commit"     # {"committed":true}
+```
+
+It pins one Postgres connection until it commits or rolls back. It is
+rolled back when idle for `idleTimeoutMs` (default 30 s, at most 120 s), or
+after 5 minutes in all, or when the primary restarts or fails over (then the
+id answers 404). After a failed statement only rollback works (commit
+answers 409 and rolls back). At most 4 are open at once (`DB_TX_MAX`, up to
+8), so they never take every pooled connection. Owner token only.
 
 ## Agents: read-only mode
 

@@ -38,6 +38,7 @@ const ENTRYPOINT: &str = include_str!("../../../../plugins/postgres/app/entrypoi
 const SERVER_TS: &str = include_str!("../../../../plugins/postgres/app/server.ts");
 const REPLICA_TS: &str = include_str!("../../../../plugins/postgres/app/replica.ts");
 const STREAM_TS: &str = include_str!("../../../../plugins/postgres/app/stream.ts");
+const TX_TS: &str = include_str!("../../../../plugins/postgres/app/tx.ts");
 /// Public env (in the record) a database keeps across redeploys unless told
 /// otherwise: how its copies replicate, and whether commits wait for one.
 const REPLICATION_KEY: &str = c0mpute_core::apps::record::REPLICATION_ENV;
@@ -311,6 +312,7 @@ fn write_template(dir: &Path) -> Result<()> {
     std::fs::write(dir.join("server.ts"), SERVER_TS)?;
     std::fs::write(dir.join("replica.ts"), REPLICA_TS)?;
     std::fs::write(dir.join("stream.ts"), STREAM_TS)?;
+    std::fs::write(dir.join("tx.ts"), TX_TS)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1321,7 +1323,7 @@ mod tests {
         assert!(SERVER_TS.contains("/v1/sql"));
         let dir = tempfile::tempdir().unwrap();
         write_template(dir.path()).unwrap();
-        for f in ["Dockerfile", "entrypoint.sh", "server.ts", "replica.ts", "stream.ts"] {
+        for f in ["Dockerfile", "entrypoint.sh", "server.ts", "replica.ts", "stream.ts", "tx.ts"] {
             assert!(dir.path().join(f).is_file(), "{f}");
         }
         #[cfg(unix)]
