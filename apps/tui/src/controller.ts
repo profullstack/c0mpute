@@ -11,6 +11,7 @@ import { kittyVirtualImage, type TextEditState } from "@profullstack/hqtui";
 import { Api, ApiError, errorMessage, LOGIN_HINT, type SyncConvo, type SyncSummary, type TurnStats } from "./api.ts";
 import { loadBench } from "./bench.ts";
 import { parseLine, HELP_COMMANDS, type Command } from "./commands.ts";
+import { OPERATOR_HELP, opRequest, opResultText, type OpCommand } from "./network-ops.ts";
 import { expandHome, loadCreds, paths, saveCreds, saveSettings, writeJson, type PreviewMode } from "./config.ts";
 import {
   buildRequest,
@@ -362,8 +363,13 @@ export class Controller {
 
   async run(cmd: Command, text: string): Promise<void> {
     switch (cmd.kind) {
-      case "help":
-        return this.note(HELP_COMMANDS.map(([c, d]) => `${c.padEnd(40)} ${d}`).join("\n"), text);
+      case "help": {
+        // Operator commands are listed only for network operators.
+        const rows = (await this.isOperator()) ? [...HELP_COMMANDS, ...OPERATOR_HELP] : HELP_COMMANDS;
+        return this.note(rows.map(([c, d]) => `${c.padEnd(40)} ${d}`).join("\n"), text);
+      }
+      case "op":
+        return this.operatorCommand(text, cmd.op);
       case "error":
         return this.note(cmd.message, text);
       case "new":
@@ -413,6 +419,36 @@ export class Controller {
         return this.generate(text, "album", cmd.album.prompt, startBody("album", { prompt: cmd.album.prompt }));
       case "promo":
         return this.generate(text, "promo", `${cmd.promo.style} promo for ${cmd.promo.url}`, startBody("promo", { prompt: cmd.promo.brief, ...cmd.promo }));
+    }
+  }
+
+  private operator: Promise<boolean> | null = null;
+  /** Is the signed-in account a network operator? Asked once (GET /api/v1/network/bans answers 200 only for them). */
+  private isOperator(): Promise<boolean> {
+    if (!this.deps.api.signedIn) return Promise.resolve(false);
+    return (this.operator ??= this.deps.api
+      .json("/api/v1/network/bans", { timeoutMs: 8_000 })
+      .then((r) => r.status === 200)
+      .catch(() => {
+        this.operator = null;
+        return false;
+      }));
+  }
+
+  /** /kick, /ban, /unban, /bans: network operator commands (c0mpute.com admins). */
+  private async operatorCommand(text: string, op: OpCommand): Promise<void> {
+    if (this.needSignIn(text)) return;
+    const req = opRequest(op);
+    try {
+      const r = await this.deps.api.json<Record<string, unknown>>(req.path, { method: req.method, body: req.body });
+      if (r.status === 403) return this.note("network operators only (c0mpute.com admin accounts)", text);
+      if (r.status >= 400) {
+        const e = (r.body?.error ?? {}) as { message?: string };
+        return this.note(`${op.action} failed: ${e.message ?? `HTTP ${r.status}`}`, text);
+      }
+      return this.note(opResultText(op, r.body), text);
+    } catch (e) {
+      return this.note(`${op.action} failed: ${e instanceof Error ? e.message : String(e)}`, text);
     }
   }
 

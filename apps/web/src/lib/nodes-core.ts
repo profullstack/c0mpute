@@ -57,6 +57,8 @@ export interface NodeRow {
   jobs_24h?: NodeJobs | null;
   /** The node's disk offer (OpenDisk): free and total bytes, $/GiB-month. Absent when it offers none. */
   storage?: { free_bytes: number; total_bytes: number; per_gib_month: number } | null;
+  /** A network operator banned this node (`c0mpute op ban`): every node refuses it and it wins no jobs. */
+  banned?: boolean;
 }
 
 export interface WorkloadJobs {
@@ -145,6 +147,12 @@ export interface NodesPayload {
   operators: { name: string; nodes: number }[];
   referrers: { ref: string; nodes: number }[];
   source: "aggregator" | "unavailable";
+}
+
+/** Mark the rows a network operator banned (board ids). */
+export function withBans(p: NodesPayload, banned: Set<string>): NodesPayload {
+  if (!banned.size) return p;
+  return { ...p, nodes: p.nodes.map((n) => (banned.has(n.id) ? { ...n, banned: true } : n)) };
 }
 
 /** The mission number. A goal, not a count. */

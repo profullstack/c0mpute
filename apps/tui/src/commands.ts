@@ -11,6 +11,7 @@ import { detectPromoRequest, parsePromoCommand, type PromoCommand } from "./web/
 import { parseConnectCommand, parsePushCommand, type ConnectCommand, type PushCommand } from "./web/push-shared.ts";
 import { parseVideoCommand, type VideoCommand } from "./web/videos.ts";
 import { commandRows, commandUsage, needsArgument, splitCommand } from "./web/command-registry.ts";
+import { parseOpCommand, type OpCommand } from "./network-ops.ts";
 
 // The /video grammar lives with the web chat (src/web/videos.ts) so both agree.
 export { parseVideoCommand, type VideoCommand };
@@ -32,6 +33,7 @@ export type Command =
   | { kind: "extensions"; action: "list" | "on" | "off"; slug?: string }
   | { kind: "history" }
   | { kind: "open"; target: string }
+  | { kind: "op"; op: OpCommand }
   | { kind: "error"; message: string };
 
 /**
@@ -72,6 +74,10 @@ export function parseLine(input: string): Command | null {
   if (push) return { kind: "push", push };
   const connect = parseConnectCommand(text);
   if (connect) return { kind: "connect", connect };
+  // Network operator commands (/kick, /ban, /unban, /bans).
+  const op = parseOpCommand(text);
+  if (typeof op === "string") return { kind: "error", message: op };
+  if (op) return { kind: "op", op };
   const promo = parsePromoCommand(text) ?? detectPromoRequest(text);
   if (promo) return { kind: "promo", promo };
   const album = parseAlbumCommand(text);
