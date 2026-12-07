@@ -313,6 +313,7 @@ impl GateParts {
     fn build(&self, pay_to: &str) -> Option<Gateway> {
         let sales = self.sales.clone();
         let agents = self.agents.clone();
+        let sale_agents = self.agents.clone();
         let stats = self.stats.clone();
         let report_site = self.report_site.clone();
         let opts = Options {
@@ -333,7 +334,7 @@ impl GateParts {
                 agents.read().map(|a| a.is_paid(ua)).unwrap_or(false)
             })),
             on_sale: Some(Arc::new(move |s: Sale| {
-                let token = agents
+                let token = sale_agents
                     .read()
                     .ok()
                     .and_then(|a| a.paid_token(&s.user_agent))
