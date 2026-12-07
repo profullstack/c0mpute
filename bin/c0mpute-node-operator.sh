@@ -267,7 +267,7 @@ if [ "$CONTAINERS" = 1 ]; then
     else die "install Docker first (https://docs.docker.com/engine/install/)"; fi
   fi
   sudo systemctl enable --now docker >/dev/null 2>&1 || true
-  id -nG "$ME" | tr ' ' '\n' | grep -qx docker || { sudo usermod -aG docker "$ME"; echo "added $ME to the docker group"; }
+  id -nG "$ME" | tr ' ' '\n' | grep -cx docker >/dev/null || { sudo usermod -aG docker "$ME"; echo "added $ME to the docker group"; }
 fi
 
 # ---------------------------------------------------------------- 2. c0mpute, linked
@@ -280,7 +280,7 @@ INSTALLER="$(mktemp)"; curl -fsSL "$SITE/install.sh" -o "$INSTALLER"
 sh "$INSTALLER" "${inst[@]}" </dev/null; rm -f "$INSTALLER"
 [ -x "$BIN" ] || die "c0mpute did not install to $BIN"
 "$BIN" --version | tail -1
-linked() { "$BIN" node status 2>/dev/null | grep -q '^linked to account'; }
+linked() { "$BIN" node status 2>/dev/null | grep -c '^linked to account' >/dev/null; }
 if ! linked && [ -n "$ENROLL" ]; then C0MPUTE_ENROLL="$ENROLL" "$BIN" node link ${NAME:+--label "$NAME"} 2>&1 | tail -2 || true; fi
 linked || die "this node is not linked to an account: pass --enroll <c0e_...> (c0mpute fleet token create ...)"
 PEER="$("$BIN" node status 2>/dev/null | awk '/^node /{print $2; exit}')"
@@ -498,7 +498,7 @@ else
   # A user unit keeps the groups its user manager started with, so a docker group that is
   # new in this run is not in it yet: run the worker through `sg docker` until the next login.
   if [ "$CONTAINERS" = 1 ] && ! systemctl --user show-environment >/dev/null 2>&1; then die "no user systemd session (log in once as $ME, then run this again)"; fi
-  if [ "$CONTAINERS" = 1 ] && ! id -nG | tr ' ' '\n' | grep -qx docker; then
+  if [ "$CONTAINERS" = 1 ] && ! id -nG | tr ' ' '\n' | grep -cx docker >/dev/null; then
     mkdir -p "$HOME_DIR/.config/systemd/user/c0mpute-worker.service.d"
     printf '[Service]\nExecStart=\nExecStart=/usr/bin/sg docker -c "%s worker start"\n' "$BIN" > "$HOME_DIR/.config/systemd/user/c0mpute-worker.service.d/docker-group.conf"
     systemctl --user daemon-reload
@@ -567,13 +567,13 @@ echo "node      $PEER"
 "$BIN" node status 2>/dev/null | grep '^linked to account' || { echo "NOT linked"; ok=0; }
 [ "$MAC_HOST" = 1 ] || echo "services  ${SERVICES:-none}"
 if [ "$CONTAINERS" = 1 ]; then
-  "$BIN" apps guard status 2>&1 | grep -q '^ok' && echo "guard     trusted by the worker" || { echo "guard     NOT trusted (sudo journalctl -u c0mpute-apps-guard)"; ok=0; }
+  "$BIN" apps guard status 2>&1 | grep -c '^ok' >/dev/null && echo "guard     trusted by the worker" || { echo "guard     NOT trusted (sudo journalctl -u c0mpute-apps-guard)"; ok=0; }
 fi
 if [ "$RENT" = 1 ]; then
   hosting=0
   for _ in $(seq 1 24); do
-    if logs "-3min" | grep -q "rent: hosting"; then hosting=1; break; fi
-    if logs "-3min" | grep -q "rent: not hosting yet"; then break; fi
+    if logs "-3min" | grep -c "rent: hosting" >/dev/null; then hosting=1; break; fi
+    if logs "-3min" | grep -c "rent: not hosting yet" >/dev/null; then break; fi
     sleep 5
   done
   if [ "$hosting" = 1 ]; then echo "rentals   hosting ($KINDS, up to $MAXR at once)${DESKTOPS:+; VM desktops ($DESKTOPS) are offered once their images are pulled, which can take a while}"
@@ -582,7 +582,7 @@ if [ "$RENT" = 1 ]; then
   # A refusal shows in the worker log within a poll or two; say it plainly instead of "hosting".
   # The worker polls as soon as it is up, so a few seconds is enough (C0MPUTE_OPERATOR_SETTLE overrides).
   sleep "${C0MPUTE_OPERATOR_SETTLE:-8}"
-  if [ "$OS" = Linux ] && logs "-1min" | grep -q "not a rental host"; then
+  if [ "$OS" = Linux ] && logs "-1min" | grep -c "not a rental host" >/dev/null; then
     echo "rentals   set up here, but $SITE does not take rentals from this account's nodes yet:"
     echo "          desktops are sold on the site's own machines. Storage and hosting are on and earning."
     echo "          Nothing to undo: this node starts renting by itself if the site opens it up."
@@ -591,7 +591,7 @@ fi
 if [ "$OS" = Darwin ]; then
   running=0
   for _ in $(seq 1 12); do
-    if launchctl print "gui/$(id -u)/$AGENT" 2>/dev/null | grep -q 'state = running'; then running=1; break; fi
+    if launchctl print "gui/$(id -u)/$AGENT" 2>/dev/null | grep -c 'state = running' >/dev/null; then running=1; break; fi
     sleep 5
   done
   if [ "$running" = 1 ]; then echo "worker    running under launchd"; else echo "worker    NOT running (tail -50 \"$WORKER_LOG\")"; ok=0; fi

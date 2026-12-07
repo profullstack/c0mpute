@@ -44,8 +44,13 @@ echo "systemctl $*" >> "$STUB_LOG"
 case "$*" in "cat c0mpute-worker.service"|"--user cat c0mpute-worker.service") exit 1 ;; esac
 exit 0
 `,
+  // A real journal goes on long after the line the script looks for. Under \`set -o pipefail\`,
+  // \`journalctl | grep -q\` then fails exactly when the line is there: grep leaves at the first
+  // match and journalctl dies of SIGPIPE (141). That printed "rentals NOT hosting yet" on a
+  // machine that was hosting (2026-12-07), so the stub writes a long tail after the line.
   journalctl: `#!/bin/sh
 echo "rent: hosting shells, desktops and browser sessions for c0mpute.com kinds=[Desktop]"
+yes "worker: some later line of an ordinary busy journal" | head -n 60000
 `,
   launchctl: `#!/bin/sh
 echo "launchctl $*" >> "$STUB_LOG"

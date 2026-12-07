@@ -117,6 +117,7 @@ settled, the default counts announcements for filling, as every version before d
 | Small sites other features publish (ad creatives, app images, podcast shows, git repos) | 1 GiB, built in memory |
 | Node budget | `[hosting] max_bytes`; `0` (default) = what it holds plus 50% of the free space above the free-disk floor |
 | Free-disk floor | a copy must leave max(10 GiB, 5% of the disk), capped at 50 GiB, free |
+| Giving space back | when the disk falls under the store's floor (20 GiB free, or a tenth of a small disk; `C0MPUTE_STORAGE_MIN_FREE_GB`) for any reason, the node lets go of copies other nodes also hold, most-held first and then largest, until it is back above it. It never gives up the last copy of anything |
 | Per owner, per node | none during the beta; after it, 16 GiB of free (v1) sites. Paid (v2) sites have no per-owner limit: their groups spread over every hosting node with room, and the payer pays each holder for the bytes it holds (preferred hosts their agreed share) |
 
 ```toml

@@ -40,6 +40,11 @@ The standard jobs come from the node's own default list, read from the installed
 gets every job type the release knows. (Before 2026-12-04 this script wrote `roles = ["storage", "hosting",
 "rent"]` on a machine with no roles set, which switched the standard jobs off.)
 
+**It always leaves 20 GiB of the disk free.** Storage and hosting are capped at the size above, the node
+refuses any write that would leave less than 20 GiB free (a tenth of the disk on a small one), and from node
+0.3.174 it also gives copies back when something else fills the disk: the ones other nodes hold too, never
+the last copy of anything. `C0MPUTE_STORAGE_MIN_FREE_GB` changes the number.
+
 **It also turns sleep off** (`systemctl mask sleep.target suspend.target hibernate.target
 hybrid-sleep.target`), so closing a laptop's lid or leaving it idle does not take the node offline and end
 its rentals. `--allow-sleep` leaves suspend alone; the line it prints says how to undo it.
