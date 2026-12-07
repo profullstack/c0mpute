@@ -20,6 +20,7 @@ import { FLEET_TOOL_NAMES, FLEET_TOOLS, fleetTool, type FleetMcpDeps } from "../
 import { NETWORK_TOOL_NAMES, NETWORK_TOOLS, networkTool, type NetworkMcpDeps } from "../network/mcp";
 import { WORKSPACE_TOOL_NAMES, WORKSPACE_TOOLS, workspaceTool, type WorkspaceMcpDeps } from "../workspace/mcp";
 import { SANDBOX_TOOL_NAMES, SANDBOX_TOOLS, sandboxTool } from "../sandbox/mcp";
+import type { SandboxExtras } from "../sandbox/mcp";
 import { GRID_TOOL_NAMES, GRID_TOOLS, gridTool } from "../grid/mcp";
 import type { GridService } from "../grid/service";
 import type { SandboxService } from "../sandbox/service";
@@ -154,6 +155,8 @@ export type McpCtx = {
   workspace?: WorkspaceMcpDeps;
   /** Agent sandboxes (sandbox_create, sandbox_exec, sandbox_files, ...), when wired. */
   sandboxes?: SandboxService;
+  /** Sandbox processes and tokens (sandbox_process_*, sandbox_token_create, DIP 0055), when wired. */
+  sandboxExtras?: SandboxExtras;
   /** Grid gateway: capped API keys, teams, usage (grid_*), when wired. */
   grid?: GridService;
   /** The Experts store (list_experts, ask_expert, experts_status), when wired. */
@@ -348,7 +351,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         }
         if (SANDBOX_TOOL_NAMES.has(name)) {
           if (!ctx.sandboxes) return fail(id, -32602, `unknown tool: ${name}`);
-          const r = await sandboxTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.sandboxes);
+          const r = await sandboxTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.sandboxes, ctx.sandboxExtras);
           return ok(id, text(r.text, r.isError));
         }
         if (WORKSPACE_TOOL_NAMES.has(name)) {

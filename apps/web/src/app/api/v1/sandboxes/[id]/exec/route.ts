@@ -18,13 +18,14 @@ type Ctx = { params: Promise<{ id: string }> };
  * leaves in /work is kept for the next one.
  */
 export async function POST(req: Request, { params }: Ctx) {
-  const who = await sandboxCaller(req, { write: true });
+  const { id } = await params;
+  const who = await sandboxCaller(req, { write: true, sandbox: id, scope: "exec" });
   if (who instanceof Response) return who;
   if (!rateLimit(`sandbox:${who.id}`, 1200).ok) return json({ error: { message: "too many commands this hour", code: "slow_down" } }, 429);
   try {
     const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
     const wait = !(body && body.wait === false);
-    const v = await sandboxService().exec(who, (await params).id, body, wait ? WAIT_MS : 0);
+    const v = await sandboxService().exec(who, id, body, wait ? WAIT_MS : 0);
     return json(v, v.status === "running" ? 202 : 200, { "cache-control": "no-store" });
   } catch (e) {
     return sandboxErrorResponse(e);

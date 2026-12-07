@@ -143,3 +143,4 @@ superseded-by: <DIP-NNNN if this gets replaced>
 | 0036 | OpenModel v1: training records and reproducible `c0mpute train` runs | Accepted |
 | 0037 | Signed app manifests (`c0mpute.manifest/v1`), Experts first      | Accepted   |
 | 0056 | Managed fine-tuning: a dataset in, a LoRA adapter trained on a rented GPU | Review |
+| 0055 | Sandboxes v2: encrypted snapshots off the row, bigger /work, scoped tokens, processes | Review |

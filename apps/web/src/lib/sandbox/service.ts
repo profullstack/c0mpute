@@ -6,16 +6,39 @@
 // snapshot. Files are read, listed and written here from the snapshot, without
 // running anything. Price: each command is an exec job at the exec price;
 // files and storage cost nothing.
+//
+// Sandboxes v2 (DIP 0055): snapshots are stored encrypted off the row (see
+// blobs.ts; the row keeps a reference and a sealed key), and a snapshot too
+// big for the 1 MiB stdin/stdout reaches a network sandbox's container by a
+// short-lived signed URL and comes back by signed uploads in 4 MiB parts.
+// Rows from before v2 keep their inline snapshot until their next save.
 
 import { randomBytes } from "node:crypto";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { Row, Sql } from "../chat/store";
 import { DEFAULT_IMAGE, DEFAULT_MAX_USD, DEFAULT_TIMEOUT_SECS, ExecError, IMAGES, MAX_ENV, MAX_ENV_VALUE, MAX_MAX_USD, MAX_TIMEOUT_SECS, timeoutFor, type Buyer } from "../exec/service";
-import { cleanPath, putFiles, readSnapshot, removePath, writeSnapshot, type TarEntry } from "./tar";
+import type { SnapshotStore } from "./blobs";
+import { signUrl, verifyUrl } from "./crypto";
+import { cleanPath, parseTar, putFiles, readSnapshot, removePath, writeTar, type TarEntry } from "./tar";
 
 export const SANDBOX_ID = /^sbx_[A-Za-z0-9_-]{6,40}$/;
 export const MAX_SANDBOXES_PER_USER = 20;
-/** Gzipped snapshot ceiling: it travels as base64 in a 1 MiB stdin and back in a 1 MiB stdout. */
+/** Gzipped snapshot ceiling for the inline path: it travels as base64 in a 1 MiB stdin and back in a 1 MiB stdout. */
 export const MAX_SNAPSHOT_BYTES = 560_000;
+export const INLINE_SNAPSHOT_BYTES = MAX_SNAPSHOT_BYTES;
+/**
+ * Default ceiling for a stored snapshot (C0MPUTE_SANDBOX_MAX_BYTES). The exec
+ * container's /work is a 256 MiB tmpfs, so no /work can be bigger than this.
+ */
+export const DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
+/** Largest snapshot the files API opens on the server (C0MPUTE_SANDBOX_FILES_MAX_BYTES); bigger ones are read with exec. */
+export const DEFAULT_FILES_MAX_BYTES = 64 * 1024 * 1024;
+/** One upload part from the container (dd reads 4 MiB; a little slack). */
+export const PART_BYTES = 4 * 1024 * 1024;
+export const MAX_PART_BYTES = PART_BYTES + 64 * 1024;
+/** A part's request body: base64 of a part, plus slack. */
+export const MAX_PART_BODY = Math.ceil((MAX_PART_BYTES * 4) / 3) + 1024;
+export const MAX_PARTS = 8192;
 /** Command output kept per run (the rest is cut and flagged). */
 export const MAX_RUN_STDOUT = 128 * 1024;
 export const MAX_RUN_STDERR = 32 * 1024;
@@ -66,6 +89,25 @@ export const SANDBOX_SCHEMA = [
      finished_at    TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS idx_sandbox_runs_sbx ON sandbox_runs(sandbox_id, created_at)`,
+  // Snapshot parts a container uploaded during a run, folded in when the run finishes.
+  `CREATE TABLE IF NOT EXISTS sandbox_parts (
+     xfer        TEXT NOT NULL,
+     idx         INTEGER NOT NULL,
+     bytes       INTEGER NOT NULL,
+     data        TEXT NOT NULL,
+     created_at  TEXT NOT NULL,
+     PRIMARY KEY (xfer, idx)
+   )`,
+];
+
+/** Columns added by v2 (DIP 0055); "duplicate column" means it ran before. */
+export const SANDBOX_MIGRATIONS = [
+  `ALTER TABLE sandboxes ADD COLUMN snapshot_ref TEXT`,
+  `ALTER TABLE sandboxes ADD COLUMN snapshot_key TEXT`,
+  `ALTER TABLE sandboxes ADD COLUMN snapshot_bytes INTEGER`,
+  `ALTER TABLE sandboxes ADD COLUMN file_count INTEGER`,
+  `ALTER TABLE sandboxes ADD COLUMN file_bytes INTEGER`,
+  `ALTER TABLE sandboxes ADD COLUMN pending_xfer TEXT`,
 ];
 
 export type Sandbox = {
@@ -75,10 +117,18 @@ export type Sandbox = {
   image: string;
   env: Record<string, string>;
   network: boolean;
+  /** Legacy inline snapshot (base64 tar.gz); "" once the snapshot is stored off the row. */
   snapshot: string;
+  snapshot_ref: string | null;
+  snapshot_key: string | null;
+  /** Gzipped size of the current snapshot, whichever way it is kept. */
+  snapshot_bytes: number;
+  file_count: number | null;
+  file_bytes: number | null;
   runs: number;
   cost_usd: number;
   pending_exec: string | null;
+  pending_xfer: string | null;
   busy_until: string | null;
   created_at: string;
   updated_at: string;
@@ -141,9 +191,15 @@ const toSandbox = (r: Row): Sandbox => ({
   env: parseJson(r.env),
   network: bool(r.network),
   snapshot: String(r.snapshot ?? ""),
+  snapshot_ref: r.snapshot_ref == null || r.snapshot_ref === "" ? null : String(r.snapshot_ref),
+  snapshot_key: r.snapshot_key == null ? null : String(r.snapshot_key),
+  snapshot_bytes: r.snapshot_ref ? Number(r.snapshot_bytes ?? 0) : Math.floor((String(r.snapshot ?? "").length * 3) / 4),
+  file_count: r.file_count == null ? null : Number(r.file_count),
+  file_bytes: r.file_bytes == null ? null : Number(r.file_bytes),
   runs: Number(r.runs ?? 0),
   cost_usd: Number(r.cost_usd ?? 0),
   pending_exec: r.pending_exec == null ? null : String(r.pending_exec),
+  pending_xfer: r.pending_xfer == null ? null : String(r.pending_xfer),
   busy_until: r.busy_until == null ? null : String(r.busy_until),
   created_at: String(r.created_at),
   updated_at: String(r.updated_at),
@@ -167,44 +223,127 @@ const toRun = (r: Row): SandboxRun => ({
   finished_at: r.finished_at == null ? null : String(r.finished_at),
 });
 
+/** How the script gets /work in: nothing, the snapshot on stdin, or a signed URL. */
+export type Restore = "none" | "inline" | "remote";
+
+/** A shell function that fetches a URL to stdout with whatever the image has (busybox wget on the alpine images). */
+const GET_FN = [
+  "sbx_get() {",
+  "  if command -v wget >/dev/null 2>&1; then wget -q -O- \"$1\"",
+  "  elif command -v curl >/dev/null 2>&1; then curl -fsS \"$1\"",
+  "  elif command -v python3 >/dev/null 2>&1; then python3 -c 'import sys,shutil,urllib.request as u; shutil.copyfileobj(u.urlopen(sys.argv[1]), sys.stdout.buffer)' \"$1\"",
+  "  elif command -v node >/dev/null 2>&1; then node -e 'fetch(process.argv[1]).then(async r=>{if(!r.ok)process.exit(1);for await(const c of r.body)process.stdout.write(c)}).catch(()=>process.exit(1))' \"$1\"",
+  "  else return 127; fi",
+  "}",
+].join("\n");
+
+/**
+ * Upload a file ($1) to a URL ($2), base64 (`&enc=b64`): busybox wget sends
+ * --post-file as a C string, so a NUL byte would cut a binary part short.
+ * PUT where the client can, POST with wget (the server takes both).
+ */
+const PUT_FN = [
+  "sbx_put() {",
+  "  base64 \"$1\" | tr -d '\\n' >/tmp/.b || return 1",
+  "  set -- /tmp/.b \"$2&enc=b64\"",
+  "  if command -v wget >/dev/null 2>&1; then wget -q -O /dev/null --header 'content-type: text/plain' --post-file=\"$1\" \"$2\"",
+  "  elif command -v curl >/dev/null 2>&1; then curl -fsS -o /dev/null -X PUT --data-binary @\"$1\" \"$2\"",
+  "  elif command -v python3 >/dev/null 2>&1; then python3 -c 'import sys,urllib.request as u; u.urlopen(u.Request(sys.argv[2], data=open(sys.argv[1],\"rb\").read(), method=\"PUT\", headers={\"content-type\":\"text/plain\"}))' \"$1\" \"$2\"",
+  "  elif command -v node >/dev/null 2>&1; then node -e 'fetch(process.argv[2],{method:\"PUT\",body:require(\"fs\").readFileSync(process.argv[1]),headers:{\"content-type\":\"text/plain\"}}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))' \"$1\" \"$2\"",
+  "  else return 127; fi",
+  "}",
+].join("\n");
+
 /**
  * The shell script one sandbox command runs as (the exec job's `cmd`). The
- * snapshot arrives on stdin; the command and its stdin travel base64 inside
- * the script, so no quoting of the caller's text is ever needed. The command
- * runs under `timeout` a few seconds short of the job's own limit so the new
- * snapshot is still written when it runs long.
+ * command and its stdin travel base64 inside the script, so no quoting of the
+ * caller's text is ever needed. The command runs under `timeout` a few
+ * seconds short of the job's own limit so the new snapshot is still written
+ * when it runs long.
+ *
+ * /work comes in on stdin (`inline`, the snapshot is at most 560,000 bytes
+ * gzipped) or from `getUrl` (`remote`). It goes back inline when it fits,
+ * else, with `putUrl`, as uploads of 4 MiB parts (`&part=N`) streamed from
+ * tar through a fifo (the container's /tmp is only 64 MiB). The report line
+ * says which: `@@C0SBX1 rc out err bytes inline|upload|none|fail parts`.
  */
-export function buildScript(o: { cmd: string; stdin: string; hasSnapshot: boolean; innerTimeout: number }): string {
-  return [
-    "cd /work || exit 97",
-    o.hasSnapshot ? `base64 -d | tar xzof - 2>/tmp/.x || { echo "${FRAME} restore_failed"; head -c 2000 /tmp/.x; exit 98; }` : "cat >/dev/null",
+export function buildScript(o: { cmd: string; stdin: string; hasSnapshot: boolean; innerTimeout: number; restore?: Restore; getUrl?: string | null; putUrl?: string | null; inlineMax?: number; maxBytes?: number }): string {
+  const restore: Restore = o.restore ?? (o.hasSnapshot ? "inline" : "none");
+  const inlineMax = o.inlineMax ?? INLINE_SNAPSHOT_BYTES;
+  const maxBytes = o.maxBytes ?? DEFAULT_MAX_BYTES;
+  const q = (u: string) => `'${u.replace(/'/g, "")}'`;
+  const lines = ["cd /work || exit 97"];
+  if (restore === "remote" || o.putUrl) lines.push(GET_FN, PUT_FN);
+  if (restore === "inline") lines.push(`base64 -d | tar xzof - 2>/tmp/.x || { echo "${FRAME} restore_failed"; head -c 2000 /tmp/.x; exit 98; }`);
+  else if (restore === "remote" && o.getUrl) {
+    lines.push(
+      "cat >/dev/null",
+      `{ sbx_get ${q(o.getUrl)} || echo x >/tmp/.gf; } | tar xzof - 2>/tmp/.x`,
+      `if [ $? -ne 0 ] || [ -e /tmp/.gf ]; then echo "${FRAME} restore_failed"; echo "could not download or unpack the snapshot (does the image have wget, curl, python3 or node?)"; head -c 2000 /tmp/.x; exit 98; fi`,
+    );
+  } else lines.push("cat >/dev/null");
+  lines.push(
     `printf %s '${b64(o.cmd)}' | base64 -d >/tmp/.c`,
     `printf %s '${b64(o.stdin)}' | base64 -d >/tmp/.i`,
     `timeout ${o.innerTimeout} sh /tmp/.c </tmp/.i >/tmp/.o 2>/tmp/.e`,
     "rc=$?",
     "cd /work",
-    `tar czf /tmp/.t . 2>/tmp/.x; ts=$(wc -c </tmp/.t)`,
-    `echo "${FRAME} $rc $(wc -c </tmp/.o) $(wc -c </tmp/.e) $ts"`,
+    "np=0",
+  );
+  if (!o.putUrl) {
+    lines.push(`tar czf /tmp/.t . 2>/tmp/.x; ts=$(wc -c </tmp/.t)`, `if [ "$ts" -le ${inlineMax} ]; then mode=inline; else mode=none; fi`);
+  } else {
+    const put = q(o.putUrl);
+    lines.push(
+      // GNU and newer busybox dd fill whole blocks from a pipe; without it the
+      // parts are just smaller (the loop runs until a read comes back empty).
+      "if dd if=/dev/null of=/dev/null iflag=fullblock 2>/dev/null; then fb=iflag=fullblock; else fb=; fi",
+      `rd() { dd bs=${PART_BYTES} count=1 $fb of="$1" <&3 2>/dev/null; }`,
+      "rm -f /tmp/.f /tmp/.t /tmp/.n; mkfifo /tmp/.f || exit 96",
+      "tar czf - . 2>/tmp/.x >/tmp/.f &",
+      "exec 3</tmp/.f",
+      "rd /tmp/.t; ts=$(wc -c </tmp/.t); rd /tmp/.n",
+      `if [ ! -s /tmp/.n ] && [ "$ts" -le ${inlineMax} ]; then mode=inline`,
+      "else",
+      `  mode=upload; sbx_put /tmp/.t ${put}"&part=0" || mode=fail; np=1`,
+      "  while [ \"$mode\" = upload ] && [ -s /tmp/.n ]; do",
+      "    mv /tmp/.n /tmp/.t; ts=$((ts + $(wc -c </tmp/.t)))",
+      `    if [ "$ts" -gt ${maxBytes} ]; then mode=none; break; fi`,
+      `    sbx_put /tmp/.t ${put}"&part=$np" || mode=fail; np=$((np + 1))`,
+      "    rd /tmp/.n",
+      "  done",
+      "fi",
+      // Drain what is left (a failed or too-big upload) so tar can exit.
+      "cat <&3 >/dev/null; exec 3<&-; wait",
+    );
+  }
+  lines.push(
+    `echo "${FRAME} $rc $(wc -c </tmp/.o) $(wc -c </tmp/.e) $ts $mode $np"`,
     `head -c ${MAX_RUN_STDOUT} /tmp/.o | base64 | tr -d '\\n'; echo`,
     `head -c ${MAX_RUN_STDERR} /tmp/.e | base64 | tr -d '\\n'; echo`,
-    `if [ "$ts" -le ${MAX_SNAPSHOT_BYTES} ]; then base64 </tmp/.t | tr -d '\\n'; fi; echo`,
+    `if [ "$mode" = inline ]; then base64 </tmp/.t | tr -d '\\n'; fi; echo`,
     `echo "${FRAME} end"`,
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 export type ParsedRun =
-  | { ok: true; exit_code: number; stdout: string; stderr: string; stdout_truncated: boolean; stderr_truncated: boolean; snapshot: string | null; snapshot_bytes: number }
+  | { ok: true; exit_code: number; stdout: string; stderr: string; stdout_truncated: boolean; stderr_truncated: boolean; snapshot: string | null; snapshot_bytes: number; mode: "inline" | "upload" | "none" | "fail"; parts: number; complete: boolean }
   | { ok: false; error: string };
 
 /** Read a finished job's stdout back into the command's output and the new snapshot. */
-export function parseRunOutput(stdout: string): ParsedRun {
+export function parseRunOutput(stdout: string, inlineMax = INLINE_SNAPSHOT_BYTES): ParsedRun {
   const lines = stdout.split("\n");
   const at = lines.findIndex((l) => l.startsWith(`${FRAME} `));
   if (at === -1) return { ok: false, error: "the sandbox did not report back (killed before it finished?)" };
   const head = lines[at]!.slice(FRAME.length + 1).split(" ");
   if (head[0] === "restore_failed") return { ok: false, error: `the snapshot did not unpack: ${lines.slice(at + 1).join("\n").slice(0, 500)}` };
-  const [rc, outN, errN, snapN] = head.map((x) => Number(x));
+  const [rc, outN, errN, snapN] = head.slice(0, 4).map((x) => Number(x));
   if (![rc, outN, errN, snapN].every(Number.isFinite)) return { ok: false, error: "the sandbox's report is unreadable" };
+  // Reports from before v2 have no mode: they are inline (or too big).
+  const rawMode = head[4] ?? (snapN! <= inlineMax ? "inline" : "none");
+  const mode = (["inline", "upload", "none", "fail"].includes(rawMode) ? rawMode : "none") as "inline" | "upload" | "none" | "fail";
+  const parts = Number(head[5] ?? 0) || 0;
   const done = lines[at + 4] === `${FRAME} end`;
   const dec = (s: string | undefined) => Buffer.from(s ?? "", "base64").toString("utf8");
   const snapLine = lines[at + 3] ?? "";
@@ -216,8 +355,11 @@ export function parseRunOutput(stdout: string): ParsedRun {
     stdout_truncated: outN! > MAX_RUN_STDOUT,
     stderr_truncated: errN! > MAX_RUN_STDERR,
     // Only a complete report carries a snapshot we trust; a too-big one is not sent.
-    snapshot: done && snapN! <= MAX_SNAPSHOT_BYTES ? snapLine : null,
+    snapshot: done && mode === "inline" && snapN! <= inlineMax ? snapLine : null,
     snapshot_bytes: snapN!,
+    mode,
+    parts,
+    complete: done,
   };
 }
 
@@ -227,6 +369,18 @@ export type SandboxDeps = {
   sql: Sql;
   exec: ExecLike;
   now?: () => number;
+  /** Encrypted snapshot storage (blobs.ts). Absent: snapshots stay inline on the row under the 560,000-byte cap (v1). */
+  store?: SnapshotStore | null;
+  /** The server's master key: signs the snapshot URLs. Needed with `store`. */
+  master?: Buffer | null;
+  /** This site's public origin, for the URLs a container fetches and uploads through. */
+  siteUrl?: string;
+  /** Largest stored snapshot, gzipped (C0MPUTE_SANDBOX_MAX_BYTES). */
+  maxBytes?: number;
+  /** Largest snapshot the files API opens here (C0MPUTE_SANDBOX_FILES_MAX_BYTES). */
+  filesMaxBytes?: number;
+  /** Called when a sandbox is deleted or pruned (stop its processes, revoke its tokens). */
+  onRemove?: (sandboxId: string) => Promise<void>;
 };
 
 function parseEnv(v: unknown): Record<string, string> {
@@ -242,17 +396,57 @@ function parseEnv(v: unknown): Record<string, string> {
   return out;
 }
 
+/** A transfer id a read-only URL carries (for a process host fetching /work); exec transfers are bound to the run's lock. */
+const RO_PREFIX = "ro_";
+
+function countFiles(entries: TarEntry[]) {
+  let files = 0;
+  let bytes = 0;
+  for (const e of entries) {
+    if (e.kind === "file") {
+      files++;
+      bytes += e.size;
+    }
+  }
+  return { files, bytes };
+}
+
 export function createSandboxService(d: SandboxDeps) {
   const now = d.now ?? Date.now;
   const iso = (t = now()) => new Date(t).toISOString();
+  const store = d.store && d.master ? d.store : null;
+  const maxBytes = d.maxBytes && d.maxBytes > 0 ? d.maxBytes : DEFAULT_MAX_BYTES;
+  const filesMax = d.filesMaxBytes && d.filesMaxBytes > 0 ? d.filesMaxBytes : DEFAULT_FILES_MAX_BYTES;
+  const site = (d.siteUrl ?? "https://c0mpute.com").replace(/\/$/, "");
   let ready: Promise<void> | null = null;
   const ensure = () =>
     (ready ??= (async () => {
       for (const q of SANDBOX_SCHEMA) await d.sql.run(q);
+      for (const q of SANDBOX_MIGRATIONS) {
+        try {
+          await d.sql.run(q);
+        } catch (e) {
+          if (!/duplicate column/i.test(String((e as Error).message))) throw e;
+        }
+      }
     })().catch((e) => {
       ready = null;
       throw e;
     }));
+
+  /**
+   * The most /work may hold for this sandbox, gzipped. Without stored
+   * snapshots, and for sandboxes with no network (their container cannot
+   * fetch a URL), the snapshot has to ride stdin: the inline cap.
+   */
+  const capFor = (s: Pick<Sandbox, "network">) => (store && s.network ? maxBytes : INLINE_SNAPSHOT_BYTES);
+  const capHint = (s: Pick<Sandbox, "network">) =>
+    store && s.network ? "" : store ? " (bigger snapshots need a sandbox created with network: true, so its container can fetch them)" : " (bigger snapshots need encrypted snapshot storage, which this server has not configured)";
+
+  async function row(id: string): Promise<Sandbox | null> {
+    const r = await d.sql.all(`SELECT * FROM sandboxes WHERE id = ?`, [id]);
+    return r[0] ? toSandbox(r[0]) : null;
+  }
 
   async function load(user: Buyer, id: string): Promise<Sandbox> {
     await ensure();
@@ -267,42 +461,108 @@ export function createSandboxService(d: SandboxDeps) {
     return r[0] ? toRun(r[0]) : null;
   }
 
+  /** The current snapshot's gzipped bytes (empty when /work is empty). */
+  async function snapshotGz(s: Sandbox): Promise<Buffer> {
+    if (s.snapshot_ref) {
+      if (!store || !s.snapshot_key) throw new SandboxError(503, "storage_unavailable", "this sandbox's files are in encrypted storage, which is not configured on this server right now");
+      try {
+        return await store.get(s.id, s.snapshot_ref, s.snapshot_key);
+      } catch (e) {
+        throw new SandboxError(503, "storage_unavailable", `could not read this sandbox's files from storage: ${(e as Error).message}`);
+      }
+    }
+    return s.snapshot ? Buffer.from(s.snapshot, "base64") : Buffer.alloc(0);
+  }
+
+  /**
+   * The row patch for a new snapshot: stored encrypted off the row when a
+   * store is configured (a legacy inline snapshot moves off the row here),
+   * else inline. `stored` is the new blob, to drop again if the write loses.
+   */
+  async function prepare(s: Sandbox, gz: Buffer, counts: { files: number; bytes: number } | null): Promise<{ sets: string; params: unknown[]; stored: { ref: string; key: string } | null }> {
+    const fc = counts ? counts.files : null;
+    const fb = counts ? counts.bytes : null;
+    if (!gz.length) return { sets: `snapshot = '', snapshot_ref = NULL, snapshot_key = NULL, snapshot_bytes = 0, file_count = 0, file_bytes = 0`, params: [], stored: null };
+    if (store) {
+      const put = await store.put(s.id, gz);
+      return { sets: `snapshot = '', snapshot_ref = ?, snapshot_key = ?, snapshot_bytes = ?, file_count = ?, file_bytes = ?`, params: [put.ref, put.key, put.bytes, fc, fb], stored: put };
+    }
+    return { sets: `snapshot = ?, snapshot_ref = NULL, snapshot_key = NULL, snapshot_bytes = ?, file_count = ?, file_bytes = ?`, params: [gz.toString("base64"), gz.length, fc, fb], stored: null };
+  }
+
+  /** After a row update: drop the blob that lost, or the one the winner replaced. */
+  async function settleBlobs(before: Sandbox, after: Sandbox, stored: { ref: string; key: string } | null) {
+    if (!store) return;
+    const won = stored ? after.snapshot_ref === stored.ref : after.snapshot_ref !== before.snapshot_ref || after.snapshot !== before.snapshot;
+    if (stored && !won) await store.remove(before.id, stored.ref, stored.key);
+    if (won && before.snapshot_ref && before.snapshot_key && before.snapshot_ref !== after.snapshot_ref) await store.remove(before.id, before.snapshot_ref, before.snapshot_key);
+  }
+
+  /** File counts for a snapshot small enough to open here (null when it is not). */
+  function countsOf(gz: Buffer) {
+    if (!gz.length) return { files: 0, bytes: 0 };
+    if (gz.length > filesMax) return null;
+    try {
+      return countFiles(parseTar(gunzipSync(gz)));
+    } catch {
+      return null;
+    }
+  }
+
+  async function takeParts(xfer: string): Promise<Buffer[]> {
+    const rows = await d.sql.all(`SELECT idx, data FROM sandbox_parts WHERE xfer = ? ORDER BY idx`, [xfer]);
+    return rows.map((r) => Buffer.from(String(r.data), "base64"));
+  }
+
   /** Apply a finished pending command to the sandbox (idempotent). */
   async function finish(user: Buyer, sbx: Sandbox, v: ExecViewLike): Promise<Sandbox> {
     const runId = sbx.pending_exec!;
+    const xfer = sbx.pending_xfer;
     const ts = iso();
+    const cap = capFor(sbx);
     let patch: Partial<SandboxRun>;
-    let snapshot: string | null = null;
+    let gz: Buffer | null = null;
     if (v.status === "done") {
       const p = parseRunOutput(v.stdout ?? "");
       if (p.ok) {
-        snapshot = p.snapshot;
-        patch = {
-          status: "done",
-          exit_code: p.exit_code,
-          stdout: p.stdout,
-          stderr: p.stderr,
-          stdout_truncated: p.stdout_truncated,
-          stderr_truncated: p.stderr_truncated,
-          state_saved: snapshot !== null,
-          error: snapshot === null ? (p.snapshot_bytes > MAX_SNAPSHOT_BYTES ? `/work is ${p.snapshot_bytes} bytes gzipped, over the ${MAX_SNAPSHOT_BYTES} limit: files changed by this command were not kept (delete build output or caches)` : "the new state did not arrive in full; files changed by this command were not kept") : null,
-        };
+        let why: string | null = null;
+        if (!p.complete) why = "the new state did not arrive in full; files changed by this command were not kept";
+        else if (p.mode === "inline" && p.snapshot !== null) gz = Buffer.from(p.snapshot, "base64");
+        else if (p.mode === "upload" && xfer) {
+          const parts = await takeParts(xfer);
+          const got = parts.reduce((n, b) => n + b.length, 0);
+          if (parts.length !== p.parts || got !== p.snapshot_bytes) why = `the new state arrived incomplete (${parts.length}/${p.parts} parts, ${got}/${p.snapshot_bytes} bytes); files changed by this command were not kept`;
+          else if (got > cap) why = `/work is ${got} bytes gzipped, over the ${cap} limit: files changed by this command were not kept`;
+          else gz = Buffer.concat(parts);
+        } else if (p.mode === "fail") why = "the new state could not be uploaded from the container; files changed by this command were not kept";
+        else why = `/work is ${p.snapshot_bytes} bytes gzipped, over the ${p.snapshot_bytes > cap ? cap : INLINE_SNAPSHOT_BYTES} limit${capHint(sbx)}: files changed by this command were not kept (delete build output or caches)`;
+        patch = { status: "done", exit_code: p.exit_code, stdout: p.stdout, stderr: p.stderr, stdout_truncated: p.stdout_truncated, stderr_truncated: p.stderr_truncated, state_saved: gz !== null, error: why };
       } else {
         patch = { status: "failed", exit_code: v.exit_code, stdout: "", stderr: (v.stderr ?? "").slice(0, MAX_RUN_STDERR), error: v.timed_out ? "the command ran past the sandbox's time limit; files changed by it were not kept" : v.oom_killed ? "out of memory (512 MiB); files changed by this command were not kept" : p.error };
       }
     } else {
       patch = { status: "failed", error: v.error ?? `exec ${v.status}` };
     }
+    let prep: Awaited<ReturnType<typeof prepare>> | null = null;
+    if (gz !== null) {
+      try {
+        prep = await prepare(sbx, gz, countsOf(gz));
+      } catch (e) {
+        patch = { ...patch, state_saved: false, error: `the new state could not be stored (${(e as Error).message}); files changed by this command were not kept` };
+      }
+    }
     await d.sql.run(
       `UPDATE sandbox_runs SET status = ?, exit_code = ?, stdout = ?, stderr = ?, stdout_truncated = ?, stderr_truncated = ?, state_saved = ?, duration_ms = ?, cost_usd = ?, error = ?, finished_at = ? WHERE id = ? AND status = 'running'`,
       [patch.status, patch.exit_code ?? null, patch.stdout ?? "", patch.stderr ?? "", patch.stdout_truncated ? 1 : 0, patch.stderr_truncated ? 1 : 0, patch.state_saved ? 1 : 0, v.duration_ms, v.cost_usd ?? 0, patch.error ?? null, ts, runId],
     );
     await d.sql.run(
-      `UPDATE sandboxes SET ${snapshot !== null ? "snapshot = ?, " : ""}runs = runs + 1, cost_usd = cost_usd + ?, pending_exec = NULL, busy_until = NULL, updated_at = ? WHERE id = ? AND pending_exec = ?`,
-      [...(snapshot !== null ? [snapshot] : []), v.cost_usd ?? 0, ts, sbx.id, runId],
+      `UPDATE sandboxes SET ${prep ? `${prep.sets}, ` : ""}runs = runs + 1, cost_usd = cost_usd + ?, pending_exec = NULL, pending_xfer = NULL, busy_until = NULL, updated_at = ? WHERE id = ? AND pending_exec = ?`,
+      [...(prep ? prep.params : []), v.cost_usd ?? 0, ts, sbx.id, runId],
     );
-    const r = await d.sql.all(`SELECT * FROM sandboxes WHERE id = ?`, [sbx.id]);
-    return toSandbox(r[0]!);
+    if (xfer) await d.sql.run(`DELETE FROM sandbox_parts WHERE xfer = ?`, [xfer]);
+    const after = (await row(sbx.id))!;
+    if (prep) await settleBlobs(sbx, after, prep.stored);
+    return after;
   }
 
   /** If a command was pending and has finished, fold it in. */
@@ -311,8 +571,8 @@ export function createSandboxService(d: SandboxDeps) {
     if (sbx.pending_exec.startsWith(LOCK_PREFIX)) {
       // A command is being queued right now; a lock left by a crash expires.
       if (sbx.busy_until && Date.parse(sbx.busy_until) > now()) return sbx;
-      await d.sql.run(`UPDATE sandboxes SET pending_exec = NULL, busy_until = NULL WHERE id = ? AND pending_exec = ?`, [sbx.id, sbx.pending_exec]);
-      return { ...sbx, pending_exec: null, busy_until: null };
+      await d.sql.run(`UPDATE sandboxes SET pending_exec = NULL, pending_xfer = NULL, busy_until = NULL WHERE id = ? AND pending_exec = ?`, [sbx.id, sbx.pending_exec]);
+      return { ...sbx, pending_exec: null, pending_xfer: null, busy_until: null };
     }
     let v: ExecViewLike;
     try {
@@ -326,17 +586,16 @@ export function createSandboxService(d: SandboxDeps) {
   }
 
   function view(s: Sandbox) {
-    let files = 0;
-    let bytes = 0;
-    try {
-      for (const e of readSnapshot(s.snapshot)) {
-        if (e.kind === "file") {
-          files++;
-          bytes += e.size;
-        }
+    let files = s.file_count;
+    let bytes = s.file_bytes;
+    if (!s.snapshot_ref && (files === null || bytes === null)) {
+      // A v1 row: count from the inline snapshot.
+      try {
+        ({ files, bytes } = countFiles(readSnapshot(s.snapshot)));
+      } catch {
+        files = 0;
+        bytes = 0;
       }
-    } catch {
-      /* counted as empty */
     }
     return {
       id: s.id,
@@ -347,8 +606,9 @@ export function createSandboxService(d: SandboxDeps) {
       env_keys: Object.keys(s.env),
       files,
       bytes,
-      snapshot_bytes: Math.floor((s.snapshot.length * 3) / 4),
-      max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
+      snapshot_bytes: s.snapshot_bytes,
+      max_snapshot_bytes: capFor(s),
+      snapshot_storage: s.snapshot_ref ? (s.snapshot_ref.startsWith("c0p1:") ? "c0mpute" : "database") : s.snapshot ? "inline" : null,
       runs: s.runs,
       cost_usd: Math.round(s.cost_usd * 1e6) / 1e6,
       busy: !!s.pending_exec,
@@ -360,23 +620,61 @@ export function createSandboxService(d: SandboxDeps) {
   }
 
   async function saveSnapshot(s: Sandbox, entries: TarEntry[]): Promise<Sandbox> {
-    const snap = writeSnapshot(entries);
-    const n = Math.floor((snap.length * 3) / 4);
-    if (n > MAX_SNAPSHOT_BYTES) throw new SandboxError(413, "too_large", `/work would be ${n} bytes gzipped, over the ${MAX_SNAPSHOT_BYTES} limit`);
-    const ts = iso();
-    await d.sql.run(`UPDATE sandboxes SET snapshot = ?, updated_at = ? WHERE id = ? AND pending_exec IS NULL`, [snap, ts, s.id]);
-    const r = await d.sql.all(`SELECT * FROM sandboxes WHERE id = ?`, [s.id]);
-    const out = toSandbox(r[0]!);
-    if (out.snapshot !== snap) throw new SandboxError(409, "busy", "a command is running in this sandbox; write files when it has finished");
+    const gz = entries.length ? gzipSync(writeTar(entries), { level: 9 }) : Buffer.alloc(0);
+    const cap = capFor(s);
+    if (gz.length > cap) throw new SandboxError(413, "too_large", `/work would be ${gz.length} bytes gzipped, over the ${cap} limit${capHint(s)}`);
+    const prep = await prepare(s, gz, countFiles(entries));
+    await d.sql.run(`UPDATE sandboxes SET ${prep.sets}, updated_at = ? WHERE id = ? AND pending_exec IS NULL AND COALESCE(snapshot_ref, '') = ? AND snapshot = ?`, [...prep.params, iso(), s.id, s.snapshot_ref ?? "", s.snapshot]);
+    const out = (await row(s.id))!;
+    const won = prep.stored ? out.snapshot_ref === prep.stored.ref : out.snapshot === (gz.length && !store ? gz.toString("base64") : "") && out.snapshot_ref === null;
+    if (!won) {
+      if (prep.stored && store) await store.remove(s.id, prep.stored.ref, prep.stored.key);
+      throw new SandboxError(409, "busy", "a command is running in this sandbox, or its files changed meanwhile; try again when it has finished");
+    }
+    if (store && s.snapshot_ref && s.snapshot_key && s.snapshot_ref !== out.snapshot_ref) await store.remove(s.id, s.snapshot_ref, s.snapshot_key);
     return out;
   }
 
-  function entriesOf(s: Sandbox): TarEntry[] {
+  async function entriesOf(s: Sandbox): Promise<TarEntry[]> {
+    if (s.snapshot_bytes > filesMax) throw new SandboxError(413, "too_large", `/work is ${s.snapshot_bytes} bytes gzipped; the files API opens snapshots up to ${filesMax} bytes. Use exec (ls, cat, base64) for this one.`);
+    const gz = await snapshotGz(s);
     try {
-      return readSnapshot(s.snapshot);
+      return gz.length ? parseTar(gunzipSync(gz)) : [];
     } catch (e) {
       throw new SandboxError(500, "corrupt", `this sandbox's state is unreadable: ${(e as Error).message}`);
     }
+  }
+
+  /** A signed URL for the container (or a process host) to fetch /work or upload it. */
+  function transferUrl(sandboxId: string, xfer: string, op: "get" | "put", ttlSecs: number) {
+    const exp = Math.floor(now() / 1000) + Math.ceil(ttlSecs);
+    const sig = signUrl(d.master!, sandboxId, xfer, op, exp);
+    return `${site}/api/v1/sandboxes/${sandboxId}/snapshot?x=${xfer}&op=${op}&exp=${exp}&sig=${sig}`;
+  }
+
+  /** Check a snapshot URL: the signature, the expiry, and that the transfer is still the sandbox's live one. */
+  async function checkTransfer(sandboxId: string, q: URLSearchParams, op: "get" | "put"): Promise<Sandbox> {
+    await ensure();
+    if (!store || !d.master) throw new SandboxError(404, "not_found", "snapshot transfers are not configured");
+    if (!SANDBOX_ID.test(sandboxId)) throw new SandboxError(404, "not_found", "no such sandbox");
+    const x = q.get("x") ?? "";
+    const exp = Number(q.get("exp"));
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(x) || !Number.isInteger(exp) || q.get("op") !== op) throw new SandboxError(403, "forbidden", "bad snapshot URL");
+    const v = verifyUrl(d.master, sandboxId, x, op, exp, q.get("sig") ?? "", now());
+    if (v === "bad") throw new SandboxError(403, "forbidden", "bad snapshot URL signature");
+    if (v === "expired") throw new SandboxError(401, "expired", "this snapshot URL has expired");
+    const s = await row(sandboxId);
+    if (!s) throw new SandboxError(404, "not_found", "no such sandbox");
+    if (!(op === "get" && x.startsWith(RO_PREFIX)) && s.pending_xfer !== x) throw new SandboxError(410, "gone", "this snapshot URL belongs to a command that has finished");
+    return s;
+  }
+
+  async function drop(s: Sandbox) {
+    await d.sql.run(`DELETE FROM sandboxes WHERE id = ?`, [s.id]);
+    await d.sql.run(`DELETE FROM sandbox_runs WHERE sandbox_id = ?`, [s.id]);
+    if (s.pending_xfer) await d.sql.run(`DELETE FROM sandbox_parts WHERE xfer = ?`, [s.pending_xfer]);
+    if (store && s.snapshot_ref && s.snapshot_key) await store.remove(s.id, s.snapshot_ref, s.snapshot_key);
+    if (d.onRemove) await d.onRemove(s.id).catch((e) => console.warn(`sandbox ${s.id}: cleanup after delete failed: ${(e as Error).message}`));
   }
 
   const service = {
@@ -415,19 +713,15 @@ export function createSandboxService(d: SandboxDeps) {
 
     async remove(user: Buyer, id: string) {
       const s = await load(user, id);
-      await d.sql.run(`DELETE FROM sandboxes WHERE id = ? AND user_id = ?`, [s.id, user.id]);
-      await d.sql.run(`DELETE FROM sandbox_runs WHERE sandbox_id = ?`, [s.id]);
+      await drop(s);
       return { id: s.id, deleted: true };
     },
 
     /** Delete this person's sandboxes idle past IDLE_MS. */
     async prune(user: Buyer) {
       const before = iso(now() - IDLE_MS);
-      const old = await d.sql.all(`SELECT id FROM sandboxes WHERE user_id = ? AND updated_at < ? AND pending_exec IS NULL`, [user.id, before]);
-      for (const r of old) {
-        await d.sql.run(`DELETE FROM sandboxes WHERE id = ?`, [r.id]);
-        await d.sql.run(`DELETE FROM sandbox_runs WHERE sandbox_id = ?`, [r.id]);
-      }
+      const old = await d.sql.all(`SELECT * FROM sandboxes WHERE user_id = ? AND updated_at < ? AND pending_exec IS NULL`, [user.id, before]);
+      for (const r of old) await drop(toSandbox(r));
     },
 
     /**
@@ -450,26 +744,43 @@ export function createSandboxService(d: SandboxDeps) {
       // The job's own limit as exec will cut it; the command gets a few seconds less.
       const jobTimeout = timeoutFor(timeoutSecs, maxUsd);
       const inner = Math.max(1, jobTimeout - 4);
-      const script = buildScript({ cmd, stdin, hasSnapshot: !!s.snapshot, innerTimeout: inner });
       const maxWait = b.max_wait_secs == null ? 120 : Number(b.max_wait_secs);
       if (!Number.isFinite(maxWait) || maxWait < 0 || maxWait > 3600) throw new SandboxError(400, "bad_request", "max_wait_secs: 0 to 3600");
+      // How /work gets in and out: on stdin/stdout when it fits, else (a
+      // network sandbox with stored snapshots) by signed URLs on this site.
+      const remoteOk = !!store && s.network;
+      if (s.snapshot_bytes > INLINE_SNAPSHOT_BYTES && !remoteOk) throw new SandboxError(413, "too_large", `/work is ${s.snapshot_bytes} bytes gzipped, over the ${INLINE_SNAPSHOT_BYTES} that fit on stdin${capHint(s)}`);
+      const restore: Restore = s.snapshot_bytes === 0 ? "none" : s.snapshot_bytes <= INLINE_SNAPSHOT_BYTES ? "inline" : "remote";
+      const stdinSnapshot = restore === "inline" ? (await snapshotGz(s)).toString("base64") : "";
+      const xfer = remoteOk ? randomBytes(18).toString("base64url") : null;
+      const urlTtl = maxWait + timeoutSecs + 300;
+      const script = buildScript({
+        cmd,
+        stdin,
+        hasSnapshot: restore === "inline",
+        innerTimeout: inner,
+        restore,
+        getUrl: xfer && restore === "remote" ? transferUrl(s.id, xfer, "get", urlTtl) : null,
+        putUrl: xfer ? transferUrl(s.id, xfer, "put", urlTtl) : null,
+        maxBytes: capFor(s),
+      });
       // Take the lock before queueing (only one command at a time, so no run
       // overwrites another's files, and a lost race is never billed).
       const lockId = `${LOCK_PREFIX}${randomBytes(9).toString("base64url")}`;
-      await d.sql.run(`UPDATE sandboxes SET pending_exec = ?, busy_until = ?, updated_at = ? WHERE id = ? AND pending_exec IS NULL`, [lockId, iso(now() + 120_000), iso(), s.id]);
+      await d.sql.run(`UPDATE sandboxes SET pending_exec = ?, pending_xfer = ?, busy_until = ?, updated_at = ? WHERE id = ? AND pending_exec IS NULL`, [lockId, xfer, iso(now() + 120_000), iso(), s.id]);
       const lock = await d.sql.all(`SELECT pending_exec FROM sandboxes WHERE id = ?`, [s.id]);
       if (lock[0]?.pending_exec !== lockId) throw new SandboxError(409, "busy", "another command started in this sandbox at the same moment");
       let job: { id: string };
       try {
-        job = await d.exec.create(user, { cmd: script, image: s.image, stdin: s.snapshot, env: s.env, network: s.network, timeout_secs: timeoutSecs, max_usd: maxUsd, max_wait_secs: maxWait });
+        job = await d.exec.create(user, { cmd: script, image: s.image, stdin: stdinSnapshot, env: s.env, network: s.network, timeout_secs: timeoutSecs, max_usd: maxUsd, max_wait_secs: maxWait });
       } catch (e) {
-        await d.sql.run(`UPDATE sandboxes SET pending_exec = NULL, busy_until = NULL WHERE id = ? AND pending_exec = ?`, [s.id, lockId]);
+        await d.sql.run(`UPDATE sandboxes SET pending_exec = NULL, pending_xfer = NULL, busy_until = NULL WHERE id = ? AND pending_exec = ?`, [s.id, lockId]);
         throw e;
       }
       const ts = iso();
       await d.sql.run(`INSERT INTO sandbox_runs (id, sandbox_id, user_id, cmd, status, created_at) VALUES (?, ?, ?, ?, 'running', ?)`, [job.id, s.id, user.id, cmd.slice(0, 4000), ts]);
       await d.sql.run(`UPDATE sandboxes SET pending_exec = ?, busy_until = ?, updated_at = ? WHERE id = ? AND pending_exec = ?`, [job.id, iso(now() + (maxWait + timeoutSecs + 180) * 1000), ts, s.id, lockId]);
-      s = { ...s, pending_exec: job.id };
+      s = { ...s, pending_exec: job.id, pending_xfer: xfer };
       if (waitMs > 0) {
         const v = await d.exec.wait(user, job.id, waitMs);
         if (v.status !== "queued" && v.status !== "running") s = await finish(user, s, v);
@@ -487,7 +798,7 @@ export function createSandboxService(d: SandboxDeps) {
     /** List files (a directory) or read one file, from the snapshot. */
     async files(user: Buyer, id: string, path: string | null) {
       const s = await load(user, id);
-      const entries = entriesOf(s);
+      const entries = await entriesOf(s);
       const dir = path === null ? "" : cleanPath(path);
       if (dir === null) throw new SandboxError(400, "bad_request", "path: inside /work, no ..");
       const exact = entries.find((e) => e.path === dir && dir !== "");
@@ -532,7 +843,7 @@ export function createSandboxService(d: SandboxDeps) {
       if (s.pending_exec) throw new SandboxError(409, "busy", "a command is running in this sandbox; write files when it has finished");
       let entries: TarEntry[];
       try {
-        entries = putFiles(entriesOf(s), files, Math.floor(now() / 1000));
+        entries = putFiles(await entriesOf(s), files, Math.floor(now() / 1000));
       } catch (e) {
         if (e instanceof SandboxError) throw e;
         throw new SandboxError(409, "conflict", (e as Error).message);
@@ -546,11 +857,42 @@ export function createSandboxService(d: SandboxDeps) {
       if (!p) throw new SandboxError(400, "bad_request", "path: inside /work, no ..");
       const s = await load(user, id);
       if (s.pending_exec) throw new SandboxError(409, "busy", "a command is running in this sandbox");
-      const r = removePath(entriesOf(s), p);
+      const r = removePath(await entriesOf(s), p);
       if (!r.removed) throw new SandboxError(404, "not_found", `/work/${p} does not exist`);
       await saveSnapshot(s, r.entries);
       return { path: `/work/${p}`, removed: r.removed };
     },
+
+    /** A sandbox the caller owns, settled (for the process and token routes). */
+    load: (user: Buyer, id: string) => load(user, id),
+
+    /** GET /snapshot?x&op=get&exp&sig: the current /work as a gzipped tar, for the container or a process host. */
+    async transferGet(id: string, q: URLSearchParams): Promise<Buffer> {
+      const s = await checkTransfer(id, q, "get");
+      return snapshotGz(s);
+    },
+
+    /** PUT|POST /snapshot?x&op=put&exp&sig&part=N: one part of the new /work, from the running container. */
+    async transferPut(id: string, q: URLSearchParams, raw: Buffer) {
+      const s = await checkTransfer(id, q, "put");
+      // The container sends parts base64 (enc=b64, see PUT_FN); raw bytes are taken too.
+      const body = q.get("enc") === "b64" ? Buffer.from(raw.toString("latin1").replace(/\s+/g, ""), "base64") : raw;
+      const idx = Number(q.get("part"));
+      if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_PARTS) throw new SandboxError(400, "bad_request", `part: 0 to ${MAX_PARTS - 1}`);
+      if (!body.length || body.length > MAX_PART_BYTES) throw new SandboxError(413, "too_large", `a part is 1 to ${MAX_PART_BYTES} bytes`);
+      const have = await d.sql.all(`SELECT COALESCE(SUM(bytes), 0) AS n FROM sandbox_parts WHERE xfer = ? AND idx <> ?`, [s.pending_xfer, idx]);
+      if (Number(have[0]?.n ?? 0) + body.length > capFor(s)) throw new SandboxError(413, "too_large", `/work is over the ${capFor(s)}-byte limit`);
+      await d.sql.run(`INSERT OR REPLACE INTO sandbox_parts (xfer, idx, bytes, data, created_at) VALUES (?, ?, ?, ?, ?)`, [s.pending_xfer, idx, body.length, body.toString("base64"), iso()]);
+      return { part: idx, bytes: body.length };
+    },
+
+    /** A read-only URL for /work (for a process host), or null when /work is empty or URLs are off. */
+    readUrl(s: Sandbox, ttlSecs = 900): string | null {
+      if (!store || !d.master || s.snapshot_bytes === 0) return null;
+      return transferUrl(s.id, `${RO_PREFIX}${randomBytes(12).toString("base64url")}`, "get", ttlSecs);
+    },
+
+    limits: () => ({ stored: !!store, max_bytes: maxBytes, inline_bytes: INLINE_SNAPSHOT_BYTES, files_max_bytes: filesMax }),
 
     view,
   };

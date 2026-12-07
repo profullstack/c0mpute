@@ -104,3 +104,6 @@ MCP (`/api/mcp`): `sandbox_create`, `sandbox_exec`, `sandbox_files`
 - Kata VM sandboxes and bigger workspaces (a live container kept between
   commands instead of a carried snapshot), fork-from-snapshot.
 - Snapshot storage pricing (open decision).
+
+Bigger workspaces, encrypted snapshot storage, scoped tokens, long-running
+processes and preview URLs: [DIP 0055](0055-sandboxes-v2.md).
