@@ -365,9 +365,9 @@ pub struct HostingConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Most bytes of other people's sites this node will hold. `0` (the
-    /// default) follows the disk: half of the space that is not the
-    /// reserve (a fifth of the disk, 20 to 200 GiB) and not used by
-    /// anything else (see `hosting::auto_budget`). A node holding more than
+    /// default) follows the disk: all of the space that is not the
+    /// 20 GiB reserve and not used by anything else (see
+    /// `hosting::auto_budget`), or `[disk] share_bytes` when set. A node holding more than
     /// a value set here gives copies back until it is under it.
     #[serde(default = "default_hosting_max_bytes")]
     pub max_bytes: u64,
@@ -1118,9 +1118,9 @@ pub struct StorageConfig {
     pub root: PathBuf,
     /// The most this node keeps under `shards/` before its storage API
     /// refuses new objects. Unset (the default): the node works one out
-    /// from the disk each time it starts, what is there plus a quarter of
-    /// the free space above the reserve (a fifth of the disk, 20 to
-    /// 200 GiB), at most 100 GiB more (see `c0mpute_store::default_cap`).
+    /// from the disk each time it starts, what is there plus all the free
+    /// space above the 20 GiB reserve (see `c0mpute_store::default_cap`),
+    /// or `[disk] share_bytes` when set.
     /// Sites held by the hosting role are in the same directory and count
     /// toward it; their own limit is `[hosting] max_bytes`.
     pub cap_bytes: Option<u64>,
