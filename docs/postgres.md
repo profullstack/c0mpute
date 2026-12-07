@@ -243,8 +243,8 @@ The database must stream (`--replication stream`).
 
 ```sh
 c0mpute db create notes --replication stream
-c0mpute db grant notes --app web                 # prints DATABASE_URL=postgresql://app_web:...@localhost/postgres?host=/run/c0mpute/db/notes
-c0mpute apps secrets set web DATABASE_URL='postgresql://app_web:...@localhost/postgres?host=/run/c0mpute/db/notes'
+c0mpute db grant notes --app web                 # prints DATABASE_URL=... (login app_web, a fresh password, host=/run/c0mpute/db/notes)
+c0mpute apps secrets set web DATABASE_URL='<the line db grant printed>'
 c0mpute apps deploy . --name web --env C0MPUTE_DATABASES=notes=<notes app id>
 ```
 

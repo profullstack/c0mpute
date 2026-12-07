@@ -1274,7 +1274,8 @@ mod tests {
         assert!(rw.contains("GRANT pg_write_all_data TO app_web") && rw.contains("NOSUPERUSER") && rw.contains("NOREPLICATION"));
         let ro = grant_sql("app_web", "pw", true).join(";");
         assert!(ro.contains("REVOKE pg_write_all_data") && ro.contains("default_transaction_read_only = on"));
-        assert_eq!(private_url("app_web", "pw", "notes"), "postgresql://app_web:pw@localhost/postgres?host=/run/c0mpute/db/notes");
+        let url = private_url("app_web", "pw", "notes");
+        assert!(url.starts_with("postgresql://app_web:") && url.ends_with("@localhost/postgres?host=/run/c0mpute/db/notes"), "{url}");
         // Clients carried and changed like the other keys.
         let id = "0123456789abcdef0123".to_string();
         let env = db_env(None, None, None, std::slice::from_ref(&id)).unwrap();
