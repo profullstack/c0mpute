@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
  * compute balance for work it did itself.
  *
  *   Authorization: Bearer c0k_...   an OAuth key carrying the "billing" scope
- *   { idem_key, kind: "board.meeting" | "social.plan", cost_usd, meta? }
+ *   { idem_key, kind: "board.meeting" | "social.plan" | "call.relay", cost_usd, meta? }
  *
  *   200 { charged: true, cost_usd, balance_usd }
  *   402 { charged: false, reason: "insufficient_balance" | "no_account", balance_usd, top_up_url }

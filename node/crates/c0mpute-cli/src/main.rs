@@ -48,6 +48,7 @@ mod promo;
 mod rag_cli;
 mod gallery_cli;
 mod experts_cli;
+mod external;
 mod referral_cli;
 mod site_owner;
 mod storage;
@@ -2255,6 +2256,16 @@ fn main() -> Result<()> {
     if debug::env_wants_debug() || debug::argv_wants_debug(&argv) {
         debug::enable();
     }
+
+    // `c0mpute <name> ...` with no built-in `<name>`: run `c0mpute-<name>`
+    // from PATH (git/cargo style), so other projects can extend the CLI.
+    external::dispatch(|name| {
+        use clap::CommandFactory;
+        name == "help"
+            || Cli::command()
+                .get_subcommands()
+                .any(|s| s.get_name() == name || s.get_all_aliases().any(|a| a == name))
+    });
 
     let cli = Cli::parse();
     if cli.debug {
