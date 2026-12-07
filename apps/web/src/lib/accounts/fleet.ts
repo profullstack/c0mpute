@@ -5,7 +5,7 @@
 // Two kinds of action:
 //   - account-side (rename, tag, untag, unlink, cost): changed here at once;
 //   - node-side (pause, resume, update, restart, and the node settings
-//     models, house-models, uncensored, hosting, storage): queued as a command the node
+//     models, house-models, uncensored, hosting, storage, disk): queued as a command the node
 //     fetches on its own poll (authenticated by its identity key), carrying an
 //     ed25519 signature by this site's fleet key that the node checks against
 //     the key it pinned when it linked, along with its own peer id and the
@@ -22,9 +22,28 @@ import { cleanTags } from "./store";
 import { cleanNodeName } from "../node-name";
 export { cleanNodeName };
 
-export const NODE_ACTIONS = ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "name"] as const;
+export const NODE_ACTIONS = ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "disk", "name"] as const;
 /** Node settings: applied by the node to `<config dir>/fleet-settings.json` (node/crates/c0mpute-core/src/fleet_settings.rs). */
-export const SETTING_ACTIONS = ["models", "house-models", "uncensored", "hosting", "storage"] as const;
+export const SETTING_ACTIONS = ["models", "house-models", "uncensored", "hosting", "storage", "disk"] as const;
+/** The smallest disk allotment a node takes (fleet_settings.rs MIN_DISK_SHARE_BYTES). */
+export const MIN_DISK_SHARE_BYTES = 2 ** 30;
+
+/**
+ * A disk allotment: bytes, or a size like "500GiB", "2TiB", "750G" (binary
+ * units). null, "auto" or "" hand it back to the node's own config.
+ */
+export function parseDiskShare(raw: unknown): number | null | undefined {
+  if (raw === null) return null;
+  if (typeof raw === "number") return Number.isSafeInteger(raw) && raw >= MIN_DISK_SHARE_BYTES ? raw : undefined;
+  if (typeof raw !== "string") return undefined;
+  const s = raw.trim().toLowerCase();
+  if (s === "" || s === "auto" || s === "off" || s === "none") return null;
+  const m = /^(\d+(?:\.\d+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib|t|tb|tib)?$/.exec(s);
+  if (!m) return undefined;
+  const shift = { b: 0, k: 10, m: 20, g: 30, t: 40 }[(m[2] ?? "b")[0] as "b" | "k" | "m" | "g" | "t"];
+  const bytes = Math.floor(Number(m[1]) * 2 ** shift);
+  return Number.isSafeInteger(bytes) && bytes >= MIN_DISK_SHARE_BYTES ? bytes : undefined;
+}
 /** Most models one allowlist may name (fleet_settings.rs MAX_MODELS). */
 export const MAX_MODELS = 64;
 export const ACCOUNT_ACTIONS = ["rename", "tag", "untag", "set-tags", "unlink", "cost"] as const;
@@ -55,6 +74,9 @@ export const validModelId = (m: string) => m.length > 0 && m.length <= 128 && /^
  *   models {models: string[]} (empty = every model the node has),
  *   house-models | uncensored | hosting | storage {on: true | false | null}
  *   (null hands the setting back to the node's own config);
+ *   disk {share_bytes: number | null} (the most disk the node gives the network,
+ *   storage, hosted sites and seeding together; "500GiB" is accepted too;
+ *   null hands it back to the node's config; the node restarts into it);
  *   name {name: string | null} (the public name; the node restarts to advertise it).
  */
 export function nodeArgs(action: NodeAction, args: Record<string, unknown>): Record<string, unknown> | string {
@@ -78,6 +100,11 @@ export function nodeArgs(action: NodeAction, args: Record<string, unknown>): Rec
     if (!name) return `name: {name: "inference.vienna.profullstack.com"} (a handle, a DNS-style name, or {host} for the node's hostname; null clears it)`;
     return { name };
   }
+  if (action === "disk") {
+    const share = parseDiskShare(args.share_bytes !== undefined ? args.share_bytes : args.share);
+    if (share === undefined) return `disk: {share_bytes: <bytes> | "500GiB"} (at least 1 GiB; null for the node's own config)`;
+    return { share_bytes: share };
+  }
   if ((SETTING_ACTIONS as readonly string[]).includes(action)) {
     const on = args.on;
     if (on === true || on === false || on === null) return { on };
@@ -94,8 +121,8 @@ export type NodeState = {
   paused: boolean | null;
   name: string | null;
   hostname: string | null;
-  settings: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null };
-  effective: { served_models: string[]; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null };
+  settings: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes: number | null };
+  effective: { served_models: string[]; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes: number | null };
   disk: { free_bytes: number; total_bytes: number } | null;
   update_error: { version: string; error: string; at: number } | null;
 };
@@ -119,8 +146,8 @@ export function cleanNodeState(raw: unknown): NodeState | null {
     paused: bool(r.paused),
     name: typeof r.name === "string" ? cleanNodeName(r.name) : null,
     hostname: typeof r.hostname === "string" && !r.hostname.includes("{") ? cleanNodeName(r.hostname.slice(0, 96)) : null,
-    settings: { models: strs(st.models), house_models: bool(st.house_models), uncensored: bool(st.uncensored), hosting: bool(st.hosting), storage: bool(st.storage) },
-    effective: { served_models: strs(ef.served_models) ?? [], house_models: bool(ef.house_models), uncensored: bool(ef.uncensored), hosting: bool(ef.hosting), storage: bool(ef.storage) },
+    settings: { models: strs(st.models), house_models: bool(st.house_models), uncensored: bool(st.uncensored), hosting: bool(st.hosting), storage: bool(st.storage), disk_share_bytes: num(st.disk_share_bytes) },
+    effective: { served_models: strs(ef.served_models) ?? [], house_models: bool(ef.house_models), uncensored: bool(ef.uncensored), hosting: bool(ef.hosting), storage: bool(ef.storage), disk_share_bytes: num(ef.disk_share_bytes) },
     disk: free != null && total != null && total > 0 ? { free_bytes: free, total_bytes: total } : null,
     update_error:
       ue && typeof ue === "object" && typeof ue.error === "string"

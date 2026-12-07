@@ -64,7 +64,8 @@ Useful flags (all optional; `--help` lists every one):
 | `--name work.losgatos.example.com` | the node's name |
 | `--rate 0.06` | your price for a desktop per hour (default: the site's rate) |
 | `--max-rentals 4` | rentals at once (default: by RAM, 1 to 4) |
-| `--hosting-gib 100` | disk offered for site hosting |
+| `--disk-gib 500` | the most disk the network may use on this machine, everything together (see [How much disk you share](#how-much-disk-you-share)) |
+| `--hosting-gib 100` | disk offered for site hosting, and again for storage (default: `--disk-gib`) |
 | `--kinds desktop,shell` | what to rent out. `shell` and `w3bs` work behind a home router: renters reach them over the c0mpute network (`c0mpute rent ssh`, nodes released after 0.3.176, see [DIP 0038](../dips/0038-rent-shell-desktop.md#shell-access-over-the-c0mpute-network)); with a public address and ports 28000-28199 open they are also reachable at it |
 | `--desktops xfce,kde,gnome` | also rent out VM desktops ([DIP 0049](../dips/0049-desktop-vm.md)): the renter picks one and gets a VM of their own with sudo. Needs `/dev/kvm` and 1 to 3 GiB of disk per image |
 | `--services ai,storage,hosting` | exactly these, in place of everything supported |
@@ -91,6 +92,29 @@ Useful flags (all optional; `--help` lists every one):
 7. Checks: linked, guard trusted, worker hosting. It exits non-zero and names the line if one fails.
 
 It is safe to run again: every step checks what is already there.
+
+## How much disk you share
+
+One number decides how much of the machine's disk the network may use: storage shards, copies of
+hosted sites (they sit with the shards) and seeded torrents, all together. Set it at setup with
+`--disk-gib`, or any time after:
+
+```sh
+c0mpute disk                 # the share, where it comes from, what is held, the disk
+c0mpute disk share 500GiB    # share at most 500 GiB (also 2TiB, 750G)
+c0mpute disk share auto      # no share: each part sizes itself from the disk again
+```
+
+It is `[disk] share_bytes` in `config.toml`. From c0mpute.com/dashboard/nodes, select nodes and press
+**disk share** to set it on many at once (`c0mpute fleet` and the fleet MCP `disk` action do the same);
+the newest choice wins, from either side.
+
+The worker reads it when it starts, so restart it after a change (a fleet change restarts the node by
+itself once its running jobs finish). Inside the share, seeding (when on) gets its own cap but at most a
+quarter, and the rest is for storage and hosted sites; a smaller `[storage] cap_bytes`, `[hosting]
+max_bytes` or `[seeding] max_bytes` you set still wins, and the node always keeps its free-disk reserve,
+whatever the share. A node holding more than a new, smaller share gives copies back, never leaving the
+network with fewer than two.
 
 ## On a Mac
 

@@ -225,6 +225,27 @@ describe("operator.sh on Linux", () => {
     expect(after.match(/^cap_bytes/gm)!.length).toBe(1);
   }, 30_000);
 
+  test("--disk-gib writes one allotment, sizes storage and hosting to it, and a second run replaces it", () => {
+    const first = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting", "--disk-gib", "500"]);
+    expect(first.code).toBe(0);
+    const cfgPath = join(first.home, ".config/c0mpute/config.toml");
+    const cfg = readFileSync(cfgPath, "utf8");
+    expect(cfg).toMatch(/^\[disk\]$/m);
+    expect(cfg).toContain(`share_bytes = ${500 * 1024 ** 3}`);
+    expect(cfg).toContain(`cap_bytes = ${500 * 1024 ** 3}`);
+    expect(cfg).toContain(`max_bytes = ${500 * 1024 ** 3}`);
+    expect(first.out).toContain("sharing at most 500 GiB");
+    const env = { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" };
+    expect(Bun.spawnSync(["bash", SCRIPT, "--services", "storage,hosting", "--disk-gib", "200"], { env }).exitCode).toBe(0);
+    const after = readFileSync(cfgPath, "utf8");
+    expect(after).toContain(`share_bytes = ${200 * 1024 ** 3}`);
+    expect(after.match(/^share_bytes/gm)!.length).toBe(1);
+    expect(after.match(/^\[disk\]$/gm)!.length).toBe(1);
+    // Not a number, or under 1 GiB: refused before anything is installed.
+    expect(Bun.spawnSync(["bash", SCRIPT, "--disk-gib", "lots"], { env }).exitCode).not.toBe(0);
+    expect(Bun.spawnSync(["bash", SCRIPT, "--disk-gib", "0"], { env }).exitCode).not.toBe(0);
+  }, 30_000);
+
   test("--services picks exactly those: storage and hosting alone drops the standard jobs and needs no Docker or guard", () => {
     const r = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting"]);
     expect(r.code).toBe(0);

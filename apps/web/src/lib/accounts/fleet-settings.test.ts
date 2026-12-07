@@ -99,6 +99,28 @@ describe("node setting args", () => {
     expect(typeof nodeArgs("house-models", { on: "maybe" })).toBe("string");
     expect(nodeArgs("pause", { anything: 1 })).toEqual({});
   });
+
+  test("disk takes bytes or a size, at least 1 GiB; null or auto hands it back", () => {
+    const gib = 2 ** 30;
+    expect(nodeArgs("disk", { share_bytes: 500 * gib })).toEqual({ share_bytes: 500 * gib });
+    expect(nodeArgs("disk", { share_bytes: "500GiB" })).toEqual({ share_bytes: 500 * gib });
+    expect(nodeArgs("disk", { share_bytes: "2TiB" })).toEqual({ share_bytes: 2048 * gib });
+    expect(nodeArgs("disk", { share_bytes: "750 G" })).toEqual({ share_bytes: 750 * gib });
+    expect(nodeArgs("disk", { share: "1.5gb" })).toEqual({ share_bytes: 1.5 * gib });
+    expect(nodeArgs("disk", { share_bytes: null })).toEqual({ share_bytes: null });
+    expect(nodeArgs("disk", { share_bytes: "auto" })).toEqual({ share_bytes: null });
+    expect(typeof nodeArgs("disk", { share_bytes: "100MiB" })).toBe("string");
+    expect(typeof nodeArgs("disk", { share_bytes: 1024 })).toBe("string");
+    expect(typeof nodeArgs("disk", { share_bytes: "lots" })).toBe("string");
+    expect(typeof nodeArgs("disk", {})).toBe("string");
+  });
+
+  test("a node reports its disk share", () => {
+    const st = cleanNodeState({ settings: { disk_share_bytes: 5 * 2 ** 30 }, effective: { disk_share_bytes: 5 * 2 ** 30 } })!;
+    expect(st.settings.disk_share_bytes).toBe(5 * 2 ** 30);
+    expect(st.effective.disk_share_bytes).toBe(5 * 2 ** 30);
+    expect(cleanNodeState({ settings: {}, effective: { disk_share_bytes: "x" } })!.effective.disk_share_bytes).toBeNull();
+  });
 });
 
 describe("settings commands", () => {

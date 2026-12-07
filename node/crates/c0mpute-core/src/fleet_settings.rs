@@ -17,6 +17,9 @@
 //!   shards; the worker reads them at start, so the node drains running jobs
 //!   and restarts into the new setting. `--no-storage` / `--no-hosting` on the
 //!   command line, and `C0MPUTE_STORAGE` / `C0MPUTE_HOSTING`, still win.
+//! - `disk` (`disk_share_bytes`) is the operator's allotment of disk for the
+//!   network, in place of `[disk] share_bytes` in config.toml; read at start
+//!   like `storage`, so the node restarts into it.
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -45,10 +48,18 @@ pub struct FleetSettings {
     /// Store shards for the network.
     #[serde(default)]
     pub storage: Option<bool>,
+    /// The most disk this node gives the network, all together (overrides
+    /// `[disk] share_bytes`). None: config.toml decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_share_bytes: Option<u64>,
 }
 
+/// The smallest allotment a fleet command may set: below this a node can
+/// hardly hold one site.
+pub const MIN_DISK_SHARE_BYTES: u64 = 1 << 30;
+
 /// The fleet actions this module handles.
-pub const ACTIONS: [&str; 5] = ["models", "house-models", "uncensored", "hosting", "storage"];
+pub const ACTIONS: [&str; 6] = ["models", "house-models", "uncensored", "hosting", "storage", "disk"];
 
 pub fn handles(action: &str) -> bool {
     ACTIONS.contains(&action)
@@ -56,7 +67,7 @@ pub fn handles(action: &str) -> bool {
 
 /// Whether changing this action needs the worker to restart to take effect.
 pub fn needs_restart(action: &str) -> bool {
-    matches!(action, "hosting" | "storage")
+    matches!(action, "hosting" | "storage" | "disk")
 }
 
 /// Chat model ids: the same rule the inference spec applies.
@@ -92,6 +103,18 @@ pub fn applied(cur: &FleetSettings, action: &str, args: &Value) -> Result<FleetS
             return Err(format!("at most {MAX_MODELS} models"));
         }
         next.models = if list.is_empty() { None } else { Some(list) };
+        return Ok(next);
+    }
+    if action == "disk" {
+        next.disk_share_bytes = match &args["share_bytes"] {
+            // `{"share_bytes": null}` hands the allotment back to config.toml.
+            Value::Null if args.get("share_bytes").is_some() => None,
+            Value::Number(n) => match n.as_u64() {
+                Some(b) if b >= MIN_DISK_SHARE_BYTES => Some(b),
+                _ => return Err("disk: share_bytes is at least 1 GiB (1073741824)".into()),
+            },
+            _ => return Err("disk: args {\"share_bytes\": <bytes>|null}".into()),
+        };
         return Ok(next);
     }
     let on = match &args["on"] {
@@ -194,6 +217,9 @@ pub struct Effective {
     pub storage: bool,
     pub hosting: bool,
     pub storage_root: Option<PathBuf>,
+    /// The disk allotment the worker started with (`[disk] share_bytes` or
+    /// the fleet's `disk`), None when it sizes itself from the disk.
+    pub disk_share_bytes: Option<u64>,
 }
 
 static EFFECTIVE: RwLock<Option<Effective>> = RwLock::new(None);
@@ -246,6 +272,22 @@ mod tests {
         assert!(applied(&s(), "uncensored", &json!({})).is_err());
         assert!(applied(&s(), "uncensored", &json!({"on": "no"})).is_err());
         assert!(applied(&s(), "reboot", &json!({"on": true})).is_err());
+    }
+
+    #[test]
+    fn disk_share_set_cleared_and_checked() {
+        let gib = 1u64 << 30;
+        let a = applied(&s(), "disk", &json!({"share_bytes": 500 * gib})).unwrap();
+        assert_eq!(a.disk_share_bytes, Some(500 * gib));
+        assert!(needs_restart("disk"));
+        assert_eq!(applied(&a, "disk", &json!({"share_bytes": null})).unwrap().disk_share_bytes, None);
+        assert!(applied(&s(), "disk", &json!({"share_bytes": 1024})).is_err(), "under 1 GiB");
+        assert!(applied(&s(), "disk", &json!({"share_bytes": -1})).is_err());
+        assert!(applied(&s(), "disk", &json!({"share_bytes": "500GiB"})).is_err());
+        assert!(applied(&s(), "disk", &json!({})).is_err());
+        // An old file without the field still loads.
+        let old: FleetSettings = serde_json::from_str(r#"{"storage":true}"#).unwrap();
+        assert_eq!(old.disk_share_bytes, None);
     }
 
     #[test]

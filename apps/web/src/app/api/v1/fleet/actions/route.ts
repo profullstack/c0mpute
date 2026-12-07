@@ -14,6 +14,8 @@ export const dynamic = "force-dynamic";
  *   house-models | uncensored | hosting | storage {on: true | false | null}
  *   (hosting and storage restart the worker after running jobs finish; null
  *   hands the setting back to the node's own config)
+ *   disk {share_bytes: number | "500GiB" | null} (the most disk the node gives
+ *   the network, everything together; restarts the worker likewise)
  * Account-side (immediate):
  *   rename {label} | tag {tags} | untag {tags} | set-tags {tags} | cost {cost_usd_per_hour} | unlink
  * Every action is written to the audit log (GET /api/v1/fleet/audit).
@@ -24,7 +26,7 @@ export async function POST(req: Request) {
   if (!sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
   const body = (await req.json().catch(() => ({}))) as { action?: unknown; nodes?: unknown; tag?: unknown; all?: unknown; args?: unknown };
   const action = typeof body.action === "string" ? body.action : "";
-  if (!isFleetAction(action)) return json({ error: { message: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, name, rename, tag, untag, set-tags, cost or unlink", code: 400 } }, 400);
+  if (!isFleetAction(action)) return json({ error: { message: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, disk, name, rename, tag, untag, set-tags, cost or unlink", code: 400 } }, 400);
   const fleet = await fleetFor(user.id);
   const targets = selectNodes(fleet.nodes, body);
   if (typeof targets === "string") return json({ error: { message: targets, code: 400 } }, 400);
