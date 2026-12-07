@@ -72,6 +72,24 @@ c0mpute fleet token ls | revoke <id|name>`}
           <code>/api/v1/fleet/audit</code>. MCP: <code>fleet_list</code>, <code>fleet_action</code>, <code>fleet_earnings</code>. See <Link href="/docs#fleet">docs</Link>.
         </p>
       </section>
+
+      <section id="op" className="space-y-3">
+        <h2 className="text-lg accent">op (network operators)</h2>
+        <Code>
+{`c0mpute op kick <node> [reason] [--cooldown 60]   # drop it now; it reconnects by itself after the cooldown
+c0mpute op ban <node> [reason] [--for 7d]         # refused by every node, no job awards, until unbanned
+c0mpute op unban <node>
+c0mpute op bans [--all] [--json]                  # node, kind, reason, who, when, until`}
+        </Code>
+        <p>
+          IRC-style operator commands for c0mpute.com admin accounts. <code>&lt;node&gt;</code> is the 8-character id on{" "}
+          <Link href="/nodes">/nodes</Link> or a full peer id. Every node polls <code>GET /api/v1/network/bans/active</code> every 30 s and
+          closes and refuses connections to listed peers; gateways ignore their bids. API: <code>/api/v1/network/bans</code> (GET, POST,
+          DELETE) and <code>POST /api/v1/network/kick</code>. TUI: <code>/kick</code>, <code>/ban</code>, <code>/unban</code>,{" "}
+          <code>/bans</code>. MCP: <code>network_kick</code>, <code>network_ban</code>, <code>network_unban</code>, <code>network_bans</code>.
+          Every action is in the operator&apos;s audit log.
+        </p>
+      </section>
     </div>
   );
 }

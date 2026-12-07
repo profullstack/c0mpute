@@ -17,6 +17,7 @@ import type { GalleryService } from "../gallery/service";
 import { REFERRAL_TOOL_NAMES, REFERRAL_TOOLS, referralTool } from "../referrals-mcp";
 import { LIVE_TOOL_NAMES, LIVE_TOOLS, liveTool, type LiveMcpDeps } from "../live/mcp";
 import { FLEET_TOOL_NAMES, FLEET_TOOLS, fleetTool, type FleetMcpDeps } from "../accounts/mcp";
+import { NETWORK_TOOL_NAMES, NETWORK_TOOLS, networkTool, type NetworkMcpDeps } from "../network/mcp";
 import { WORKSPACE_TOOL_NAMES, WORKSPACE_TOOLS, workspaceTool, type WorkspaceMcpDeps } from "../workspace/mcp";
 import { EXPERTS_TOOL_NAMES, EXPERTS_TOOLS, expertsTool, type ExpertsMcpDeps } from "../experts/mcp";
 import { RENTAL_TOOL_NAMES, RENTAL_TOOLS, rentalTool } from "../rentals/mcp";
@@ -141,6 +142,8 @@ export type McpCtx = {
   gallery?: GalleryService;
   /** Fleet management (list_my_nodes, my_earnings, fleet_*), when wired. */
   fleet?: FleetMcpDeps;
+  /** Network operator tools (network_kick, network_ban, network_unban, network_bans), when wired. */
+  network?: NetworkMcpDeps;
   /** Workspaces (connect_list, workspace_files, workspace_run), when wired. */
   workspace?: WorkspaceMcpDeps;
   /** The Experts store (list_experts, ask_expert, experts_status), when wired. */
@@ -222,7 +225,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
       return null;
     }
     case "tools/list":
-      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
+      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
     case "tools/call": {
       const name = params.name as string;
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -324,6 +327,11 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         if (WORKSPACE_TOOL_NAMES.has(name)) {
           if (!ctx.workspace) return fail(id, -32602, `unknown tool: ${name}`);
           const r = await workspaceTool(name, args, ctx.user.id, ctx.workspace);
+          return ok(id, text(r.text, r.isError));
+        }
+        if (NETWORK_TOOL_NAMES.has(name)) {
+          if (!ctx.network) return fail(id, -32602, `unknown tool: ${name}`);
+          const r = await networkTool(name, args, ctx.network);
           return ok(id, text(r.text, r.isError));
         }
         if (FLEET_TOOL_NAMES.has(name)) {

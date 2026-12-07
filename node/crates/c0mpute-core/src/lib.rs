@@ -57,6 +57,7 @@ pub mod fd_limit;
 pub mod host_pressure;
 pub mod jobs_gateway;
 pub mod net_guard;
+pub mod network_bans;
 pub mod ocr;
 pub mod opendisk;
 pub mod payments;

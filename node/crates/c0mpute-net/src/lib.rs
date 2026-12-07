@@ -33,6 +33,7 @@ pub mod scallion_paths;
 pub mod scallion_relay;
 pub mod scallion_socks;
 pub mod scallion_stream;
+pub mod reconnect;
 pub mod swarm;
 pub mod topics;
 

@@ -433,6 +433,10 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
                             debug!(%job_id, bidder = %bid.bidder_peer_id, "buyer: bid from a worker that fails the bidder check ignored");
                             continue;
                         }
+                        if crate::network_bans::is_banned(&bid.bidder_peer_id) {
+                            debug!(%job_id, bidder = %bid.bidder_peer_id, "buyer: bid from a node the network operator banned ignored");
+                            continue;
+                        }
                         if auction.excluded_bidders.contains(&bid.bidder_peer_id) {
                             debug!(%job_id, bidder = %bid.bidder_peer_id, "buyer: bid from an excluded worker ignored");
                             continue;

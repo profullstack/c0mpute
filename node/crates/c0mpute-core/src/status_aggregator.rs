@@ -1351,6 +1351,8 @@ pub async fn run(bind: SocketAddr) -> Result<()> {
 
     let net: Arc<Libp2pNetwork> = Arc::new(Libp2pNetwork::spawn(net_cfg).await?);
     info!(peer_id = %net.peer_id(), "aggregator: libp2p network up");
+    // Seeds enforce the network operator's kick/ban list too.
+    crate::network_bans::start(net.clone());
 
     // Worker/role/tag counting via the shared capability registry.
     let registry = Registry::new();

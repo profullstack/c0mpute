@@ -4,6 +4,7 @@ import { CodeBlock } from "@/components/CodeBlock";
 import {
   duration,
   getNodesPayload,
+  withBans,
   NODE_GOAL,
   operatorEarnings,
   summarizeByType,
@@ -13,6 +14,7 @@ import { cardLabel, gpuFirst, gpuRows } from "@/lib/house-gpus";
 import { MARKET_FEE_PCT } from "@/lib/market";
 import { pageOg } from "@/lib/og";
 import { getNetworkEarnings } from "@/lib/earnings/network-server";
+import { bannedBoardIds } from "@/lib/network/server";
 
 const DESCRIPTION =
   "Every c0mpute node online right now: jobs each one ran in the last 24 hours by type, how long they took, what they earned, who runs each node and who invited them. The goal is 100,000 nodes.";
@@ -55,7 +57,8 @@ function ago(s: number): string {
 }
 
 export default async function NodesPage() {
-  const [p, earnings] = await Promise.all([getNodesPayload(), getNetworkEarnings().catch(() => null)]);
+  const [raw, earnings, banned] = await Promise.all([getNodesPayload(), getNetworkEarnings().catch(() => null), bannedBoardIds()]);
+  const p = withBans(raw, banned);
   const inf = earnings?.infernet ?? null;
   const money = (n: number) => (n >= 0.01 || n === 0 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
   const online = p.workers_online;
@@ -341,6 +344,11 @@ export default async function NodesPage() {
                         <Link href="/plugins#crowdgpt" className="block text-[var(--color-dim)] !border-0" title="Donates idle compute to CrowdGPT when it has no paid work">
                           donates idle to CrowdGPT
                         </Link>
+                      )}
+                      {n.banned && (
+                        <span className="block text-red-500 font-bold" title="Banned by a c0mpute network operator: refused by every node, wins no jobs">
+                          banned by network operator
+                        </span>
                       )}
                       {n.duplicate && (
                         <Link

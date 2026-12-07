@@ -268,6 +268,50 @@ impl Dm {
         self.0.serves
     }
 
+    /// Wait until a published key record (address `address`) should go out
+    /// again: `every` has passed, the swarm reconnected to the seeds, or the
+    /// mailboxes ranked for it changed (checked each minute, acted on at
+    /// most every [`PLACEMENT_RECHECK_MIN`]). Returns which.
+    pub async fn wait_for_republish(
+        &self,
+        address: &str,
+        every: Duration,
+        reconnects: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> &'static str {
+        let fp = address.get(..16).unwrap_or(address).to_string();
+        let placed = |peers: Vec<String>| {
+            let mut v = place(&fp, &peers, STORE_REPLICAS);
+            v.sort();
+            v
+        };
+        let start = Instant::now();
+        let before = placed(self.mailboxes().await);
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.tick().await;
+        loop {
+            let left = every.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return "refresh";
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(left) => return "refresh",
+                r = reconnects.changed() => {
+                    if r.is_ok() {
+                        return "reconnected";
+                    }
+                    // The network is gone for good: plain refreshes only.
+                    tokio::time::sleep(left).await;
+                    return "refresh";
+                }
+                _ = tick.tick() => {
+                    if start.elapsed() >= PLACEMENT_RECHECK_MIN && placed(self.mailboxes().await) != before {
+                        return "mailboxes changed";
+                    }
+                }
+            }
+        }
+    }
+
     pub fn stop(&self) {
         self.0.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -873,6 +917,8 @@ pub const NODE_DM_SECRET: &str = "node-dm.secret";
 /// How long the node's home and key records stay valid; refreshed well before.
 pub const NODE_RECORD_SECS: u64 = 30 * 86_400;
 const NODE_REPUBLISH: Duration = Duration::from_secs(6 * 3600);
+/// Soonest a change in the ranked mailboxes re-publishes a key.
+const PLACEMENT_RECHECK_MIN: Duration = Duration::from_secs(5 * 60);
 
 static NODE_DM_ADDRESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -940,6 +986,7 @@ pub fn serve_node_identity(dm: Dm, config_dir: PathBuf) {
         // the network yet" (2026-11-15).
         let mut retry = Duration::from_secs(30);
         let mut published = false;
+        let mut reconnects = dm.0.net.reconnects();
         loop {
             let now = unix_now();
             match HomeRecord::sign(&key, dm.peer_id(), now, NODE_RECORD_SECS) {
@@ -969,7 +1016,14 @@ pub fn serve_node_identity(dm: Dm, config_dir: PathBuf) {
                     published = true;
                 }
                 retry = Duration::from_secs(30);
-                tokio::time::sleep(NODE_REPUBLISH).await;
+                // Refresh every NODE_REPUBLISH, and at once when the swarm
+                // reconnects to the seeds (a kick, a seed restart, a blip) or
+                // the mailboxes ranked for this key change (one restarted,
+                // left or joined, and lost or never had the copy). Before
+                // this the key waited up to 6 h and `c0mpute dm send <node>`
+                // said "its key is not on the network yet" (2026-12-07).
+                let why = dm.wait_for_republish(&key.address(), NODE_REPUBLISH, &mut reconnects).await;
+                debug!(why, "secure-chat: re-publishing the node key");
             } else {
                 tokio::time::sleep(retry).await;
                 retry = (retry * 2).min(Duration::from_secs(600));
