@@ -52,7 +52,7 @@
 [module]
 id          = "live-stream"
 name        = "Live Stream — p2p HLS live streaming"
-version     = "0.3.180"
+version     = "0.3.181"
 kind        = "service"
 category    = "media"
 status      = "available"

@@ -7033,6 +7033,10 @@ fn effective_worker_roles(
 ) {
     if let Some(rs) = roles {
         cfg.roles = rs.iter().filter_map(|s| parse_role(s)).collect();
+    } else if cfg.dedicated_mac_host() {
+        // A rent-a-mac host runs nothing else (Apple SLA 3A(iii), DIP 0044):
+        // no default, GPU or disk-provider role joins it.
+        return;
     } else {
         for role in [
             Role::Storage,
@@ -7110,6 +7114,12 @@ mod live_default_tests {
     /// for it is covered in c0mpute-core's config tests.
     fn env_is_clean() -> bool {
         std::env::var_os("C0MPUTE_LIVE").is_none()
+    }
+
+    #[test]
+    fn a_dedicated_mac_host_keeps_only_rent() {
+        let file = "roles = [\"rent\"]\n[rent]\nkinds = [\"mac\"]\n";
+        assert_eq!(roles_for(None, false, file), vec![Role::Rent]);
     }
 
     #[test]
