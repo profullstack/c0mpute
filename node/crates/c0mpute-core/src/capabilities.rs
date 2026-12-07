@@ -133,6 +133,8 @@ pub fn role_tags(config: &Config) -> Vec<String> {
             // Docker works, a public address is known and a game image is
             // present (probed at most once a minute).
             Role::Gameserver => tags.extend(crate::gameserver::role_tags(config)),
+            // Only while coturn runs and answers STUN (DIP 0051).
+            Role::RtcRelay => tags.extend(crate::rtc_relay::role_tags()),
             // Rentals are assigned by c0mpute.com over the signed node poll, not auctioned.
             Role::Rent => {}
             // Exec jobs come the same way (DIP 0040).
@@ -757,6 +759,8 @@ async fn advertise(
         // How much this node seeds, when seeding is on (a summary; no node
         // reads another's).
         crate::seeding_node::attach(&mut hw);
+        // The TURN relay's address, key, health and capacity, while healthy.
+        crate::rtc_relay::attach(&mut hw);
         // Buyers holding queued jobs re-auction only on this marker, not on
         // every periodic ad (which would spend their retries for nothing).
         let freed_now = if freed { recently_freed() } else { serde_json::Map::new() };

@@ -36,8 +36,11 @@ export const SCOPE = "mcp";
  * It cannot spend, read the balance, or reach any other route: for an app
  * that only needs "Sign in with c0mpute". (No "openid": c0mpute issues no
  * id_token, so advertising it would promise OIDC we do not speak.)
+ * "call": short-lived TURN credentials for c0mpute relays (POST
+ * /api/v1/rtc/credentials, DIP 0051), so the person's calls connect through
+ * NAT. Relay minutes are free today; nothing else on the account.
  */
-export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing", "db", "profile"] as const;
+export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing", "db", "profile", "call"] as const;
 
 /**
  * Whether GET /api/v1/me may show this caller the balance: a session or full

@@ -45,6 +45,7 @@ pub mod embed;
 pub mod browse;
 pub mod desktop;
 pub mod gameserver;
+pub mod rtc_relay;
 pub mod rent;
 pub mod rent_mac;
 pub mod shell;

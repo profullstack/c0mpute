@@ -231,6 +231,11 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
                 gated(role, "no game image pulled (`c0mpute gameserver setup`)")
             }
         }
+        Role::RtcRelay => match c0mpute_core::rtc_relay::read_state_file() {
+            Some(s) if s.healthy => serving(role, Some(format!("{}:{} ({} allocations)", s.host.unwrap_or_default(), s.port, s.allocations))),
+            Some(s) => gated(role, s.reason.unwrap_or_else(|| "not healthy".into())),
+            None => gated(role, "starting: the worker starts coturn once it has a site key, a public address and the binary (`c0mpute rtc-relay doctor`)"),
+        },
         Role::Rent => match crate::rent_agent::last_readiness() {
             Some(r) if r.ready() => serving(role, Some(format!("{} at {}", r.kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(" + "), r.host.unwrap_or_default()))),
             Some(r) => gated(role, r.reason.unwrap_or_default()),

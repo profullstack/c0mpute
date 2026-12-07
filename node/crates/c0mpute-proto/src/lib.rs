@@ -266,6 +266,12 @@ pub enum Role {
     /// schemas (DBML <-> SQL) for c0mpute.com, which sells them per call. On
     /// by default; needs node 18+ or bun, served from a runner in the binary.
     Dbml,
+    /// TURN/STUN relay for calls (DIP 0051): supervise coturn with a per-node
+    /// secret c0mpute.com derives too, so it can mint short-lived credentials.
+    /// Never a default role: it relays strangers' call media and needs a
+    /// public address and open UDP ports. Config/CLI spelling: `rtc-relay`.
+    #[serde(rename = "rtc-relay", alias = "rtcrelay", alias = "turn")]
+    RtcRelay,
 }
 
 #[cfg(test)]

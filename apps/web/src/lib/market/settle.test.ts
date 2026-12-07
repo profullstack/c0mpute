@@ -94,6 +94,7 @@ describe("market settlement", () => {
     expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0)).toEqual({ charged: 0, unpaid: 0, own: 0, retry: 0 });
     expect(w.charges).toHaveLength(0);
     expect(settledElsewhere("infernet.inference")).toBe(true);
+    expect(settledElsewhere("call.relay")).toBe(true);
     expect(settledElsewhere("ffmpeg.transcode")).toBe(false);
   });
 
