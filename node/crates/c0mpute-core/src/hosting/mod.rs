@@ -534,6 +534,9 @@ pub const RPC_RECORD: &str = "hosting.record";
 #[derive(Clone)]
 pub struct Hosting(Arc<Inner>);
 
+/// Hosting nodes started in this process (see [`Hosting::machine`]).
+static HOSTS_IN_PROCESS: AtomicUsize = AtomicUsize::new(0);
+
 /// One hosting peer as this node last heard it ([`Hosting::peer_table`]).
 #[derive(Clone, Debug, Serialize)]
 pub struct PeerInfo {
@@ -638,6 +641,7 @@ impl Default for Options {
 impl Hosting {
     /// Subscribe to [`TOPIC`] and start the gossip, announce and repair loops.
     pub async fn start(net: Arc<Libp2pNetwork>, store: ChunkStore, opts: Options) -> Result<Self> {
+        let opts_hosts = opts.hosts;
         let catalog = opts
             .catalog_path
             .as_ref()
@@ -759,6 +763,9 @@ impl Hosting {
             moderation: opts.moderation,
             policy: std::sync::Mutex::new(policy_state),
         });
+        if opts_hosts {
+            HOSTS_IN_PROCESS.fetch_add(1, Ordering::Relaxed);
+        }
         let h = Hosting(inner);
         // Records seen before a restart (each re-verified).
         {
@@ -1134,11 +1141,12 @@ impl Hosting {
 
     /// This node's failure domain, for hosting nodes only (a publisher or a
     /// gateway holds no copies). Worked out once, off the async threads: the
-    /// disk lookup lists every mount. A pretend disk (tests running many
-    /// nodes in one process) is no failure domain: those nodes are told
-    /// apart by address.
+    /// disk lookup lists every mount. A pretend disk, or more than one
+    /// hosting node in this process (tests run a small network in one
+    /// process; a worker is one node), is no failure domain: those nodes
+    /// are told apart by address.
     async fn machine(&self) -> Option<String> {
-        if !self.0.hosts || self.0.disk_override.is_some() {
+        if !self.0.hosts || self.0.disk_override.is_some() || HOSTS_IN_PROCESS.load(Ordering::Relaxed) > 1 {
             return None;
         }
         if let Some(m) = self.0.machine.get() {
