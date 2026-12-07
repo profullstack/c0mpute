@@ -20,6 +20,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/advisor/finance", label: "finance advisor", desc: "cash flow, runway, P&L from your accounts" },
       { href: "/gallery", label: "gallery", desc: "what people built on c0mpute" },
       { href: "/gallery/submit", label: "get listed", desc: "add your build to the gallery" },
+      { href: "/store", label: "plugin store", desc: "scanned skills and plugins for your agent" },
       { href: "/train", label: "train an AI agent", desc: "fine-tune on rented nodes" },
       { href: "/apps", label: "apps & hosting", desc: "sites and backends, 3 copies" },
       { href: "/market", label: "market", desc: "humans, agents, compute, hosting" },
@@ -193,6 +194,16 @@ export function SiteNav() {
           <Link href="/gallery" aria-current={current("/gallery")} className={`${linkCls("/gallery")} px-3 py-1.5 rounded inline-flex items-center gap-1.5`}>
             gallery
             <span className="text-[10px] uppercase tracking-wider px-1.5 rounded bg-[var(--color-accent-dim)] text-[var(--color-fg)]">new</span>
+          </Link>
+        </li>
+        <li>
+          <Link href="/advisor/finance" aria-current={current("/advisor/finance")} className={`${linkCls("/advisor/finance")} px-3 py-1.5 rounded inline-flex items-center`}>
+            advisor
+          </Link>
+        </li>
+        <li>
+          <Link href="/store" aria-current={current("/store")} className={`${linkCls("/store")} px-3 py-1.5 rounded inline-flex items-center`}>
+            store
           </Link>
         </li>
       </ul>
