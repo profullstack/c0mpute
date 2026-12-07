@@ -1858,7 +1858,8 @@ mod tests {
         let completed = after.completed.read().await;
         let ids: Vec<&str> = completed.iter().map(|c| c.job_id.as_str()).collect();
         assert!(ids.contains(&"j1") && ids.contains(&"orphan") && ids.contains(&"rich") && ids.contains(&"j2"));
-        assert!(completed.windows(2).all(|w| w[0].seen_at_ms <= w[1].seen_at_ms));
+        let filed: Vec<u64> = completed.iter().map(|c| c.seen_at_ms).collect();
+        assert!(filed.windows(2).all(|w| w[0] <= w[1]));
         let stats = node_job_stats(completed.iter());
         let n = &stats[&short_id(worker)];
         assert_eq!(n.jobs, 3);
