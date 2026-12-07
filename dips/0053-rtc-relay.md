@@ -1,4 +1,4 @@
-# DIP 0051: `rtc-relay`, a TURN/STUN relay role for calls
+# DIP 0053: `rtc-relay`, a TURN/STUN relay role for calls
 
 Status: review (2026-12-07)
 

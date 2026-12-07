@@ -2,7 +2,7 @@
 
 A node with a public address can relay WebRTC calls that cannot connect peer to peer: it runs coturn
 (TURN/STUN) under the worker, and c0mpute.com hands callers short-lived credentials for it. Off by default.
-Design, trust model and abuse limits: [DIP 0051](../dips/0051-rtc-relay.md).
+Design, trust model and abuse limits: [DIP 0053](../dips/0053-rtc-relay.md).
 
 ## Run a relay
 

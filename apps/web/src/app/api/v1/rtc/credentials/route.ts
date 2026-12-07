@@ -19,7 +19,7 @@ function turnAccount(id: string): string {
 
 /**
  * POST (or GET) /api/v1/rtc/credentials {ttl?, region?, limit?}: short-lived
- * TURN credentials for healthy c0mpute relays near the caller (DIP 0051).
+ * TURN credentials for healthy c0mpute relays near the caller (DIP 0053).
  * Each relay has its own secret, so each `ice_servers` TURN entry carries its
  * own `credential`; pass the whole list to `new RTCPeerConnection({ iceServers })`.
  * `ttl` is seconds (60 to 3600, default 600). `region` prefers relays that

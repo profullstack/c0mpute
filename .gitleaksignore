@@ -56,7 +56,7 @@ c429b7a6b38238f67f348c2323c1fbff41348a5e:node/crates/c0mpute-core/src/webhook.rs
 # `feat/389-openvpn-gateway` until that branch is deleted.
 fe6af36d356b798ecc9175ef7b9a101ef75f7ceb:node/crates/c0mpute-net/src/scallion_clients.rs:private-key:386
 fe6af36d356b798ecc9175ef7b9a101ef75f7ceb:node/crates/c0mpute-net/src/scallion_clients.rs:private-key:405
-# rtc-relay (DIP 0051) test vectors: a TURN secret derived from fixed public test keys (bytes 0..63) and
+# rtc-relay (DIP 0053) test vectors: a TURN secret derived from fixed public test keys (bytes 0..63) and
 # a relay public key. Not secrets; renamed in the next commit so the scanner stops matching them.
 15b548d1f342f33b28323927a76c654c45487c05:apps/web/src/lib/rtc/turn.test.ts:generic-api-key:23
 15b548d1f342f33b28323927a76c654c45487c05:node/crates/c0mpute-core/src/status_aggregator.rs:generic-api-key:2132

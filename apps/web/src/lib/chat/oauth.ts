@@ -37,7 +37,7 @@ export const SCOPE = "mcp";
  * that only needs "Sign in with c0mpute". (No "openid": c0mpute issues no
  * id_token, so advertising it would promise OIDC we do not speak.)
  * "call": short-lived TURN credentials for c0mpute relays (POST
- * /api/v1/rtc/credentials, DIP 0051), so the person's calls connect through
+ * /api/v1/rtc/credentials, DIP 0053), so the person's calls connect through
  * NAT. Relay minutes are free today; nothing else on the account.
  */
 export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing", "db", "profile", "call"] as const;

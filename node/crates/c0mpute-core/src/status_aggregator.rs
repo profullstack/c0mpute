@@ -97,7 +97,7 @@ const KNOWN_WORKLOADS: &[&str] = &[
     // signed receipt per stream per minute here (`live::meter`), credited to
     // it as one job.
     crate::live::meter::WORKLOAD,
-    // DIP 0051: TURN relays for calls. Not an auction either: each relay
+    // DIP 0053: TURN relays for calls. Not an auction either: each relay
     // gossips a signed receipt per account per minute (`rtc_relay`).
     crate::rtc_relay::WORKLOAD,
 ];
@@ -292,7 +292,7 @@ struct JobState {
     /// Live streams seen (from their signed records) and relay receipts
     /// already credited.
     live: RwLock<crate::live::meter::Book>,
-    /// TURN relay receipts already credited (DIP 0051).
+    /// TURN relay receipts already credited (DIP 0053).
     calls: RwLock<crate::rtc_relay::Book>,
     /// Where each filed job is also written, when a database is configured
     /// ([`crate::aggregator_store`]).
@@ -421,7 +421,7 @@ impl JobState {
     }
 
     /// A TURN relay's signed receipt for one account and one minute: file it
-    /// as a completed `call.relay` job credited to that relay (DIP 0051).
+    /// as a completed `call.relay` job credited to that relay (DIP 0053).
     async fn on_call_message(&self, source: Option<String>, data: &[u8]) {
         let Some(receipt) = crate::rtc_relay::parse_receipt(data) else {
             return;
@@ -451,7 +451,7 @@ impl JobState {
             latency_s: None,
             credit: Some((c.peer, credited_price(c.paid_usd))),
             // Live relays are settled per stream by the site (DIP-0019);
-            // call relays per account by the site, once charged (DIP 0051).
+            // call relays per account by the site, once charged (DIP 0053).
             buyer: None,
             billed_elsewhere: false,
         };
@@ -719,7 +719,7 @@ struct NodeRow {
     /// What the node offers as storage (`free_bytes`, `total_bytes`,
     /// `per_gib_month`), when it runs the storage role. Numbers only.
     storage: Option<serde_json::Value>,
-    /// The TURN/STUN relay the node runs (DIP 0051): its operator-published
+    /// The TURN/STUN relay the node runs (DIP 0053): its operator-published
     /// address, ports, public key, health and capacity. Re-validated; absent
     /// unless the relay is healthy.
     #[serde(skip_serializing_if = "Option::is_none")]
