@@ -81,6 +81,13 @@ const KNOWN_WORKLOADS: &[&str] = &[
     "music.txt2music",
     "video.txt2vid",
     "video.img2vid",
+    // Crawls, embeddings and captchas: workers ran them, and /nodes showed
+    // none of it, because a job on a topic not listed here is never counted
+    // (2026-12-07).
+    "crawl.fetch",
+    "crawl.screenshot",
+    "embed.text",
+    "captcha.solve",
     // DIP 0033: builds and container jobs for trusted buyers.
     "container.run",
     // DIP 0019: live-stream relays. Not an auction: each relay gossips a

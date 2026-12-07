@@ -559,6 +559,8 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
         },
         last_won_ms: last_wins(&auction.workload_type),
         preferred: auction.preferred_bidders.clone(),
+        // Only a chat turn has someone watching the seconds.
+        patient: auction.workload_type != crate::inference::WORKLOAD,
     };
     let tied = crate::routing::rank_with(&mut bids, auction.policy, auction.deadline.as_secs(), &hints);
     // Comparable bids share the work: a weighted draw among the near-best
