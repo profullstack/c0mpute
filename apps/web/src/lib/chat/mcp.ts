@@ -20,6 +20,8 @@ import { FLEET_TOOL_NAMES, FLEET_TOOLS, fleetTool, type FleetMcpDeps } from "../
 import { NETWORK_TOOL_NAMES, NETWORK_TOOLS, networkTool, type NetworkMcpDeps } from "../network/mcp";
 import { WORKSPACE_TOOL_NAMES, WORKSPACE_TOOLS, workspaceTool, type WorkspaceMcpDeps } from "../workspace/mcp";
 import { SANDBOX_TOOL_NAMES, SANDBOX_TOOLS, sandboxTool } from "../sandbox/mcp";
+import { GRID_TOOL_NAMES, GRID_TOOLS, gridTool } from "../grid/mcp";
+import type { GridService } from "../grid/service";
 import type { SandboxService } from "../sandbox/service";
 import { EXPERTS_TOOL_NAMES, EXPERTS_TOOLS, expertsTool, type ExpertsMcpDeps } from "../experts/mcp";
 import { RENTAL_TOOL_NAMES, RENTAL_TOOLS, rentalTool } from "../rentals/mcp";
@@ -150,6 +152,8 @@ export type McpCtx = {
   workspace?: WorkspaceMcpDeps;
   /** Agent sandboxes (sandbox_create, sandbox_exec, sandbox_files, ...), when wired. */
   sandboxes?: SandboxService;
+  /** Grid gateway: capped API keys, teams, usage (grid_*), when wired. */
+  grid?: GridService;
   /** The Experts store (list_experts, ask_expert, experts_status), when wired. */
   experts?: ExpertsMcpDeps;
   /** Rent-a-shell / rent-a-desktop (DIP 0038). */
@@ -229,7 +233,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
       return null;
     }
     case "tools/list":
-      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.sandboxes ? SANDBOX_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
+      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.sandboxes ? SANDBOX_TOOLS : []), ...(ctx.grid ? GRID_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
     case "tools/call": {
       const name = params.name as string;
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -326,6 +330,11 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         if (REFERRAL_TOOL_NAMES.has(name)) {
           // ctx.upstream is already bound to this person (their CoinPay sub).
           const r = await referralTool(name, ctx.upstream);
+          return ok(id, text(r.text, r.isError));
+        }
+        if (GRID_TOOL_NAMES.has(name)) {
+          if (!ctx.grid) return fail(id, -32602, `unknown tool: ${name}`);
+          const r = await gridTool(name, args, ctx.user.id, ctx.grid);
           return ok(id, text(r.text, r.isError));
         }
         if (SANDBOX_TOOL_NAMES.has(name)) {
