@@ -133,6 +133,12 @@ pub struct Hints {
     /// asked-for model (or better) and is as GPU as the best of them; when the
     /// preferred node does not bid, nothing changes.
     pub preferred: Vec<String>,
+    /// Nobody is waiting on this job by the second (speech, images, music,
+    /// crawls, embeddings, transcodes: everything but a chat turn). Its award
+    /// is shared among bids up to [`PATIENT_ETA_RATIO`] slower than the top
+    /// one instead of [`NEAR_BEST_ETA_RATIO`], so the fastest node does not
+    /// take every such job while the others sit idle.
+    pub patient: bool,
 }
 
 /// A bid from a preferred bidder that is not a smaller alternative.
@@ -234,6 +240,13 @@ pub fn rank_with(bids: &mut [JobBid], policy: SelectionPolicy, deadline_secs: u6
 /// Bids whose ETA is within this ratio of the top bid's share the draw.
 pub const NEAR_BEST_ETA_RATIO: f64 = 1.5;
 
+/// The same, for a job nobody waits on by the second ([`Hints::patient`]).
+pub const PATIENT_ETA_RATIO: f64 = 6.0;
+
+/// The least a pricier bid keeps of its draw weight next to the cheapest bid
+/// in the draw: price moves the odds, it never shuts a bidder out.
+const PRICE_WEIGHT_FLOOR: f64 = 0.25;
+
 /// Weight kept by the near-best bidder that won from this buyer most
 /// recently, so back-to-back jobs lean towards the others.
 const RECENT_WINNER_WEIGHT: f64 = 0.5;
@@ -250,6 +263,7 @@ pub fn near_best(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64,
     }
     let top_eta = top.eta_seconds.max(1) as f64;
     let top_down = is_downgrade(top, hints);
+    let ratio = if hints.patient { PATIENT_ETA_RATIO } else { NEAR_BEST_ETA_RATIO };
     ranked
         .iter()
         .enumerate()
@@ -257,7 +271,7 @@ pub fn near_best(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64,
             *i == 0
                 || (!is_overloaded(b, deadline_secs)
                     && (top_down || !is_downgrade(b, hints))
-                    && b.eta_seconds.max(1) as f64 <= top_eta * NEAR_BEST_ETA_RATIO)
+                    && b.eta_seconds.max(1) as f64 <= top_eta * ratio)
         })
         .map(|(i, _)| i)
         .collect()
@@ -268,9 +282,23 @@ fn draw_weight(bid: &JobBid) -> f64 {
     (1.0 / bid.eta_seconds.max(1) as f64) * (1.0 - 0.8 * f64::from(load_of(bid)))
 }
 
+/// How much of its draw weight a bid keeps for its price: all of it for the
+/// cheapest bid in the draw, `cheapest / price` for a dearer one, never under
+/// [`PRICE_WEIGHT_FLOOR`]. Free bids count as the cheapest.
+///
+/// Before 2026-12-07 price was only the last tie-breaker, after ETA to the
+/// second, so a node that lowered its price to win work (the market learner
+/// in `pricing`) won nothing more for it.
+fn price_weight(bid: &JobBid, cheapest: f64) -> f64 {
+    if !bid.price_usd.is_finite() || bid.price_usd <= 0.0 || cheapest <= 0.0 || bid.price_usd <= cheapest {
+        return 1.0;
+    }
+    (cheapest / bid.price_usd).clamp(PRICE_WEIGHT_FLOOR, 1.0)
+}
+
 /// Which ranked bid to award: a weighted draw among [`near_best`] (weight
-/// 1/ETA times free capacity, halved for the most recent winner among them).
-/// `rnd` returns uniform numbers in [0, 1).
+/// 1/ETA times free capacity times [`price_weight`], halved for the most
+/// recent winner among them). `rnd` returns uniform numbers in [0, 1).
 ///
 /// Before 2026-11-30 the top-ranked bid always won, so with one chat at a
 /// time every qwen2.5:0.5b job went to the single GPU bidder (eta 6-12 s)
@@ -285,10 +313,16 @@ pub fn spread_pick(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u6
         .copied()
         .filter(|&i| last_won(&ranked[i], hints) > 0)
         .max_by_key(|&i| last_won(&ranked[i], hints));
+    let cheapest = pool
+        .iter()
+        .map(|&i| ranked[i].price_usd)
+        .filter(|p| p.is_finite() && *p >= 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let cheapest = if cheapest.is_finite() { cheapest } else { 0.0 };
     let mut chosen = 0;
     let mut best = f64::NEG_INFINITY;
     for &i in &pool {
-        let mut w = draw_weight(&ranked[i]);
+        let mut w = draw_weight(&ranked[i]) * price_weight(&ranked[i], cheapest);
         if Some(i) == recent {
             w *= RECENT_WINNER_WEIGHT;
         }
@@ -365,6 +399,40 @@ mod spread_tests {
     fn a_much_slower_bid_never_shares() {
         let bids = vec![bid("gpu", 8, Some(true), Some(0.0)), bid("cpu", 60, None, Some(0.0))];
         assert_eq!(tally(bids, 200, &Hints::default()).get("cpu"), None);
+    }
+
+    #[test]
+    fn a_job_nobody_waits_on_is_shared_with_slower_nodes_too() {
+        // 8 s against 40 s: a chat turn stays with the fast node, a patient
+        // job (speech, an image, a crawl) is shared, the fast node most.
+        let bids = || vec![bid("gpu", 8, Some(true), Some(0.0)), bid("cpu-a", 40, None, Some(0.0)), bid("cpu-b", 45, None, Some(0.0))];
+        assert_eq!(tally(bids(), 300, &Hints::default()).len(), 1, "a chat turn is not sent to a node five times slower");
+        let patient = Hints { patient: true, ..Hints::default() };
+        let wins = tally(bids(), 3000, &patient);
+        for peer in ["gpu", "cpu-a", "cpu-b"] {
+            assert!(wins.get(peer).copied().unwrap_or(0) > 100, "{peer} got {wins:?}");
+        }
+        assert!(wins["gpu"] > wins["cpu-a"], "{wins:?}");
+        // Past the patient ratio a bid still does not share.
+        let far = vec![bid("gpu", 8, Some(true), Some(0.0)), bid("cpu", 60, None, Some(0.0))];
+        assert_eq!(tally(far, 300, &patient).get("cpu"), None);
+    }
+
+    #[test]
+    fn a_cheaper_bid_wins_more_of_the_draw_and_a_dearer_one_is_never_shut_out() {
+        // Same ETA, same load: only the price differs.
+        let mut cheap = bid("cheap", 10, None, Some(0.0));
+        cheap.price_usd = 0.003;
+        let mut dear = bid("dear", 10, None, Some(0.0));
+        dear.price_usd = 0.006;
+        let wins = tally(vec![dear.clone(), cheap.clone()], 3000, &Hints::default());
+        assert!(wins["cheap"] > wins["dear"] + 500, "half the price, about twice the jobs: {wins:?}");
+        assert!(wins["dear"] > 500, "{wins:?}");
+        // A hundred times dearer keeps the floor share, not zero.
+        dear.price_usd = 0.3;
+        let wins = tally(vec![dear, cheap], 3000, &Hints::default());
+        assert!(wins.get("dear").copied().unwrap_or(0) > 300, "{wins:?}");
+        assert_eq!(price_weight(&bid("free", 10, None, None), 0.0), 1.0);
     }
 
     #[test]
@@ -581,6 +649,7 @@ mod tests {
             upgrades: upgrades.iter().map(|m| m.to_string()).collect(),
             last_won_ms: won.iter().map(|(p, t)| (p.to_string(), *t)).collect(),
             preferred: Vec::new(),
+            patient: false,
         }
     }
 
