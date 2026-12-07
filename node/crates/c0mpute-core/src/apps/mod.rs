@@ -34,6 +34,7 @@ pub mod record;
 pub mod runtime;
 pub mod snapshot;
 pub mod stream;
+pub mod sock;
 pub mod usage;
 
 use std::collections::{HashMap, HashSet};
@@ -58,7 +59,7 @@ use tracing::{debug, info, warn};
 use crate::hosting::Hosting;
 use crate::hosting::dns;
 use crate::temporal::crypto;
-use placement::{AppRole, HeldApp, NodeView, Primary, SnapRef};
+use placement::{AppRole, HeldApp, NodeView, Primary, SnapRef, WalPos};
 use record::{AppRecord, ImageSource};
 use snapshot::{AppSecrets, SnapManifest};
 
@@ -220,6 +221,25 @@ struct Local {
     /// Why this node last stopped the app itself (over its disk limit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// A streaming app ([`sock`]): the version a follower container runs
+    /// here on (standby only).
+    #[serde(skip)]
+    follower_seq: Option<u64>,
+    #[serde(skip)]
+    follow_failures: u32,
+    #[serde(skip)]
+    follow_retry_at: Option<Instant>,
+    /// The epoch of the primary this follower last streamed WAL from, and
+    /// when (unix seconds): what a failover by WAL position trusts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    followed: Option<(u64, u64)>,
+    /// This copy's WAL position, as gossiped ([`placement::WalPos`]).
+    #[serde(skip)]
+    wal: Option<WalPos>,
+    /// Elected for holding the most WAL: start as primary on the follower's
+    /// own volume (its Postgres promotes) instead of restoring a snapshot.
+    #[serde(skip)]
+    promote: bool,
 }
 
 impl Local {
@@ -245,6 +265,12 @@ impl Local {
             standby_ready: false,
             cooloff_until: None,
             error: None,
+            follower_seq: None,
+            follow_failures: 0,
+            follow_retry_at: None,
+            followed: None,
+            wal: None,
+            promote: false,
         }
     }
 
@@ -274,6 +300,7 @@ impl Local {
             healthy: self.healthy,
             has_secrets: self.has_secrets(),
             ready: self.ready() && !self.cooling_off(),
+            wal: self.wal.clone(),
         }
     }
 }
@@ -355,6 +382,26 @@ struct Inner {
     streams: std::sync::atomic::AtomicBool,
     held_streams: stream::Held,
     gate: stream::Gate,
+    /// Where streaming apps' control directories live (`<dir>/ctl/<app>`),
+    /// `None` without a data dir (no streaming then).
+    ctl_base: Option<PathBuf>,
+    /// The follower listeners of streaming apps this node is a standby of.
+    followers: std::sync::Mutex<HashMap<String, Follower>>,
+}
+
+/// One follower's listener ([`sock::bind_follower`]): every connection its
+/// container makes becomes a stream to `target`, the primary of the moment.
+struct Follower {
+    target: Arc<std::sync::Mutex<Option<(String, u64)>>>,
+    /// The epoch of a tunnel carrying WAL right now, and when bytes last came.
+    live: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// Options for [`Apps::start`].
@@ -570,14 +617,46 @@ pub struct HolderState {
     pub healthy: bool,
     /// On the record's current version.
     pub current: bool,
+    /// A streaming app: this copy's WAL position (DIP 0047 phase 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal: Option<WalPos>,
+    /// A streaming standby: bytes of WAL the primary has that it has not
+    /// replayed, and the replay delay, as the primary reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag_ms: Option<u64>,
+    /// A streaming standby: the primary waits for it to commit (`sync`,
+    /// `quorum`), or not (`async`, `potential`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_state: Option<String>,
 }
 
 fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<HolderState> {
+    // The primary's own report of its standbys is the one to trust for lag.
+    let standbys: Vec<placement::StandbyLag> = view
+        .values()
+        .filter_map(|n| n.apps.get(&rec.app_id))
+        .filter(|a| a.role == AppRole::Primary)
+        .max_by_key(|a| a.epoch)
+        .and_then(|a| a.wal.as_ref())
+        .map(|w| w.standbys.clone())
+        .unwrap_or_default();
     placement::holders(&rec.app_id, view)
         .into_iter()
         .filter_map(|p| {
             let a = view.get(&p)?.apps.get(&rec.app_id)?;
+            let lag = (a.role == AppRole::Standby)
+                .then(|| {
+                    let tag = placement::standby_tag(&p);
+                    standbys.iter().find(|s| s.tag == tag).cloned()
+                })
+                .flatten();
             Some(HolderState {
+                wal: a.wal.clone(),
+                lag_bytes: lag.as_ref().map(|l| l.lag_bytes),
+                lag_ms: lag.as_ref().and_then(|l| l.lag_ms),
+                sync_state: lag.map(|l| l.sync_state),
                 seq: a.seq,
                 role: a.role,
                 epoch: a.epoch,
@@ -609,6 +688,54 @@ fn fail_fast(was_healthy: bool, unhealthy: u32, standby_ready: bool) -> bool {
 
 /// A not-serving answer: the gateway tries the app's next holder, and the
 /// visitor only ever sees it when none serves.
+/// One connection from a follower's Postgres: a [`sock::PROTOCOL`] stream to
+/// the primary's node, then bytes both ways. `live` notes the epoch and time
+/// whenever WAL (any byte) arrives from the primary.
+async fn follower_session(
+    net: &Libp2pNetwork,
+    app_id: &str,
+    peer: &str,
+    epoch: u64,
+    unix: tokio::net::UnixStream,
+    live: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+) -> Result<()> {
+    use futures::AsyncWriteExt;
+    let pid: c0mpute_net::PeerId = peer.parse().context("primary is not a peer id")?;
+    let timeout = Duration::from_secs(20);
+    net.reach(pid, timeout).await.context("could not reach the primary")?;
+    let mut s = tokio::time::timeout(timeout, async {
+        net.stream_control()
+            .open_stream(pid, c0mpute_net::libp2p::StreamProtocol::new(sock::PROTOCOL))
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    })
+    .await
+    .context("timed out opening a tunnel to the primary")??;
+    let mut hello = serde_json::to_vec(&sock::Hello {
+        v: 1,
+        app_id: app_id.to_string(),
+        epoch,
+        purpose: sock::Purpose::Replication,
+    })?;
+    hello.push(b'\n');
+    s.write_all(&hello).await?;
+    s.flush().await?;
+    let reply = tokio::time::timeout(timeout, crate::desktop::read_line(&mut s, sock::MAX_HELLO))
+        .await
+        .context("the primary did not answer")??;
+    if reply != "ok" {
+        anyhow::bail!("the primary refused: {reply}");
+    }
+    let (down, up) = sock::pipe(s, unix, |_| {
+        if let Ok(mut l) = live.lock() {
+            *l = Some((epoch, now_secs()));
+        }
+    })
+    .await;
+    debug!(app = %app_id, %peer, down, up, "apps: follower tunnel closed");
+    Ok(())
+}
+
 fn not_serving(msg: &str) -> proxy::HttpResp {
     proxy::HttpResp {
         status: 503,
@@ -814,6 +941,8 @@ impl Apps {
             streams: std::sync::atomic::AtomicBool::new(false),
             held_streams: stream::Held::default(),
             gate: stream::Gate::default(),
+            ctl_base: opts.dir.clone(),
+            followers: std::sync::Mutex::new(HashMap::new()),
         }));
         net.subscribe(TOPIC)
             .await
@@ -828,6 +957,9 @@ impl Apps {
         a.spawn_gossip_reader();
         a.spawn_announcer();
         a.spawn_supervisor();
+        if hosts && a.0.ctl_base.is_some() {
+            a.spawn_tunnels();
+        }
         if let Some(reg) = opts.registry {
             a.spawn_linker(reg);
         }
@@ -1566,18 +1698,30 @@ impl Apps {
         if rec.state_path.is_none() {
             return self.step_stateless(rec, role, running_seq, host_port).await || changed;
         }
+        if rec.streams() {
+            self.refresh_wal(&id).await;
+        }
         match placement::primary(&id, rec.needs_secrets(), view) {
             Primary::Running { peer, .. } if peer == self.0.me => {
                 // Primary: keep it running the current version, healthy, snapshotted.
+                self.stop_listener(&id);
+                let promote = self.0.local.read().await.get(&id).is_some_and(|l| l.promote);
                 if running_seq == Some(rec.seq) {
                     if self.health_failover_due(&id, rec, view).await {
                         changed |= self.hand_over_unhealthy(&id).await;
                     } else if let Some(port) = host_port {
                         changed |= self.keep_running(&id, rec, port, snap_due).await;
+                        if rec.streams() {
+                            self.primary_upkeep(rec, view).await;
+                        }
                     }
                 } else if rec.needs_secrets() && !has_secrets {
                     // Nothing to start it with: wait for a holder (or the
                     // owner's machine) to seal the secrets here.
+                } else if promote {
+                    // Elected for its WAL: its own follower volume is the
+                    // newest state, whatever the snapshots say.
+                    self.spawn_start(id, None);
                 } else if self.behind_snapshot(rec, view).await {
                     // (Re)start from the newest state any live holder has;
                     // pull it first when that is not this node.
@@ -1586,16 +1730,28 @@ impl Apps {
                     self.spawn_start(id, placement::newest_snapshot(&rec.app_id, view));
                 }
             }
-            Primary::Running { epoch, .. } => {
+            Primary::Running { peer, epoch } => {
                 // Someone else runs it. If this node thought it did, step down.
                 changed |= self.step_down(&id, epoch).await;
                 self.maybe_fetch_snapshot(rec, view).await;
+                if self.can_stream(rec).await {
+                    changed |= self.follow(rec, &peer, epoch).await;
+                } else {
+                    self.stop_follower(&id).await;
+                }
             }
             Primary::Elect { peer, epoch } if peer == self.0.me => {
                 if self.0.started.elapsed() >= self.0.timing.warmup || role == AppRole::Primary {
-                    info!(app = %id, epoch, "apps: promoting to primary");
+                    let streams = rec.streams();
                     let mut local = self.0.local.write().await;
                     if let Some(l) = local.get_mut(&id) {
+                        // Elected for the WAL its follower holds (it streamed
+                        // from the primary just before this epoch): start on
+                        // that volume. Otherwise the newest snapshot, as ever.
+                        l.promote = streams
+                            && l.follower_seq.is_some()
+                            && l.wal.as_ref().is_some_and(|w| w.epoch + 1 == epoch && w.streamed_at > 0);
+                        info!(app = %id, epoch, from_wal = l.promote, "apps: promoting to primary");
                         l.role = AppRole::Primary;
                         l.epoch = epoch;
                         l.running_seq = None;
@@ -1637,6 +1793,320 @@ impl Apps {
             let _ = runtime::remove(id).await;
         }
         stepped_down
+    }
+
+    // ── streaming between holders (DIP 0047 phase 2, `sock`) ────────────
+
+    fn ctl(&self, id: &str) -> Option<sock::CtlDir> {
+        self.0.ctl_base.as_ref().map(|b| sock::CtlDir::new(b, id))
+    }
+
+    /// This node can run `rec` as a streaming app: the record asks for it,
+    /// this node has a data dir for the control sockets (short enough for a
+    /// socket path), and apps run as plain containers here (a VM per app has
+    /// no shared Unix sockets with the host). Anything else and the app runs
+    /// here exactly as before (snapshots only), and this copy reports no WAL
+    /// state, which keeps failover on snapshots for every holder.
+    async fn can_stream(&self, rec: &AppRecord) -> bool {
+        if !rec.streams() || !self.0.hosts {
+            return false;
+        }
+        let Some(ctl) = self.ctl(&rec.app_id) else { return false };
+        ctl.fits() && matches!(self.app_runtime().await, Ok(None))
+    }
+
+    /// The mounts and env a streaming app's container gets.
+    fn stream_opts(&self, rec: &AppRecord, role: AppRole, epoch: u64, create: &mut runtime::CreateOpts) -> Result<()> {
+        let ctl = self.ctl(&rec.app_id).context("no control directory")?;
+        ctl.prepare().with_context(|| format!("prepare {}", ctl.root().display()))?;
+        create.extra_args.extend(ctl.mount_args());
+        let role = match role {
+            AppRole::Primary => "primary",
+            AppRole::Standby => "standby",
+        };
+        create.extra_env.insert("C0MPUTE_ROLE".into(), role.into());
+        create.extra_env.insert("C0MPUTE_EPOCH".into(), epoch.to_string());
+        create.extra_env.insert("C0MPUTE_NODE_TAG".into(), placement::standby_tag(&self.0.me));
+        create.extra_env.insert("C0MPUTE_CTL".into(), sock::MOUNT_ROOT.into());
+        Ok(())
+    }
+
+    /// This copy's WAL position from what its container last wrote and what
+    /// the tunnel saw, for the next announcement.
+    async fn refresh_wal(&self, id: &str) {
+        let Some(ctl) = self.ctl(id) else { return };
+        let st = sock::read_status(&ctl);
+        let live = self
+            .0
+            .followers
+            .lock()
+            .ok()
+            .and_then(|f| f.get(id).and_then(|f| f.live.lock().ok().and_then(|l| *l)));
+        let now = now_secs();
+        let mut local = self.0.local.write().await;
+        let Some(l) = local.get_mut(id) else { return };
+        // Streaming through a tunnel to the primary of `epoch` right now.
+        if let (Some((epoch, _)), Some(st)) = (live, st.as_ref())
+            && l.role == AppRole::Standby
+            && st.streaming
+            && st.at / 1000 + 30 >= now
+        {
+            l.followed = Some((epoch, now));
+        } else if let Some((epoch, at)) = live
+            && l.role == AppRole::Standby
+            && l.followed.is_none_or(|(_, t)| at > t)
+        {
+            l.followed = Some((epoch, at));
+        }
+        let running = match l.role {
+            AppRole::Primary => l.running_seq.is_some(),
+            AppRole::Standby => l.follower_seq.is_some() || l.followed.is_some(),
+        };
+        l.wal = if running {
+            sock::wal_pos(l.role, l.epoch, st.as_ref(), l.followed, now.saturating_mul(1000))
+        } else {
+            None
+        };
+    }
+
+    /// Primary of a streaming app: tell its container which standbys count
+    /// for a synchronous commit (the holders of the moment).
+    async fn primary_upkeep(&self, rec: &AppRecord, view: &HashMap<String, NodeView>) {
+        self.refresh_wal(&rec.app_id).await;
+        let Some(ctl) = self.ctl(&rec.app_id) else { return };
+        let mut tags: Vec<String> = placement::holders(&rec.app_id, view)
+            .into_iter()
+            .filter(|p| *p != self.0.me)
+            .map(|p| placement::standby_tag(&p))
+            .collect();
+        tags.sort();
+        if let Err(e) = sock::write_standbys(&ctl, &tags) {
+            debug!(app = %rec.app_id, err = %e, "apps: could not write standbys.json");
+        }
+    }
+
+    /// Standby of a streaming app: keep a follower container running here,
+    /// its socket tunnelled to the primary `peer` at `epoch`.
+    async fn follow(&self, rec: &AppRecord, peer: &str, epoch: u64) -> bool {
+        let id = &rec.app_id;
+        let Some(ctl) = self.ctl(id) else { return false };
+        if let Err(e) = self.ensure_listener(id, &ctl, peer, epoch) {
+            warn!(app = %id, err = %e, "apps: follower socket");
+            return false;
+        }
+        self.refresh_wal(id).await;
+        let (start, busy) = {
+            let local = self.0.local.read().await;
+            let Some(l) = local.get(id) else { return false };
+            let can = l.ready() && (!rec.needs_secrets() || l.has_secrets()) && l.role == AppRole::Standby;
+            let due = l.follow_retry_at.is_none_or(|t| Instant::now() >= t);
+            (can && due && l.follower_seq != Some(rec.seq), l.busy)
+        };
+        if busy {
+            return false;
+        }
+        let running = self.0.local.read().await.get(id).and_then(|l| l.follower_seq).is_some();
+        if running && !start && !runtime::running(id).await {
+            warn!(app = %id, "apps: follower container stopped; restarting");
+            if let Some(l) = self.0.local.write().await.get_mut(id) {
+                l.follower_seq = None;
+            }
+            return true;
+        }
+        if start {
+            self.spawn_follower_start(id.clone(), epoch);
+        }
+        false
+    }
+
+    fn spawn_follower_start(&self, id: String, epoch: u64) {
+        let a = self.clone();
+        tokio::spawn(async move {
+            if !a.set_busy(&id, true).await {
+                return;
+            }
+            let res = a.start_follower(&id, epoch).await;
+            let mut local = a.0.local.write().await;
+            if let Some(l) = local.get_mut(&id) {
+                l.busy = false;
+                match res {
+                    Ok(seq) => {
+                        info!(app = %id, epoch, "apps: running as a streaming follower");
+                        l.follower_seq = Some(seq);
+                        l.follow_failures = 0;
+                        l.follow_retry_at = None;
+                    }
+                    Err(e) => {
+                        l.follow_failures += 1;
+                        let wait = Duration::from_secs((30 * l.follow_failures as u64).min(300));
+                        l.follow_retry_at = Some(Instant::now() + wait);
+                        warn!(app = %id, err = %format!("{e:#}"), retry_in = ?wait, "apps: follower start failed");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Create and start the follower container on this node's own volume
+    /// (the container decides whether what is there can keep streaming or
+    /// needs a fresh base backup).
+    async fn start_follower(&self, id: &str, epoch: u64) -> Result<u64> {
+        let (rec, secrets, role) = {
+            let local = self.0.local.read().await;
+            let l = local.get(id).context("not held")?;
+            (l.rec.clone(), l.secrets.clone(), l.role)
+        };
+        if role != AppRole::Standby {
+            anyhow::bail!("not a standby any more");
+        }
+        let (free, floor) = runtime::host_free().await;
+        if free < floor {
+            anyhow::bail!("this node's docker disk is down to {} GiB free (it keeps {} GiB)", free >> 30, floor >> 30);
+        }
+        let secret_env = secrets.as_ref().map(|s| s.env.clone()).unwrap_or_default();
+        let mut create = runtime::CreateOpts {
+            network: self.app_network().await?,
+            layer_quota_mb: runtime::layer_quota_mb(self.0.max_disk_bytes).await,
+            runtime: self.app_runtime().await?,
+            ..Default::default()
+        };
+        self.stream_opts(&rec, AppRole::Standby, epoch, &mut create)?;
+        runtime::create(&rec, &secret_env, &create).await?;
+        runtime::start(id).await?;
+        Ok(rec.seq)
+    }
+
+    /// The follower container goes (the app no longer streams here, or this
+    /// node is no longer a standby of it). Its volume stays.
+    async fn stop_follower(&self, id: &str) {
+        self.stop_listener(id);
+        let was = {
+            let mut local = self.0.local.write().await;
+            match local.get_mut(id) {
+                Some(l) if l.role == AppRole::Standby && l.follower_seq.is_some() => {
+                    l.follower_seq = None;
+                    l.wal = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if was {
+            info!(app = %id, "apps: follower stopped");
+            let _ = runtime::remove(id).await;
+        }
+    }
+
+    fn stop_listener(&self, id: &str) {
+        let gone = self.0.followers.lock().ok().and_then(|mut f| f.remove(id));
+        if gone.is_some()
+            && let Some(ctl) = self.ctl(id)
+        {
+            let _ = std::fs::remove_file(ctl.up().join(sock::SOCKET));
+        }
+    }
+
+    /// Listen for the follower's Postgres (once), and point it at `peer`.
+    fn ensure_listener(&self, id: &str, ctl: &sock::CtlDir, peer: &str, epoch: u64) -> Result<()> {
+        let mut followers = self.0.followers.lock().map_err(|_| anyhow!("followers lock"))?;
+        if let Some(f) = followers.get(id) {
+            if let Ok(mut t) = f.target.lock() {
+                if t.as_ref().is_none_or(|(p, e)| p != peer || *e != epoch) {
+                    info!(app = %id, %peer, epoch, "apps: follower now streams from this primary");
+                }
+                *t = Some((peer.to_string(), epoch));
+            }
+            if !f.task.is_finished() {
+                return Ok(());
+            }
+            followers.remove(id);
+        }
+        ctl.prepare()?;
+        let listener = tokio::net::UnixListener::from_std(sock::bind_follower(ctl)?)?;
+        let target = Arc::new(std::sync::Mutex::new(Some((peer.to_string(), epoch))));
+        let live = Arc::new(std::sync::Mutex::new(None));
+        let (net, app_id, t2, l2) = (self.0.net.clone(), id.to_string(), target.clone(), live.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((unix, _)) = listener.accept().await else { return };
+                let target = t2.lock().ok().and_then(|t| t.clone());
+                let Some((peer, epoch)) = target else { continue };
+                let (net, app_id, live) = (net.clone(), app_id.clone(), l2.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = follower_session(&net, &app_id, &peer, epoch, unix, live).await {
+                        debug!(app = %app_id, %peer, err = %format!("{e:#}"), "apps: follower tunnel ended");
+                    }
+                });
+            }
+        });
+        followers.insert(id.to_string(), Follower { target, live, task });
+        Ok(())
+    }
+
+    /// Accept tunnels from the followers of the streaming apps this node is
+    /// primary of.
+    fn spawn_tunnels(&self) {
+        let a = self.clone();
+        let mut incoming = match self.0.net.stream_control().accept(c0mpute_net::libp2p::StreamProtocol::new(sock::PROTOCOL)) {
+            Ok(i) => i,
+            Err(e) => {
+                warn!(err = %e, "apps: cannot accept follower tunnels; streaming apps will not replicate from this node");
+                return;
+            }
+        };
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            while let Some((peer, s)) = incoming.next().await {
+                let a = a.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = a.tunnel_session(peer.to_base58(), s).await {
+                        debug!(%peer, err = %format!("{e:#}"), "apps: tunnel refused or ended");
+                    }
+                });
+            }
+        });
+    }
+
+    async fn admit_view(&self, peer: &str, app_id: &str) -> sock::AdmitView {
+        let rec = self.0.records.read().await.get(app_id).cloned();
+        let Some(rec) = rec else { return sock::AdmitView::default() };
+        let primary_epoch = {
+            let local = self.0.local.read().await;
+            local
+                .get(app_id)
+                .filter(|l| l.role == AppRole::Primary && l.running_seq.is_some() && l.rec.streams())
+                .map(|l| l.epoch)
+        };
+        let view = scoped(&rec, &self.live_view().await);
+        sock::AdmitView {
+            primary_epoch,
+            peer_holds: placement::holders(app_id, &view).iter().any(|p| p == peer),
+            peer_allowed: rec.allows(peer),
+        }
+    }
+
+    async fn tunnel_session(&self, peer: String, mut s: c0mpute_net::libp2p::swarm::Stream) -> Result<()> {
+        use futures::AsyncWriteExt;
+        let line = tokio::time::timeout(Duration::from_secs(10), crate::desktop::read_line(&mut s, sock::MAX_HELLO))
+            .await
+            .context("no hello")??;
+        let hello: sock::Hello = serde_json::from_str(&line).context("hello is not JSON")?;
+        let view = self.admit_view(&peer, &hello.app_id).await;
+        if let Err(e) = sock::admit(&hello, &view) {
+            let _ = s.write_all(format!("err {e}\n").as_bytes()).await;
+            let _ = s.close().await;
+            anyhow::bail!("refused {peer} for {}: {e}", hello.app_id);
+        }
+        let ctl = self.ctl(&hello.app_id).context("no control directory")?;
+        let unix = sock::connect_socket(&ctl.pg(), sock::SOCKET).context("the primary's database socket")?;
+        unix.set_nonblocking(true)?;
+        let unix = tokio::net::UnixStream::from_std(unix)?;
+        s.write_all(b"ok\n").await?;
+        s.flush().await?;
+        debug!(app = %hello.app_id, %peer, epoch = hello.epoch, "apps: follower tunnel open");
+        let (down, up) = sock::pipe(s, unix, |_| {}).await;
+        debug!(app = %hello.app_id, %peer, down, up, "apps: follower tunnel closed");
+        Ok(())
     }
 
     /// The primary has failed [`HEALTH_FAILOVER_PROBES`] health probes in a
@@ -1801,8 +2271,12 @@ impl Apps {
 
     async fn drop_app(&self, id: &str) {
         let l = self.0.local.write().await.remove(id);
+        self.stop_listener(id);
         let _ = runtime::remove(id).await;
         let _ = runtime::remove_volume(id).await;
+        if let Some(ctl) = self.ctl(id) {
+            ctl.remove();
+        }
         if let Some(l) = l
             && let Some(s) = l.snapshot
         {
@@ -1929,6 +2403,8 @@ impl Apps {
                         l.host_port = Some(port);
                         l.volume_epoch = Some(l.epoch);
                         l.failures = 0;
+                        l.promote = false;
+                        l.follower_seq = None;
                         // It runs again, so the reason it was last stopped
                         // (over its disk limit) no longer describes it. The
                         // field is persisted and shown in the status API;
@@ -1952,6 +2428,8 @@ impl Apps {
                         if l.failures >= 3 {
                             l.role = AppRole::Standby;
                             l.ready_seq = None;
+                            l.promote = false;
+                            l.follower_seq = None;
                         }
                     }
                 }
@@ -1963,7 +2441,7 @@ impl Apps {
     }
 
     async fn start_container(&self, id: &str, newest: Option<(String, SnapRef)>) -> Result<u16> {
-        let (rec, secrets, mine, volume_epoch, epoch) = {
+        let (rec, secrets, mine, volume_epoch, epoch, promote) = {
             let local = self.0.local.read().await;
             let l = local.get(id).context("not held")?;
             (
@@ -1972,16 +2450,21 @@ impl Apps {
                 l.snapshot.clone(),
                 l.volume_epoch,
                 l.epoch,
+                l.promote,
             )
         };
         let secret_env = secrets.as_ref().map(|s| s.env.clone()).unwrap_or_default();
         self.drain_streams(id).await;
         let _ = runtime::remove(id).await;
-        let create = runtime::CreateOpts {
+        let mut create = runtime::CreateOpts {
             network: self.app_network().await?,
             layer_quota_mb: runtime::layer_quota_mb(self.0.max_disk_bytes).await,
             runtime: self.app_runtime().await?,
+            ..Default::default()
         };
+        if self.can_stream(&rec).await {
+            self.stream_opts(&rec, AppRole::Primary, epoch, &mut create)?;
+        }
         // Same floor as the disk watchdog: an app it would stop is not started.
         let (free, floor) = runtime::host_free().await;
         if free < floor {
@@ -1997,11 +2480,12 @@ impl Apps {
                 .into_iter()
                 .chain(mine.clone())
                 .max_by_key(|s| s.order());
-            let keep_volume = match (volume_epoch, &newest) {
-                (Some(v), Some(s)) => v >= s.epoch && v + 1 >= epoch,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
+            let keep_volume = promote
+                || match (volume_epoch, &newest) {
+                    (Some(v), Some(s)) => v >= s.epoch && v + 1 >= epoch,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
             if !keep_volume {
                 // Fresh volume, the snapshot unpacked into it, then the app
                 // container on top (see `runtime::restore_state`).
@@ -3220,6 +3704,7 @@ mod tests {
             healthy: false,
             has_secrets,
             ready,
+            wal: None,
         }
     }
 
@@ -3236,6 +3721,49 @@ mod tests {
                 (p.to_string(), n)
             })
             .collect()
+    }
+
+    #[test]
+    fn holder_states_carry_each_standbys_lag_as_the_primary_reports_it() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let mut sp = record::tests::spec("db");
+        sp.state_path = Some("/data".into());
+        sp.env.insert(record::REPLICATION_ENV.into(), "stream".into());
+        let rec = AppRecord::sign(&kp, sp, 5).unwrap();
+        assert!(rec.streams());
+        let id = rec.app_id.clone();
+        let mut p = HeldApp { app_id: id.clone(), role: AppRole::Primary, epoch: 3, ..held(5, true, true) };
+        p.wal = Some(WalPos {
+            epoch: 3,
+            lsn: 0x5000,
+            standbys: vec![placement::StandbyLag {
+                tag: placement::standby_tag("s1"),
+                lsn: 0x4000,
+                lag_bytes: 0x1000,
+                lag_ms: Some(40),
+                sync_state: "quorum".into(),
+            }],
+            sync: Some("on".into()),
+            ..Default::default()
+        });
+        let mut s1 = HeldApp { app_id: id.clone(), ..held(5, true, true) };
+        s1.wal = Some(WalPos { epoch: 3, lsn: 0x4000, streaming: true, streamed_at: 9, ..Default::default() });
+        let s2 = HeldApp { app_id: id.clone(), ..held(5, true, true) };
+        let mut v = view(&[("p", p), ("s1", s1), ("s2", s2)]);
+        for n in v.values_mut() {
+            let h = n.apps.remove("a").unwrap();
+            n.apps.insert(id.clone(), h);
+        }
+        let states = holder_states(&rec, &v);
+        let get = |peer: &str| states.iter().find(|h| h.peer == peer).unwrap().clone();
+        assert_eq!((get("s1").lag_bytes, get("s1").lag_ms, get("s1").sync_state.as_deref()), (Some(0x1000), Some(40), Some("quorum")));
+        assert_eq!(get("s1").wal.as_ref().map(|w| w.lsn), Some(0x4000));
+        assert_eq!(get("s2").lag_bytes, None, "a standby the primary does not see has no lag to report");
+        assert_eq!(get("p").lag_bytes, None);
+        assert_eq!(get("p").wal.as_ref().and_then(|w| w.sync.clone()).as_deref(), Some("on"));
+        // A record without the env key does not stream; the key is the only switch.
+        let plain = AppRecord::sign(&kp, record::tests::spec("db2"), 1).unwrap();
+        assert!(!plain.streams());
     }
 
     #[test]

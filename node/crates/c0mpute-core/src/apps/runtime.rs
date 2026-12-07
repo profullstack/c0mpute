@@ -339,6 +339,12 @@ pub struct CreateOpts {
     /// The docker runtime (`--runtime`): a VM runtime from [`runtime_for`],
     /// or `None` for docker's default.
     pub runtime: Option<String>,
+    /// More `docker create` arguments (the control directory mounts of a
+    /// streaming app, [`super::sock::CtlDir::mount_args`]).
+    pub extra_args: Vec<String>,
+    /// More environment, set after the record's and the secrets' (so the
+    /// node's `C0MPUTE_ROLE` and friends cannot be overridden by either).
+    pub extra_env: BTreeMap<String, String>,
 }
 
 /// The `docker create` argv for an app. Pure, so it is tested without docker.
@@ -410,10 +416,11 @@ pub fn create_args(rec: &AppRecord, secret_env: &BTreeMap<String, String>, opts:
     a.push(format!("PORT={}", rec.port));
     a.push("--env".into());
     a.push(format!("C0MPUTE_APP_ID={}", rec.app_id));
-    for (k, v) in rec.env.iter().chain(secret_env.iter()) {
+    for (k, v) in rec.env.iter().chain(secret_env.iter()).chain(opts.extra_env.iter()) {
         a.push("--env".into());
         a.push(format!("{k}={v}"));
     }
+    a.extend(opts.extra_args.iter().cloned());
     a.push(rec.image_ref().to_string());
     a
 }
@@ -891,10 +898,31 @@ mod tests {
     }
 
     #[test]
+    fn a_streaming_copy_gets_its_mounts_and_the_nodes_env_last() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let mut sp = spec("demo");
+        sp.env.insert("C0MPUTE_ROLE".into(), "primary".into());
+        let rec = AppRecord::sign(&kp, sp, 1).unwrap();
+        let secret = BTreeMap::from([("C0MPUTE_ROLE".to_string(), "primary".to_string())]);
+        let ctl = super::super::sock::CtlDir::new(std::path::Path::new("/srv/apps"), &rec.app_id);
+        let opts = CreateOpts {
+            extra_args: ctl.mount_args(),
+            extra_env: BTreeMap::from([("C0MPUTE_ROLE".to_string(), "standby".to_string())]),
+            ..Default::default()
+        };
+        let a = create_args(&rec, &secret, &opts);
+        let last_role = a.iter().rposition(|x| x.starts_with("C0MPUTE_ROLE=")).unwrap();
+        assert_eq!(a[last_role], "C0MPUTE_ROLE=standby", "docker keeps the last --env: the node's");
+        assert!(a.windows(2).any(|w| w[0] == "--volume" && w[1].ends_with(":/run/c0mpute/up:ro")));
+        assert_eq!(a.last().unwrap(), rec.image_ref(), "the image stays last");
+        assert!(!create_args(&rec, &secret, &CreateOpts::default()).iter().any(|x| x.contains("/run/c0mpute")));
+    }
+
+    #[test]
     fn a_vm_runtime_wraps_the_same_locked_down_container() {
         let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
         let rec = AppRecord::sign(&kp, spec("demo"), 1).unwrap();
-        let opts = CreateOpts { network: Some(APPS_NETWORK), layer_quota_mb: None, runtime: Some("kata".into()) };
+        let opts = CreateOpts { network: Some(APPS_NETWORK), layer_quota_mb: None, runtime: Some("kata".into()), ..Default::default() };
         let a = create_args(&rec, &BTreeMap::new(), &opts);
         let pair = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(pair("--runtime", "kata"));
@@ -937,7 +965,7 @@ mod tests {
     fn guarded_apps_join_the_apps_network_and_stay_published_on_loopback() {
         let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
         let rec = AppRecord::sign(&kp, spec("demo"), 1).unwrap();
-        let opts = CreateOpts { network: Some(APPS_NETWORK), layer_quota_mb: Some(2048), runtime: None };
+        let opts = CreateOpts { network: Some(APPS_NETWORK), layer_quota_mb: Some(2048), runtime: None, ..Default::default() };
         let a = create_args(&rec, &BTreeMap::new(), &opts);
         let pair = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(pair("--network", "c0mpute-apps"));

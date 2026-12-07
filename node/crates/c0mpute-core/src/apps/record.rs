@@ -32,6 +32,11 @@ pub const MAX_MEMORY_MB: u32 = 8192;
 pub const MIN_SNAPSHOT_SECS: u32 = 10;
 pub const MAX_SNAPSHOT_SECS: u32 = 3600;
 pub const DEFAULT_SNAPSHOT_SECS: u32 = 30;
+/// Public env key that turns on streaming between holders (DIP 0047 phase 2,
+/// [`super::sock`]): `C0MPUTE_REPLICATION=stream`. An env key and not a new
+/// record field, because a record is verified by re-serializing it: an older
+/// node would drop a field it does not know and reject the signature.
+pub const REPLICATION_ENV: &str = "C0MPUTE_REPLICATION";
 
 /// Where the image comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +284,12 @@ impl AppRecord {
         rec.deleted = true;
         rec.sign_in_place(keypair)?;
         Ok(rec)
+    }
+
+    /// Its standbys run the container as followers and stream state from
+    /// the primary ([`super::sock`]). Stateful apps only.
+    pub fn streams(&self) -> bool {
+        self.state_path.is_some() && self.env.get(REPLICATION_ENV).is_some_and(|v| v == "stream")
     }
 
     pub fn check_fields(&self) -> Result<()> {

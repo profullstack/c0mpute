@@ -37,6 +37,11 @@ const DOCKERFILE: &str = include_str!("../../../../plugins/postgres/app/Dockerfi
 const ENTRYPOINT: &str = include_str!("../../../../plugins/postgres/app/entrypoint.sh");
 const SERVER_TS: &str = include_str!("../../../../plugins/postgres/app/server.ts");
 const REPLICA_TS: &str = include_str!("../../../../plugins/postgres/app/replica.ts");
+const STREAM_TS: &str = include_str!("../../../../plugins/postgres/app/stream.ts");
+/// Public env (in the record) a database keeps across redeploys unless told
+/// otherwise: how its copies replicate, and whether commits wait for one.
+const REPLICATION_KEY: &str = c0mpute_core::apps::record::REPLICATION_ENV;
+const SYNC_KEY: &str = "DB_SYNC";
 
 pub const DEFAULT_GATEWAY: &str = "http://127.0.0.1:7777";
 const PASSWORD_KEY: &str = "POSTGRES_PASSWORD";
@@ -58,6 +63,7 @@ pub enum DbCmd {
     ///   c0mpute db create notes
     ///   c0mpute db create notes --memory-mb 1024 --cpus 1 --replicas 3
     ///   c0mpute db create notes --host 12D3KooWa... --host 12D3KooWb...
+    ///   c0mpute db create notes --replication stream --sync on
     #[command(verbatim_doc_comment)]
     Create {
         /// Database (app) name: 1-59 of a-z, 0-9 and '-'.
@@ -79,6 +85,18 @@ pub enum DbCmd {
         /// without --host keeps the current list.
         #[arg(long = "host")]
         hosts: Vec<String>,
+        /// How standbys keep up: `snapshot` (the state copied every
+        /// --snapshot-secs) or `stream` (they run Postgres as hot standbys fed
+        /// by WAL over the c0mpute connection between holders; failover loses
+        /// at most the replication lag). A redeploy without it keeps the
+        /// current mode.
+        #[arg(long, value_parser = ["snapshot", "stream"])]
+        replication: Option<String>,
+        /// With --replication stream: `on` (commits wait for a streaming
+        /// standby while one streams), `strict` (always: no standby, no
+        /// commit) or `off`. A redeploy without it keeps the current one.
+        #[arg(long, value_parser = ["off", "on", "strict"])]
+        sync: Option<String>,
         #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
         gateway: String,
         /// Give up waiting for a healthy primary after this many seconds.
@@ -264,6 +282,7 @@ fn write_template(dir: &Path) -> Result<()> {
     std::fs::write(dir.join("entrypoint.sh"), ENTRYPOINT)?;
     std::fs::write(dir.join("server.ts"), SERVER_TS)?;
     std::fs::write(dir.join("replica.ts"), REPLICA_TS)?;
+    std::fs::write(dir.join("stream.ts"), STREAM_TS)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -443,6 +462,46 @@ struct Resources {
     replicas: u8,
     snapshot_secs: u32,
     hosts: Vec<String>,
+    /// `Some("stream")`/`Some("snapshot")` to change the mode, `None` to keep it.
+    replication: Option<String>,
+    sync: Option<String>,
+}
+
+/// The public env of a (re)deployed database: what the last record had for
+/// the replication mode and sync, changed only where a flag says so. A
+/// redeploy (a scale, an autoscale step) must never turn streaming off.
+fn db_env(prev: Option<&BTreeMap<String, String>>, replication: Option<&str>, sync: Option<&str>) -> Result<BTreeMap<String, String>> {
+    let mut env = BTreeMap::new();
+    for k in [REPLICATION_KEY, SYNC_KEY] {
+        if let Some(v) = prev.and_then(|p| p.get(k)) {
+            env.insert(k.to_string(), v.clone());
+        }
+    }
+    match replication {
+        Some("stream") => {
+            env.insert(REPLICATION_KEY.into(), "stream".into());
+        }
+        Some("snapshot") => {
+            env.remove(REPLICATION_KEY);
+            env.remove(SYNC_KEY);
+        }
+        Some(other) => bail!("--replication is snapshot or stream, not {other}"),
+        None => {}
+    }
+    match sync {
+        Some("off") => {
+            env.remove(SYNC_KEY);
+        }
+        Some(v @ ("on" | "strict")) => {
+            if env.get(REPLICATION_KEY).map(String::as_str) != Some("stream") {
+                bail!("--sync {v} needs --replication stream (commits can only wait for a streaming standby)");
+            }
+            env.insert(SYNC_KEY.into(), v.into());
+        }
+        Some(other) => bail!("--sync is off, on or strict, not {other}"),
+        None => {}
+    }
+    Ok(env)
 }
 
 fn millicpus(cpus: f64) -> Result<u32> {
@@ -512,7 +571,7 @@ async fn deploy_db(
         source: deploy::Source::Build(build.clone()),
         port: PORT,
         health_path: HEALTH.into(),
-        env: BTreeMap::new(),
+        env: db_env(prev.as_ref().map(|r| &r.env), res.replication.as_deref(), res.sync.as_deref())?,
         state_path: Some(STATE.into()),
         snapshot_secs: res.snapshot_secs,
         memory_mb: res.memory_mb,
@@ -663,6 +722,40 @@ fn cpus_text(millicpus: u32) -> String {
     format!("{}", millicpus as f64 / 1000.0)
 }
 
+/// One line per holder of a streaming database: role, WAL position, and
+/// (standbys) how far behind the primary it is, from the gateway's app info.
+fn replication_lines(app: &Value) -> Vec<String> {
+    let lsn = |v: &Value| v.as_u64().map(|l| format!("{:X}/{:X}", l >> 32, l & 0xffff_ffff));
+    let mut out = Vec::new();
+    for h in app["holder_states"].as_array().into_iter().flatten() {
+        let peer = h["peer"].as_str().unwrap_or("?");
+        let short = &peer[peer.len().saturating_sub(8)..];
+        let role = h["role"].as_str().unwrap_or("?");
+        let wal = &h["wal"];
+        let mut line = format!("  {role:<8} ..{short}");
+        match lsn(&wal["lsn"]) {
+            Some(l) => line.push_str(&format!("  lsn {l}")),
+            None => line.push_str("  not streaming (snapshots only on this node)"),
+        }
+        if role == "standby" {
+            match (h["lag_bytes"].as_u64(), h["lag_ms"].as_u64()) {
+                (Some(b), Some(ms)) => line.push_str(&format!("  lag {b} bytes, {ms} ms")),
+                (Some(b), None) => line.push_str(&format!("  lag {b} bytes")),
+                _ if wal["streaming"] == json!(true) => line.push_str("  streaming"),
+                _ if wal.is_object() => line.push_str("  not connected"),
+                _ => {}
+            }
+            if let Some(s) = h["sync_state"].as_str() {
+                line.push_str(&format!("  ({s})"));
+            }
+        } else if let Some(s) = wal["sync"].as_str() {
+            line.push_str(&format!("  sync {s}"));
+        }
+        out.push(line);
+    }
+    out
+}
+
 pub async fn run(cmd: DbCmd) -> Result<()> {
     match cmd {
         DbCmd::Create {
@@ -672,6 +765,8 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             cpus,
             snapshot_secs,
             hosts,
+            replication,
+            sync,
             gateway,
             wait_secs,
             key,
@@ -682,6 +777,8 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                 replicas,
                 snapshot_secs,
                 hosts,
+                replication,
+                sync,
             };
             let id = deploy_db(&name, res, &gateway, Duration::from_secs(wait_secs), key).await?;
             println!("{id}");
@@ -843,6 +940,16 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             if let Some(s) = app["snapshot"].as_object() {
                 println!("  snapshot   {}", Value::Object(s.clone()));
             }
+            let env = &rec["env"];
+            if env[REPLICATION_KEY] == json!("stream") {
+                println!(
+                    "  replication stream, sync {}",
+                    env[SYNC_KEY].as_str().unwrap_or("off")
+                );
+                for line in replication_lines(app) {
+                    println!("  {line}");
+                }
+            }
             if let Some(err) = app["error"].as_str() {
                 println!("  error      {err}");
             }
@@ -933,6 +1040,8 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                 replicas: replicas.unwrap_or(prev.replicas),
                 snapshot_secs: prev.snapshot_secs,
                 hosts: prev.hosts.clone(),
+                replication: None,
+                sync: None,
             };
             eprintln!(
                 "{name}: {} MiB / {} cpu / {} copies -> {} MiB / {} cpu / {} copies (redeploy; Postgres re-sizes from the memory limit)",
@@ -1009,6 +1118,44 @@ mod tests {
     }
 
     #[test]
+    fn a_redeploy_keeps_the_replication_mode_unless_a_flag_changes_it() {
+        let stream = BTreeMap::from([
+            (REPLICATION_KEY.to_string(), "stream".to_string()),
+            (SYNC_KEY.to_string(), "on".to_string()),
+            ("OTHER".to_string(), "dropped".to_string()),
+        ]);
+        // A scale or an autoscale step (no flags): streaming and sync stay.
+        let env = db_env(Some(&stream), None, None).unwrap();
+        assert_eq!(env.get(REPLICATION_KEY).map(String::as_str), Some("stream"));
+        assert_eq!(env.get(SYNC_KEY).map(String::as_str), Some("on"));
+        assert!(!env.contains_key("OTHER"));
+        // A new database, or an old one, stays on snapshots unless asked.
+        assert!(db_env(None, None, None).unwrap().is_empty());
+        assert!(db_env(Some(&BTreeMap::new()), None, None).unwrap().is_empty());
+        // Turning it on, sync on top, and back off (sync goes with it).
+        let on = db_env(None, Some("stream"), Some("strict")).unwrap();
+        assert_eq!(on.get(SYNC_KEY).map(String::as_str), Some("strict"));
+        let off = db_env(Some(&on), Some("snapshot"), None).unwrap();
+        assert!(off.is_empty());
+        assert!(db_env(Some(&on), None, Some("off")).unwrap().get(SYNC_KEY).is_none());
+        // Sync without streaming has nothing to wait for.
+        assert!(db_env(None, None, Some("on")).is_err());
+    }
+
+    #[test]
+    fn status_lines_show_each_standbys_lag() {
+        let app = json!({"holder_states": [
+            {"peer": "12D3KooWprimary1", "role": "primary", "wal": {"epoch": 3, "lsn": 0x1_0000_0100u64, "sync": "on"}},
+            {"peer": "12D3KooWstandby1", "role": "standby", "wal": {"epoch": 3, "lsn": 0x1_0000_0000u64, "streaming": true}, "lag_bytes": 256, "lag_ms": 4, "sync_state": "quorum"},
+            {"peer": "12D3KooWoldnode1", "role": "standby"}
+        ]});
+        let l = replication_lines(&app);
+        assert!(l[0].contains("primary") && l[0].contains("lsn 1/100") && l[0].contains("sync on"), "{}", l[0]);
+        assert!(l[1].contains("lag 256 bytes, 4 ms") && l[1].contains("(quorum)"), "{}", l[1]);
+        assert!(l[2].contains("not streaming"), "{}", l[2]);
+    }
+
+    #[test]
     fn random_secrets_are_32_bytes_base64url() {
         let a = random_secret();
         let b = random_secret();
@@ -1031,7 +1178,7 @@ mod tests {
         assert!(SERVER_TS.contains("/v1/sql"));
         let dir = tempfile::tempdir().unwrap();
         write_template(dir.path()).unwrap();
-        for f in ["Dockerfile", "entrypoint.sh", "server.ts"] {
+        for f in ["Dockerfile", "entrypoint.sh", "server.ts", "replica.ts", "stream.ts"] {
             assert!(dir.path().join(f).is_file(), "{f}");
         }
         #[cfg(unix)]

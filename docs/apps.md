@@ -191,6 +191,29 @@ or stream any response, through every gateway, NAT or not (issue #753,
   else in front of a gateway must forward `Upgrade`/`Connection` and not
   buffer `text/event-stream`.
 
+## Streaming state between holders
+
+A stateful app whose record sets `C0MPUTE_REPLICATION=stream` (public env;
+`c0mpute db create --replication stream` does it for databases) runs on its
+standbys too, as followers, and replicates by its own protocol instead of by
+snapshot alone (DIP 0047 phase 2). The node gives every copy:
+
+| Inside the container | What |
+|---|---|
+| `C0MPUTE_ROLE` | `primary` or `standby` (a follower) |
+| `C0MPUTE_EPOCH`, `C0MPUTE_NODE_TAG` | the epoch it started under; this node's stable tag (`c0_` + 12 hex) |
+| `/run/c0mpute/pg` (rw) | the primary's socket directory; the primary's node connects to `.s.PGSQL.5432` here for each follower stream (never following a link) |
+| `/run/c0mpute/up` (ro) | on a follower, the node's socket `.s.PGSQL.5432`: each connection becomes a libp2p stream (`/c0mpute/apps-sock/1.0.0`) to the primary's node, admitted only from a live holder on the host list, for the primary's current epoch |
+| `/run/c0mpute/io` (rw) | the container writes `status.json` (`role`, `lsn`, `streaming`, `at`, and on the primary `sync` and `standbys` with each one's `replay_lsn`, `replay_lag_ms`, `sync_state`); the primary's node writes `standbys.json` (`{"names": [...]}`: the tags of the other holders) |
+
+Nodes gossip each copy's WAL position, and a failover elects the standby that
+holds the most of the last primary's WAL, promoting its own volume. It falls
+back to the newest snapshot whenever a holder that could take over does not
+report one (an older node, or apps in a VM per app, which cannot share Unix
+sockets with the host) or the best standby stopped streaming before the
+newest snapshot. Follower containers are not metered or probed for health in
+this release; a stopped one is restarted.
+
 ## Changing where an app runs
 
 `c0mpute apps hosts` changes an app's host allowlist (and, with

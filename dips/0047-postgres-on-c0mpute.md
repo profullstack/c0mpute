@@ -5,9 +5,9 @@ status: Accepted
 authors:
   - riotcoder@profullstack.com
 created: 2026-12-02
-updated: 2026-12-04
+updated: 2026-12-07
 discussion:
-implementation: plugins/postgres, node/crates/c0mpute-cli/src/{db_cli,rag_cli}.rs
+implementation: plugins/postgres, node/crates/c0mpute-cli/src/{db_cli,rag_cli}.rs, node/crates/c0mpute-core/src/apps/sock.rs
 supersedes:
 superseded-by:
 ---
@@ -192,6 +192,46 @@ are also the failover targets) and keeps the read-replica surface.
    Snapshots stay as the bootstrap and disaster copy. RPO drops from one
    interval to the replication lag; `synchronous_standby_names` = one of the
    two standbys is an option per database (RPO 0, one RTT per commit).
+
+   **Shipped 2026-12-07 (#782, opt-in: `c0mpute db create --replication stream [--sync on|strict]`).**
+   Built as a generic apps feature (`node/crates/c0mpute-core/src/apps/sock.rs`) plus the image:
+   - *Opt-in by public env*, `C0MPUTE_REPLICATION=stream` (and `DB_SYNC`), not a new record field:
+     a record is verified by re-serializing it, so an older node would drop an unknown field and
+     reject the signature (the `tcp_port` idea in item 1 has the same problem).
+   - *Transport*: no TCP port anywhere. The node bind-mounts three directories per app
+     (`/run/c0mpute/pg` rw, `up` ro, `io` rw). The primary's Postgres adds `/run/c0mpute/pg` to
+     `unix_socket_directories`; a follower's `primary_conninfo` is `host=/run/c0mpute/up`, where its
+     node listens. Each connection there becomes one `/c0mpute/apps-sock/1.0.0` libp2p stream to
+     the primary's node, which admits it only from a live holder on the host list and only for
+     the epoch it is primary at, then connects to the primary's socket by `O_PATH|O_NOFOLLOW` and
+     `/proc/self/fd` (a link the container planted, say to the docker socket, is refused).
+     `pg_hba` over those sockets: `c0mpute_repl` (password = HMAC of `POSTGRES_PASSWORD`) for
+     replication only, other roles by password, the superuser never.
+   - *Followers*: the standby nodes run the container with `C0MPUTE_ROLE=standby` on their own
+     volume. A data directory that is a standby keeps streaming; anything else (a fresh volume, a
+     fenced old primary) is replaced by a `pg_basebackup` over the same tunnel, the old data kept
+     until the backup is complete. A follower that cannot stream for 10 minutes starts over.
+   - *Lag in status*: the container writes `io/status.json` every 2 s; the node gossips a
+     `WalPos` per copy (`HeldApp.wal`, an optional field older nodes ignore): the primary's LSN
+     and each standby's replay LSN, lag in bytes and ms and sync state (from
+     `pg_stat_replication`), a standby's replayed LSN and the epoch and time it last streamed.
+     `c0mpute db status` and the gateway's `holder_states` show them.
+   - *Failover*: with no live primary, the ready candidate holding the most WAL of the last
+     primary's epoch is elected at `epoch + 1` (ties: snapshot, then rank) and promotes its own
+     volume (`pg_promote`, new timeline; the others follow with `recovery_target_timeline=latest`).
+     The WAL rule applies only when every candidate reports a `WalPos` (an older node, or a VM per
+     app, elects by snapshot, so everyone must) and the winner streamed no earlier than 30 s before
+     the newest snapshot was taken; otherwise the snapshot rule, unchanged. The epoch fences the
+     old primary as before (its container is removed when it sees the higher claim, and its node
+     admits no stream for the old epoch).
+   - *Sync*: the primary's node writes the other holders' tags to `io/standbys.json`; with
+     `DB_SYNC=on` the container sets `synchronous_standby_names = 'ANY 1 (...)'` while a standby
+     streams and clears it after 10 s with none (`degraded`); `strict` never clears it. A copy
+     coming up strips the setting before its first write so it cannot hang its own start.
+   - *Mixed fleets*: an older holder neither runs a follower nor reports WAL, so failover stays on
+     snapshots for that database until every candidate is new; snapshots keep running in either
+     mode. Not done: metering and health-probing follower containers, read traffic to standbys
+     (item 3), a disk watchdog on followers.
 3. **Read replicas**: hot standbys answer read-only queries
    (`/v1/sql?read=1`, `postgres://...?target_session_attrs=read-only`).
 4. **Health-based failover**: today only a silent primary is replaced. Add

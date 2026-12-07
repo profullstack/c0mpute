@@ -181,13 +181,67 @@ when and why it last resized. While a resize is in flight the status is
 `scaling` and the database keeps answering until it restarts. A database you
 deployed with your own key is resized with `c0mpute db scale`.
 
+## Streaming copies (DIP 0047 phase 2)
+
+By default a database's standbys hold snapshots of it, so a failover can lose
+up to one snapshot interval of writes. With `--replication stream` every
+standby runs Postgres too, as a hot standby fed by the primary's WAL as it is
+written, and a failover loses at most the replication lag (normally well under
+a second):
+
+```sh
+c0mpute db create shop --replication stream            # async: commits never wait
+c0mpute db create shop --replication stream --sync on  # commits wait for a streaming standby
+c0mpute db create shop --replication stream --sync strict   # always: no standby, no commit
+c0mpute db status shop      # each copy's WAL position, and each standby's lag and sync state
+```
+
+- **How the WAL travels.** Postgres physical streaming replication, between
+  the primary's container and each standby's, carried over the authenticated
+  c0mpute connection between the two nodes (a libp2p stream, the same
+  encryption and peer identity as everything else). Nothing listens on a
+  network port: each container sees a Unix socket the node mounts
+  (`/run/c0mpute/pg` on the primary, `/run/c0mpute/up` on a standby). The
+  primary's node admits a stream only from a live holder of the database on
+  its host list, and only for the epoch it is primary at; Postgres then wants
+  the replication role's password (derived from the database's secret
+  password, which every holder has). The superuser cannot log in over that
+  socket at all.
+- **Failover.** When the primary stops, the standby that replayed the most of
+  its WAL is elected at `epoch + 1` and its own copy is promoted (a new
+  timeline the other standbys follow). The epoch fences the old primary: no
+  standby streams from it, and when it comes back it sees the higher epoch,
+  stops, and rejoins as a standby with a fresh base backup (its diverged
+  writes are dropped, as with snapshots).
+- **Sync.** `on` waits for any one streaming standby; when none has streamed
+  for 10 s the primary stops waiting (`degraded` in status) instead of
+  refusing writes. `strict` never stops waiting: with no standby a commit
+  waits until one comes back and acknowledges it (the HTTP call gives up at
+  the gateway's 15 s first; the statement timeout does not end a commit's
+  wait, and the row becomes visible once a standby has it). `off` (the
+  default with streaming) never waits.
+- **Snapshots keep running** as the bootstrap and disaster copy, and as the
+  failover path whenever streaming cannot decide: if any holder that could
+  take over is an older node (or runs apps in a VM, which cannot share the
+  sockets), every holder elects by snapshot exactly as before, and a standby
+  that stopped streaming before the newest snapshot was taken is not trusted
+  over it.
+- **Opt-in and reversible.** Without the flag nothing changes; a redeploy or
+  `db scale` keeps the mode it had; `--replication snapshot` turns it off.
+  Existing databases stay on snapshots until redeployed with the flag.
+- **Cost.** Each standby now runs a container (memory it had already
+  reserved). Standby containers are not metered in this release; only the
+  primary's use is billed, as before.
+
 ## Limits today (DIP 0047 phase 1)
 
 - **HTTP only.** No `postgres://` URL yet (phase 2), so no `psql` or
   wire-protocol drivers. Requests up to 700 KiB, responses up to 5 MiB,
   12 s per statement.
 - **Failover can lose up to one snapshot interval** of writes (30 s by
-  default; `--snapshot-secs`). Streaming replicas are phase 2.
+  default; `--snapshot-secs`), unless the database streams
+  (`--replication stream`, above): then the replication lag, or nothing with
+  `--sync strict`.
 - **1 GiB of data** at most, until WAL-based replication replaces the
   snapshot tar.
 - Three copies need three nodes running apps with room; `db status` shows

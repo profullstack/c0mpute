@@ -11,6 +11,10 @@
 //   GET    /v1/replication/:incarnation/wal/:segment?gz=1&offset&len   one finished WAL segment
 //          (read replicas: DB_REPLICATION=1 here, DB_ROLE=replica there; see replica.ts and
 //          dips/0047 phase 1c. A replica serves /v1/info, /v1/sql and collection queries only.)
+//          Streaming copies (C0MPUTE_REPLICATION=stream, DIP 0047 phase 2): the node runs this
+//          container on every holder, C0MPUTE_ROLE=primary on one and standby on the rest, and
+//          carries Postgres streaming replication between them (see stream.ts). A standby serves
+//          /v1/info, /v1/sql (read-only) and collection queries, like a read replica.
 //   GET    /v1/info                             version, pgvector, size, connections, collections
 //   POST   /v1/sql             {query, params?} -> {rows, count}   (params bind as $1..$n)
 //          {query, params?, readOnly: true, maxRows?, timeoutMs?} -> {rows, count, truncated}:
@@ -29,6 +33,7 @@
 // stringifies arrays as `1,2,3`, which pgvector rejects.
 import { SQL } from 'bun';
 import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
+import { ensureReplicationRole, resetSyncStandbys, startStreamLoops, streamStatus } from './stream.ts';
 
 const PORT = Number(process.env.PORT || 8080);
 const TOKEN = process.env.DB_TOKEN || '';
@@ -44,7 +49,12 @@ const STATEMENT_LIMIT_MS = Number(process.env.PG_STATEMENT_TIMEOUT_MS || 12000);
 // Replication (see replica.ts). A primary with DB_REPLICATION=1 serves base backups and finished
 // WAL segments to its read replicas; a container with DB_ROLE=replica is a hot standby that
 // answers read-only queries and refuses everything else.
-const ROLE: 'primary' | 'replica' = process.env.DB_ROLE === 'replica' ? 'replica' : 'primary';
+// C0MPUTE_STREAM=1 comes from entrypoint.sh: the node mounted /run/c0mpute and named this copy.
+const STREAM = process.env.C0MPUTE_STREAM === '1';
+const ROLE: 'primary' | 'replica' | 'standby' =
+  process.env.DB_ROLE === 'replica' ? 'replica' : STREAM && process.env.C0MPUTE_ROLE === 'standby' ? 'standby' : 'primary';
+/** A copy that only reads: a phase 1c read replica or a streaming standby. */
+const READ_ONLY_COPY = ROLE !== 'primary';
 const REPLICATION = process.env.DB_REPLICATION === '1';
 const WAL_SWITCH_SECS = Math.max(1, Number(process.env.DB_WAL_SWITCH_SECS || 5));
 const PGDATA = process.env.PGDATA || '/data/pg';
@@ -180,7 +190,7 @@ function intIn(v: unknown, name: string, min: number, max: number, dflt: number)
 }
 
 async function readOnlySql(b: any, params: unknown[] | undefined): Promise<Response> {
-  const pool = ro ?? (ROLE === 'replica' ? db : null);
+  const pool = ro ?? (READ_ONLY_COPY ? db : null);
   if (!pool) throw new HttpError(503, 'read-only mode is not available on this database (role setup failed; see logs)');
   const maxRows = intIn(b.maxRows, 'maxRows', 1, RO_MAX_ROWS, 1000);
   const timeoutMs = intIn(b.timeoutMs, 'timeoutMs', 1, STATEMENT_LIMIT_MS, STATEMENT_LIMIT_MS);
@@ -436,7 +446,7 @@ async function route(req: Request): Promise<Response> {
       (path === '/v1/collections' && method === 'GET') ||
       (/^\/v1\/collections\/[^/]+\/query$/.test(path) && method === 'POST');
     if (!reads) throw new HttpError(403, 'the read-only token only reads: /v1/info, /v1/sql (read-only), collection queries');
-    if (!ro && ROLE !== 'replica') throw new HttpError(503, 'this database has no read-only role yet; redeploy it (c0mpute db create <name>)');
+    if (!ro && !READ_ONLY_COPY) throw new HttpError(503, 'this database has no read-only role yet; redeploy it (c0mpute db create <name>)');
   }
 
   if (path.startsWith('/v1/replication/')) {
@@ -444,7 +454,7 @@ async function route(req: Request): Promise<Response> {
     if (ROLE !== 'primary') throw new HttpError(409, 'this copy is a replica; ask the primary');
     return replication(path, method, url);
   }
-  if (ROLE === 'replica' && method !== 'GET' && path !== '/v1/sql' && !/^\/v1\/collections\/[^/]+\/query$/.test(path)) {
+  if (READ_ONLY_COPY && method !== 'GET' && path !== '/v1/sql' && !/^\/v1\/collections\/[^/]+\/query$/.test(path)) {
     throw new HttpError(409, 'this copy is a read replica: send writes to the primary');
   }
 
@@ -458,13 +468,17 @@ async function route(req: Request): Promise<Response> {
     const collections = await db`SELECT name, dim, metric FROM c0mpute_collections ORDER BY name`;
     const extensions = await db`SELECT extname AS name, extversion AS version FROM pg_extension ORDER BY extname`;
     const postgis = extensions.find((e: any) => e.name === 'postgis')?.version ?? null;
-    const canRead = !!ro || ROLE === 'replica';
+    const canRead = !!ro || READ_ONLY_COPY;
     const capabilities = [...(canRead ? ['readOnly'] : []), ...(canRead && RO_TOKEN ? ['readerToken'] : []), ...(postgis ? ['postgis'] : []),
-      ...(ROLE === 'replica' ? ['replica'] : REPLICATION ? ['replication'] : [])];
+      ...(ROLE === 'replica' ? ['replica'] : REPLICATION ? ['replication'] : []), ...(STREAM ? ['streaming'] : [])];
     const [r] = await db`SELECT pg_is_in_recovery() AS in_recovery,
       CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END AS lsn,
       CASE WHEN pg_is_in_recovery() THEN greatest(0, extract(epoch FROM now() - pg_last_xact_replay_timestamp()))::float8 END AS replay_delay_secs`;
-    const replication = { role: ROLE, lsn: r.lsn, ...(ROLE === 'replica' ? { replay_delay_secs: r.replay_delay_secs } : { enabled: REPLICATION, incarnation: INCARNATION }) };
+    const replication = {
+      role: ROLE, lsn: r.lsn,
+      ...(READ_ONLY_COPY ? { replay_delay_secs: r.replay_delay_secs } : { enabled: REPLICATION, incarnation: INCARNATION }),
+      ...(STREAM ? { streaming: await streamStatus(db, ROLE === 'standby' ? 'standby' : 'primary') } : {}),
+    };
     return json({ ...v, postgis, extensions: [...extensions], capabilities, collections, replication });
   }
 
@@ -583,14 +597,24 @@ if (import.meta.main) {
   if (ROLE === 'replica') {
     // A hot standby is read-only: the schema, extensions and roles arrive in the base backup.
     watchReplica();
+  } else if (ROLE === 'standby') {
+    // A streaming follower: the same, fed by the primary over the node's tunnel.
+    startStreamLoops(db, 'standby');
   } else {
+    // Before anything writes: a primary that came up with commits waiting on standbys that
+    // are not there yet would hang its own startup (see stream.ts).
+    if (STREAM) await resetSyncStandbys(db);
     await ensureSchema();
     try {
       await ensureReadOnlyRole();
     } catch (e) {
       console.error(`read-only role unavailable: ${(e as Error).message}`);
     }
-    if (REPLICATION) startWalSwitch();
+    if (REPLICATION && !STREAM) startWalSwitch();
+    if (STREAM) {
+      await ensureReplicationRole(db);
+      startStreamLoops(db, 'primary');
+    }
   }
   Bun.serve({ port: PORT, hostname: '0.0.0.0', maxRequestBodySize: 8 * 1024 * 1024, fetch: handle });
   console.log(`c0mpute db API on :${PORT} (${ROLE}${REPLICATION ? ', serving replicas' : ''})`);
