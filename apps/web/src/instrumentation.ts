@@ -69,6 +69,13 @@ export async function register() {
   } catch (e) {
     console.error("gpu rentals: could not start", e);
   }
+  // Managed fine-tuning (DIP 0056): advance jobs, delete GPUs of ended ones.
+  try {
+    const { startTrainJobs } = await import("./lib/train/server");
+    startTrainJobs();
+  } catch (e) {
+    console.error("train: could not start", e);
+  }
   // Rent-a-builder (DIP 0042): start the builder runs that are due.
   try {
     const { startBuilders } = await import("./lib/builder/server");

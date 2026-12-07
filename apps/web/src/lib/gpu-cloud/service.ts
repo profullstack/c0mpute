@@ -234,7 +234,11 @@ export function createGpuService(d: GpuDeps) {
 
     images: () => IMAGES.map((id) => ({ id, label: IMAGE_INFO[id], default: id === DEFAULT_IMAGE })),
 
-    async create(user: Buyer, body: unknown): Promise<GpuRentalView> {
+    /**
+     * Rent one. `internal` is never read from a request: managed fine-tuning
+     * (lib/train) passes a boot script and label for the box it rents.
+     */
+    async create(user: Buyer, body: unknown, internal: { boot?: string; label?: string } = {}): Promise<GpuRentalView> {
       const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
       if (!user.coinpay_sub) throw new GpuRentalError(402, "no_account", "GPU rentals are paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
       if (!validSshKey(b.ssh_key)) throw new GpuRentalError(400, "bad_request", "ssh_key: one OpenSSH public key line (ssh-ed25519 AAAA...)");
@@ -247,6 +251,7 @@ export function createGpuService(d: GpuDeps) {
       const p = m ? byId.get(m[1]!) : null;
       if (!m || !p) throw new GpuRentalError(400, "bad_request", "offer_id: an id from GET /api/v1/gpus/offers (provider:offer)");
       if (!p.configured()) throw new GpuRentalError(409, "provider_unavailable", `${p.label} is listed but not rentable yet (no provider account on this site)`);
+      if (internal.boot && !p.bootScript) throw new GpuRentalError(409, "provider_unavailable", `${p.label} cannot run a boot script`);
 
       const live = (await d.store.forUser(user.id, 100)).filter((r) => LIVE.includes(r.status));
       if (live.length >= MAX_LIVE_PER_USER) throw new GpuRentalError(429, "too_many", `at most ${MAX_LIVE_PER_USER} GPU rentals at once`);
@@ -298,7 +303,7 @@ export function createGpuService(d: GpuDeps) {
         updated_at: t,
       });
       try {
-        const ref = await p.create({ offer, image, ssh_key: r.ssh_key, label: `c0mpute ${r.id}` });
+        const ref = await p.create({ offer, image, ssh_key: r.ssh_key, label: internal.label ? `c0mpute ${r.id} ${internal.label}`.slice(0, 120) : `c0mpute ${r.id}`, ...(internal.boot ? { boot: internal.boot } : {}) });
         return view((await d.store.update(r.id, { instance_ref: ref }))!);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
