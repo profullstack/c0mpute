@@ -1,4 +1,4 @@
-// TURN credentials for c0mpute relays (DIP 0051, the `rtc-relay` node role).
+// TURN credentials for c0mpute relays (DIP 0053, the `rtc-relay` node role).
 //
 // No relay ever sends its secret to this site. Each relay node holds an X25519
 // key and advertises the public half in its capability ad; this site holds

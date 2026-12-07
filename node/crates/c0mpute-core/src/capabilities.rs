@@ -133,7 +133,7 @@ pub fn role_tags(config: &Config) -> Vec<String> {
             // Docker works, a public address is known and a game image is
             // present (probed at most once a minute).
             Role::Gameserver => tags.extend(crate::gameserver::role_tags(config)),
-            // Only while coturn runs and answers STUN (DIP 0051).
+            // Only while coturn runs and answers STUN (DIP 0053).
             Role::RtcRelay => tags.extend(crate::rtc_relay::role_tags()),
             // Rentals are assigned by c0mpute.com over the signed node poll, not auctioned.
             Role::Rent => {}

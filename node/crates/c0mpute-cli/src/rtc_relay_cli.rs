@@ -1,5 +1,5 @@
 //! `c0mpute rtc-relay on|off|status|doctor|setup|credential`: the TURN/STUN
-//! relay for calls (DIP 0051). See c0mpute_core::rtc_relay for how it runs.
+//! relay for calls (DIP 0053). See c0mpute_core::rtc_relay for how it runs.
 
 use std::path::Path;
 use std::time::Duration;

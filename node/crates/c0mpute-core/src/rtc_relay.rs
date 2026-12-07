@@ -1,4 +1,4 @@
-//! `rtc-relay` role (DIP 0051): a TURN/STUN relay for calls, run by coturn
+//! `rtc-relay` role (DIP 0053): a TURN/STUN relay for calls, run by coturn
 //! under this node's supervision.
 //!
 //! What the node does:
@@ -455,7 +455,7 @@ pub fn turnserver_conf(
         c.push_str(&s);
         c.push('\n');
     };
-    line("# Written by c0mpute (rtc-relay role, DIP 0051). Regenerated at every start; edit [rtc_relay] instead.".into());
+    line("# Written by c0mpute (rtc-relay role, DIP 0053). Regenerated at every start; edit [rtc_relay] instead.".into());
     line(format!("listening-port={}", rc.port));
     if rc.tls() {
         line(format!("tls-listening-port={}", rc.tls_port));

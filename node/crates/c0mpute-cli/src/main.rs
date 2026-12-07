@@ -311,7 +311,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: crack::CrackCmd,
     },
-    /// TURN/STUN relay for calls (coturn, supervised by the worker; DIP 0051).
+    /// TURN/STUN relay for calls (coturn, supervised by the worker; DIP 0053).
     /// Opt-in, off by default: `c0mpute rtc-relay on|off|status|doctor|setup|credential`.
     #[command(name = "rtc-relay", alias = "turn")]
     RtcRelay {

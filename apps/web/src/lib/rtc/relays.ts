@@ -1,4 +1,4 @@
-// Server side of DIP 0051: which relays are up (from the status aggregators)
+// Server side of DIP 0053: which relays are up (from the status aggregators)
 // and this site's relay key. See ./turn.ts for the derivation.
 import { aggregatorUrls } from "../aggregators";
 import { parseKey, parseRelayOffer, publicHex, type RelayOffer } from "./turn";

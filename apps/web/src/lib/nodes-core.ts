@@ -60,7 +60,7 @@ export interface NodeRow {
   /** A network operator banned this node (`c0mpute op ban`): every node refuses it and it wins no jobs. */
   banned?: boolean;
   /**
-   * The TURN/STUN relay the node runs (DIP 0051), while healthy: host, ports,
+   * The TURN/STUN relay the node runs (DIP 0053), while healthy: host, ports,
    * relay public key, generation, allocations and bandwidth. Read by
    * /api/v1/rtc/credentials through lib/rtc/turn.ts parseRelayOffer.
    */
