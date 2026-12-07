@@ -43,6 +43,81 @@ fi
 if [ -d /etc/gdm3 ]; then
   printf '[daemon]\nAutomaticLoginEnable=true\nAutomaticLogin=%s\n\n[security]\n\n[xdmcp]\n\n[chooser]\n\n[debug]\n' "$USER_NAME" > /etc/gdm3/daemon.conf
 fi
+# No idle lock, no screen blanking, no suspend (issue #799). A rented desktop is
+# reached over VNC by the renter alone, behind the rental's own password; a lock
+# screen only stands between them and their session, and a blanked or suspended
+# guest looks like a dead rental. These are system-wide defaults, so a renter who
+# wants a lock can still turn it on in their own settings.
+mkdir -p /etc/xdg /etc/xdg/autostart
+# KDE Plasma: the screen locker and PowerDevil (Plasma 6 key names).
+printf '[Daemon]\nAutolock=false\nLockOnResume=false\nTimeout=0\n' > /etc/xdg/kscreenlockerrc
+printf '[AC][Display]\nDimDisplayWhenIdle=false\nTurnOffDisplayWhenIdle=false\n\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n' > /etc/xdg/powerdevilrc
+# GNOME (and anything else on GSettings, light-locker included): a system dconf database.
+if [ -d /etc/dconf ] || command -v dconf >/dev/null 2>&1; then
+  mkdir -p /etc/dconf/profile /etc/dconf/db/local.d
+  [ -f /etc/dconf/profile/user ] || printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user
+  cat > /etc/dconf/db/local.d/00-c0-no-lock <<'DCONF'
+[org/gnome/desktop/screensaver]
+lock-enabled=false
+idle-activation-enabled=false
+
+[org/gnome/desktop/session]
+idle-delay=uint32 0
+
+[org/gnome/settings-daemon/plugins/power]
+sleep-inactive-ac-type='nothing'
+idle-dim=false
+
+[apps/light-locker]
+late-locking=false
+lock-on-suspend=false
+lock-on-lid=false
+lock-after-screensaver=uint32 0
+DCONF
+  command -v dconf >/dev/null 2>&1 && dconf update 2>/dev/null || true
+fi
+# Xfce: the screensaver and the power manager's defaults for a new user.
+XFCONF=/etc/xdg/xfce4/xfconf/xfce-perchannel-xml
+mkdir -p "$XFCONF"
+cat > "$XFCONF/xfce4-screensaver.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-screensaver" version="1.0">
+  <property name="saver" type="empty">
+    <property name="enabled" type="bool" value="false"/>
+    <property name="idle-activation" type="empty">
+      <property name="enabled" type="bool" value="false"/>
+    </property>
+  </property>
+  <property name="lock" type="empty">
+    <property name="enabled" type="bool" value="false"/>
+  </property>
+</channel>
+XML
+cat > "$XFCONF/xfce4-power-manager.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfce4-power-manager" version="1.0">
+  <property name="xfce4-power-manager" type="empty">
+    <property name="dpms-enabled" type="bool" value="false"/>
+    <property name="blank-on-ac" type="int" value="0"/>
+    <property name="inactivity-on-ac" type="uint" value="0"/>
+    <property name="lock-screen-suspend-hibernate" type="bool" value="false"/>
+  </property>
+</channel>
+XML
+# Any X session: the X server's own blanking and DPMS off (a no-op under Wayland).
+printf '[Desktop Entry]\nType=Application\nName=c0mpute: keep the screen on\nExec=sh -c "xset s off -dpms s noblank 2>/dev/null || true"\nNoDisplay=true\nX-GNOME-Autostart-Phase=Initialization\n' > /etc/xdg/autostart/c0-screen-on.desktop
+# Lockers that start from autostart whatever their settings say: hidden for the renter.
+HOME_DIR="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+if [ -n "$HOME_DIR" ] && [ -d "$HOME_DIR" ]; then
+  mkdir -p "$HOME_DIR/.config/autostart"
+  for a in light-locker xfce4-screensaver; do
+    printf '[Desktop Entry]\nType=Application\nName=%s\nHidden=true\n' "$a" > "$HOME_DIR/.config/autostart/$a.desktop"
+  done
+  chown -R "$USER_NAME:" "$HOME_DIR/.config"
+fi
+echo "c0-rental-setup: idle lock off"
+echo "c0-rental-setup: idle lock off" > /dev/ttyS0 2>/dev/null || true
+
 echo "c0-rental-setup: desktop for $USER_NAME"
 # The same line on the serial console, where the host (and the image smoke test) can see it.
 echo "c0-rental-setup: desktop for $USER_NAME" > /dev/ttyS0 2>/dev/null || true

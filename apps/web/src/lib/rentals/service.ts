@@ -147,23 +147,38 @@ export function desktopMinutes(raw: unknown): number | null {
 }
 
 /**
- * May the polling host take this pending desktop order? Its rate must be at
- * or under the renter's price, and no other eligible host may be strictly
- * cheaper (equal rates: first to poll wins). `hosts` are the last polls of the
- * allowed hosts; another host is eligible when it is ready, offers desktops,
- * reported room, polled within DESKTOP_MATCH_MS and is at or under the price.
- * An order that has waited longer than DESKTOP_MATCH_MS goes to any host at
- * or under the price, so a cheap host that never comes back cannot starve it.
+ * Whether peers can dial a host directly, from its poll (issue #799): what the
+ * node says (`direct`, newer nodes), else true when it declared a public
+ * address (`host`), else unknown. A host reached only through a relay carries
+ * a desktop's VNC over a circuit with seconds of round trip and a byte cap.
  */
-export function desktopHostFor(order: Pick<Rental, "created_at" | "max_usd_per_hour">, polling: { peer: string; rate: number }, hosts: RentHost[], now: number): boolean {
+export const hostDirect = (s: Pick<HostState, "direct" | "host">): boolean | null => (typeof s.direct === "boolean" ? s.direct : s.host ? true : null);
+
+/**
+ * May the polling host take this pending desktop order? Its rate must be at
+ * or under the renter's price, and no other eligible host may beat it.
+ * A host peers can dial directly beats one that is relayed or unknown
+ * (issue #799: a relayed home host stalled the VNC handshake), and within the
+ * same reachability the cheaper host wins (equal rates: first to poll wins).
+ * `hosts` are the last polls of the allowed hosts; another host is eligible
+ * when it is ready, offers desktops, reported room, polled within
+ * DESKTOP_MATCH_MS and is at or under the price. An order that has waited
+ * longer than DESKTOP_MATCH_MS goes to any host at or under the price, so a
+ * host that never comes back cannot starve it.
+ */
+export function desktopHostFor(order: Pick<Rental, "created_at" | "max_usd_per_hour">, polling: { peer: string; rate: number; direct?: boolean | null }, hosts: RentHost[], now: number): boolean {
   const cap = desktopCap(order);
   if (!(polling.rate <= cap)) return false;
   if (now - Date.parse(order.created_at) > DESKTOP_MATCH_MS) return true;
+  const mine = polling.direct === true;
   return !hosts.some((h) => {
     if (h.peer === polling.peer || !h.ready || !h.kinds.includes("desktop") || h.free <= 0) return false;
     if (now - Date.parse(h.seen_at) > DESKTOP_MATCH_MS) return false;
     const rate = hostDesktopRate(h);
-    return rate <= cap && rate < polling.rate;
+    if (!(rate <= cap)) return false;
+    const theirs = h.direct === true;
+    if (theirs !== mine) return theirs;
+    return rate < polling.rate;
   });
 }
 /**
@@ -394,6 +409,8 @@ export type HostState = {
   desktops?: string[];
   /** This node carries SSH over the c0mpute network (issue #725): it may host shells with no public address. */
   ssh_net?: boolean;
+  /** Peers can dial this node directly (true) or only through a relay (false); absent on older nodes (issue #799). */
+  direct?: boolean | null;
   rentals: { id: string; status: string; address?: string | null; expires?: number | null; error?: string | null }[];
 };
 
@@ -412,6 +429,7 @@ export function parseHostState(raw: unknown): HostState | null {
     rates: validRate(rates.desktop) ? { desktop: rates.desktop } : {},
     desktops: Array.isArray(o.desktops) ? o.desktops.filter((k): k is string => typeof k === "string" && (DESKTOP_FLAVORS as readonly string[]).includes(k)).slice(0, 8) : [],
     ssh_net: o.ssh_net === true,
+    direct: typeof o.direct === "boolean" ? o.direct : null,
     rentals: rentals
       .slice(0, 200)
       .filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && typeof (x as Record<string, unknown>).id === "string")
@@ -905,7 +923,8 @@ export function createRentalsService(d: RentalsDeps) {
       const t = now();
       // This host's asking price for a desktop (an older node reports none: the default).
       const deskRate = state.rates?.desktop ?? DESKTOP_DEFAULT_USD_PER_HOUR;
-      await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t), desktop_usd_per_hour: state.rates?.desktop ?? null, house, desktops: state.desktops ?? [] });
+      const direct = hostDirect(state);
+      await d.store.saveHost({ peer, ready: state.ready, kinds: state.kinds, free: state.free, mac_free: state.mac_free, seen_at: iso(t), desktop_usd_per_hour: state.rates?.desktop ?? null, house, desktops: state.desktops ?? [], direct });
       const reported = new Map(state.rentals.map((x) => [x.id, x]));
       for (let r of await d.store.forHost(peer)) {
         const rep = reported.get(r.id);
@@ -1000,7 +1019,7 @@ export function createRentalsService(d: RentalsDeps) {
           // A VM desktop goes only to a host that has that environment ready, and competes on price only with such hosts.
           if (p.desktop && !(state.desktops ?? []).includes(p.desktop)) continue;
           const rivals = p.desktop ? known.filter((h) => (h.desktops ?? []).includes(p.desktop!)) : known;
-          if (desk && !desktopHostFor(p, { peer, rate: deskRate }, rivals, t.getTime())) continue;
+          if (desk && !desktopHostFor(p, { peer, rate: deskRate, direct }, rivals, t.getTime())) continue;
           const until = p.kind === "browser" || desk ? t.getTime() + BROWSER_START_GRACE_MS : t.getTime() + p.days * DAY_MS;
           // A shell going to an older node (no ssh_net) drops its secret: that node cannot admit
           // SSH over the c0mpute network, so the renter is shown its public address only.
