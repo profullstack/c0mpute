@@ -20,14 +20,14 @@ const NODE_SECRET = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
 const SITE_SECRET = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 32));
 const NODE_PUB = "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f";
 const SITE_PUB = "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254";
-const SECRET = "686497e6de449e88a22b0562fb943ce0bed340aa07291342dff617f2e94fb49f";
+const DERIVED = "686497e6de449e88a22b0562fb943ce0bed340aa07291342dff617f2e94fb49f";
 
 describe("relay secret", () => {
   test("the site derives the relay's secret from its public key alone", () => {
     expect(publicHex(NODE_SECRET)).toBe(NODE_PUB);
     expect(publicHex(SITE_SECRET)).toBe(SITE_PUB);
-    expect(relaySecret(SITE_SECRET, NODE_PUB, 1)).toBe(SECRET);
-    expect(relaySecret(SITE_SECRET, NODE_PUB, 2)).not.toBe(SECRET);
+    expect(relaySecret(SITE_SECRET, NODE_PUB, 1)).toBe(DERIVED);
+    expect(relaySecret(SITE_SECRET, NODE_PUB, 2)).not.toBe(DERIVED);
     expect(() => relaySecret(SITE_SECRET, "abcd", 1)).toThrow();
   });
 
@@ -41,29 +41,29 @@ describe("relay secret", () => {
 
 describe("TURN REST credentials", () => {
   test("mint matches coturn's scheme and the Rust side", () => {
-    const c = mintTurnCredential(SECRET, "acct_123", 1_800_000_000, 600);
+    const c = mintTurnCredential(DERIVED, "acct_123", 1_800_000_000, 600);
     expect(c.username).toBe("1800000600:acct_123");
     expect(c.credential).toBe("4lrTo71GtJpCMmswjFyMdkbIz3g=");
     expect(c.expires_at).toBe(1_800_000_600);
-    expect(accountTag(SECRET, "acct_123")).toBe("74c895c16d5be9c8ea27547cecbf94d3");
+    expect(accountTag(DERIVED, "acct_123")).toBe("74c895c16d5be9c8ea27547cecbf94d3");
   });
 
   test("verify checks the password and the expiry", () => {
-    const c = mintTurnCredential(SECRET, "acct_123", 1_800_000_000, 600);
-    expect(verifyTurnCredential(SECRET, c.username, c.credential, 1_800_000_000)).toBe("acct_123");
-    expect(verifyTurnCredential(SECRET, c.username, c.credential, 1_800_000_600)).toBeNull();
-    expect(verifyTurnCredential(SECRET, "1800000601:acct_123", c.credential, 1_800_000_000)).toBeNull();
+    const c = mintTurnCredential(DERIVED, "acct_123", 1_800_000_000, 600);
+    expect(verifyTurnCredential(DERIVED, c.username, c.credential, 1_800_000_000)).toBe("acct_123");
+    expect(verifyTurnCredential(DERIVED, c.username, c.credential, 1_800_000_600)).toBeNull();
+    expect(verifyTurnCredential(DERIVED, "1800000601:acct_123", c.credential, 1_800_000_000)).toBeNull();
     expect(verifyTurnCredential("0".repeat(64), c.username, c.credential, 1_800_000_000)).toBeNull();
-    expect(verifyTurnCredential(SECRET, "garbage", c.credential, 0)).toBeNull();
+    expect(verifyTurnCredential(DERIVED, "garbage", c.credential, 0)).toBeNull();
   });
 
   test("ttl and account are bounded", () => {
     expect(clampTtl(undefined)).toBe(600);
     expect(clampTtl("5")).toBe(60);
     expect(clampTtl(1e9)).toBe(MAX_TTL_SECS);
-    expect(mintTurnCredential(SECRET, "a", 0, 1e9).expires_at).toBe(MAX_TTL_SECS);
-    expect(() => mintTurnCredential(SECRET, "has:colon", 0, 600)).toThrow();
-    expect(() => mintTurnCredential(SECRET, "", 0, 600)).toThrow();
+    expect(mintTurnCredential(DERIVED, "a", 0, 1e9).expires_at).toBe(MAX_TTL_SECS);
+    expect(() => mintTurnCredential(DERIVED, "has:colon", 0, 600)).toThrow();
+    expect(() => mintTurnCredential(DERIVED, "", 0, 600)).toThrow();
   });
 });
 
@@ -105,7 +105,7 @@ describe("relay discovery", () => {
   });
 
   test("ice servers carry STUN, TURN over UDP and TCP, and TLS when offered", () => {
-    const cred = mintTurnCredential(SECRET, "acct_123", 1_800_000_000, 600);
+    const cred = mintTurnCredential(DERIVED, "acct_123", 1_800_000_000, 600);
     expect(iceServersFor(offer("r1"), cred)).toEqual([
       { urls: ["stun:r1.example.com:3478"] },
       { urls: ["turn:r1.example.com:3478?transport=udp", "turn:r1.example.com:3478?transport=tcp"], username: cred.username, credential: cred.credential },

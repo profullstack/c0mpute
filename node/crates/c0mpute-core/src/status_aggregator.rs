@@ -2129,18 +2129,18 @@ mod tests {
 
     #[test]
     fn rtc_relay_offers_are_revalidated() {
-        let key = "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f";
-        let hw = serde_json::json!({"rtc_relay": {"v": 1, "host": "Turn.Example.com", "port": 3478, "key": key, "gen": 1, "realm": "c0mpute.com", "region": "EU", "allocations": 2, "max_allocations": 100, "bps": 10, "capacity_bps": 100, "session_kbps": 4000, "evil": "<script>"}});
+        let relay_pub = "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f";
+        let hw = serde_json::json!({"rtc_relay": {"v": 1, "host": "Turn.Example.com", "port": 3478, "key": relay_pub, "gen": 1, "realm": "c0mpute.com", "region": "EU", "allocations": 2, "max_allocations": 100, "bps": 10, "capacity_bps": 100, "session_kbps": 4000, "evil": "<script>"}});
         let o = rtc_relay_offer(&hw).unwrap();
         assert_eq!(o["host"], "turn.example.com");
         assert_eq!(o["region"], "eu");
-        assert_eq!(o["key"], key);
+        assert_eq!(o["key"], relay_pub);
         assert!(o.get("evil").is_none());
         for bad in [
-            serde_json::json!({"rtc_relay": {"host": "10.0.0.1", "port": 3478, "key": key}}),
-            serde_json::json!({"rtc_relay": {"host": "relay.local", "port": 3478, "key": key}}),
-            serde_json::json!({"rtc_relay": {"host": "turn.example.com", "port": 0, "key": key}}),
-            serde_json::json!({"rtc_relay": {"host": "turn.example.com", "port": 70000, "key": key}}),
+            serde_json::json!({"rtc_relay": {"host": "10.0.0.1", "port": 3478, "key": relay_pub}}),
+            serde_json::json!({"rtc_relay": {"host": "relay.local", "port": 3478, "key": relay_pub}}),
+            serde_json::json!({"rtc_relay": {"host": "turn.example.com", "port": 0, "key": relay_pub}}),
+            serde_json::json!({"rtc_relay": {"host": "turn.example.com", "port": 70000, "key": relay_pub}}),
             serde_json::json!({"rtc_relay": {"host": "turn.example.com", "port": 3478, "key": "nothex"}}),
             serde_json::json!({}),
         ] {

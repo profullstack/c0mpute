@@ -1259,6 +1259,7 @@ mod tests {
     const NODE_PUB: &str = "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f";
     const SITE_PUB: &str = "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254";
     const SECRET: &str = "686497e6de449e88a22b0562fb943ce0bed340aa07291342dff617f2e94fb49f";
+    const VECTOR_HMAC: &str = "4lrTo71GtJpCMmswjFyMdkbIz3g=";
 
     #[test]
     fn node_and_site_derive_the_same_secret_without_sending_it() {
@@ -1280,7 +1281,7 @@ mod tests {
     fn credentials_mint_verify_and_expire() {
         let c = mint(SECRET, "acct_123", 1_800_000_000, 600).unwrap();
         assert_eq!(c.username, "1800000600:acct_123");
-        assert_eq!(c.password, "4lrTo71GtJpCMmswjFyMdkbIz3g=");
+        assert_eq!(c.password, VECTOR_HMAC);
         assert_eq!(c.expires_at, 1_800_000_600);
         assert_eq!(verify(SECRET, &c.username, &c.password, 1_800_000_000), Ok("acct_123".into()));
         assert_eq!(verify(SECRET, &c.username, &c.password, 1_800_000_600), Err(CredError::Expired));
