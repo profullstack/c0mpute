@@ -368,6 +368,12 @@ pub enum FleetCmd {
     Hosting(ToggleArgs),
     /// Store shards for the network (the node restarts after running jobs finish).
     Storage(ToggleArgs),
+    /// How much disk each node shares with the network, everything together:
+    /// `c0mpute fleet disk --all --share all` (all but the 20 GiB every node
+    /// keeps free, ignoring caps in its config.toml), `--share 500GiB`, or
+    /// `--share default` (its own config.toml decides). The node restarts
+    /// after running jobs finish.
+    Disk(DiskArgs),
     /// The public name on c0mpute.com/nodes, set on the node itself:
     /// `c0mpute fleet name --all '{host}'` (each node's hostname) or
     /// `c0mpute fleet name <node> inference.vienna.profullstack.com`. `--clear` removes it.
@@ -471,6 +477,29 @@ pub struct ToggleArgs {
     pub target: Target,
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DiskArgs {
+    #[command(flatten)]
+    pub target: Target,
+    /// `all`, a size like `500GiB` or `2TiB` (at least 1 GiB), or `default`.
+    #[arg(long, value_name = "SIZE|all|default")]
+    pub share: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// The signed args for `fleet disk --share <s>`.
+pub fn disk_args(share: &str) -> Result<serde_json::Value> {
+    Ok(match share.trim().to_ascii_lowercase().as_str() {
+        "all" => serde_json::json!({"share_bytes": "all"}),
+        "default" | "auto" | "none" => serde_json::json!({"share_bytes": null}),
+        _ => match crate::disk_cli::parse_share(share)? {
+            Some(b) => serde_json::json!({"share_bytes": b}),
+            None => serde_json::json!({"share_bytes": null}),
+        },
+    })
 }
 
 #[derive(Args, Debug, Clone)]
@@ -819,6 +848,7 @@ pub async fn fleet(cmd: FleetCmd) -> Result<()> {
         FleetCmd::Uncensored(a) => action("uncensored", &a.target, toggle_args(a.state), a.json).await,
         FleetCmd::Hosting(a) => action("hosting", &a.target, toggle_args(a.state), a.json).await,
         FleetCmd::Storage(a) => action("storage", &a.target, toggle_args(a.state), a.json).await,
+        FleetCmd::Disk(a) => action("disk", &a.target, disk_args(&a.share)?, a.json).await,
         FleetCmd::Name(a) => {
             let (t, args) = name_target(&a)?;
             action("name", &t, args, a.json).await

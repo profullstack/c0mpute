@@ -20,7 +20,7 @@ type Node = {
   paused: boolean | null;
   pending_commands: number;
   node_state: {
-    settings: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes?: number | null };
+    settings: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes?: number | null; disk_all?: boolean | null };
     effective: { served_models: string[]; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes?: number | null };
     disk: { free_bytes: number; total_bytes: number } | null;
     update_error: { version: string; error: string } | null;
@@ -109,7 +109,7 @@ export function FleetPanel() {
       const v = args.on === true ? "ON" : args.on === false ? "OFF" : "back to the node's own config";
       if (!confirm(`Turn ${t.label} ${v} on ${sel.size} node(s)?${t.restarts ? " Each node restarts after its running jobs finish." : ""}`)) return;
     }
-    if (action === "disk" && !confirm(`${args.share_bytes ? `Share at most ${args.share_bytes} of disk` : "Let each node size its disk share itself"} on ${sel.size} node(s)? Each node restarts after its running jobs finish.`)) return;
+    if (action === "disk" && !confirm(`${args.share_bytes === "all" ? "Share all the disk but 20 GiB (ignoring caps in config.toml)" : args.share_bytes ? `Share at most ${args.share_bytes} of disk` : "Let each node's own config decide its disk share"} on ${sel.size} node(s)? Each node restarts after its running jobs finish.`)) return;
     if (action === "models") {
       const list = (args.models as string[]) ?? [];
       if (!confirm(list.length ? `Serve only ${list.join(", ")} on ${sel.size} node(s)?` : `Serve every model each of ${sel.size} node(s) has?`)) return;
@@ -239,8 +239,8 @@ export function FleetPanel() {
               title="The most disk each node gives the network: storage, hosted sites and seeding together"
               onClick={() => {
                 const first = fleet.nodes.find((n) => sel.has(n.node));
-                const cur = gib(first?.node_state?.settings.disk_share_bytes ?? first?.node_state?.effective.disk_share_bytes)?.replace(" ", "") ?? "";
-                const t = prompt("Disk to share with the network per node, e.g. 500GiB or 2TiB (at least 1 GiB; empty or auto: the node sizes it from its disk)", cur);
+                const cur = first?.node_state?.settings.disk_all ? "all" : (gib(first?.node_state?.settings.disk_share_bytes ?? first?.node_state?.effective.disk_share_bytes)?.replace(" ", "") ?? "");
+                const t = prompt("Disk to share with the network per node: all (everything but 20 GiB free), or a cap like 500GiB or 2TiB. Empty: the node's own config decides", cur);
                 if (t !== null) act("disk", { share_bytes: t.trim() === "" || t.trim().toLowerCase() === "auto" ? null : t.trim() });
               }}
             >
@@ -321,7 +321,7 @@ export function FleetPanel() {
                         <span title={`models served: ${n.node_state.effective.served_models.join(", ") || "none"}${n.state_at ? ` · reported ${n.state_at.slice(0, 16).replace("T", " ")}` : ""}`}>
                           {n.node_state.effective.served_models.length} models{n.node_state.settings.models ? " (allowlist)" : ""} · house {onoff(n.node_state.effective.house_models)} · uncensored{" "}
                           {onoff(n.node_state.effective.uncensored)} · hosting {onoff(n.node_state.effective.hosting)} · storage {onoff(n.node_state.effective.storage)}
-                          {" "}· disk share {gib(n.node_state.effective.disk_share_bytes) ?? "auto"}
+                          {" "}· disk share {n.node_state.settings.disk_all ? "all" : (gib(n.node_state.effective.disk_share_bytes) ?? "default")}
                           {n.node_state.update_error && <span className="ml-1 text-[var(--color-warn)]">update failed</span>}
                         </span>
                       ) : (
