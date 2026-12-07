@@ -159,9 +159,9 @@ Findings of the multi-host runs (fixed, see the results page): the public
 network lists many relays that advertise guard, middle and even exit but
 carry nothing, so a client picked dead hops; the client reserved a slot on
 a public circuit relay, making it reachable at a public address; and an app
-connection stayed open about 20 s after its circuit died. Still open: when
-the guard itself dies, the app still waits about 20 s across hosts (fails
-closed, cause not found yet).
+connection stayed open about 20 s after its circuit died. Still open: how fast a
+hop's death reaches the app varies across hosts, up to about 20 s (fails
+closed every time; cause not found yet).
 
 ## Contact
 

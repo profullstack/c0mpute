@@ -49,8 +49,9 @@ Procedure: [link spec, Leak check](scallion-link.md#leak-check-for-multi-host-te
 
 | Run | Client | Relays | Result |
 |---|---|---|---|
-| `baseline-0.3.178` | v0.3.178 release binary | branch harness, master relay code | 31 checks pass; two problems seen (below) |
-| `branch-fixed` | this branch | this branch | 31 checks pass; middle-kill recovery 5 s instead of 24 s |
+| `baseline-0.3.178` | v0.3.178 release binary | branch harness, master relay code | 30 checks pass; apps waited 19 to 24 s after a guard or middle kill (fix 3 below) |
+| `branch-fixed` | this branch | this branch | 30 checks pass |
+| `branch-kill2` | this branch | this branch | kill tests only: all pass (one harness check failed to read the path before the circuit closed; fixed in the script since) |
 
 Path in both runs, as reported by the client's status: guard `r2` (dev2) >
 middle `r1` (seed.vienna) > exit (inference.vienna): three hops on three
@@ -70,9 +71,9 @@ hosts.
 | no exit for the port (8080) | pass | SOCKS reply 3, at once |
 | exit policy: private address, `localhost` | pass | reply 2 each |
 | refusals leak nothing | pass | 0 tagged DNS, 0 direct (controls seen) |
-| kill middle mid-transfer: stream fails, then refused, no leak, recovers | pass | curl rc 56 **5 s** after the kill (baseline: 24 s); next request reply 1; 0 tagged DNS, 0 direct; after restart a request works within 1 s |
-| kill guard mid-transfer | pass | curl rc 56 after 21 s (baseline 19 s); reply 1 after; no leak; recovers in 3 s |
-| kill exit mid-transfer | pass | curl rc 56 after 1 s (baseline 0 s); reply 1 after; no leak; recovers in 7 s |
+| kill middle mid-transfer: stream fails, then refused, no leak, recovers | pass | curl rc 56 **5 s and 12 s** after the kill (baseline runs: 23, 23, 24 s); next request reply 1; 0 tagged DNS, 0 direct; after restart a request works within 1 to 2 s |
+| kill guard mid-transfer | pass | curl rc 56 after 21 s and 1 s (baseline 19 s); reply 1 after; no leak; recovers in 2 to 3 s |
+| kill exit mid-transfer | pass | curl rc 56 after 1 s and 1 s (baseline 0 s); reply 1 after; no leak; recovers in 2 to 7 s |
 | netem: baseline in namespaces | pass | 301 in 3.3 s (the namespace has no route out: a direct curl there fails at once) |
 | netem: 150 ms ± 40 ms delay, 5% loss, both directions | pass | 5/5 fetches, 1.9 to 5.9 s |
 | netem: 100% loss | pass | reply 1 after 30 s; nothing else happens (no route exists) |
@@ -105,8 +106,11 @@ the build times out. It fails closed either way.
    said goodbye to the guard (a destroy cell and a stream close, each with a
    write timeout) before telling the app's streams, so a SOCKS connection
    stayed open for up to about 20 s after its circuit was gone. Fix: end the
-   streams first. Middle kill: 24 s before, 5 s after. In-process test:
-   `a_relay_dying_mid_stream_ends_the_app_connection_promptly`.
+   streams first. Middle kill across hosts: 23 to 24 s in three runs
+   before, 5 s and 12 s in two runs after. The in-process test
+   `a_relay_dying_mid_stream_ends_the_app_connection_promptly` guards the
+   behaviour but passes on the old code too: the hang showed only across
+   real hosts, so the evidence for this fix is the multi-host run.
 4. Docs: the leak-check procedure said the client fetches
    `c0mpute.com/bootstrap.json` at start; it does not (only with
    `C0MPUTE_BOOTSTRAP_FETCH=1` or `C0MPUTE_BOOTSTRAP_URL`).
@@ -121,9 +125,10 @@ matches the remote shell running it.
 
 ## Still open
 
-- **Guard death is still slow to reach the app** (about 20 s across hosts).
-  The stream fails closed and nothing leaks, but the app waits. The cause is
-  not found yet: the in-process test of the same case (guard relay stopped,
+- **How fast a hop's death reaches the app varies** (guard: 21 s in one
+  run, 1 s in the next; middle: 5 s and 12 s). The stream always failed
+  closed and nothing leaked, but an app can wait up to about 20 s. The cause
+  of the spread is not found yet: the in-process test of the same case (guard relay stopped,
   its swarm dropped) ends the app connection in seconds, so the difference
   is likely in how a killed process's libp2p connection closes on a real
   host; needs connection-level logging on the client.

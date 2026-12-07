@@ -253,7 +253,13 @@ client_remotes() { # remote addresses of the client's TCP sockets
 
 t_circuit() {
   local r; r=$(fetch "http://warmup.$TAG.$SC_NIP_SUFFIX/")
+  # Read the path while a stream is open: a circuit with no streams can be
+  # closed (and drop out of the status) before it is read.
+  curl --socks5-hostname "$SOCKS" -s -m 12 --limit-rate 100k -o /dev/null "$SC_BIG_URL" &
+  local bg=$!
+  sleep 5
   local paths; paths=$(circuit_paths)
+  wait $bg
   local p; p=$(head -1 <<<"$paths" | awk '{print $1}')
   local hops; hops=$(awk -F'>' '{print NF}' <<<"$p")
   if [[ $hops == 3 ]]; then

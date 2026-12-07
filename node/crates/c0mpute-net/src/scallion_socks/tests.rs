@@ -603,8 +603,9 @@ async fn circuits_pin_one_guard_and_feed_their_timings_to_the_planner() {
 /// A relay that dies in the middle of a stream (its process gone: relay
 /// stopped and swarm dropped, so its connections close) ends the app's
 /// connection promptly, whichever hop it was, and nothing is reconnected
-/// outside a circuit. Before the fix the app hung until the circuit's write
-/// timeouts ran out (found by the multi-host chaos test, issue #386).
+/// outside a circuit. A regression guard: in one process this passed before
+/// the stream-first teardown too; the ~20 s hang it addresses showed only
+/// across real hosts (multi-host chaos test, issue #386).
 #[tokio::test]
 async fn a_relay_dying_mid_stream_ends_the_app_connection_promptly() {
     for (hop, role) in ["guard", "middle", "exit"].into_iter().enumerate() {
