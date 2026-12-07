@@ -28,7 +28,7 @@
 [module]
 id          = "ctv-ads"
 name        = "CTV Ads — VAST and VMAP from every gateway"
-version     = "0.3.176"
+version     = "0.3.177"
 kind        = "service"
 category    = "applications"
 status      = "partial"

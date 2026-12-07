@@ -950,7 +950,7 @@ impl Supervisor {
                 net: self.net.clone(),
             };
             let mut app = c0mpute_gateway::router(state);
-            // x402: charge training crawlers for hosted files (off by default).
+            // x402: charge declared crawlers for hosted files and apps (off by default).
             let x402 = crate::x402::HostingGate::from_config(&self.config);
             if let Some(g) = &x402 {
                 app = app.merge(crate::x402::sales_router(g.clone()));
@@ -969,7 +969,14 @@ impl Supervisor {
                 app = app.merge(a.router());
             }
             if let Some(a) = &apps {
-                app = app.merge(a.router());
+                let mut r = a.router();
+                // x402: apps are charged like hosted files (`gate_apps`,
+                // on by default; `exclude_apps` is the per-app override).
+                // `/apps/v1/` is the network's own API and stays open.
+                if let Some(g) = &x402 {
+                    r = r.layer(axum::middleware::from_fn_with_state(g.clone(), crate::x402::gate));
+                }
+                app = app.merge(r);
             }
             if let Some(s) = &swarm {
                 app = app.merge(crate::agent_swarm::router(s.clone()));
