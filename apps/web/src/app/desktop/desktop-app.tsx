@@ -13,6 +13,7 @@ import {
   timeLeft,
   upsert,
 } from "@/lib/desktop-link";
+import { typeChar } from "@/lib/desktop-keys";
 
 // The few keysyms the toolbar sends (X11 keysymdef.h). noVNC's own table is
 // not exported from the package entry point.
@@ -29,14 +30,6 @@ const XK = {
   Right: 0xff53,
   Down: 0xff54,
 } as const;
-
-/** A keysym for one typed character (X11: Latin-1 direct, else 0x01000000 + code point). */
-function keysymFor(ch: string): number {
-  const cp = ch.codePointAt(0) ?? 0;
-  if (cp === 10 || cp === 13) return XK.Return;
-  if (cp === 9) return XK.Tab;
-  return cp < 0x100 ? cp : 0x01000000 + cp;
-}
 
 // Minimal surface of noVNC's RFB we use.
 type Rfb = EventTarget & {
@@ -562,6 +555,14 @@ function Viewer({
     releaseLatched();
   };
 
+  /** Type text as a US keyboard would (Shift held where needed), then release latched ctrl/alt. */
+  const typeText = (text: string) => {
+    const rfb = rfbRef.current;
+    if (!rfb) return;
+    for (const ch of text) typeChar(rfb, ch);
+    releaseLatched();
+  };
+
   const toggleMod = (which: "ctrl" | "alt") => {
     const rfb = rfbRef.current;
     if (!rfb) return;
@@ -588,7 +589,7 @@ function Viewer({
         tap(XK.Return, "Enter");
         return;
       default:
-        for (const ch of ev.data ?? "") tap(keysymFor(ch));
+        typeText(ev.data ?? "");
     }
   };
 
@@ -647,7 +648,7 @@ function Viewer({
     } catch {
       text = window.prompt("text to type into the desktop") ?? "";
     }
-    for (const ch of text.slice(0, 2000)) tap(keysymFor(ch));
+    typeText(text.slice(0, 2000));
   };
 
   const fullscreen = async () => {
@@ -730,6 +731,11 @@ function Viewer({
           </button>
           <button className="dk-key" onClick={() => rfbRef.current?.sendCtrlAltDel()}>
             ctrl+alt+del
+          </button>
+          {/* The rental password is also the desktop user's login password:
+              the lock screen and sudo ask for it, and the renter never saw it. */}
+          <button className="dk-key" onClick={() => typeText(desktop.p)} title="types your rental password (lock screen, sudo)">
+            type password
           </button>
           <button className="dk-key" onClick={typeClipboard}>
             type clip
