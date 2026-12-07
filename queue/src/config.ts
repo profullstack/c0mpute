@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,6 +15,17 @@ export interface Config {
   authCacheSeconds: number;
   /** Bootstrap operator credential. Empty disables it. */
   adminKey: string;
+  /** Sign in with c0mpute (OAuth 2.1 + PKCE, public client). No client id = web sign-in is off. */
+  c0mputeOrigin: string;
+  oauthClientId: string;
+  oauthScope: string;
+  /** c0mpute user ids (never emails) that are operators when they sign in. */
+  operatorSubs: string[];
+  /** Seals the pending sign-in cookie. */
+  sessionSecret: string;
+  sessionDays: number;
+  /** Older hostnames that still answer: a browser opening `/` there is sent to publicUrl. */
+  legacyHosts: string[];
   leaseSeconds: number;
   renewSeconds: number;
   /** Most leases one claim round trip may return. */
@@ -40,6 +52,7 @@ export interface Config {
 
 export function loadConfig(over: Partial<Config> = {}, env: Record<string, string | undefined> = process.env): Config {
   const num = (k: string, d: number) => (env[k] !== undefined && env[k] !== '' ? Number(env[k]) : d);
+  const list = (v: string | undefined) => (v ?? '').split(',').map((x) => x.trim()).filter(Boolean);
   const port = num('PORT', 8790);
   const r2Account = env.R2_ACCOUNT_ID ?? '';
   const s3 = {
@@ -59,6 +72,13 @@ export function loadConfig(over: Partial<Config> = {}, env: Record<string, strin
     c0mputeDbReadUrl: (env.C0MPUTE_DB_READ_URL ?? '').replace(/\/+$/, ''),
     authCacheSeconds: num('AUTH_CACHE_SECONDS', env.C0MPUTE_DB_URL ? 15 : 0),
     adminKey: env.QUEUE_ADMIN_KEY ?? '',
+    c0mputeOrigin: (env.C0MPUTE_ORIGIN ?? 'https://c0mpute.com').replace(/\/+$/, ''),
+    oauthClientId: env.C0MPUTE_OAUTH_CLIENT_ID ?? '',
+    oauthScope: env.C0MPUTE_OAUTH_SCOPE ?? 'db',
+    operatorSubs: list(env.QUEUE_OPERATOR_SUBS),
+    sessionSecret: env.SESSION_SECRET ?? createHash('sha256').update(`c0q session|${env.BLOB_SECRET ?? env.QUEUE_ADMIN_KEY ?? 'dev-only-blob-secret'}`).digest('hex'),
+    sessionDays: num('SESSION_DAYS', 30),
+    legacyHosts: list(env.LEGACY_HOSTS).map((h) => h.toLowerCase()),
     leaseSeconds: num('LEASE_SECONDS', 90),
     renewSeconds: num('RENEW_SECONDS', 20),
     claimLimit: num('CLAIM_LIMIT', 1),

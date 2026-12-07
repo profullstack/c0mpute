@@ -1,22 +1,21 @@
 // c0mpute queue PWA: drop videos to convert them, follow every job, download each result.
 import { md5File } from '/md5.js';
 const view = document.getElementById('view');
+const how = document.getElementById('how');
+const who = document.getElementById('who');
 const signout = document.getElementById('signout');
 const dialog = document.getElementById('confirm');
-const store = {
-  get key() { try { return localStorage.getItem('c0q_key') || ''; } catch { return ''; } },
-  set key(v) { try { v ? localStorage.setItem('c0q_key', v) : localStorage.removeItem('c0q_key'); } catch {} },
-};
 let timer = null;
-let me = null;
+// undefined = not asked yet, null = signed out, else { role, name, sub, ... } from /v1/whoami.
+let me;
 let uploading = false;
 
-// A sign-in link carries the key after the # (never sent to the server): keep it, then hide it.
-function takeKey() {
-  const m = /[#&]key=([\w-]+)/.exec(location.hash);
-  if (m) { store.key = m[1]; me = null; history.replaceState(null, '', location.pathname); }
-}
-takeKey();
+// The page signs in with c0mpute and keeps an httpOnly session cookie. Keys once kept in the
+// browser, and the old #key= links, are dropped.
+try { localStorage.removeItem('c0q_key'); } catch {}
+if (/[#&]key=/.test(location.hash)) history.replaceState(null, '', location.pathname);
+const signinError = new URLSearchParams(location.search).get('signin_error');
+if (signinError) history.replaceState(null, '', location.pathname + location.hash);
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const dur = (s) => (s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
@@ -26,11 +25,11 @@ const ago = (t) => `${dur((Date.now() - new Date(t).getTime()) / 1000)} ago`;
 async function api(method, path, body, headers = {}) {
   const r = await fetch(path, {
     method,
-    headers: { authorization: `Bearer ${store.key}`, ...(body ? { 'content-type': 'application/json' } : {}), ...headers },
+    headers: { ...(body ? { 'content-type': 'application/json' } : {}), ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const j = await r.json().catch(() => ({}));
-  if (r.status === 401) { store.key = ''; me = null; route(); throw new Error('signed out'); }
+  if (r.status === 401) { const was = me; me = null; if (was) route(); throw new Error('signed out'); }
   if (!r.ok) throw new Error(j?.error?.message || `HTTP ${r.status}`);
   return j;
 }
@@ -44,35 +43,50 @@ function bar(c, total) {
   return `<div class="bar"><i class="s" style="width:${w(c.succeeded)}"></i><i class="f" style="width:${w(c.failed)}"></i><i class="c" style="width:${w(c.canceled)}"></i><i class="r" style="width:${w(c.running)}"></i></div>`;
 }
 
-async function login() {
-  const lim = await fetch('/v1/limits').then((r) => r.json()).catch(() => null);
-  view.innerHTML = `
-    <h1>Convert videos</h1>
-    <p class="dim">Drop in up to ${lim ? lim.limits.max_group_jobs : 100} videos. They are converted to H.264 720p MP4 on the c0mpute network and you download the results here. You can close the page while they run.</p>
-    <form id="f" class="card">
-      <label for="k">Your key</label>
-      <input id="k" type="password" autocomplete="current-password" placeholder="c0q_..." required>
-      <button>Sign in</button>
-      <p class="dim" id="msg">Have a sign-in link? Open it and you are in: no key to paste.</p>
-    </form>
-    ${lim ? `<h2>Published limits</h2><div class="card dim">
+let limits = null;
+/** Published limits fill the numbers in the how-it-works text, so it never disagrees with the server. */
+async function loadLimits() {
+  if (limits) return limits;
+  limits = await fetch('/v1/limits').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (limits) {
+    how.querySelectorAll('[data-lim]').forEach((el) => { const v = limits.limits[el.dataset.lim]; if (v != null) el.textContent = v; });
+    how.querySelectorAll('[data-presets]').forEach((el) => { el.textContent = limits.presets.map((p) => p.name).join(', '); });
+  }
+  return limits;
+}
+
+function limitsCard(lim) {
+  return lim ? `<h2>Published limits</h2><div class="card dim">
       Input up to ${mb(lim.limits.max_input_bytes)} · runtime up to ${dur(lim.limits.max_runtime_seconds)} · results kept ${lim.limits.retention_days} days<br>
       Up to ${lim.limits.max_group_jobs} jobs per group · ${lim.limits.max_attempts} attempts per job<br>
-      Presets: ${lim.presets.map((p) => esc(p.id)).join(', ')}</div>` : ''}
-    <details><summary>For developers: terminal and agents</summary>
-    <pre>curl -fsSL ${esc(location.origin)}/install.sh | sh
-c0q login --url ${esc(location.origin)} --key &lt;api key&gt;
-c0q submit *.mov --preset h264-720p --watch</pre>
-    <p class="dim">Agents: MCP endpoint at <span class="mono">${esc(location.origin)}/mcp</span> with the same key.</p></details>`;
-  document.getElementById('f').onsubmit = async (e) => {
-    e.preventDefault();
-    store.key = document.getElementById('k').value.trim();
-    try { me = await api('GET', '/v1/whoami'); route(); } catch { document.getElementById('msg').textContent = 'That key was not accepted.'; }
-  };
+      Presets: ${lim.presets.map((p) => esc(p.id)).join(', ')}</div>` : '';
+}
+
+/** Signed out: what this is, one button, and the explanation underneath. */
+async function landing() {
+  const lim = await loadLimits();
+  view.innerHTML = `
+    <h1>A waiting line for big batches of work</h1>
+    <p class="lead">Hand over up to ${lim ? lim.limits.max_group_jobs : 100} videos, close the page, and come back to one finished file per video. The work runs on the c0mpute network.</p>
+    ${signinError ? `<div class="card err">${esc(signinError)}</div>` : ''}
+    <p class="cta"><a class="btn big" id="signin" href="/auth/c0mpute">Sign in with c0mpute</a></p>
+    <p class="dim">You sign in with your c0mpute account. This site learns who you are and nothing else: it keeps no key to your account.</p>
+    ${limitsCard(lim)}`;
+}
+
+/** Signed in, not approved yet. */
+function pending() {
+  view.innerHTML = `
+    <h1>You are signed in. Your account is waiting for approval.</h1>
+    <div class="card">
+      <p>The queue is in a pilot, so an operator approves each account once. Nothing more is needed from you: come back later and this page will show the upload box.</p>
+      <p class="dim">Your c0mpute account: <span class="mono">${esc(me.sub)}</span></p>
+    </div>`;
 }
 
 async function home() {
-  const [{ groups }, ov] = await Promise.all([api('GET', '/v1/groups'), me.role === 'operator' ? api('GET', '/v1/admin/overview') : null]);
+  const op = me.role === 'operator';
+  const [{ groups }, ov, tn] = await Promise.all([api('GET', '/v1/groups'), op ? api('GET', '/v1/admin/overview') : null, op ? api('GET', '/v1/admin/tenants') : null]);
   let html = me.role === 'tenant' ? `<h1>Convert videos</h1>
     <label class="drop" id="drop" for="pick">
       <input id="pick" type="file" accept="video/*,audio/*,.mkv,.mov,.mp4,.webm,.avi" multiple hidden>
@@ -89,8 +103,16 @@ async function home() {
       <details><summary>Retry reasons (24h)</summary><div class="dim">${Object.entries(ov.retry_reasons_24h).map(([k, v]) => `${esc(k)}: ${v}`).join(' · ') || 'none'}</div></details>
     </div>`;
   }
+  if (tn) {
+    const waiting = tn.tenants.filter((t) => !t.approved_at);
+    const label = (t) => `<b>${esc(t.c0mpute_name || t.name)}</b>${t.c0mpute_sub ? `<div class="dim mono">${esc(t.c0mpute_sub)}</div>` : ''}`;
+    html += `<h2>Accounts</h2><div class="card">
+      ${waiting.length ? waiting.map((t) => `<div class="row"><span>${label(t)}</span><button class="small" data-approve="${esc(t.id)}">Approve</button></div>`).join('') : '<div class="dim">No account is waiting for approval.</div>'}
+      <details><summary>${tn.tenants.length - waiting.length} approved account(s)</summary>${tn.tenants.filter((t) => t.approved_at).map((t) => `<div class="row"><span>${label(t)}</span><button class="ghost small" data-suspend="${esc(t.id)}">Suspend</button></div>`).join('')}</details>
+    </div>`;
+  }
   html += `<h2>${me.role === 'tenant' ? 'Your conversions' : 'Recent groups'}</h2>`;
-  if (!groups.length) html += `<div class="card dim">Nothing yet. Drop a video above to start.</div>`;
+  if (!groups.length) html += `<div class="card dim">${op ? 'No one has submitted anything yet.' : 'Nothing yet. Drop a video above to start.'}</div>`;
   for (const g of groups) {
     const c = g.counts;
     html += `<a class="card" href="#/g/${esc(g.id)}">
@@ -98,7 +120,21 @@ async function home() {
       <div class="dim">${c.succeeded + c.failed + c.canceled} of ${g.job_count} finished${c.failed ? ` · ${c.failed} failed` : ''}${c.queued ? ` · oldest queued ${dur(g.oldest_queued_age_seconds)}` : ''} · ${ago(g.created_at)}</div>
       ${bar(c, g.job_count)}</a>`;
   }
+  if (me.role === 'tenant') html += `<details><summary>For developers: terminal, API and agents</summary>
+    <p class="dim">The <a href="#/how">how it works</a> page has the commands. They need an API key, shown once:</p>
+    <p><button class="ghost small" id="mkkey">Make an API key</button></p><div id="keyout"></div></details>`;
   view.innerHTML = html;
+  view.querySelectorAll('[data-approve],[data-suspend]').forEach((b) => (b.onclick = async () => {
+    b.disabled = true;
+    await api('PATCH', `/v1/admin/tenants/${b.dataset.approve || b.dataset.suspend}`, { approved: !!b.dataset.approve });
+    route();
+  }));
+  const mkkey = document.getElementById('mkkey');
+  if (mkkey) mkkey.onclick = async () => {
+    clearTimeout(timer); // the key is shown once: do not redraw over it
+    const k = await api('POST', '/v1/keys', { label: 'web' });
+    document.getElementById('keyout').innerHTML = `<pre>${esc(k.api_key)}</pre><p class="dim">Copy it now. It is not shown again.</p>`;
+  };
   const drop = document.getElementById('drop');
   if (drop) {
     document.getElementById('pick').onchange = (e) => upload([...e.target.files]);
@@ -225,21 +261,57 @@ async function group(id) {
 
 async function route() {
   clearTimeout(timer);
-  signout.hidden = !store.key;
-  if (!store.key) return login();
+  if (me === undefined) me = await fetch('/v1/whoami').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  signout.hidden = !me;
+  who.hidden = !me;
+  who.textContent = me ? me.name || me.sub || me.role : '';
+  const onHow = /^#\/how/.test(location.hash);
+  // The explanation is on the page for anyone who has nothing else to look at, and at #/how.
+  how.hidden = !(onHow || !me || me.role === 'pending');
+  loadLimits();
+  if (onHow) requestAnimationFrame(() => how.scrollIntoView({ block: 'start' }));
+  if (onHow) {
+    if (!me) return landing();
+    const back = Object.assign(document.createElement('a'), { href: '#/', textContent: me.role === 'operator' ? '\u2190 Back to the queue' : '\u2190 Back to your conversions' });
+    const p = document.createElement('p');
+    p.append(back);
+    view.replaceChildren(p);
+    return;
+  }
+  if (!me) return landing();
+  if (me.role === 'pending') {
+    pending();
+    // Approval shows up on its own.
+    if (!document.hidden) timer = setTimeout(() => { me = undefined; route(); }, 30000);
+    return;
+  }
   try {
-    if (!me) me = await api('GET', '/v1/whoami');
     const m = /^#\/g\/([\w-]+)/.exec(location.hash);
     if (dialog.open || uploading) { /* leave the page alone while confirming or uploading */ } else if (m) await group(m[1]); else await home();
   } catch (e) {
-    if (store.key) view.innerHTML = `<div class="card err">${esc(e.message)}</div><p><a href="#/">Back</a></p>`;
+    if (me) view.innerHTML = `<div class="card err">${esc(e.message)}</div><p><a href="#/">Back</a></p>`;
   }
   // The home page holds the file picker, so it is redrawn less often than a running group.
-  if (store.key && !document.hidden) timer = setTimeout(route, /^#\/g\//.test(location.hash) ? 3000 : 15000);
+  if (me && !document.hidden) timer = setTimeout(route, /^#\/g\//.test(location.hash) ? 3000 : 15000);
 }
 
-signout.onclick = () => { store.key = ''; me = null; location.hash = '#/'; route(); };
-addEventListener('hashchange', () => { takeKey(); route(); });
+// Signing out ends the session on the server first; only then does the page forget who was here.
+signout.onclick = async () => {
+  signout.disabled = true;
+  try {
+    const r = await fetch('/auth/signout', { method: 'POST' });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    me = null;
+    uploading = false;
+    location.hash = '#/';
+    await route();
+  } catch (e) {
+    alert(`Could not sign out (${e.message}). Check your connection and try again.`);
+  } finally {
+    signout.disabled = false;
+  }
+};
+addEventListener('hashchange', () => route());
 document.addEventListener('visibilitychange', () => { if (!document.hidden) route(); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 route();

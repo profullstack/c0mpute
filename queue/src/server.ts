@@ -1,3 +1,4 @@
+import { footerHtml } from '@profullstack/footer';
 import { mkdirSync } from 'node:fs';
 import { createApp, VERSION } from './api.ts';
 import { loadConfig, type Config } from './config.ts';
@@ -5,26 +6,39 @@ import { migrate, openDb } from './db.ts';
 import { createStorage } from './storage.ts';
 import { scrub } from './util.ts';
 
-/** Network footer and webring row, rendered once at boot. A fetch failure just leaves it out. */
-async function loadFooter(host: string): Promise<string> {
+/**
+ * The house footer for an ICANN host: the Profullstack footer with its webring row, rendered
+ * on the server from the template bundled with the package (this page holds sessions, so it
+ * does not follow a moving template), then the network line the pit.world snippet serves for
+ * this host. Any failure leaves the plain webring row.
+ */
+async function loadFooter(publicUrl: string): Promise<string> {
+  const host = new URL(publicUrl).host;
   if (/^(127\.|localhost|\[::1\])/.test(host)) return '';
-  const ring = `<nav class="ring" aria-label="Profullstack webring"><a href="https://rssamplifier.com/ring/profullstack/previous">&larr; previous</a> <span>Profullstack webring</span> <a href="https://rssamplifier.com/ring/profullstack/next">next &rarr;</a></nav>`;
+  let html = `<footer class="plain-footer"><nav class="ring" aria-label="Profullstack webring"><a href="https://rssamplifier.com/ring/profullstack/previous">&larr; previous</a> <span>Profullstack webring</span> <a href="https://rssamplifier.com/ring/profullstack/next">next &rarr;</a></nav></footer>`;
+  try {
+    html = await footerHtml({
+      site: `${publicUrl}/`, name: 'c0mpute queue', version: 'bundled', subscribe: false,
+      links: [{ label: 'How it works', href: '/#/how' }, { label: 'c0mpute', href: 'https://c0mpute.com/' }],
+    } as any);
+  } catch (e) {
+    console.error('[queue] footer render failed:', scrub((e as any)?.message ?? e));
+  }
   try {
     const r = await fetch(`https://pit.world/snippets/footer.html?site=${encodeURIComponent(host)}`, { signal: AbortSignal.timeout(4000) });
-    return ring + (r.ok ? await r.text() : '');
-  } catch {
-    return ring;
-  }
+    if (r.ok) html += await r.text();
+  } catch {}
+  return html;
 }
 
-export async function startServer(over: Partial<Config> = {}) {
+export async function startServer(over: Partial<Config> = {}, opts: { fetch?: typeof fetch } = {}) {
   const cfg = loadConfig(over);
   const db = openDb(cfg);
   const applied = await migrate(db);
   if (applied.length) console.log(`[queue] applied migrations: ${applied.join(', ')}`);
   if (cfg.storage === 'local') mkdirSync(cfg.localDir, { recursive: true });
   const storage = createStorage(cfg);
-  const { app, core } = createApp({ db, cfg, storage }, { footer: await loadFooter(new URL(cfg.publicUrl).host) });
+  const { app, core } = createApp({ db, cfg, storage }, { footer: await loadFooter(cfg.publicUrl), fetch: opts.fetch });
 
   // Expiry recovery runs on startup and periodically, including while no workers are polling.
   let stopped = false;
