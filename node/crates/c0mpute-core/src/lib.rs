@@ -103,6 +103,7 @@ pub mod webhook;
 pub mod workflow;
 pub mod workspace;
 pub mod threatcrush;
+pub mod botgate;
 pub mod x402;
 pub mod moderation;
 
