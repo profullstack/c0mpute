@@ -136,10 +136,60 @@ NODE_ENV = "production"
 | Updates | A worker that re-executes (an update or a restart) within the node TTL keeps the apps it ran as primary: their containers are adopted, not killed, so a release does not restart every app on every node. A redeploy whose image or secrets have not reached a holder yet leaves the old version running there, probed and snapshotted, until the new one can start. |
 | Health | A primary that passed a health probe and then fails 6 in a row (about 30 s) hands over when a standby could run the current version now (image loaded, secrets in hand): it stops, says it is not ready for a few TTLs, and the standby is elected at `epoch + 1` with the usual fencing. An app that never comes up healthy (a broken version) is not moved around. |
 | Redundancy | `apps status`, `apps ls` and `apps deploy` warn when fewer nodes can hold the app than its `replicas` (its host list, intersected with live apps nodes that have room and accept its owner: a node at its `[apps] max_apps` cap has no room), when holders lack the secrets, and when only one holder can run it (no failover). `apps status` lists each holder with its version, image and secrets. |
-| Serving | Gateways forward over the `apps.http` libp2p RPC, so NAT'd holders work. A stateful app's requests go to its primary. A stateless app's requests are spread over every holder running the current version and passing its health probe, the others kept as failover. It is **sticky per visitor**, since an app with no `state` may still keep sessions in memory: the first request picks a holder by rendezvous hash of the visitor's address, the gateway sets a `c0mpute_app_aff` cookie (HttpOnly, SameSite=Lax, scoped to the app's path, one day) naming it, and later requests stay there while it serves the app. If it stops, the visitor moves once and the cookie is reset. The app never sees that cookie. Different visitors land on different holders. Failover: a holder that no longer runs the app is skipped, and one that cannot be reached is skipped for idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE), never for POST or PATCH, which may already have reached the app. Requests up to 700 KiB, responses up to 5 MiB, 15 s upstream timeout, no websockets. The app sees `X-Forwarded-For/Host/Proto` and `X-Forwarded-Prefix: /a/<id>`. |
+| Serving | Gateways forward over the `apps.http` libp2p RPC, so NAT'd holders work. A stateful app's requests go to its primary. A stateless app's requests are spread over every holder running the current version and passing its health probe, the others kept as failover. It is **sticky per visitor**, since an app with no `state` may still keep sessions in memory: the first request picks a holder by rendezvous hash of the visitor's address, the gateway sets a `c0mpute_app_aff` cookie (HttpOnly, SameSite=Lax, scoped to the app's path, one day) naming it, and later requests stay there while it serves the app. If it stops, the visitor moves once and the cookie is reset. The app never sees that cookie. Different visitors land on different holders. Failover: a holder that no longer runs the app is skipped, and one that cannot be reached is skipped for idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE), never for POST or PATCH, which may already have reached the app. Requests up to 700 KiB, responses up to 5 MiB, 15 s upstream timeout. WebSockets and streamed responses go another way: see [WebSockets and streamed responses](#websockets-and-streamed-responses). The app sees `X-Forwarded-For/Host/Proto` and `X-Forwarded-Prefix: /a/<id>`. |
 | Sandbox | `--cap-drop ALL` (plus CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER, NET_BIND_SERVICE), `no-new-privileges`, memory/CPU/pid limits, 64 MiB tmpfs `/tmp`, published on loopback only, no restart policy (the supervisor decides what runs). |
 | Network | On a root worker the container joins the `c0mpute-apps` network behind an egress guard: it reaches the public internet but not private, loopback, link-local (cloud metadata) or CGNAT addresses, and not the host. A non-root worker uses the same guard only when root installed it and attests it (see *Non-root workers* below); otherwise it runs no apps. |
 | Disk | State up to 1 GiB, and by default 2 GiB for state plus everything written inside the container. An app over the limit is stopped and restarts from its last snapshot. |
+
+## WebSockets and streamed responses
+
+An app can hold a WebSocket (any HTTP `Upgrade`), send server-sent events,
+or stream any response, through every gateway, NAT or not (issue #753,
+[DIP 0051](../dips/0051-app-streams.md)).
+
+- **What streams.** A `GET` with `Connection: upgrade` and an `Upgrade`
+  header (a WebSocket), a request with `Accept: text/event-stream` (SSE), and
+  any request carrying `X-C0mpute-Stream: 1` (chunked downloads, NDJSON, a
+  long poll). Everything else stays buffered as above.
+- **How.** The gateway picks the holder exactly as for a buffered request
+  (primary and epoch fence for a stateful app, the sticky holder for a
+  stateless one) and opens a libp2p stream to it on `/c0mpute/apps-stream/1`.
+  The holder sends the request to the container on loopback, answers the
+  status and headers, then carries the body as it is written, or, after a
+  `101`, raw bytes both ways (the app's own `Sec-WebSocket-Accept`,
+  subprotocols and compression pass through untouched). A gateway that is
+  itself the holder skips the network. Streamed answers carry
+  `X-Accel-Buffering: no` so a proxy in front does not hold them back.
+- **Limits.** A stream with no byte either way for 5 minutes is closed, and
+  none lives past 4 hours: send a ping now and then, and reconnect when
+  closed. Each holder takes 256 open streams per app; each gateway 256 per
+  app and 2048 in all. Past a cap a new stream gets 503 (the holder's cap
+  moves it to another holder of a stateless app first). The request body of
+  a streamed request is still capped at 700 KiB, and the status line must
+  come within 15 s.
+- **Close codes.** When the holder ends a WebSocket the app left open, it
+  sends a close frame first (never in the middle of one of the app's
+  frames): `1001` "idle timeout", `1001` "maximum duration reached", `1012`
+  "app redeploying", `1011` when the container closed the connection without
+  one.
+- **Redeploys drain.** Before a holder replaces the container (a new
+  version), it stops taking new streams for it, sends the container SIGTERM
+  (`docker stop`, so an app that closes its sockets on SIGTERM closes them
+  itself, with its own close frames) and gives open streams 10 seconds.
+  Whatever is still open then gets `1012` and the old container is removed.
+  Reconnect on `1012`: the new version is starting. Plain HTTP requests are
+  not held back by this.
+- **Mixed versions.** Holders announce `streams` in their apps gossip. A
+  gateway sends a stream only to a holder that announced it, and falls back
+  to the buffered path when a holder refuses the protocol, so with an older
+  holder an upgrade reaches the app as a plain `GET` (it usually answers 400
+  or 426) and SSE arrives in one piece at the end. Older gateways never
+  stream. Both are what happened before streams existed.
+- **In front of the gateway.** gateway.c0mpute.com (nginx) passes `Upgrade`
+  on `/a/`, custom domains behind Caddy pass it already, the Moshpit c0mpute
+  edge and the `<name>.pit.world` relay forward WebSockets to apps. Anything
+  else in front of a gateway must forward `Upgrade`/`Connection` and not
+  buffer `text/event-stream`.
 
 ## Changing where an app runs
 
@@ -393,6 +443,6 @@ with `--storage-opt size=`.
 - **Operators can read a running app.** The node running the container sees
   its memory and its state volume, as with any VPS host. Snapshots at rest on
   standbys are encrypted.
-- **HTTP only, buffered.** No websockets, SSE, raw TCP, or uploads over 700 KiB yet.
+- **HTTP, WebSockets and streamed responses only.** No raw TCP or UDP, and no uploads over 700 KiB yet. WebSockets and streams close after 5 minutes idle or 4 hours.
 - **Not paid yet.** Placement is free and best effort; per-hour pricing will
   reuse the hosting settlement rails.
