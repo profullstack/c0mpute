@@ -22,7 +22,8 @@
 //!   to a newcomer, so the owner can go offline.
 //! * Every gateway serves `/a/<app_id>/...` and custom domains (TXT
 //!   `_c0mpute-app.<domain>` = `app=<app_id>`), forwarding to the primary
-//!   over the `apps.http` RPC ([`proxy`]), NAT or not.
+//!   over the `apps.http` RPC ([`proxy`]), NAT or not. WebSockets, SSE and
+//!   other long-lived responses go over a libp2p stream ([`stream`]).
 
 pub mod deploy;
 pub mod guard;
@@ -32,6 +33,7 @@ pub mod proxy;
 pub mod record;
 pub mod runtime;
 pub mod snapshot;
+pub mod stream;
 pub mod usage;
 
 use std::collections::{HashMap, HashSet};
@@ -145,6 +147,10 @@ pub enum AppsMsg {
         /// Owner keys whose apps this node runs (empty = anyone's).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         owners: Vec<String>,
+        /// Serves streamed requests ([`stream::PROTOCOL`]). Absent (false)
+        /// from nodes that predate them: gateways send those buffered.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        streams: bool,
     },
     /// Hours of app use this node metered, priced at its rates ([`usage`]).
     /// Kept only from the holder itself (the gossip source).
@@ -342,6 +348,13 @@ struct Inner {
     meter: std::sync::Mutex<usage::Meter>,
     /// Every usage report heard (and this node's own), for `/apps/v1/usage`.
     book: std::sync::Mutex<usage::Book>,
+    /// Streamed requests ([`stream`]): limits, whether this node serves
+    /// them, its open streams as a holder (with their drain signals) and as
+    /// a gateway.
+    stream_limits: stream::Limits,
+    streams: std::sync::atomic::AtomicBool,
+    held_streams: stream::Held,
+    gate: stream::Gate,
 }
 
 /// Options for [`Apps::start`].
@@ -376,6 +389,8 @@ pub struct Options {
     /// apps topic has few subscribers, and gossipsub only carries a topic
     /// between peers that are connected and both subscribed.
     pub registry: Option<crate::capabilities::Registry>,
+    /// Timeouts and caps for streamed requests (WebSockets, SSE).
+    pub streams: stream::Limits,
 }
 
 impl Default for Options {
@@ -396,6 +411,7 @@ impl Default for Options {
             hosting: None,
             dns: dns::Verifier::default(),
             registry: None,
+            streams: stream::Limits::default(),
         }
     }
 }
@@ -794,6 +810,10 @@ impl Apps {
             started: Instant::now(),
             stopped: std::sync::atomic::AtomicBool::new(false),
             turn: std::sync::atomic::AtomicUsize::new(0),
+            stream_limits: opts.streams.clone(),
+            streams: std::sync::atomic::AtomicBool::new(false),
+            held_streams: stream::Held::default(),
+            gate: stream::Gate::default(),
         }));
         net.subscribe(TOPIC)
             .await
@@ -802,6 +822,9 @@ impl Apps {
         net.register_rpc(RPC_LOGS, Arc::new(LogsHandler(a.clone())));
         net.register_rpc(RPC_RECORD, Arc::new(RecordHandler(a.clone())));
         net.register_rpc(RPC_SEAL, Arc::new(SealHandler(a.clone())));
+        if hosts && opts.streams.enabled {
+            a.spawn_stream_server();
+        }
         a.spawn_gossip_reader();
         a.spawn_announcer();
         a.spawn_supervisor();
@@ -936,6 +959,7 @@ impl Apps {
                 apps,
                 addrs,
                 owners,
+                streams,
             } => {
                 if !crate::handoff::valid_pubkey(&x25519) {
                     return;
@@ -955,6 +979,7 @@ impl Apps {
                         .collect(),
                     hosts,
                     owners: owners.into_iter().take(64).collect(),
+                    streams,
                 };
                 self.0
                     .nodes
@@ -1077,6 +1102,7 @@ impl Apps {
             // Without the guard, no new copies are placed here.
             hosts: self.0.hosts && !guard_down,
             owners: self.0.owners.clone(),
+            streams: self.0.streams.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -1104,6 +1130,7 @@ impl Apps {
             apps: view.apps.into_values().take(APPS_PER_MESSAGE).collect(),
             addrs,
             owners: view.owners,
+            streams: view.streams,
         })
         .await;
     }
@@ -1948,6 +1975,7 @@ impl Apps {
             )
         };
         let secret_env = secrets.as_ref().map(|s| s.env.clone()).unwrap_or_default();
+        self.drain_streams(id).await;
         let _ = runtime::remove(id).await;
         let create = runtime::CreateOpts {
             network: self.app_network().await?,
@@ -2623,6 +2651,15 @@ impl Apps {
     }
 
     async fn serve_local(&self, req: &proxy::HttpReq) -> proxy::HttpResp {
+        match self.local_port(req).await {
+            Ok(p) => proxy::forward_local(p, req).await,
+            Err(msg) => not_serving(msg),
+        }
+    }
+
+    /// The loopback port of this node's container for the request, or why
+    /// this node does not serve it.
+    async fn local_port(&self, req: &proxy::HttpReq) -> Result<u16, &'static str> {
         let (port, failing) = {
             let local = self.0.local.read().await;
             match local
@@ -2634,10 +2671,215 @@ impl Apps {
             }
         };
         match port {
-            _ if failing => not_serving("this app's primary is failing its health checks; a standby is taking over"),
-            Some(p) => proxy::forward_local(p, req).await,
-            None => not_serving("not the primary for this app"),
+            _ if failing => Err("this app's primary is failing its health checks; a standby is taking over"),
+            Some(p) => Ok(p),
+            None => Err("not the primary for this app"),
         }
+    }
+
+    // ── streamed requests (WebSockets, SSE) ─────────────────────────────
+
+    /// Accept streamed requests on [`stream::PROTOCOL`] and say so in the
+    /// gossip, so gateways send them here.
+    fn spawn_stream_server(&self) {
+        use futures::StreamExt;
+        let mut incoming = match self.0.net.stream_control().accept(stream::PROTOCOL) {
+            Ok(i) => i,
+            Err(e) => {
+                warn!(err = %e, "apps: cannot accept streamed requests; WebSockets and SSE to apps here go buffered");
+                return;
+            }
+        };
+        self.0.streams.store(true, std::sync::atomic::Ordering::Relaxed);
+        let a = self.clone();
+        tokio::spawn(async move {
+            while let Some((peer, s)) = incoming.next().await {
+                let a = a.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = a.serve_stream(s).await {
+                        debug!(%peer, err = %format!("{e:#}"), "apps: stream refused");
+                    }
+                });
+            }
+        });
+    }
+
+    /// Holder side of one streamed request.
+    async fn serve_stream<S: stream::Duplex>(&self, mut s: S) -> Result<()> {
+        let hello = stream::read_hello(&mut s).await?;
+        let app = hello.req.app_id.clone();
+        let port = match self.local_port(&hello.req).await {
+            Ok(p) => p,
+            Err(why) => {
+                stream::refuse(s).await;
+                anyhow::bail!("{app}: {why}");
+            }
+        };
+        let limits = &self.0.stream_limits;
+        let (slot, drain) = match self.0.held_streams.admit(&app, limits.per_app) {
+            Ok(x) => x,
+            Err(why) => {
+                stream::refuse(s).await;
+                anyhow::bail!("{app}: {why}");
+            }
+        };
+        let end = stream::serve(s, port, &hello, limits, drain).await;
+        drop(slot);
+        debug!(app = %app, upgrade = ?hello.upgrade, ?end, "apps: stream closed");
+        Ok(())
+    }
+
+    /// A stream to `peer`'s holder side: a libp2p stream, or an in-memory
+    /// pipe when `peer` is this node. `Err(true)`: the peer does not speak
+    /// [`stream::PROTOCOL`] (an older node).
+    async fn stream_to(&self, peer: &str) -> std::result::Result<Box<dyn stream::Duplex>, bool> {
+        if peer == self.0.me {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let me = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = me.serve_stream(stream::Compat(b)).await {
+                    debug!(err = %format!("{e:#}"), "apps: local stream refused");
+                }
+            });
+            return Ok(Box::new(stream::Compat(a)));
+        }
+        let pid: c0mpute_net::PeerId = peer.parse().map_err(|_| false)?;
+        let timeout = Duration::from_secs(10);
+        if self.0.net.reach(pid, timeout).await.is_err() {
+            return Err(false);
+        }
+        match tokio::time::timeout(timeout, self.0.net.stream_control().open_stream(pid, stream::PROTOCOL)).await {
+            Ok(Ok(s)) => Ok(Box::new(s)),
+            Ok(Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(_))) => Err(true),
+            _ => Err(false),
+        }
+    }
+
+    /// Forward a request that wants streaming ([`stream::Mode`]) to the
+    /// same holder a buffered request would reach. Holders that do not
+    /// announce streams, or refuse the protocol, get it buffered instead
+    /// (today's path: an upgrade is then answered as a plain GET).
+    pub async fn forward_stream(
+        &self,
+        req: proxy::HttpReq,
+        mode: stream::Mode,
+        on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    ) -> Response {
+        let limits = self.0.stream_limits.clone();
+        if !limits.enabled {
+            return self.forward(req).await;
+        }
+        let Some(rec) = self.lookup_record(&req.app_id).await.filter(|r| !r.deleted) else {
+            return (StatusCode::NOT_FOUND, "no such app").into_response();
+        };
+        let view = scoped(&rec, &self.live_view().await);
+        let orig = req.clone();
+        let mut req = req;
+        let mut pinned = None;
+        let order = match placement::serving(&rec.app_id, rec.seq, &view) {
+            serving if rec.state_path.is_none() && !serving.is_empty() => {
+                pinned = proxy::cookie(&req, proxy::AFFINITY_COOKIE).filter(|p| serving.contains(p));
+                proxy::strip_cookie(&mut req, proxy::AFFINITY_COOKIE);
+                let key = proxy::client_key(&req);
+                let mut order = if key.is_empty() {
+                    let turn = self.0.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    placement::rotated(&serving, turn)
+                } else {
+                    placement::affine(&rec.app_id, &key, &serving)
+                };
+                if let Some(p) = &pinned {
+                    order.retain(|x| x != p);
+                    order.insert(0, p.clone());
+                }
+                order
+            }
+            _ => {
+                let primary = placement::primary(&rec.app_id, rec.needs_secrets(), &view);
+                let (order, min_epoch) = stateful_order(&rec.app_id, primary.peer(), &view);
+                req.min_epoch = min_epoch;
+                order
+            }
+        };
+        if order.is_empty() {
+            return proxy::unavailable("this app has no running copy right now");
+        }
+        let capable: Vec<String> = order
+            .into_iter()
+            .filter(|p| view.get(p).is_some_and(|n| n.streams))
+            .collect();
+        if capable.is_empty() {
+            return self.forward(orig).await;
+        }
+        let Some(slots) = self.0.gate.admit(&rec.app_id, &limits) else {
+            return proxy::unavailable("too many open streams through this gateway");
+        };
+        let upgrade = match &mode {
+            stream::Mode::Upgrade(p) => Some(p.clone()),
+            stream::Mode::Stream => None,
+        };
+        let hello = stream::Hello { v: 1, req, upgrade: upgrade.clone() };
+        let retry = proxy::idempotent(&hello.req.method);
+        let mut on_upgrade = on_upgrade;
+        let mut unsupported = 0usize;
+        for peer in &capable {
+            let mut s = match self.stream_to(peer).await {
+                Ok(s) => s,
+                Err(old) => {
+                    unsupported += old as usize;
+                    continue;
+                }
+            };
+            let head = match stream::open(&mut s, &hello, &limits).await {
+                Ok(h) if h.not_serving => continue,
+                Ok(h) => h,
+                Err(e) => {
+                    debug!(app = %rec.app_id, %peer, err = %format!("{e:#}"), "apps: stream to holder failed");
+                    if retry {
+                        continue;
+                    }
+                    return proxy::unavailable("the app's holder did not answer");
+                }
+            };
+            let up = match (on_upgrade.take(), &upgrade) {
+                (Some(o), Some(p)) => Some((o, p.clone())),
+                _ => None,
+            };
+            let status = head.status;
+            let mut resp = stream::respond(head, s, up, &limits, slots);
+            if status != 101
+                && rec.state_path.is_none()
+                && pinned.as_deref() != Some(peer.as_str())
+                && let Ok(v) = header::HeaderValue::from_str(&proxy::affinity_set_cookie(&hello.req, peer))
+            {
+                resp.headers_mut().append(header::SET_COOKIE, v);
+            }
+            return resp;
+        }
+        if unsupported == capable.len() {
+            drop(slots);
+            return self.forward(orig).await;
+        }
+        proxy::unavailable("no holder of this app answered")
+    }
+
+    /// Before the container is replaced (a redeploy): refuse new streams to
+    /// it, SIGTERM it so the app can close its WebSockets itself, and give
+    /// open streams [`stream::Limits::grace`] to end. Streams left open then
+    /// get a close frame from the holder. Nothing to do with none open.
+    async fn drain_streams(&self, id: &str) {
+        let open = self.0.held_streams.open(id);
+        if open == 0 {
+            return;
+        }
+        let grace = self.0.stream_limits.grace;
+        info!(app = %id, open, grace_secs = grace.as_secs(), "apps: draining open streams before replacing the container");
+        let stop = async {
+            if let Err(e) = runtime::stop(id, grace).await {
+                debug!(app = %id, err = %e, "apps: graceful stop failed; removing anyway");
+            }
+        };
+        let (closed, ()) = tokio::join!(self.0.held_streams.drain(id, grace), stop);
+        info!(app = %id, closed, left = self.0.held_streams.open(id), "apps: streams drained");
     }
 
     /// Serve a request whose Host is a custom domain of an app. `None` when
@@ -2675,7 +2917,14 @@ impl Apps {
         req: Request,
         prefix: Option<String>,
     ) -> Response {
-        let (parts, body) = req.into_parts();
+        let mode = stream::mode(req.method(), req.headers());
+        let (mut parts, body) = req.into_parts();
+        // The visitor's connection, to take over for an upgrade (absent over
+        // HTTP/2, where the request then goes buffered as before).
+        let on_upgrade = match mode {
+            Some(stream::Mode::Upgrade(_)) => parts.extensions.remove::<hyper::upgrade::OnUpgrade>(),
+            _ => None,
+        };
         let Ok(bytes) = axum::body::to_bytes(body, proxy::MAX_REQUEST_BODY).await else {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -2710,7 +2959,11 @@ impl Apps {
         if let Some(p) = prefix {
             env.headers.push(("x-forwarded-prefix".into(), p));
         }
-        self.forward(env).await
+        match mode {
+            Some(stream::Mode::Upgrade(_)) if on_upgrade.is_none() => self.forward(env).await,
+            Some(m) => self.forward_stream(env, m, on_upgrade).await,
+            None => self.forward(env).await,
+        }
     }
 
     /// Gossip the hours of use that ended since the last call, and keep them.

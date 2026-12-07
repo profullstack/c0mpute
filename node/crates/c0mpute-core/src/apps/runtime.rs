@@ -591,6 +591,17 @@ pub async fn start(app_id: &str) -> Result<()> {
     .map(|_| ())
 }
 
+/// Stop the container gracefully: SIGTERM, then SIGKILL after `grace`.
+pub async fn stop(app_id: &str, grace: Duration) -> Result<()> {
+    docker(
+        &["stop".into(), "--time".into(), grace.as_secs().max(1).to_string(), container_name(app_id)],
+        None,
+        grace + Duration::from_secs(30),
+    )
+    .await
+    .map(|_| ())
+}
+
 pub async fn remove(app_id: &str) -> Result<()> {
     docker(
         &["rm".into(), "--force".into(), container_name(app_id)],

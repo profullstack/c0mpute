@@ -5,7 +5,9 @@
 //! dials through NAT the same way chunk fetches do). The primary forwards it
 //! to its container on loopback and returns an [`HttpResp`]. Bodies are
 //! buffered and capped: this carries APIs, form posts and pages, not uploads
-//! of gigabytes or long-lived streams (websockets are not proxied).
+//! of gigabytes. WebSockets, server-sent events and other long-lived
+//! responses go over a libp2p stream instead ([`super::stream`]), where the
+//! holder and the gateway both support it.
 
 use std::time::Duration;
 
@@ -146,7 +148,7 @@ pub fn idempotent(method: &str) -> bool {
 }
 
 /// Hop-by-hop and spoofable headers that never cross the proxy.
-fn dropped(name: &str) -> bool {
+pub(crate) fn dropped(name: &str) -> bool {
     matches!(
         name,
         NOT_SERVING

@@ -75,6 +75,8 @@ pub struct NodeView {
     pub hosts: bool,
     /// Owner keys (hex) whose apps it runs; empty = anyone's.
     pub owners: Vec<String>,
+    /// Serves streamed requests (WebSockets, SSE) on `apps::stream::PROTOCOL`.
+    pub streams: bool,
 }
 
 impl NodeView {
@@ -364,6 +366,7 @@ mod tests {
             apps: HashMap::new(),
             hosts: true,
             owners: vec![],
+            streams: false,
         }
     }
 
