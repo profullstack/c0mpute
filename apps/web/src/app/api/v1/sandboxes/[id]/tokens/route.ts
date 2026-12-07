@@ -7,7 +7,7 @@ type Ctx = { params: Promise<{ id: string }> };
 
 /**
  * POST /api/v1/sandboxes/<id>/tokens {ttl_s?: 30..3600 (default 900), scopes: ["exec" | "files:read" | "files:write" | "processes"], label?}
- *   201 {object: "sandbox.token", id, token: "c0sbt_...", scopes, expires_at}
+ *   201 {object: "sandbox.token", id, token (prefix c0sbt_), scopes, expires_at}
  * A token works only on this sandbox's endpoints, only for its scopes, until
  * it expires: hand it to an agent without handing over the account. The
  * token is shown once; only its hash is kept. Account only (a sandbox token
