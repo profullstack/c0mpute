@@ -127,6 +127,48 @@ pub fn min_free_floor(total: u64) -> u64 {
     min_free_from_env().unwrap_or_else(|| DEFAULT_MIN_FREE_BYTES.min(total / 10))
 }
 
+/// The most a storage cap set by the node itself adds to what is already
+/// held (see [`default_cap`]).
+pub const DEFAULT_CAP_HEADROOM_MAX: u64 = 100 * 1024 * 1024 * 1024;
+
+/// Free space the node's own limits always leave on a disk of `total` bytes:
+/// a fifth of it, between 20 and 200 GiB. The storage cap a node gives
+/// itself and the automatic hosting budget both stop here.
+///
+/// The write floor ([`min_free_floor`], 20 GiB at most) is the last line: it
+/// let a 460 GiB laptop run down to 11 GiB free in two days (2026-12-06,
+/// c0mpute#760), and at 20 GiB free the apps role already refuses to start
+/// anything.
+pub fn auto_reserve(total: u64) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    (total / 5).clamp(20 * GIB, 200 * GIB)
+}
+
+/// The storage cap a node gives itself when `[storage] cap_bytes` is not
+/// set, from one reading of the disk: the `used` bytes already under
+/// `shards/`, plus a quarter of the free space above the reserve
+/// ([`auto_reserve`]), at most [`DEFAULT_CAP_HEADROOM_MAX`] more.
+///
+/// It is worked out once, when the storage API starts. A later start reads
+/// the disk again, so however often a node restarts, storage it accepts on
+/// its own never takes the disk under the reserve.
+///
+/// `hosting_max` is `[hosting] max_bytes` when the operator set one (0:
+/// automatic). The store is shared, and an operator who said the node may
+/// hold that much for the network has said so for this cap too: it is never
+/// below it.
+///
+/// A disk that cannot be read (`total` 0 or `u64::MAX`) gets 10 GiB more.
+pub fn default_cap(used: u64, free: u64, total: u64, hosting_max: u64) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let headroom = if total == 0 || total == u64::MAX || free == u64::MAX {
+        10 * GIB
+    } else {
+        (free.saturating_sub(auto_reserve(total)) / 4).min(DEFAULT_CAP_HEADROOM_MAX)
+    };
+    used.saturating_add(headroom).max(hosting_max)
+}
+
 fn min_free_from_env() -> Option<u64> {
     std::env::var("C0MPUTE_STORAGE_MIN_FREE_GB")
         .ok()
@@ -350,6 +392,19 @@ impl ChunkStore {
         Ok(())
     }
 
+    /// Size and age (since it was last written) of a chunk on disk, or
+    /// `None` when it is not here. A sweep uses the age to leave alone
+    /// anything written recently.
+    pub async fn stat(&self, hash: &Hash) -> Option<(u64, Duration)> {
+        let md = fs::metadata(self.chunk_path(hash)).await.ok()?;
+        let age = md
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .unwrap_or(Duration::ZERO);
+        Some((md.len(), age))
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -358,6 +413,32 @@ impl ChunkStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reserve_is_a_fifth_of_the_disk_between_20_and_200_gib() {
+        const G: u64 = 1 << 30;
+        assert_eq!(auto_reserve(40 * G), 20 * G);
+        assert_eq!(auto_reserve(460 * G), 92 * G);
+        assert_eq!(auto_reserve(4000 * G), 200 * G);
+    }
+
+    #[test]
+    fn a_node_caps_its_own_storage_above_the_reserve() {
+        const G: u64 = 1 << 30;
+        // A 460 GiB laptop with 128 GiB free and nothing held: 92 GiB are
+        // the reserve, a quarter of the other 36 is the cap.
+        assert_eq!(default_cap(0, 128 * G, 460 * G, 0), 9 * G);
+        // The same laptop two days into c0mpute#760: 117 GiB held, 11 GiB
+        // free. Nothing more is taken.
+        assert_eq!(default_cap(117 * G, 11 * G, 460 * G, 0), 117 * G);
+        // A big empty disk: 100 GiB more at most.
+        assert_eq!(default_cap(50 * G, 7000 * G, 12000 * G, 0), 150 * G);
+        // The operator's hosting budget stands for storage too.
+        assert_eq!(default_cap(905 * G, 181 * G, 3700 * G, 2900 * G), 2900 * G);
+        // A disk that cannot be read.
+        assert_eq!(default_cap(3 * G, u64::MAX, u64::MAX, 0), 13 * G);
+        assert_eq!(default_cap(0, 0, 0, 0), 10 * G);
+    }
 
     #[tokio::test]
     async fn put_get_roundtrip() {

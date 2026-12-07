@@ -357,10 +357,18 @@ pub struct HostingConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Most bytes of other people's sites this node will hold. `0` (the
-    /// default) follows the disk: what it holds plus half of the free
-    /// space above the free-disk floor (see `hosting::auto_budget`).
+    /// default) follows the disk: half of the space that is not the
+    /// reserve (a fifth of the disk, 20 to 200 GiB) and not used by
+    /// anything else (see `hosting::auto_budget`). A node holding more than
+    /// a value set here gives copies back until it is under it.
     #[serde(default = "default_hosting_max_bytes")]
     pub max_bytes: u64,
+    /// Delete the chunks of sites this node does not hold, once the network
+    /// has its copies of them elsewhere (leftovers of copies that never
+    /// finished or were let go of across a restart). On by default; see
+    /// `hosting::upkeep`.
+    #[serde(default = "default_true")]
+    pub sweep: bool,
     /// Count another node's copy of a site only after it has answered a
     /// storage challenge, and rely on it before giving a copy up only once
     /// it has answered several over hours. Off by default: an announcement
@@ -420,6 +428,7 @@ impl Default for HostingConfig {
         Self {
             enabled: true,
             max_bytes: default_hosting_max_bytes(),
+            sweep: true,
             require_proofs: false,
             price_usd_per_gib_month: default_hosting_price(),
             payout_wallet: None,
@@ -1062,6 +1071,13 @@ pub struct StorageConfig {
     pub enabled: bool,
     #[serde(default = "default_storage_root")]
     pub root: PathBuf,
+    /// The most this node keeps under `shards/` before its storage API
+    /// refuses new objects. Unset (the default): the node works one out
+    /// from the disk each time it starts, what is there plus a quarter of
+    /// the free space above the reserve (a fifth of the disk, 20 to
+    /// 200 GiB), at most 100 GiB more (see `c0mpute_store::default_cap`).
+    /// Sites held by the hosting role are in the same directory and count
+    /// toward it; their own limit is `[hosting] max_bytes`.
     pub cap_bytes: Option<u64>,
     /// The price this node asks to hold data, per GiB-month in USD. Published
     /// in its OpenDisk descriptor (`/.well-known/opendisk.json`).

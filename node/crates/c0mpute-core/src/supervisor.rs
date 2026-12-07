@@ -1151,6 +1151,9 @@ impl Supervisor {
                 // The gateway listens only after this returns: never make it
                 // wait for the held-sites check (an hour on a big disk).
                 restore_in_background: true,
+                // Chunks of sites this node does not hold are swept
+                // (c0mpute#760); `[hosting] sweep = false` turns it off.
+                sweep: (hosts && cfg.sweep).then(crate::hosting::upkeep::Sweep::default),
                 ..Default::default()
             },
         )
@@ -1339,6 +1342,7 @@ impl Supervisor {
         }
         let limits = Limits {
             disk_budget_bytes: self.config.storage.cap_bytes,
+            auto_cap: Some(self.config.hosting.max_bytes),
             ..Limits::default()
         };
         let state = StorageApiState::new(
@@ -1347,6 +1351,7 @@ impl Supervisor {
             limits,
         );
         let budget = state.budget.clone();
+        crate::opendisk::note_storage_cap(&self.config.storage, budget.limit(), budget.used());
         let mut app = storage_api::router(state);
         info!("storage API on the gateway: /storage/v1 (signed writes)");
 

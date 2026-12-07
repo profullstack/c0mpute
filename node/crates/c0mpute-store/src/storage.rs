@@ -518,6 +518,38 @@ impl Storage {
         self.remove_unwritten(doomed).await;
     }
 
+    /// Delete the chunks of `doomed` that no object on this disk needs and
+    /// no write in progress depends on. Returns the ones deleted.
+    ///
+    /// For callers outside this type that share the chunk store and want
+    /// chunks of their own gone (hosting's sweep of chunks no site uses):
+    /// chunks are content-addressed, so a site file and a stored object
+    /// with the same bytes are one file on disk. Commits wait while this
+    /// runs, as they do for [`Storage::delete`]. If the manifests cannot be
+    /// listed, nothing is deleted.
+    pub async fn delete_unless_stored(&self, mut doomed: HashSet<Hash>) -> Vec<Hash> {
+        let _commit = self.guard.commit.lock().await;
+        self.spare_referenced(&mut doomed, None).await;
+        let (guard, store) = (self.guard.clone(), self.inner.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut gone = Vec::new();
+            for h in doomed {
+                let writing = guard.writing.lock().unwrap_or_else(|e| e.into_inner());
+                if writing.contains_key(&h) {
+                    continue;
+                }
+                match std::fs::remove_file(store.chunk_path(&h)) {
+                    Ok(()) => gone.push(h),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => warn!(hash = %h, err = %e, "failed to remove chunk"),
+                }
+            }
+            gone
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Take out of `doomed` every shard a manifest on this disk names,
     /// leaving aside the manifest of `except` (the object being deleted).
     /// Call with [`Guard::commit`] held.

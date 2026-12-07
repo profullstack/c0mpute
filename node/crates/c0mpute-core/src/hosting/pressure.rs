@@ -20,7 +20,15 @@ pub struct Held {
 /// the most other holders go first (the network loses the least), then the
 /// largest (fewest things are disturbed). It stops as soon as enough is freed.
 pub fn plan(need: u64, held: &[Held]) -> Vec<Held> {
-    let mut spare: Vec<&Held> = held.iter().filter(|h| h.others >= 1 && h.bytes > 0).collect();
+    plan_keeping(need, held, 1)
+}
+
+/// [`plan`], letting go only of copies at least `min_others` other nodes
+/// hold. A node over its hosting budget (not short of disk) asks for two:
+/// the site is then one copy short of three, never down to one
+/// (`Hosting::shed_over_budget`).
+pub fn plan_keeping(need: u64, held: &[Held], min_others: usize) -> Vec<Held> {
+    let mut spare: Vec<&Held> = held.iter().filter(|h| h.others >= min_others.max(1) && h.bytes > 0).collect();
     spare.sort_by(|a, b| b.others.cmp(&a.others).then(b.bytes.cmp(&a.bytes)).then(a.site.cmp(&b.site)).then(a.group.cmp(&b.group)));
     let mut out = Vec::new();
     let mut freed = 0u64;
@@ -68,6 +76,16 @@ mod tests {
         // A small shortfall takes one copy, not all of them.
         assert_eq!(ids(&plan(G, &held)), ["c"]);
         assert!(plan(0, &held).is_empty());
+    }
+
+    #[test]
+    fn a_node_over_its_budget_only_lets_go_of_what_two_others_hold() {
+        let held = vec![site("one-other", 50, 1), site("two-others", 4, 2), group("s", 0, 6, 3), group("s", 1, 6, 1)];
+        assert_eq!(ids(&plan_keeping(100 * G, &held, 2)), ["s#0", "two-others"]);
+        // Disk pressure (one other is enough) would take them all.
+        assert_eq!(plan(100 * G, &held).len(), 4);
+        // Zero is read as one: the last copy never goes.
+        assert!(plan_keeping(G, &[site("last", 5, 0)], 0).is_empty());
     }
 
     #[test]

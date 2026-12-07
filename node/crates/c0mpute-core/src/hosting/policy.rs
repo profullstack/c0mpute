@@ -507,7 +507,9 @@ impl Hosting {
                     }
                 });
             }
-            None => self.collect_garbage(rec, None).await,
+            None => {
+                self.collect_garbage(rec, None).await;
+            }
         }
     }
 
