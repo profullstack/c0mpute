@@ -14,7 +14,7 @@ export type PluginRow = {
   name: string;
   title: string | null;
   icon?: string | null;
-  kind?: "banking" | "crypto" | "trading" | null;
+  kind?: "banking" | "crypto" | "trading" | "credits" | null;
   trading_mode?: "paper" | "live";
   enabled: boolean;
   auth: "oauth" | "optional" | "api_key" | "none";
@@ -252,7 +252,9 @@ export function PluginsPanel() {
               </div>
               <p className="text-xs text-[var(--color-dim)] break-all">{p.url}</p>
               {p.status === "needs_sign_in" && p.kind && (
-                <p className="text-xs text-[var(--color-dim)]">on, not connected: sign in with your own account the first time you use it. Anything that moves money asks you first.</p>
+                <p className="text-xs text-[var(--color-dim)]">on, not connected: sign in with your own account the first time you use it.{" "}
+                  {p.kind === "credits" ? "Anything that spends its credits or changes your library asks you first." : "Anything that moves money asks you first."}
+                </p>
               )}
               {p.kind === "trading" && (
                 <div className="text-xs flex flex-wrap items-center gap-2">

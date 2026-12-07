@@ -12,14 +12,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = join(root, "apps/web/node_modules/@profullstack/chat-plugins/src/index.js");
-const { POLICIES, FINANCE_CATALOG, policyFor } = await import(pathToFileURL(pkg).href);
+const { POLICIES, FINANCE_CATALOG, CATALOG, policyFor } = await import(pathToFileURL(pkg).href);
 
 // Same shape as cliPolicies() in plugin-policy-cli.test.ts.
 const out = {};
 for (const [slug, p] of Object.entries(POLICIES)) {
   // Hosts the policy answers for: the catalog URL's host and its www. form,
   // kept only when the package's own policyFor() agrees.
-  const entry = FINANCE_CATALOG.find((e) => e.slug === slug);
+  const entry = [...FINANCE_CATALOG, ...CATALOG].find((e) => e.slug === slug);
   const host = entry ? new URL(entry.url).hostname : null;
   const hosts = host ? [host, `www.${host}`].filter((h) => policyFor(`https://${h}/mcp`)?.slug === slug) : [];
   out[slug] = { kind: p.kind, hosts, read_only: [...p.readOnly].sort(), paper_writes: [...(p.paperWrites ?? [])].sort() };

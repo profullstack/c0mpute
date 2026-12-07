@@ -186,6 +186,28 @@ by c0mpute. Removing it is remembered.
 - **Logs**: plugin errors go through `redactLog` (tokens, JWTs, long opaque
   strings, long digit runs and amounts are masked).
 
+## Mozart (AI music)
+
+`/plugin add mozart` (or the panel) adds `https://api.mozartai.com/mcp`: songs,
+covers, stems, MIDI, masters, lyrics and cover art from chat, on the person's
+own Mozart account. In the catalog, off until added.
+
+- **Sign-in is OAuth only.** Mozart's MCP server refuses API keys (they work
+  on its REST API alone), so `/plugin key mozart` cannot connect it. Making
+  songs over MCP needs a Mozart Creator plan or above, or an API plan.
+- **Client document, not registration.** Mozart registers only loopback and a
+  few known redirect hosts, so c0mpute signs in with its client ID metadata
+  document: `GET /api/v1/chat/plugins/client.json` is our client_id there and
+  lists the callback. `startAuth` uses it only when a sign-in server advertises
+  `client_id_metadata_document_supported` and has no registration endpoint or
+  refuses the registration; every other plugin still registers as before.
+- **Gate** (`kind: "credits"`, same mechanism as the money plugins): reads run
+  on their own (`list_songs`, `get_song`, `get_job`, `get_credit_balance`,
+  `estimate_cost`, `write_lyrics`, ...). Every tool that spends Mozart credits
+  or changes the library (`create_song` 25 credits, `master_song` 725 credits
+  and it replaces the audio, `delete_song`, ...) and any unknown name stops at
+  an approval card that shows the listed cost and what is overwritten.
+
 ## How it works
 
 - **Store**: SQLite Cloud, tables `chat_plugins` (per user + slug: url, name,

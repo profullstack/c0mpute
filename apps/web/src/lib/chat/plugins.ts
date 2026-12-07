@@ -19,6 +19,8 @@ import { bareRunArgs, callMoshTool, MOSH_PLUGIN, MOSH_SLUG, runUserTurn, TurnBud
 import { env, json, pluginStore, siteUrl } from "./server";
 
 export const CALLBACK_PATH = "/api/v1/chat/plugins/callback";
+/** Where our client ID metadata document is served; its full URL is our client_id on servers that read one. */
+export const CLIENT_DOC_PATH = "/api/v1/chat/plugins/client.json";
 export const STATE_COOKIE = "c0_plugin_state";
 const TICKET_MINUTES = 10;
 const APPROVAL_MINUTES = 15;
@@ -292,6 +294,12 @@ export const connectLink = (userId: string, slug: string) =>
 // ── OAuth ───────────────────────────────────────────────────────────────────
 
 const redirectUri = () => `${siteUrl()}${CALLBACK_PATH}`;
+const clientDocUrl = () => `${siteUrl()}${CLIENT_DOC_PATH}`;
+
+/** The document served at CLIENT_DOC_PATH: who we are and where a sign-in may return. */
+export function clientDocument() {
+  return cp.clientMetadataDocument({ url: clientDocUrl(), redirectUris: [redirectUri()], clientName: "c0mpute chat", clientUri: siteUrl() });
+}
 
 /** The package's PluginStore (registered clients), backed by chat_plugin_clients. */
 function pkgStore(store: PluginStoreDb): cp.PluginStore {
@@ -323,6 +331,8 @@ export async function startConnect(userId: string, slug: string, store: PluginSt
     redirectUri: redirectUri(),
     clientName: "c0mpute chat",
     clientUri: siteUrl(),
+    // For a sign-in server that refuses to register a hosted app but reads client documents (Mozart).
+    clientMetadataUrl: clientDocUrl(),
     store: pkgStore(store),
   });
   // The browser goes there, not us: https only, and never a private host.

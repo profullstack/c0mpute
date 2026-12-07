@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { CATALOG } from "@profullstack/chat-plugins";
 import { FINANCE_CATALOG, POLICIES, policyFor } from "./plugin-policy";
 
 const JSON_PATH = join(import.meta.dir, "../../../../../node/crates/c0mpute-cli/src/money_policies.json");
@@ -14,7 +15,7 @@ const JSON_PATH = join(import.meta.dir, "../../../../../node/crates/c0mpute-cli/
 function cliPolicies() {
   const out: Record<string, { kind: string; hosts: string[]; read_only: string[]; paper_writes: string[] }> = {};
   for (const [slug, p] of Object.entries(POLICIES)) {
-    const entry = FINANCE_CATALOG.find((e) => e.slug === slug);
+    const entry = [...FINANCE_CATALOG, ...CATALOG].find((e) => e.slug === slug);
     const host = entry ? new URL(entry.url).hostname : null;
     const hosts = host ? [host, `www.${host}`].filter((h) => policyFor(`https://${h}/mcp`)?.slug === slug) : [];
     const paper = (p as { paperWrites?: Set<string> }).paperWrites;
