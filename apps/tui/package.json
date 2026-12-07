@@ -1,6 +1,6 @@
 {
   "name": "@c0mpute/tui",
-  "version": "0.3.183",
+  "version": "0.3.184",
   "private": true,
   "type": "module",
   "bin": {
