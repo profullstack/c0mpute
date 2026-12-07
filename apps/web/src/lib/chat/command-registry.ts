@@ -153,3 +153,9 @@ export function expandCommands<M extends Msg>(messages: M[], housePrompt: string
 
 /** The pack disclaimer every finance answer must end with. */
 export const FINANCE_DISCLAIMER = "Analysis, not financial, tax or legal advice.";
+
+/** The line every marketing answer must end with. */
+export const MARKETING_NOTE = "Draft by AI: check facts, figures and claims before you publish.";
+
+/** Pack id → the closing line its answers always carry (shown by the UI when a small model drops it). */
+export const PACK_NOTES: Readonly<Record<string, string>> = { finance: FINANCE_DISCLAIMER, marketing: MARKETING_NOTE };

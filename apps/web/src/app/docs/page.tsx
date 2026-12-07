@@ -521,7 +521,7 @@ c0mpute connections add github --token github_pat_...   # c0mpute tools run gith
         <Code>{commandList()}</Code>
       </Section>
 
-      <Section h="prompt-commands" title="[ prompt commands: /analyze and the finance pack ]">
+      <Section h="prompt-commands" title="[ prompt commands: /analyze, the finance and marketing packs ]">
         <P>
           Some commands are prompts, defined as markdown files in the repo&apos;s{" "}
           <code>commands/</code> directory (frontmatter <code>name</code>,{" "}
@@ -539,7 +539,14 @@ c0mpute connections add github --token github_pat_...   # c0mpute tools run gith
           <Link href="/advisor/finance">Agentic Advisor: Finance</Link> pack:
           they read your Mercury, CoinPay or QuickBooks plugin, or a pasted CSV,
           validate the numbers and end with &quot;Analysis, not financial, tax
-          or legal advice.&quot; To add a command, add one file to{" "}
+          or legal advice.&quot; <code>/positioning</code>, <code>/campaign</code>,{" "}
+          <code>/posts</code>, <code>/seo</code>, <code>/emails</code>,{" "}
+          <code>/funnel</code> and <code>/competitors</code> are the{" "}
+          <Link href="/advisor/marketing">Agentic Advisor: Marketing</Link> pack:
+          they work from the product, page text and numbers you give them and
+          end with &quot;Draft by AI: check facts, figures and claims before
+          you publish.&quot; Both are listed at{" "}
+          <Link href="/advisors">/advisors</Link>. To add a command, add one file to{" "}
           <code>commands/</code> and run{" "}
           <code>bun scripts/gen-chat-commands.ts</code>.
         </P>

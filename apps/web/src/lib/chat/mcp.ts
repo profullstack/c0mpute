@@ -48,7 +48,7 @@ export const TOOLS = [
     description:
       "Ask a model running on the c0mpute network (Infernet provider nodes). Returns the answer text. Pass `messages` for a multi-turn conversation, or just `prompt`. " +
       `A prompt may start with a slash command, which the server expands: ${commandRows().map(([u]) => u).join(", ")} ` +
-      "(the Agentic Advisor: Finance pack works from the account's chat plugins such as Mercury, CoinPay and QuickBooks, or from pasted CSV; list: GET https://c0mpute.com/api/v1/chat/commands).",
+      "(the Agentic Advisor: Finance pack works from the account's chat plugins such as Mercury, CoinPay and QuickBooks, or from pasted CSV; the Agentic Advisor: Marketing pack drafts positioning, campaigns, posts, search advice, emails, funnel analysis and competitor comparisons from what you give it; list: GET https://c0mpute.com/api/v1/chat/commands).",
     inputSchema: {
       type: "object",
       properties: {
