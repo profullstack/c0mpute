@@ -37,6 +37,7 @@
 //! away for a fresh base backup.
 
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -92,13 +93,12 @@ impl CtlDir {
 
     /// Create `db/<name>` for each linked database (only this node writes there).
     pub fn prepare_db(&self, names: &[String]) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         for dir in std::iter::once(self.db()).chain(names.iter().map(|n| self.db().join(n))) {
             if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
                 std::fs::remove_file(&dir)?;
             }
             std::fs::create_dir_all(&dir)?;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+            set_mode(&dir, 0o755)?;
         }
         Ok(())
     }
@@ -121,14 +121,13 @@ impl CtlDir {
     /// Create the directories: `pg` and `io` writable by the container's
     /// user (whatever uid it runs as), `up` only by this node.
     pub fn prepare(&self) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         for (dir, mode) in [(self.pg(), 0o777), (self.io(), 0o777), (self.arch(), 0o777), (self.up(), 0o755)] {
             // A link where a directory belongs is not ours: replace it.
             if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
                 std::fs::remove_file(&dir)?;
             }
             std::fs::create_dir_all(&dir)?;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))?;
+            set_mode(&dir, mode)?;
         }
         Ok(())
     }
@@ -245,13 +244,95 @@ pub fn wal_pos(role: AppRole, epoch: u64, st: Option<&ContainerStatus>, followed
     }
 }
 
+/// chmod on Unix; nothing elsewhere (apps run on Linux, see [`Stream`]).
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+/// The Unix socket types the database tunnels use. Apps run on Linux; on
+/// Windows this module still builds (the node binary ships there), the
+/// types cannot be constructed and every bind or connect says unsupported.
+#[cfg(unix)]
+pub use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
+#[cfg(unix)]
+pub use tokio::net::{UnixListener as Listener, UnixStream as Stream};
+#[cfg(not(unix))]
+pub use nounix::{Listener, StdListener, StdStream, Stream};
+
+#[cfg(not(unix))]
+fn unsupported() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "unix sockets: apps run on Linux")
+}
+
+#[cfg(not(unix))]
+mod nounix {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    pub enum StdListener {}
+    pub enum StdStream {}
+    pub enum Listener {}
+    pub enum Stream {}
+
+    impl StdListener {
+        pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+            match *self {}
+        }
+    }
+    impl StdStream {
+        pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+            match *self {}
+        }
+    }
+    impl Listener {
+        pub fn from_std(l: StdListener) -> io::Result<Self> {
+            match l {}
+        }
+        pub async fn accept(&self) -> io::Result<(Stream, ())> {
+            match *self {}
+        }
+    }
+    impl Stream {
+        pub fn from_std(s: StdStream) -> io::Result<Self> {
+            match s {}
+        }
+    }
+    impl tokio::io::AsyncRead for Stream {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
+            match *self.get_mut() {}
+        }
+    }
+    impl tokio::io::AsyncWrite for Stream {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+            match *self.get_mut() {}
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match *self.get_mut() {}
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            match *self.get_mut() {}
+        }
+    }
+}
+
 // O_PATH is Linux only. Apps run on Linux; elsewhere this module still builds, a
 // directory opens with O_RDONLY and a socket cannot be opened (so nothing connects).
 #[cfg(target_os = "linux")]
 const O_PATH: i32 = libc::O_PATH;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const O_PATH: i32 = libc::O_RDONLY;
 
+#[cfg(unix)]
 fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
     let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: a valid NUL-terminated path; the fd is owned on success.
@@ -263,6 +344,7 @@ fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
 fn openat(dir: &OwnedFd, name: &str, flags: i32, mode: libc::c_uint) -> io::Result<OwnedFd> {
     if name.contains('/') || name == ".." || name == "." || name.is_empty() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -277,6 +359,7 @@ fn openat(dir: &OwnedFd, name: &str, flags: i32, mode: libc::c_uint) -> io::Resu
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
 fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
     // SAFETY: zeroed stat is a valid out-parameter for fstat.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -289,6 +372,13 @@ fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
 
 /// Read `name` in `dir` (a directory the container can write) as a regular
 /// file of at most `max` bytes, never following a link.
+#[cfg(not(unix))]
+pub fn read_contained(_dir: &Path, _name: &str, _max: u64) -> io::Result<Vec<u8>> {
+    Err(unsupported())
+}
+
+/// [`read_contained`] (Unix).
+#[cfg(unix)]
 pub fn read_contained(dir: &Path, name: &str, max: u64) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let d = open_dir_nofollow(dir)?;
@@ -305,6 +395,13 @@ pub fn read_contained(dir: &Path, name: &str, max: u64) -> io::Result<Vec<u8>> {
 /// Write `name` in `dir` (a directory the container can write) without
 /// following a link: a new file, renamed over the old name (a rename
 /// replaces a link, it never writes through one).
+#[cfg(not(unix))]
+pub fn write_contained(_dir: &Path, _name: &str, _bytes: &[u8]) -> io::Result<()> {
+    Err(unsupported())
+}
+
+/// [`write_contained`] (Unix).
+#[cfg(unix)]
 pub fn write_contained(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let d = open_dir_nofollow(dir)?;
@@ -349,7 +446,14 @@ pub fn write_standbys(ctl: &CtlDir, tags: &[String]) -> io::Result<()> {
 /// host's docker socket would otherwise hand a holder the host). The socket
 /// is opened `O_PATH`, checked to be a socket, and connected through
 /// `/proc/self/fd`, which reaches exactly that inode.
-pub fn connect_socket(dir: &Path, name: &str) -> io::Result<std::os::unix::net::UnixStream> {
+#[cfg(not(unix))]
+pub fn connect_socket(_dir: &Path, _name: &str) -> io::Result<StdStream> {
+    Err(unsupported())
+}
+
+/// [`connect_socket`] (Unix).
+#[cfg(unix)]
+pub fn connect_socket(dir: &Path, name: &str) -> io::Result<StdStream> {
     let d = open_dir_nofollow(dir)?;
     let fd = openat(&d, name, O_PATH, 0)?;
     let st = fstat(&fd)?;
@@ -361,18 +465,24 @@ pub fn connect_socket(dir: &Path, name: &str) -> io::Result<std::os::unix::net::
 
 /// Listen on `up/.s.PGSQL.5432` for the follower's Postgres. `up` is mounted
 /// read-only into the container, so only this node changes it.
-pub fn bind_follower(ctl: &CtlDir) -> io::Result<std::os::unix::net::UnixListener> {
+pub fn bind_follower(ctl: &CtlDir) -> io::Result<StdListener> {
     bind_socket(&ctl.up())
 }
 
 /// Listen on `<dir>/.s.PGSQL.5432`, reachable by any uid in the container.
-pub fn bind_socket(dir: &Path) -> io::Result<std::os::unix::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+#[cfg(not(unix))]
+pub fn bind_socket(_dir: &Path) -> io::Result<StdListener> {
+    Err(unsupported())
+}
+
+/// [`bind_socket`] (Unix).
+#[cfg(unix)]
+pub fn bind_socket(dir: &Path) -> io::Result<StdListener> {
     let path = dir.join(SOCKET);
     let _ = std::fs::remove_file(&path);
-    let l = std::os::unix::net::UnixListener::bind(&path)?;
+    let l = StdListener::bind(&path)?;
     // Postgres in the container runs as its own uid.
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))?;
+    set_mode(&path, 0o777)?;
     l.set_nonblocking(true)?;
     Ok(l)
 }
@@ -460,7 +570,7 @@ pub fn admit(hello: &Hello, v: &AdmitView) -> Result<(), &'static str> {
 /// closes. `on_down` is called with the byte count of every chunk that
 /// arrives from the libp2p side (the primary, for a follower). Returns the
 /// bytes moved each way.
-pub async fn pipe<S, F>(s: S, unix: tokio::net::UnixStream, mut on_down: F) -> (u64, u64)
+pub async fn pipe<S, F>(s: S, unix: Stream, mut on_down: F) -> (u64, u64)
 where
     S: futures::AsyncRead + futures::AsyncWrite + Unpin + Send,
     F: FnMut(usize) + Send,
@@ -468,7 +578,7 @@ where
     use futures::{AsyncReadExt, AsyncWriteExt};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let (mut sr, mut sw) = s.split();
-    let (mut ur, mut uw) = unix.into_split();
+    let (mut ur, mut uw) = tokio::io::split(unix);
     let from_stream = async {
         let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
@@ -509,7 +619,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

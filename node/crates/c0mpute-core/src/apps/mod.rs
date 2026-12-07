@@ -706,7 +706,7 @@ async fn tunnel_out(
     net: &Libp2pNetwork,
     peer: &str,
     hello: sock::Hello,
-    unix: tokio::net::UnixStream,
+    unix: sock::Stream,
     live: Option<Arc<std::sync::Mutex<Option<(u64, u64)>>>>,
 ) -> Result<()> {
     let (app_id, epoch) = (hello.app_id.clone(), hello.epoch);
@@ -1845,7 +1845,7 @@ impl Apps {
             }
             let dir = ctl.db().join(&name);
             let listener = match ctl.prepare_db(std::slice::from_ref(&name)).and_then(|_| sock::bind_socket(&dir)) {
-                Ok(l) => match tokio::net::UnixListener::from_std(l) {
+                Ok(l) => match sock::Listener::from_std(l) {
                     Ok(l) => l,
                     Err(e) => {
                         warn!(app = %rec.app_id, db = %name, err = %e, "apps: private database socket");
@@ -1878,7 +1878,7 @@ impl Apps {
 
     /// One connection from an app to its database: to the database's
     /// primary of the moment, whoever that is.
-    async fn db_link_session(&self, app_id: &str, db_id: &str, unix: tokio::net::UnixStream) -> Result<()> {
+    async fn db_link_session(&self, app_id: &str, db_id: &str, unix: sock::Stream) -> Result<()> {
         let db = self.lookup_record(db_id).await.context("database record not known here")?;
         let view = scoped(&db, &self.live_view().await);
         let Primary::Running { peer, epoch } = placement::primary(db_id, db.needs_secrets(), &view) else {
@@ -1893,7 +1893,7 @@ impl Apps {
             let ctl = self.ctl(db_id).context("no control directory")?;
             let pg = sock::connect_socket(&ctl.pg(), sock::SOCKET).context("the database's socket")?;
             pg.set_nonblocking(true)?;
-            let (mut a, mut b) = (unix, tokio::net::UnixStream::from_std(pg)?);
+            let (mut a, mut b) = (unix, sock::Stream::from_std(pg)?);
             let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
             return Ok(());
         }
@@ -2195,7 +2195,7 @@ impl Apps {
             followers.remove(id);
         }
         ctl.prepare()?;
-        let listener = tokio::net::UnixListener::from_std(sock::bind_follower(ctl)?)?;
+        let listener = sock::Listener::from_std(sock::bind_follower(ctl)?)?;
         let target = Arc::new(std::sync::Mutex::new(Some((peer.to_string(), epoch))));
         let live = Arc::new(std::sync::Mutex::new(None));
         let (net, app_id, t2, l2) = (self.0.net.clone(), id.to_string(), target.clone(), live.clone());
@@ -2292,7 +2292,7 @@ impl Apps {
         let ctl = self.ctl(&hello.app_id).context("no control directory")?;
         let unix = sock::connect_socket(&ctl.pg(), sock::SOCKET).context("the primary's database socket")?;
         unix.set_nonblocking(true)?;
-        let unix = tokio::net::UnixStream::from_std(unix)?;
+        let unix = sock::Stream::from_std(unix)?;
         s.write_all(b"ok\n").await?;
         s.flush().await?;
         debug!(app = %hello.app_id, %peer, epoch = hello.epoch, "apps: follower tunnel open");

@@ -1,0 +1,45 @@
+name: rust-windows
+
+# release.yml builds the Windows binary only on a tag, and publish needs every
+# platform, so a Unix-only API on master (v0.3.181: std::os::unix in
+# apps/sock.rs) stops the whole release after the PR is already merged. This
+# type-checks the c0mpute binary for Windows on PRs that touch Rust, so that
+# break shows up on the PR instead.
+
+on:
+  pull_request:
+    paths:
+      - "node/**/*.rs"
+      - "node/**/Cargo.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/rust-windows.yml"
+
+concurrency:
+  group: rust-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Windows (x86_64) check
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: x86_64-pc-windows-msvc-check
+
+      - name: Check the c0mpute binary
+        run: cargo check --bin c0mpute --target x86_64-pc-windows-msvc --locked
