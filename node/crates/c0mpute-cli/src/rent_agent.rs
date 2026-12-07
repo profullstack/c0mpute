@@ -25,6 +25,25 @@ const RECHECK: Duration = Duration::from_secs(600);
 
 static LAST: OnceLock<Mutex<Option<Readiness>>> = OnceLock::new();
 
+/// Whether peers can dial this node directly, once the swarm is up.
+type Reachability = Box<dyn Fn() -> bool + Send + Sync>;
+static REACH: OnceLock<Reachability> = OnceLock::new();
+
+/// Tell the poll how to read this node's reachability (worker start, after the
+/// swarm boots). c0mpute.com prefers hosts peers can dial directly for
+/// desktops: a relayed host carries VNC over a slow, capped circuit (issue #799).
+pub fn set_reachability(f: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = REACH.set(Box::new(f));
+}
+
+/// Add `direct` to a poll state when it is known (absent before the swarm is up).
+pub fn with_reachability(mut state: Value, direct: Option<bool>) -> Value {
+    if let Some(d) = direct {
+        state["direct"] = json!(d);
+    }
+    state
+}
+
 /// The last readiness probe (for `c0mpute status`).
 pub fn last_readiness() -> Option<Readiness> {
     LAST.get().and_then(|m| m.lock().ok()).and_then(|g| g.clone())
@@ -120,7 +139,7 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
     let now = now_s();
     let reports = rent::reports(&mut state, ready.host.as_deref(), now);
     let running = state.values().filter(|l| l.status == "running").count();
-    let st = poll_state(ready, &cfg.rent, &reports, running, c0mpute_core::rent_mac::free_slots(&state, now)).to_string();
+    let st = with_reachability(poll_state(ready, &cfg.rent, &reports, running, c0mpute_core::rent_mac::free_slots(&state, now)), REACH.get().map(|f| f())).to_string();
     let msg = poll_message_with_state(&site, &peer_id, now, &st);
     let v = signed_post(&site, "/api/v1/nodes/rentals", json!({"peer_id": peer_id, "ts": now, "state": st}), &msg).await?;
     let desired: Vec<Desired> = serde_json::from_value(v["rentals"].clone()).unwrap_or_default();
@@ -210,6 +229,10 @@ mod tests {
         assert_eq!(v["ssh_net"], true, "this node carries SSH over the c0mpute network");
         let vm = Readiness { desktops: vec!["xfce".into(), "kde".into()], ..r.clone() };
         assert_eq!(poll_state(&vm, &rent::RentConfig::default(), &rep, 1, 1)["desktops"], json!(["xfce", "kde"]));
+        // Issue #799: reachability rides along once the swarm is up, and is absent before.
+        assert!(with_reachability(v.clone(), None).get("direct").is_none());
+        assert_eq!(with_reachability(v.clone(), Some(false))["direct"], false);
+        assert_eq!(with_reachability(v, Some(true))["direct"], true);
     }
 
     #[test]

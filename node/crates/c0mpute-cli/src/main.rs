@@ -3364,6 +3364,11 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             }
             let rent_host = cfg.roles.contains(&Role::Rent);
             let sup = Supervisor::boot(cfg).await?;
+            // The rent poll reports whether peers can dial this host directly (issue #799).
+            if rent_host {
+                let net = sup.libp2p.clone();
+                rent_agent::set_reachability(move || net.directly_dialable());
+            }
             // Rented desktops are reached over the c0mpute network: accept
             // VNC sessions for them on this host (DIP 0038).
             if rent_host && let Err(e) = c0mpute_core::desktop::serve_sessions(sup.libp2p.clone()) {

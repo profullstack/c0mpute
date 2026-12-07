@@ -340,6 +340,21 @@ fn dial_plan(addr: &Multiaddr, open: Option<&HashMap<ConnectionId, bool>>) -> Di
     }
 }
 
+/// The relayed connections to close once a peer is also reached directly
+/// (connection id -> relayed). libp2p-stream opens a stream on a random
+/// connection to the peer, so a relayed one left beside the direct one
+/// carried about half of all desktop and shell sessions over a circuit with
+/// seconds of round trip that ends after 10 minutes or 32 MiB (issue #799).
+/// Nothing when there is no direct connection: the relay is the only way.
+fn redundant_relayed(open: &HashMap<ConnectionId, bool>) -> Vec<ConnectionId> {
+    if !open.values().any(|relayed| !relayed) {
+        return Vec::new();
+    }
+    let mut ids: Vec<ConnectionId> = open.iter().filter(|(_, relayed)| **relayed).map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Keep the node on the network: when it holds no connection to any
 /// bootstrap seed, redial them on [`crate::reconnect::Backoff`] (1 s
 /// doubling to 5 min, jittered; at the cap it keeps retrying every ~5 min
@@ -451,6 +466,11 @@ enum Cmd {
         reply: oneshot::Sender<Result<()>>,
     },
     IsConnected {
+        peer: PeerId,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Whether a direct (not relayed) connection to `peer` is open.
+    HasDirect {
         peer: PeerId,
         reply: oneshot::Sender<bool>,
     },
@@ -643,6 +663,8 @@ pub struct Libp2pNetwork {
     /// Why the network operator banned this node, when it is banned
     /// ([`Self::set_ban_note`]); the reconnect loop says so in its log line.
     ban_note: Arc<std::sync::Mutex<Option<String>>>,
+    /// The swarm task's "confirmed direct external address" flag ([`Self::directly_dialable`]).
+    directly_dialable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A fresh instance id: zero-padded unix-ms start time, `-`, 8 random hex
@@ -717,6 +739,7 @@ impl Libp2pNetwork {
         }
 
         let stream_control = task.swarm.lock().await.behaviour().stream.new_control();
+        let directly_dialable = task.relay_ready.clone();
         let reconnects = Arc::new(watch::channel(0u64).0);
         let ban_note: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let seeds = crate::reconnect::seed_groups(&config.bootstrap, peer_id);
@@ -746,6 +769,7 @@ impl Libp2pNetwork {
             stream_control,
             reconnects,
             ban_note,
+            directly_dialable,
         })
     }
 
@@ -1090,6 +1114,22 @@ impl Libp2pNetwork {
             return false;
         }
         rx.await.unwrap_or(false)
+    }
+
+    /// Whether a direct (not relayed) connection to `peer` is open now.
+    pub async fn has_direct_connection(&self, peer: PeerId) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(Cmd::HasDirect { peer, reply: tx }).await.is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    /// Whether peers can dial this node directly: it has a confirmed direct
+    /// external address (or declared one). False behind NAT, where peers
+    /// reach it through a relay until hole punching upgrades the connection.
+    pub fn directly_dialable(&self) -> bool {
+        self.directly_dialable.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Open connections to `peer` (0 when the swarm task is gone).
@@ -1549,6 +1589,9 @@ impl SwarmTask {
             Cmd::ConnectionCount { peer, reply } => {
                 let _ = reply.send(self.conns.get(&peer).map_or(0, |c| c.len()));
             }
+            Cmd::HasDirect { peer, reply } => {
+                let _ = reply.send(self.conns.get(&peer).is_some_and(|c| c.values().any(|relayed| !relayed)));
+            }
             Cmd::AddAddress { peer, addr } => {
                 self.swarm.lock().await.behaviour_mut().kad.add_address(&peer, addr);
             }
@@ -1742,6 +1785,16 @@ impl SwarmTask {
                 let open = self.conns.entry(peer_id).or_default();
                 open.insert(connection_id, endpoint.is_relayed());
                 debug!(%peer_id, open = open.len(), relayed = endpoint.is_relayed(), "connection established");
+                // Reached directly now (hole punch, or a dial either way): drop the
+                // relayed connections so new streams cannot land on the circuit.
+                let redundant = redundant_relayed(open);
+                if !redundant.is_empty() {
+                    debug!(%peer_id, closing = redundant.len(), "direct connection open: closing relayed ones");
+                    let mut sw = self.swarm.lock().await;
+                    for id in redundant {
+                        sw.close_connection(id);
+                    }
+                }
                 self.note_addrs(peer_id, [endpoint.get_remote_address().clone()]);
                 // The network operator's connection gate: a banned or kicked
                 // peer is dropped as soon as it connects.
@@ -2311,6 +2364,16 @@ mod tests {
         let open_relayed = HashMap::from([(ConnectionId::new_unchecked(2), true)]);
         assert_eq!(dial_plan(&direct, Some(&open_relayed)), DialPlan::Dial(Some(peer)));
         assert_eq!(dial_plan(&circuit, Some(&open_relayed)), DialPlan::Skip);
+        // Issue #799: a relayed connection is closed only once a direct one is open.
+        assert!(redundant_relayed(&open_relayed).is_empty(), "the relay is the only way: keep it");
+        let mixed = HashMap::from([
+            (ConnectionId::new_unchecked(1), false),
+            (ConnectionId::new_unchecked(2), true),
+            (ConnectionId::new_unchecked(3), true),
+        ]);
+        assert_eq!(redundant_relayed(&mixed), vec![ConnectionId::new_unchecked(2), ConnectionId::new_unchecked(3)]);
+        assert!(redundant_relayed(&HashMap::from([(ConnectionId::new_unchecked(1), false)])).is_empty());
+        assert!(redundant_relayed(&HashMap::new()).is_empty());
         // An address without a peer id cannot be matched: dialed as given.
         let bare: Multiaddr = "/ip4/23.95.228.174/tcp/31352".parse().unwrap();
         assert_eq!(dial_plan(&bare, Some(&open_direct)), DialPlan::Dial(None));

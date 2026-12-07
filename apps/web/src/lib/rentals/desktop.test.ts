@@ -10,6 +10,7 @@ import {
   DESKTOP_MATCH_MS,
   desktopBlockUsd,
   desktopHostFor,
+  hostDirect,
   desktopMinutes,
   parseHostState,
   RentalError,
@@ -279,6 +280,44 @@ describe("rent-a-desktop: the cheapest ready host at or under the price", () => 
     expect(desktopHostFor({ created_at: new Date(now - DAY).toISOString(), max_usd_per_hour: 0.1 }, me, [], now)).toBe(false);
     // Waited past the window: a cheaper host no longer blocks.
     expect(desktopHostFor({ ...order, created_at: new Date(now - DESKTOP_MATCH_MS - 1).toISOString() }, me, [host("b", 0.1)], now)).toBe(true);
+  });
+
+  test("desktopHostFor: a host peers can dial directly beats a relayed one (issue #799)", () => {
+    const now = Date.parse("2026-12-01T00:10:00Z");
+    const order = { created_at: new Date(now - 10_000).toISOString(), max_usd_per_hour: 0.2 };
+    const host = (peer: string, rate: number | null, over: Partial<RentHost> = {}): RentHost => ({ peer, ready: true, kinds: ["desktop"], free: 1, mac_free: 0, seen_at: new Date(now - 20_000).toISOString(), desktop_usd_per_hour: rate, ...over });
+    // A cheap relayed home host yields to a dearer direct one within the renter's price.
+    expect(desktopHostFor(order, { peer: "home", rate: 0.06, direct: false }, [host("dc", 0.2, { direct: true })], now)).toBe(false);
+    expect(desktopHostFor(order, { peer: "home", rate: 0.06, direct: null }, [host("dc", 0.2, { direct: true })], now)).toBe(false);
+    expect(desktopHostFor(order, { peer: "dc", rate: 0.2, direct: true }, [host("home", 0.06, { direct: false })], now)).toBe(true);
+    expect(desktopHostFor(order, { peer: "dc", rate: 0.2, direct: true }, [host("home", 0.06)], now)).toBe(true);
+    // Never past the renter's price, however reachable.
+    expect(desktopHostFor(order, { peer: "home", rate: 0.06, direct: false }, [host("dc", 0.3, { direct: true })], now)).toBe(true);
+    // Same reachability: the cheaper host still wins.
+    expect(desktopHostFor(order, { peer: "a", rate: 0.2, direct: true }, [host("b", 0.1, { direct: true })], now)).toBe(false);
+    expect(desktopHostFor(order, { peer: "a", rate: 0.2, direct: false }, [host("b", 0.1, { direct: null })], now)).toBe(false);
+    // A direct host that is full or stale does not block, and after the window anyone may take it.
+    expect(desktopHostFor(order, { peer: "home", rate: 0.06, direct: false }, [host("dc", 0.2, { direct: true, free: 0 })], now)).toBe(true);
+    expect(desktopHostFor({ ...order, created_at: new Date(now - DESKTOP_MATCH_MS - 1).toISOString() }, { peer: "home", rate: 0.06, direct: false }, [host("dc", 0.2, { direct: true })], now)).toBe(true);
+  });
+
+  test("hostDirect: the node's word, else a declared public address, else unknown", () => {
+    expect(hostDirect({ direct: true, host: null })).toBe(true);
+    expect(hostDirect({ direct: false, host: "203.0.113.9" })).toBe(false);
+    expect(hostDirect({ direct: null, host: "203.0.113.9" })).toBe(true);
+    expect(hostDirect({ host: null })).toBe(null);
+    expect(parseHostState({ ready: true, kinds: [], free: 1, rentals: [], direct: false })!.direct).toBe(false);
+    expect(parseHostState({ ready: true, kinds: [], free: 1, rentals: [], direct: "yes" })!.direct).toBe(null);
+  });
+
+  test("a relayed host polling first does not get a desktop a direct host can take", async () => {
+    const { svc } = setup();
+    const pollAs = (peer: string, rate: number, direct: boolean, rentals: { id: string; status: string }[] = []) =>
+      svc.hostPoll(peer, parseHostState({ ready: true, kinds: ["shell", "desktop"], free: 2, rentals, rates: { desktop: rate }, direct })!);
+    await pollAs(HOST, 0.2, true);
+    const r = await svc.create(buyer, { kind: "desktop" });
+    expect((await pollAs(CHEAP, 0.06, false)).rentals).toHaveLength(0);
+    expect((await pollAs(HOST, 0.2, true)).rentals.map((x) => x.id)).toEqual([r.id]);
   });
 });
 
