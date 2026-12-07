@@ -238,7 +238,7 @@ export const BENCH_METHOD = {
     "about 52 Mbit/s up (50 MB to speed.cloudflare.com) and 55 Mbit/s down (100 MB from proof.ovh.net), measured with curl while a benchmark upload was running, so the idle link is at least this fast",
   /** Sizes we started but could not report yet, with what we observed. Shown on the page as is. */
   pending: [
-    "1 GiB: not in the table yet. Our first 1 GiB put was still running after 40 minutes: it is stored as 7 encrypted parts, and when we published this page 5 of them had reached 3 copies and 2 had 2 copies. Encrypting and publishing took 44 seconds of that; the rest was waiting for holders. We are repeating the measurement and will add it when we have 3 complete runs.",
+    "1 GiB: not in the table yet. Our first 1 GiB put took 50 minutes (3,005 seconds) to reach 3 copies of all 7 encrypted parts; encrypting and publishing was 44 seconds of that, the rest was waiting for holders. Reading it back failed: after 413 seconds the gateway timed out on one part, so the run does not count. We are repeating the measurement and will add 1 GiB when we have complete runs.",
   ] as string[],
   runsPerSize: 3,
   steps: [
