@@ -76,6 +76,33 @@ impl CtlDir {
     pub fn io(&self) -> PathBuf {
         self.root.join("io")
     }
+    /// An app's private database sockets: `db/<name>/.s.PGSQL.5432`, mounted
+    /// read-only at `/run/c0mpute/db` ([`db_mount_args`](Self::db_mount_args)).
+    pub fn db(&self) -> PathBuf {
+        self.root.join("db")
+    }
+
+    /// Create `db/<name>` for each linked database (only this node writes there).
+    pub fn prepare_db(&self, names: &[String]) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in std::iter::once(self.db()).chain(names.iter().map(|n| self.db().join(n))) {
+            if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
+                std::fs::remove_file(&dir)?;
+            }
+            std::fs::create_dir_all(&dir)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    pub fn db_mount_args(&self) -> Vec<String> {
+        vec!["--volume".into(), format!("{}:{MOUNT_ROOT}/db:ro", self.db().display())]
+    }
+
+    /// The private database socket paths fit in `sun_path`.
+    pub fn db_fits(&self, name: &str) -> bool {
+        self.db().join(name).join(SOCKET).as_os_str().len() <= MAX_SUN_PATH
+    }
 
     /// The socket paths fit in `sun_path` (a long data dir would make every
     /// bind or connect fail later, so streaming is not offered at all).
@@ -327,8 +354,13 @@ pub fn connect_socket(dir: &Path, name: &str) -> io::Result<std::os::unix::net::
 /// Listen on `up/.s.PGSQL.5432` for the follower's Postgres. `up` is mounted
 /// read-only into the container, so only this node changes it.
 pub fn bind_follower(ctl: &CtlDir) -> io::Result<std::os::unix::net::UnixListener> {
+    bind_socket(&ctl.up())
+}
+
+/// Listen on `<dir>/.s.PGSQL.5432`, reachable by any uid in the container.
+pub fn bind_socket(dir: &Path) -> io::Result<std::os::unix::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
-    let path = ctl.up().join(SOCKET);
+    let path = dir.join(SOCKET);
     let _ = std::fs::remove_file(&path);
     let l = std::os::unix::net::UnixListener::bind(&path)?;
     // Postgres in the container runs as its own uid.
@@ -345,6 +377,9 @@ pub struct Hello {
     /// The epoch of the primary this stream is for.
     pub epoch: u64,
     pub purpose: Purpose,
+    /// [`Purpose::App`]: the app whose container is connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_app: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +387,8 @@ pub struct Hello {
 pub enum Purpose {
     /// A standby's replication connection (and its base backup).
     Replication,
+    /// An app on c0mpute reaching its database without the public gateway.
+    App,
 }
 
 /// What the primary's node knows when it decides on a [`Hello`].
@@ -364,6 +401,12 @@ pub struct AdmitView {
     pub peer_holds: bool,
     /// The remote is on the app's host list (or the list is empty).
     pub peer_allowed: bool,
+    /// [`Purpose::App`]: the database admits the connecting app (both sides
+    /// say so, [`super::record::AppRecord::admits_client`]).
+    pub client_admitted: bool,
+    /// [`Purpose::App`]: the remote runs that app now (a live holder of it
+    /// running its container).
+    pub peer_runs_client: bool,
 }
 
 /// Admit a replication stream: only from a live, allowed holder of the app,
@@ -378,6 +421,23 @@ pub fn admit(hello: &Hello, v: &AdmitView) -> Result<(), &'static str> {
     };
     if hello.epoch != epoch {
         return Err("wrong epoch: this primary runs another one");
+    }
+    if hello.purpose == Purpose::App {
+        // A database's own holders have no business here, only the client
+        // app's: the app on both lists, from a node that runs it now.
+        if !hello.from_app.as_deref().is_some_and(super::record::valid_app_id) {
+            return Err("bad hello");
+        }
+        if !v.client_admitted {
+            return Err("this database does not admit that app (C0MPUTE_DATABASES on the app, same owner or C0MPUTE_DB_CLIENTS on the database)");
+        }
+        if !v.peer_runs_client {
+            return Err("not running that app");
+        }
+        return Ok(());
+    }
+    if hello.from_app.is_some() {
+        return Err("bad hello");
     }
     if !v.peer_allowed {
         return Err("not on the app's host list");
@@ -446,7 +506,7 @@ mod tests {
     use super::*;
 
     fn hello(epoch: u64) -> Hello {
-        Hello { v: 1, app_id: "0123456789abcdef0123".into(), epoch, purpose: Purpose::Replication }
+        Hello { v: 1, app_id: "0123456789abcdef0123".into(), epoch, purpose: Purpose::Replication, from_app: None }
     }
 
     #[test]
@@ -462,7 +522,7 @@ mod tests {
 
     #[test]
     fn replication_streams_are_admitted_only_from_holders_for_the_current_epoch() {
-        let ok = AdmitView { primary_epoch: Some(7), peer_holds: true, peer_allowed: true };
+        let ok = AdmitView { primary_epoch: Some(7), peer_holds: true, peer_allowed: true, ..Default::default() };
         assert_eq!(admit(&hello(7), &ok), Ok(()));
         // Fencing: a follower still aimed at an older (or newer) primary is refused.
         assert!(admit(&hello(6), &ok).is_err());
@@ -478,6 +538,22 @@ mod tests {
         bad = hello(7);
         bad.v = 2;
         assert!(admit(&bad, &ok).is_err());
+    }
+
+    #[test]
+    fn app_connections_need_an_admitted_app_run_by_the_connecting_node() {
+        let app = Hello { purpose: Purpose::App, from_app: Some("abcdefabcdefabcdef01".into()), ..hello(7) };
+        let ok = AdmitView { primary_epoch: Some(7), client_admitted: true, peer_runs_client: true, ..Default::default() };
+        assert_eq!(admit(&app, &ok), Ok(()), "no need to hold the database: the app's node connects");
+        assert!(admit(&app, &AdmitView { client_admitted: false, ..ok.clone() }).is_err());
+        assert!(admit(&app, &AdmitView { peer_runs_client: false, ..ok.clone() }).is_err());
+        assert!(admit(&Hello { epoch: 6, ..app.clone() }, &ok).is_err(), "fenced like replication");
+        assert!(admit(&app, &AdmitView { primary_epoch: None, ..ok.clone() }).is_err());
+        assert!(admit(&Hello { from_app: None, ..app.clone() }, &ok).is_err());
+        assert!(admit(&Hello { from_app: Some("nope".into()), ..app.clone() }, &ok).is_err());
+        // An admitted client is still not a replication peer.
+        let repl = Hello { from_app: Some("abcdefabcdefabcdef01".into()), ..hello(7) };
+        assert!(admit(&repl, &AdmitView { peer_holds: true, peer_allowed: true, ..ok }).is_err());
     }
 
     #[test]

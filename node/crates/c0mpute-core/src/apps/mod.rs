@@ -387,6 +387,8 @@ struct Inner {
     ctl_base: Option<PathBuf>,
     /// The follower listeners of streaming apps this node is a standby of.
     followers: std::sync::Mutex<HashMap<String, Follower>>,
+    /// Private database sockets of the apps this node runs: (app, name).
+    db_links: std::sync::Mutex<HashMap<(String, String), tokio::task::JoinHandle<()>>>,
 }
 
 /// One follower's listener ([`sock::bind_follower`]): every connection its
@@ -688,17 +690,18 @@ fn fail_fast(was_healthy: bool, unhealthy: u32, standby_ready: bool) -> bool {
 
 /// A not-serving answer: the gateway tries the app's next holder, and the
 /// visitor only ever sees it when none serves.
-/// One connection from a follower's Postgres: a [`sock::PROTOCOL`] stream to
-/// the primary's node, then bytes both ways. `live` notes the epoch and time
-/// whenever WAL (any byte) arrives from the primary.
-async fn follower_session(
+/// One connection from a container's socket (a follower's Postgres, or an app
+/// reaching its database): a [`sock::PROTOCOL`] stream to the primary's
+/// node, then bytes both ways. `live` notes the epoch and time whenever WAL
+/// (any byte) arrives from the primary.
+async fn tunnel_out(
     net: &Libp2pNetwork,
-    app_id: &str,
     peer: &str,
-    epoch: u64,
+    hello: sock::Hello,
     unix: tokio::net::UnixStream,
-    live: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    live: Option<Arc<std::sync::Mutex<Option<(u64, u64)>>>>,
 ) -> Result<()> {
+    let (app_id, epoch) = (hello.app_id.clone(), hello.epoch);
     use futures::AsyncWriteExt;
     let pid: c0mpute_net::PeerId = peer.parse().context("primary is not a peer id")?;
     let timeout = Duration::from_secs(20);
@@ -711,14 +714,9 @@ async fn follower_session(
     })
     .await
     .context("timed out opening a tunnel to the primary")??;
-    let mut hello = serde_json::to_vec(&sock::Hello {
-        v: 1,
-        app_id: app_id.to_string(),
-        epoch,
-        purpose: sock::Purpose::Replication,
-    })?;
-    hello.push(b'\n');
-    s.write_all(&hello).await?;
+    let mut line = serde_json::to_vec(&hello)?;
+    line.push(b'\n');
+    s.write_all(&line).await?;
     s.flush().await?;
     let reply = tokio::time::timeout(timeout, crate::desktop::read_line(&mut s, sock::MAX_HELLO))
         .await
@@ -727,7 +725,9 @@ async fn follower_session(
         anyhow::bail!("the primary refused: {reply}");
     }
     let (down, up) = sock::pipe(s, unix, |_| {
-        if let Ok(mut l) = live.lock() {
+        if let Some(live) = &live
+            && let Ok(mut l) = live.lock()
+        {
             *l = Some((epoch, now_secs()));
         }
     })
@@ -943,6 +943,7 @@ impl Apps {
             gate: stream::Gate::default(),
             ctl_base: opts.dir.clone(),
             followers: std::sync::Mutex::new(HashMap::new()),
+            db_links: std::sync::Mutex::new(HashMap::new()),
         }));
         net.subscribe(TOPIC)
             .await
@@ -1491,6 +1492,7 @@ impl Apps {
             let v = scoped(&rec, &view);
             changed |= self.step(&rec, &v).await;
             self.seal_to_holders(&rec, &v).await;
+            self.db_links_upkeep(&rec).await;
         }
         self.publish_usage().await;
         // Apps this node holds whose record vanished: nothing to do but wait.
@@ -1795,6 +1797,120 @@ impl Apps {
         stepped_down
     }
 
+    // ── private database access for apps (DIP 0047 phase 2) ───────────────
+
+    /// `rec` lists databases to reach privately and this node can give it
+    /// the sockets (a data dir, short enough paths, plain containers).
+    async fn can_link_db(&self, rec: &AppRecord) -> bool {
+        let links = rec.db_links();
+        if links.is_empty() || !self.0.hosts {
+            return false;
+        }
+        let Some(ctl) = self.ctl(&rec.app_id) else { return false };
+        links.iter().all(|(n, _)| ctl.db_fits(n)) && matches!(self.app_runtime().await, Ok(None))
+    }
+
+    /// Keep one socket per linked database for each app this node runs.
+    async fn db_links_upkeep(&self, rec: &AppRecord) {
+        let links = rec.db_links();
+        let runs = self
+            .0
+            .local
+            .read()
+            .await
+            .get(&rec.app_id)
+            .is_some_and(|l| l.role == AppRole::Primary && l.running_seq.is_some());
+        if links.is_empty() || !runs || !self.can_link_db(rec).await {
+            self.stop_db_links(&rec.app_id, &[]);
+            return;
+        }
+        let names: Vec<String> = links.iter().map(|(n, _)| n.clone()).collect();
+        self.stop_db_links(&rec.app_id, &names);
+        let Some(ctl) = self.ctl(&rec.app_id) else { return };
+        for (name, db_id) in links {
+            let key = (rec.app_id.clone(), name.clone());
+            let alive = self.0.db_links.lock().ok().is_some_and(|m| m.get(&key).is_some_and(|t| !t.is_finished()));
+            if alive {
+                continue;
+            }
+            let dir = ctl.db().join(&name);
+            let listener = match ctl.prepare_db(std::slice::from_ref(&name)).and_then(|_| sock::bind_socket(&dir)) {
+                Ok(l) => match tokio::net::UnixListener::from_std(l) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        warn!(app = %rec.app_id, db = %name, err = %e, "apps: private database socket");
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    warn!(app = %rec.app_id, db = %name, err = %e, "apps: private database socket");
+                    continue;
+                }
+            };
+            info!(app = %rec.app_id, db = %name, db_app = %db_id, "apps: private database socket ready");
+            let (a, app_id) = (self.clone(), rec.app_id.clone());
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((unix, _)) = listener.accept().await else { return };
+                    let (a, app_id, db_id) = (a.clone(), app_id.clone(), db_id.clone());
+                    tokio::spawn(async move {
+                        if let Err(e) = a.db_link_session(&app_id, &db_id, unix).await {
+                            debug!(app = %app_id, db_app = %db_id, err = %format!("{e:#}"), "apps: private database connection ended");
+                        }
+                    });
+                }
+            });
+            if let Ok(mut m) = self.0.db_links.lock() {
+                m.insert(key, task);
+            }
+        }
+    }
+
+    /// One connection from an app to its database: to the database's
+    /// primary of the moment, whoever that is.
+    async fn db_link_session(&self, app_id: &str, db_id: &str, unix: tokio::net::UnixStream) -> Result<()> {
+        let db = self.lookup_record(db_id).await.context("database record not known here")?;
+        let view = scoped(&db, &self.live_view().await);
+        let Primary::Running { peer, epoch } = placement::primary(db_id, db.needs_secrets(), &view) else {
+            anyhow::bail!("the database has no running primary right now");
+        };
+        let hello = sock::Hello { v: 1, app_id: db_id.to_string(), epoch, purpose: sock::Purpose::App, from_app: Some(app_id.to_string()) };
+        if peer == self.0.me {
+            // The database's primary runs on this very node: same checks, no
+            // network (a node cannot open a libp2p stream to itself).
+            let view = self.admit_view(&self.0.me, &hello).await;
+            sock::admit(&hello, &view).map_err(|e| anyhow!("refused: {e}"))?;
+            let ctl = self.ctl(db_id).context("no control directory")?;
+            let pg = sock::connect_socket(&ctl.pg(), sock::SOCKET).context("the database's socket")?;
+            pg.set_nonblocking(true)?;
+            let (mut a, mut b) = (unix, tokio::net::UnixStream::from_std(pg)?);
+            let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+            return Ok(());
+        }
+        tunnel_out(&self.0.net, &peer, hello, unix, None).await
+    }
+
+    /// Close an app's database sockets, all of them or those not in `keep`.
+    fn stop_db_links(&self, app_id: &str, keep: &[String]) {
+        let gone: Vec<(String, String)> = match self.0.db_links.lock() {
+            Ok(mut m) => {
+                let keys: Vec<_> = m.keys().filter(|(a, n)| a == app_id && !keep.contains(n)).cloned().collect();
+                for k in &keys {
+                    if let Some(t) = m.remove(k) {
+                        t.abort();
+                    }
+                }
+                keys
+            }
+            Err(_) => Vec::new(),
+        };
+        if let Some(ctl) = self.ctl(app_id) {
+            for (_, n) in gone {
+                let _ = std::fs::remove_file(ctl.db().join(n).join(sock::SOCKET));
+            }
+        }
+    }
+
     // ── streaming between holders (DIP 0047 phase 2, `sock`) ────────────
 
     fn ctl(&self, id: &str) -> Option<sock::CtlDir> {
@@ -2033,7 +2149,8 @@ impl Apps {
                 let Some((peer, epoch)) = target else { continue };
                 let (net, app_id, live) = (net.clone(), app_id.clone(), l2.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = follower_session(&net, &app_id, &peer, epoch, unix, live).await {
+                    let hello = sock::Hello { v: 1, app_id: app_id.clone(), epoch, purpose: sock::Purpose::Replication, from_app: None };
+                    if let Err(e) = tunnel_out(&net, &peer, hello, unix, Some(live)).await {
                         debug!(app = %app_id, %peer, err = %format!("{e:#}"), "apps: follower tunnel ended");
                     }
                 });
@@ -2067,9 +2184,14 @@ impl Apps {
         });
     }
 
-    async fn admit_view(&self, peer: &str, app_id: &str) -> sock::AdmitView {
+    async fn admit_view(&self, peer: &str, hello: &sock::Hello) -> sock::AdmitView {
+        let app_id = hello.app_id.as_str();
         let rec = self.0.records.read().await.get(app_id).cloned();
         let Some(rec) = rec else { return sock::AdmitView::default() };
+        let client = match &hello.from_app {
+            Some(c) => self.0.records.read().await.get(c).cloned(),
+            None => None,
+        };
         let primary_epoch = {
             let local = self.0.local.read().await;
             local
@@ -2077,11 +2199,24 @@ impl Apps {
                 .filter(|l| l.role == AppRole::Primary && l.running_seq.is_some() && l.rec.streams())
                 .map(|l| l.epoch)
         };
-        let view = scoped(&rec, &self.live_view().await);
+        let live = self.live_view().await;
+        let view = scoped(&rec, &live);
+        let (client_admitted, peer_runs_client) = match &client {
+            Some(c) => (
+                rec.admits_client(c),
+                scoped(c, &live)
+                    .get(peer)
+                    .and_then(|n| n.apps.get(&c.app_id))
+                    .is_some_and(|a| a.role == AppRole::Primary && a.seq == c.seq),
+            ),
+            None => (false, false),
+        };
         sock::AdmitView {
             primary_epoch,
             peer_holds: placement::holders(app_id, &view).iter().any(|p| p == peer),
             peer_allowed: rec.allows(peer),
+            client_admitted,
+            peer_runs_client,
         }
     }
 
@@ -2091,7 +2226,7 @@ impl Apps {
             .await
             .context("no hello")??;
         let hello: sock::Hello = serde_json::from_str(&line).context("hello is not JSON")?;
-        let view = self.admit_view(&peer, &hello.app_id).await;
+        let view = self.admit_view(&peer, &hello).await;
         if let Err(e) = sock::admit(&hello, &view) {
             let _ = s.write_all(format!("err {e}\n").as_bytes()).await;
             let _ = s.close().await;
@@ -2272,6 +2407,7 @@ impl Apps {
     async fn drop_app(&self, id: &str) {
         let l = self.0.local.write().await.remove(id);
         self.stop_listener(id);
+        self.stop_db_links(id, &[]);
         let _ = runtime::remove(id).await;
         let _ = runtime::remove_volume(id).await;
         if let Some(ctl) = self.ctl(id) {
@@ -2464,6 +2600,12 @@ impl Apps {
         };
         if self.can_stream(&rec).await {
             self.stream_opts(&rec, AppRole::Primary, epoch, &mut create)?;
+        }
+        if self.can_link_db(&rec).await {
+            let ctl = self.ctl(id).context("no control directory")?;
+            let names: Vec<String> = rec.db_links().into_iter().map(|(n, _)| n).collect();
+            ctl.prepare_db(&names).with_context(|| format!("prepare {}", ctl.db().display()))?;
+            create.extra_args.extend(ctl.db_mount_args());
         }
         // Same floor as the disk watchdog: an app it would stop is not started.
         let (free, floor) = runtime::host_free().await;
