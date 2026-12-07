@@ -163,6 +163,8 @@ pub async fn scan(dirs: &[PathBuf], seeding_dir: &Path) -> (Vec<Candidate>, Vec<
     let mut keep: BTreeMap<String, Shared> = BTreeMap::new();
     let mut out = Vec::new();
     let mut skipped = Vec::new();
+    // Index entries of changed files: their torrents go once nothing kept uses them.
+    let mut stale: Vec<Shared> = Vec::new();
     let now = secs(SystemTime::now());
     let spawner = librqbit::spawn_utils::BlockingSpawner::new(2);
 
@@ -201,10 +203,11 @@ pub async fn scan(dirs: &[PathBuf], seeding_dir: &Path) -> (Vec<Candidate>, Vec<
                 continue;
             }
             let key = path.to_string_lossy().into_owned();
-            let cached = idx
-                .entries
-                .remove(&key)
-                .filter(|s| s.bytes == bytes && s.mtime == mtime && cache.join(format!("{}.torrent", s.info_hash)).exists());
+            let (cached, stale_one): (Option<Shared>, Option<Shared>) = match idx.entries.remove(&key) {
+                Some(s) if s.bytes == bytes && s.mtime == mtime && cache.join(format!("{}.torrent", s.info_hash)).exists() => (Some(s), None),
+                other => (None, other),
+            };
+            stale.extend(stale_one);
             let shared = match cached {
                 Some(s) => s,
                 None => match make(&path, &cache, bytes, mtime, &spawner).await {
@@ -234,7 +237,7 @@ pub async fn scan(dirs: &[PathBuf], seeding_dir: &Path) -> (Vec<Candidate>, Vec<
         }
     }
     // Torrents of entries that are gone or changed.
-    for gone in idx.entries.values() {
+    for gone in idx.entries.values().chain(stale.iter()) {
         if !keep.values().any(|s| s.info_hash == gone.info_hash) {
             let _ = std::fs::remove_file(cache.join(format!("{}.torrent", gone.info_hash)));
         }
