@@ -15,7 +15,7 @@ import { parseWorkspaceCommand, RUN_FINAL, type Chunk as WsChunk, type RunView, 
 import { parseShellConnect, pickShellNode, shellNodesText, WORKSPACE_HOWTO, type ShellConnect, type ShellNode } from "@/lib/chat/shell-connect";
 import { describeVideoProgress, parseVideoCommand, videoPollOutcome, videoRequestBody, type VideoCommand } from "@/lib/chat/videos";
 import { adultModeActive, slashCommand, slashReplyText, SUGGESTIONS } from "@/lib/chat/commands";
-import { completeCommands, FINANCE_DISCLAIMER, splitCommand } from "@/lib/chat/command-registry";
+import { completeCommands, PACK_NOTES, splitCommand } from "@/lib/chat/command-registry";
 import { parsePluginCommand, PLUGIN_EVENT_OBJECT, PLUGIN_HELP, type PluginCommand, type PluginEvent } from "@/lib/chat/plugin-shared";
 import { Markdown, SourceCards, type SourceCard } from "./markdown";
 import { adopt, serverIsNewer, slimForSync, syncPlan, type ServerSummary } from "@/lib/chat/sync-merge";
@@ -2230,14 +2230,13 @@ export function ChatApp({ error }: { error: string | null }) {
                 {m.role === "assistant" && m.content ? (
                   <>
                     <Markdown text={m.content} cites={m.sources} />
-                    {/* Agentic Advisor: Finance answers always carry the disclaimer, even when a small model drops it. */}
-                    {i > 0 &&
-                    active.messages[i - 1].role === "user" &&
-                    splitCommand(active.messages[i - 1].content)?.command.pack === "finance" &&
-                    !m.content.includes(FINANCE_DISCLAIMER) &&
-                    !(busy && i === active.messages.length - 1) ? (
-                      <p className="text-xs text-[var(--color-dim)]">{FINANCE_DISCLAIMER}</p>
-                    ) : null}
+                    {/* Agentic Advisor answers always carry their pack's closing line, even when a small model drops it. */}
+                    {(() => {
+                      if (i === 0 || active.messages[i - 1].role !== "user") return null;
+                      if (busy && i === active.messages.length - 1) return null;
+                      const note = PACK_NOTES[splitCommand(active.messages[i - 1].content)?.command.pack ?? ""];
+                      return note && !m.content.includes(note) ? <p className="text-xs text-[var(--color-dim)]">{note}</p> : null;
+                    })()}
                   </>
                 ) : (
                   <div className="whitespace-pre-wrap break-words">

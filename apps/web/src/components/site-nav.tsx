@@ -18,6 +18,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/chat", label: "chat", desc: "open models on the network" },
       { href: "/experts", label: "experts", desc: "security, sales, automation, legal, tax" },
       { href: "/advisor/finance", label: "finance advisor", desc: "cash flow, runway, P&L from your accounts" },
+      { href: "/advisor/marketing", label: "marketing advisor", desc: "positioning, campaigns, posts, emails, funnel" },
       { href: "/gallery", label: "gallery", desc: "what people built on c0mpute" },
       { href: "/gallery/submit", label: "get listed", desc: "add your build to the gallery" },
       { href: "/store", label: "plugin store", desc: "scanned skills and plugins for your agent" },
@@ -197,8 +198,13 @@ export function SiteNav() {
           </Link>
         </li>
         <li>
-          <Link href="/advisor/finance" aria-current={current("/advisor/finance")} className={`${linkCls("/advisor/finance")} px-3 py-1.5 rounded inline-flex items-center`}>
-            advisor
+          {/* The advisor pages live under /advisor/<pack>, so the index lights up on them too. */}
+          <Link
+            href="/advisors"
+            aria-current={pathname === "/advisors" || pathname.startsWith("/advisor/") ? "page" : undefined}
+            className={`!border-0 hover:text-[var(--color-accent)] ${pathname === "/advisors" || pathname.startsWith("/advisor/") ? "text-[var(--color-accent)]" : ""} px-3 py-1.5 rounded inline-flex items-center`}
+          >
+            advisors
           </Link>
         </li>
         <li>

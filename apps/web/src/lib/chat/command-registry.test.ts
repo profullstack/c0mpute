@@ -7,7 +7,9 @@ import {
   expandCommands,
   FINANCE_DISCLAIMER,
   findCommand,
+  MARKETING_NOTE,
   needsArgument,
+  PACK_NOTES,
   parseCommandFile,
   publicCommands,
   RESERVED_NAMES,
@@ -15,6 +17,7 @@ import {
   usedCommand,
 } from "./command-registry";
 import { CHAT_COMMANDS, slashCommand, SUGGESTIONS } from "./commands";
+import { ADVISORS, advisorLink } from "../advisor";
 import { parseChatRequest, C0_SYSTEM_PROMPT } from "./completions";
 import { GENERATED_PATHS, loadCommandDir, renderGenerated } from "../../../../../scripts/gen-chat-commands";
 
@@ -43,6 +46,29 @@ describe("command files", () => {
     expect(findCommand("ANALYZE")?.argumentHint).toBe("<question>");
     expect(needsArgument(findCommand("analyze")!)).toBe(true);
     expect(needsArgument(findCommand("runway")!)).toBe(false);
+  });
+
+  test("ships the marketing pack", () => {
+    const names = ["positioning", "campaign", "posts", "seo", "emails", "funnel", "competitors"];
+    for (const n of names) {
+      const c = findCommand(n);
+      expect(c, n).toBeDefined();
+      expect(c!.pack).toBe("marketing");
+      expect(c!.packTitle).toBe("Agentic Advisor: Marketing");
+      expect(c!.prompt).toContain(MARKETING_NOTE);
+      expect(c!.prompt).toMatch(/Never invent/);
+      expect(c!.prompt.length, n).toBeLessThan(3000);
+    }
+    expect(COMMANDS.filter((c) => c.pack === "marketing").map((c) => c.name).sort()).toEqual([...names].sort());
+    expect(needsArgument(findCommand("campaign")!)).toBe(true);
+    expect(needsArgument(findCommand("funnel")!)).toBe(false);
+    // Every pack an advisor page lists has its closing line, and a link of its own.
+    for (const a of ADVISORS) {
+      expect(PACK_NOTES[a.pack], a.pack).toBeTruthy();
+      expect(COMMANDS.some((c) => c.pack === a.pack), a.pack).toBe(true);
+      expect(advisorLink("abc", a.pack)).toBe(`https://c0mpute.com${a.path}?ref=abc`);
+    }
+    expect(advisorLink()).toBe("https://c0mpute.com/advisor/finance?ref=profullstack");
   });
 
   test("/analyze keeps the Apache-2.0 attribution and no Claude-only references", () => {

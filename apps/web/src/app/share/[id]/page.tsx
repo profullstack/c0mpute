@@ -4,7 +4,8 @@ import { notFound } from "next/navigation";
 import { Markdown, SourceCards } from "@/app/chat/markdown";
 import { shareStore, siteUrl } from "@/lib/chat/server";
 import type { Share } from "@/lib/chat/share-store";
-import { advisorLink } from "@/lib/advisor";
+import { advisorFor, advisorLink } from "@/lib/advisor";
+import { PACK_NOTES } from "@/lib/chat/command-registry";
 import { splitCommand } from "@/lib/chat/command-registry";
 
 // A shared chat, read by anyone with the link: no sign-in, no app. Written for
@@ -55,8 +56,10 @@ export default async function SharePage({ params }: { params: Promise<{ id: stri
   void shareStore()
     .view(id)
     .catch(() => {});
-  // Agentic Advisor: Finance answers carry where they were made (with a referral handle).
-  const advisor = share.messages.some((m) => m.role === "user" && splitCommand(m.content)?.command.pack === "finance");
+  // Agentic Advisor answers carry where they were made (with a referral handle).
+  const advisor = share.messages
+    .map((m) => (m.role === "user" ? advisorFor(splitCommand(m.content)?.command.pack) : undefined))
+    .find(Boolean);
   const date = new Date(share.updated).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
   return (
     <main className="max-w-2xl mx-auto px-4 sm:px-6 py-8 text-[19px] leading-[1.65]">
@@ -88,7 +91,8 @@ export default async function SharePage({ params }: { params: Promise<{ id: stri
 
       {advisor ? (
         <p className="mt-4 text-[15px] text-[var(--color-dim)]">
-          Analyzed on c0mpute: <a href={advisorLink()} className="underline break-all">{advisorLink()}</a> · Analysis, not financial, tax or legal advice.
+          {advisor.verb} on c0mpute:{" "}
+          <a href={advisorLink(null, advisor.pack)} className="underline break-all">{advisorLink(null, advisor.pack)}</a> · {PACK_NOTES[advisor.pack]}
         </p>
       ) : null}
 
