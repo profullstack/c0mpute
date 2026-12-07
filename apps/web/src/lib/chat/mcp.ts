@@ -27,6 +27,8 @@ import { EXPERTS_TOOL_NAMES, EXPERTS_TOOLS, expertsTool, type ExpertsMcpDeps } f
 import { RENTAL_TOOL_NAMES, RENTAL_TOOLS, rentalTool } from "../rentals/mcp";
 import { GPU_TOOL_NAMES, GPU_TOOLS, gpuTool } from "../gpu-cloud/mcp";
 import type { GpuService } from "../gpu-cloud/service";
+import { TRAIN_TOOL_NAMES, TRAIN_TOOLS, trainTool } from "../train/mcp";
+import type { TrainService } from "../train/service";
 import type { RentalsService } from "../rentals/service";
 import { MARKETER_TOOL_NAMES, MARKETER_TOOLS, marketerTool } from "../marketer/mcp";
 import { BUILDER_TOOL_NAMES, BUILDER_TOOLS, builderTool } from "../builder/mcp";
@@ -162,6 +164,8 @@ export type McpCtx = {
   ip?: string;
   /** Rent-a-GPU on cloud providers (gpu_offers, rent_gpu, ...). */
   gpus?: GpuService;
+  /** Managed fine-tuning (DIP 0056): train_create, train_status, train_list, train_cancel. */
+  train?: Pick<TrainService, "create" | "get" | "list" | "cancel">;
   /** Rent-a-marketer (DIP 0039). */
   marketers?: MarketerService;
   /** Rent-a-builder (DIP 0042). */
@@ -233,7 +237,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
       return null;
     }
     case "tools/list":
-      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.sandboxes ? SANDBOX_TOOLS : []), ...(ctx.grid ? GRID_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
+      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.sandboxes ? SANDBOX_TOOLS : []), ...(ctx.grid ? GRID_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.train ? TRAIN_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
     case "tools/call": {
       const name = params.name as string;
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -300,6 +304,11 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         if (GPU_TOOL_NAMES.has(name)) {
           if (!ctx.gpus) return fail(id, -32602, `unknown tool: ${name}`);
           const r = await gpuTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.gpus);
+          return ok(id, text(r.text, r.isError));
+        }
+        if (TRAIN_TOOL_NAMES.has(name)) {
+          if (!ctx.train) return fail(id, -32602, `unknown tool: ${name}`);
+          const r = await trainTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.train);
           return ok(id, text(r.text, r.isError));
         }
         if (MARKETER_TOOL_NAMES.has(name)) {

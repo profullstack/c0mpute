@@ -23,6 +23,7 @@ import { storeChatTurn } from "@/lib/store/server";
 import { gridGate, gridMeter, paidFallbackChat, wantsPaidFallback, type GridCtx } from "@/lib/grid/gateway";
 import { gridDeps } from "@/lib/grid/server";
 import { aiTextDeps } from "@/lib/ai/server";
+import { fineTunedChatResponse } from "@/lib/train/server";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -81,6 +82,8 @@ async function handle(req: Request): Promise<Response> {
   if (!rl.ok) return err(429, "rate limit: too many chats this hour", { "retry-after": String(rl.retryAfter) });
 
   let raw = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+  // A managed fine-tune (DIP 0056): only its owner may name it; serving is not live yet.
+  if (typeof raw?.model === "string" && raw.model.startsWith("ft:")) return fineTunedChatResponse(user, raw.model);
   // The plugin store (lib/store): a `/plugin …` store command is answered
   // here, and installed plugins' skills and commands join the conversation.
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
