@@ -4,8 +4,11 @@ import { PRESETS, PROTOCOL_VERSIONS, WORKLOAD, findPreset, presetId } from './pr
 import type { Storage } from './storage.ts';
 import { HttpError, newId, newSecret, safeEqual, scrub, sha256 } from './util.ts';
 
-export type TenantPrincipal = { role: 'tenant'; tenantId: string };
-export type Principal = TenantPrincipal | { role: 'operator' };
+/** Set when the caller signed in with c0mpute in a browser (a session cookie), not with a key. */
+type Account = { sub?: string; name?: string };
+export type TenantPrincipal = { role: 'tenant'; tenantId: string } & Account;
+/** `pending`: signed in with c0mpute, waiting for an operator to approve the account. */
+export type Principal = TenantPrincipal | ({ role: 'operator' } & Account) | ({ role: 'pending'; tenantId: string } & Account);
 export interface Ctx {
   db: Db;
   cfg: Config;
@@ -36,7 +39,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
   function needTenant(p: Principal): asserts p is TenantPrincipal {
     if (p.role !== 'tenant') throw new HttpError(403, 'tenant_key_required', 'this call needs a tenant key');
   }
-  const mine = (p: Principal, tenantId: string) => p.role === 'operator' || p.tenantId === tenantId;
+  const mine = (p: Principal, tenantId: string) => p.role === 'operator' || (p.role === 'tenant' && p.tenantId === tenantId);
 
   // ---------------------------------------------------------------- inputs
 
@@ -406,6 +409,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
       id,
       ...(body?.max_running !== undefined ? { max_running: body.max_running == null ? null : Number(body.max_running) } : {}),
       ...(body?.max_open !== undefined ? { max_open: body.max_open == null ? null : Number(body.max_open) } : {}),
+      ...(typeof body?.approved === 'boolean' ? { approved: body.approved } : {}),
     });
   const listTenants = () => call('c0q_tenants');
 
@@ -487,7 +491,37 @@ export function createCore({ db, cfg, storage }: Ctx) {
     return who;
   }
 
+  // --------------------------------------------------- browser sessions
+
+  const isOperator = (sub: string) => cfg.operatorSubs.includes(sub);
+
+  /** Start a session for a c0mpute account (its user id is the only thing accounts bind to). */
+  async function signIn(who: { sub: string; name?: string }) {
+    const sub = String(who.sub);
+    const name = String(who.name ?? '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, 60) || null;
+    const token = newSecret('c0s');
+    await call('c0q_signin', {
+      id: newId('ses'), hash: sha256(token), sub, name, ttl_secs: cfg.sessionDays * 86400,
+      operator: isOperator(sub), tenant_id: newId('ten'), tenant_name: `c0mpute ${sub}`.slice(0, 61),
+    });
+    return { token, maxAge: cfg.sessionDays * 86400 };
+  }
+
+  /** The principal behind a session cookie, or null. Never cached: sign-out is immediate. */
+  async function session(token: string): Promise<Principal | null> {
+    if (!token.startsWith('c0s_')) return null;
+    const r = await call('c0q_session', { hash: sha256(token) });
+    if (!r) return null;
+    const account = { sub: r.sub as string, name: (r.name as string) ?? undefined };
+    if (isOperator(r.sub)) return { role: 'operator', ...account };
+    if (!r.tenant_id) return null;
+    return { role: r.approved ? 'tenant' : 'pending', tenantId: r.tenant_id, ...account };
+  }
+
+  const signOut = async (token: string) => (token.startsWith('c0s_') ? ((await call('c0q_signout', { hash: sha256(token) })).ended as number) : 0);
+
   return {
+    signIn, session, signOut,
     createInput, getInput, finalizeInput, submitGroup, getJob, getGroup, listGroups, listAttempts, resultUrl,
     cancelJob, cancelGroup, rerun, enroll, claim, renew, progress, uploadUrl, complete, fail, setDraining,
     reapExpired, gc, createTenant, updateTenant, listTenants, createKey, createWorker, updateWorker, listWorkers,

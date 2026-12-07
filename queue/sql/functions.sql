@@ -28,8 +28,43 @@ $$;
 create or replace function c0q_auth(a jsonb) returns jsonb language sql stable as $$
   select coalesce(
     (select jsonb_build_object('worker_id', id) from workers where token_hash = a->>'hash' and status = 'approved'),
-    (select jsonb_build_object('role', role, 'tenant_id', tenant_id) from api_keys where key_hash = a->>'hash' and revoked_at is null),
+    -- A tenant's keys stop working while its account is not approved (suspended by an operator).
+    (select jsonb_build_object('role', k.role, 'tenant_id', k.tenant_id)
+       from api_keys k left join tenants t on t.id = k.tenant_id
+      where k.key_hash = a->>'hash' and k.revoked_at is null and (k.role = 'operator' or t.approved_at is not null)),
     'null'::jsonb)
+$$;
+
+-- Sign in with c0mpute. An operator account (the coordinator's allowlist of c0mpute user ids)
+-- gets a session and nothing else. Anyone else gets a tenant bound to their c0mpute user id,
+-- created unapproved the first time, plus a session. Expired sessions are swept here.
+create or replace function c0q_signin(a jsonb) returns jsonb language plpgsql volatile as $$
+declare t tenants;
+begin
+  delete from sessions where expires_at < now();
+  if not coalesce((a->>'operator')::boolean, false) then
+    insert into tenants (id, name, c0mpute_sub, c0mpute_name)
+    values (a->>'tenant_id', a->>'tenant_name', a->>'sub', a->>'name')
+    on conflict (c0mpute_sub) do update set c0mpute_name = excluded.c0mpute_name
+    returning * into t;
+  end if;
+  insert into sessions (id, token_hash, sub, name, expires_at)
+  values (a->>'id', a->>'hash', a->>'sub', a->>'name', now() + make_interval(secs => (a->>'ttl_secs')::int));
+  return jsonb_build_object('tenant_id', t.id, 'approved', t.approved_at is not null);
+end $$;
+
+-- Who a session cookie is. The role is worked out on every call, so approving an account or
+-- taking someone off the operator list takes effect at once, without a new sign-in.
+create or replace function c0q_session(a jsonb) returns jsonb language sql stable as $$
+  select coalesce((
+    select jsonb_build_object('sub', s.sub, 'name', s.name, 'tenant_id', t.id, 'approved', t.approved_at is not null)
+    from sessions s left join tenants t on t.c0mpute_sub = s.sub
+    where s.token_hash = a->>'hash' and s.expires_at > now()), 'null'::jsonb)
+$$;
+
+create or replace function c0q_signout(a jsonb) returns jsonb language sql volatile as $$
+  with d as (delete from sessions where token_hash = a->>'hash' returning 1)
+  select jsonb_build_object('ended', (select count(*) from d))
 $$;
 
 -- ----------------------------------------------------------------- inputs
@@ -503,8 +538,8 @@ end $$;
 
 create or replace function c0q_create_tenant(a jsonb) returns jsonb language plpgsql volatile as $$
 begin
-  insert into tenants (id, name, max_running, max_open)
-  values (a->>'id', a->>'name', (a->>'max_running')::int, (a->>'max_open')::int);
+  insert into tenants (id, name, max_running, max_open, approved_at)
+  values (a->>'id', a->>'name', (a->>'max_running')::int, (a->>'max_open')::int, now());
   return jsonb_build_object('id', a->>'id');
 exception when unique_violation then
   return c0q_err(409, 'tenant_exists', 'a tenant with this name exists');
@@ -514,7 +549,8 @@ create or replace function c0q_update_tenant(a jsonb) returns jsonb language sql
   with u as (
     update tenants set
       max_running = case when a ? 'max_running' then (a->>'max_running')::int else max_running end,
-      max_open = case when a ? 'max_open' then (a->>'max_open')::int else max_open end
+      max_open = case when a ? 'max_open' then (a->>'max_open')::int else max_open end,
+      approved_at = case when a ? 'approved' then (case when (a->>'approved')::boolean then coalesce(approved_at, now()) end) else approved_at end
     where id = a->>'id' returning *)
   select coalesce((select to_jsonb(u) from u), c0q_err(404, 'tenant_not_found', 'tenant not found'))
 $$;

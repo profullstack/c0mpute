@@ -19,6 +19,50 @@ const md5 = (b: Uint8Array | string) => new Bun.CryptoHasher('md5').update(b).di
 const VIA_HTTP = process.env.TEST_DB_DRIVER === 'http';
 const hasFfmpeg = !!Bun.which('ffmpeg') && !!Bun.which('ffprobe');
 
+// A stand-in for c0mpute.com's OAuth 2.1 endpoints: token (PKCE checked), who-am-I and revoke.
+const C0 = 'https://c0mpute.test';
+const c0mpute = (() => {
+  const codes = new Map<string, { sub: string; name: string; challenge: string; redirect: string }>();
+  const live = new Map<string, { sub: string; name: string }>();
+  const state = { revoked: 0 };
+  const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64url');
+  return {
+    live,
+    get revoked() { return state.revoked; },
+    approve(c: { sub: string; name: string; challenge: string; redirect: string }) {
+      const code = `code-${codes.size + 1}-${Math.random().toString(36).slice(2)}`;
+      codes.set(code, c);
+      return code;
+    },
+    fetch: (async (input: any, init?: any) => {
+      const url = new URL(String(input));
+      if (url.origin !== C0) return fetch(input, init);
+      const form = new URLSearchParams(String(init?.body ?? ''));
+      if (url.pathname === '/api/oauth/token') {
+        const c = codes.get(form.get('code') ?? '');
+        codes.delete(form.get('code') ?? '');
+        const proof = b64(new Bun.CryptoHasher('sha256').update(form.get('code_verifier') ?? '').digest());
+        if (!c || form.get('client_id') !== 'c0c_test' || form.get('redirect_uri') !== c.redirect || proof !== c.challenge) {
+          return Response.json({ error: 'invalid_grant' }, { status: 400 });
+        }
+        const key = `c0k_${Math.random().toString(36).slice(2)}${Date.now()}`;
+        live.set(key, c);
+        return Response.json({ access_token: key, token_type: 'Bearer', scope: 'db' });
+      }
+      if (url.pathname === '/api/v1/me') {
+        const u = live.get(String(new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, ''));
+        // An email is offered on purpose: nothing may bind to it.
+        return u ? Response.json({ id: u.sub, name: u.name, email: 'operator@profullstack.com' }) : Response.json({ error: 'unauthorized' }, { status: 401 });
+      }
+      if (url.pathname === '/api/oauth/revoke') {
+        if (live.delete(form.get('token') ?? '')) state.revoked++;
+        return Response.json({});
+      }
+      return Response.json({ error: 'not found' }, { status: 404 });
+    }) as unknown as typeof fetch,
+  };
+})();
+
 run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () => {
   let raw: postgres.Sql<{}>;
   let fake: ReturnType<typeof Bun.serve> | null = null;
@@ -110,7 +154,8 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
       ...dbOver, port, publicUrl: `http://127.0.0.1:${port}`, databaseUrl: DB, adminKey: ADMIN, storage: 'local', localDir: join(dir, 'blobs'),
       blobSecret: 'test-secret', leaseSeconds: 1.5, renewSeconds: 0.4, backoffBaseSeconds: 0.2, claimLimit: 8,
       reapIntervalMs: 3_600_000, gcIntervalMs: 3_600_000, maxInputBytes: 64 * 1024 * 1024,
-    });
+      c0mputeOrigin: C0, oauthClientId: 'c0c_test', operatorSubs: ['u_operator'],
+    }, { fetch: c0mpute.fetch });
   });
   afterAll(async () => {
     await s?.stop();
@@ -125,6 +170,165 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     expect(l.database).toBe(VIA_HTTP ? 'c0mpute' : 'postgres');
     expect(l.presets.map((p: any) => p.id)).toContain('h264-720p@1');
     expect((await http('GET', '/v1/groups', '')).status).toBe(401);
+  });
+
+  // ------------------------------------------------- Sign in with c0mpute
+
+  /** A browser: keeps cookies, follows the sign-in to the end, sends Origin like a page would. */
+  function browser() {
+    const jar = new Map<string, string>();
+    const take = (r: Response) => {
+      for (const c of r.headers.getSetCookie()) {
+        const [pair, ...attrs] = c.split(';').map((x) => x.trim());
+        const [k, v] = [pair.slice(0, pair.indexOf('=')), pair.slice(pair.indexOf('=') + 1)];
+        if (!v || attrs.some((a) => /^max-age=0$/i.test(a))) jar.delete(k);
+        else jar.set(k, v);
+      }
+    };
+    const req = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
+      const r = await fetch(s.url + path, {
+        method, redirect: 'manual',
+        headers: {
+          cookie: [...jar].map(([k, v]) => `${k}=${v}`).join('; '),
+          ...(method === 'GET' ? {} : { origin: s.cfg.publicUrl }),
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers,
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      take(r);
+      return { status: r.status, location: r.headers.get('location') ?? '', setCookie: r.headers.getSetCookie(), body: (await r.json().catch(() => ({}))) as any };
+    };
+    /** The whole sign-in as the c0mpute account `sub`; returns where the callback sent the browser. */
+    const signIn = async (sub: string, name = `name of ${sub}`) => {
+      const start = await req('GET', '/auth/c0mpute');
+      const to = new URL(start.location);
+      const code = c0mpute.approve({ sub, name, challenge: to.searchParams.get('code_challenge')!, redirect: to.searchParams.get('redirect_uri')! });
+      return { start, to, done: await req('GET', `/auth/c0mpute/callback?code=${code}&state=${to.searchParams.get('state')}`) };
+    };
+    return { jar, req, signIn };
+  }
+
+  test('nothing but the limits is readable without signing in', async () => {
+    const b = browser();
+    for (const path of ['/v1/whoami', '/v1/groups', '/v1/jobs/x', '/v1/inputs/x']) expect((await b.req('GET', path)).status).toBe(401);
+    for (const path of ['/v1/admin/overview', '/v1/admin/tenants', '/v1/admin/workers']) expect((await b.req('GET', path)).status).toBe(403);
+    expect((await b.req('POST', '/v1/admin/tenants', { name: 'sneaky' })).status).toBe(403);
+    expect((await b.req('POST', '/v1/keys', {})).status).toBe(401);
+    // A made-up session cookie is nobody.
+    b.jar.set('c0q_session', 'c0s_' + 'a'.repeat(40));
+    expect((await b.req('GET', '/v1/whoami')).status).toBe(401);
+    expect((await b.req('GET', '/v1/admin/overview')).status).toBe(403);
+  });
+
+  test('sign in with c0mpute: PKCE redirect, account bound by user id, c0mpute token revoked', async () => {
+    const b = browser();
+    const { start, to, done } = await b.signIn('u_alice', 'Alice');
+    expect(start.status).toBe(302);
+    expect(to.origin + to.pathname).toBe(`${C0}/oauth/authorize`);
+    expect(Object.fromEntries(to.searchParams)).toMatchObject({
+      response_type: 'code', client_id: 'c0c_test', code_challenge_method: 'S256', redirect_uri: `${s.cfg.publicUrl}/auth/c0mpute/callback`,
+    });
+    expect(to.searchParams.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(done.status).toBe(302);
+    expect(done.location).toBe('/');
+    const cookie = done.setCookie.find((c) => c.startsWith('c0q_session='))!;
+    expect(cookie).toMatch(/HttpOnly/i);
+    expect(cookie).toMatch(/SameSite=Lax/i);
+    // The queue asked c0mpute who this is, then gave the key back: none is left alive.
+    expect(c0mpute.live.size).toBe(0);
+    expect(c0mpute.revoked).toBeGreaterThan(0);
+
+    // A new account waits for approval and can see only that.
+    const me = (await b.req('GET', '/v1/whoami')).body;
+    expect(me).toMatchObject({ role: 'pending', sub: 'u_alice', name: 'Alice', auth: 'session' });
+    expect((await b.req('GET', '/v1/groups')).body.error.code).toBe('not_approved');
+    expect((await b.req('POST', '/v1/inputs', { size_bytes: 1, md5: md5('x') })).status).toBe(403);
+    expect((await b.req('GET', '/v1/admin/overview')).status).toBe(403);
+
+    // The operator is whoever c0mpute says has an allowlisted user id. The name plays no part.
+    const imposter = browser();
+    await imposter.signIn('u_mallory', 'u_operator');
+    expect((await imposter.req('GET', '/v1/whoami')).body.role).toBe('pending');
+    expect((await imposter.req('GET', '/v1/admin/tenants')).status).toBe(403);
+    const op = browser();
+    await op.signIn('u_operator', 'Op');
+    expect((await op.req('GET', '/v1/whoami')).body).toMatchObject({ role: 'operator', sub: 'u_operator' });
+    const { tenants } = (await op.req('GET', '/v1/admin/tenants')).body;
+    const alice = tenants.find((t: any) => t.c0mpute_sub === 'u_alice');
+    expect(alice.approved_at).toBeNull();
+
+    // Approval takes effect on the session Alice already has.
+    expect((await op.req('PATCH', `/v1/admin/tenants/${alice.id}`, { approved: true })).status).toBe(200);
+    expect((await b.req('GET', '/v1/whoami')).body).toMatchObject({ role: 'tenant', tenantId: alice.id });
+    expect((await b.req('GET', '/v1/groups')).body.groups).toEqual([]);
+    // Signing in again is the same account, not a second one.
+    const again = browser();
+    await again.signIn('u_alice', 'Alice Renamed');
+    expect((await again.req('GET', '/v1/whoami')).body).toMatchObject({ role: 'tenant', tenantId: alice.id, name: 'Alice Renamed' });
+
+    // A key for the terminal comes from the signed-in page only, and stops with the account.
+    const made = await b.req('POST', '/v1/keys', { label: 'laptop' });
+    expect(made.status).toBe(201);
+    expect((await ok('GET', '/v1/whoami', made.body.api_key)).tenantId).toBe(alice.id);
+    expect((await http('POST', '/v1/keys', made.body.api_key, {})).status).toBe(403);
+    await op.req('PATCH', `/v1/admin/tenants/${alice.id}`, { approved: false });
+    expect((await b.req('GET', '/v1/whoami')).body.role).toBe('pending');
+    expect((await http('GET', '/v1/groups', made.body.api_key)).status).toBe(401);
+  });
+
+  test('a session cookie cannot be used from another site', async () => {
+    const op = browser();
+    await op.signIn('u_operator');
+    expect((await op.req('POST', '/v1/admin/tenants', { name: 'from-evil' }, { origin: 'https://evil.example' })).body.error.code).toBe('cross_site');
+    expect((await op.req('POST', '/auth/signout', undefined, { origin: 'https://evil.example' })).status).toBe(403);
+    expect((await op.req('GET', '/v1/whoami')).body.role).toBe('operator'); // still signed in
+  });
+
+  test('sign out ends the session on the server, not just in the browser', async () => {
+    const b = browser();
+    await b.signIn('u_operator');
+    const stolen = b.jar.get('c0q_session')!;
+    expect((await b.req('GET', '/v1/admin/overview')).status).toBe(200);
+    const out = await b.req('POST', '/auth/signout');
+    expect(out.body).toEqual({ ok: true, ended: 1 });
+    expect(out.setCookie.find((c) => c.startsWith('c0q_session='))).toMatch(/Max-Age=0/i);
+    expect(b.jar.has('c0q_session')).toBe(false);
+    expect((await b.req('GET', '/v1/whoami')).status).toBe(401);
+    // A copy of the old cookie is dead too.
+    b.jar.set('c0q_session', stolen);
+    expect((await b.req('GET', '/v1/whoami')).status).toBe(401);
+    expect((await b.req('GET', '/v1/admin/overview')).status).toBe(403);
+    // Signing out twice is fine.
+    expect((await b.req('POST', '/auth/signout')).body).toEqual({ ok: true, ended: 0 });
+  });
+
+  test('a sign-in that fails leaves no session', async () => {
+    const b = browser();
+    // No state cookie (a callback opened cold), a wrong state, a wrong code, and a cancel.
+    expect((await browser().req('GET', '/auth/c0mpute/callback?code=x&state=y')).location).toMatch(/^\/\?signin_error=/);
+    const start = await b.req('GET', '/auth/c0mpute');
+    const state = new URL(start.location).searchParams.get('state');
+    expect((await b.req('GET', `/auth/c0mpute/callback?code=x&state=not-${state}`)).location).toMatch(/signin_error/);
+    await b.req('GET', '/auth/c0mpute');
+    const state2 = new URL((await b.req('GET', '/auth/c0mpute')).location).searchParams.get('state');
+    expect((await b.req('GET', `/auth/c0mpute/callback?code=forged&state=${state2}`)).location).toMatch(/signin_error/);
+    expect(b.jar.has('c0q_session')).toBe(false);
+    expect((await b.req('GET', '/v1/whoami')).status).toBe(401);
+  });
+
+  test('the page explains the queue, hides Sign out when signed out, and carries the house footer', async () => {
+    const html = await (await fetch(s.url + '/')).text();
+    expect(html).toContain('How the c0mpute queue works');
+    expect(html).toContain('Sign in with c0mpute');
+    expect(html).toContain(`${s.cfg.publicUrl}/install.sh`);
+    expect(html).not.toContain('__ORIGIN__');
+    expect(html).toMatch(/<button id="signout"[^>]* hidden>/);
+    expect(html).not.toMatch(/pit\.world network|Moshpit name/i);
+    // `button { display: inline-flex }` used to beat the hidden attribute: Sign out showed while signed out.
+    expect(await (await fetch(s.url + '/app.css')).text()).toMatch(/\[hidden\]\s*{\s*display:\s*none\s*!important/);
+    const js = await (await fetch(s.url + '/app.js')).text();
+    expect(js).toContain("fetch('/auth/signout', { method: 'POST' })");
+    expect(js).not.toMatch(/localStorage\.setItem|authorization: `Bearer/);
   });
 
   test('an input is usable only after size and checksum verification', async () => {

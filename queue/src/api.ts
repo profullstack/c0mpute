@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { mountAuth, sessionPrincipal } from './auth.ts';
 import { publicLimits } from './config.ts';
 import { createCore, type Ctx, type Principal } from './core.ts';
 import { mcpHandler } from './mcp.ts';
@@ -12,7 +13,7 @@ export const VERSION = '0.1.0';
 const PUBLIC_DIR = join(import.meta.dir, '..', 'public');
 const DIST_CLI = join(import.meta.dir, '..', 'dist', 'c0q.js');
 
-type Env = { Variables: { principal: Principal; workerId: string } };
+type Env = { Variables: { principal: Principal; workerId: string; via: 'key' | 'session' } };
 
 async function readBody(c: Context): Promise<any> {
   const text = await c.req.text();
@@ -24,7 +25,7 @@ async function readBody(c: Context): Promise<any> {
   }
 }
 
-export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
+export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetch } = {}) {
   const core = createCore(ctx);
   const { cfg, storage } = ctx;
   const app = new Hono<Env>();
@@ -58,14 +59,35 @@ export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
 
   // ------------------------------------------------------------ tenant API
   const user = new Hono<Env>();
+  /** An API key (CLI, agents) or, from our own page, the session cookie of a c0mpute sign-in. */
+  const identify = async (c: Context<Env>): Promise<Principal | null> => {
+    const key = bearer(c);
+    if (key) {
+      c.set('via', 'key');
+      return (await core.authenticate(key))?.principal ?? null;
+    }
+    c.set('via', 'session');
+    return sessionPrincipal(c, core, cfg);
+  };
   user.use('*', async (c, next) => {
-    const who = await core.authenticate(bearer(c));
-    if (!who?.principal) throw new HttpError(401, 'unauthorized', 'missing or invalid API key');
-    c.set('principal', who.principal);
+    const who = await identify(c);
+    if (!who) throw new HttpError(401, 'unauthorized', 'sign in with c0mpute, or send an API key');
+    // Signed in but not approved yet: the account may see that, and nothing else.
+    if (who.role === 'pending' && c.req.path !== '/v1/whoami') {
+      throw new HttpError(403, 'not_approved', 'this account is waiting for an operator to approve it');
+    }
+    c.set('principal', who);
     await next();
   });
   const P = (c: Context<Env>) => c.get('principal');
-  user.get('/whoami', (c) => c.json(P(c)));
+  user.get('/whoami', (c) => c.json({ ...P(c), auth: c.get('via') }));
+  // A key for the terminal and agents, made from the signed-in page only: a key must not mint keys.
+  user.post('/keys', async (c) => {
+    const p = P(c);
+    if (c.get('via') !== 'session' || p.role !== 'tenant') throw new HttpError(403, 'session_required', 'make API keys from the signed-in web page');
+    c.header('cache-control', 'no-store');
+    return c.json(await core.createKey({ tenant_id: p.tenantId, label: String((await readBody(c))?.label ?? 'web').slice(0, 100) }), 201);
+  });
   user.post('/inputs', async (c) => c.json(await core.createInput(P(c), await readBody(c)), 201));
   user.get('/inputs/:id', async (c) => c.json(await core.getInput(P(c), c.req.param('id'))));
   user.post('/inputs/:id/finalize', async (c) => c.json(await core.finalizeInput(P(c), c.req.param('id'))));
@@ -105,9 +127,9 @@ export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
   // -------------------------------------------------------------- operator
   const admin = new Hono<Env>();
   admin.use('*', async (c, next) => {
-    const who = await core.authenticate(bearer(c));
-    if (who?.principal?.role !== 'operator') throw new HttpError(403, 'operator_required', 'operator key required');
-    c.set('principal', who.principal);
+    const who = await identify(c);
+    if (who?.role !== 'operator') throw new HttpError(403, 'operator_required', 'operator access required');
+    c.set('principal', who);
     await next();
   });
   admin.get('/overview', async (c) => c.json(await core.overview()));
@@ -121,6 +143,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
   admin.post('/reap', async (c) => c.json({ expired: await core.reapExpired() }));
   admin.post('/gc', async (c) => c.json(await core.gc()));
 
+  mountAuth(app, core, cfg, { fetch: opts.fetch });
   app.route('/v1/worker', worker);
   app.route('/v1/admin', admin);
   app.route('/v1', user);
@@ -176,10 +199,22 @@ export function createApp(ctx: Ctx, opts: { footer?: string } = {}) {
     const p = join(PUBLIC_DIR, name);
     if (!existsSync(p)) return null;
     let body = readFileSync(p, 'utf8');
-    if (name === 'index.html') body = body.replace('<!--footer-->', opts.footer ?? '');
-    return new Response(body, { headers: { 'content-type': types[name.split('.').pop()!] ?? 'text/plain', 'cache-control': 'no-cache' } });
+    const headers: Record<string, string> = { 'content-type': types[name.split('.').pop()!] ?? 'text/plain', 'cache-control': 'no-cache' };
+    if (name === 'index.html') {
+      body = body.replace('<!--footer-->', opts.footer ?? '').replaceAll('__ORIGIN__', cfg.publicUrl);
+      // The footer is markup from elsewhere: nothing on this page may run a script that is not ours.
+      headers['content-security-policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https:; form-action 'self' https://pit.world; base-uri 'none'; frame-ancestors 'none'";
+      headers['referrer-policy'] = 'same-origin';
+      headers['x-content-type-options'] = 'nosniff';
+    }
+    return new Response(body, { headers });
   };
-  app.get('/', () => asset('index.html')!);
+  app.get('/', (c) => {
+    // An older hostname still answers the API; a person opening the page there is sent to the current one.
+    const host = (c.req.header('host') ?? '').toLowerCase();
+    if (cfg.legacyHosts.includes(host)) return c.redirect(`${cfg.publicUrl}/`, 302);
+    return asset('index.html')!;
+  });
   for (const f of ['app.js', 'md5.js', 'app.css', 'sw.js', 'manifest.webmanifest', 'icon.svg']) app.get(`/${f}`, (c) => asset(f) ?? c.notFound());
   app.get('/cli.js', (c) =>
     existsSync(DIST_CLI)

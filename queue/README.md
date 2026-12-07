@@ -43,9 +43,36 @@ Agents use the same tenant key at `POST /mcp`: `queue_create_input`, `queue_fina
 `queue_submit`, `queue_status`, `queue_cancel`, `queue_result`, `queue_list_groups`,
 `queue_limits`. Tools return IDs and artifact references, so an agent can poll later.
 
+## Signing in on the web page
+
+The page signs people in with **Sign in with c0mpute**: OAuth 2.1 authorization code + PKCE as a
+public client, through `@profullstack/bridges` (`src/auth.ts`). The queue asks c0mpute one
+question, who this is, and revokes the access token straight away, so it never holds a key to
+anyone's account. Accounts bind to the c0mpute user id, never to an email or a name.
+
+| Who signs in | What they get |
+| --- | --- |
+| A user id listed in `QUEUE_OPERATOR_SUBS` | Operator: the overview, accounts to approve, every group |
+| Anyone else, the first time | A tenant bound to their user id, waiting for approval. They can see that and nothing else |
+| An approved account | Tenant: upload, submit, download, make an API key for the CLI and agents |
+
+A session is a row in `sessions` behind an httpOnly, SameSite=Lax cookie. `POST /auth/signout`
+deletes the row and the cookie, so a copied cookie is dead too. Requests that carry the cookie and
+change something must come from the page's own origin. API keys (CLI, MCP, workers) are unchanged,
+and a tenant's keys stop working while its account is suspended.
+
+```sh
+# once per coordinator: register the public client, then set these in app.env
+curl -s https://c0mpute.com/api/oauth/register -H 'content-type: application/json' \
+  -d '{"client_name":"c0mpute queue","redirect_uris":["https://<coordinator>/auth/c0mpute/callback"]}'
+C0MPUTE_OAUTH_CLIENT_ID=c0c_...     # empty = web sign-in is off
+QUEUE_OPERATOR_SUBS=u_...,u_...     # c0mpute user ids (`c0mpute whoami`)
+LEGACY_HOSTS=old.example.com        # optional: a browser opening / there is sent to PUBLIC_URL
+```
+
 ## HTTP API
 
-Bearer key on everything except `/v1/limits`. Errors are `{"error": {"code", "message", "details"}}`.
+Bearer key (or, from the web page, the session cookie) on everything except `/v1/limits`. Errors are `{"error": {"code", "message", "details"}}`.
 
 | Call | What it does |
 | --- | --- |
@@ -57,6 +84,8 @@ Bearer key on everything except `/v1/limits`. Errors are `{"error": {"code", "me
 | `POST /v1/jobs/:id/cancel`, `POST /v1/groups/:id/cancel` | Ends queued or running jobs and revokes leases. A job whose completion already committed keeps its state |
 | `POST /v1/jobs/:id/result-url` | Time-limited download URL, size, md5 and retention expiry |
 | `POST /v1/groups/:id/rerun` `{job_ids?}` | New jobs linked to the originals (`rerun_of`), in a new group |
+| `POST /v1/keys` | From the signed-in page only: a new API key for that account, shown once |
+| `PATCH /v1/admin/tenants/:id` `{approved}` | Operator: approve or suspend an account |
 
 ## How a job is owned
 

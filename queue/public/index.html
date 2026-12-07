@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>c0mpute queue</title>
-<meta name="description" content="c0mpute distributed job queue: submit media transcodes, follow every job and download each result.">
+<title>c0mpute queue: a waiting line for big batches of work</title>
+<meta name="description" content="The c0mpute queue runs big batches of background jobs on the c0mpute network. Hand over up to 100 videos, leave, and come back to one result per file. Sign in with c0mpute.">
 <meta name="theme-color" content="#0b0d10">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -13,9 +13,59 @@
 <body>
 <header>
   <a class="brand" href="#/"><img src="/icon.svg" alt="" width="24" height="24"> c0mpute queue</a>
-  <button id="signout" class="ghost" hidden>Sign out</button>
+  <nav aria-label="Account">
+    <a href="#/how">How it works</a>
+    <span id="who" hidden></span>
+    <button id="signout" class="ghost small" type="button" hidden>Sign out</button>
+  </nav>
 </header>
-<main id="view" aria-live="polite"></main>
+<main id="view" aria-live="polite">
+  <noscript><p>This page needs JavaScript to sign in and show your jobs. How the queue works is explained below.</p></noscript>
+</main>
+
+<section id="how" aria-labelledby="how-title">
+  <h1 id="how-title">How the c0mpute queue works</h1>
+  <p class="lead">The queue is a waiting line for background jobs on the c0mpute network. You hand it a batch of work and leave. Each job runs as soon as a machine has a free slot, and every job ends with its own outcome: finished, failed with the reason, or canceled.</p>
+
+  <h2>What runs on it</h2>
+  <p>Today it runs one kind of job: converting video and audio files with FFmpeg. One job is one file in and one MP4 out, in the size you pick (<span data-presets>h264-480p, h264-720p or h264-1080p</span>). You can submit up to <span data-lim="max_group_jobs">100</span> files at once.</p>
+  <p class="dim">This is a pilot. Other c0mpute work, such as chat, images, music and hosted apps, has its own waiting lines and does not go through this queue yet.</p>
+
+  <h2>How a job moves</h2>
+  <ol>
+    <li><b>Upload.</b> Your file goes to private storage and its size and checksum are checked. From then on it cannot change.</li>
+    <li><b>Wait.</b> Every file becomes one job and takes its place in line, oldest first.</li>
+    <li><b>Claim.</b> A worker machine with a free slot asks for work and is lent a job for <span data-lim="lease_seconds">90</span> seconds at a time. It keeps renewing that loan while it works.</li>
+    <li><b>Run.</b> The worker downloads the file, converts it and uploads the result. The result's size and checksum are checked before the job is marked finished.</li>
+    <li><b>Download.</b> Each result is ready as soon as its job finishes, while the others are still running. Results are kept for <span data-lim="retention_days">7</span> days.</li>
+  </ol>
+  <p>If a worker disappears in the middle of a job, its loan runs out and another machine takes the job over. A job gets up to <span data-lim="max_attempts">3</span> tries. A file that is broken or not a video fails at once and tells you why. You can cancel what has not finished and rerun what failed.</p>
+
+  <h2>How machines take part</h2>
+  <div class="parts">
+    <div class="card"><b>Coordinator</b><div class="dim">This site. It keeps the list of jobs and decides who works on what. The list lives in a c0mpute database: Postgres running on the c0mpute network.</div></div>
+    <div class="card"><b>Workers</b><div class="dim">The machines that do the converting. A worker asks the coordinator for work over ordinary HTTPS, so it needs no open ports and works from behind a home router.</div></div>
+    <div class="card"><b>Storage</b><div class="dim">Holds your files and results. Every upload and download uses a link that works for one file, for a limited time.</div></div>
+  </div>
+  <p>During the pilot only machines the operator has approved run jobs, and today those are Profullstack's own servers. The coordinator for the pilot runs on our server in Vienna. Open sign-up for nodes and payouts to node owners are not part of the pilot.</p>
+  <p>An approved machine joins with one command. It needs <a href="https://bun.sh">bun</a> and FFmpeg:</p>
+  <pre><code>curl -fsSL __ORIGIN__/install.sh | sh
+c0q worker run --url __ORIGIN__ --token &lt;worker token&gt; --slots 2 --threads 2</code></pre>
+
+  <h2>How to use it</h2>
+  <p><b>In the browser.</b> Press <a href="/auth/c0mpute">Sign in with c0mpute</a>. The first time, an operator approves your account, because this is a pilot. After that you drop your videos on the page, close it if you like, and come back for the results.</p>
+  <p><b>From a terminal.</b> Sign in on this page first and press "Make an API key" on your home screen. Then:</p>
+  <pre><code>curl -fsSL __ORIGIN__/install.sh | sh        # needs bun
+c0q login --url __ORIGIN__ --key &lt;api key&gt;
+c0q limits                                   # sizes, presets, how long results are kept
+c0q submit *.mov --preset h264-720p --watch  # upload, queue and follow a batch
+c0q fetch &lt;group&gt; -o out/                    # download what has finished</code></pre>
+  <p><b>From your own code.</b> The same key works on the HTTP API. The limits need no key:</p>
+  <pre><code>curl __ORIGIN__/v1/limits
+curl -H "Authorization: Bearer &lt;api key&gt;" __ORIGIN__/v1/groups</code></pre>
+  <p><b>From an AI agent.</b> Point it at the MCP endpoint <code>__ORIGIN__/mcp</code> with the same key as the Bearer token. It can upload, submit, check on jobs later and fetch results.</p>
+</section>
+
 <dialog id="confirm">
   <form method="dialog">
     <p id="confirm-text"></p>
@@ -25,7 +75,7 @@
     </menu>
   </form>
 </dialog>
-<footer><!--footer--></footer>
+<!--footer-->
 <script src="/app.js" type="module"></script>
 </body>
 </html>
