@@ -238,9 +238,16 @@ impl Engine {
                 .collect()
         };
         for hash in gone {
+            // A shared entry's files are the operator's own: never deleted.
+            let keep_files = self
+                .held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&hash)
+                .is_some_and(|h| matches!(h.candidate.origin, Origin::Shared { .. }));
             match id20(&hash) {
                 Ok(id) => {
-                    if let Err(e) = self.session.delete(TorrentIdOrHash::Hash(id), true).await {
+                    if let Err(e) = self.session.delete(TorrentIdOrHash::Hash(id), !keep_files).await {
                         warn!(%hash, err = %format!("{e:#}"), "seeding: could not remove a withdrawn torrent");
                     }
                 }
@@ -311,9 +318,13 @@ impl Engine {
     }
 
     fn add_opts(&self, c: &Candidate) -> AddTorrentOptions {
+        let folder = match &c.origin {
+            Origin::Shared { folder, .. } => folder.clone(),
+            _ => self.dir_of(&c.info_hash),
+        };
         AddTorrentOptions {
             overwrite: true,
-            output_folder: Some(self.dir_of(&c.info_hash).to_string_lossy().into_owned()),
+            output_folder: Some(folder.to_string_lossy().into_owned()),
             initial_peers: (!self.opts.bootstrap_peers.is_empty())
                 .then(|| self.opts.bootstrap_peers.clone()),
             ..Default::default()
@@ -322,7 +333,7 @@ impl Engine {
 
     async fn add(&self, c: &Candidate) -> Result<Arc<ManagedTorrent>> {
         let (torrent_bytes, trackers) = match &c.origin {
-            Origin::Local { torrent } => {
+            Origin::Local { torrent } | Origin::Shared { torrent, .. } => {
                 let bytes = tokio::fs::read(torrent)
                     .await
                     .with_context(|| format!("read {}", torrent.display()))?;
@@ -597,5 +608,97 @@ mod tests {
 
         engine.stop().await;
         publisher.stop().await;
+    }
+
+    /// A shared folder end to end: the scan makes torrents for a folder and a
+    /// file, the engine seeds them in place, a separate BitTorrent client
+    /// downloads both byte for byte over TCP, and withdrawing them leaves
+    /// the operator's files where they were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shared_folder_is_seeded_in_place_and_never_deleted() {
+        let share = tempfile::tempdir().unwrap();
+        let album = share.path().join("Album");
+        std::fs::create_dir_all(album.join("disc2")).unwrap();
+        let track1: Vec<u8> = (0..200_000).map(|i| (i * 7 % 251) as u8).collect();
+        let track2: Vec<u8> = (0..123_457).map(|i| (i * 13 % 241) as u8).collect();
+        let iso: Vec<u8> = (0..450_001).map(|i| (i * 31 % 239) as u8).collect();
+        std::fs::write(album.join("01.flac"), &track1).unwrap();
+        std::fs::write(album.join("disc2/02.flac"), &track2).unwrap();
+        std::fs::write(share.path().join("distro.iso"), &iso).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for p in [album.join("01.flac"), album.join("disc2/02.flac"), share.path().join("distro.iso")] {
+            std::fs::File::options().write(true).open(&p).unwrap().set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+        }
+        for p in [album.join("disc2"), album.clone()] {
+            std::fs::File::open(&p).unwrap().set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+        }
+
+        let seeding_dir = tempfile::tempdir().unwrap();
+        let (plan, skipped) = crate::share::scan(&[share.path().to_path_buf()], seeding_dir.path()).await;
+        assert_eq!(plan.len(), 2, "{skipped:?}");
+
+        let engine = Engine::start(EngineOptions::new(seeding_dir.path().join("data"), 0, None)).await.unwrap();
+        engine.apply(&plan).await;
+        for _ in 0..600 {
+            if engine.snapshot().iter().filter(|t| t.state == "seeding").count() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let snap = engine.snapshot();
+        assert!(snap.iter().all(|t| t.state == "seeding" && t.origin == "shared"), "{snap:?}");
+        // Nothing was copied into the seeding data dir.
+        assert_eq!(dir_bytes(&seeding_dir.path().join("data")), 0);
+        let seeder: SocketAddr = (Ipv4Addr::LOCALHOST, engine.listen_port().unwrap()).into();
+
+        // A separate client downloads both from the engine alone.
+        let down = tempfile::tempdir().unwrap();
+        let client = Session::new_with_opts(
+            down.path().to_path_buf(),
+            SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                persistence: None,
+                listen: Some(ListenerOptions {
+                    mode: ListenerMode::TcpOnly,
+                    listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for c in &plan {
+            let Origin::Shared { torrent, .. } = &c.origin else { panic!() };
+            let h = client
+                .add_torrent(
+                    AddTorrent::from_bytes(std::fs::read(torrent).unwrap()),
+                    Some(AddTorrentOptions {
+                        initial_peers: Some(vec![seeder]),
+                        disable_trackers: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap()
+                .into_handle()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(60), h.wait_until_completed()).await.expect("download timed out").unwrap();
+        }
+        assert_eq!(std::fs::read(down.path().join("Album/01.flac")).unwrap(), track1);
+        assert_eq!(std::fs::read(down.path().join("Album/disc2/02.flac")).unwrap(), track2);
+        assert_eq!(std::fs::read(down.path().join("distro.iso")).unwrap(), iso);
+        assert!(engine.snapshot().iter().map(|t| t.uploaded_bytes).sum::<u64>() >= (track1.len() + track2.len() + iso.len()) as u64);
+
+        // Withdrawn: the torrents go, the operator's files stay untouched.
+        engine.apply(&[]).await;
+        assert!(engine.snapshot().is_empty());
+        assert_eq!(std::fs::read(album.join("01.flac")).unwrap(), track1);
+        assert_eq!(std::fs::read(album.join("disc2/02.flac")).unwrap(), track2);
+        assert_eq!(std::fs::read(share.path().join("distro.iso")).unwrap(), iso);
+
+        client.stop().await;
+        engine.stop().await;
     }
 }

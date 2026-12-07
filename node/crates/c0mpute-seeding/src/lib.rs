@@ -16,6 +16,7 @@
 pub mod engine;
 pub mod manifest;
 pub mod plan;
+pub mod share;
 
 pub use engine::{Engine, EngineOptions, TorrentFileInfo, TorrentStatus, dir_bytes, inspect_torrent};
 pub use manifest::{
