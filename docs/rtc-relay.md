@@ -58,9 +58,15 @@ generation = 1               # bump to rotate the relay secret
 c0mpute rtc-relay credential    # on the relay: a test credential from its own secret
 # on another machine with coturn's test tools:
 turnutils_stunclient -p 3478 turn.example.com
-turnutils_uclient -y -n 20 -u '<username>' -w '<password>' -p 3478 turn.example.com
-turnutils_uclient -e 127.0.0.1 -n 1 -u '<username>' -w '<password>' -p 3478 turn.example.com   # must be refused (403)
+turnutils_uclient -y -c -m 1 -n 20 -u '<username>' -w '<password>' -p 3478 turn.example.com
+turnutils_uclient -c -m 1 -e 127.0.0.1 -n 1 -u '<username>' -w '<password>' -p 3478 turn.example.com   # must be refused (403)
 ```
+
+Keep `-c -m 1`: one account may hold `user_quota` (4) allocations, and `turnutils_uclient` by default opens
+5 clients with an RTCP allocation each. Past the quota the relay answers `486 Allocation Quota Reached`, and
+the allocations made before that stay held until their lifetime ends (about 13 minutes for the test
+client), so every run for the same account is refused until then. Another account name
+(`c0mpute rtc-relay credential --account test2`) has its own quota.
 
 ## Use relays from an app
 
