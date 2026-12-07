@@ -1,6 +1,6 @@
 {
   "name": "@c0mpute/dbml-engine",
-  "version": "0.3.179",
+  "version": "0.3.180",
   "private": true,
   "description": "The dbml.db engine (validate, parse, summary, review, format, DBML<->SQL, clean-room scaffold) as the c0mpute dbml plugin runs it: one JSON-lines runner every node carries.",
   "type": "module",
