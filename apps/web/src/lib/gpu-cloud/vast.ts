@@ -83,6 +83,7 @@ export function createVast(opts: { key: () => string; fetch?: typeof fetch }): G
     id: "vast",
     label: "Vast.ai",
     configured: () => !!opts.key(),
+    bootScript: true,
     async funds() {
       const v = (await call("GET", "/api/v0/users/current/")) as Record<string, unknown> | null;
       const credit = Number(v?.credit);
@@ -115,7 +116,7 @@ export function createVast(opts: { key: () => string; fetch?: typeof fetch }): G
         image: VAST_IMAGES[c.image],
         disk: c.offer.disk_gb,
         label: c.label,
-        onstart: onstartFor(c.ssh_key),
+        onstart: c.boot ? `${onstartFor(c.ssh_key)}${c.boot.replace(/^#![^\n]*\n/, "")}` : onstartFor(c.ssh_key),
         runtype: "ssh_direc ssh_proxy",
         cancel_unavail: true,
       })) as Record<string, unknown> | null;
