@@ -74,7 +74,8 @@ export function loadConfig(over: Partial<Config> = {}, env: Record<string, strin
     adminKey: env.QUEUE_ADMIN_KEY ?? '',
     c0mputeOrigin: (env.C0MPUTE_ORIGIN ?? 'https://c0mpute.com').replace(/\/+$/, ''),
     oauthClientId: env.C0MPUTE_OAUTH_CLIENT_ID ?? '',
-    oauthScope: env.C0MPUTE_OAUTH_SCOPE ?? 'db',
+    // "profile": c0mpute's identity-only scope (who you are, nothing else): all the queue needs.
+    oauthScope: env.C0MPUTE_OAUTH_SCOPE ?? 'profile',
     operatorSubs: list(env.QUEUE_OPERATOR_SUBS),
     sessionSecret: env.SESSION_SECRET ?? createHash('sha256').update(`c0q session|${env.BLOB_SECRET ?? env.QUEUE_ADMIN_KEY ?? 'dev-only-blob-secret'}`).digest('hex'),
     sessionDays: num('SESSION_DAYS', 30),

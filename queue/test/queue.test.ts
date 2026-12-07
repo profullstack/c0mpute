@@ -47,7 +47,7 @@ const c0mpute = (() => {
         }
         const key = `c0k_${Math.random().toString(36).slice(2)}${Date.now()}`;
         live.set(key, c);
-        return Response.json({ access_token: key, token_type: 'Bearer', scope: 'db' });
+        return Response.json({ access_token: key, token_type: 'Bearer', scope: 'profile' });
       }
       if (url.pathname === '/api/v1/me') {
         const u = live.get(String(new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, ''));
@@ -154,7 +154,7 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
       ...dbOver, port, publicUrl: `http://127.0.0.1:${port}`, databaseUrl: DB, adminKey: ADMIN, storage: 'local', localDir: join(dir, 'blobs'),
       blobSecret: 'test-secret', leaseSeconds: 1.5, renewSeconds: 0.4, backoffBaseSeconds: 0.2, claimLimit: 8,
       reapIntervalMs: 3_600_000, gcIntervalMs: 3_600_000, maxInputBytes: 64 * 1024 * 1024,
-      c0mputeOrigin: C0, oauthClientId: 'c0c_test', operatorSubs: ['u_operator'],
+      c0mputeOrigin: C0, oauthClientId: 'c0c_test', operatorSubs: ['u_operator'], legacyHosts: ['queue.legacy.test'],
     }, { fetch: c0mpute.fetch });
   });
   afterAll(async () => {
@@ -229,6 +229,8 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
       response_type: 'code', client_id: 'c0c_test', code_challenge_method: 'S256', redirect_uri: `${s.cfg.publicUrl}/auth/c0mpute/callback`,
     });
     expect(to.searchParams.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    // Identity only: the consent screen must not offer the queue databases, spending or anything else.
+    expect(to.searchParams.get('scope')).toBe('profile');
     expect(done.status).toBe(302);
     expect(done.location).toBe('/');
     const cookie = done.setCookie.find((c) => c.startsWith('c0q_session='))!;
@@ -274,6 +276,25 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     await op.req('PATCH', `/v1/admin/tenants/${alice.id}`, { approved: false });
     expect((await b.req('GET', '/v1/whoami')).body.role).toBe('pending');
     expect((await http('GET', '/v1/groups', made.body.api_key)).status).toBe(401);
+  });
+
+  test('the old hostname moves for good, but a request with an API key is still answered there', async () => {
+    const at = (method: string, path: string, headers: Record<string, string> = {}) =>
+      fetch(s.url + path, { method, redirect: 'manual', headers: { host: 'queue.legacy.test', ...headers } });
+    const page = await at('GET', '/?x=1');
+    expect(page.status).toBe(301);
+    expect(page.headers.get('location')).toBe(`${s.cfg.publicUrl}/?x=1`);
+    const deep = await at('GET', '/auth/c0mpute');
+    expect(deep.status).toBe(301);
+    expect(deep.headers.get('location')).toBe(`${s.cfg.publicUrl}/auth/c0mpute`);
+    // A POST keeps its method.
+    expect((await at('POST', '/auth/signout')).status).toBe(308);
+    // fetch drops Authorization on a cross-origin redirect, so a saved CLI or worker keeps working.
+    const key = await tenant();
+    const api = await at('GET', '/v1/whoami', { authorization: `Bearer ${key}` });
+    expect(api.status).toBe(200);
+    // The current hostname is served as before.
+    expect((await fetch(s.url + '/', { redirect: 'manual' })).status).toBe(200);
   });
 
   test('a session cookie cannot be used from another site', async () => {

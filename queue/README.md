@@ -47,7 +47,8 @@ Agents use the same tenant key at `POST /mcp`: `queue_create_input`, `queue_fina
 
 The page signs people in with **Sign in with c0mpute**: OAuth 2.1 authorization code + PKCE as a
 public client, through `@profullstack/bridges` (`src/auth.ts`). The queue asks c0mpute one
-question, who this is, and revokes the access token straight away, so it never holds a key to
+question, who this is, with c0mpute's identity-only `profile` scope (user id, DID and name; no
+balance, no spending, no other route), and revokes the access token straight away, so it never holds a key to
 anyone's account. Accounts bind to the c0mpute user id, never to an email or a name.
 
 | Who signs in | What they get |
@@ -67,7 +68,9 @@ curl -s https://c0mpute.com/api/oauth/register -H 'content-type: application/jso
   -d '{"client_name":"c0mpute queue","redirect_uris":["https://<coordinator>/auth/c0mpute/callback"]}'
 C0MPUTE_OAUTH_CLIENT_ID=c0c_...     # empty = web sign-in is off
 QUEUE_OPERATOR_SUBS=u_...,u_...     # c0mpute user ids (`c0mpute whoami`)
-LEGACY_HOSTS=old.example.com        # optional: a browser opening / there is sent to PUBLIC_URL
+LEGACY_HOSTS=old.example.com        # optional: an old hostname 301s (308 for POST) to PUBLIC_URL;
+                                    # requests with an API key are still answered there
+C0MPUTE_OAUTH_SCOPE=profile         # default: c0mpute's identity-only scope (user id and name)
 ```
 
 ## HTTP API
