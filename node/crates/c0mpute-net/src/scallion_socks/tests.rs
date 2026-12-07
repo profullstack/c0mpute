@@ -294,6 +294,8 @@ async fn non_loopback_binds_are_refused() {
             listen: "0.0.0.0:0".parse().unwrap(),
             limits: SocksLimits::default(),
             relays: Arc::new(Vec::<VerifiedRelay>::new),
+            paths: PathPolicy::default(),
+            guard_file: None,
         },
     )
     .await;
