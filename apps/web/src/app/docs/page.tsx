@@ -94,6 +94,46 @@ c0mpute fleet token create --name rack-a --expires 7d --tags rack-a
 curl -fsSL https://c0mpute.com/install.sh | sh -s -- --enroll c0e_...   # new boxes
 c0mpute node link --token c0e_...                                       # installed boxes`}
         </Code>
+        <P>
+          To set a machine up to earn in one go, use the operator installer in place of the plain one. It links the node, turns on
+          everything the hardware supports (the standard jobs, storage, site hosting, desktop rentals, VM desktops where there is KVM,
+          apps and exec), installs Docker and the guard that keeps rented boxes off your network, caps storage and hosting so they
+          cannot fill the disk, and stops the machine going to sleep. In a terminal it lists what it found and asks first. Linux asks
+          for your sudo password once; a Mac asks for none unless you add an SSH key. Details: <Link href="/operator">/operator</Link>.
+        </P>
+        <Code>
+{`curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...
+#   --yes                         do not ask
+#   --services ai,storage,hosting exactly these (also: rent, vm, apps, exec)
+#   --desktops xfce,kde,gnome     VM desktops to offer (needs /dev/kvm)
+#   --rate 0.0833                 your price for a desktop per hour ($2 a day)
+#   --hosting-gib 50              disk for hosting, and again for storage
+#   --authorize-key "ssh-ed25519 ..."   add the key and turn the SSH server on
+#   --allow-sleep                 leave suspend alone`}
+        </Code>
+      </Section>
+
+      <Section h="rent-desktop" title="[ rent a desktop ]">
+        <P>
+          A Linux desktop in a browser tab, reached over the c0mpute network. 120 minutes free every day, then billed by the 5 minutes
+          at the rate of the host that takes it. Name a desktop environment and you get a virtual machine of your own (Debian 13)
+          with it, logged in as a normal user named after your account, with passwordless sudo. Left out, it is the standard Xfce
+          desktop in a container, with no root. A VM is new every time: nothing is kept between sessions.
+        </P>
+        <Code>
+{`c0mpute rent desktop                       # standard Xfce, no root
+c0mpute rent desktop --desktop kde         # your own VM: kde, gnome or xfce, with sudo
+c0mpute rent desktop --desktop gnome --minutes 240 --max-price 0.10
+c0mpute rent list | show <id> | extend <id> | stop <id>
+
+POST /api/v1/rentals {"kind": "desktop", "desktop": "kde", "minutes": 120}
+# 409 no_host when no host has that desktop ready; the answer lists the ones on offer
+# MCP: rent_box {kind: "desktop", desktop: "kde"}`}
+        </Code>
+        <P>
+          Only hosts with virtualization offer VM desktops, so <Link href="/rent/desktop">/rent/desktop</Link> lists the ones that are
+          ready right now.
+        </P>
       </Section>
 
       <Section h="fleet" title="[ manage a fleet ]">
