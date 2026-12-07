@@ -4,7 +4,7 @@ import { createPrivateKey, createPublicKey, diffieHellman, hkdfSync, randomBytes
 import { createStore, type Sql } from "./store";
 import { parseScope } from "./oauth";
 import { scopedUser } from "./server";
-import { createStorageStore, linkContext, objectsFor, parseIdentity, refToSiteId, replicationStatus, StorageError, TICKET_DOMAIN, ticketKey, x25519Pair } from "./storage";
+import { createStorageStore, deleteAtGateway, deleteRecords, linkContext, mayDelete, objectsFor, parseIdentity, refToSiteId, replicationStatus, StorageError, TICKET_DOMAIN, ticketKey, x25519Pair } from "./storage";
 
 function memSql(): Sql {
   const db = new Database(":memory:");
@@ -128,6 +128,56 @@ describe("upload sessions", () => {
     }) as unknown as typeof fetch;
     const live = await replicationStatus("https://gw", row!.site_ids, fake);
     expect(live).toMatchObject({ status: "replicating", copies: 2, target: 3 });
+  });
+});
+
+describe("deleting an app upload", () => {
+  const root = "0123456789abcdef0123";
+  const part = "fedcba9876543210fedc";
+  const tomb = (site_id: string) => ({ v: 1, site_id, name: "n", owner: "ab", manifest: "cd", seq: 2, size: 0, domains: [], sig: "ef" });
+
+  test("only the owner or the app that made it; every object needs a tombstone", async () => {
+    const s = await setup();
+    await link(s);
+    const up = await s.st.startUpload(s.u.id, { bytes: 1000 }, "Pit Call");
+    const open = (await s.st.upload(s.u.id, up.upload_id))!;
+    expect(() => deleteRecords(open, [tomb(root)])).toThrow("never finished");
+    await s.st.completeUpload(s.u.id, up.upload_id, { ref: `c0p1:${root}`, site_ids: [part] });
+    const row = (await s.st.upload(s.u.id, up.upload_id))!;
+    expect(mayDelete(row, { token_kind: "oauth", app: "Pit Call" })).toBe(true);
+    expect(mayDelete(row, { token_kind: "oauth", app: "PairUX" })).toBe(false);
+    expect(mayDelete(row, { token_kind: "session", app: "c0mpute.com" })).toBe(true);
+    expect(() => deleteRecords(row, [])).toThrow("records");
+    expect(() => deleteRecords(row, [tomb(root)])).toThrow("missing");
+    expect(() => deleteRecords(row, [tomb(root), tomb(part), tomb("aaaaaaaaaaaaaaaaaaaa")])).toThrow("not part of this upload");
+    expect(() => deleteRecords(row, [{ ...tomb(root), size: 5 }, tomb(part)])).toThrow("tombstone");
+    expect(deleteRecords(row, [tomb(part), tomb(root)]).map((r) => r.site_id).sort()).toEqual([root, part].sort());
+    // Another account never sees it.
+    const other = await s.accounts.upsertCoinpayUser({ sub: "sub-9", did: "did:key:z6Mkninth" });
+    expect(await s.st.upload(other.id, up.upload_id)).toBeNull();
+  });
+
+  test("gateway results, then the upload leaves the list and the quota", async () => {
+    const s = await setup();
+    await link(s);
+    const up = await s.st.startUpload(s.u.id, { bytes: 1000 }, "Pit Call");
+    await s.st.completeUpload(s.u.id, up.upload_id, { ref: `c0p1:${root}`, site_ids: [part] });
+    const sent: string[] = [];
+    const gw = (async (url: string, init: RequestInit) => {
+      sent.push(url);
+      expect(JSON.parse(String(init.body)).record.size).toBe(0);
+      if (url.includes(part)) return new Response(JSON.stringify({ status: "deleted", holders_before: 3, tombstone_holders: 1 }));
+      return new Response("", { status: 405 });
+    }) as unknown as typeof fetch;
+    const out = await deleteAtGateway("https://gw/", [tomb(root), tomb(part)], gw);
+    expect(sent).toContain(`https://gw/storage/v1/sealed/${part}/delete`);
+    expect(out.find((o) => o.site_id === part)).toMatchObject({ status: "deleted", holders_before: 3, tombstone_holders: 1 });
+    expect(out.find((o) => o.site_id === root)?.error).toContain("newer c0mpute node");
+    const at = await s.st.markDeleted(s.u.id, up.upload_id);
+    expect(await s.st.markDeleted(s.u.id, up.upload_id)).toBe(at);
+    expect((await s.st.upload(s.u.id, up.upload_id))?.deleted_at).toBe(at);
+    expect(await s.st.listUploads(s.u.id)).toEqual([]);
+    await expect(s.st.completeUpload(s.u.id, up.upload_id, { ref: `c0p1:${root}` })).rejects.toThrow("deleted");
   });
 });
 

@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use c0mpute_core::hosting::sealed_ingest::sealed_shape_ok;
+use c0mpute_core::hosting::sealed_ingest::{sealed_shape_ok, tombstone_ok};
 use c0mpute_core::hosting::site::SiteRecord;
 use c0mpute_core::sealed_store::{self, BlobStore, DirStore, ObjectRef};
 use c0mpute_proto::Hash;
@@ -73,6 +73,10 @@ fn js_upload(owner: &StorageSecret, size: usize, part: Option<usize>, dir: &Path
         assert!(sealed_shape_ok(&blob));
         let built = sealed_store::built_site(&record.name, &blob);
         assert_eq!(Hash::of(&built.manifest.to_bytes()).to_hex(), record.manifest, "manifest the record signs");
+        // The delete record the app would send (deleteSealed) is one the gateway takes.
+        let tomb: SiteRecord = serde_json::from_slice(&std::fs::read(out.join(format!("{id}.tombstone.json"))).unwrap()).unwrap();
+        assert_eq!(tombstone_ok(&tomb, id), Ok(()), "JS tombstone for {id}");
+        assert!(tomb.seq > record.seq);
         std::fs::write(blobs.join(id), &blob).unwrap();
     }
     (DirStore(blobs), plan)

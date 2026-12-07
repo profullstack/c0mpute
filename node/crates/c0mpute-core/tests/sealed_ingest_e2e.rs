@@ -150,4 +150,28 @@ async fn app_upload_is_published_and_opens_for_its_owner() {
     let got = sealed_store::get(&gw, &ObjectRef::parse(&format!("c0p1:{site}")).unwrap(), Some(&alice)).await.unwrap();
     assert_eq!(&*got.opened.content, &content);
     assert_eq!(got.opened.meta.file_name.as_deref(), Some("rec.webm"));
+
+    // Delete: a tombstone signed by another key is refused, one signed by
+    // the object's key (what the app kept) publishes an empty version.
+    let del = format!("{url}/delete");
+    let stranger_seed = Zeroizing::new([9u8; 32]);
+    let forged = sealed_ingest::sign_tombstone_with_seed(stranger_seed, &name, 2_000).unwrap();
+    let r = http.post(&del).json(&serde_json::json!({ "record": forged })).send().await.unwrap();
+    assert!(r.status() == 400 || r.status() == 403, "{}", r.status());
+    let stale = sealed_ingest::sign_tombstone_with_seed(seed.clone(), &name, 500).unwrap();
+    let r = http.post(&del).json(&serde_json::json!({ "record": stale })).send().await.unwrap();
+    assert_eq!(r.status(), 409, "an older seq than the live version");
+    let tomb = sealed_ingest::sign_tombstone_with_seed(seed.clone(), &name, 2_000).unwrap();
+    let r = http.post(&del).json(&serde_json::json!({ "record": tomb })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["status"], "deleted", "{body}");
+    assert_eq!(body["seq"], 2_000);
+    // Again: idempotent.
+    let r = http.post(&del).json(&serde_json::json!({ "record": tomb })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let s: serde_json::Value = http.get(&url).send().await.unwrap().json().await.unwrap();
+    assert_eq!(s["size"], 0, "{s}");
+    assert_eq!(s["seq"], 2_000);
+    assert!(sealed_store::get(&gw, &ObjectRef::parse(&format!("c0p1:{site}")).unwrap(), Some(&alice)).await.is_err(), "the ciphertext is gone");
 }

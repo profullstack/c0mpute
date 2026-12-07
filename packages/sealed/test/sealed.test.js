@@ -19,6 +19,8 @@ import {
   planSealed,
   siteIdFor,
   streamObject,
+  tombstoneRecord,
+  deleteSealed,
   unwrapCustody,
   uploadSealed,
 } from "../src/index.js";
@@ -188,4 +190,35 @@ test("uploadSealed: the servers see ciphertext and ids, never the key", async ()
   const opened = await openSealed(blob, res.key, res.siteId);
   assert.deepEqual(opened.content, pattern(70_000));
   assert.equal(opened.meta.content_type, "video/webm");
+});
+
+test("delete keys sign tombstones for their own objects only", async () => {
+  const me = newIdentity();
+  const plan = await planSealed(pattern(5000), { identity: me.identity });
+  const p = plan.objects[0];
+  const key = { site_id: p.siteId, name: p.name, seed: bytesToHex(p.seed) };
+  const t = tombstoneRecord(key, 42);
+  assert.equal(t.site_id, p.siteId);
+  assert.equal(t.owner, p.objOwner);
+  assert.equal(t.size, 0);
+  assert.equal(t.seq, 42);
+  // The empty manifest the gateway checks (sealed_ingest::tombstone_manifest).
+  assert.equal(t.manifest, bytesToHex(blake3(new TextEncoder().encode(`{"v":1,"name":"${p.name}","files":{}}`))));
+  const msg = new TextEncoder().encode(`c0mpute-hosting-v1\n${t.site_id}\n${t.name}\n${t.owner}\n${t.manifest}\n42\n0\n`);
+  assert.ok(ed25519.verify(t.sig, msg, t.owner), "signed by the object key");
+  assert.throws(() => tombstoneRecord({ ...key, seed: bytesToHex(randomBytes(32)) }), /does not sign/);
+
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ upload_id: "up_1", status: "deleted", objects: [] }), { status: 200 });
+  };
+  const r = await deleteSealed("up_1", [key], { token: "c0k_t", baseUrl: "https://c0.test", fetch: fakeFetch });
+  assert.equal(r.status, "deleted");
+  assert.equal(calls[0].url, "https://c0.test/api/v1/storage/uploads/up_1");
+  assert.equal(calls[0].init.method, "DELETE");
+  const sent = JSON.parse(calls[0].init.body);
+  assert.equal(sent.records.length, 1);
+  assert.equal(sent.records[0].site_id, p.siteId);
+  assert.ok(!calls[0].init.body.includes(key.seed), "the seed never leaves");
 });

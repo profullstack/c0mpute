@@ -77,6 +77,12 @@ const SCHEMA = [
   CLAIMS_SCHEMA,
 ];
 
+// Columns added after the table shipped; "duplicate column" means it ran before.
+const MIGRATIONS = [
+  // When the upload was deleted (tombstones published through DELETE /api/v1/storage/uploads/<id>).
+  `ALTER TABLE storage_uploads ADD COLUMN deleted_at TEXT`,
+];
+
 const now = () => new Date().toISOString();
 const b64u = (b: Buffer | Uint8Array) => Buffer.from(b).toString("base64url");
 
@@ -177,6 +183,7 @@ export type UploadRow = {
   root_site_id: string | null;
   site_ids: string[];
   completed_at: string | null;
+  deleted_at: string | null;
 };
 
 function toUpload(r: Record<string, unknown>): UploadRow {
@@ -194,6 +201,7 @@ function toUpload(r: Record<string, unknown>): UploadRow {
     root_site_id: (r.root_site_id as string | null) ?? null,
     site_ids: Array.isArray(ids) ? ids.filter(siteIdOk) : [],
     completed_at: (r.completed_at as string | null) ?? null,
+    deleted_at: (r.deleted_at as string | null) ?? null,
   };
 }
 
@@ -203,6 +211,7 @@ export function createStorageStore(sql: Sql, opts: { ticketSeed: () => string; l
   const init = () =>
     (ready ??= (async () => {
       for (const q of SCHEMA) await sql.run(q);
+      for (const q of MIGRATIONS) await sql.run(q).catch(() => {});
     })().catch((e) => {
       ready = null;
       throw e;
@@ -289,7 +298,7 @@ export function createStorageStore(sql: Sql, opts: { ticketSeed: () => string; l
       if (Number(recent[0]?.n ?? 0) >= limits.uploadsPerHour) throw new StorageError(429, "rate_limited", `at most ${limits.uploadsPerHour} uploads per hour`);
       const day = await sql.all(`SELECT COALESCE(SUM(bytes), 0) AS b FROM storage_uploads WHERE user_id = ? AND created_at >= ?`, [userId, dayAgo]);
       if (Number(day[0]?.b ?? 0) + bytes > limits.dailyBytes) throw new StorageError(429, "quota_exceeded", `at most ${limits.dailyBytes} bytes of uploads per 24 hours`);
-      const all = await sql.all(`SELECT COALESCE(SUM(bytes), 0) AS b FROM storage_uploads WHERE user_id = ? AND (completed_at IS NOT NULL OR expires_at >= ?)`, [
+      const all = await sql.all(`SELECT COALESCE(SUM(bytes), 0) AS b FROM storage_uploads WHERE user_id = ? AND deleted_at IS NULL AND (completed_at IS NOT NULL OR expires_at >= ?)`, [
         userId,
         new Date(at).toISOString(),
       ]);
@@ -336,6 +345,7 @@ export function createStorageStore(sql: Sql, opts: { ticketSeed: () => string; l
     async completeUpload(userId: string, id: string, body: { ref?: unknown; site_ids?: unknown }) {
       const up = await this.upload(userId, id);
       if (!up) throw new StorageError(404, "not_found", "no such upload on this account");
+      if (up.deleted_at) throw new StorageError(409, "deleted", "this upload was deleted");
       const root = typeof body.ref === "string" ? refToSiteId(body.ref) : null;
       if (!root) throw new StorageError(400, "invalid_request", "ref: the c0p1:<id> the upload produced");
       const ids = Array.isArray(body.site_ids) ? body.site_ids.filter(siteIdOk) : [];
@@ -353,13 +363,89 @@ export function createStorageStore(sql: Sql, opts: { ticketSeed: () => string; l
 
     async listUploads(userId: string, limit = 100): Promise<UploadRow[]> {
       await init();
-      const rows = await sql.all(`SELECT * FROM storage_uploads WHERE user_id = ? AND completed_at IS NOT NULL ORDER BY created_at DESC LIMIT ?`, [
+      const rows = await sql.all(`SELECT * FROM storage_uploads WHERE user_id = ? AND completed_at IS NOT NULL AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ?`, [
         userId,
         Math.min(Math.max(limit, 1), 500),
       ]);
       return rows.map(toUpload);
     },
+
+    /** Mark an upload deleted (after its tombstones were published); returns the time. */
+    async markDeleted(userId: string, id: string): Promise<string> {
+      await init();
+      const at = now();
+      await sql.run(`UPDATE storage_uploads SET deleted_at = COALESCE(deleted_at, ?) WHERE id = ? AND user_id = ?`, [at, id, userId]);
+      const r = (await sql.all(`SELECT deleted_at FROM storage_uploads WHERE id = ? AND user_id = ?`, [id, userId]))[0];
+      return String(r?.deleted_at ?? at);
+    },
   };
+}
+
+/** A tombstone record as the app signed it (the gateway verifies the signature). */
+export type TombstoneRecord = { v: number; site_id: string; name: string; owner: string; manifest: string; seq: number; size: number; domains?: unknown[]; sig: string };
+
+/**
+ * Who may delete an upload: its account's owner (a session or a full API
+ * key), or the app that made it (an OAuth key whose app name is the one the
+ * upload was recorded with). Another app the person also connected cannot.
+ */
+export function mayDelete(up: Pick<UploadRow, "app">, caller: { token_kind: string; app: string | null }): boolean {
+  if (caller.token_kind !== "oauth") return true;
+  return !!caller.app && caller.app === up.app;
+}
+
+/**
+ * The tombstones for a finished upload, one per object it published: each
+ * names one of its site ids, is empty (size 0) and plain v1. The gateway
+ * checks the signature and the empty manifest.
+ */
+export function deleteRecords(up: Pick<UploadRow, "site_ids" | "completed_at">, raw: unknown): TombstoneRecord[] {
+  if (!up.completed_at || up.site_ids.length === 0) throw new StorageError(409, "not_finished", "this upload never finished; there is nothing on the network to delete");
+  const list = Array.isArray(raw) ? raw : [];
+  if (list.length === 0) {
+    throw new StorageError(400, "invalid_request", "records: one tombstone per object, signed with the keys uploadSealed returned (keepDeleteKeys); see deleteSealed");
+  }
+  const byId = new Map<string, TombstoneRecord>();
+  for (const r of list) {
+    const x = r as Partial<TombstoneRecord>;
+    if (!x || typeof x !== "object" || x.v !== 1 || !siteIdOk(x.site_id) || x.size !== 0 || typeof x.sig !== "string" || typeof x.name !== "string") {
+      throw new StorageError(400, "invalid_request", "each record is a plain v1 tombstone: {v:1, site_id, name, owner, manifest, seq, size:0, domains:[], sig}");
+    }
+    if (!up.site_ids.includes(x.site_id)) throw new StorageError(403, "not_this_upload", `object ${x.site_id} is not part of this upload`);
+    byId.set(x.site_id, x as TombstoneRecord);
+  }
+  const missing = up.site_ids.filter((id) => !byId.has(id));
+  if (missing.length) throw new StorageError(400, "incomplete", `a tombstone for every object of the upload is needed; missing ${missing.join(", ")}`);
+  return up.site_ids.map((id) => byId.get(id)!);
+}
+
+export type DeleteOutcome = { site_id: string; status: "deleted" | "failed"; holders_before?: number; tombstone_holders?: number; error?: string; http?: number };
+
+/** Hand each tombstone to the ingest gateway (POST /storage/v1/sealed/<id>/delete). */
+export async function deleteAtGateway(endpoint: string, records: TombstoneRecord[], fetcher: typeof fetch = fetch): Promise<DeleteOutcome[]> {
+  const base = endpoint.replace(/\/$/, "");
+  return Promise.all(
+    records.map(async (record): Promise<DeleteOutcome> => {
+      try {
+        const r = await fetcher(`${base}/storage/v1/sealed/${record.site_id}/delete`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ record }),
+          signal: AbortSignal.timeout(20_000),
+          cache: "no-store",
+        });
+        const j = (await r.json().catch(() => ({}))) as { error?: string; holders_before?: number; tombstone_holders?: number };
+        if (r.ok) return { site_id: record.site_id, status: "deleted", holders_before: Number(j.holders_before ?? 0), tombstone_holders: Number(j.tombstone_holders ?? 0) };
+        const error =
+          r.status === 405 || (r.status === 404 && !j.error)
+            ? "the storage gateway does not take deletes yet (it needs a newer c0mpute node)"
+            : (j.error ?? `gateway answered HTTP ${r.status}`);
+        return { site_id: record.site_id, status: "failed", error, http: r.status };
+      } catch {
+        return { site_id: record.site_id, status: "failed", error: "gateway unreachable" };
+      }
+    }),
+  );
 }
 
 export type StorageStore = ReturnType<typeof createStorageStore>;
@@ -387,6 +473,6 @@ export async function replicationStatus(endpoint: string, siteIds: string[], fet
 
 export const STORAGE_CORS = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
   "access-control-allow-headers": "authorization, content-type",
 };
