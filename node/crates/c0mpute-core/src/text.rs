@@ -803,9 +803,16 @@ pub struct TextInferSpec {
     pub answer_chunk: bool,
     /// Hex key the adapter pieces and manifest are sealed under (DIP-0032).
     /// With it the worker keeps the adapter only for this job, never in its
-    /// cache.
+    /// cache, unless `adapter_cache` asks it to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_key: Option<String>,
+    /// Keep a sealed adapter in the worker's cache, filed under the manifest
+    /// hash AND its key (only a buyer holding both hits the entry), so the
+    /// buyer's next chat with the same stored adapter is not re-sent. A
+    /// gateway serving an account's fine-tune (DIP 0056) sets it. Workers
+    /// before it ignore the field and simply do not cache.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adapter_cache: bool,
 }
 
 impl TextInferSpec {
@@ -941,6 +948,39 @@ fn cached_adapter(slot: &Path, adapter_hash: &str) -> Option<PathBuf> {
     })
 }
 
+/// Cache slot name of a sealed adapter: sha256 of its manifest hash and key.
+fn sealed_slot_name(manifest: &str, key: &c0mpute_net::topics::JobKey) -> String {
+    let mut h = Sha256::new();
+    h.update(b"c0mpute-sealed-adapter-slot-v1\0");
+    h.update(manifest.as_bytes());
+    h.update([0u8]);
+    h.update(key.0);
+    format!("sealed-{}", hex::encode(h.finalize()))
+}
+
+/// Mark a cache slot used now (its mtime), for [`prune_adapter_cache`].
+fn touch_dir(dir: &Path) {
+    let _ = std::fs::File::open(dir).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+}
+
+/// How long an adapter cache slot nobody used is kept.
+pub const ADAPTER_CACHE_MAX_IDLE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Drop adapter cache slots untouched for longer than `max_idle`. Returns
+/// how many went.
+pub fn prune_adapter_cache(cache_root: &Path, max_idle: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache_root.join("text").join("adapter-cache")) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut n = 0;
+    for e in entries.flatten() {
+        let idle = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok());
+        if idle.is_some_and(|d| d > max_idle) && std::fs::remove_dir_all(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Answer one request: adapter from the cache (or fetched), then `infernet model generate`.
 /// `buyer` is the peer adapter pieces are fetched from first.
 pub async fn run_infer(infernet: &Path, cache_root: &Path, job_id: &str, spec: &TextInferSpec, net: &Arc<Libp2pNetwork>, buyer: Option<PeerId>, policy: &TextConfig) -> Result<Vec<u8>> {
@@ -952,6 +992,39 @@ pub async fn run_infer(infernet: &Path, cache_root: &Path, job_id: &str, spec: &
     policy.check_free(&cache_root.join("text"))?;
     let input_key = spec.adapter_key.as_deref().map(crate::job_e2e::key_from_hex).transpose()?;
     let (adapter, _private_adapter) = match (&input_key, &spec.adapter_manifest) {
+        // A sealed adapter the buyer asked to keep cached: filed under the
+        // digest of its manifest hash and key, so only a buyer that holds
+        // the key (the one that stored it, or a worker that already ran it)
+        // can ever be answered from the entry.
+        (Some(k), Some(m)) if spec.adapter_cache => {
+            let slot = cache_root.join("text").join("adapter-cache").join(sealed_slot_name(m, k));
+            let dir = match cached_adapter(&slot, &spec.adapter_hash) {
+                Some(dir) => {
+                    touch_dir(&slot);
+                    dir
+                }
+                None => {
+                    let _ = tokio::fs::remove_dir_all(&slot).await;
+                    tokio::fs::create_dir_all(&slot).await?;
+                    let tmp = slot.join(format!("fetch-{}", uuid::Uuid::new_v4()));
+                    let filed: Result<PathBuf> = async {
+                        let got = fetch_adapter_pieces(net, buyer, m, &tmp, Some(k)).await.context("fetch adapter pieces")?;
+                        if got != spec.adapter_hash {
+                            bail!("adapter {got} differs from the offer's {}", spec.adapter_hash);
+                        }
+                        let dir = slot.join(adapter_cache_key(&tmp)?.0);
+                        tokio::fs::rename(&tmp, &dir).await?;
+                        Ok(dir)
+                    }
+                    .await;
+                    if filed.is_err() {
+                        let _ = tokio::fs::remove_dir_all(&slot).await;
+                    }
+                    filed?
+                }
+            };
+            (dir, None)
+        }
         // An unsealed manifest names every file of the adapter by content
         // hash, so the same manifest is the same adapter: the one case that
         // is cached, in a directory filed under the digest of its files and
@@ -962,7 +1035,10 @@ pub async fn run_infer(infernet: &Path, cache_root: &Path, job_id: &str, spec: &
             let slot = cache_root.join("text").join("adapter-cache").join(m);
             let cached = cached_adapter(&slot, &spec.adapter_hash);
             let dir = match cached {
-                Some(dir) => dir,
+                Some(dir) => {
+                    touch_dir(&slot);
+                    dir
+                }
                 None => {
                     let _ = tokio::fs::remove_dir_all(&slot).await;
                     tokio::fs::create_dir_all(&slot).await?;
@@ -1162,6 +1238,10 @@ pub async fn serve(net_opts: &NetOptions, infernet: PathBuf, cache_root: PathBuf
     // Adapters were once cached by their weights' hash alone; those entries
     // are never read again (see `run_infer`), so they only take up disk.
     let _ = tokio::fs::remove_dir_all(cache_root.join("text").join("adapters")).await;
+    let pruned = prune_adapter_cache(&cache_root, ADAPTER_CACHE_MAX_IDLE);
+    if pruned > 0 {
+        info!(pruned, "text: dropped idle adapter cache entries");
+    }
     let busy = Arc::new(AtomicBool::new(false));
     let slots = Arc::new(Semaphore::new(1));
     let in_flight = InFlight::default();
@@ -1906,6 +1986,7 @@ pub async fn chat(net: Arc<Libp2pNetwork>, store: &ChunkStore, req: &ChatRequest
         adapter_manifest: Some(adapter_manifest),
         answer_chunk: true,
         adapter_key: Some(crate::job_e2e::key_to_hex(&adapter_key)),
+        adapter_cache: false,
     };
     let server = if req.legacy_http {
         let s = TransferServer::start_with(req.bind, req.public_url.clone(), bundle, &ANSWER_ARTIFACTS, None).await?;
@@ -1915,16 +1996,44 @@ pub async fn chat(net: Arc<Libp2pNetwork>, store: &ChunkStore, req: &ChatRequest
     } else {
         None
     };
+    let opts = InferOpts { workers: req.workers.clone(), prefer: Vec::new(), max_price_usd: req.max_price_usd, bid_window: req.bid_window, timeout: Duration::from_secs(req.timeout_s) };
+    let (ans, o) = infer_on_network(&net, &spec, &opts, server.as_ref()).await?;
+    Ok(json!({
+        "text": ans["text"], "sources": sources, "base_model": base_model, "adapter_hash": adapter_hash,
+        "tokens": ans["tokens"], "seconds": ans["seconds"],
+        "receipt": {"job_id": o.receipt.job_id, "worker_peer_id": o.receipt.worker_peer_id, "output_hash": o.receipt.output_hash, "price_usd": o.accepted_bid.price_usd}
+    }))
+}
+
+
+/// How a buyer auctions one `infernet.text.infer` request.
+#[derive(Clone, Debug)]
+pub struct InferOpts {
+    /// Allowed bidders (empty = anyone advertising `infernet:text:infer`).
+    pub workers: Vec<String>,
+    /// Ranked first when they bid: the worker that already holds the adapter.
+    pub prefer: Vec<String>,
+    pub max_price_usd: f64,
+    pub bid_window: Duration,
+    /// How long the worker may take to answer.
+    pub timeout: Duration,
+}
+
+/// Auction `spec` (sealed to the winner, DIP-0032), wait for the receipt and
+/// fetch the answer it names. Returns the worker's `answer.json` and the
+/// outcome. A legacy `server` takes answers uploaded over HTTP.
+pub async fn infer_on_network(net: &Arc<Libp2pNetwork>, spec: &TextInferSpec, opts: &InferOpts, server: Option<&TransferServer>) -> Result<(Value, crate::buyer::AuctionOutcome)> {
     spec.validate()?;
-    let spec_v = serde_json::to_value(&spec)?;
+    let spec_v = serde_json::to_value(spec)?;
     let make = || {
         JobAuction::new(INFER_WORKLOAD, spec_v.clone())
             .with_required_capabilities(vec![tag(INFER_WORKLOAD)])
-            .with_allowed_bidders(req.workers.clone())
-            .with_max_price_usd(req.max_price_usd)
-            .with_bid_window(req.bid_window)
-            .with_deadline(Duration::from_secs(req.timeout_s + 120))
-            .with_receipt_timeout(Duration::from_secs(req.timeout_s + 60))
+            .with_allowed_bidders(opts.workers.clone())
+            .with_preferred_bidders(opts.prefer.clone())
+            .with_max_price_usd(opts.max_price_usd)
+            .with_bid_window(opts.bid_window)
+            .with_deadline(opts.timeout + Duration::from_secs(120))
+            .with_receipt_timeout(opts.timeout + Duration::from_secs(60))
     };
     let o = auction_with_mesh_retry(net.clone(), make).await?;
     if o.receipt.status != JobStatus::Completed {
@@ -1933,7 +2042,7 @@ pub async fn chat(net: Arc<Libp2pNetwork>, store: &ChunkStore, req: &ChatRequest
     let claimed = o.receipt.output_hash.clone().unwrap_or_default();
     let answer = if claimed.starts_with("sha256:") {
         // A worker before pieces: it uploaded over HTTP.
-        let server = server.as_ref().context("the worker answered over HTTP, but this request has no transfer server")?;
+        let server = server.context("the worker answered over HTTP, but this request has no transfer server")?;
         let files = server.take(ANSWER_SLOT).await;
         let answer = files.get("answer.json").context("worker did not upload answer.json")?.clone();
         let got = sha256_hex(&answer);
@@ -1945,18 +2054,195 @@ pub async fn chat(net: Arc<Libp2pNetwork>, store: &ChunkStore, req: &ChatRequest
         // The fetch checks the bytes against the receipt's content hash.
         let max = crate::job_e2e::sealed_len(1 << 20) as usize;
         let r = crate::pieces::InputRef::parse("answer", &claimed, None, None, max).map_err(anyhow::Error::msg)?;
-        let sealed = r.fetch(&net, o.receipt.worker_peer_id.parse::<PeerId>().ok(), max).await.context("fetch the answer")?;
+        let sealed = r.fetch(net, o.receipt.worker_peer_id.parse::<PeerId>().ok(), max).await.context("fetch the answer")?;
         o.open_result(&sealed).context("the answer does not open with this job's key")?
     };
     let ans: Value = serde_json::from_slice(&answer)?;
-    if ans["adapter"].as_str().is_some_and(|a| a != adapter_hash) {
-        bail!("the worker answered with adapter {} instead of {adapter_hash}", ans["adapter"]);
+    if ans["adapter"].as_str().is_some_and(|a| a != spec.adapter_hash) {
+        bail!("the worker answered with adapter {} instead of {}", ans["adapter"], spec.adapter_hash);
     }
-    Ok(json!({
-        "text": ans["text"], "sources": sources, "base_model": base_model, "adapter_hash": adapter_hash,
-        "tokens": ans["tokens"], "seconds": ans["seconds"],
-        "receipt": {"job_id": o.receipt.job_id, "worker_peer_id": o.receipt.worker_peer_id, "output_hash": o.receipt.output_hash, "price_usd": o.accepted_bid.price_usd}
-    }))
+    Ok((ans, o))
+}
+
+/// Did this error come from an auction nobody bid on (or no peer heard)?
+pub fn no_bids(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<crate::buyer::AuctionFailure>(), Some(crate::buyer::AuctionFailure::NoBids(_)))
+        || { let m = format!("{e:#}"); m.contains("NoPeersSubscribedToTopic") || m.contains("InsufficientPeers") }
+}
+
+// ── serving an account's adapter from a gateway (DIP 0056) ──────────────
+
+/// How long a gateway keeps a stored adapter's pieces filed under its digest
+/// (the pieces themselves live [`ADAPTER_PIECES_TTL`]; this ends first, so a
+/// filed entry always still has its pieces).
+pub const BOOK_TTL: Duration = Duration::from_secs(5 * 3600);
+/// Most adapters one gateway keeps stored at once (oldest dropped first).
+const BOOK_MAX: usize = 64;
+
+#[derive(Clone)]
+struct BookEntry {
+    manifest: String,
+    key: c0mpute_net::topics::JobKey,
+    adapter_hash: String,
+    stored: std::time::Instant,
+    last_worker: Option<String>,
+}
+
+/// The adapters a gateway has stored as sealed pieces for
+/// `infernet.text.infer`, by [`adapter_cache_key`] digest. The application
+/// (c0mpute.com) sends an adapter's files once; later chats name only its
+/// digest. Each entry's key is fresh and never leaves this process except
+/// inside the spec sealed to the winning worker, and the worker caches the
+/// opened adapter under (manifest, key), so repeat chats move no weights.
+#[derive(Clone, Default)]
+pub struct AdapterBook {
+    inner: Arc<std::sync::Mutex<HashMap<String, BookEntry>>>,
+}
+
+/// Why a gateway request was not answered, for the HTTP layer.
+#[derive(Debug)]
+pub enum GatewayInferError {
+    /// 400: the request is malformed.
+    Bad(String),
+    /// 409: the digest is not stored here; resend with the adapter files.
+    AdapterUnknown,
+    /// 503: no worker serving `infernet.text.infer` for this base model bid.
+    NoWorker(String),
+    /// 502: a worker took the job and failed it.
+    Failed(String),
+}
+
+/// `POST /v1/text/infer` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayInferRequest {
+    pub adapter_hash: String,
+    /// [`adapter_cache_key`] digest of the adapter files (64 hex).
+    pub adapter_digest: String,
+    pub base_model: String,
+    pub messages: Vec<Value>,
+    pub max_new_tokens: u32,
+    /// `{name: base64}`: only when the gateway answered `adapter_unknown`.
+    #[serde(default)]
+    pub adapter_files: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl AdapterBook {
+    fn get(&self, digest: &str) -> Option<BookEntry> {
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, e| e.stored.elapsed() < BOOK_TTL);
+        m.get(digest).cloned()
+    }
+
+    fn put(&self, digest: String, e: BookEntry) {
+        let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        while m.len() >= BOOK_MAX {
+            let Some(oldest) = m.iter().min_by_key(|(_, e)| e.stored).map(|(k, _)| k.clone()) else { break };
+            m.remove(&oldest);
+        }
+        m.insert(digest, e);
+    }
+
+    fn served_by(&self, digest: &str, worker: &str) {
+        if let Some(e) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).get_mut(digest) {
+            e.last_worker = Some(worker.to_string());
+        }
+    }
+
+    /// Unpack `files` (base64), check them against the request's digest and
+    /// weights hash, and store them sealed under a fresh key.
+    async fn store(&self, net: &Arc<Libp2pNetwork>, store: &ChunkStore, req: &GatewayInferRequest, files: &HashMap<String, String>) -> Result<BookEntry, GatewayInferError> {
+        use base64::Engine;
+        let bad = |m: String| GatewayInferError::Bad(m);
+        let dir = std::env::temp_dir().join(format!("c0mpute-adapter-in-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| bad(format!("temp dir: {e}")))?;
+        let _clean = RemoveDirOnDrop(dir.clone());
+        let mut total = 0u64;
+        for (name, b64) in files {
+            if !ADAPTER_FILES.contains(&name.as_str()) {
+                return Err(bad(format!("adapter_files may hold only {ADAPTER_FILES:?}, not {name:?}")));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| bad(format!("{name} is not base64")))?;
+            total += bytes.len() as u64;
+            if total > MAX_BUNDLE {
+                return Err(bad(format!("adapter files larger than {} MiB", MAX_BUNDLE >> 20)));
+            }
+            std::fs::write(dir.join(name), bytes).map_err(|e| bad(format!("write {name}: {e}")))?;
+        }
+        let (digest, weights) = adapter_cache_key(&dir).map_err(|e| bad(format!("{e:#}")))?;
+        if digest != req.adapter_digest {
+            return Err(bad(format!("adapter_digest {} does not match the files ({digest})", req.adapter_digest)));
+        }
+        if weights != req.adapter_hash {
+            return Err(bad(format!("adapter_hash {} does not match adapter_model.safetensors ({weights})", req.adapter_hash)));
+        }
+        let key = crate::job_e2e::random_key();
+        let manifest = store_adapter(net, store, &dir, &weights, Some(&key)).await.map_err(|e| GatewayInferError::Failed(format!("store the adapter: {e:#}")))?;
+        let entry = BookEntry { manifest, key, adapter_hash: weights, stored: std::time::Instant::now(), last_worker: None };
+        self.put(digest, entry.clone());
+        Ok(entry)
+    }
+
+    /// Serve one gateway request: the adapter from the book (or the files),
+    /// then an auction of `infernet.text.infer` sealed to the winner.
+    /// Returns the worker's answer with the job facts added.
+    pub async fn infer(&self, net: &Arc<Libp2pNetwork>, store: &ChunkStore, req: GatewayInferRequest, max_price_usd: f64) -> Result<Value, GatewayInferError> {
+        if req.adapter_digest.len() != 64 || !req.adapter_digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return Err(GatewayInferError::Bad("adapter_digest must be 64 lowercase hex".into()));
+        }
+        let mut entry = self.get(&req.adapter_digest);
+        let mut sent = false;
+        if let Some(files) = &req.adapter_files {
+            if entry.is_none() {
+                entry = Some(self.store(net, store, &req, files).await?);
+                sent = true;
+            }
+        }
+        let Some(entry) = entry else { return Err(GatewayInferError::AdapterUnknown) };
+        if entry.adapter_hash != req.adapter_hash {
+            return Err(GatewayInferError::Bad("adapter_hash does not match the stored adapter".into()));
+        }
+        let spec = TextInferSpec {
+            adapter_hash: req.adapter_hash.clone(),
+            base_model: req.base_model.clone(),
+            messages: req.messages.clone(),
+            max_new_tokens: req.max_new_tokens,
+            adapter_url: String::new(),
+            answer_upload_url: String::new(),
+            adapter_manifest: Some(entry.manifest.clone()),
+            answer_chunk: true,
+            adapter_key: Some(crate::job_e2e::key_to_hex(&entry.key)),
+            adapter_cache: true,
+        };
+        spec.validate().map_err(|e| GatewayInferError::Bad(format!("{e:#}")))?;
+        let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(300_000).clamp(10_000, 900_000));
+        let opts = InferOpts { workers: Vec::new(), prefer: entry.last_worker.iter().cloned().collect(), max_price_usd, bid_window: Duration::from_secs(3), timeout };
+        let (ans, o) = match infer_on_network(net, &spec, &opts, None).await {
+            Ok(v) => v,
+            Err(e) if no_bids(&e) => {
+                return Err(GatewayInferError::NoWorker(format!(
+                    "no worker serving infernet.text.infer for {} bid ({e:#}); a worker needs `infernet model runtime setup --peft --yes`, Infernet >= 0.1.80 and `c0mpute infernet text serve` with this base model in [text] base_models",
+                    req.base_model
+                )));
+            }
+            Err(e) => return Err(GatewayInferError::Failed(format!("{e:#}"))),
+        };
+        self.served_by(&req.adapter_digest, &o.accepted_bid.bidder_peer_id);
+        Ok(json!({
+            "ok": true,
+            "text": ans["text"],
+            "tokens": ans["tokens"],
+            "seconds": ans["seconds"],
+            "adapter_hash": req.adapter_hash,
+            "base_model": req.base_model,
+            "adapter_sent": sent,
+            "job_id": o.receipt.job_id,
+            "worker_peer_id": o.receipt.worker_peer_id,
+            "price_usd": o.accepted_bid.price_usd,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -2000,6 +2286,7 @@ mod tests {
             answer_upload_url: "http://127.0.0.1:1/t/x/a/answer".into(),
             adapter_manifest: None,
             answer_chunk: false,
+            adapter_cache: false,
         }
     }
 
