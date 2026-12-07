@@ -37,6 +37,8 @@ if [ "$(id -u)" = 0 ]; then
   mkdir -p "$PGDATA"
   # Replication scratch (base backups on a primary, bootstrap files on a replica).
   install -d -o postgres -g postgres -m 0700 /data/.replication
+  # Point-in-time restores stage here (pitr.ts); postgres cannot create it in a root-owned /data.
+  install -d -o postgres -g postgres -m 0700 /data/.restore
   if [ "$STREAM" = 1 ]; then
     # The status file the node reads, written by server.ts as postgres.
     chown postgres:postgres /run/c0mpute/io /run/c0mpute/pg 2>/dev/null || true
@@ -165,6 +167,29 @@ else
     # The node connects here for its followers (never a TCP port).
     pg_flags+=(-c unix_socket_directories=/var/run/postgresql,/run/c0mpute/pg)
   fi
+  if [ "$STREAM" = 1 ] && [ "${C0MPUTE_WAL_ARCHIVE:-0}" = 1 ] && [ -d /run/c0mpute/arch ]; then
+    # Every finished segment to the node (archive.sh), at least once a minute while there are writes.
+    pg_flags+=(-c archive_mode=on -c archive_command='/app/archive.sh %p %f' -c archive_timeout="${DB_ARCHIVE_TIMEOUT:-60}")
+  fi
+  # A point-in-time restore staged through /v1/restore (server.ts): replace the data directory
+  # with the base backup and recover to the target with the archived WAL, then promote.
+  if [ -f /data/.restore/ready ]; then
+    echo "restoring: base backup + WAL to $(cat /data/.restore/target)" >&2
+    find "$PGDATA" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    tar -xf /data/.restore/base.tar -C "$PGDATA"
+    rm -f "$PGDATA/standby.signal" "$PGDATA/postmaster.pid"
+    sed -i '/^synchronous_standby_names/d;/^restore_command/d;/^recovery_target/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
+    {
+      echo "restore_command = 'f=/data/.restore/wal/%f; test -f \$f && cp \$f %p'"
+      [ "$(cat /data/.restore/target)" = latest ] || echo "recovery_target_time = '$(cat /data/.restore/target)'"
+      echo "recovery_target_action = 'promote'"
+      echo "recovery_target_timeline = 'latest'"
+    } >> "$PGDATA/postgresql.auto.conf"
+    touch "$PGDATA/recovery.signal"
+    chmod 0700 "$PGDATA"
+    rm -f /data/.restore/ready /data/.restore/base.tar
+    touch /data/.restore/recovering
+  fi
   rm -f /data/.replication/rebootstrap
   docker-entrypoint.sh postgres "${pg_flags[@]}" &
 fi
@@ -176,6 +201,15 @@ for _ in $(seq 1 240); do
   sleep 0.5
 done
 pg_isready -h 127.0.0.1 -U postgres -q || { echo "postgres did not become ready" >&2; exit 1; }
+
+# A point-in-time restore: serve only once recovery reached the target and promoted.
+if [ -f /data/.restore/recovering ]; then
+  for _ in $(seq 1 1800); do
+    [ "$(psql -h /var/run/postgresql -U postgres -d postgres -qAtc 'SELECT pg_is_in_recovery()' 2>/dev/null)" = f ] && break
+    kill -0 "$pg_pid" 2>/dev/null || { echo "postgres stopped during the restore's recovery" >&2; exit 1; }
+    sleep 1
+  done
+fi
 
 # A primary must never be a standby: a follower elected for its WAL (or any copy whose data
 # directory still says standby) is promoted here, onto a new timeline the other followers switch to.

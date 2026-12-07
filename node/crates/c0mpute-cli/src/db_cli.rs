@@ -39,6 +39,10 @@ const SERVER_TS: &str = include_str!("../../../../plugins/postgres/app/server.ts
 const REPLICA_TS: &str = include_str!("../../../../plugins/postgres/app/replica.ts");
 const STREAM_TS: &str = include_str!("../../../../plugins/postgres/app/stream.ts");
 const TX_TS: &str = include_str!("../../../../plugins/postgres/app/tx.ts");
+const PITR_TS: &str = include_str!("../../../../plugins/postgres/app/pitr.ts");
+const ARCHIVE_SH: &str = include_str!("../../../../plugins/postgres/app/archive.sh");
+const ARCHIVE_KEY: &str = c0mpute_core::apps::archive::ARCHIVE_ENV;
+const DAYS_KEY: &str = c0mpute_core::apps::archive::DAYS_ENV;
 /// Public env (in the record) a database keeps across redeploys unless told
 /// otherwise: how its copies replicate, and whether commits wait for one.
 const REPLICATION_KEY: &str = c0mpute_core::apps::record::REPLICATION_ENV;
@@ -104,6 +108,15 @@ pub enum DbCmd {
         /// clears the list; a redeploy without it keeps the current one.
         #[arg(long = "client")]
         clients: Vec<String>,
+        /// With --replication stream: archive WAL continuously into encrypted
+        /// c0mpute storage, with a base backup a day, for point-in-time
+        /// restore (`c0mpute db restore`). `--archive off` stops it; a
+        /// redeploy without it keeps the current setting.
+        #[arg(long, value_parser = ["on", "off"])]
+        archive: Option<String>,
+        /// Days of archive kept (1-35, default 7).
+        #[arg(long)]
+        archive_days: Option<u64>,
         #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
         gateway: String,
         /// Give up waiting for a healthy primary after this many seconds.
@@ -200,6 +213,28 @@ pub enum DbCmd {
         read_only: bool,
         #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
         gateway: String,
+    },
+    /// Restore a database to a point in time, as a new database: its newest
+    /// base backup before the time plus the archived WAL, replayed to it
+    /// (needs `--archive on`; run on the machine that created it).
+    ///
+    ///   c0mpute db restore notes --to 2026-12-07T09:30:00Z --as notes-0930
+    ///   c0mpute db restore notes --to latest --as notes-copy
+    #[command(verbatim_doc_comment)]
+    Restore {
+        name: String,
+        /// RFC 3339 time (UTC "Z" or an offset), unix seconds, or `latest`.
+        #[arg(long)]
+        to: String,
+        /// The new database's name.
+        #[arg(long = "as")]
+        as_name: String,
+        #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
+        gateway: String,
+        #[arg(long, default_value_t = 900)]
+        wait_secs: u64,
+        #[arg(long, value_enum, default_value_t = KeyArg::Auto)]
+        key: KeyArg,
     },
     /// Delete a database and its state everywhere (irreversible).
     Destroy {
@@ -313,13 +348,14 @@ fn write_template(dir: &Path) -> Result<()> {
     std::fs::write(dir.join("replica.ts"), REPLICA_TS)?;
     std::fs::write(dir.join("stream.ts"), STREAM_TS)?;
     std::fs::write(dir.join("tx.ts"), TX_TS)?;
+    std::fs::write(dir.join("pitr.ts"), PITR_TS)?;
+    std::fs::write(dir.join("archive.sh"), ARCHIVE_SH)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            dir.join("entrypoint.sh"),
-            std::fs::Permissions::from_mode(0o755),
-        )?;
+        for f in ["entrypoint.sh", "archive.sh"] {
+            std::fs::set_permissions(dir.join(f), std::fs::Permissions::from_mode(0o755))?;
+        }
     }
     Ok(())
 }
@@ -497,14 +533,28 @@ struct Resources {
     sync: Option<String>,
     /// Another owner's apps allowed in privately; empty keeps the list.
     clients: Vec<String>,
+    /// `Some("on")`/`Some("off")` to change the WAL archive, `None` to keep it.
+    archive: Option<String>,
+    archive_days: Option<u64>,
 }
 
 /// The public env of a (re)deployed database: what the last record had for
 /// the replication mode and sync, changed only where a flag says so. A
 /// redeploy (a scale, an autoscale step) must never turn streaming off.
 fn db_env(prev: Option<&BTreeMap<String, String>>, replication: Option<&str>, sync: Option<&str>, clients: &[String]) -> Result<BTreeMap<String, String>> {
+    db_env_full(prev, replication, sync, clients, None, None)
+}
+
+fn db_env_full(
+    prev: Option<&BTreeMap<String, String>>,
+    replication: Option<&str>,
+    sync: Option<&str>,
+    clients: &[String],
+    archive: Option<&str>,
+    archive_days: Option<u64>,
+) -> Result<BTreeMap<String, String>> {
     let mut env = BTreeMap::new();
-    for k in [REPLICATION_KEY, SYNC_KEY, CLIENTS_KEY] {
+    for k in [REPLICATION_KEY, SYNC_KEY, CLIENTS_KEY, ARCHIVE_KEY, DAYS_KEY] {
         if let Some(v) = prev.and_then(|p| p.get(k)) {
             env.insert(k.to_string(), v.clone());
         }
@@ -516,6 +566,7 @@ fn db_env(prev: Option<&BTreeMap<String, String>>, replication: Option<&str>, sy
         Some("snapshot") => {
             env.remove(REPLICATION_KEY);
             env.remove(SYNC_KEY);
+            env.remove(ARCHIVE_KEY);
         }
         Some(other) => bail!("--replication is snapshot or stream, not {other}"),
         None => {}
@@ -533,6 +584,25 @@ fn db_env(prev: Option<&BTreeMap<String, String>>, replication: Option<&str>, sy
         Some(other) => bail!("--sync is off, on or strict, not {other}"),
         None => {}
     }
+    match archive {
+        Some("on") => {
+            if env.get(REPLICATION_KEY).map(String::as_str) != Some("stream") {
+                bail!("--archive on needs --replication stream (the archive uses the same node mounts)");
+            }
+            env.insert(ARCHIVE_KEY.into(), "1".into());
+        }
+        Some("off") => {
+            env.remove(ARCHIVE_KEY);
+        }
+        Some(other) => bail!("--archive is on or off, not {other}"),
+        None => {}
+    }
+    if let Some(d) = archive_days {
+        if !(1..=c0mpute_core::apps::archive::MAX_DAYS).contains(&d) {
+            bail!("--archive-days is 1-{}", c0mpute_core::apps::archive::MAX_DAYS);
+        }
+        env.insert(DAYS_KEY.into(), d.to_string());
+    }
     if clients.iter().any(|c| c == "none") {
         env.remove(CLIENTS_KEY);
     } else if !clients.is_empty() {
@@ -544,6 +614,92 @@ fn db_env(prev: Option<&BTreeMap<String, String>>, replication: Option<&str>, sy
         env.insert(CLIENTS_KEY.into(), clients.join(","));
     }
     Ok(env)
+}
+
+/// `--to`: unix seconds, `latest` (`None`), or RFC 3339 (`2026-12-07T09:30:00Z`,
+/// fractional seconds and `+hh:mm` offsets allowed).
+fn parse_when(s: &str) -> Result<Option<u64>> {
+    let s = s.trim();
+    if s == "latest" {
+        return Ok(None);
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return Ok(Some(n));
+    }
+    let bad = || anyhow::anyhow!("--to is RFC 3339 (2026-12-07T09:30:00Z), unix seconds or latest, not {s}");
+    let (date, rest) = s.split_once(['T', ' ']).ok_or_else(bad)?;
+    let d: Vec<i64> = date.split('-').map(|x| x.parse().map_err(|_| bad())).collect::<Result<_>>()?;
+    let (time, off) = match rest.find(['Z', 'z', '+', '-']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => return Err(bad()),
+    };
+    let t: Vec<f64> = time.split(':').map(|x| x.parse().map_err(|_| bad())).collect::<Result<_>>()?;
+    if d.len() != 3 || t.len() != 3 || !(1..=12).contains(&d[1]) || !(1..=31).contains(&d[2]) || t[0] >= 24.0 || t[1] >= 60.0 || t[2] >= 61.0 {
+        return Err(bad());
+    }
+    let off_secs: i64 = match off {
+        "Z" | "z" => 0,
+        o => {
+            let sign = if o.starts_with('-') { -1 } else { 1 };
+            let (h, m) = o[1..].split_once(':').ok_or_else(bad)?;
+            sign * (h.parse::<i64>().map_err(|_| bad())? * 3600 + m.parse::<i64>().map_err(|_| bad())? * 60)
+        }
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let (y, m) = if d[1] <= 2 { (d[0] - 1, d[1] + 9) } else { (d[0], d[1] - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d[2] - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + t[0] as i64 * 3600 + t[1] as i64 * 60 + t[2] as i64 - off_secs;
+    u64::try_from(secs).map(Some).map_err(|_| bad())
+}
+
+fn iso(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Stage one file in a database being restored, in parts small enough for
+/// the gateway.
+async fn stage(conn: &DbConn, name: &str, bytes: &[u8]) -> Result<()> {
+    const PART: usize = 512 * 1024;
+    let mut off = 0;
+    loop {
+        let end = (off + PART).min(bytes.len());
+        let path = format!("/v1/restore/file?name={}&offset={off}", name.replace('/', "%2F"));
+        let mut last = None;
+        for _ in 0..4 {
+            match conn.post_raw(&path, bytes[off..end].to_vec()).await {
+                Ok(_) => {
+                    last = None;
+                    break;
+                }
+                Err(e) => {
+                    last = Some(e);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
+        if let Some(e) = last {
+            return Err(e.context(format!("staging {name} at {off}")));
+        }
+        off = end;
+        if off >= bytes.len() {
+            return Ok(());
+        }
+    }
 }
 
 /// A login role name from an app name or id: `app_` + lowercase letters,
@@ -651,7 +807,14 @@ async fn deploy_db(
         source: deploy::Source::Build(build.clone()),
         port: PORT,
         health_path: HEALTH.into(),
-        env: db_env(prev.as_ref().map(|r| &r.env), res.replication.as_deref(), res.sync.as_deref(), &res.clients)?,
+        env: db_env_full(
+            prev.as_ref().map(|r| &r.env),
+            res.replication.as_deref(),
+            res.sync.as_deref(),
+            &res.clients,
+            res.archive.as_deref(),
+            res.archive_days,
+        )?,
         state_path: Some(STATE.into()),
         snapshot_secs: res.snapshot_secs,
         memory_mb: res.memory_mb,
@@ -848,6 +1011,8 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             replication,
             sync,
             clients,
+            archive,
+            archive_days,
             gateway,
             wait_secs,
             key,
@@ -861,6 +1026,8 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                 replication,
                 sync,
                 clients,
+                archive,
+                archive_days,
             };
             let id = deploy_db(&name, res, &gateway, Duration::from_secs(wait_secs), key).await?;
             println!("{id}");
@@ -1125,6 +1292,8 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                 replication: None,
                 sync: None,
                 clients: Vec::new(),
+                archive: None,
+                archive_days: None,
             };
             eprintln!(
                 "{name}: {} MiB / {} cpu / {} copies -> {} MiB / {} cpu / {} copies (redeploy; Postgres re-sizes from the memory limit)",
@@ -1177,6 +1346,85 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                     r.env.get(CLIENTS_KEY).map(|c| format!(" (now: {c})")).unwrap_or_default()
                 );
             }
+            Ok(())
+        }
+        DbCmd::Restore {
+            name,
+            to,
+            as_name,
+            gateway,
+            wait_secs,
+            key,
+        } => {
+            let src = deploy::load_owner(&name);
+            let (Some(rec), Some(secrets)) = (src.record, src.secrets) else {
+                bail!("{name} was not created from this machine: restore it from the machine that holds its secrets");
+            };
+            if rec.env.get(ARCHIVE_KEY).map(String::as_str) != Some("1") {
+                bail!("{name} does not archive WAL (c0mpute db create {name} --replication stream --archive on)");
+            }
+            let when = parse_when(&to)?;
+            let store: std::sync::Arc<dyn c0mpute_core::sealed_store::BlobStore> =
+                std::sync::Arc::new(c0mpute_core::sealed_store::GatewayStore::new(&gateway));
+            let vol = c0mpute_core::apps::archive::open(store, &secrets.key()?, &rec.app_id).await?;
+            let paths: Vec<String> = vol.index.files.keys().cloned().collect();
+            let plan = c0mpute_core::apps::archive::plan_restore(&paths, when.unwrap_or(u64::MAX))?;
+            let target = match when {
+                Some(t) if plan.covered => iso(t),
+                Some(t) => {
+                    eprintln!("note: the archive's newest WAL is older than {}; restoring everything archived instead", iso(t));
+                    "latest".into()
+                }
+                None => "latest".into(),
+            };
+            eprintln!(
+                "{name}: base backup of {} plus {} WAL file(s), to {target}",
+                iso(plan.base.at),
+                plan.wal.len()
+            );
+            let base = c0mpute_core::apps::archive::read(&vol, &plan.base.path).await?;
+            let mut wal = Vec::new();
+            for w in &plan.wal {
+                wal.push((format!("wal/{}", w.name), c0mpute_core::apps::archive::read(&vol, &w.path).await?));
+            }
+            let res = Resources {
+                memory_mb: rec.memory_mb,
+                millicpus: rec.millicpus,
+                replicas: rec.replicas,
+                snapshot_secs: rec.snapshot_secs,
+                hosts: rec.hosts.clone(),
+                replication: rec.env.get(REPLICATION_KEY).cloned().map(|_| "stream".to_string()),
+                sync: rec.env.get(SYNC_KEY).cloned(),
+                clients: Vec::new(),
+                archive: Some("on".into()),
+                archive_days: rec.env.get(DAYS_KEY).and_then(|d| d.parse().ok()),
+            };
+            let new_id = deploy_db(&as_name, res, &gateway, Duration::from_secs(wait_secs), key).await?;
+            let conn = DbConn::open(&as_name, &gateway)?;
+            conn.post("/v1/restore/begin", &json!({ "target": target })).await?;
+            let mut files = serde_json::Map::new();
+            stage(&conn, "base.tar", &base).await?;
+            files.insert("base.tar".into(), json!(base.len()));
+            for (n, b) in &wal {
+                stage(&conn, n, b).await?;
+                files.insert(n.clone(), json!(b.len()));
+            }
+            conn.post("/v1/restore/finish", &json!({ "files": files })).await?;
+            eprintln!("{as_name}: staged; recovering");
+            let deadline = std::time::Instant::now() + Duration::from_secs(wait_secs.max(300));
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if let Ok(i) = conn.get("/v1/info").await
+                    && i["restore"]["state"] == json!("restored")
+                {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
+                    bail!("{as_name} ({new_id}) has not finished recovering; check `c0mpute db status {as_name}` and `c0mpute apps logs {as_name}`");
+                }
+            }
+            println!("{new_id}");
+            eprintln!("database {as_name} is {name} as of {target}: {}/", base_url(&gateway, &new_id));
             Ok(())
         }
         DbCmd::Destroy { name, yes, key } => {
@@ -1288,6 +1536,28 @@ mod tests {
     }
 
     #[test]
+    fn restore_targets_parse_and_print_in_utc() {
+        assert_eq!(parse_when("latest").unwrap(), None);
+        assert_eq!(parse_when("1796635410").unwrap(), Some(1796635410));
+        assert_eq!(parse_when("1970-01-01T00:00:00Z").unwrap(), Some(0));
+        assert_eq!(parse_when("2026-12-07T09:30:00Z").unwrap(), Some(1796635800));
+        assert_eq!(parse_when("2026-12-07T10:30:00.250+01:00").unwrap(), Some(1796635800));
+        assert_eq!(parse_when("2026-12-07 01:30:00-08:00").unwrap(), Some(1796635800));
+        assert_eq!(iso(1796635800), "2026-12-07T09:30:00Z");
+        assert_eq!(iso(951_782_400), "2000-02-29T00:00:00Z");
+        for bad in ["yesterday", "2026-13-01T00:00:00Z", "2026-12-07T09:30:00", "2026-12-07"] {
+            assert!(parse_when(bad).is_err(), "{bad}");
+        }
+        // The archive switches ride the same keep-unless-told rule.
+        let on = db_env_full(None, Some("stream"), None, &[], Some("on"), Some(14)).unwrap();
+        assert_eq!((on.get(ARCHIVE_KEY).map(String::as_str), on.get(DAYS_KEY).map(String::as_str)), (Some("1"), Some("14")));
+        assert_eq!(db_env(Some(&on), None, None, &[]).unwrap().get(ARCHIVE_KEY).map(String::as_str), Some("1"));
+        assert!(db_env_full(Some(&on), None, None, &[], Some("off"), None).unwrap().get(ARCHIVE_KEY).is_none());
+        assert!(db_env_full(None, None, None, &[], Some("on"), None).is_err(), "archive needs streaming");
+        assert!(db_env_full(Some(&on), None, None, &[], None, Some(99)).is_err());
+    }
+
+    #[test]
     fn status_lines_show_each_standbys_lag() {
         let app = json!({"holder_states": [
             {"peer": "12D3KooWprimary1", "role": "primary", "wal": {"epoch": 3, "lsn": 0x1_0000_0100u64, "sync": "on"}},
@@ -1323,7 +1593,7 @@ mod tests {
         assert!(SERVER_TS.contains("/v1/sql"));
         let dir = tempfile::tempdir().unwrap();
         write_template(dir.path()).unwrap();
-        for f in ["Dockerfile", "entrypoint.sh", "server.ts", "replica.ts", "stream.ts", "tx.ts"] {
+        for f in ["Dockerfile", "entrypoint.sh", "server.ts", "replica.ts", "stream.ts", "tx.ts", "pitr.ts", "archive.sh"] {
             assert!(dir.path().join(f).is_file(), "{f}");
         }
         #[cfg(unix)]

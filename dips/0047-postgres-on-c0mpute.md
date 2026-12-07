@@ -253,6 +253,21 @@ are also the failover targets) and keeps the read-replica surface.
    is wedged hands over.
 5. **WAL archive + point-in-time restore** to c0mpute storage (PRD 013,
    pattern 1: `archive_command` to a storage volume; `db restore --at`).
+
+   **Shipped 2026-12-07 (#782, opt-in: `--archive on`, needs `--replication stream`).**
+   `archive_command` (`archive.sh`) hands each finished segment to `/run/c0mpute/arch` (a fourth
+   control mount) and never fails: with 64 files waiting it skips the segment (a restore gap)
+   instead of growing `pg_wal` until the primary's disk fills. `pitr.ts` takes a base backup there
+   every `DB_BASE_BACKUP_HOURS` (24) and at once when none exists. The primary's node
+   (`apps/archive.rs`) moves both into a `sealed_store::Volume` whose storage secret is derived
+   from the app key (owner and holders only), paths stamped with the archive time
+   (`wal/<unix>-<segment>.gz`, `base/<unix>-<start segment>.tar.gz`), and applies retention
+   (`C0MPUTE_ARCHIVE_DAYS`, 7 by default, 35 at most). Storage is billed by adding the archive's
+   bytes to the database's metered disk (same rate as its other disk). `c0mpute db restore <db>
+   --to <time> --as <new>` reads the volume through a gateway, picks the newest base at or before
+   the time plus all WAL after it (`archive::plan_restore`), creates the new database and stages
+   the files through `/v1/restore/{begin,file,finish}` (empty databases only); `entrypoint.sh`
+   replaces the data directory and recovers with `recovery_target_time`, then promotes.
 6. **Snapshot ceiling**: the runtime caps a state tar at 1 GiB, so phase 1
    databases are small. Incremental base backups via WAL (item 2) lift it.
 7. **Multi-statement transactions over HTTP.** **Shipped 2026-12-07 (#782, `plugins/postgres/app/tx.ts`).**

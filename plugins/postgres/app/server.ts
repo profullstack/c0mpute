@@ -15,6 +15,8 @@
 //          container on every holder, C0MPUTE_ROLE=primary on one and standby on the rest, and
 //          carries Postgres streaming replication between them (see stream.ts). A standby serves
 //          /v1/info, /v1/sql (read-only) and collection queries, like a read replica.
+//   POST   /v1/restore/begin, /v1/restore/file, /v1/restore/finish: stage a point-in-time restore
+//          (owner token, empty database; see pitr.ts and `c0mpute db restore`)
 //   GET    /v1/info                             version, pgvector, size, connections, collections
 //   POST   /v1/sql             {query, params?} -> {rows, count}   (params bind as $1..$n)
 //          {statements: [{query, params?}, ...], readOnly?} -> {results: [...]}: one transaction (tx.ts)
@@ -38,6 +40,7 @@ import { SQL } from 'bun';
 import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 import { ensureReplicationRole, resetSyncStandbys, startStreamLoops, streamStatus } from './stream.ts';
 import { isTxControl, parseStatements, Sessions, TxError } from './tx.ts';
+import { restoreBegin, restoreCleanup, RestoreError, restoreFile, restoreFinish, restoreState, stagedName, startBaseBackups } from './pitr.ts';
 
 const PORT = Number(process.env.PORT || 8080);
 const TOKEN = process.env.DB_TOKEN || '';
@@ -518,6 +521,19 @@ async function route(req: Request): Promise<Response> {
     if (!ro && !READ_ONLY_COPY) throw new HttpError(503, 'this database has no read-only role yet; redeploy it (c0mpute db create <name>)');
   }
 
+  if (path.startsWith('/v1/restore/')) {
+    if (who !== 'rw') throw new HttpError(403, 'a restore needs the owner token');
+    if (READ_ONLY_COPY) throw new HttpError(409, 'restore into the primary');
+    if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+    if (path === '/v1/restore/begin') return json(await restoreBegin(db, await readJson(req)));
+    if (path === '/v1/restore/finish') return json(restoreFinish(await readJson(req)), 202);
+    if (path === '/v1/restore/file') {
+      const name = stagedName(url.searchParams.get('name'));
+      return json(restoreFile(name, Number(url.searchParams.get('offset') ?? 0), new Uint8Array(await req.arrayBuffer())));
+    }
+    throw new HttpError(404, 'not found');
+  }
+
   if (path.startsWith('/v1/replication/')) {
     if (who !== 'rw') throw new HttpError(403, 'replication needs the owner token');
     if (ROLE !== 'primary') throw new HttpError(409, 'this copy is a replica; ask the primary');
@@ -548,7 +564,9 @@ async function route(req: Request): Promise<Response> {
       ...(READ_ONLY_COPY ? { replay_delay_secs: r.replay_delay_secs } : { enabled: REPLICATION, incarnation: INCARNATION }),
       ...(STREAM ? { streaming: await streamStatus(db, ROLE === 'standby' ? 'standby' : 'primary') } : {}),
     };
-    return json({ ...v, postgis, extensions: [...extensions], capabilities, collections, replication });
+    const restore = restoreState();
+    return json({ ...v, postgis, extensions: [...extensions], capabilities, collections, replication, ...(restore ? { restore } : {}),
+      ...(STREAM && process.env.C0MPUTE_WAL_ARCHIVE === '1' ? { archive: { on: true, base_backup_hours: Number(process.env.DB_BASE_BACKUP_HOURS || 24) } } : {}) });
   }
 
   if (path === '/v1/tx' || path.startsWith('/v1/tx/')) return txRoute(path, method, req, who);
@@ -661,7 +679,7 @@ export async function handle(req: Request): Promise<Response> {
   try {
     return await route(req);
   } catch (e) {
-    if (e instanceof HttpError || e instanceof TxError) return json({ error: e.message }, e.status);
+    if (e instanceof HttpError || e instanceof TxError || e instanceof RestoreError) return json({ error: e.message }, e.status);
     // Postgres errors (syntax, constraint, timeout) are the caller's to see: 400 with the message.
     const err = e as { message?: string; code?: string; errno?: string };
     if (err?.code || err?.errno) return json({ error: err.message, code: err.errno || err.code }, 400);
@@ -681,6 +699,7 @@ if (import.meta.main) {
     // Before anything writes: a primary that came up with commits waiting on standbys that
     // are not there yet would hang its own startup (see stream.ts).
     if (STREAM) await resetSyncStandbys(db);
+    await restoreCleanup(db);
     await ensureSchema();
     try {
       await ensureReadOnlyRole();
@@ -691,6 +710,7 @@ if (import.meta.main) {
     if (STREAM) {
       await ensureReplicationRole(db);
       startStreamLoops(db, 'primary');
+      if (process.env.C0MPUTE_WAL_ARCHIVE === '1') startBaseBackups(db);
     }
   }
   Bun.serve({ port: PORT, hostname: '0.0.0.0', maxRequestBodySize: 8 * 1024 * 1024, fetch: handle });

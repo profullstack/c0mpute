@@ -25,6 +25,7 @@
 //!   over the `apps.http` RPC ([`proxy`]), NAT or not. WebSockets, SSE and
 //!   other long-lived responses go over a libp2p stream ([`stream`]).
 
+pub mod archive;
 pub mod deploy;
 pub mod guard;
 pub mod owner;
@@ -240,6 +241,9 @@ struct Local {
     /// own volume (its Postgres promotes) instead of restoring a snapshot.
     #[serde(skip)]
     promote: bool,
+    /// Bytes in this app's WAL archive, as of this node's last pass (primary).
+    #[serde(skip)]
+    archive_bytes: u64,
 }
 
 impl Local {
@@ -271,6 +275,7 @@ impl Local {
             followed: None,
             wal: None,
             promote: false,
+            archive_bytes: 0,
         }
     }
 
@@ -387,6 +392,9 @@ struct Inner {
     ctl_base: Option<PathBuf>,
     /// The follower listeners of streaming apps this node is a standby of.
     followers: std::sync::Mutex<HashMap<String, Follower>>,
+    /// Apps whose WAL archive pass is running now.
+    archiving: std::sync::Mutex<HashSet<String>>,
+    archive_warned: std::sync::atomic::AtomicBool,
     /// Private database sockets of the apps this node runs: (app, name).
     db_links: std::sync::Mutex<HashMap<(String, String), tokio::task::JoinHandle<()>>>,
 }
@@ -944,6 +952,8 @@ impl Apps {
             ctl_base: opts.dir.clone(),
             followers: std::sync::Mutex::new(HashMap::new()),
             db_links: std::sync::Mutex::new(HashMap::new()),
+            archiving: std::sync::Mutex::new(HashSet::new()),
+            archive_warned: std::sync::atomic::AtomicBool::new(false),
         }));
         net.subscribe(TOPIC)
             .await
@@ -1999,6 +2009,53 @@ impl Apps {
         if let Err(e) = sock::write_standbys(&ctl, &tags) {
             debug!(app = %rec.app_id, err = %e, "apps: could not write standbys.json");
         }
+        if rec.archives() {
+            self.spawn_archive(rec, &ctl);
+        }
+    }
+
+    /// Move what the primary's Postgres archived into c0mpute storage (one
+    /// pass at a time per app, only when there is something to move).
+    fn spawn_archive(&self, rec: &AppRecord, ctl: &sock::CtlDir) {
+        let pending = std::fs::read_dir(ctl.arch())
+            .map(|d| d.filter_map(|e| e.ok()).any(|e| e.file_name().to_str().and_then(archive::Pending::parse).is_some()))
+            .unwrap_or(false);
+        if !pending {
+            return;
+        }
+        let Some(hosting) = self.0.hosting.clone() else {
+            if !self.0.archive_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                warn!(app = %rec.app_id, "apps: this node has no hosting service, so it cannot archive WAL to c0mpute storage");
+            }
+            return;
+        };
+        if !self.0.archiving.lock().map(|mut s| s.insert(rec.app_id.clone())).unwrap_or(false) {
+            return;
+        }
+        let (a, id, arch, days) = (self.clone(), rec.app_id.clone(), ctl.arch(), archive::days(&rec.env));
+        tokio::spawn(async move {
+            let res = async {
+                let key = a.0.local.read().await.get(&id).and_then(|l| l.secrets.clone()).context("no secrets")?.key()?;
+                let store: Arc<dyn crate::sealed_store::BlobStore> =
+                    Arc::new(crate::sealed_store::NetworkStore::with_hosting(hosting, crate::sealed_store::DEFAULT_GATEWAY));
+                archive::pass(store, Arc::new(archive::archive_secret(&key)), &id, &arch, days, now_secs()).await
+            }
+            .await;
+            match res {
+                Ok((moved, bytes)) => {
+                    if moved > 0 {
+                        info!(app = %id, moved, bytes, "apps: WAL archived to c0mpute storage");
+                    }
+                    if let Some(l) = a.0.local.write().await.get_mut(&id) {
+                        l.archive_bytes = bytes;
+                    }
+                }
+                Err(e) => warn!(app = %id, err = %format!("{e:#}"), "apps: WAL archive pass failed; the files wait for the next one"),
+            }
+            if let Ok(mut s) = a.0.archiving.lock() {
+                s.remove(&id);
+            }
+        });
     }
 
     /// Standby of a streaming app: keep a follower container running here,
@@ -2682,7 +2739,7 @@ impl Apps {
     fn spawn_disk_check(&self, id: String) {
         let a = self.clone();
         tokio::spawn(async move {
-            let Some((state, owner)) = a.0.local.read().await.get(&id).map(|l| (l.state_bytes, l.rec.owner.clone())) else {
+            let Some((state, owner, archive)) = a.0.local.read().await.get(&id).map(|l| (l.state_bytes, l.rec.owner.clone(), l.archive_bytes)) else {
                 return;
             };
             // A size docker cannot report counts as nothing written: an app
@@ -2694,7 +2751,8 @@ impl Apps {
                 a.0.meter
                     .lock()
                     .expect("meter")
-                    .sample(&id, &owner, &a.0.me, a.0.rates, st, layer.saturating_add(state), now_secs());
+                    // A WAL archive in c0mpute storage is billed as disk, at the same rate.
+                    .sample(&id, &owner, &a.0.me, a.0.rates, st, layer.saturating_add(state).saturating_add(archive), now_secs());
             }
             let (free, floor) = runtime::host_free().await;
             if let Some(stop) = runtime::disk_verdict(layer, state, a.0.max_disk_bytes, free, floor) {

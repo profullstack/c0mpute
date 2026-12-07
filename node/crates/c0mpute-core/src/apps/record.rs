@@ -302,6 +302,12 @@ impl AppRecord {
         self.state_path.is_some() && self.env.get(REPLICATION_ENV).is_some_and(|v| v == "stream")
     }
 
+    /// Its primary archives WAL into c0mpute storage ([`super::archive`]):
+    /// `C0MPUTE_WAL_ARCHIVE=1`, on a streaming app (it uses the control mounts).
+    pub fn archives(&self) -> bool {
+        self.streams() && self.env.get(super::archive::ARCHIVE_ENV).is_some_and(|v| v == "1")
+    }
+
     /// The databases this app reaches privately: `(name, db app id)`, well
     /// formed ones only (a name is 1-32 of a-z, 0-9, '-' and '_').
     pub fn db_links(&self) -> Vec<(String, String)> {
