@@ -187,7 +187,7 @@ export default async function NodesPage() {
       </section>
 
       <p className="text-xs text-[var(--color-dim)]">
-        See <Link href="/benchmark">hardware details and per-workload benchmarks</Link>.
+        See <Link href="/benchmark/nodes">hardware details and per-workload benchmarks</Link>.
       </p>
 
       {gpus.length > 0 && (

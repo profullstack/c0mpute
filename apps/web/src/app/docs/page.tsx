@@ -990,7 +990,7 @@ c0mpute doctor --report                # send anonymized telemetry`}
           The worker reads the score at start and publishes it as{" "}
           <code>bench_score</code> in its capability ad, so buyers and the{" "}
           <Link href="/status">network status</Link> page see measured capacity.
-          The <Link href="/benchmark">benchmark board</Link> shows CPU, cores,
+          The <Link href="/benchmark/nodes">benchmark board</Link> shows CPU, cores,
           RAM and per-workload throughput for online nodes. Quick runs are for a
           sanity check and are never advertised.
         </P>

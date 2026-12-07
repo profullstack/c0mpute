@@ -287,7 +287,7 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
         </p>
         <p>
           &rarr; <Link href="/status">network status</Link> · <Link href="/nodes">nodes online</Link> ·{" "}
-          <Link href="/benchmark">benchmarks</Link>
+          <Link href="/benchmark/nodes">benchmarks</Link>
         </p>
       </footer>
     </DashboardShell>
