@@ -102,7 +102,8 @@ loaded. "Near the caller" is the region label today; there is no geolocation.
 ## Receipts and billing
 
 coturn logs `session <id>: usage: realm=<r>, username=<u>, rp=, rb=, sp=, sb=` with the counts since that
-session's previous usage line. The node sums `rb + sb` per account (the client side covers every relayed
+session's previous usage line (coturn resets its counters after each one; it prints one every 4096 packets
+and when the session closes, and only with `verbose` on, which the generated config sets). The node sums `rb + sb` per account (the client side covers every relayed
 byte once; `peer usage` lines are not counted), and once a minute signs one receipt per account it relayed
 for, like `live.relay` does per stream:
 
@@ -130,9 +131,9 @@ is the next step and needs its own price; nothing charges or pays relay minutes 
 - **Nowhere private.** `denied-peer-ip` covers `0.0.0.0/8`, `10/8`, `100.64/10` (CGNAT), `127/8`,
   `169.254/16` (link-local, including 169.254.169.254 cloud metadata), `172.16/12`, `192.0.0/24`,
   `192.0.2/24`, `192.88.99/24`, `192.168/16`, `198.18/15`, `198.51.100/24`, `203.0.113/24`, `224/3`
-  (multicast and reserved), `::`, `::1`, `64:ff9b::/96`, IPv4-mapped IPv6, `100::/64`, `2001::/23`,
+  (multicast and reserved), `::1`, `64:ff9b::/96`, IPv4-mapped IPv6, `100::/64`, `2001::/23`,
   `2002::/16` (6to4), `fc00::/7` (ULA, including `fd00:ec2::254`), `fe80::/10` and `ff00::/8`. Also
-  `no-multicast-peers`, `no-loopback-peers` and `no-tcp-relay` (no RFC 6062 TCP to arbitrary hosts). The
+  `no-multicast-peers`, `no-loopback-peers` and `no-tcp-relay` (no RFC 6062 TCP to arbitrary hosts). coturn refuses the unspecified address `::` as a peer by itself; a `denied-peer-ip=::` line would deny every peer, because coturn reads an all-zero range bound as open. The
   relay's own public address is not denied: when both callers relay through the same server, each one's
   peer is the other's relayed address on this host. With no TCP relay, only UDP reaches it, exactly as from
   anywhere on the internet; an operator should not run UDP services on that address they would not expose.
@@ -162,8 +163,8 @@ c0mpute rtc-relay setup                                           # install cotu
 c0mpute rtc-relay status
 c0mpute rtc-relay credential            # a test credential minted with this relay's own secret
 # from another machine (coturn's test client):
-turnutils_uclient -y -n 20 -u '<username>' -w '<password>' -p 3478 turn.example.com   # two allocations relay to each other
-turnutils_uclient -e 127.0.0.1 -n 1 -u '<username>' -w '<password>' -p 3478 turn.example.com  # must fail: 403 Forbidden IP
+turnutils_uclient -y -c -m 1 -n 20 -u '<username>' -w '<password>' -p 3478 turn.example.com   # two allocations relay to each other
+turnutils_uclient -c -m 1 -e 127.0.0.1 -n 1 -u '<username>' -w '<password>' -p 3478 turn.example.com  # must fail: 403 Forbidden IP
 ```
 
 The site needs `RTC_RELAY_SITE_KEY` (32 random bytes, hex): `openssl rand -hex 32`.

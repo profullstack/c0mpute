@@ -50,6 +50,7 @@ mod promo;
 mod rag_cli;
 mod gallery_cli;
 mod experts_cli;
+mod grid_cli;
 mod external;
 mod referral_cli;
 mod site_owner;
@@ -749,6 +750,15 @@ enum Cmd {
     Tools {
         #[command(subcommand)]
         cmd: Option<tools_cli::ToolsCmd>,
+    },
+
+    /// Grid gateway: API keys with monthly spend caps, allowed models and
+    /// teams, enforced on /v1/chat/completions and /v1/messages. `c0mpute grid
+    /// setup` points Claude Code and Codex at c0mpute; `keys`, `policy <id>`,
+    /// `usage`, `orgs`, `org-create <name>`.
+    Grid {
+        #[command(subcommand)]
+        cmd: grid_cli::GridCmd,
     },
 
     /// Ask a c0mpute Expert: `c0mpute ask security-analyst "question"`
@@ -2666,6 +2676,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Promo(args) => promo::run(args).await,
         Cmd::Gallery { cmd } => gallery_cli::run(cmd).await,
         Cmd::Experts { cmd } => experts_cli::run(cmd).await,
+        Cmd::Grid { cmd } => grid_cli::run(cmd).await,
         Cmd::Ask(a) => experts_cli::ask(a).await,
         Cmd::Connections { cmd } => tools_cli::connections(cmd).await,
         Cmd::Tools { cmd } => tools_cli::tools(cmd).await,
@@ -3364,6 +3375,11 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             }
             let rent_host = cfg.roles.contains(&Role::Rent);
             let sup = Supervisor::boot(cfg).await?;
+            // The rent poll reports whether peers can dial this host directly (issue #799).
+            if rent_host {
+                let net = sup.libp2p.clone();
+                rent_agent::set_reachability(move || net.directly_dialable());
+            }
             // Rented desktops are reached over the c0mpute network: accept
             // VNC sessions for them on this host (DIP 0038).
             if rent_host && let Err(e) = c0mpute_core::desktop::serve_sessions(sup.libp2p.clone()) {

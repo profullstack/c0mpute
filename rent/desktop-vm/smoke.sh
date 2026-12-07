@@ -39,6 +39,9 @@ for _ in $(seq 1 $((WAIT_S / 5))); do
 done
 [ "$ok" = 1 ] || { echo "the guest never ran c0-rental-setup for $USER_NAME"; docker exec "$NAME" sh -c 'tail -30 /vm/run/serial.log' || true; exit 1; }
 echo "ok    the guest made the renter's user ($USER_NAME)"
+# Issue #799: the guest turns its idle lock, blanking and suspend off before the desktop starts.
+docker exec "$NAME" sh -c 'grep -q "c0-rental-setup: idle lock off" /vm/run/serial.log' || { echo "the guest did not turn the idle lock off"; exit 1; }
+echo "ok    the idle lock is off"
 
 # QEMU's VNC server answers on the published loopback port with the RFB greeting.
 greeting="$(timeout 5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT; head -c 12 <&3" 2>/dev/null || true)"

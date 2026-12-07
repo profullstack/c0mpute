@@ -175,13 +175,33 @@ pub async fn open_stream(net: &Libp2pNetwork, protocol: StreamProtocol, host_pee
     let peer: PeerId = host_peer.parse().context("host is not a peer id")?;
     // A fresh node (`c0mpute rent cdp|connect`) may not know the host's
     // addresses yet: dial it (DHT lookup if needed) before opening the stream.
+    let start = tokio::time::Instant::now();
     net.reach(peer, timeout).await.context("could not reach the host over the c0mpute network")?;
+    // A host behind NAT is first reached through a relay; hole punching
+    // (DCUtR) usually brings a direct connection within a few seconds, and the
+    // relayed one is then closed (issue #799). Give it that long before
+    // opening the stream, so the session does not ride the circuit.
+    let wait = direct_wait(timeout.saturating_sub(start.elapsed()));
+    let until = tokio::time::Instant::now() + wait;
+    while !net.has_direct_connection(peer).await && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let mut s = tokio::time::timeout(timeout, async { net.stream_control().open_stream(peer, protocol).await.map_err(|e| anyhow!("{e}")) })
         .await
         .context("timed out reaching the host")??;
     client_handshake(&mut s, id, token).await?;
     Ok(s)
 }
+
+/// Longest wait for a direct connection before a session opens on a relayed
+/// one anyway: a third of what is left of the caller's timeout, at most
+/// [`DIRECT_WAIT_MAX`].
+pub fn direct_wait(left: Duration) -> Duration {
+    (left / 3).min(DIRECT_WAIT_MAX)
+}
+
+/// See [`direct_wait`].
+pub const DIRECT_WAIT_MAX: Duration = Duration::from_secs(8);
 
 /// Forward `listen` (e.g. 127.0.0.1:5901) to a desktop over the c0mpute
 /// network: every local TCP connection becomes one [`PROTOCOL`] stream.
@@ -414,6 +434,13 @@ async fn bridge_session(b: Bridge, mut ws: axum::extract::ws::WebSocket) -> Resu
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn direct_wait_is_bounded() {
+        assert_eq!(direct_wait(Duration::from_secs(30)), DIRECT_WAIT_MAX);
+        assert_eq!(direct_wait(Duration::from_secs(9)), Duration::from_secs(3));
+        assert_eq!(direct_wait(Duration::ZERO), Duration::ZERO);
+    }
 
     #[test]
     fn token_is_derived_and_checked() {

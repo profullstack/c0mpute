@@ -51,6 +51,8 @@ export type CreateBox = {
   image: GpuImage;
   ssh_key: string;
   label: string;
+  /** A shell script run once at boot after the key is added (managed fine-tuning only; never from a buyer's body). */
+  boot?: string;
 };
 
 export interface GpuProvider {
@@ -58,6 +60,8 @@ export interface GpuProvider {
   label: string;
   /** True when a key is set, so it can rent (and be read). */
   configured(): boolean;
+  /** True when create() runs CreateBox.boot on the box (needed by managed fine-tuning, DIP 0056). */
+  bootScript?: boolean;
   /**
    * Spendable credit on the house account, USD; null when the provider has no
    * balance API (it bills a card), so only the house daily cap limits it.
