@@ -23,6 +23,12 @@
 //! `c0mpute rent connect`, or a gateway's WebSocket bridge for the
 //! c0mpute.com/desktop app. Nothing about a desktop listens on the internet.
 //!
+//! Shells (and W3BS OS boxes) publish sshd on `[rent] public_host:<port>` when
+//! the host has a public address, and on loopback when it has none (a home
+//! machine behind a router, issue #725). Either way the host also admits them
+//! over the `/c0mpute/shell/1` libp2p stream ([`crate::shell`]), so a renter
+//! reaches any shell with `c0mpute rent ssh <id>` or a `ProxyCommand`.
+//!
 //! Expiry: s6-overlay must be PID 1, so the gameserver `timeout` wrapper does
 //! not fit. Instead the container's CMD (s6 stops the container when it
 //! exits) waits while `now < /etc/c0mpute-expires`. The node writes that file
@@ -176,6 +182,11 @@ pub struct RentConfig {
     pub desktops: Vec<String>,
     /// `[rent.mac]`: how a dedicated Mac runs its rented VM (DIP 0044).
     pub mac: crate::rent_mac::MacConfig,
+    /// Set by the rent agent, never read from config: this host has no public
+    /// address, so shells publish sshd on loopback and are reached over the
+    /// c0mpute network only ([`crate::shell`], issue #725).
+    #[serde(skip)]
+    pub loopback_shells: bool,
 }
 
 impl RentConfig {
@@ -187,7 +198,7 @@ impl RentConfig {
 
 impl Default for RentConfig {
     fn default() -> Self {
-        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None, desktop_usd_per_hour: None, desktops: Vec::new(), mac: Default::default() }
+        Self { public_host: None, port_min: 28000, port_max: 28199, max_rentals: 4, kinds: Kind::ALL.to_vec(), site: None, desktop_usd_per_hour: None, desktops: Vec::new(), mac: Default::default(), loopback_shells: false }
     }
 }
 
@@ -371,6 +382,13 @@ pub fn wait_cmd() -> Vec<String> {
 /// `docker create` argv (without `docker`) for one rental. Every value is its
 /// own argument: nothing passes through a shell on the host.
 pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
+    create_argv_on(d, host_port, d.kind.loopback_only())
+}
+
+/// [`create_argv`], publishing the box's port on loopback when `loopback`:
+/// always for desktops and browsers, and for shells on a host with no public
+/// address (reached over `/c0mpute/shell/1` only).
+pub fn create_argv_on(d: &Desired, host_port: u16, loopback: bool) -> Vec<String> {
     let k = d.kind;
     let mut a: Vec<String> = vec!["create".into(), "--name".into(), container_name(&d.id)];
     let vm = vm_flavor(d);
@@ -417,8 +435,9 @@ pub fn create_argv(d: &Desired, host_port: u16) -> Vec<String> {
         a.push(format!("{lk}={lv}"));
     }
     a.push("-p".into());
-    // Desktops and browsers are reached over the c0mpute network only: loopback publish.
-    a.push(if k.loopback_only() { format!("127.0.0.1:{host_port}:{}/tcp", k.container_port()) } else { format!("{host_port}:{}/tcp", k.container_port()) });
+    // Desktops and browsers (and shells on a host with no public address) are
+    // reached over the c0mpute network only: loopback publish.
+    a.push(if loopback || k.loopback_only() { format!("127.0.0.1:{host_port}:{}/tcp", k.container_port()) } else { format!("{host_port}:{}/tcp", k.container_port()) });
     let mut env: Vec<(String, String)> = vec![("TZ".into(), "Etc/UTC".into())];
     if k.ssh() {
         env.push(("PUID".into(), "1000".into()));
@@ -714,8 +733,6 @@ pub async fn prepare(cfg: &crate::Config) -> Readiness {
             }
             docker_reason = if !r.guard {
                 Some(format!("the egress guard is not in: {}", crate::apps::guard::FIX_HINT))
-            } else if r.host.is_none() && cfg.rent.kinds.iter().any(|k| k.ssh()) {
-                Some("no public address for shells (set [rent] public_host or [gateway] announce, or kinds = [\"desktop\"])".into())
             } else if r.kinds.is_empty() {
                 Some("no rental image could be pulled".into())
             } else {
@@ -765,7 +782,7 @@ async fn start_container(d: &Desired, state: &State, cfg: &RentConfig) -> std::r
     let name = container_name(&d.id);
     remove(&name).await;
     let res: Result<()> = async {
-        docker(&create_argv(d, port), Duration::from_secs(1800)).await?;
+        docker(&create_argv_on(d, port, d.kind.loopback_only() || (d.kind.ssh() && cfg.loopback_shells)), Duration::from_secs(1800)).await?;
         write_expiry(&name, d.expires).await?;
         docker(&sv(&["start", &name]), Duration::from_secs(120)).await?;
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -978,6 +995,23 @@ mod tests {
         st.insert("rent_w3bs0001".into(), Local { id: "rent_w3bs0001".into(), kind: Kind::W3bs, port: 28004, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
         let r = reports(&mut st, Some("203.0.113.9"), 5);
         assert_eq!(r[0].address.as_deref(), Some("203.0.113.9:28004"), "a W3BS OS box has a public SSH address");
+    }
+
+    #[test]
+    fn a_shell_on_a_host_with_no_public_address_is_loopback_only() {
+        let d = shell("rent_home0001", 2_000_000_000);
+        let j = create_argv_on(&d, 28007, true).join(" ");
+        assert!(j.contains("-p 127.0.0.1:28007:2222/tcp"), "{j}");
+        // Same box otherwise: the renter's key, no password login, the shell's capabilities.
+        assert!(j.contains(&format!("PUBLIC_KEY={KEY}")) && j.contains("PASSWORD_ACCESS=false") && j.contains("--cap-add SYS_CHROOT"), "{j}");
+        assert!(create_argv(&d, 28007).join(" ").contains("-p 28007:2222/tcp"), "a public host publishes as before");
+        // Reported with no address: the site shows the network way in.
+        let mut st = State::new();
+        st.insert(d.id.clone(), Local { id: d.id.clone(), kind: Kind::Shell, port: 28007, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
+        assert_eq!(reports(&mut st, None, 5)[0].address, None);
+        // Never read from a config file.
+        let c: RentConfig = toml::from_str("loopback_shells = true").unwrap();
+        assert!(!c.loopback_shells);
     }
 
     #[test]

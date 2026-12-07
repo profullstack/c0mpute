@@ -36,7 +36,8 @@
 #   --enroll <c0e_...>        link this node to your account (needed unless it is linked)
 #   --name <name>             the node's public name, e.g. work.losgatos.example.com
 #   --kinds <a,b>             what to rent out: desktop (default), shell, browser, w3bs.
-#                             shell needs a public address and open ports 28000-28199.
+#                             shell and w3bs work behind a home router (SSH is carried over
+#                             the c0mpute network); a public address adds direct ssh -p.
 #                             On a Mac the only kind is mac (off unless you pass it): the
 #                             Mac then runs nothing else, as Apple's license requires
 #   --desktops <a,b>          also rent out VM desktops: any of xfce, kde, gnome. The renter

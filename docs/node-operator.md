@@ -57,7 +57,7 @@ Useful flags (all optional; `--help` lists every one):
 | `--rate 0.06` | your price for a desktop per hour (default: the site's rate) |
 | `--max-rentals 4` | rentals at once (default: by RAM, 1 to 4) |
 | `--hosting-gib 100` | disk offered for site hosting |
-| `--kinds desktop,shell` | what to rent out; `shell` needs a public address and open ports |
+| `--kinds desktop,shell` | what to rent out. `shell` and `w3bs` work behind a home router: renters reach them over the c0mpute network (`c0mpute rent ssh`, nodes released after 0.3.176, see [DIP 0038](../dips/0038-rent-shell-desktop.md#shell-access-over-the-c0mpute-network)); with a public address and ports 28000-28199 open they are also reachable at it |
 | `--desktops xfce,kde,gnome` | also rent out VM desktops ([DIP 0049](../dips/0049-desktop-vm.md)): the renter picks one and gets a VM of their own with sudo. Needs `/dev/kvm` and 1 to 3 GiB of disk per image |
 | `--services ai,storage,hosting` | exactly these, in place of everything supported |
 | `--yes` | do not ask |

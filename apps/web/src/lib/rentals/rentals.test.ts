@@ -118,6 +118,7 @@ describe("rentals", () => {
     expect((await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell", "desktop"], free: 4, rentals: [] })!)).rentals).toHaveLength(0);
     const first = await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell", "desktop", "w3bs"], free: 4, rentals: [] })!);
     expect(first.rentals[0]).toMatchObject({ id: r.id, kind: "w3bs", action: "run", ssh_key: KEY });
+    // An older node (no ssh_net) gets no secret: it cannot admit SSH over the c0mpute network (shell.test.ts).
     expect(first.rentals[0]!.password).toBeUndefined();
     await svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["w3bs"], free: 3, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28004" }] })!);
     expect(charges.map((c) => [c.kind, c.cost_usd, c.idem_key])).toEqual([

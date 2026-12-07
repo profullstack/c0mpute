@@ -1,4 +1,4 @@
-//! `c0mpute rent shell|desktop|w3bs|mac|browser|list|show|extend|stop|connect|cdp`:
+//! `c0mpute rent shell|desktop|w3bs|mac|browser|list|show|extend|stop|connect|cdp|ssh|ssh-proxy`:
 //! rent a Linux shell (SSH), a browser desktop or a W3BS OS box by the day (DIP 0038), a
 //! macOS VM on a dedicated Mac by the day for development (DIP 0044), or a
 //! remote browser by the minute (DIP 0041), `c0mpute rent marketer ...`:
@@ -174,6 +174,36 @@ enum Sub {
         id: String,
         #[arg(long, default_value = "127.0.0.1:5901")]
         listen: std::net::SocketAddr,
+    },
+    /// SSH into a rented shell or W3BS OS box with your own key. Runs `ssh`
+    /// through `c0mpute rent ssh-proxy`, so it works on hosts with no public
+    /// address (over the c0mpute network); a box with a public address is
+    /// reached there directly. Anything after `--` goes to ssh.
+    Ssh {
+        id: String,
+        /// Private key file for ssh (-i).
+        #[arg(short = 'i', long)]
+        identity: Option<String>,
+        /// Use the box's public address only (no c0mpute network).
+        #[arg(long)]
+        public: bool,
+        /// Extra ssh arguments (after --), e.g. -- -L 8080:localhost:80
+        #[arg(last = true)]
+        ssh_args: Vec<String>,
+    },
+    /// For ssh's ProxyCommand: carry stdin/stdout to a rented shell's sshd over
+    /// the c0mpute network. `ssh -o ProxyCommand='c0mpute rent ssh-proxy <id>' c0@<id>`.
+    /// Bytes only: ssh logs in end to end with your own key.
+    #[command(name = "ssh-proxy")]
+    SshProxy {
+        id: String,
+        /// Go through this gateway's WebSocket bridge only (default: straight to
+        /// the host, then https://gateway.c0mpute.com if that fails).
+        #[arg(long)]
+        gateway: Option<String>,
+        /// Straight to the host only, no gateway fallback (end to end over libp2p).
+        #[arg(long, conflicts_with = "gateway")]
+        direct: bool,
     },
     /// Serve a running browser session as a local Chrome DevTools endpoint:
     /// point Puppeteer (browserURL), Playwright (connectOverCDP) or any CDP
@@ -642,6 +672,67 @@ pub async fn run(args: &[String]) -> Result<()> {
         Sub::Marketer { cmd } => marketer(&url, &key, cmd, cli.json).await,
         Sub::Builder { cmd } => builder(&url, &key, cmd, cli.json).await,
         Sub::Host { cmd } => host_cmd(cmd).await,
+        Sub::Ssh { id, identity, public, ssh_args } => {
+            let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
+            let r = &v["rental"];
+            let rid = r["id"].as_str().unwrap_or(&id).to_string();
+            if r["status"] != "running" {
+                bail!("{rid} is {} (only a running shell takes SSH)", r["status"].as_str().unwrap_or("?"));
+            }
+            let user = r["user"].as_str().unwrap_or(c0mpute_core::rent::USER).to_string();
+            let mut argv: Vec<String> = Vec::new();
+            if let Some(i) = identity {
+                argv.extend(["-i".into(), i]);
+            }
+            argv.extend(["-o".into(), "ServerAliveInterval=30".into()]);
+            let target = match (&r["ssh"], public) {
+                (s, false) if s["host"].is_string() => {
+                    // Over the c0mpute network: this same binary as the ProxyCommand.
+                    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "c0mpute".into());
+                    let url_arg = cli.url.as_deref().map(|u| format!(" --url {}", sh_quote(u))).unwrap_or_default();
+                    argv.extend(["-o".into(), format!("ProxyCommand={}{url_arg} rent ssh-proxy {rid}", sh_quote(&exe))]);
+                    // The box's host key is remembered under the rental id.
+                    argv.extend(["-o".into(), format!("HostKeyAlias={rid}")]);
+                    format!("{user}@{rid}")
+                }
+                _ => {
+                    let addr = r["address"].as_str().context(if public { "this box has no public address: leave out --public" } else { "this box has no SSH way in yet (no public address, and the host does not carry SSH over the c0mpute network)" })?;
+                    let (h, p) = addr.rsplit_once(':').context("bad address")?;
+                    argv.extend(["-p".into(), p.to_string()]);
+                    format!("{user}@{}", h.trim_start_matches('[').trim_end_matches(']'))
+                }
+            };
+            argv.push(target);
+            argv.extend(ssh_args);
+            let st = std::process::Command::new("ssh").args(&argv).status().context("run ssh (is OpenSSH installed?)")?;
+            std::process::exit(st.code().unwrap_or(1));
+        }
+        Sub::SshProxy { id, gateway, direct } => {
+            let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
+            let r = &v["rental"];
+            let s = &r["ssh"];
+            let (Some(host), Some(token)) = (s["host"].as_str(), s["token"].as_str()) else {
+                bail!("{id} has no SSH way over the c0mpute network ({}; an older shell is reached at its public address: c0mpute rent show {id})", r["status"].as_str().unwrap_or("?"));
+            };
+            let rid = r["id"].as_str().unwrap_or(&id).to_string();
+            if gateway.is_none() {
+                let direct_try = async {
+                    let sup = c0mpute_core::Supervisor::boot_buyer(c0mpute_core::Config::default()).await?;
+                    // Let the swarm find peers before the dial.
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let st = c0mpute_core::shell::open_session(&sup.libp2p, host, &rid, token, Duration::from_secs(if direct { 60 } else { 25 })).await?;
+                    anyhow::Ok((sup, st))
+                };
+                match direct_try.await {
+                    Ok((_sup, st)) => return c0mpute_core::shell::proxy_stdio(st).await,
+                    Err(e) if direct => return Err(e.context("could not reach the host over the c0mpute network")),
+                    Err(e) => eprintln!("c0mpute: straight to the host failed ({e:#}); trying {}", c0mpute_core::shell::DEFAULT_GATEWAY),
+                }
+            }
+            let gw = gateway.as_deref().unwrap_or(c0mpute_core::shell::DEFAULT_GATEWAY);
+            let ws = c0mpute_core::shell::open_via_gateway(gw, host, &rid, token).await?;
+            c0mpute_core::shell::proxy_stdio_ws(ws).await
+        }
         Sub::Connect { id, listen } => {
             let v = call(&url, &key, reqwest::Method::GET, &format!("/api/v1/rentals/{}", enc(&id)), None).await?;
             let r = &v["rental"];
@@ -663,6 +754,14 @@ pub async fn run(args: &[String]) -> Result<()> {
             c0mpute_core::desktop::forward(sup.libp2p.clone(), host.to_string(), rid, token.to_string(), listen).await
         }
     }
+}
+
+/// Single-quote a word for the shell ssh runs a ProxyCommand with.
+fn sh_quote(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-:".contains(&b)) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 fn enc(s: &str) -> String {
@@ -767,6 +866,13 @@ fn print_rental(r: &Value, json_out: bool) -> Result<()> {
         }
         println!("  or any VNC client, end to end: c0mpute rent connect {}", r["id"].as_str().unwrap_or("<id>"));
         println!("  anyone with the link can use the desktop until it ends; keep it private");
+    }
+    if let Some(pc) = r["ssh"]["proxy_command"].as_str() {
+        let id = r["id"].as_str().unwrap_or("<id>");
+        let user = r["user"].as_str().unwrap_or("c0");
+        println!("  ssh over the c0mpute network (works on any host): c0mpute rent ssh {id}");
+        println!("  plain ssh: ssh -o ProxyCommand='{pc}' {user}@{id}");
+        println!("  or in ~/.ssh/config:  Host {id}  User {user}  ProxyCommand {pc}");
     }
     if let Some(e) = r["error"].as_str() {
         println!("  {e}");
@@ -883,5 +989,26 @@ async fn host_cmd(cmd: HostCmd) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_command_words_are_quoted_for_the_shell() {
+        assert_eq!(sh_quote("/usr/local/bin/c0mpute"), "/usr/local/bin/c0mpute");
+        assert_eq!(sh_quote("/home/a b/c0mpute"), "'/home/a b/c0mpute'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(sh_quote(""), "''");
+    }
+
+    #[test]
+    fn ssh_and_ssh_proxy_parse() {
+        let p = |a: &[&str]| RentCli::try_parse_from(std::iter::once("c0mpute rent").chain(a.iter().copied()));
+        assert!(matches!(p(&["ssh", "rent_abc12345", "--", "-L", "8080:localhost:80"]).unwrap().cmd, Sub::Ssh { ref ssh_args, .. } if ssh_args == &["-L", "8080:localhost:80"]));
+        assert!(matches!(p(&["ssh-proxy", "rent_abc12345"]).unwrap().cmd, Sub::SshProxy { direct: false, gateway: None, .. }));
+        assert!(p(&["ssh-proxy", "rent_abc12345", "--direct", "--gateway", "https://g"]).is_err());
     }
 }

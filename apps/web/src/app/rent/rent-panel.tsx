@@ -19,6 +19,8 @@ type Rental = {
   vm?: boolean;
   usd_per_hour?: number | null;
   browser?: { link: string; view_link: string };
+  /** A shell reached over the c0mpute network (issue #725). */
+  ssh?: { proxy_command: string; command: string };
   status: string;
   days: number;
   days_paid: number;
@@ -263,7 +265,15 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
                       </p>
                     </>
                   ) : sshKind(r.kind) ? (
-                    <pre className="text-xs overflow-x-auto p-2 border border-[var(--color-rule)]">{r.connect}</pre>
+                    <>
+                      <pre className="text-xs overflow-x-auto p-2 border border-[var(--color-rule)]">{r.connect}</pre>
+                      {r.ssh && (
+                        <p className="text-xs text-[var(--color-dim)]">
+                          Over the c0mpute network with your own key, from any machine with the <a href="/cli">c0mpute CLI</a>: <code>c0mpute rent ssh {r.id}</code>, or in{" "}
+                          <code>~/.ssh/config</code>: <code>Host {r.id}</code> <code>User {r.user}</code> <code>ProxyCommand {r.ssh.proxy_command}</code>, then <code>ssh {r.id}</code>.
+                        </p>
+                      )}
+                    </>
                   ) : (
                     <>
                       <p>
