@@ -29,6 +29,11 @@ $ c0mpute worker status        # the installer already started it`}</CodeBlock>
           <Link href="/nodes#name">the node board</Link>. Set or change it later
           with <code>c0mpute name &lt;handle&gt;</code>.
         </p>
+        <p className="text-xs text-[var(--color-dim)] leading-6">
+          Want the machine set up to earn in one go, linked to your account with everything it can do turned on
+          (storage, site hosting, desktop rentals, VM desktops, apps)? Use the operator installer:{" "}
+          <Link href="/operator">become an operator</Link>.
+        </p>
       </section>
 
       <section className="space-y-3 text-sm leading-7">

@@ -62,6 +62,17 @@ on the board says how far we are from that.
 curl -fsSL https://c0mpute.com/install.sh | sh
 ```
 
+To set a machine up to earn (linked to your account, everything the hardware supports turned on, Docker and
+the rental guard installed, storage capped, sleep off), use the operator installer instead. It works on Linux
+and on a Mac, and asks first when run in a terminal:
+
+```sh
+c0mpute fleet token create --name my-machine --expires 24h --max-uses 1   # on a machine where you are signed in
+curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...  # on the new machine
+```
+
+See [docs/node-operator.md](docs/node-operator.md).
+
 That installs three CLIs into `~/.c0mpute/bin`:
 
 | Binary | Purpose | Source |

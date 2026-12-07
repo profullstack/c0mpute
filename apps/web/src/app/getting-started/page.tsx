@@ -23,6 +23,10 @@ export default function GettingStartedPage() {
           <span className="accent">infernet</span>. No sudo. The worker
           self-upgrades every 60 seconds.
         </p>
+        <p className="text-sm text-[var(--color-dim)]">
+          Setting a machine up to earn? One command links it to your account and turns on everything it can do:{" "}
+          <a href="/operator">become an operator</a>.
+        </p>
       </Section>
 
       <Section number="2" label="sign in everywhere">
