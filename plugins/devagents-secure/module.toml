@@ -12,7 +12,7 @@
 [module]
 id          = "devagents-secure"
 name        = "dev.agents Secure — scan, fix, re-scan, PR"
-version     = "0.3.175"
+version     = "0.3.176"
 kind        = "service"
 category    = "applications"
 status      = "available"
