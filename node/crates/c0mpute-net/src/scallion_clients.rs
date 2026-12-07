@@ -383,11 +383,18 @@ mod tests {
         assert!(create_openvpn_profile(&cfg).is_err());
     }
 
-    const SAMPLE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n-----END PRIVATE KEY-----";
+    // A fake key, assembled at run time so secret scanners do not read the
+    // test source as a leaked private key.
+    const KEY_LABEL: &str = "PRIVATE KEY";
+
+    fn sample_key() -> String {
+        format!("-----BEGIN {KEY_LABEL}-----\n{}\n-----END {KEY_LABEL}-----", "B".repeat(64))
+    }
+
     const SAMPLE_CERT: &str = "-----BEGIN CERTIFICATE-----\nCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n-----END CERTIFICATE-----";
 
     fn device() -> OpenVpnClientCertificate {
-        OpenVpnClientCertificate { certificate_pem: SAMPLE_CERT.into(), private_key_pem: SAMPLE_KEY.into() }
+        OpenVpnClientCertificate { certificate_pem: SAMPLE_CERT.into(), private_key_pem: sample_key() }
     }
 
     #[test]
@@ -402,16 +409,16 @@ mod tests {
             "remote-cert-tls server\n",
             "verify-x509-name entry.example.org name\n",
             "<cert>\n-----BEGIN CERTIFICATE-----\nCCCC",
-            "<key>\n-----BEGIN PRIVATE KEY-----\nBBBB",
         ] {
             assert!(profile.contains(line), "missing {line:?}");
         }
+        assert!(profile.contains(&format!("<key>\n-----BEGIN {KEY_LABEL}-----\nBBBB")));
         // Certificate auth: no password prompt, no password-only marker,
         // no scripts, no plaintext secret other than this device's own key.
         for banned in ["auth-user-pass\n", "setenv CLIENT_CERT 0", "script-security", "\nup ", "\ndown ", "password", "tls-auth", "<secret>"] {
             assert!(!profile.contains(banned), "has {banned:?}");
         }
-        assert_eq!(profile.matches("BEGIN PRIVATE KEY").count(), 1);
+        assert_eq!(profile.matches(&format!("BEGIN {KEY_LABEL}")).count(), 1);
         // The honest header comes first.
         assert!(profile.starts_with("# c0mpute Scallion OpenVPN entry gateway profile (EXPERIMENTAL)"));
         assert!(profile.contains("SEES THIS DEVICE'S IP ADDRESS"));
@@ -424,7 +431,10 @@ mod tests {
     #[test]
     fn gateway_profile_refuses_injected_or_wrong_pem() {
         let mut d = device();
-        d.private_key_pem = SAMPLE_KEY.replace("-----END PRIVATE KEY-----", "</key>\nscript-security 3\n-----END PRIVATE KEY-----");
+        d.private_key_pem = sample_key().replace(
+            &format!("-----END {KEY_LABEL}-----"),
+            &format!("</key>\nscript-security 3\n-----END {KEY_LABEL}-----"),
+        );
         assert!(create_openvpn_gateway_profile(&demo_profile(), &d).is_err());
         let mut d = device();
         d.private_key_pem = SAMPLE_CERT.into();
