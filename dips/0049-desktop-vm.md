@@ -80,5 +80,5 @@ screen via QEMU's monitor) and pushes them. The node pins the digests.
 ## Not in this DIP
 
 - Persistent disks: a VM is new every time.
-- Shells as VMs, and shells on hosts with no public address (issue #725).
+- Shells as VMs. (Shells on hosts with no public address: done in DIP 0038, "Shell access over the c0mpute network".)
 - GPU passthrough, sound, clipboard sharing.

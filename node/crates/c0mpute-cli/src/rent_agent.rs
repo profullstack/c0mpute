@@ -65,6 +65,9 @@ pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report
         "mac_free": if r.kinds.contains(&rent::Kind::Mac) { mac_free } else { 0 },
         "version": env!("CARGO_PKG_VERSION"),
         "rentals": reports,
+        // This node admits shells over /c0mpute/shell/1 (issue #725), so the
+        // site may give it shells with no public address. Older nodes omit it.
+        "ssh_net": true,
     });
     // The VM desktops ready here (DIP 0049); absent means the container desktop only.
     if !r.desktops.is_empty() {
@@ -130,7 +133,10 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
         return Ok(false);
     }
     let before = state.clone();
-    rent::reconcile(&desired, &mut state, &cfg.rent, now_s()).await;
+    // No public address: shells publish sshd on loopback and are reached over
+    // the c0mpute network only (issue #725).
+    let rc = rent::RentConfig { loopback_shells: ready.host.is_none(), ..cfg.rent.clone() };
+    rent::reconcile(&desired, &mut state, &rc, now_s()).await;
     rent::save_state(&path, &state)?;
     admit_desktops(&state, &desired);
     Ok(state != before)
@@ -148,6 +154,12 @@ fn admit_desktops(state: &rent::State, desired: &[Desired]) {
     // Browser sessions (DIP 0041) admit the same way: the secret c0mpute.com
     // sent in this poll derives the control and view tokens.
     c0mpute_core::browse::admit().set(admits(state, desired, rent::Kind::Browser));
+    // Shells and W3BS OS boxes (issue #725): the secret c0mpute.com sent in this
+    // poll derives the SSH stream's access token. A shell ordered before the
+    // site sent secrets has none and is reached at its public address only.
+    let mut shells = admits(state, desired, rent::Kind::Shell);
+    shells.extend(admits(state, desired, rent::Kind::W3bs));
+    c0mpute_core::shell::admit().set(shells);
 }
 
 /// Running Mac VMs: their Screen Sharing address and the password c0mpute.com sent.
@@ -195,6 +207,7 @@ mod tests {
         assert_eq!(v["kinds"], json!(["shell"]));
         assert_eq!(v["rentals"][0]["address"], "203.0.113.9:28000");
         assert!(v.get("desktops").is_none(), "no VM desktops: nothing reported");
+        assert_eq!(v["ssh_net"], true, "this node carries SSH over the c0mpute network");
         let vm = Readiness { desktops: vec!["xfce".into(), "kde".into()], ..r.clone() };
         assert_eq!(poll_state(&vm, &rent::RentConfig::default(), &rep, 1, 1)["desktops"], json!(["xfce", "kde"]));
     }
@@ -207,5 +220,16 @@ mod tests {
         assert_eq!(mac_admits(&st, &d), vec![("rent_mac00001".to_string(), "192.168.64.7:5900".parse().unwrap(), "Correct-Horse-9".to_string(), 9)]);
         assert!(mac_admits(&st, &[]).is_empty(), "no password in this poll: not admitted");
         assert!(admits(&st, &d, rent::Kind::Desktop).is_empty());
+    }
+
+    #[test]
+    fn a_running_shell_is_admitted_with_its_secret() {
+        let mut st = rent::State::new();
+        st.insert("rent_shel0001".into(), rent::Local { id: "rent_shel0001".into(), kind: rent::Kind::Shell, port: 28007, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
+        let run = |pw: Option<&str>| vec![Desired { id: "rent_shel0001".into(), kind: rent::Kind::Shell, action: "run".into(), expires: 9, ssh_key: Some("ssh-ed25519 AAAA".into()), password: pw.map(str::to_string), extensions: vec![], extensions_off: vec![], desktop: None, user: None }];
+        assert_eq!(admits(&st, &run(Some("Correct-Horse-Battery-9")), rent::Kind::Shell), vec![("rent_shel0001".to_string(), 28007, "Correct-Horse-Battery-9".to_string(), 9)]);
+        assert!(admits(&st, &run(None), rent::Kind::Shell).is_empty(), "an older order with no secret: public address only");
+        st.get_mut("rent_shel0001").unwrap().status = "stopped".into();
+        assert!(admits(&st, &run(Some("Correct-Horse-Battery-9")), rent::Kind::Shell).is_empty(), "stopped: not admitted");
     }
 }

@@ -11,7 +11,7 @@ c0mpute.com sells three boxes by the day, 1 to 30 days:
 - **w3bs** ($1/day, added 2026-12-02): a W3BS OS box. See "W3BS OS boxes" below.
 
 Surfaces: web `/rent`, `/rent/shell`, `/rent/desktop`, `/rent/w3bs`; API `/api/v1/rentals` (+ `/<id>`, `/<id>/extend`, `/<id>/stop`);
-CLI `c0mpute rent shell|desktop|w3bs|list|show|extend|stop`; MCP `rent_box`, `list_rentals`, `rental_status`, `extend_rental`, `stop_rental`.
+CLI `c0mpute rent shell|desktop|w3bs|list|show|extend|stop|ssh|ssh-proxy`; MCP `rent_box`, `list_rentals`, `rental_status`, `extend_rental`, `stop_rental`.
 
 ## Money
 
@@ -43,7 +43,8 @@ our own nodes host them. The smallest existing path is the signed node poll that
 
 From the gameserver machinery: argv-only `docker create`, memory/CPU/pids limits, `--restart no`, labels,
 an expiry sweep, a public address from `[rent] public_host` / the gateway announce, a port range
-(`[rent] port_min..port_max`, default 28000-28199, TCP).
+(`[rent] port_min..port_max`, default 28000-28199, TCP). A host with no public address still hosts shells: they
+publish sshd on loopback and are reached over the c0mpute network (see "Shell access over the c0mpute network").
 
 Hardening on top:
 
@@ -96,3 +97,52 @@ host reports none. The way in is the libp2p protocol `/c0mpute/desktop/1` (`c0mp
   gateway opens the stream. The token never goes in a URL; the app link keeps it after `#`.
 - c0mpute.com shows the renter the link (`https://c0mpute.com/desktop#d=<base64url JSON>`: id, host, token,
   password, expiry) once the box is running. Anyone with the link can use the desktop until it ends.
+
+## Shell access over the c0mpute network
+
+Added 2026-12-07 (issue #725). Before it, a shell or W3BS OS box needed a host with a public address and open ports,
+so home machines behind a router (wiley, bonita) could rent out desktops only. Now SSH is carried over the network
+the same way a desktop's VNC is:
+
+- **Node** (`c0mpute-core/src/shell.rs`): the libp2p protocol `/c0mpute/shell/1`, with the desktop's handshake (one
+  line `{"v":1,"id":"<rental id>","token":"<hex>"}`, answered `ok` or `err <reason>`). The host pipes an admitted
+  stream into the box's sshd on 127.0.0.1. A host with no public address publishes sshd on loopback only
+  (`-p 127.0.0.1:<port>:2222`) and reports no address; a host with one publishes as before and admits streams too.
+- **Who gets in**: c0mpute.com makes a secret for every new shell and W3BS OS order (the rental's `password`, 24
+  random bytes, never shown to the renter) and sends it to the host in the signed poll. The token is
+  `sha256("c0mpute-shell-access:" + id + ":" + secret)` in hex (its own prefix, so a desktop token never opens a
+  shell), shown only to the rental's owner (`GET /api/v1/rentals/<id>` field `ssh.token`). The rent agent refreshes
+  the admitted set after every poll: a stopped or ended shell is refused at once, and an open stream is cut within
+  30 s of its rental ending. Streams are bounded (8 per shell, 64 per host) and closed after an hour with no bytes
+  either way (`ServerAliveInterval` keeps an idle login open).
+- **Bytes only**: the stream (and the gateway bridge) carries the SSH protocol. The renter's `ssh` runs its own
+  handshake with the box's sshd and logs in with the renter's own key; no node or gateway ever holds the key or the
+  session's plaintext.
+- **CLI**: `c0mpute rent ssh <id> [-i key] [-- ssh args]` runs `ssh` with `ProxyCommand` set to
+  `c0mpute rent ssh-proxy <id>` (and `HostKeyAlias=<id>`). `ssh-proxy` fetches the host's peer id and token from
+  c0mpute.com, opens the stream straight to the host, and if that fails goes through a gateway
+  (`--gateway <url>` to choose one, `--direct` for the network only). Plain `ssh` works too:
+  `ssh -o ProxyCommand='c0mpute rent ssh-proxy <id>' c0@<id>`, or in `~/.ssh/config`
+  `Host <id>` / `User c0` / `ProxyCommand c0mpute rent ssh-proxy <id>`.
+- **Gateway**: `GET /shell/v1/ws` is the desktop's WebSocket bridge reused with the shell protocol: same hello
+  (`{"v":1,"w":"<host peer id>","id":..,"token":..}` as the first text message), same checks, binary frames after
+  `ok`, one shared pool of 64 bridge sessions. A reverse proxy in front of a gateway must pass the `Upgrade` header
+  on this path as it does for `/desktop/v1/ws`.
+- **Site**: a new node's poll carries `"ssh_net": true`. A host that reports the `shell` (or `w3bs`) kind with no
+  public address gets only orders that carry a secret. The renter sees `connect` as the `ProxyCommand` ssh line
+  when there is no public address (the `ssh -p` line otherwise) and an `ssh` object
+  (`host`, `token`, `proxy_command`, `command`) whenever the network way is open.
+
+Old and new together:
+
+- Old node, new site: an old node never reports a shell kind without a public address (it refused to), and a shell
+  assigned to a node that does not report `ssh_net` loses its secret at assignment, so the renter gets no `ssh`
+  object and its shell keeps working at `ssh -p` as before; `c0mpute rent ssh` uses the address when there is no
+  `ssh` object, and `--public` forces it.
+- Old gateway: has no `/shell/v1/ws`; `ssh-proxy` goes straight to the host first and only falls back to a gateway.
+- Orders made before the secret existed: never sent to a host with no public address; reached at the address only.
+- Old CLI: `c0mpute rent show` prints `connect`, which is a working `ssh -o ProxyCommand=...` line once the new
+  CLI is installed.
+
+Straight to the host is end to end over libp2p (Noise). Two machines that are both behind NAT may only reach each
+other through a relay, whose circuits end after 10 minutes or 32 MiB; the gateway path has no such limit.

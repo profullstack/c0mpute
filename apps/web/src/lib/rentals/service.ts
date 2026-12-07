@@ -21,6 +21,7 @@ import { DEFAULT_HOUSE_FEE_RATE, splitHouseFee } from "../billing/house-fee";
 import { browseLink, controlToken, viewToken } from "./browser";
 import { accessToken, desktopLink } from "./desktop";
 import { enabledSlugs, type ExtensionPrefs, parsePrefs, readPrefs } from "./extensions";
+import { proxyCommand, shellToken, sshCommand } from "./shell";
 import { ACTIVE, type RentHost, type Rental, type RentalKind, type RentalsStore } from "./store";
 
 export const PRICE_USD_PER_DAY = 5;
@@ -36,7 +37,10 @@ export const PENDING_TIMEOUT_MS = 30 * 60_000;
 /** A host that took a rental but never reported it running. */
 export const STARTING_TIMEOUT_MS = 15 * 60_000;
 export const KINDS: RentalKind[] = ["shell", "desktop", "browser", "mac", "w3bs"];
-/** Kinds reached over SSH with the renter's public key (a public host:port). */
+/**
+ * Kinds reached over SSH with the renter's public key: at a public host:port, and
+ * (issue #725) over the c0mpute network through `c0mpute rent ssh-proxy`.
+ */
 export const sshKind = (k: RentalKind) => k === "shell" || k === "w3bs";
 
 // Rent-a-mac (DIP 0044): a macOS VM on a dedicated Mac, by the day, at 2x our
@@ -315,7 +319,14 @@ export function view(r: Rental) {
           view_link: browseLink({ id: r.id, host: r.host_peer, secret: r.password, expiresAt: r.expires_at, mode: "view" }),
         }
       : null;
-  const connect = r.kind === "browser" ? (brow?.link ?? null) : vnc ? (desk?.link ?? null) : !h || !live ? null : `ssh -p ${h.port} ${USER}@${h.host}`;
+  // A shell over the c0mpute network (issue #725): its host's peer id and the
+  // stream token. Older orders have no secret and keep their public address only.
+  const ssh =
+    sshKind(r.kind) && live && r.host_peer && r.password
+      ? { host: r.host_peer, token: shellToken(r.id, r.password), proxy_command: proxyCommand(r.id), command: sshCommand(r.id, USER) }
+      : null;
+  const connect =
+    r.kind === "browser" ? (brow?.link ?? null) : vnc ? (desk?.link ?? null) : !live ? null : h ? `ssh -p ${h.port} ${USER}@${h.host}` : (ssh?.command ?? null);
   return {
     id: r.id,
     kind: r.kind,
@@ -335,6 +346,7 @@ export function view(r: Rental) {
     connect,
     ...(vnc && ACTIVE.includes(r.status) ? { password: r.password } : {}),
     ...(desk ? { desktop: desk } : {}),
+    ...(ssh ? { ssh } : {}),
     ...(r.kind === "browser"
       ? {
           price_usd_per_minute: BROWSER_PRICE_USD_PER_MINUTE,
@@ -380,6 +392,8 @@ export type HostState = {
   rates?: { desktop?: number };
   /** VM desktops ready on this host (DIP 0049). */
   desktops?: string[];
+  /** This node carries SSH over the c0mpute network (issue #725): it may host shells with no public address. */
+  ssh_net?: boolean;
   rentals: { id: string; status: string; address?: string | null; expires?: number | null; error?: string | null }[];
 };
 
@@ -397,6 +411,7 @@ export function parseHostState(raw: unknown): HostState | null {
     mac_free: Math.max(0, Math.min(1, Number(o.mac_free) || 0)),
     rates: validRate(rates.desktop) ? { desktop: rates.desktop } : {},
     desktops: Array.isArray(o.desktops) ? o.desktops.filter((k): k is string => typeof k === "string" && (DESKTOP_FLAVORS as readonly string[]).includes(k)).slice(0, 8) : [],
+    ssh_net: o.ssh_net === true,
     rentals: rentals
       .slice(0, 200)
       .filter((x): x is Record<string, unknown> => !!x && typeof x === "object" && typeof (x as Record<string, unknown>).id === "string")
@@ -763,7 +778,8 @@ export function createRentalsService(d: RentalsDeps) {
         ip_bucket: desktop ? ip : null,
         egress: browser ? "direct" : null,
         ssh_key: sshKey,
-        password: kind === "desktop" || mac ? randomBytes(12).toString("base64url") : browser ? randomBytes(24).toString("base64url") : null,
+        // A shell's secret derives its network SSH token (issue #725); the host gets it, the renter never sees it.
+        password: kind === "desktop" || mac ? randomBytes(12).toString("base64url") : browser || sshKind(kind) ? randomBytes(24).toString("base64url") : null,
         price_usd_per_day: browser || desktop ? 0 : price,
         terms: mac ? `${MAC_TERMS_VERSION}:${t}` : null,
         extensions: extensions && (extensions.on.length || extensions.off.length) ? JSON.stringify(extensions) : null,
@@ -974,6 +990,11 @@ export function createRentalsService(d: RentalsDeps) {
           if (!state.kinds.includes(p.kind)) continue;
           if (p.kind === "browser" && d.browserHosts && !d.browserHosts().includes(peer)) continue;
           if (p.kind === "mac" && macFree <= 0) continue;
+          // A host with no public address (it reports ssh_net and no host) takes a shell only
+          // with the secret that admits the renter over the c0mpute network (issue #725):
+          // an order from before secrets would have no way in there. Older nodes never
+          // report a shell kind without a public address.
+          if (sshKind(p.kind) && state.ssh_net && !state.host && !p.password) continue;
           // A metered desktop goes to the cheapest ready host at or under the renter's price.
           const desk = metered(p);
           // A VM desktop goes only to a host that has that environment ready, and competes on price only with such hosts.
@@ -981,7 +1002,10 @@ export function createRentalsService(d: RentalsDeps) {
           const rivals = p.desktop ? known.filter((h) => (h.desktops ?? []).includes(p.desktop!)) : known;
           if (desk && !desktopHostFor(p, { peer, rate: deskRate }, rivals, t.getTime())) continue;
           const until = p.kind === "browser" || desk ? t.getTime() + BROWSER_START_GRACE_MS : t.getTime() + p.days * DAY_MS;
-          const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until), ...(desk ? { usd_per_hour: deskRate } : {}) }, ["pending"]);
+          // A shell going to an older node (no ssh_net) drops its secret: that node cannot admit
+          // SSH over the c0mpute network, so the renter is shown its public address only.
+          const noNet = sshKind(p.kind) && !state.ssh_net ? { password: null } : {};
+          const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until), ...(desk ? { usd_per_hour: deskRate } : {}), ...noNet }, ["pending"]);
           if (got?.status === "starting" && got.host_peer === peer) {
             free--;
             if (p.kind === "mac") macFree--;

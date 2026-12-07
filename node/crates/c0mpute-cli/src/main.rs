@@ -2374,6 +2374,9 @@ fn main() -> Result<()> {
         );
     } else if matches!(&cli.command, Some(Cmd::Git { .. })) {
         c0mpute_core::init_tracing_with("warn")?;
+    } else if matches!(&cli.command, Some(Cmd::Rent { args }) if args.iter().any(|a| a == "ssh-proxy" || a == "ssh")) {
+        // `ssh` shows our stderr in the terminal: only warnings, not node logs.
+        c0mpute_core::init_tracing_with("warn")?;
     } else {
         init_tracing()?;
     }
@@ -3310,6 +3313,11 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // Browser sessions (DIP 0041): CDP over the c0mpute network.
             if rent_host && let Err(e) = c0mpute_core::browse::serve_sessions(sup.libp2p.clone()) {
                 eprintln!("rent: cannot accept browser sessions: {e:#}");
+            }
+            // Rented shells (issue #725): SSH over the c0mpute network, so a
+            // host with no public address can rent them out too.
+            if rent_host && let Err(e) = c0mpute_core::shell::serve_sessions(sup.libp2p.clone()) {
+                eprintln!("rent: cannot accept shell sessions: {e:#}");
             }
             sup.run().await
         }

@@ -53,7 +53,7 @@ const MAX_SESSIONS_PER_DESKTOP: usize = 8;
 /// Bridge sessions one gateway carries at once.
 const MAX_BRIDGE_SESSIONS: usize = 64;
 
-fn is_hex(s: &str, len: usize) -> bool {
+pub(crate) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -63,7 +63,7 @@ pub fn access_token(rental_id: &str, password: &str) -> String {
 }
 
 /// Constant-time equality for two tokens.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -166,11 +166,17 @@ pub async fn pipe<S: AsyncRead + AsyncWrite + Unpin + Send>(s: S, tcp: tokio::ne
 
 /// Open a session to a desktop: dial the host, open the stream, shake hands.
 pub async fn open_session(net: &Libp2pNetwork, host_peer: &str, id: &str, token: &str, timeout: Duration) -> Result<P2pStream> {
+    open_stream(net, PROTOCOL, host_peer, id, token, timeout).await
+}
+
+/// Dial the host, open a stream on `protocol` and send the [`Hello`]. Shared
+/// by the desktop ([`PROTOCOL`]) and the shell ([`crate::shell::PROTOCOL`]).
+pub async fn open_stream(net: &Libp2pNetwork, protocol: StreamProtocol, host_peer: &str, id: &str, token: &str, timeout: Duration) -> Result<P2pStream> {
     let peer: PeerId = host_peer.parse().context("host is not a peer id")?;
     // A fresh node (`c0mpute rent cdp|connect`) may not know the host's
     // addresses yet: dial it (DHT lookup if needed) before opening the stream.
     net.reach(peer, timeout).await.context("could not reach the host over the c0mpute network")?;
-    let mut s = tokio::time::timeout(timeout, async { net.stream_control().open_stream(peer, PROTOCOL).await.map_err(|e| anyhow!("{e}")) })
+    let mut s = tokio::time::timeout(timeout, async { net.stream_control().open_stream(peer, protocol).await.map_err(|e| anyhow!("{e}")) })
         .await
         .context("timed out reaching the host")??;
     client_handshake(&mut s, id, token).await?;
@@ -312,6 +318,9 @@ pub struct BridgeHello {
 #[derive(Clone)]
 struct Bridge {
     net: Arc<Libp2pNetwork>,
+    /// The stream the bridge opens: [`PROTOCOL`] for `/desktop/v1/ws`,
+    /// [`crate::shell::PROTOCOL`] for `/shell/v1/ws`.
+    protocol: StreamProtocol,
     slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -320,11 +329,19 @@ struct Bridge {
 /// [`PROTOCOL`] stream to that host, answers `ok` (or closes with the reason)
 /// and then carries binary RFB frames both ways. The token travels inside the
 /// TLS socket, never in the URL.
+///
+/// `GET /shell/v1/ws` is the same bridge for a rented shell's SSH (issue #725,
+/// [`crate::shell`]): same hello, same checks, a [`crate::shell::PROTOCOL`]
+/// stream. The bridge carries bytes only; SSH runs end to end between the
+/// renter's client and the box, so the renter's key never reaches a gateway.
+/// Both share one pool of [`MAX_BRIDGE_SESSIONS`].
 pub fn router(net: Arc<Libp2pNetwork>) -> axum::Router {
     use axum::routing::get;
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_BRIDGE_SESSIONS));
     axum::Router::new()
         .route("/desktop/v1/ws", get(ws_upgrade))
-        .with_state(Bridge { net, slots: Arc::new(tokio::sync::Semaphore::new(MAX_BRIDGE_SESSIONS)) })
+        .with_state(Bridge { net: net.clone(), protocol: PROTOCOL, slots: slots.clone() })
+        .merge(axum::Router::new().route(crate::shell::BRIDGE_PATH, get(ws_upgrade)).with_state(Bridge { net, protocol: crate::shell::PROTOCOL, slots }))
 }
 
 async fn ws_upgrade(axum::extract::State(b): axum::extract::State<Bridge>, ws: axum::extract::ws::WebSocketUpgrade) -> axum::response::Response {
@@ -351,7 +368,7 @@ async fn bridge_session(b: Bridge, mut ws: axum::extract::ws::WebSocket) -> Resu
         let _ = ws.send(close("bad hello".into())).await;
         bail!("bad hello");
     }
-    let stream = match open_session(&b.net, &hello.w, &hello.id, &hello.token, Duration::from_secs(30)).await {
+    let stream = match open_stream(&b.net, b.protocol.clone(), &hello.w, &hello.id, &hello.token, Duration::from_secs(30)).await {
         Ok(s) => s,
         Err(e) => {
             let _ = ws.send(close(format!("{e:#}"))).await;
@@ -395,7 +412,7 @@ async fn bridge_session(b: Bridge, mut ws: axum::extract::ws::WebSocket) -> Resu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -458,13 +475,13 @@ mod tests {
         assert_eq!(&e, b"ping");
     }
 
-    fn duplex() -> (Compat<tokio::io::DuplexStream>, Compat<tokio::io::DuplexStream>) {
+    pub(crate) fn duplex() -> (Compat<tokio::io::DuplexStream>, Compat<tokio::io::DuplexStream>) {
         let (a, b) = tokio::io::duplex(64 * 1024);
         (Compat(a), Compat(b))
     }
 
     /// Minimal tokio -> futures-io adapter (no tokio-util dependency).
-    struct Compat<T>(T);
+    pub(crate) struct Compat<T>(pub(crate) T);
     impl<T: tokio::io::AsyncRead + Unpin> futures::AsyncRead for Compat<T> {
         fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
             let mut rb = tokio::io::ReadBuf::new(buf);
