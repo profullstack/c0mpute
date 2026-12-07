@@ -125,10 +125,11 @@ pub const FREE_AGENTS: &[&str] = &[
 ];
 
 /// Networks whose callers are the operator's own: loopback, private ranges,
-/// the CGNAT range tailnets use. Matched against the caller's address as the
-/// gateway resolves it (the TCP peer, or the forwarded address when the peer
-/// is itself one of these). A box's public address is deliberately not here:
-/// a relay on the same box reaches the gateway from it on strangers' behalf.
+/// the CGNAT range tailnets use. Matched against the TCP peer, and only for a
+/// direct call: a request a proxy passed on (it carries X-Forwarded-For,
+/// X-Real-IP, Forwarded or X-Forwarded-Host) is a stranger's. A box's public
+/// address is deliberately not here: a relay on the same box reaches the
+/// gateway from it on strangers' behalf.
 pub fn default_exempt_cidrs() -> Vec<String> {
     [
         "127.0.0.0/8",

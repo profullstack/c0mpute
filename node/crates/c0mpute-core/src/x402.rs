@@ -130,8 +130,9 @@ pub struct X402Config {
     /// or a prefix when it ends in `/`.
     #[serde(default)]
     pub extra_open_paths: Vec<String>,
-    /// Callers on these networks are never charged (the operator's own
-    /// services). Default: loopback, private ranges and 100.64.0.0/10.
+    /// Direct callers on these networks are never charged (the operator's
+    /// own services; a request a proxy passed on never counts as one).
+    /// Default: loopback, private ranges and 100.64.0.0/10.
     #[serde(default = "botgate::default_exempt_cidrs")]
     pub exempt_cidrs: Vec<String>,
     /// Send per-app, per-bot counts (challenged, paid, allowed) to CrawlProof
@@ -596,9 +597,7 @@ impl HostingGate {
             count(Outcome::Attempt);
             return gw.handle_parts(path, query, h).map(|r| self.decorate(r));
         }
-        let from_own_network = client_addr(peer, h, &policy.exempt)
-            .map(|ip| policy.exempt.iter().any(|n| n.contains(ip)))
-            .unwrap_or(false);
+        let from_own_network = is_direct_from(peer, h, &policy.exempt);
         if from_own_network || botgate::allow_reason(method, inner, h, &policy.extra_open_paths).is_some() {
             count(Outcome::Allowed);
             return None;
@@ -742,22 +741,21 @@ fn is_address(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok()
 }
 
-/// The caller's address: the TCP peer, or the forwarded address when the
-/// peer is one of the operator's own networks (a proxy on this box or
-/// tailnet). An unknown peer with no forwarded address is nobody's.
-fn client_addr(peer: Option<IpAddr>, h: &HeaderMap, own: &[Net]) -> Option<IpAddr> {
-    let peer = peer.map(|p| p.to_canonical());
-    let trusted = peer.map(|p| own.iter().any(|n| n.contains(p))).unwrap_or(false);
-    if !trusted {
-        return peer;
-    }
-    let fwd = x402_gateway::client_ip(h);
-    if fwd.is_empty() {
-        peer
-    } else {
-        // A forwarded address that does not parse is not one of ours.
-        fwd.parse::<IpAddr>().ok().map(|i| i.to_canonical()).or(Some(IpAddr::from([0, 0, 0, 0])))
-    }
+/// Headers a proxy adds when it passes on someone else's request.
+const FORWARDING_HEADERS: &[&str] = &["x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host"];
+
+/// Whether this is a direct call from the operator's own networks: the TCP
+/// peer is on one of them and no proxy passed the request on.
+///
+/// A request that came through a proxy (nginx, Caddy, the Moshpit edge, the
+/// pit.world relay) is a stranger's, whatever address it claims: not every
+/// hop overwrites `X-Real-IP` / `X-Forwarded-For`, so a crawler can send
+/// `X-Real-IP: 127.0.0.1` and have it carried through. Our own services that
+/// go through a public name leave from a public address, which was never
+/// exempt, so nothing of ours depends on a forwarded address.
+fn is_direct_from(peer: Option<IpAddr>, h: &HeaderMap, own: &[Net]) -> bool {
+    let Some(peer) = peer.map(|p| p.to_canonical()) else { return false };
+    own.iter().any(|n| n.contains(peer)) && !FORWARDING_HEADERS.iter().any(|n| h.contains_key(*n))
 }
 
 /// axum middleware: `router.layer(from_fn_with_state(gate, x402::gate))`.
@@ -1183,6 +1181,26 @@ mod tests {
         let mut lie = ua(GPTBOT);
         lie.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
         assert_eq!(g.check_request(&Method::GET, APP, None, &lie, Some(public)).expect("liar").status(), 402);
+        // ... nor through one of our own proxies: a hop that copies headers
+        // (the Moshpit edge) would carry a forged X-Real-IP straight through
+        for (k, v) in [
+            ("x-real-ip", "127.0.0.1"),
+            ("x-forwarded-for", "10.0.0.5"),
+            ("x-forwarded-for", "127.0.0.1, 127.0.0.1"),
+            ("forwarded", "for=127.0.0.1"),
+            ("x-forwarded-host", "ghost.writer.pit.world"),
+        ] {
+            let mut forged = ua(GPTBOT);
+            forged.insert(k, v.parse().unwrap());
+            for peer in ["127.0.0.1", "100.79.224.95"] {
+                let peer: IpAddr = peer.parse().unwrap();
+                assert_eq!(
+                    g.check_request(&Method::GET, APP, None, &forged, Some(peer)).expect("forged").status(),
+                    402,
+                    "{k}: {v} via {peer}"
+                );
+            }
+        }
         // the same crawler on an ordinary page pays
         assert_eq!(g.check(APP, None, &ua(GPTBOT)).expect("page").status(), 402);
         let snap = g.stats.snapshot();

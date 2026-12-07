@@ -67,10 +67,13 @@ Even with a user agent on a charged list, a request is served when it is:
 - **an IndexNow key file**: `/<key>.txt` at the root;
 - **on your own list**: `extra_open_paths`;
 - **from your own network**: `exempt_cidrs`, by default loopback, the private
-  ranges and `100.64.0.0/10` (tailnets). The address is the TCP peer, or the
-  forwarded address when the peer is itself on one of these networks. A box's
-  public address is not on the list, because a relay on the same box speaks
-  from it for strangers.
+  ranges and `100.64.0.0/10` (tailnets). Only a direct call counts: the TCP
+  peer is on one of these networks and the request carries no
+  `X-Forwarded-For`, `X-Real-IP`, `Forwarded` or `X-Forwarded-Host`. A request
+  a proxy passed on is a stranger's whatever address it claims, because not
+  every hop overwrites those headers and a crawler can forge
+  `X-Real-IP: 127.0.0.1`. A box's public address is not on the list, because a
+  relay on the same box speaks from it for strangers.
 
 Paths are matched inside the app or site: `/a/<app>/robots.txt` and
 `https://your.name/robots.txt` are the same path.
