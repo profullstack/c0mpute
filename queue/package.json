@@ -1,6 +1,6 @@
 {
   "name": "@c0mpute/queue",
-  "version": "0.3.180",
+  "version": "0.3.181",
   "private": true,
   "description": "c0mpute distributed job queue: Hono coordinator on PostgreSQL, pull workers, CLI, MCP and PWA. Pilot workload: FFmpeg whole-file transcoding.",
   "type": "module",

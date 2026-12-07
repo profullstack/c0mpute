@@ -1,6 +1,6 @@
 {
   "name": "@profullstack/c0mpute-git-coinpay",
-  "version": "0.3.180",
+  "version": "0.3.181",
   "description": "CoinPay invoice requests over signed c0mpute messages for P2P Git repositories",
   "license": "MIT",
   "type": "module",
