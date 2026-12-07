@@ -42,7 +42,7 @@ gets every job type the release knows. (Before 2026-12-04 this script wrote `rol
 
 **It always leaves 20 GiB of the disk free.** Storage and hosting are capped at the size above, the node
 refuses any write that would leave less than 20 GiB free (a tenth of the disk on a small one), and from node
-0.3.173 it also gives copies back when something else fills the disk: the ones other nodes hold too, never
+0.3.174 it also gives copies back when something else fills the disk: the ones other nodes hold too, never
 the last copy of anything. `C0MPUTE_STORAGE_MIN_FREE_GB` changes the number.
 
 **It also turns sleep off** (`systemctl mask sleep.target suspend.target hibernate.target
