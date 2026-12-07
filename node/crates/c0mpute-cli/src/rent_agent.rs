@@ -73,7 +73,8 @@ fn site(cfg: &c0mpute_core::Config) -> String {
 
 /// The JSON state a poll reports. `mac_free` is 1 when this Mac can take a
 /// lessee now (Apple SLA: one at a time, held for the whole paid period).
-pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report], running: usize, mac_free: u32) -> Value {
+/// `running` counts rentals, `sandboxes` running sandbox processes (DIP 0055).
+pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report], running: usize, sandboxes: usize, mac_free: u32) -> Value {
     let mut state = json!({
         "v": 1,
         "ready": r.ready(),
@@ -88,6 +89,10 @@ pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report
         // site may give it shells with no public address. Older nodes omit it.
         "ssh_net": true,
     });
+    // Room for sandbox processes (DIP 0055), counted apart from rentals; absent: none offered.
+    if r.kinds.contains(&rent::Kind::Sandbox) {
+        state["sandbox_free"] = json!((cfg.max_sandboxes as usize).saturating_sub(sandboxes));
+    }
     // The VM desktops ready here (DIP 0049); absent means the container desktop only.
     if !r.desktops.is_empty() {
         state["desktops"] = json!(r.desktops);
@@ -138,17 +143,20 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
     let site = site(cfg);
     let now = now_s();
     let reports = rent::reports(&mut state, ready.host.as_deref(), now);
-    let running = state.values().filter(|l| l.status == "running").count();
-    let st = with_reachability(poll_state(ready, &cfg.rent, &reports, running, c0mpute_core::rent_mac::free_slots(&state, now)), REACH.get().map(|f| f())).to_string();
+    let running = state.values().filter(|l| l.status == "running" && l.kind != rent::Kind::Sandbox).count();
+    let sandboxes = state.values().filter(|l| l.status == "running" && l.kind == rent::Kind::Sandbox).count();
+    let st = with_reachability(poll_state(ready, &cfg.rent, &reports, running, sandboxes, c0mpute_core::rent_mac::free_slots(&state, now)), REACH.get().map(|f| f())).to_string();
     let msg = poll_message_with_state(&site, &peer_id, now, &st);
     let v = signed_post(&site, "/api/v1/nodes/rentals", json!({"peer_id": peer_id, "ts": now, "state": st}), &msg).await?;
     let desired: Vec<Desired> = serde_json::from_value(v["rentals"].clone()).unwrap_or_default();
+    let owner = owner_hex(&dir);
     if !ready.ready() {
         // Still stop what must stop, never start anything.
         let stops: Vec<Desired> = desired.iter().filter(|d| d.action == "stop").cloned().collect();
         rent::reconcile(&stops, &mut state, &rent::RentConfig { max_rentals: 0, ..cfg.rent.clone() }, now_s()).await;
         rent::save_state(&path, &state)?;
         admit_desktops(&state, &desired);
+        publish_previews(owner.as_deref(), &state);
         return Ok(false);
     }
     let before = state.clone();
@@ -158,7 +166,20 @@ async fn poll_once(cfg: &c0mpute_core::Config, ready: &Readiness) -> Result<bool
     rent::reconcile(&desired, &mut state, &rc, now_s()).await;
     rent::save_state(&path, &state)?;
     admit_desktops(&state, &desired);
+    publish_previews(owner.as_deref(), &state);
     Ok(state != before)
+}
+
+/// This node's ed25519 identity key in hex: the owner its sandbox previews'
+/// app ids are bound to (DIP 0055).
+fn owner_hex(dir: &std::path::Path) -> Option<String> {
+    let kp = c0mpute_net::identity::load_or_create(dir).ok()?;
+    Some(hex::encode(kp.public().try_into_ed25519().ok()?.to_bytes()))
+}
+
+/// Serve the previews of the sandbox processes running here (and only those).
+fn publish_previews(owner: Option<&str>, state: &rent::State) {
+    c0mpute_core::rent_sandbox::set_previews(owner.map(|o| c0mpute_core::rent_sandbox::preview_map(o, state)).unwrap_or_default());
 }
 
 /// Keep the desktop session admit list current: running desktops here, with
@@ -212,23 +233,29 @@ mod tests {
     #[test]
     fn state_reports_readiness_and_rentals() {
         let r = Readiness { docker: true, guard: true, host: Some("203.0.113.9".into()), kinds: vec![rent::Kind::Shell], desktops: vec![], reason: None, mac: None };
-        let rep = vec![rent::Report { id: "rent_aaaaaaaa".into(), status: "running".into(), address: Some("203.0.113.9:28000".into()), expires: Some(9), error: None }];
-        let v = poll_state(&r, &rent::RentConfig::default(), &rep, 1, 1);
+        let rep = vec![rent::Report { id: "rent_aaaaaaaa".into(), status: "running".into(), address: Some("203.0.113.9:28000".into()), expires: Some(9), error: None, sandbox: None }];
+        let v = poll_state(&r, &rent::RentConfig::default(), &rep, 1, 0, 1);
         assert_eq!(v["ready"], true);
         // No desktop rate set: none is reported (the site uses its default).
         assert!(v.get("rates").is_none());
         let priced = rent::RentConfig { desktop_usd_per_hour: Some(0.1), ..Default::default() };
-        assert_eq!(poll_state(&r, &priced, &rep, 1, 1)["rates"]["desktop"], 0.1);
+        assert_eq!(poll_state(&r, &priced, &rep, 1, 0, 1)["rates"]["desktop"], 0.1);
         let bad = rent::RentConfig { desktop_usd_per_hour: Some(-1.0), ..Default::default() };
-        assert!(poll_state(&r, &bad, &rep, 1, 1).get("rates").is_none());
+        assert!(poll_state(&r, &bad, &rep, 1, 0, 1).get("rates").is_none());
         assert_eq!(v["free"], 3);
         assert_eq!(v["mac_free"], 0, "only a host that offers mac reports a free Mac");
         assert_eq!(v["kinds"], json!(["shell"]));
         assert_eq!(v["rentals"][0]["address"], "203.0.113.9:28000");
         assert!(v.get("desktops").is_none(), "no VM desktops: nothing reported");
+        assert!(v.get("sandbox_free").is_none(), "no sandbox kind: no room reported");
+        let sbx = Readiness { kinds: vec![rent::Kind::Shell, rent::Kind::Sandbox], ..r.clone() };
+        let sv = poll_state(&sbx, &rent::RentConfig::default(), &rep, 1, 2, 1);
+        assert_eq!(sv["sandbox_free"], 6, "8 sandbox slots, 2 used");
+        assert_eq!(sv["free"], 3, "processes do not use rental slots");
+        assert_eq!(sv["kinds"], json!(["shell", "sandbox"]));
         assert_eq!(v["ssh_net"], true, "this node carries SSH over the c0mpute network");
         let vm = Readiness { desktops: vec!["xfce".into(), "kde".into()], ..r.clone() };
-        assert_eq!(poll_state(&vm, &rent::RentConfig::default(), &rep, 1, 1)["desktops"], json!(["xfce", "kde"]));
+        assert_eq!(poll_state(&vm, &rent::RentConfig::default(), &rep, 1, 0, 1)["desktops"], json!(["xfce", "kde"]));
         // Issue #799: reachability rides along once the swarm is up, and is absent before.
         assert!(with_reachability(v.clone(), None).get("direct").is_none());
         assert_eq!(with_reachability(v.clone(), Some(false))["direct"], false);
@@ -238,8 +265,8 @@ mod tests {
     #[test]
     fn a_running_mac_is_admitted_at_its_vm_address() {
         let mut st = rent::State::new();
-        st.insert("rent_mac00001".into(), rent::Local { id: "rent_mac00001".into(), kind: rent::Kind::Mac, port: 5900, addr: Some("192.168.64.7:5900".into()), expires: 9, status: "running".into(), error: None, ended_at: None });
-        let d = vec![Desired { id: "rent_mac00001".into(), kind: rent::Kind::Mac, action: "run".into(), expires: 9, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None }];
+        st.insert("rent_mac00001".into(), rent::Local { id: "rent_mac00001".into(), kind: rent::Kind::Mac, port: 5900, addr: Some("192.168.64.7:5900".into()), expires: 9, status: "running".into(), error: None, ended_at: None, sbx: None });
+        let d = vec![Desired { id: "rent_mac00001".into(), kind: rent::Kind::Mac, action: "run".into(), expires: 9, ssh_key: None, password: Some("Correct-Horse-9".into()), extensions: vec![], extensions_off: vec![], desktop: None, user: None, sandbox: None }];
         assert_eq!(mac_admits(&st, &d), vec![("rent_mac00001".to_string(), "192.168.64.7:5900".parse().unwrap(), "Correct-Horse-9".to_string(), 9)]);
         assert!(mac_admits(&st, &[]).is_empty(), "no password in this poll: not admitted");
         assert!(admits(&st, &d, rent::Kind::Desktop).is_empty());
@@ -248,8 +275,8 @@ mod tests {
     #[test]
     fn a_running_shell_is_admitted_with_its_secret() {
         let mut st = rent::State::new();
-        st.insert("rent_shel0001".into(), rent::Local { id: "rent_shel0001".into(), kind: rent::Kind::Shell, port: 28007, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None });
-        let run = |pw: Option<&str>| vec![Desired { id: "rent_shel0001".into(), kind: rent::Kind::Shell, action: "run".into(), expires: 9, ssh_key: Some("ssh-ed25519 AAAA".into()), password: pw.map(str::to_string), extensions: vec![], extensions_off: vec![], desktop: None, user: None }];
+        st.insert("rent_shel0001".into(), rent::Local { id: "rent_shel0001".into(), kind: rent::Kind::Shell, port: 28007, addr: None, expires: 9, status: "running".into(), error: None, ended_at: None, sbx: None });
+        let run = |pw: Option<&str>| vec![Desired { id: "rent_shel0001".into(), kind: rent::Kind::Shell, action: "run".into(), expires: 9, ssh_key: Some("ssh-ed25519 AAAA".into()), password: pw.map(str::to_string), extensions: vec![], extensions_off: vec![], desktop: None, user: None, sandbox: None }];
         assert_eq!(admits(&st, &run(Some("Correct-Horse-Battery-9")), rent::Kind::Shell), vec![("rent_shel0001".to_string(), 28007, "Correct-Horse-Battery-9".to_string(), 9)]);
         assert!(admits(&st, &run(None), rent::Kind::Shell).is_empty(), "an older order with no secret: public address only");
         st.get_mut("rent_shel0001").unwrap().status = "stopped".into();

@@ -48,6 +48,7 @@ pub mod gameserver;
 pub mod rtc_relay;
 pub mod rent;
 pub mod rent_mac;
+pub mod rent_sandbox;
 pub mod shell;
 pub mod exec;
 pub mod dbml;

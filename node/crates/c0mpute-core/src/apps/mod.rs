@@ -3643,10 +3643,38 @@ impl Apps {
         if let Some(p) = prefix {
             env.headers.push(("x-forwarded-prefix".into(), p));
         }
+        // A sandbox process preview (DIP 0055): no record, an app id bound to
+        // the key of the rent host that runs it, found through c0mpute.com.
+        if self.record(app_id).await.is_none()
+            && let Some(peer) = crate::rent_sandbox::resolve_preview(app_id).await
+        {
+            return self.forward_preview(&peer, &env).await;
+        }
         match mode {
             Some(stream::Mode::Upgrade(_)) if on_upgrade.is_none() => self.forward(env).await,
             Some(m) => self.forward_stream(env, m, on_upgrade).await,
             None => self.forward(env).await,
+        }
+    }
+
+    /// Send a sandbox preview request to the rent host that runs it (buffered;
+    /// WebSockets and streams are not carried for previews).
+    async fn forward_preview(&self, peer: &str, req: &proxy::HttpReq) -> Response {
+        if peer == self.0.me {
+            return proxy::into_response(crate::rent_sandbox::serve_preview(req).await);
+        }
+        let (Ok(pid), Ok(body)) = (peer.parse::<c0mpute_net::PeerId>(), serde_json::to_vec(req)) else {
+            return proxy::unavailable("bad preview host");
+        };
+        match self.0.net.rpc(pid, crate::rent_sandbox::PREVIEW_RPC, body).await {
+            Ok(b) => match serde_json::from_slice::<proxy::HttpResp>(&b) {
+                Ok(r) => proxy::into_response(r),
+                Err(_) => proxy::unavailable("the preview's host sent a malformed answer"),
+            },
+            Err(e) => {
+                debug!(app = %req.app_id, %peer, err = %e, "apps: preview forward failed");
+                proxy::unavailable("the sandbox process behind this preview did not answer")
+            }
         }
     }
 

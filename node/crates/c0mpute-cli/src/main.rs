@@ -3421,6 +3421,11 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             if rent_host && let Err(e) = c0mpute_core::shell::serve_sessions(sup.libp2p.clone()) {
                 eprintln!("rent: cannot accept shell sessions: {e:#}");
             }
+            // Sandbox process previews (DIP 0055): gateways forward
+            // /a/<app_id>/ requests here for the processes this host runs.
+            if rent_host {
+                c0mpute_core::rent_sandbox::serve_previews(&sup.libp2p);
+            }
             sup.run().await
         }
     }
