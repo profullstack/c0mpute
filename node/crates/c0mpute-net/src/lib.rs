@@ -27,6 +27,7 @@ pub mod scallion_clients;
 pub mod scallion_frames;
 pub mod scallion_handshake;
 pub mod scallion_link;
+pub mod scallion_openvpn;
 pub mod scallion_participation;
 pub mod scallion_paths;
 pub mod scallion_relay;

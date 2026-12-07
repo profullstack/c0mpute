@@ -1007,15 +1007,29 @@ c0mpute bench --threads 1,8,32         # your own thread ladder`}
         <P>
           <Link href="/scallion">Scallion Network</Link> is the privacy
           routing layer: three-hop circuits with two client modes, native and
-          OpenVPN Connect. It is a foundation, not a working VPN: neither mode
-          carries traffic yet, and these commands only report what is missing.
-          They start no tunnel, open no listener and change no routes.
+          OpenVPN Connect. It is not a VPN product and not production-ready:
+          both modes report not ready. These commands only report what is
+          missing; they start no tunnel, open no listener and change no routes.
         </P>
         <Code>
 {`c0mpute scallion modes                         # both modes: ready or the blockers
 c0mpute scallion modes --json
 c0mpute scallion doctor --mode native          # one mode (default: native)
 c0mpute scallion doctor --mode openvpn --json`}
+        </Code>
+        <P>
+          Experimental and off by default: an OpenVPN entry gateway an
+          operator runs on a Linux box for their own devices (stock OpenVPN
+          Connect). TCP goes through three-hop circuits with DNS resolved at
+          the exit, other UDP is dropped, IPv6 is blocked, and there is no
+          direct fallback. The gateway sees each device&apos;s IP address. See{" "}
+          <Link href="/scallion#openvpn-gateway">the gateway section</Link>.
+        </P>
+        <Code>
+{`c0mpute scallion openvpn on                    # opt in (needs a stock openvpn 2.5+)
+c0mpute scallion openvpn serve                 # foreground gateway
+c0mpute scallion openvpn profile --host gw.example.org --name phone
+c0mpute scallion openvpn status | stop | off`}
         </Code>
         <P>
           What works today is independent bootstrap: a node joins without an

@@ -1,16 +1,19 @@
 # Scallion Network: native and OpenVPN client modes
 
-**Status:** client compatibility foundations, not a running VPN.
-The current `c0mpute` binary does **not** redirect traffic, run a
-layered-encrypted Scallion circuit, provide a local TUN device, run an
-OpenVPN server, or offer a downloadable production `.ovpn` file.
+**Status:** experimental pieces, not a running VPN and not
+production-ready. The `c0mpute` binary has an experimental loopback SOCKS5
+client over three-hop circuits (`c0mpute scallion start`) and an
+experimental, opt-in OpenVPN entry gateway
+([scallion-openvpn-gateway.md](scallion-openvpn-gateway.md)). It has no
+native TUN client, and nothing here has had an independent security
+review. Both modes report **not ready**.
 
 ## Client modes
 
 | Mode | Client | Infrastructure | Current status |
 |---|---|---|---|
 | `native` | c0mpute CLI, future desktop/mobile apps | Scallion TUN -> authenticated 3-hop circuits -> opt-in exit | Not implemented |
-| `openvpn` | OpenVPN Connect on supported mobile and desktop OSes | Optional OpenVPN-protocol entry gateway -> same Scallion 3-hop circuit -> opt-in exit | Not implemented |
+| `openvpn` | OpenVPN Connect on supported mobile and desktop OSes | Optional OpenVPN-protocol entry gateway -> same Scallion 3-hop circuit -> opt-in exit | Experimental gateway, off by default, Linux hosts only; not ready (no multi-host leak tests, no independent review) |
 
 **The modes are independent.** A native client does not need OpenVPN.
 An OpenVPN Connect client does need a real OpenVPN-compatible entry
@@ -38,6 +41,20 @@ the data-plane implementation, opt-in exits, DNS leak handling and
 no-direct-fallback guarantees, successful multi-node adversarial
 integration tests and independent security review.
 
+## The experimental entry gateway
+
+`c0mpute scallion openvpn on` then `c0mpute scallion openvpn serve` runs a
+supervised stock `openvpn` server in an isolated network namespace; each
+client's TCP goes through the Scallion SOCKS5 client over three-hop
+circuits, DNS is answered by the gateway and resolved at the exit, other
+UDP is dropped, IPv6 is blocked, and there is no direct fallback.
+`c0mpute scallion openvpn profile --host <public name>` issues a per-device
+certificate profile built by `create_openvpn_gateway_profile`. **The
+gateway sees each client's IP address.** `doctor --mode openvpn` adds a
+line that the experimental gateway is available and checks its
+prerequisites, but still reports the mode not ready. Details, leak and
+kill-switch behaviour: [scallion-openvpn-gateway.md](scallion-openvpn-gateway.md).
+
 ## OpenVPN profile export primitive
 
 `c0mpute_net::scallion_clients::create_openvpn_profile` formats a
@@ -58,9 +75,12 @@ TLS certificate name and pinned CA certificate. The builder:
 
 It currently performs **PEM syntax validation only**, not X.509
 chain validation. Only an authenticated, independently verified
-provisioner may supply a trusted CA. Export should not be exposed as
-a public CLI command until the OpenVPN gateway, TLS provisioning and
-end-to-end tests are in place. The generator is also intentionally
+provisioner may supply a trusted CA. It is not exposed as a CLI command.
+The gateway's own profiles use `create_openvpn_gateway_profile` instead:
+the same host and PEM checks, a per-device certificate and key instead of
+`auth-user-pass`, and full tunnel (`redirect-gateway def1 ipv6`,
+`block-ipv6`, `dhcp-option DNS` to the gateway), because the gateway
+enforces fail-closed handling server-side. The generator is also intentionally
 conservative about hosts: it supports public IPv4 literals and ASCII
 FQDNs, not IPv6 literals, pending proper validation and testing.
 

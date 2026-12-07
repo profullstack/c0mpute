@@ -8,7 +8,7 @@ const NET = `${REPO}/blob/master/node/crates/c0mpute-net/src`;
 export const metadata = {
   title: "scallion network (VPN, experimental) — c0mpute",
   description:
-    "Scallion Network is c0mpute's experimental privacy routing layer: a three-hop route planner, an opt-in exit policy, layered encrypted hop frames, and two client modes (native and OpenVPN Connect). It is a foundation, not a working VPN yet: this page says exactly what is built and what is not.",
+    "Scallion Network is c0mpute's experimental privacy routing layer: a three-hop route planner, an opt-in exit policy, layered encrypted hop frames, and two client modes (native and OpenVPN Connect), with an experimental opt-in OpenVPN entry gateway. It is not a VPN product and not production-ready: this page says exactly what is built and what is not.",
   alternates: { canonical: "https://c0mpute.com/scallion" },
 };
 
@@ -22,17 +22,17 @@ export default function ScallionPage() {
 
       <section className="border border-[var(--color-accent-dim)] rounded-md px-4 py-3">
         <p className="text-sm leading-6 text-[var(--color-fg)]">
-          Status: experimental foundation. You cannot connect to a VPN with
-          c0mpute today.
+          Status: experimental, not production-ready, no anonymity claim.
         </p>
         <p className="text-xs text-[var(--color-dim)] mt-1 leading-6">
-          The <code>c0mpute</code> binary does not redirect your traffic, open
-          a TUN device, run an OpenVPN server or hand out a working{" "}
-          <code>.ovpn</code> file, and nothing here makes you anonymous. What
-          has shipped is the route planner, the exit policy, the hop
-          encryption primitive, the client mode contracts and a diagnostics
-          command that tells you all of this itself. We would rather say that
-          plainly than let a page imply working code.
+          Nothing here makes you anonymous and nothing has had an independent
+          security review. What exists is experimental and off by default: a
+          loopback SOCKS5 client over three-hop circuits, and an opt-in
+          OpenVPN entry gateway an operator can run for their own devices
+          (below). The <code>c0mpute</code> binary has no native TUN client,
+          and <code>c0mpute scallion doctor</code> still reports both client
+          modes as not ready. We would rather say that plainly than let a page
+          imply more than the code does.
         </p>
       </section>
 
@@ -64,7 +64,7 @@ export default function ScallionPage() {
             />
             <Row
               k="openvpn"
-              v="stock OpenVPN Connect on phones and desktops, through an operator-opted-in OpenVPN-protocol entry gateway that bridges into the same three-hop circuit. Not implemented yet."
+              v="stock OpenVPN Connect on phones and desktops, through an operator-opted-in OpenVPN entry gateway that sends TCP into the same three-hop circuits. Experimental gateway available (Linux hosts, off by default); not ready: no multi-host leak tests, no independent review."
             />
           </tbody>
         </table>
@@ -81,32 +81,85 @@ export default function ScallionPage() {
       <section className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ check it yourself ]</h2>
         <p>
-          Since v0.3.78 the CLI reports the real readiness of each mode. These
-          commands start nothing, open no listener and change no routes.
+          The CLI reports the real readiness of each mode. These commands
+          start nothing, open no listener and change no routes.
         </p>
         <CodeBlock>{`c0mpute scallion modes                         # both modes and their blockers
 c0mpute scallion modes --json
 c0mpute scallion doctor --mode native          # one mode
 c0mpute scallion doctor --mode openvpn --json`}</CodeBlock>
-        <p>What a current node prints:</p>
-        <CodeBlock>{`native: not ready
-  - audited layered-encrypted multi-hop transport is not implemented
-  - consenting exit enforcement is not connected to the data plane
+        <p>What <code>doctor --mode openvpn</code> prints (abridged):</p>
+        <CodeBlock>{`Scallion openvpn: not ready
+  - layered-encrypted multi-hop transport exists only as an unaudited experiment (no independent review, no multi-host tests)
+  - exit policy enforcement is wired into the experimental data plane but has not been reviewed
   - DNS, IPv4/IPv6 and fail-closed leak handling are not verified
   - multi-node adversarial end-to-end tests have not passed
   - independent security review is outstanding
-  - native TUN client transport is not implemented
-openvpn: not ready
-  - audited layered-encrypted multi-hop transport is not implemented
-  - consenting exit enforcement is not connected to the data plane
-  - DNS, IPv4/IPv6 and fail-closed leak handling are not verified
-  - multi-node adversarial end-to-end tests have not passed
-  - independent security review is outstanding
-  - opt-in OpenVPN protocol entry gateway is not implemented`}</CodeBlock>
+  - the opt-in OpenVPN entry gateway exists only as an experiment: not tested with stock clients across hosts, no leak tests, not reviewed
+An experimental OpenVPN entry gateway is available (not production-ready):
+  opt-in: off (the default); opt in with \`c0mpute scallion openvpn on\`
+  openvpn: 2.6.12 (/usr/sbin/openvpn)
+  namespace: ok (rootless user + network namespace)
+Not production-ready. No anonymity claim.`}</CodeBlock>
         <p className="text-[var(--color-dim)]">
           A mode turns <code>ready</code> only when the local runtime has the
           data plane, the exits, the leak handling, the tests and the review.
           A remote node advertising the right capabilities is not enough.
+        </p>
+      </section>
+
+      <section className="space-y-3 text-sm leading-7" id="openvpn-gateway">
+        <h2 className="font-semibold text-[var(--color-fg)]">[ experimental openvpn gateway ]</h2>
+        <p>
+          For operators who want their own phone or laptop to use Scallion
+          circuits through the stock OpenVPN Connect app. Off by default,
+          Linux hosts only, not a VPN product and no anonymity claim.{" "}
+          <strong>The gateway sees each device&apos;s IP address</strong> and
+          every destination it connects to, so it protects nothing from
+          whoever runs the gateway.
+        </p>
+        <CodeBlock>{`# on your Linux box (needs a stock openvpn 2.5+ that you installed yourself)
+c0mpute scallion openvpn on                 # opt in (udp 1194; --proto tcp, --port N)
+c0mpute scallion openvpn serve              # foreground; Ctrl-C to stop
+c0mpute scallion openvpn profile --host gw.example.org --name phone
+#   writes ./scallion-phone.ovpn (mode 0600, holds that device's private key)
+c0mpute scallion openvpn status`}</CodeBlock>
+        <p>
+          On the device: copy the <code>.ovpn</code> privately, import it in
+          OpenVPN Connect and connect. Turn on your platform&apos;s always-on
+          VPN or block-without-VPN setting, because while the app is
+          disconnected your OS sends traffic directly.
+        </p>
+        <table className="w-full text-left border-collapse text-xs">
+          <tbody className="divide-y divide-[var(--color-rule)]">
+            <Row
+              k="isolation"
+              v="the openvpn server runs in a new network namespace with no interface to the outside world. Its only way out is the gateway's userspace TCP/IP stack. The host's routes, firewall and DNS resolver are never touched. The gateway supervises the openvpn binary it finds and never installs one."
+            />
+            <Row
+              k="TCP"
+              v="every connection becomes a SOCKS5 CONNECT to the Scallion client on loopback, so it leaves through a three-hop circuit. No circuit, no connection: there is no direct fallback. Private and reserved destinations are refused."
+            />
+            <Row
+              k="DNS"
+              v="answered by the gateway, never by the host resolver: a name gets a synthetic 198.18.x.y address and connections to it go to the exit by name, so the exit resolves it. Queries to any resolver on port 53 are answered the same way."
+            />
+            <Row
+              k="UDP, IPv6"
+              v="UDP other than DNS is dropped (QUIC falls back to TCP; voice, games and NTP do not work). IPv6 is blocked on both ends (block-ipv6). Ping is dropped."
+            />
+            <Row
+              k="devices"
+              v="each device gets its own certificate from the gateway's own CA (30 days by default); the server runs no scripts and checks no passwords. No revocation list yet: openvpn reset replaces the CA and cuts every device off."
+            />
+          </tbody>
+        </table>
+        <p className="text-[var(--color-dim)]">
+          Not done: tests with stock clients across independent hosts, leak
+          and chaos tests, the independent security review, revocation and
+          per-device circuit isolation. Until those exist{" "}
+          <code>doctor --mode openvpn</code> says not ready. Details:{" "}
+          <a href={`${DOCS}/scallion-openvpn-gateway.md`}>scallion-openvpn-gateway</a>.
         </p>
       </section>
 
@@ -135,8 +188,8 @@ openvpn: not ready
               v="relays publish a descriptor signed by their node identity (Noise key, roles, exit ports, expiry); the client builds a circuit hop by hop with Noise NK, so each relay is authenticated, the client stays anonymous to it and keys are forward secret; each hop learns only its neighbours; replayed, reordered and tampered cells are handled. Tested on a simulated three-relay network; not wired to real connections and not reviewed."
             />
             <Row
-              k="OpenVPN profile builder"
-              v="formats a .ovpn for a provisioned, trusted OpenVPN server: pinned CA, certificate name and EKU checks, no embedded secrets, no directive injection. A library function only; it is not exposed as a command until a gateway exists."
+              k="OpenVPN profiles"
+              v="c0mpute scallion openvpn profile writes a .ovpn for your own gateway: pinned CA, server certificate name and EKU checks, a per-device certificate, full tunnel with IPv6 blocked and DNS pointed at the gateway, no directive injection, and a comment block that says the gateway sees the device's IP."
             />
             <Row
               k="independent bootstrap"
@@ -176,7 +229,7 @@ C0MPUTE_BOOTSTRAP_MODE=offline c0mpute worker start`}</CodeBlock>
           <li>Circuits carried over real peer streams through three independent nodes, with a stream layer and per-circuit limits.</li>
           <li>The exit role: operator consent, destination policy, quotas and abuse controls, connected to the data plane.</li>
           <li>The native TUN client, with routes, DNS and IPv6 handled per platform and a fail-closed kill switch.</li>
-          <li>The opt-in OpenVPN gateway, then signed working <code>.ovpn</code> profiles for stock OpenVPN Connect.</li>
+          <li>The opt-in OpenVPN gateway tested end to end with stock OpenVPN Connect on phones and desktops across independent hosts (the experimental gateway exists; these tests do not yet).</li>
           <li>Multi-node tests under forced node and exit failures, with DNS and IP leak checks.</li>
           <li>An independent security review before any anonymity claim or public use.</li>
         </ol>
@@ -209,6 +262,7 @@ C0MPUTE_BOOTSTRAP_MODE=offline c0mpute worker start`}</CodeBlock>
           <li>→ <a href={`${DOCS}/scallion-threat-model.md`}>scallion-threat-model</a>: goals, non-goals, adversaries and known weaknesses (draft v0.1)</li>
           <li>→ <a href={`${DOCS}/scallion-handshake.md`}>scallion-handshake</a>: signed relay descriptors, the per-hop handshake, wire formats</li>
           <li>→ <a href={`${DOCS}/scallion-clients.md`}>scallion-clients</a>: native and OpenVPN client modes, profile rules, release gates</li>
+          <li>→ <a href={`${DOCS}/scallion-openvpn-gateway.md`}>scallion-openvpn-gateway</a>: the experimental OpenVPN entry gateway, DNS, UDP, IPv6, leaks and the kill switch</li>
           <li>→ <a href={`${DOCS}/scallion-exit-policy.md`}>scallion-exit-policy</a>: the deny-by-default exit admission contract</li>
           <li>→ <a href={`${DOCS}/scallion-frames.md`}>scallion-frames</a>: hop frame format, threat model and stated limitations</li>
           <li>→ <a href={`${DOCS}/scallion-bootstrap.md`}>scallion-bootstrap</a>: bootstrap modes and every environment variable</li>

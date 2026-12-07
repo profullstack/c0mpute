@@ -16,14 +16,22 @@
 //! a three-hop circuit, names are resolved at the exit, and with no eligible
 //! path a connection is refused, never made directly. `status` shows it and
 //! `stop` stops it. Not a VPN, no anonymity claim.
+//!
+//! `openvpn` is the EXPERIMENTAL, opt-in OpenVPN entry gateway
+//! (`c0mpute_core::scallion_openvpn`): `on`/`off` opt in or out, `serve`
+//! runs it in the foreground (Linux; supervises a stock `openvpn` it finds,
+//! never installs one), `profile` issues a per-device `.ovpn`, `status`,
+//! `stop` and `reset`. The gateway sees its clients' IP addresses; not a VPN
+//! product, no anonymity claim.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use c0mpute_core::Config;
 use c0mpute_core::scallion_client::{self as client, CLIENT_NOTE, ClientRun};
 use c0mpute_core::scallion_node::{self as node, NOT_CARRYING, RELAYS_PATH, ScallionEnv};
+use c0mpute_core::scallion_openvpn::{self as gateway, GATEWAY_NOTE, GatewayProto};
 use c0mpute_net::scallion_clients::{ClientMode, current_readiness, implemented_pieces};
 use c0mpute_net::scallion_participation::Participation;
 use c0mpute_net::scallion_paths::PathPolicy;
@@ -63,6 +71,111 @@ pub enum ExitCmd {
     },
     /// Stop advertising the exit role (the default).
     Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ProtoArg {
+    Udp,
+    Tcp,
+}
+
+impl From<ProtoArg> for GatewayProto {
+    fn from(value: ProtoArg) -> Self {
+        match value {
+            ProtoArg::Udp => GatewayProto::Udp,
+            ProtoArg::Tcp => GatewayProto::Tcp,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OpenvpnCmd {
+    /// Opt in to running the EXPERIMENTAL OpenVPN entry gateway (off by
+    /// default). Nothing starts until `c0mpute scallion openvpn serve`.
+    On {
+        /// Public port the gateway listens on and profiles dial.
+        #[arg(long)]
+        port: Option<u16>,
+        /// udp (the OpenVPN default) or tcp (for networks that block UDP).
+        #[arg(long, value_enum)]
+        proto: Option<ProtoArg>,
+    },
+    /// Opt out (the default).
+    Off,
+    /// Run the EXPERIMENTAL gateway in the foreground (Linux only). It
+    /// supervises a stock `openvpn` binary in an isolated network namespace;
+    /// clients' TCP goes through three-hop Scallion circuits, DNS is resolved
+    /// at the exit, other UDP is dropped, IPv6 is blocked, and there is no
+    /// direct fallback. The gateway sees its clients' IP addresses. Not a
+    /// VPN product; no anonymity claim.
+    Serve {
+        /// Address to listen on (all interfaces by default).
+        #[arg(long, default_value = "0.0.0.0")]
+        listen: IpAddr,
+        /// Port (default: `[scallion] openvpn_port`, 1194).
+        #[arg(long)]
+        port: Option<u16>,
+        /// udp or tcp (default: `[scallion] openvpn_proto`, udp).
+        #[arg(long, value_enum)]
+        proto: Option<ProtoArg>,
+        /// The `openvpn` binary (default: found in PATH or /usr/sbin).
+        #[arg(long)]
+        openvpn: Option<PathBuf>,
+        /// Use an already running Scallion SOCKS5 client (loopback only)
+        /// instead of starting the gateway's own.
+        #[arg(long)]
+        socks: Option<SocketAddr>,
+        /// Most devices connected at once.
+        #[arg(long, default_value_t = gateway::DEFAULT_MAX_CLIENTS)]
+        max_clients: u16,
+        /// Choose middle and exit uniformly at random (see `scallion start`).
+        #[arg(long)]
+        uniform_paths: bool,
+    },
+    /// Issue a `.ovpn` profile for one device, with its own certificate from
+    /// this gateway's CA. Written to a file (mode 0600); the private key is
+    /// never printed.
+    Profile {
+        /// The public DNS name or address devices dial to reach this gateway.
+        #[arg(long)]
+        host: String,
+        /// A name for the device (lowercase letters, digits, dashes).
+        #[arg(long, default_value = "device")]
+        name: String,
+        /// Days the device certificate is valid.
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        /// Port the device dials, if NAT maps a different public port.
+        #[arg(long)]
+        port: Option<u16>,
+        /// udp or tcp (default: `[scallion] openvpn_proto`).
+        #[arg(long, value_enum)]
+        proto: Option<ProtoArg>,
+        /// Output file (default: ./scallion-<name>.ovpn).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Overwrite the output file if it exists.
+        #[arg(long)]
+        force: bool,
+    },
+    /// The gateway's state: opt-in, prerequisites on this host, and a running
+    /// gateway's counters.
+    Status {
+        #[arg(long)]
+        json: bool,
+        /// The `openvpn` binary to check.
+        #[arg(long)]
+        openvpn: Option<PathBuf>,
+    },
+    /// Stop a running `c0mpute scallion openvpn serve`.
+    Stop,
+    /// Delete the gateway's CA and server key. Every profile issued so far
+    /// stops working; the next `serve` or `profile` makes a new CA.
+    Reset {
+        /// Confirm.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -136,6 +249,14 @@ pub enum ScallionCmd {
     },
     /// Stop a running `c0mpute scallion start`.
     Stop,
+    /// The EXPERIMENTAL opt-in OpenVPN entry gateway: lets stock OpenVPN
+    /// clients (OpenVPN Connect) send TCP through Scallion circuits. Off by
+    /// default; Linux only; the gateway sees its clients' IP addresses. Not a
+    /// VPN product; no anonymity claim.
+    Openvpn {
+        #[command(subcommand)]
+        cmd: OpenvpnCmd,
+    },
     /// List the relays a running worker has heard advertise, with the roles
     /// in their verified descriptors. A list of advertisements: no circuit
     /// is built through them.
@@ -253,6 +374,192 @@ fn print_client_status(status: Option<&serde_json::Value>) {
     }
 }
 
+/// The prerequisite lines of `doctor --mode openvpn` and `openvpn status`.
+fn print_gateway_prereqs(info: &serde_json::Value) {
+    println!("  opt-in: {}", info["opt_in"].as_str().unwrap_or("?"));
+    if info["platform_supported"].as_bool() != Some(true) {
+        println!("  platform: not supported (Linux only)");
+    }
+    match info["openvpn"]["found"].as_bool() {
+        Some(true) => println!(
+            "  openvpn: {} ({})",
+            info["openvpn"]["version"].as_str().unwrap_or("?"),
+            info["openvpn"]["path"].as_str().unwrap_or("?")
+        ),
+        _ => println!("  openvpn: {}", info["openvpn"]["error"].as_str().unwrap_or("not found")),
+    }
+    match info["namespace"]["ok"].as_bool() {
+        Some(true) => println!("  namespace: ok ({})", info["namespace"]["mode"].as_str().unwrap_or("?")),
+        _ => println!("  namespace: {}", info["namespace"]["error"].as_str().unwrap_or("not available")),
+    }
+}
+
+fn private_mode(cfg: &Config) -> bool {
+    cfg.private.enabled || c0mpute_core::private::env_forces_private()
+}
+
+async fn run_openvpn(cmd: OpenvpnCmd, config_path: &Path) -> Result<()> {
+    let dir = gateway::gateway_dir();
+    match cmd {
+        OpenvpnCmd::On { port, proto } => {
+            let mut cfg = Config::load_or_default(config_path)?;
+            if let Some(p) = port {
+                ensure!(p != 0, "--port must be non-zero");
+                cfg.scallion.openvpn_port = p;
+            }
+            if let Some(p) = proto {
+                cfg.scallion.openvpn_proto = p.into();
+            }
+            cfg.scallion.openvpn_gateway = true;
+            cfg.save(config_path)?;
+            println!(
+                "openvpn on: this node may run the experimental OpenVPN entry gateway on {} port {}.",
+                cfg.scallion.openvpn_proto.as_str(),
+                cfg.scallion.openvpn_port
+            );
+            println!("  Nothing runs until `c0mpute scallion openvpn serve` (foreground, Linux only).");
+            if let Err(why) = gateway::opt_in(true, gateway::env_value().as_deref(), private_mode(&cfg)) {
+                println!("note: the gateway still stays off here: {why}");
+            }
+            println!("{GATEWAY_NOTE}");
+        }
+        OpenvpnCmd::Off => {
+            let mut cfg = Config::load_or_default(config_path)?;
+            cfg.scallion.openvpn_gateway = false;
+            cfg.save(config_path)?;
+            println!("openvpn off: this node will not run the OpenVPN entry gateway (the default).");
+            if gateway::read_status(&dir).is_some() {
+                println!("note: a gateway is running now; stop it with `c0mpute scallion openvpn stop`.");
+            }
+        }
+        OpenvpnCmd::Serve { listen, port, proto, openvpn, socks, max_clients, uniform_paths } => {
+            let cfg = Config::load_or_default(config_path)?;
+            if let Err(why) = gateway::opt_in(cfg.scallion.openvpn_gateway, gateway::env_value().as_deref(), private_mode(&cfg)) {
+                anyhow::bail!("the OpenVPN entry gateway is not enabled: {why}");
+            }
+            ensure!((1..=256).contains(&max_clients), "--max-clients must be 1..=256");
+            println!("{GATEWAY_NOTE}");
+            #[cfg(target_os = "linux")]
+            {
+                let port = port.unwrap_or(cfg.scallion.openvpn_port);
+                ensure!(port != 0, "port must be non-zero");
+                let opts = gateway::ServeOptions {
+                    dir,
+                    listen: SocketAddr::new(listen, port),
+                    proto: proto.map(Into::into).unwrap_or(cfg.scallion.openvpn_proto),
+                    openvpn,
+                    socks,
+                    max_clients,
+                    paths: PathPolicy { ranking: !uniform_paths, ..PathPolicy::default() },
+                };
+                gateway::serve(opts).await?;
+                println!("Scallion OpenVPN entry gateway stopped.");
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (listen, port, proto, openvpn, socks, uniform_paths);
+                anyhow::bail!("the OpenVPN entry gateway runs on Linux only (network namespaces and TUN)");
+            }
+        }
+        OpenvpnCmd::Profile { host, name, days, port, proto, out, force } => {
+            let cfg = Config::load_or_default(config_path)?;
+            gateway::check_device_name(&name)?;
+            let port = port.unwrap_or(cfg.scallion.openvpn_port);
+            let proto = proto.map(Into::into).unwrap_or(cfg.scallion.openvpn_proto);
+            let out = out.unwrap_or_else(|| PathBuf::from(format!("scallion-{name}.ovpn")));
+            if out.exists() && !force {
+                anyhow::bail!("{} exists; pass --force to overwrite it", out.display());
+            }
+            let pki = gateway::load_or_create_pki(&gateway::pki_dir(&dir))?;
+            let (device, record) = gateway::issue_device(&pki, &name, days)?;
+            let text = gateway::device_profile(&pki, &host, port, proto, &device)
+                .context("the profile needs the gateway's public DNS name or public address")?;
+            drop(device);
+            gateway::write_profile(&out, &text, force)?;
+            println!("Wrote {} (mode 0600) for device \"{}\", valid {days} days.", out.display(), record.name);
+            println!("  It dials {host} {} {port} and holds this device's private key: move it to the device", proto.as_str());
+            println!("  privately (not by email or chat) and import it in OpenVPN Connect.");
+            println!("  The gateway sees this device's IP address. Experimental; not a VPN product; no anonymity claim.");
+            if gateway::opt_in(cfg.scallion.openvpn_gateway, gateway::env_value().as_deref(), private_mode(&cfg)).is_err() {
+                println!("note: the gateway is not enabled on this node yet (`c0mpute scallion openvpn on`, then `serve`).");
+            }
+        }
+        OpenvpnCmd::Status { json, openvpn } => {
+            let cfg = Config::load_or_default(config_path)?;
+            let info = gateway::prerequisites_json(openvpn.as_deref(), cfg.scallion.openvpn_gateway);
+            let running = gateway::read_status(&dir);
+            let socks = client::read_status(&gateway::client_dir(&dir));
+            let issued = gateway::load_pki(&gateway::pki_dir(&dir)).map(|p| gateway::issued_devices(&p)).unwrap_or_default();
+            if json {
+                let out = serde_json::json!({
+                    "prerequisites": info,
+                    "port": cfg.scallion.openvpn_port,
+                    "proto": cfg.scallion.openvpn_proto.as_str(),
+                    "gateway": running.unwrap_or_else(|| serde_json::json!({"running": false})),
+                    "socks_client": socks,
+                    "devices_issued": issued.iter().map(|d| serde_json::json!({"name": d.name, "not_after_unix": d.not_after_unix})).collect::<Vec<_>>(),
+                    "production_ready": false,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                return Ok(());
+            }
+            println!("Scallion OpenVPN entry gateway (experimental, not production-ready)");
+            print_gateway_prereqs(&info);
+            println!("  configured: {} port {}", cfg.scallion.openvpn_proto.as_str(), cfg.scallion.openvpn_port);
+            println!("  device profiles issued: {}", issued.len());
+            match &running {
+                None => println!("  not running (`c0mpute scallion openvpn serve` runs it in the foreground)"),
+                Some(s) => {
+                    let shim = &s["shim"];
+                    println!(
+                        "  running: {} {} (pid {}), {} connection(s), openvpn {}",
+                        s["proto"].as_str().unwrap_or("?"),
+                        s["listen"].as_str().unwrap_or("?"),
+                        s["pid"],
+                        s["connections"],
+                        s["openvpn"]["version"].as_str().unwrap_or("?")
+                    );
+                    println!(
+                        "  tcp: {} open, {} carried, {} with no circuit (closed), {} refused (private or IPv6), {} over the limit",
+                        shim["tcp_open"], shim["tcp_opened"], shim["tcp_socks_failed"], shim["tcp_refused"], shim["tcp_over_limit"]
+                    );
+                    println!(
+                        "  dns: {} answered ({} names held); udp dropped: {}; ipv6 dropped: {}; other dropped: {}",
+                        shim["dns_answered"], shim["dns_names_held"], shim["udp_dropped"], shim["ipv6_dropped"], shim["other_dropped"]
+                    );
+                    println!("  direct fallback: never");
+                }
+            }
+            if running.is_some() {
+                println!();
+                print_client_status(socks.as_ref());
+            }
+            println!("{GATEWAY_NOTE}");
+        }
+        OpenvpnCmd::Stop => {
+            if gateway::request_stop(&dir)? {
+                for _ in 0..80 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if gateway::read_status(&dir).is_none() {
+                        println!("Scallion OpenVPN entry gateway stopped.");
+                        return Ok(());
+                    }
+                }
+                println!("asked the gateway to stop; it has not exited yet (check `c0mpute scallion openvpn status`).");
+            } else {
+                println!("no Scallion OpenVPN entry gateway is running.");
+            }
+        }
+        OpenvpnCmd::Reset { yes } => {
+            ensure!(yes, "this deletes the gateway's CA: every issued profile stops working. Pass --yes to confirm.");
+            ensure!(gateway::read_status(&dir).is_none(), "stop the running gateway first (`c0mpute scallion openvpn stop`)");
+            gateway::reset_pki(&gateway::pki_dir(&dir))?;
+            println!("Gateway CA and server key deleted: every profile issued so far no longer connects.");
+        }
+    }
+    Ok(())
+}
+
 fn resolved_for(cfg: &Config) -> node::Resolved {
     let private = cfg.private.enabled || c0mpute_core::private::env_forces_private();
     cfg.scallion.resolve(&ScallionEnv::from_process(), private)
@@ -282,10 +589,17 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
         }
         ScallionCmd::Doctor { mode, json } => {
             let status = current_readiness(mode.into());
+            let gateway_info = matches!(mode, ModeArg::Openvpn).then(|| {
+                let cfg = Config::load_or_default(config_path).unwrap_or_default();
+                gateway::prerequisites_json(None, cfg.scallion.openvpn_gateway)
+            });
             if json {
                 let mut out = serde_json::to_value(&status)?;
                 out["built_experimental"] = serde_json::json!(implemented_pieces());
                 out["production_ready"] = serde_json::json!(false);
+                if let Some(info) = gateway_info {
+                    out["experimental_gateway"] = info;
+                }
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
                 println!(
@@ -299,6 +613,10 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
                 println!("Built so far (experimental, off by default, not reviewed):");
                 for piece in implemented_pieces() {
                     println!("  + {piece}");
+                }
+                if let Some(info) = gateway_info {
+                    println!("An experimental OpenVPN entry gateway is available (not production-ready):");
+                    print_gateway_prereqs(&info);
                 }
                 println!("Not production-ready. No anonymity claim.");
             }
@@ -386,6 +704,7 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
             run.run_until_stopped().await?;
             println!("Scallion SOCKS5 client stopped.");
         }
+        ScallionCmd::Openvpn { cmd } => run_openvpn(cmd, config_path).await?,
         ScallionCmd::Stop => {
             let dir = client::client_dir();
             if client::request_stop(&dir)? {
@@ -564,10 +883,21 @@ mod tests {
             vec!["scallion", "start", "--port", "9050"],
             vec!["scallion", "start", "--bind", "::1"],
             vec!["scallion", "stop"],
+            vec!["scallion", "openvpn", "on"],
+            vec!["scallion", "openvpn", "on", "--port", "443", "--proto", "tcp"],
+            vec!["scallion", "openvpn", "off"],
+            vec!["scallion", "openvpn", "serve"],
+            vec!["scallion", "openvpn", "serve", "--socks", "127.0.0.1:9150", "--max-clients", "4"],
+            vec!["scallion", "openvpn", "profile", "--host", "gw.example.org", "--name", "phone"],
+            vec!["scallion", "openvpn", "status", "--json"],
+            vec!["scallion", "openvpn", "stop"],
+            vec!["scallion", "openvpn", "reset", "--yes"],
         ] {
             assert!(TestRoot::try_parse_from(args.clone()).is_ok(), "{args:?}");
         }
         assert!(TestRoot::try_parse_from(["scallion", "relay", "maybe"]).is_err());
+        assert!(TestRoot::try_parse_from(["scallion", "openvpn", "profile"]).is_err(), "profile needs --host");
+        assert!(TestRoot::try_parse_from(["scallion", "openvpn", "on", "--proto", "icmp"]).is_err());
         assert!(TestRoot::try_parse_from(["scallion", "exit"]).is_err());
         assert!(TestRoot::try_parse_from(["scallion", "exit", "on", "--ports", "http"]).is_err());
         match TestRoot::try_parse_from(["scallion", "exit", "on", "--ports", "443,8443"]).unwrap().command {

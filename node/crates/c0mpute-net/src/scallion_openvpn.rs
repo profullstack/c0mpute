@@ -1,0 +1,1467 @@
+//! The traffic side of the EXPERIMENTAL Scallion OpenVPN entry gateway.
+//!
+//! An OpenVPN client (OpenVPN Connect, OpenVPN 2.x) cannot speak Scallion.
+//! The gateway (`c0mpute scallion openvpn serve`, in `c0mpute-core`) runs a
+//! stock `openvpn` server inside an isolated network namespace and hands
+//! every IP packet a client sends to a userspace TCP/IP stack. This module
+//! is what that stack hands each flow to, and it decides, per flow:
+//!
+//! - **TCP** becomes a SOCKS5 `CONNECT` to the loopback Scallion SOCKS5
+//!   client, so it leaves through a three-hop circuit. If that fails the
+//!   flow is closed. There is no other path: this module never opens a
+//!   socket to anything but the loopback SOCKS5 address, checked when the
+//!   shim is built (fail closed, no direct fallback).
+//! - **DNS** (UDP or TCP port 53, to any address) is answered here, never by
+//!   the host resolver. A name gets a synthetic address from a reserved
+//!   pool ([`FAKE_POOL`]); a TCP connection to that address is sent to the
+//!   SOCKS5 client by NAME, so the name is resolved at the exit. `A` only;
+//!   every other type gets an empty answer, local and reverse names
+//!   NXDOMAIN.
+//! - **UDP other than DNS** (QUIC, games, voice, NTP) is dropped and
+//!   counted: Scallion circuits carry TCP streams only.
+//! - **IPv6** is dropped: the profile and server push `block-ipv6`.
+//! - **TCP to private, loopback, link-local or reserved addresses** is
+//!   refused here before any circuit is used (the exit would refuse it too).
+//!
+//! Not a VPN product and no anonymity claim: the gateway sees each client's
+//! IP address and every destination it connects to. Spec:
+//! docs/protocol/scallion-openvpn-gateway.md.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+
+use crate::scallion_clients::OpenVpnTransport;
+use crate::scallion_exit::public_ip;
+use crate::scallion_socks::{Target, require_loopback};
+
+/// The address the gateway pushes as the clients' DNS server. Inside the
+/// synthetic pool, so a client routes it into the tunnel; never allocated
+/// to a name.
+pub const GATEWAY_DNS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+/// The synthetic address pool (198.18.0.0/15, reserved for benchmarking,
+/// RFC 2544): one address per name looked up through the gateway.
+pub const FAKE_POOL: (Ipv4Addr, u8) = (Ipv4Addr::new(198, 18, 0, 0), 15);
+/// The tunnel subnet the OpenVPN server hands out (inside its namespace).
+pub const VPN_SUBNET: (Ipv4Addr, Ipv4Addr) =
+    (Ipv4Addr::new(10, 89, 0, 0), Ipv4Addr::new(255, 255, 255, 0));
+/// The IPv6 tunnel subnet, only so clients can install their IPv6 routes
+/// into the tunnel, where `block-ipv6` answers every IPv6 packet.
+pub const VPN_SUBNET6: &str = "fd89:5ca1:1::/64";
+/// TTL on synthetic answers: short, so apps look names up again.
+pub const FAKE_TTL_SECS: u32 = 60;
+/// Most names held at once; the oldest is forgotten first.
+pub const MAX_FAKE_NAMES: usize = 65_536;
+/// Largest DNS message read (UDP or TCP).
+pub const MAX_DNS_MESSAGE: usize = 4096;
+
+/// Said wherever the gateway is shown.
+pub const GATEWAY_NOTE: &str = "The Scallion OpenVPN entry gateway is EXPERIMENTAL, off by default and NOT production-ready: TCP leaves through three-hop Scallion circuits with DNS resolved at the exit and no direct fallback, UDP other than DNS is dropped and IPv6 is blocked. It is not a VPN product and makes no anonymity claim. The gateway sees every client's IP address and every destination it connects to. No independent security review; not tested with stock clients across hosts.";
+
+// ---------------------------------------------------------------------------
+// Synthetic DNS
+// ---------------------------------------------------------------------------
+
+const QTYPE_A: u16 = 1;
+const QCLASS_IN: u16 = 1;
+const RCODE_NOERROR: u16 = 0;
+const RCODE_FORMERR: u16 = 1;
+const RCODE_NXDOMAIN: u16 = 3;
+const RCODE_NOTIMP: u16 = 4;
+const RCODE_REFUSED: u16 = 5;
+
+/// Suffixes never sent to an exit: local, private and reverse names.
+const LOCAL_SUFFIXES: &[&str] = &[
+    "localhost",
+    "local",
+    "internal",
+    "lan",
+    "home",
+    "test",
+    "invalid",
+    "onion",
+    "arpa",
+    "localdomain",
+    "corp",
+];
+
+fn in_pool(ip: Ipv4Addr) -> bool {
+    let (base, len) = FAKE_POOL;
+    let mask = u32::MAX << (32 - len);
+    (u32::from(ip) & mask) == (u32::from(base) & mask)
+}
+
+/// Names and the synthetic addresses handed out for them, bounded.
+pub struct FakeDns {
+    by_name: HashMap<String, (Ipv4Addr, u64)>,
+    by_ip: HashMap<Ipv4Addr, (String, u64)>,
+    order: VecDeque<(Ipv4Addr, u64)>,
+    next: u32,
+    generation: u64,
+    capacity: usize,
+}
+
+impl Default for FakeDns {
+    fn default() -> Self {
+        Self::with_capacity(MAX_FAKE_NAMES)
+    }
+}
+
+impl FakeDns {
+    pub fn with_capacity(capacity: usize) -> Self {
+        let (base, len) = FAKE_POOL;
+        let pool = (1u64 << (32 - len)) as usize;
+        Self {
+            by_name: HashMap::new(),
+            by_ip: HashMap::new(),
+            order: VecDeque::new(),
+            next: u32::from(base) + 2,
+            generation: 0,
+            capacity: capacity.clamp(1, pool - 4),
+        }
+    }
+
+    /// The name a synthetic address stands for, if it is still held.
+    pub fn name_for(&self, ip: Ipv4Addr) -> Option<&str> {
+        self.by_ip.get(&ip).map(|(n, _)| n.as_str())
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    /// The synthetic address for `name` (already checked), allocating one.
+    fn address_for(&mut self, name: &str) -> Ipv4Addr {
+        self.generation += 1;
+        let generation = self.generation;
+        if let Some((ip, g)) = self.by_name.get_mut(name) {
+            // Looked up again: keep the address, move it to the back.
+            *g = generation;
+            let ip = *ip;
+            if let Some(entry) = self.by_ip.get_mut(&ip) {
+                entry.1 = generation;
+            }
+            self.order.push_back((ip, generation));
+            self.trim_order();
+            return ip;
+        }
+        while self.by_name.len() >= self.capacity {
+            self.evict_oldest();
+        }
+        let ip = self.next_free();
+        self.by_name.insert(name.to_string(), (ip, generation));
+        self.by_ip.insert(ip, (name.to_string(), generation));
+        self.order.push_back((ip, generation));
+        self.trim_order();
+        ip
+    }
+
+    fn next_free(&mut self) -> Ipv4Addr {
+        let (base, len) = FAKE_POOL;
+        let first = u32::from(base) + 2;
+        let last = u32::from(base) + (1u32 << (32 - len)) - 2;
+        loop {
+            let ip = Ipv4Addr::from(self.next);
+            self.next = if self.next >= last {
+                first
+            } else {
+                self.next + 1
+            };
+            if ip != GATEWAY_DNS && !self.by_ip.contains_key(&ip) {
+                return ip;
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        while let Some((ip, generation)) = self.order.pop_front() {
+            let current = self.by_ip.get(&ip).map(|(_, g)| *g);
+            if current == Some(generation) {
+                if let Some((name, _)) = self.by_ip.remove(&ip) {
+                    self.by_name.remove(&name);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Stale queue entries (re-lookups) are dropped lazily; keep the queue
+    /// from growing without bound when one name is looked up repeatedly.
+    fn trim_order(&mut self) {
+        if self.order.len() > self.capacity.saturating_mul(4).max(64) {
+            let by_ip = &self.by_ip;
+            self.order
+                .retain(|(ip, g)| by_ip.get(ip).map(|(_, cur)| cur == g).unwrap_or(false));
+        }
+    }
+
+    /// Answer one DNS query message. `None`: not a query worth answering
+    /// (too short, or a response), dropped.
+    pub fn answer(&mut self, query: &[u8]) -> Option<Vec<u8>> {
+        let q = match parse_query(query) {
+            Ok(q) => q,
+            Err(QueryError::Drop) => return None,
+            Err(QueryError::Reply {
+                id,
+                flags_rd,
+                rcode,
+            }) => return Some(header_only(id, flags_rd, rcode)),
+        };
+        if q.qclass != QCLASS_IN {
+            return Some(respond(&q, RCODE_NOTIMP, None));
+        }
+        let name = match normalize_name(&q.labels) {
+            NameCheck::Ok(name) => name,
+            NameCheck::Local => return Some(respond(&q, RCODE_NXDOMAIN, None)),
+            NameCheck::Invalid => return Some(respond(&q, RCODE_REFUSED, None)),
+        };
+        if q.qtype != QTYPE_A {
+            // AAAA (IPv6 is blocked), HTTPS/SVCB, MX, TXT, ...: no data, so
+            // apps fall back to A. Nothing is looked up anywhere.
+            return Some(respond(&q, RCODE_NOERROR, None));
+        }
+        let ip = self.address_for(&name);
+        Some(respond(&q, RCODE_NOERROR, Some(ip)))
+    }
+}
+
+struct Query<'a> {
+    id: u16,
+    rd: bool,
+    labels: Vec<&'a [u8]>,
+    question: &'a [u8],
+    qtype: u16,
+    qclass: u16,
+}
+
+enum QueryError {
+    Drop,
+    Reply { id: u16, flags_rd: bool, rcode: u16 },
+}
+
+fn parse_query(msg: &[u8]) -> Result<Query<'_>, QueryError> {
+    if msg.len() < 12 {
+        return Err(QueryError::Drop);
+    }
+    let id = u16::from_be_bytes([msg[0], msg[1]]);
+    let flags = u16::from_be_bytes([msg[2], msg[3]]);
+    if flags & 0x8000 != 0 {
+        return Err(QueryError::Drop);
+    }
+    let rd = flags & 0x0100 != 0;
+    let opcode = (flags >> 11) & 0xF;
+    if opcode != 0 {
+        return Err(QueryError::Reply {
+            id,
+            flags_rd: rd,
+            rcode: RCODE_NOTIMP,
+        });
+    }
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
+    if qdcount != 1 {
+        return Err(QueryError::Reply {
+            id,
+            flags_rd: rd,
+            rcode: RCODE_FORMERR,
+        });
+    }
+    let formerr = QueryError::Reply {
+        id,
+        flags_rd: rd,
+        rcode: RCODE_FORMERR,
+    };
+    let mut pos = 12;
+    let mut labels = Vec::new();
+    let mut name_len = 0usize;
+    loop {
+        let Some(&len) = msg.get(pos) else {
+            return Err(formerr);
+        };
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        // Compression pointers have no place in a question.
+        if len & 0xC0 != 0 || len > 63 {
+            return Err(formerr);
+        }
+        let end = pos + len as usize;
+        let Some(label) = msg.get(pos..end) else {
+            return Err(formerr);
+        };
+        name_len += len as usize + 1;
+        if name_len > 255 {
+            return Err(formerr);
+        }
+        labels.push(label);
+        pos = end;
+    }
+    let Some(tail) = msg.get(pos..pos + 4) else {
+        return Err(formerr);
+    };
+    let qtype = u16::from_be_bytes([tail[0], tail[1]]);
+    let qclass = u16::from_be_bytes([tail[2], tail[3]]);
+    Ok(Query {
+        id,
+        rd,
+        labels,
+        question: &msg[12..pos + 4],
+        qtype,
+        qclass,
+    })
+}
+
+enum NameCheck {
+    Ok(String),
+    Local,
+    Invalid,
+}
+
+fn normalize_name(labels: &[&[u8]]) -> NameCheck {
+    if labels.is_empty() {
+        return NameCheck::Invalid;
+    }
+    let mut parts = Vec::with_capacity(labels.len());
+    for label in labels {
+        let ok = !label.is_empty()
+            && label
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_');
+        if !ok {
+            return NameCheck::Invalid;
+        }
+        parts.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+    }
+    let tld = parts.last().map(String::as_str).unwrap_or("");
+    // Single-label names, numeric "TLDs" (an IP literal asked as a name)
+    // and local or reverse suffixes are never sent to an exit.
+    if parts.len() < 2
+        || !tld.bytes().any(|b| b.is_ascii_alphabetic())
+        || LOCAL_SUFFIXES.contains(&tld)
+    {
+        return NameCheck::Local;
+    }
+    NameCheck::Ok(parts.join("."))
+}
+
+fn header_only(id: u16, rd: bool, rcode: u16) -> Vec<u8> {
+    let flags: u16 = 0x8000 | if rd { 0x0100 } else { 0 } | 0x0080 | rcode;
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    out
+}
+
+fn respond(q: &Query<'_>, rcode: u16, answer: Option<Ipv4Addr>) -> Vec<u8> {
+    let flags: u16 = 0x8000 | if q.rd { 0x0100 } else { 0 } | 0x0080 | rcode;
+    let mut out = Vec::with_capacity(12 + q.question.len() + 16);
+    out.extend_from_slice(&q.id.to_be_bytes());
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&(answer.is_some() as u16).to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(q.question);
+    if let Some(ip) = answer {
+        out.extend_from_slice(&[0xC0, 0x0C]);
+        out.extend_from_slice(&QTYPE_A.to_be_bytes());
+        out.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        out.extend_from_slice(&FAKE_TTL_SECS.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&ip.octets());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Per-flow decisions
+// ---------------------------------------------------------------------------
+
+/// Why a flow was not carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// IPv6 is blocked (the profile and server push `block-ipv6`).
+    Ipv6,
+    /// A private, loopback, link-local, multicast or reserved destination.
+    PrivateDestination,
+    /// A synthetic address the gateway does not (or no longer) know.
+    UnknownSyntheticAddress,
+    /// Port 0.
+    BadPort,
+    /// UDP other than DNS: Scallion circuits carry TCP only.
+    UdpNotCarried,
+}
+
+impl Refusal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipv6 => "IPv6 is blocked",
+            Self::PrivateDestination => "private or reserved destination",
+            Self::UnknownSyntheticAddress => "unknown synthetic address (look the name up again)",
+            Self::BadPort => "port 0",
+            Self::UdpNotCarried => "UDP other than DNS is not carried",
+        }
+    }
+}
+
+/// What to do with a new TCP flow to `dst`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TcpAction {
+    /// DNS over TCP: answered by the gateway.
+    Dns,
+    /// SOCKS5 CONNECT to this target (a NAME for synthetic addresses).
+    Connect(Target),
+    Refuse(Refusal),
+}
+
+/// What to do with a new UDP flow to `dst`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpAction {
+    Dns,
+    Drop(Refusal),
+}
+
+pub fn decide_tcp(dst: SocketAddr, dns: &FakeDns) -> TcpAction {
+    let IpAddr::V4(ip) = dst.ip() else {
+        return TcpAction::Refuse(Refusal::Ipv6);
+    };
+    if dst.port() == 0 {
+        return TcpAction::Refuse(Refusal::BadPort);
+    }
+    if dst.port() == 53 {
+        return TcpAction::Dns;
+    }
+    if in_pool(ip) {
+        return match dns.name_for(ip) {
+            Some(name) => TcpAction::Connect(Target {
+                host: name.to_string(),
+                port: dst.port(),
+            }),
+            None => TcpAction::Refuse(Refusal::UnknownSyntheticAddress),
+        };
+    }
+    if !public_ip(IpAddr::V4(ip)) {
+        return TcpAction::Refuse(Refusal::PrivateDestination);
+    }
+    TcpAction::Connect(Target {
+        host: ip.to_string(),
+        port: dst.port(),
+    })
+}
+
+pub fn decide_udp(dst: SocketAddr) -> UdpAction {
+    if dst.is_ipv6() {
+        return UdpAction::Drop(Refusal::Ipv6);
+    }
+    if dst.port() == 53 {
+        return UdpAction::Dns;
+    }
+    UdpAction::Drop(Refusal::UdpNotCarried)
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 connect (the only way out)
+// ---------------------------------------------------------------------------
+
+/// SOCKS5 `CONNECT` through the loopback Scallion client. A name is sent as
+/// a name (ATYP 3), so the exit resolves it.
+pub async fn socks5_connect(proxy: SocketAddr, target: &Target) -> Result<TcpStream> {
+    require_loopback(&proxy)?;
+    let mut s = TcpStream::connect(proxy)
+        .await
+        .with_context(|| format!("reach the Scallion SOCKS5 client at {proxy}"))?;
+    socks5_handshake(&mut s, target).await?;
+    Ok(s)
+}
+
+/// The client side of a SOCKS5 no-auth `CONNECT` on an open stream.
+pub async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    target: &Target,
+) -> Result<()> {
+    ensure!(target.port != 0, "port 0");
+    s.write_all(&[5, 1, 0]).await?;
+    let mut method = [0u8; 2];
+    s.read_exact(&mut method).await?;
+    ensure!(method == [5, 0], "SOCKS5 proxy refused the no-auth method");
+    let mut req = vec![5, 1, 0];
+    if let Ok(v4) = target.host.parse::<Ipv4Addr>() {
+        req.push(1);
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = target.host.parse::<Ipv6Addr>() {
+        req.push(4);
+        req.extend_from_slice(&v6.octets());
+    } else {
+        let name = target.host.as_bytes();
+        ensure!(!name.is_empty() && name.len() <= 255, "host name length");
+        req.push(3);
+        req.push(name.len() as u8);
+        req.extend_from_slice(name);
+    }
+    req.extend_from_slice(&target.port.to_be_bytes());
+    s.write_all(&req).await?;
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).await?;
+    ensure!(head[0] == 5, "bad SOCKS5 reply version");
+    if head[1] != 0 {
+        bail!("SOCKS5 CONNECT refused with reply {}", head[1]);
+    }
+    let skip = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).await?;
+            l[0] as usize
+        }
+        other => bail!("bad SOCKS5 reply address type {other}"),
+    };
+    let mut rest = vec![0u8; skip + 2];
+    s.read_exact(&mut rest).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The shim
+// ---------------------------------------------------------------------------
+
+/// Shut down a write half, polling again until it completes. The userspace
+/// stack only sends its FIN from `poll_shutdown` once the connection is
+/// established and all data is acknowledged, and does not wake the caller
+/// when that happens, so a single `shutdown().await` can wait until the
+/// client gives up (seen with close-delimited HTTP/1.0 responses, and with
+/// refusals decided before the client's handshake ACK arrived). Re-polling
+/// sends the FIN as soon as it can be sent.
+async fn shutdown_retrying<W: AsyncWrite + Unpin>(w: &mut W) {
+    for _ in 0..400 {
+        if tokio::time::timeout(Duration::from_millis(25), w.shutdown())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Copy both ways until both sides are done, passing each side's EOF on as
+/// a half-close.
+async fn relay<A, B>(client: A, upstream: B)
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut ur, mut uw) = tokio::io::split(upstream);
+    let up = async {
+        let _ = tokio::io::copy(&mut cr, &mut uw).await;
+        let _ = uw.shutdown().await;
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut ur, &mut cw).await;
+        shutdown_retrying(&mut cw).await;
+    };
+    tokio::join!(up, down);
+}
+
+/// Bounds on what one gateway carries at once.
+#[derive(Clone, Debug)]
+pub struct ShimLimits {
+    pub max_tcp_flows: usize,
+    pub max_dns_flows: usize,
+    /// How long a SOCKS5 CONNECT (circuit build included) may take.
+    pub connect_timeout: Duration,
+    /// Idle time after which a DNS-over-TCP or DNS UDP flow is closed.
+    pub dns_idle: Duration,
+}
+
+impl Default for ShimLimits {
+    fn default() -> Self {
+        Self {
+            max_tcp_flows: 512,
+            max_dns_flows: 128,
+            connect_timeout: Duration::from_secs(90),
+            dns_idle: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    tcp_opened: AtomicU64,
+    tcp_socks_failed: AtomicU64,
+    tcp_refused: AtomicU64,
+    tcp_over_limit: AtomicU64,
+    dns_answered: AtomicU64,
+    udp_dropped: AtomicU64,
+    ipv6_dropped: AtomicU64,
+    other_dropped: AtomicU64,
+}
+
+/// Counters for status output. No addresses, no names.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ShimStatus {
+    pub socks: String,
+    pub tcp_open: usize,
+    pub max_tcp_flows: usize,
+    pub tcp_opened: u64,
+    pub tcp_socks_failed: u64,
+    pub tcp_refused: u64,
+    pub tcp_over_limit: u64,
+    pub dns_answered: u64,
+    pub dns_names_held: usize,
+    pub udp_dropped: u64,
+    pub ipv6_dropped: u64,
+    pub other_dropped: u64,
+    pub direct_fallback: bool,
+}
+
+fn bump(c: &AtomicU64) {
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Hands each flow from the userspace stack to the SOCKS5 client, the
+/// synthetic DNS, or nowhere.
+pub struct GatewayShim {
+    socks: SocketAddr,
+    dns: Mutex<FakeDns>,
+    tcp_flows: Arc<Semaphore>,
+    dns_flows: Arc<Semaphore>,
+    limits: ShimLimits,
+    counters: Counters,
+}
+
+impl GatewayShim {
+    /// `socks` must be a loopback address: the only place this shim ever
+    /// connects to.
+    pub fn new(socks: SocketAddr, limits: ShimLimits) -> Result<Arc<Self>> {
+        require_loopback(&socks)
+            .context("the gateway only ever connects to a loopback SOCKS5 client")?;
+        Ok(Arc::new(Self {
+            socks,
+            dns: Mutex::new(FakeDns::default()),
+            tcp_flows: Arc::new(Semaphore::new(limits.max_tcp_flows)),
+            dns_flows: Arc::new(Semaphore::new(limits.max_dns_flows)),
+            limits,
+            counters: Counters::default(),
+        }))
+    }
+
+    pub fn socks_addr(&self) -> SocketAddr {
+        self.socks
+    }
+
+    pub fn tcp_action(&self, dst: SocketAddr) -> TcpAction {
+        decide_tcp(dst, &self.dns.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn answer(&self, query: &[u8]) -> Option<Vec<u8>> {
+        let reply = self
+            .dns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .answer(query);
+        if reply.is_some() {
+            bump(&self.counters.dns_answered);
+        }
+        reply
+    }
+
+    /// Serve one TCP flow the client opened to `dst`. Returns when it ends.
+    /// A flow that cannot go through the SOCKS5 client is closed.
+    pub async fn serve_tcp<S: AsyncRead + AsyncWrite + Unpin>(&self, mut flow: S, dst: SocketAddr) {
+        match self.tcp_action(dst) {
+            TcpAction::Refuse(why) => {
+                if why == Refusal::Ipv6 {
+                    bump(&self.counters.ipv6_dropped);
+                } else {
+                    bump(&self.counters.tcp_refused);
+                }
+                tracing::debug!(reason = why.as_str(), "scallion openvpn: tcp flow refused");
+                shutdown_retrying(&mut flow).await;
+            }
+            TcpAction::Dns => {
+                let Ok(_permit) = self.dns_flows.clone().try_acquire_owned() else {
+                    bump(&self.counters.other_dropped);
+                    return;
+                };
+                let _ = self.serve_dns_tcp(&mut flow).await;
+                shutdown_retrying(&mut flow).await;
+            }
+            TcpAction::Connect(target) => {
+                let Ok(_permit) = self.tcp_flows.clone().try_acquire_owned() else {
+                    bump(&self.counters.tcp_over_limit);
+                    shutdown_retrying(&mut flow).await;
+                    return;
+                };
+                let connected = tokio::time::timeout(
+                    self.limits.connect_timeout,
+                    socks5_connect(self.socks, &target),
+                )
+                .await;
+                let mut upstream = match connected {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        bump(&self.counters.tcp_socks_failed);
+                        tracing::debug!(err = %format!("{e:#}"), "scallion openvpn: no circuit for a flow; closed (no direct fallback)");
+                        shutdown_retrying(&mut flow).await;
+                        return;
+                    }
+                    Err(_) => {
+                        bump(&self.counters.tcp_socks_failed);
+                        shutdown_retrying(&mut flow).await;
+                        return;
+                    }
+                };
+                bump(&self.counters.tcp_opened);
+                relay(flow, upstream).await;
+            }
+        }
+    }
+
+    async fn serve_dns_tcp<S: AsyncRead + AsyncWrite + Unpin>(&self, flow: &mut S) -> Result<()> {
+        loop {
+            let mut len = [0u8; 2];
+            match tokio::time::timeout(self.limits.dns_idle, flow.read_exact(&mut len)).await {
+                Ok(Ok(_)) => {}
+                _ => return Ok(()),
+            }
+            let len = u16::from_be_bytes(len) as usize;
+            ensure!(len <= MAX_DNS_MESSAGE, "DNS message too large");
+            let mut msg = vec![0u8; len];
+            tokio::time::timeout(self.limits.dns_idle, flow.read_exact(&mut msg))
+                .await
+                .map_err(|_| anyhow!("dns read timeout"))??;
+            let Some(reply) = self.answer(&msg) else {
+                return Ok(());
+            };
+            let mut out = Vec::with_capacity(reply.len() + 2);
+            out.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            out.extend_from_slice(&reply);
+            flow.write_all(&out).await?;
+            flow.flush().await?;
+        }
+    }
+
+    /// Serve one UDP flow (each read is one datagram, each write one reply,
+    /// as the userspace stack's UDP streams behave). DNS is answered; every
+    /// other datagram is dropped.
+    pub async fn serve_udp<S: AsyncRead + AsyncWrite + Unpin>(&self, mut flow: S, dst: SocketAddr) {
+        match decide_udp(dst) {
+            UdpAction::Drop(Refusal::Ipv6) => bump(&self.counters.ipv6_dropped),
+            UdpAction::Drop(_) => bump(&self.counters.udp_dropped),
+            UdpAction::Dns => {
+                let Ok(_permit) = self.dns_flows.clone().try_acquire_owned() else {
+                    bump(&self.counters.other_dropped);
+                    return;
+                };
+                let mut buf = vec![0u8; MAX_DNS_MESSAGE];
+                loop {
+                    let n = match tokio::time::timeout(self.limits.dns_idle, flow.read(&mut buf))
+                        .await
+                    {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    if let Some(reply) = self.answer(&buf[..n]) {
+                        if flow.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A packet that is neither TCP nor UDP (ICMP and the like): dropped.
+    pub fn drop_other(&self, ipv6: bool) {
+        if ipv6 {
+            bump(&self.counters.ipv6_dropped);
+        } else {
+            bump(&self.counters.other_dropped);
+        }
+    }
+
+    pub fn status(&self) -> ShimStatus {
+        let c = &self.counters;
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        ShimStatus {
+            socks: self.socks.to_string(),
+            tcp_open: self.limits.max_tcp_flows - self.tcp_flows.available_permits(),
+            max_tcp_flows: self.limits.max_tcp_flows,
+            tcp_opened: get(&c.tcp_opened),
+            tcp_socks_failed: get(&c.tcp_socks_failed),
+            tcp_refused: get(&c.tcp_refused),
+            tcp_over_limit: get(&c.tcp_over_limit),
+            dns_answered: get(&c.dns_answered),
+            dns_names_held: self.dns.lock().map(|d| d.len()).unwrap_or(0),
+            udp_dropped: get(&c.udp_dropped),
+            ipv6_dropped: get(&c.ipv6_dropped),
+            other_dropped: get(&c.other_dropped),
+            direct_fallback: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenVPN server configuration
+// ---------------------------------------------------------------------------
+
+/// Input for the server configuration the gateway hands `openvpn`.
+#[derive(Clone, Debug)]
+pub struct ServerConfigInput<'a> {
+    pub transport: OpenVpnTransport,
+    /// The port `openvpn` listens on inside its namespace (on 127.0.0.1);
+    /// the gateway relays the public port to it.
+    pub inner_port: u16,
+    pub max_clients: u16,
+    pub ca: &'a Path,
+    pub cert: &'a Path,
+    pub key: &'a Path,
+}
+
+fn quoted_path(p: &Path) -> Result<String> {
+    let s = p
+        .to_str()
+        .ok_or_else(|| anyhow!("non-UTF-8 path {}", p.display()))?;
+    ensure!(p.is_absolute(), "path must be absolute: {s}");
+    ensure!(
+        !s.chars().any(|c| c.is_control() || c == '"' || c == '\\'),
+        "path has characters OpenVPN would misread: {s}"
+    );
+    Ok(format!("\"{s}\""))
+}
+
+/// The `openvpn` server configuration. No scripts (`script-security 1`),
+/// no password checking, client certificates required, IPv6 blocked,
+/// every client's default route and DNS pushed into the tunnel.
+pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
+    ensure!(input.inner_port != 0, "inner port must be non-zero");
+    ensure!(
+        (1..=256).contains(&input.max_clients),
+        "max clients must be 1..=256"
+    );
+    let proto = match input.transport {
+        OpenVpnTransport::Udp => "udp",
+        OpenVpnTransport::Tcp => "tcp-server",
+    };
+    let (net, mask) = VPN_SUBNET;
+    let exit_notify = match input.transport {
+        OpenVpnTransport::Udp => "explicit-exit-notify 1\n",
+        OpenVpnTransport::Tcp => "",
+    };
+    Ok(format!(
+        "# c0mpute Scallion OpenVPN entry gateway: generated, do not edit.\n\
+         # EXPERIMENTAL. Runs inside an isolated network namespace whose only way out\n\
+         # is the gateway's userspace stack, which sends TCP to the Scallion SOCKS5\n\
+         # client and answers DNS itself. No scripts, no passwords.\n\
+         mode server\n\
+         tls-server\n\
+         proto {proto}\n\
+         local 127.0.0.1\n\
+         port {port}\n\
+         dev tun\n\
+         dev-type tun\n\
+         topology subnet\n\
+         server {net} {mask}\n\
+         server-ipv6 {VPN_SUBNET6}\n\
+         block-ipv6\n\
+         max-clients {max}\n\
+         keepalive 10 60\n\
+         {exit_notify}\
+         ca {ca}\n\
+         cert {cert}\n\
+         key {key}\n\
+         dh none\n\
+         tls-version-min 1.2\n\
+         data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM\n\
+         verify-client-cert require\n\
+         remote-cert-tls client\n\
+         script-security 1\n\
+         ignore-unknown-option disable-dco\n\
+         disable-dco\n\
+         push \"redirect-gateway def1 ipv6 bypass-dhcp\"\n\
+         push \"block-ipv6\"\n\
+         push \"dhcp-option DNS {GATEWAY_DNS}\"\n\
+         push \"block-outside-dns\"\n\
+         persist-key\n\
+         persist-tun\n\
+         verb 3\n",
+        port = input.inner_port,
+        max = input.max_clients,
+        ca = quoted_path(input.ca)?,
+        cert = quoted_path(input.cert)?,
+        key = quoted_path(input.key)?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    fn query(name: &str, qtype: u16) -> Vec<u8> {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&qtype.to_be_bytes());
+        q.extend_from_slice(&1u16.to_be_bytes());
+        q
+    }
+
+    fn rcode(reply: &[u8]) -> u16 {
+        u16::from_be_bytes([reply[2], reply[3]]) & 0xF
+    }
+
+    fn answer_ip(reply: &[u8]) -> Option<Ipv4Addr> {
+        let an = u16::from_be_bytes([reply[6], reply[7]]);
+        (an == 1).then(|| {
+            let n = reply.len();
+            Ipv4Addr::new(reply[n - 4], reply[n - 3], reply[n - 2], reply[n - 1])
+        })
+    }
+
+    #[test]
+    fn a_names_get_stable_synthetic_addresses_from_the_pool() {
+        let mut dns = FakeDns::default();
+        let r = dns.answer(&query("Example.COM", QTYPE_A)).unwrap();
+        assert_eq!(&r[..2], &[0x12, 0x34], "id echoed");
+        assert_eq!(rcode(&r), RCODE_NOERROR);
+        assert_ne!(u16::from_be_bytes([r[2], r[3]]) & 0x8000, 0, "a response");
+        let ip = answer_ip(&r).unwrap();
+        assert!(in_pool(ip) && ip != GATEWAY_DNS);
+        assert_eq!(dns.name_for(ip), Some("example.com"));
+        let again = answer_ip(&dns.answer(&query("example.com", QTYPE_A)).unwrap()).unwrap();
+        assert_eq!(ip, again);
+        let other = answer_ip(&dns.answer(&query("example.org", QTYPE_A)).unwrap()).unwrap();
+        assert_ne!(ip, other);
+    }
+
+    #[test]
+    fn other_types_local_names_and_junk_get_no_address() {
+        let mut dns = FakeDns::default();
+        for qtype in [28u16, 65, 64, 15, 16] {
+            let r = dns.answer(&query("example.com", qtype)).unwrap();
+            assert_eq!(rcode(&r), RCODE_NOERROR);
+            assert_eq!(answer_ip(&r), None, "type {qtype}");
+        }
+        for name in [
+            "localhost",
+            "printer",
+            "nas.local",
+            "x.internal",
+            "1.0.168.192.in-addr.arpa",
+            "abc.onion",
+            "10.0.0.1",
+        ] {
+            let r = dns.answer(&query(name, QTYPE_A)).unwrap();
+            assert_eq!(rcode(&r), RCODE_NXDOMAIN, "{name}");
+            assert_eq!(answer_ip(&r), None);
+        }
+        assert!(dns.is_empty(), "nothing allocated for refused names");
+        assert!(dns.answer(&[1, 2, 3]).is_none(), "short junk dropped");
+        let mut response = query("example.com", 1);
+        response[2] |= 0x80;
+        assert!(dns.answer(&response).is_none(), "responses dropped");
+        let mut two = query("example.com", 1);
+        two[5] = 2;
+        assert_eq!(rcode(&dns.answer(&two).unwrap()), RCODE_FORMERR);
+        let mut compressed = query("example.com", 1);
+        compressed[12] = 0xC0;
+        assert_eq!(rcode(&dns.answer(&compressed).unwrap()), RCODE_FORMERR);
+        let mut notify = query("example.com", 1);
+        notify[2] = 0x20;
+        assert_eq!(rcode(&dns.answer(&notify).unwrap()), RCODE_NOTIMP);
+        let r = dns.answer(&query("bad!name.com", 1)).unwrap();
+        assert_eq!(rcode(&r), RCODE_REFUSED);
+    }
+
+    #[test]
+    fn the_name_table_is_bounded_and_forgets_the_oldest() {
+        let mut dns = FakeDns::with_capacity(3);
+        let a = answer_ip(&dns.answer(&query("a.example.com", 1)).unwrap()).unwrap();
+        let _b = dns.answer(&query("b.example.com", 1)).unwrap();
+        let _c = dns.answer(&query("c.example.com", 1)).unwrap();
+        // a is refreshed, so b is the oldest when d arrives.
+        dns.answer(&query("a.example.com", 1)).unwrap();
+        dns.answer(&query("d.example.com", 1)).unwrap();
+        assert_eq!(dns.len(), 3);
+        assert_eq!(dns.name_for(a), Some("a.example.com"));
+        assert!(!dns.by_name.contains_key("b.example.com"));
+    }
+
+    #[test]
+    fn tcp_decisions_never_go_around_the_circuit() {
+        let mut dns = FakeDns::default();
+        let ip = answer_ip(&dns.answer(&query("example.com", 1)).unwrap()).unwrap();
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(
+            decide_tcp(SocketAddr::new(ip.into(), 443), &dns),
+            TcpAction::Connect(Target {
+                host: "example.com".into(),
+                port: 443
+            }),
+            "synthetic address goes out by NAME, resolved at the exit"
+        );
+        assert_eq!(
+            decide_tcp(a("198.18.200.7:443"), &dns),
+            TcpAction::Refuse(Refusal::UnknownSyntheticAddress)
+        );
+        assert_eq!(
+            decide_tcp(a("93.184.216.34:80"), &dns),
+            TcpAction::Connect(Target {
+                host: "93.184.216.34".into(),
+                port: 80
+            })
+        );
+        for private in [
+            "10.0.0.1:80",
+            "127.0.0.1:22",
+            "192.168.1.1:80",
+            "169.254.169.254:80",
+            "100.64.0.1:80",
+            "10.89.0.1:22",
+        ] {
+            assert_eq!(
+                decide_tcp(a(private), &dns),
+                TcpAction::Refuse(Refusal::PrivateDestination),
+                "{private}"
+            );
+        }
+        assert_eq!(
+            decide_tcp(a("[2606:4700::1111]:443"), &dns),
+            TcpAction::Refuse(Refusal::Ipv6)
+        );
+        assert_eq!(decide_tcp(a("8.8.8.8:53"), &dns), TcpAction::Dns);
+        assert_eq!(
+            decide_tcp(a("8.8.8.8:0"), &dns),
+            TcpAction::Refuse(Refusal::BadPort)
+        );
+    }
+
+    #[test]
+    fn udp_other_than_dns_is_refused() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(decide_udp(a("198.18.0.1:53")), UdpAction::Dns);
+        assert_eq!(decide_udp(a("1.1.1.1:53")), UdpAction::Dns);
+        for other in ["142.250.0.1:443", "1.2.3.4:123", "8.8.8.8:3478"] {
+            assert_eq!(
+                decide_udp(a(other)),
+                UdpAction::Drop(Refusal::UdpNotCarried),
+                "{other}"
+            );
+        }
+        assert_eq!(
+            decide_udp(a("[2001:4860::8888]:53")),
+            UdpAction::Drop(Refusal::Ipv6)
+        );
+    }
+
+    #[test]
+    fn the_shim_only_connects_to_loopback() {
+        assert!(GatewayShim::new("127.0.0.1:9150".parse().unwrap(), ShimLimits::default()).is_ok());
+        assert!(GatewayShim::new("[::1]:9150".parse().unwrap(), ShimLimits::default()).is_ok());
+        for bad in ["93.184.216.34:1080", "10.0.0.5:9150", "0.0.0.0:9150"] {
+            assert!(
+                GatewayShim::new(bad.parse().unwrap(), ShimLimits::default()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A mock SOCKS5 server on loopback: records each request and answers
+    /// with `reply`, then echoes if it granted the connection.
+    async fn mock_socks(reply: u8) -> (SocketAddr, mpsc::UnboundedReceiver<(u8, Vec<u8>, u16)>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    s.read_exact(&mut g).await.unwrap();
+                    s.write_all(&[5, 0]).await.unwrap();
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await.unwrap();
+                    let host = match h[3] {
+                        1 => {
+                            let mut b = [0u8; 4];
+                            s.read_exact(&mut b).await.unwrap();
+                            b.to_vec()
+                        }
+                        3 => {
+                            let mut l = [0u8; 1];
+                            s.read_exact(&mut l).await.unwrap();
+                            let mut b = vec![0u8; l[0] as usize];
+                            s.read_exact(&mut b).await.unwrap();
+                            b
+                        }
+                        _ => panic!("atyp"),
+                    };
+                    let mut p = [0u8; 2];
+                    s.read_exact(&mut p).await.unwrap();
+                    tx.send((h[3], host, u16::from_be_bytes(p))).unwrap();
+                    s.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    if reply == 0 {
+                        let (mut r, mut w) = s.split();
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    }
+                });
+            }
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn a_dns_answer_then_tcp_goes_through_socks_by_name() {
+        let (socks, mut seen) = mock_socks(0).await;
+        let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
+        let reply = shim.answer(&query("example.com", 1)).unwrap();
+        let ip = answer_ip(&reply).unwrap();
+        let (mut app, flow) = tokio::io::duplex(4096);
+        let s2 = shim.clone();
+        let task =
+            tokio::spawn(async move { s2.serve_tcp(flow, SocketAddr::new(ip.into(), 443)).await });
+        app.write_all(b"ping").await.unwrap();
+        let mut back = [0u8; 4];
+        app.read_exact(&mut back).await.unwrap();
+        assert_eq!(&back, b"ping");
+        let (atyp, host, port) = seen.recv().await.unwrap();
+        assert_eq!(atyp, 3, "sent as a domain name: the exit resolves it");
+        assert_eq!(host, b"example.com");
+        assert_eq!(port, 443);
+        drop(app);
+        task.await.unwrap();
+        let st = shim.status();
+        assert_eq!(st.tcp_opened, 1);
+        assert!(!st.direct_fallback);
+    }
+
+    /// A client-side stream whose first `poll_shutdown` stays pending
+    /// without waking anyone, like the userspace stack's TCP streams while
+    /// data is unacknowledged.
+    struct LazyShutdown {
+        inner: tokio::io::DuplexStream,
+        polled: bool,
+    }
+
+    impl AsyncRead for LazyShutdown {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for LazyShutdown {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.polled {
+                self.polled = true;
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upstream_close_reaches_the_client_as_eof() {
+        // Upstream answers and closes (an HTTP/1.0 close-delimited reply);
+        // the client must see EOF without closing its own side first.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut g = [0u8; 3];
+            s.read_exact(&mut g).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut get = [0u8; 4];
+            s.read_exact(&mut get).await.unwrap();
+            s.write_all(b"reply").await.unwrap();
+        });
+        let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
+        let (mut app, flow) = tokio::io::duplex(4096);
+        let flow = LazyShutdown {
+            inner: flow,
+            polled: false,
+        };
+        let s2 = shim.clone();
+        tokio::spawn(async move {
+            s2.serve_tcp(flow, "93.184.216.34:80".parse().unwrap())
+                .await
+        });
+        app.write_all(b"GET ").await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut got))
+            .await
+            .expect("EOF arrives")
+            .unwrap();
+        assert_eq!(got, b"reply");
+    }
+
+    #[tokio::test]
+    async fn a_refused_circuit_closes_the_flow_with_no_direct_fallback() {
+        // The "destination" listens on loopback; it must never be reached.
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (socks, mut seen) = mock_socks(3).await; // network unreachable: no path
+        let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
+        let (mut app, flow) = tokio::io::duplex(4096);
+        shim.serve_tcp(flow, "93.184.216.34:443".parse().unwrap())
+            .await;
+        let mut buf = [0u8; 1];
+        assert_eq!(app.read(&mut buf).await.unwrap(), 0, "flow closed");
+        assert_eq!(seen.recv().await.unwrap().1, vec![93, 184, 216, 34]);
+        assert!(
+            seen.try_recv().is_err(),
+            "exactly one attempt, through SOCKS only"
+        );
+        assert_eq!(shim.status().tcp_socks_failed, 1);
+        // A private destination is refused before anything is contacted.
+        let local = target.local_addr().unwrap();
+        let (mut app, flow) = tokio::io::duplex(4096);
+        shim.serve_tcp(flow, local).await;
+        assert_eq!(app.read(&mut buf).await.unwrap(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err(),
+            "never connected directly"
+        );
+        assert!(seen.try_recv().is_err(), "not even through SOCKS");
+        assert_eq!(shim.status().tcp_refused, 1);
+    }
+
+    #[tokio::test]
+    async fn with_no_socks_client_running_flows_fail_closed() {
+        // A loopback port with nothing listening.
+        let free = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let shim = GatewayShim::new(free, ShimLimits::default()).unwrap();
+        let (mut app, flow) = tokio::io::duplex(4096);
+        shim.serve_tcp(flow, "93.184.216.34:443".parse().unwrap())
+            .await;
+        let mut buf = [0u8; 1];
+        assert_eq!(app.read(&mut buf).await.unwrap(), 0);
+        assert_eq!(shim.status().tcp_socks_failed, 1);
+    }
+
+    /// A datagram stream like the userspace stack's UDP flows.
+    struct Datagrams {
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+    }
+
+    impl AsyncRead for Datagrams {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(d)) => {
+                    buf.put_slice(&d);
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(None) => Poll::Ready(Ok(())),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    impl AsyncWrite for Datagrams {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let _ = self.tx.send(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn datagrams() -> (
+        mpsc::UnboundedSender<Vec<u8>>,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        Datagrams,
+    ) {
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        (
+            in_tx,
+            out_rx,
+            Datagrams {
+                rx: in_rx,
+                tx: out_tx,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn udp_dns_is_answered_by_the_gateway_and_other_udp_dropped() {
+        let (socks, mut seen) = mock_socks(0).await;
+        let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
+        // DNS to the pushed resolver and to a resolver the app hardcoded:
+        // both answered here, neither forwarded anywhere.
+        for dst in ["198.18.0.1:53", "8.8.8.8:53"] {
+            let (send, mut replies, flow) = datagrams();
+            send.send(query("example.net", 1)).unwrap();
+            drop(send);
+            shim.serve_udp(flow, dst.parse().unwrap()).await;
+            let reply = replies.recv().await.unwrap();
+            assert!(in_pool(answer_ip(&reply).unwrap()));
+        }
+        // QUIC: dropped, nothing answered, nothing sent anywhere.
+        let (send, mut replies, flow) = datagrams();
+        send.send(vec![0xC0; 1200]).unwrap();
+        drop(send);
+        shim.serve_udp(flow, "142.250.0.1:443".parse().unwrap())
+            .await;
+        assert!(replies.try_recv().is_err());
+        assert!(
+            seen.try_recv().is_err(),
+            "UDP never reaches the SOCKS5 client"
+        );
+        let st = shim.status();
+        assert_eq!(st.dns_answered, 2);
+        assert_eq!(st.udp_dropped, 1);
+    }
+
+    #[tokio::test]
+    async fn dns_over_tcp_is_answered_locally() {
+        let (socks, mut seen) = mock_socks(0).await;
+        let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
+        let (mut app, flow) = tokio::io::duplex(4096);
+        let s2 = shim.clone();
+        let task =
+            tokio::spawn(async move { s2.serve_tcp(flow, "1.1.1.1:53".parse().unwrap()).await });
+        let q = query("example.com", 1);
+        app.write_all(&(q.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        app.write_all(&q).await.unwrap();
+        let mut len = [0u8; 2];
+        app.read_exact(&mut len).await.unwrap();
+        let mut reply = vec![0u8; u16::from_be_bytes(len) as usize];
+        app.read_exact(&mut reply).await.unwrap();
+        assert!(in_pool(answer_ip(&reply).unwrap()));
+        drop(app);
+        task.await.unwrap();
+        assert!(
+            seen.try_recv().is_err(),
+            "DNS never goes to a resolver through the circuit or elsewhere"
+        );
+    }
+
+    #[test]
+    fn server_config_pushes_full_tunnel_and_runs_no_scripts() {
+        let cfg = openvpn_server_config(&ServerConfigInput {
+            transport: OpenVpnTransport::Udp,
+            inner_port: 1194,
+            max_clients: 8,
+            ca: Path::new("/var/lib/c0mpute/scallion-openvpn/pki/ca.crt"),
+            cert: Path::new("/var/lib/c0mpute/scallion-openvpn/pki/server.crt"),
+            key: Path::new("/var/lib/c0mpute/scallion-openvpn/pki/server.key"),
+        })
+        .unwrap();
+        for line in [
+            "local 127.0.0.1\n",
+            "push \"redirect-gateway def1 ipv6 bypass-dhcp\"\n",
+            "push \"block-ipv6\"\n",
+            "push \"dhcp-option DNS 198.18.0.1\"\n",
+            "block-ipv6\n",
+            "verify-client-cert require\n",
+            "remote-cert-tls client\n",
+            "script-security 1\n",
+            "proto udp\n",
+            "max-clients 8\n",
+        ] {
+            assert!(cfg.contains(line), "missing {line:?}");
+        }
+        for banned in [
+            "auth-user-pass-verify",
+            "client-to-client",
+            "script-security 2",
+            "script-security 3",
+            "\nup ",
+            "\ndown ",
+            "client-connect",
+            "<key>",
+        ] {
+            assert!(!cfg.contains(banned), "has {banned:?}");
+        }
+        let tcp = openvpn_server_config(&ServerConfigInput {
+            transport: OpenVpnTransport::Tcp,
+            inner_port: 1194,
+            max_clients: 8,
+            ca: Path::new("/a/ca.crt"),
+            cert: Path::new("/a/s.crt"),
+            key: Path::new("/a/s.key"),
+        })
+        .unwrap();
+        assert!(tcp.contains("proto tcp-server\n") && !tcp.contains("explicit-exit-notify"));
+        for bad in ["relative/ca.crt", "/a/ca\".crt", "/a/ca\n.crt"] {
+            let r = openvpn_server_config(&ServerConfigInput {
+                transport: OpenVpnTransport::Udp,
+                inner_port: 1194,
+                max_clients: 8,
+                ca: Path::new(bad),
+                cert: Path::new("/a/s.crt"),
+                key: Path::new("/a/s.key"),
+            });
+            assert!(r.is_err(), "{bad:?}");
+        }
+    }
+}
