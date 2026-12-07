@@ -27,7 +27,8 @@ function runLocally(cmd: string, stdin: string): { exit: number; stdout: string;
   try {
     mkdirSync(join(root, "w"));
     mkdirSync(join(root, "t"));
-    const script = cmd.replaceAll("/work", join(root, "w")).replaceAll("/tmp/", `${join(root, "t")}/`);
+    // One pass, so a scratch dir that itself lives under /tmp is not rewritten twice.
+    const script = cmd.replace(/\/work|\/tmp\//g, (m) => (m === "/work" ? join(root, "w") : `${join(root, "t")}/`));
     const r = spawnSync("sh", ["-c", script], { input: stdin, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
     return { exit: r.status ?? -1, stdout: r.stdout, stderr: r.stderr };
   } finally {
