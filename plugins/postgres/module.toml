@@ -12,7 +12,7 @@
 [module]
 id          = "postgres"
 name        = "c0mpute db — PostgreSQL + pgvector + PostGIS"
-version     = "0.3.173"
+version     = "0.3.174"
 kind        = "workload"
 category    = "data"
 status      = "partial"
