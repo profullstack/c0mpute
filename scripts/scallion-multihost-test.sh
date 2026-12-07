@@ -394,7 +394,7 @@ t_netem() {
     peers+="/ip4/10.238.6.1/tcp/$((47330 + i))/p2p/${PEER[$n]},"
     i=$((i + 1))
   done
-  ns_on "cd $d || exit 1; nohup python3 bin/fwd.py $host_fw >fwd-host.log 2>&1 </dev/null & echo \$! > fwd-host.pid"
+  ns_on "cd $d || exit 1; nohup python3 $d/bin/fwd.py $host_fw >fwd-host.log 2>&1 </dev/null & echo \$! > fwd-host.pid"
   local u; u=$(ns_on 'id -un')
   ns_on "cd $d || exit 1; sleep 1; sudo -n ip netns exec ${NS}g sudo -n -u $u nohup python3 $d/bin/fwd.py $gw >fwd-gw.log 2>&1 </dev/null & sleep 1; cat fwd-gw.log"
   local cenv="XDG_DATA_HOME=$d/home/data XDG_CONFIG_HOME=$d/home/config HOME=$d/home C0MPUTE_NO_AUTO_UPDATE=1 C0MPUTE_DISABLE_MDNS=1 C0MPUTE_BOOTSTRAP_MODE=community C0MPUTE_BOOTSTRAP_PEERS=${peers%,}"
@@ -443,7 +443,8 @@ netem_down() {
   [[ -n $SC_NETNS_HOST ]] || return 0
   local d=$SC_NETNS_DIR/netem-client
   # (ns_on sends the script on stdin, so these patterns never match the shell running them.)
-  ns_on "pkill -u \$(id -un) -f '$d/bin/c0mpute' 2>/dev/null; pkill -u \$(id -un) -f '$d/bin/fwd.py' 2>/dev/null; sleep 1
+  ns_on "pkill -u \$(id -un) -f '$d/bin/c0mpute' 2>/dev/null; pkill -u \$(id -un) -f '$d/bin/fwd.py' 2>/dev/null
+    [ -f $d/fwd-host.pid ] && kill \$(cat $d/fwd-host.pid) 2>/dev/null; sleep 1
     sudo -n ip netns del $NS 2>/dev/null
     sudo -n ip netns del ${NS}g 2>/dev/null
     rm -rf $d; true"
