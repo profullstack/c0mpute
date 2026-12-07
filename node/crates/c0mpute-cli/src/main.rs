@@ -767,7 +767,8 @@ enum Cmd {
 
     /// Grid gateway: API keys with monthly spend caps, allowed models and
     /// teams, enforced on /v1/chat/completions and /v1/messages. `c0mpute grid
-    /// setup` points Claude Code and Codex at c0mpute; `keys`, `policy <id>`,
+    /// setup` points Claude Code and Codex at c0mpute (new keys are capped at
+    /// $25 a month unless you pass --cap N or --cap none); `keys`, `policy <id>`,
     /// `usage`, `orgs`, `org-create <name>`.
     Grid {
         #[command(subcommand)]

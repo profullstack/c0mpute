@@ -4,7 +4,7 @@
 //! c0mpute. A thin client over `/api/v1/grid/*`.
 //!
 //! ```text
-//! c0mpute grid setup                              # new capped key + Claude Code and Codex snippets
+//! c0mpute grid setup                              # new key (capped at $25/month by default) + Claude Code and Codex snippets
 //! c0mpute grid setup --client claude --cap 20 --fallback paid --apply
 //! c0mpute grid keys                               # keys, caps, spend this month
 //! c0mpute grid policy <key-id> --cap 50 --models 'auto:*,qwen3*'
@@ -31,13 +31,13 @@ pub enum GridCmd {
         /// Use this key instead of creating one.
         #[arg(long)]
         key: Option<String>,
-        /// Monthly spend cap for the new key, USD.
+        /// Monthly spend cap for the new key, USD. Default $25 a month; `--cap none` for no cap.
         #[arg(long)]
-        cap: Option<f64>,
+        cap: Option<String>,
         /// Allowed models, comma separated ("auto:*,qwen3*").
         #[arg(long)]
         models: Option<String>,
-        /// "paid": c0mpute first, then OpenAI or Claude for plain chats (billed to you at 2x list price).
+        /// "paid": c0mpute first, then OpenAI or Claude for plain chats and tool calls (billed to you at 1.25x list price).
         #[arg(long)]
         fallback: Option<String>,
         /// Also edit the clients' own config files.
@@ -100,6 +100,18 @@ pub enum GridCmd {
 /// Comma list to a JSON array of trimmed, non-empty entries.
 pub fn models_list(s: &str) -> Value {
     Value::Array(s.split(',').map(str::trim).filter(|m| !m.is_empty()).map(|m| Value::String(m.into())).collect())
+}
+
+/// `--cap` as JSON: a number of USD, or null for "none".
+pub fn cap_value(c: &str) -> Result<Value> {
+    if c.eq_ignore_ascii_case("none") {
+        return Ok(Value::Null);
+    }
+    let n: f64 = c.parse().map_err(|_| anyhow!("--cap: a number of USD, or none"))?;
+    if !n.is_finite() || n < 0.0 {
+        bail!("--cap: a number of USD from 0, or none");
+    }
+    Ok(json!(n))
 }
 
 /// The PUT /api/v1/grid/keys/<id> body from the flags.
@@ -229,8 +241,8 @@ pub async fn run(cmd: GridCmd) -> Result<()> {
                 Some(k) => k,
                 None => {
                     let mut body = json!({ "label": format!("grid: {}", if which == "all" { "coding agents" } else { which.as_str() }) });
-                    if let Some(c) = cap {
-                        body["monthly_cap_usd"] = json!(c);
+                    if let Some(c) = cap.as_deref() {
+                        body["monthly_cap_usd"] = cap_value(c)?;
                     }
                     if let Some(m) = models.as_deref() {
                         body["allowed_models"] = models_list(m);
@@ -240,7 +252,15 @@ pub async fn run(cmd: GridCmd) -> Result<()> {
                     }
                     let v = call(http.post(format!("{site}/api/v1/grid/keys")).json(&body), &require_key()?).await?;
                     let k = v.get("key").and_then(Value::as_str).context("no key in the response")?.to_string();
-                    println!("new key {} ({}), cap {}", v.get("id").and_then(Value::as_str).unwrap_or("?"), v.get("label").and_then(Value::as_str).unwrap_or(""), usd(cap));
+                    let got = v.get("policy").and_then(|p| p.get("monthly_cap_usd")).and_then(Value::as_f64);
+                    let default = v.get("default_cap").and_then(Value::as_bool).unwrap_or(false);
+                    println!(
+                        "new key {} ({}), cap {}{}",
+                        v.get("id").and_then(Value::as_str).unwrap_or("?"),
+                        v.get("label").and_then(Value::as_str).unwrap_or(""),
+                        usd(got),
+                        if default { " a month (the default; change it with `c0mpute grid policy <id> --cap N|none`)" } else { "" }
+                    );
                     k
                 }
             };
@@ -402,6 +422,15 @@ mod tests {
         assert!(policy_body(Some("lots"), None, None, None).is_err());
         assert!(policy_body(None, None, Some("always"), None).is_err());
         assert!(policy_body(None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn setup_cap_flag_is_a_number_or_none() {
+        assert_eq!(cap_value("25").unwrap(), json!(25.0));
+        assert_eq!(cap_value("none").unwrap(), Value::Null);
+        assert_eq!(cap_value("NONE").unwrap(), Value::Null);
+        assert!(cap_value("-1").is_err());
+        assert!(cap_value("lots").is_err());
     }
 
     #[test]

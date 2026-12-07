@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ProviderError } from "@profullstack/ai-providers";
 import { C0MPUTE_BUDGET_MS, FIRST_TOKEN_MS, NO_FALLBACK_FIRST_TOKEN_MS, PAID_OUTPUT_ALLOWANCE, UNKNOWN_PRICE, createAiFallback, fallbackLine, paidCostUsd, paidPrice, paidProvidersFromEnv } from "./fallback";
-import { aiText, parseTextBody, PaymentRequired, worstCallUsd, type AiTextDeps } from "./text";
+import { aiText, MARKUP, parseTextBody, PaymentRequired, worstCallUsd, type AiTextDeps } from "./text";
 
 type Call = { name: string; maxTokens?: number };
 const paidFake = (name: string, model: string, calls: Call[], opts: { fail?: boolean; inTok?: number; outTok?: number } = {}) => ({
@@ -185,15 +185,16 @@ describe("POST /api/v1/ai/text", () => {
     expect(charges).toEqual([]);
   });
 
-  test("a fallback answer is charged 2x its list-price cost, idempotent on idem_key, and names the provider", async () => {
+  test("a fallback answer is charged MARKUP (1.25x) its list-price cost, idempotent on idem_key, and names the provider", async () => {
     const { d, charges } = deps({ c0: down });
     const r = await aiText(d, user, body());
     const cost = paidCostUsd("claude-haiku-5-5", 2000, 1000);
     expect(r.status).toBe(200);
-    expect(r.body).toMatchObject({ provider: "anthropic", model: "claude-haiku-5-5", billed: { by: "fallback", cost_usd: cost, charged_usd: 2 * cost } });
+    expect(r.body).toMatchObject({ provider: "anthropic", model: "claude-haiku-5-5", billed: { by: "fallback", cost_usd: cost, charged_usd: Math.round(MARKUP * cost * 1e6) / 1e6 } });
+    expect(MARKUP).toBe(1.25);
     expect((r.body as { billed: { line: string } }).billed.line).toContain("fallback: anthropic claude-haiku-5-5, 3000 tokens");
     expect(charges).toHaveLength(1);
-    expect(charges[0]).toMatchObject({ subject: "sub1", body: { kind: "ai.fallback", cost_usd: 2 * cost, idem_key: "ai:u1:draft-1" } });
+    expect(charges[0]).toMatchObject({ subject: "sub1", body: { kind: "ai.fallback", cost_usd: Math.round(MARKUP * cost * 1e6) / 1e6, idem_key: "ai:u1:draft-1" } });
   });
 
   test("a fallback that cannot be charged is not handed over", async () => {
@@ -226,7 +227,7 @@ describe("POST /api/v1/ai/text", () => {
     expect(calls).toEqual([]);
   });
 
-  test("the balance check covers 2x the worst paid call", () => {
+  test("the balance check covers MARKUP x the worst paid call", () => {
     const b = body({ max_tokens: 1000 });
     const w = worstCallUsd({ input_per_m_usd: 1, output_per_m_usd: 5 }, b);
     expect(w).toBeCloseTo((2 * 1 + (1000 + PAID_OUTPUT_ALLOWANCE) * 5) / 1e6, 9);

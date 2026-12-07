@@ -5,8 +5,8 @@
 //
 //   c0mpute answered   the network bills the tokens to their balance, as for
 //                      any chat (nothing more is charged here).
-//   a paid fallback    we pay the provider, so their balance is charged 2x its
-//                      list-price cost (tokens from the provider's own usage),
+//   a paid fallback    we pay the provider, so their balance is charged MARKUP
+//                      (1.25x) its list-price cost (tokens from the provider's own usage),
 //                      as Infernet usage kind "ai.fallback" (house), idempotent
 //                      on the caller's idem_key. The answer is only handed over
 //                      once that charge went through; a fallback is never free.
@@ -21,7 +21,13 @@ import type { AiFallback, AiMessage, C0mputeAnswer, PerMillion } from "./fallbac
 import { PAID_OUTPUT_ALLOWANCE } from "./fallback";
 
 export const FALLBACK_KIND = "ai.fallback";
-export const MARKUP = 2;
+/**
+ * What a paid-fallback answer costs the person, as a multiple of the
+ * provider's list price: 1.25x, the same 25% margin as GPU rentals (decided
+ * 2026-12-07; was 2x). The ONE constant: /api/v1/ai/text, the Grid gateway's
+ * plain and tool-call fallbacks and their help strings all read it.
+ */
+export const MARKUP = 1.25;
 export const MAX_TOKENS = 4000;
 export const MAX_INPUT_CHARS = 60_000;
 export const MAX_MESSAGES = 40;
@@ -98,7 +104,7 @@ export function worstCallUsd(price: PerMillion | null, body: TextBody): number {
 }
 
 export async function aiText(d: AiTextDeps, user: TextUser, body: TextBody): Promise<AiTextResult> {
-  // A paid fallback only for someone whose balance can pay 2x its worst case.
+  // A paid fallback only for someone whose balance can pay MARKUP x its worst case.
   let canFallback = false;
   if (d.ai.hasFallback && user.coinpay_sub) {
     const bal = await d.balance(user.coinpay_sub).catch(() => null);
@@ -125,7 +131,7 @@ export async function aiText(d: AiTextDeps, user: TextUser, body: TextBody): Pro
     return { status: 200, body: { text: answer.text, provider: "c0mpute", model: answer.model, usage, billed: { by: "network", cost_usd: 0, charged_usd: 0, line: null }, fallback_reason: null } };
   }
 
-  // A paid provider answered: charge 2x its cost before handing the answer over.
+  // A paid provider answered: charge MARKUP x its cost before handing the answer over.
   const cost = round6(answer.cost_usd);
   const charge = Math.max(MIN_CHARGE_USD, round6(MARKUP * cost));
   const c = await d.charge(user.coinpay_sub!, {

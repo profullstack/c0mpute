@@ -3,6 +3,11 @@ import { cloudSql, currentUser, json, sameOrigin, store, unauthorized } from "..
 import { createGridStore, GridError, type GridStore } from "./store";
 import { keyIdOf, type GridDeps } from "./gateway";
 import { createGridService, type GridService } from "./service";
+import { toolProvidersFromEnv, type ToolFallbackDeps } from "./tool-fallback";
+import { aiTextDeps } from "../ai/server";
+import type { ChatRequest, Upstream } from "../chat/completions";
+import type { Tooling } from "../chat/tools";
+import { runTools, toolModels } from "../chat/tools-http";
 
 const G = globalThis as typeof globalThis & { __c0GridStore?: GridStore; __c0GridService?: GridService };
 export const gridStore = () => (G.__c0GridStore ??= createGridStore(cloudSql));
@@ -45,4 +50,22 @@ export async function gridCaller(req: Request, opts: { write?: boolean } = {}): 
 export async function ownsKey(userId: string, keyId: string): Promise<boolean> {
   if (!/^[0-9a-f]{16}$/.test(keyId)) return false;
   return (await store().listKeys(userId)).some((k) => k.id === keyId);
+}
+
+/**
+ * The tool-call paid fallback's deps for one request (lib/grid/tool-fallback.ts):
+ * the c0mpute leg is the normal tool path on the person's own billing subject.
+ */
+export async function gridToolFallbackDeps(upstream: Upstream, req: ChatRequest, rawModel: unknown): Promise<ToolFallbackDeps> {
+  const text = aiTextDeps();
+  return {
+    text,
+    providers: toolProvidersFromEnv(process.env as Record<string, string | undefined>),
+    budgetMs: text.ai.budgetMs === Infinity ? 40_000 : text.ai.budgetMs,
+    paidTimeoutMs: Number(process.env.AI_PAID_TIMEOUT_MS) || 120_000,
+    c0mpute: async (signal, budgetMs) => {
+      const candidates = await toolModels(upstream, req, rawModel);
+      return runTools(upstream, req, req.tooling as Tooling, candidates, signal, budgetMs);
+    },
+  };
 }

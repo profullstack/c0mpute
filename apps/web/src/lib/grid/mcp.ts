@@ -1,14 +1,15 @@
 // MCP tools for the Grid gateway (DIP 0054): API keys with spend caps,
 // allowed models, teams and per-model usage. Same rules as the REST API.
 
+import { MARKUP } from "../ai/text";
 import type { GridService } from "./service";
 
 const keyId = { type: "string", description: "The key id (16 hex characters) from grid_keys" };
 const policyProps = {
-  monthly_cap_usd: { type: ["number", "null"], description: "USD per calendar month (UTC); null for no cap" },
+  monthly_cap_usd: { type: ["number", "null", "string"], description: 'USD per calendar month (UTC); null or "none" for no cap. A new key given none is capped at $25.' },
   allowed_models: { type: "array", items: { type: "string" }, description: 'Model ids or patterns ("auto:*", "qwen3*"); [] for every model' },
   org_id: { type: ["string", "null"], description: "Attach the key to a team (org_...) so it also counts against the team cap; null to detach" },
-  fallback: { type: "string", enum: ["off", "paid"], description: '"paid": c0mpute first, then OpenAI or Claude for plain text chats, billed to you at 2x list price' },
+  fallback: { type: "string", enum: ["off", "paid"], description: `"paid": c0mpute first, then OpenAI or Claude (plain chats and tool calls), billed to you at ${MARKUP}x list price` },
 };
 
 export const GRID_TOOLS = [
@@ -20,7 +21,7 @@ export const GRID_TOOLS = [
   },
   {
     name: "grid_key_create",
-    description: "Create an API key for /v1/chat/completions and /v1/messages with a spend policy in one step. The key is shown once.",
+    description: "Create an API key for /v1/chat/completions and /v1/messages with a spend policy in one step. The key is shown once. With no monthly_cap_usd it is capped at $25 a month; pass null (or \"none\") for no cap.",
     inputSchema: { type: "object", properties: { label: { type: "string" }, ...policyProps } },
     annotations: { title: "Create a capped API key", readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
