@@ -54,14 +54,30 @@ pub enum RtcRelayCmd {
 
 /// The site's relay key from `<base>/api/v1/rtc/relay-key`.
 async fn fetch_site_key(base: &str) -> Result<String> {
-    let url = format!("{}/{}", base.trim_end_matches('/'), rtc_relay::SITE_KEY_PATH);
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build()?;
-    let resp = client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
+    let url = format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        rtc_relay::SITE_KEY_PATH
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
     if !resp.status().is_success() {
-        bail!("GET {url}: HTTP {} (the site has no relay key configured yet?)", resp.status());
+        bail!(
+            "GET {url}: HTTP {} (the site has no relay key configured yet?)",
+            resp.status()
+        );
     }
     let v: serde_json::Value = resp.json().await.context("relay key response")?;
-    let key = v["x25519"].as_str().unwrap_or_default().to_ascii_lowercase();
+    let key = v["x25519"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if rtc_relay::parse_key_hex(&key).is_none() {
         bail!("GET {url}: no 64-hex `x25519` key in the answer");
     }
@@ -70,7 +86,11 @@ async fn fetch_site_key(base: &str) -> Result<String> {
 
 pub async fn run(cmd: RtcRelayCmd, config_path: &Path) -> Result<()> {
     match cmd {
-        RtcRelayCmd::On { public_host, region, site_key } => {
+        RtcRelayCmd::On {
+            public_host,
+            region,
+            site_key,
+        } => {
             let mut cfg = Config::load_or_default(config_path)?;
             let key = match site_key {
                 Some(k) => {
@@ -115,29 +135,56 @@ pub async fn run(cmd: RtcRelayCmd, config_path: &Path) -> Result<()> {
             let cfg = Config::load_or_default(config_path)?;
             let st = rtc_relay::read_state_file();
             if json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"enabled": cfg.roles.contains(&Role::RtcRelay), "status": st}))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"enabled": cfg.roles.contains(&Role::RtcRelay), "status": st})
+                    )?
+                );
                 return Ok(());
             }
             if !cfg.roles.contains(&Role::RtcRelay) {
                 println!("rtc-relay: off (`c0mpute rtc-relay on`)");
             }
             match st {
-                None => println!("no relay status yet: the worker writes it once it starts the relay"),
+                None => {
+                    println!("no relay status yet: the worker writes it once it starts the relay")
+                }
                 Some(s) => {
-                    let state = if s.healthy { "healthy" } else if s.running { "running, not answering STUN" } else { "not running" };
+                    let state = if s.healthy {
+                        "healthy"
+                    } else if s.running {
+                        "running, not answering STUN"
+                    } else {
+                        "not running"
+                    };
                     println!("rtc-relay: {state}");
                     if let Some(r) = &s.reason {
                         println!("  reason: {r}");
                     }
                     if let Some(h) = &s.host {
-                        println!("  address: {h}:{} (udp, tcp){}", s.port, s.tls_port.map(|p| format!(", tls {p}")).unwrap_or_default());
+                        println!(
+                            "  address: {h}:{} (udp, tcp){}",
+                            s.port,
+                            s.tls_port.map(|p| format!(", tls {p}")).unwrap_or_default()
+                        );
                     }
                     println!("  allocations: {} / {}", s.allocations, s.max_allocations);
-                    println!("  bandwidth: {:.2} / {:.0} Mbit/s, {} kbit/s per session, {} per account", s.bps as f64 / 1e6, s.capacity_bps as f64 / 1e6, s.session_kbps, s.user_quota);
+                    println!(
+                        "  bandwidth: {:.2} / {:.0} Mbit/s, {} kbit/s per session, {} per account",
+                        s.bps as f64 / 1e6,
+                        s.capacity_bps as f64 / 1e6,
+                        s.session_kbps,
+                        s.user_quota
+                    );
                     if let Some(v) = &s.coturn_version {
                         println!("  coturn: {v}");
                     }
-                    println!("  restarts: {}; updated {}s ago", s.restarts, now().saturating_sub(s.updated_unix));
+                    println!(
+                        "  restarts: {}; updated {}s ago",
+                        s.restarts,
+                        now().saturating_sub(s.updated_unix)
+                    );
                 }
             }
             Ok(())
@@ -151,27 +198,72 @@ pub async fn run(cmd: RtcRelayCmd, config_path: &Path) -> Result<()> {
             .await?;
             let mark = |ok: bool| if ok { "ok  " } else { "FAIL" };
             println!("{} role enabled", mark(r.role_enabled));
-            println!("{} coturn: {}", mark(r.binary.is_some()), r.binary.as_ref().map(|b| format!("{} ({})", b.display(), r.coturn_version.clone().unwrap_or_else(|| "version unknown".into()))).unwrap_or_else(|| "not installed".into()));
-            println!("{} public address: {}", mark(r.public_ip.is_some()), match (&r.host, r.public_ip) {
-                (Some(h), Some(ip)) => format!("{h} ({ip})"),
-                (Some(h), None) => format!("{h} (no public IP)"),
-                _ => "none".into(),
-            });
-            println!("{} site key: {}", mark(cfg.rtc_relay.site_key.as_deref().and_then(rtc_relay::parse_key_hex).is_some()), cfg.rtc_relay.site_key.as_deref().map(|k| format!("{}…", &k[..k.len().min(16)])).unwrap_or_else(|| "not pinned".into()));
+            println!(
+                "{} coturn: {}",
+                mark(r.binary.is_some()),
+                r.binary
+                    .as_ref()
+                    .map(|b| format!(
+                        "{} ({})",
+                        b.display(),
+                        r.coturn_version
+                            .clone()
+                            .unwrap_or_else(|| "version unknown".into())
+                    ))
+                    .unwrap_or_else(|| "not installed".into())
+            );
+            println!(
+                "{} public address: {}",
+                mark(r.public_ip.is_some()),
+                match (&r.host, r.public_ip) {
+                    (Some(h), Some(ip)) => format!("{h} ({ip})"),
+                    (Some(h), None) => format!("{h} (no public IP)"),
+                    _ => "none".into(),
+                }
+            );
+            println!(
+                "{} site key: {}",
+                mark(
+                    cfg.rtc_relay
+                        .site_key
+                        .as_deref()
+                        .and_then(rtc_relay::parse_key_hex)
+                        .is_some()
+                ),
+                cfg.rtc_relay
+                    .site_key
+                    .as_deref()
+                    .map(|k| format!("{}…", &k[..k.len().min(16)]))
+                    .unwrap_or_else(|| "not pinned".into())
+            );
             match rtc_relay::read_state_file() {
-                Some(s) => println!("{} running relay: {}", mark(s.healthy), if s.healthy { "answers STUN".to_string() } else { s.reason.unwrap_or_else(|| "not healthy".into()) }),
+                Some(s) => println!(
+                    "{} running relay: {}",
+                    mark(s.healthy),
+                    if s.healthy {
+                        "answers STUN".to_string()
+                    } else {
+                        s.reason.unwrap_or_else(|| "not healthy".into())
+                    }
+                ),
                 None => println!("--   running relay: no status yet (start the worker)"),
             }
             let problems = r.problems();
             if problems.is_empty() {
-                println!("\nready. Check from outside: `turnutils_stunclient -p {} <host>`; a TURN allocation: `c0mpute rtc-relay credential` then `turnutils_uclient -u <username> -w <password> -p {} <host>`.", cfg.rtc_relay.port, cfg.rtc_relay.port);
+                println!(
+                    "\nready. Check from outside: `turnutils_stunclient -p {} <host>`; a TURN allocation: `c0mpute rtc-relay credential` then `turnutils_uclient -u <username> -w <password> -p {} <host>`.",
+                    cfg.rtc_relay.port, cfg.rtc_relay.port
+                );
             } else {
                 println!();
                 for p in problems {
                     println!("to fix: {p}");
                 }
             }
-            println!("firewall: UDP+TCP {} and UDP {}-{} must be open to the internet.", cfg.rtc_relay.port, cfg.rtc_relay.min_port, cfg.rtc_relay.max_port);
+            println!(
+                "firewall: UDP+TCP {} and UDP {}-{} must be open to the internet.",
+                cfg.rtc_relay.port, cfg.rtc_relay.min_port, cfg.rtc_relay.max_port
+            );
             Ok(())
         }
         RtcRelayCmd::Setup => {
@@ -180,7 +272,8 @@ pub async fn run(cmd: RtcRelayCmd, config_path: &Path) -> Result<()> {
                 println!("coturn already installed: {}", b.display());
                 return Ok(());
             }
-            let p = tokio::task::spawn_blocking(|| rtc_relay::install(&|l: &str| println!("{l}"))).await??;
+            let p = tokio::task::spawn_blocking(|| rtc_relay::install(&|l: &str| println!("{l}")))
+                .await??;
             println!("coturn installed: {}", p.display());
             Ok(())
         }
@@ -189,10 +282,21 @@ pub async fn run(cmd: RtcRelayCmd, config_path: &Path) -> Result<()> {
             let c = rtc_relay::local_credential(&cfg, &account, ttl)?;
             let host = rtc_relay::public_host(&cfg).unwrap_or_else(|| "<host>".into());
             if json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"username": c.username, "password": c.password, "expires_at": c.expires_at, "host": host, "port": cfg.rtc_relay.port}))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"username": c.username, "password": c.password, "expires_at": c.expires_at, "host": host, "port": cfg.rtc_relay.port})
+                    )?
+                );
             } else {
-                println!("username: {}\npassword: {}\nexpires:  {}", c.username, c.password, c.expires_at);
-                println!("test:     turnutils_uclient -u '{}' -w '{}' -p {} {host}", c.username, c.password, cfg.rtc_relay.port);
+                println!(
+                    "username: {}\npassword: {}\nexpires:  {}",
+                    c.username, c.password, c.expires_at
+                );
+                println!(
+                    "test:     turnutils_uclient -u '{}' -w '{}' -p {} {host}",
+                    c.username, c.password, cfg.rtc_relay.port
+                );
             }
             Ok(())
         }
@@ -200,5 +304,8 @@ pub async fn run(cmd: RtcRelayCmd, config_path: &Path) -> Result<()> {
 }
 
 fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }

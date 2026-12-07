@@ -200,7 +200,10 @@ impl RtcRelayConfig {
             return Some("[rtc_relay] port is 0".into());
         }
         if self.min_port == 0 || self.min_port > self.max_port {
-            return Some(format!("[rtc_relay] relay port range {}..{} is empty", self.min_port, self.max_port));
+            return Some(format!(
+                "[rtc_relay] relay port range {}..{} is empty",
+                self.min_port, self.max_port
+            ));
         }
         if (self.min_port..=self.max_port).contains(&self.port) {
             return Some("[rtc_relay] port must be outside the relay range".into());
@@ -212,20 +215,32 @@ impl RtcRelayConfig {
             return Some("[rtc_relay] realm must be a plain host name".into());
         }
         match self.site_key.as_deref() {
-            None => Some("no site key: run `c0mpute rtc-relay on` (it fetches c0mpute.com's relay key)".into()),
-            Some(k) if parse_key_hex(k).is_none() => Some("[rtc_relay] site_key is not 64 hex characters".into()),
+            None => Some(
+                "no site key: run `c0mpute rtc-relay on` (it fetches c0mpute.com's relay key)"
+                    .into(),
+            ),
+            Some(k) if parse_key_hex(k).is_none() => {
+                Some("[rtc_relay] site_key is not 64 hex characters".into())
+            }
             _ => None,
         }
     }
 }
 
 fn valid_realm(r: &str) -> bool {
-    !r.is_empty() && r.len() <= 253 && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    !r.is_empty()
+        && r.len() <= 253
+        && r.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
 /// The address callers use, through the game-server chain.
 pub fn public_host(cfg: &crate::Config) -> Option<String> {
-    let configured = cfg.rtc_relay.public_host.as_deref().or(cfg.gameserver.public_host.as_deref());
+    let configured = cfg
+        .rtc_relay
+        .public_host
+        .as_deref()
+        .or(cfg.gameserver.public_host.as_deref());
     crate::gameserver::public_host(
         configured,
         cfg.gateway.announce.as_deref(),
@@ -242,7 +257,9 @@ pub fn parse_key_hex(s: &str) -> Option<[u8; 32]> {
 }
 
 pub fn dir() -> PathBuf {
-    crate::config::data_dir().unwrap_or_else(|| PathBuf::from("./c0mpute-data")).join("rtc-relay")
+    crate::config::data_dir()
+        .unwrap_or_else(|| PathBuf::from("./c0mpute-data"))
+        .join("rtc-relay")
 }
 
 pub fn node_key_path() -> PathBuf {
@@ -274,7 +291,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(path).with_context(|| format!("write {}", path.display()))?;
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("write {}", path.display()))?;
     f.write_all(bytes)?;
     #[cfg(unix)]
     {
@@ -289,10 +308,15 @@ pub fn public_hex(secret: &StaticSecret) -> String {
 }
 
 fn derive(shared: &[u8; 32], node_pub: &[u8; 32], site_pub: &[u8; 32], generation: u32) -> String {
-    let info = format!("turn-secret|{}|{}|{generation}", hex::encode(node_pub), hex::encode(site_pub));
+    let info = format!(
+        "turn-secret|{}|{}|{generation}",
+        hex::encode(node_pub),
+        hex::encode(site_pub)
+    );
     let hk = hkdf::Hkdf::<Sha256>::new(Some(SECRET_SALT), shared);
     let mut out = [0u8; 32];
-    hk.expand(info.as_bytes(), &mut out).expect("32 bytes is a valid HKDF length");
+    hk.expand(info.as_bytes(), &mut out)
+        .expect("32 bytes is a valid HKDF length");
     hex::encode(out)
 }
 
@@ -301,13 +325,23 @@ fn derive(shared: &[u8; 32], node_pub: &[u8; 32], site_pub: &[u8; 32], generatio
 /// as 64 hex characters (coturn's `static-auth-secret`).
 pub fn relay_secret(node: &StaticSecret, site_pub: &[u8; 32], generation: u32) -> String {
     let shared = node.diffie_hellman(&PublicKey::from(*site_pub));
-    derive(shared.as_bytes(), PublicKey::from(node).as_bytes(), site_pub, generation)
+    derive(
+        shared.as_bytes(),
+        PublicKey::from(node).as_bytes(),
+        site_pub,
+        generation,
+    )
 }
 
 /// The same secret, on the site, from the node's advertised public key.
 pub fn site_relay_secret(site: &StaticSecret, node_pub: &[u8; 32], generation: u32) -> String {
     let shared = site.diffie_hellman(&PublicKey::from(*node_pub));
-    derive(shared.as_bytes(), node_pub, PublicKey::from(site).as_bytes(), generation)
+    derive(
+        shared.as_bytes(),
+        node_pub,
+        PublicKey::from(site).as_bytes(),
+        generation,
+    )
 }
 
 // ── TURN REST credentials ───────────────────────────────────────────────
@@ -323,11 +357,15 @@ pub struct TurnCredential {
 
 /// An account id fit for a TURN username: 1..=64 of `[A-Za-z0-9_.-]`.
 pub fn valid_account(a: &str) -> bool {
-    !a.is_empty() && a.len() <= 64 && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    !a.is_empty()
+        && a.len() <= 64
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 fn hmac_sha1_b64(secret: &str, msg: &str) -> String {
-    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
+    let mut mac =
+        Hmac::<sha1::Sha1>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
     mac.update(msg.as_bytes());
     base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes())
 }
@@ -341,7 +379,11 @@ pub fn mint(secret: &str, account: &str, now: u64, ttl_secs: u64) -> Result<Turn
     let ttl = ttl_secs.clamp(60, MAX_TTL_SECS);
     let expires_at = now + ttl;
     let username = format!("{expires_at}:{account}");
-    Ok(TurnCredential { password: hmac_sha1_b64(secret, &username), username, expires_at })
+    Ok(TurnCredential {
+        password: hmac_sha1_b64(secret, &username),
+        username,
+        expires_at,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -353,7 +395,12 @@ pub enum CredError {
 
 /// What coturn checks, done here for tests and `rtc-relay doctor`: the
 /// password matches, and the expiry has not passed. Returns the account.
-pub fn verify(secret: &str, username: &str, password: &str, now: u64) -> std::result::Result<String, CredError> {
+pub fn verify(
+    secret: &str,
+    username: &str,
+    password: &str,
+    now: u64,
+) -> std::result::Result<String, CredError> {
     let (exp, account) = username.split_once(':').ok_or(CredError::Malformed)?;
     let exp: u64 = exp.parse().map_err(|_| CredError::Malformed)?;
     if !valid_account(account) {
@@ -361,7 +408,12 @@ pub fn verify(secret: &str, username: &str, password: &str, now: u64) -> std::re
     }
     let want = hmac_sha1_b64(secret, username);
     // Constant-time compare.
-    let ok = want.len() == password.len() && want.bytes().zip(password.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    let ok = want.len() == password.len()
+        && want
+            .bytes()
+            .zip(password.bytes())
+            .fold(0u8, |a, (x, y)| a | (x ^ y))
+            == 0;
     if !ok {
         return Err(CredError::BadPassword);
     }
@@ -375,7 +427,8 @@ pub fn verify(secret: &str, username: &str, password: &str, now: u64) -> std::re
 /// `HMAC-SHA256(secret, "acct|<account>")`. Only the relay and the site (who
 /// both hold the secret) can link it to an account.
 pub fn account_tag(secret: &str, account: &str) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
     mac.update(format!("acct|{account}").as_bytes());
     hex::encode(mac.finalize().into_bytes())[..32].to_string()
 }
@@ -391,7 +444,12 @@ pub struct Addrs {
 }
 
 /// `turnserver.conf` for this relay. Every safety line is unconditional.
-pub fn turnserver_conf(rc: &RtcRelayConfig, secret: &str, addrs: Option<&Addrs>, pidfile: &Path) -> String {
+pub fn turnserver_conf(
+    rc: &RtcRelayConfig,
+    secret: &str,
+    addrs: Option<&Addrs>,
+    pidfile: &Path,
+) -> String {
     let mut c = String::new();
     let mut line = |s: String| {
         c.push_str(&s);
@@ -401,8 +459,20 @@ pub fn turnserver_conf(rc: &RtcRelayConfig, secret: &str, addrs: Option<&Addrs>,
     line(format!("listening-port={}", rc.port));
     if rc.tls() {
         line(format!("tls-listening-port={}", rc.tls_port));
-        line(format!("cert={}", rc.tls_cert.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
-        line(format!("pkey={}", rc.tls_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
+        line(format!(
+            "cert={}",
+            rc.tls_cert
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ));
+        line(format!(
+            "pkey={}",
+            rc.tls_key
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ));
         line("no-dtls".into());
     } else {
         line("no-tls".into());
@@ -457,12 +527,20 @@ pub fn resolve_public(host: &str) -> Option<IpAddr> {
         return Some(ip);
     }
     use std::net::ToSocketAddrs;
-    (host, 0).to_socket_addrs().ok()?.map(|a| a.ip()).find(|ip| crate::net_guard::is_public_ip(*ip))
+    (host, 0)
+        .to_socket_addrs()
+        .ok()?
+        .map(|a| a.ip())
+        .find(|ip| crate::net_guard::is_public_ip(*ip))
 }
 
 /// The local address the default route leaves from (no packet is sent).
 pub fn local_route_ip(public: IpAddr) -> Option<IpAddr> {
-    let bind = if public.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let bind = if public.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let s = UdpSocket::bind(bind).ok()?;
     s.connect(SocketAddr::new(public, 9)).ok()?;
     s.local_addr().ok().map(|a| a.ip())
@@ -473,10 +551,18 @@ pub fn local_route_ip(public: IpAddr) -> Option<IpAddr> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnEvent {
     /// An ALLOCATE succeeded on this session.
-    Allocated { session: String },
+    Allocated {
+        session: String,
+    },
     /// Client-side bytes since the session's previous usage line.
-    Usage { session: String, username: String, bytes: u64 },
-    Closed { session: String },
+    Usage {
+        session: String,
+        username: String,
+        bytes: u64,
+    },
+    Closed {
+        session: String,
+    },
 }
 
 fn between<'a>(s: &'a str, start: &str, end: char) -> Option<&'a str> {
@@ -510,20 +596,31 @@ pub fn parse_log_line(line: &str) -> Option<TurnEvent> {
     if let Some(u) = tail.strip_prefix("usage:") {
         let username = between(u, "username=<", '>')?.to_string();
         let bytes = num_field(u, "rb").saturating_add(num_field(u, "sb"));
-        return Some(TurnEvent::Usage { session: session.into(), username, bytes });
+        return Some(TurnEvent::Usage {
+            session: session.into(),
+            username,
+            bytes,
+        });
     }
     if tail.starts_with("closed") {
-        return Some(TurnEvent::Closed { session: session.into() });
+        return Some(TurnEvent::Closed {
+            session: session.into(),
+        });
     }
     if tail.contains("ALLOCATE processed, success") {
-        return Some(TurnEvent::Allocated { session: session.into() });
+        return Some(TurnEvent::Allocated {
+            session: session.into(),
+        });
     }
     None
 }
 
 /// The account a TURN username names (`<expiry>:<account>`).
 pub fn account_of(username: &str) -> Option<&str> {
-    username.split_once(':').map(|(_, a)| a).filter(|a| valid_account(a))
+    username
+        .split_once(':')
+        .map(|(_, a)| a)
+        .filter(|a| valid_account(a))
 }
 
 /// Allocations, and bytes per account, from coturn's log.
@@ -546,7 +643,9 @@ impl Meter {
             Some(TurnEvent::Closed { session }) => {
                 self.active.remove(&session);
             }
-            Some(TurnEvent::Usage { username, bytes, .. }) => {
+            Some(TurnEvent::Usage {
+                username, bytes, ..
+            }) => {
                 if bytes == 0 {
                     return;
                 }
@@ -627,25 +726,61 @@ pub struct CallRelayReceipt {
 }
 
 fn valid_tag(t: &str) -> bool {
-    t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    t.len() == 32
+        && t.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 impl CallRelayReceipt {
-    pub fn signing_bytes(peer: &str, acct: &str, bytes: u64, epoch: u64, generation: u32) -> Vec<u8> {
+    pub fn signing_bytes(
+        peer: &str,
+        acct: &str,
+        bytes: u64,
+        epoch: u64,
+        generation: u32,
+    ) -> Vec<u8> {
         format!("{SIGNING_DOMAIN}\n{peer}\n{acct}\n{bytes}\n{epoch}\n{generation}").into_bytes()
     }
 
-    fn build(peer: String, acct: &str, bytes: u64, epoch: u64, generation: u32, sig: Vec<u8>) -> Self {
-        Self { t: RECEIPT_TAG.into(), v: 1, peer, acct: acct.into(), bytes, epoch, generation, sig: hex::encode(sig) }
+    fn build(
+        peer: String,
+        acct: &str,
+        bytes: u64,
+        epoch: u64,
+        generation: u32,
+        sig: Vec<u8>,
+    ) -> Self {
+        Self {
+            t: RECEIPT_TAG.into(),
+            v: 1,
+            peer,
+            acct: acct.into(),
+            bytes,
+            epoch,
+            generation,
+            sig: hex::encode(sig),
+        }
     }
 
-    pub fn sign(net: &c0mpute_net::Libp2pNetwork, acct: &str, bytes: u64, epoch: u64, generation: u32) -> Result<Self> {
+    pub fn sign(
+        net: &c0mpute_net::Libp2pNetwork,
+        acct: &str,
+        bytes: u64,
+        epoch: u64,
+        generation: u32,
+    ) -> Result<Self> {
         let peer = net.peer_id().to_base58();
         let sig = net.sign(&Self::signing_bytes(&peer, acct, bytes, epoch, generation))?;
         Ok(Self::build(peer, acct, bytes, epoch, generation, sig))
     }
 
-    pub fn sign_with(keypair: &c0mpute_net::libp2p::identity::Keypair, acct: &str, bytes: u64, epoch: u64, generation: u32) -> Result<Self> {
+    pub fn sign_with(
+        keypair: &c0mpute_net::libp2p::identity::Keypair,
+        acct: &str,
+        bytes: u64,
+        epoch: u64,
+        generation: u32,
+    ) -> Result<Self> {
         let peer = keypair.public().to_peer_id().to_base58();
         let sig = keypair
             .sign(&Self::signing_bytes(&peer, acct, bytes, epoch, generation))
@@ -666,14 +801,25 @@ impl CallRelayReceipt {
         };
         c0mpute_net::identity::verify_peer_signature(
             &peer,
-            &Self::signing_bytes(&self.peer, &self.acct, self.bytes, self.epoch, self.generation),
+            &Self::signing_bytes(
+                &self.peer,
+                &self.acct,
+                self.bytes,
+                self.epoch,
+                self.generation,
+            ),
             &sig,
         )
     }
 
     /// `call:<acct>:<node>:<epoch>`: the credited job this receipt becomes.
     pub fn job_id(&self) -> String {
-        format!("call:{}:{}:{}", self.acct, crate::live::meter::short_node(&self.peer), self.epoch)
+        format!(
+            "call:{}:{}:{}",
+            self.acct,
+            crate::live::meter::short_node(&self.peer),
+            self.epoch
+        )
     }
 }
 
@@ -684,11 +830,20 @@ pub fn parse_receipt(data: &[u8]) -> Option<CallRelayReceipt> {
 
 /// Turn one epoch of per-account bytes into receipt inputs: tagged, cut to
 /// the bound, zeros dropped. Sorted by tag for a stable order.
-pub fn receipt_lines(secret: &str, per_account: HashMap<String, u64>, bound: u64) -> Vec<(String, u64)> {
+pub fn receipt_lines(
+    secret: &str,
+    per_account: HashMap<String, u64>,
+    bound: u64,
+) -> Vec<(String, u64)> {
     let mut out: Vec<(String, u64)> = per_account
         .into_iter()
         .filter(|(_, b)| *b > 0)
-        .map(|(a, b)| (account_tag(secret, &a), b.min(bound).min(max_receipt_bytes())))
+        .map(|(a, b)| {
+            (
+                account_tag(secret, &a),
+                b.min(bound).min(max_receipt_bytes()),
+            )
+        })
         .collect();
     out.sort();
     out
@@ -705,7 +860,11 @@ pub struct Book {
 const MAX_BOOK_SEEN: usize = 500_000;
 
 impl Book {
-    pub fn on_receipt(&mut self, r: &CallRelayReceipt, now_ms: u64) -> Option<crate::live::meter::Credit> {
+    pub fn on_receipt(
+        &mut self,
+        r: &CallRelayReceipt,
+        now_ms: u64,
+    ) -> Option<crate::live::meter::Credit> {
         if r.bytes == 0 || !r.verify() {
             return None;
         }
@@ -756,7 +915,11 @@ pub fn is_binding_success(resp: &[u8], txid: &[u8; 12]) -> bool {
 
 /// Ask the STUN server at `addr` for our address; true on a matching answer.
 pub fn stun_check(addr: SocketAddr, timeout: Duration) -> bool {
-    let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let bind = if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let Ok(sock) = UdpSocket::bind(bind) else {
         return false;
     };
@@ -881,7 +1044,11 @@ pub fn attach(hw: &mut Value) {
 
 /// Capability tags: the role tag only while the relay is healthy.
 pub fn role_tags() -> Vec<String> {
-    if current_status().ad_blob().is_some() { vec![ROLE_TAG.to_string()] } else { Vec::new() }
+    if current_status().ad_blob().is_some() {
+        vec![ROLE_TAG.to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 // ── coturn binary ───────────────────────────────────────────────────────
@@ -898,10 +1065,14 @@ pub fn find_binary(rc: &RtcRelayConfig) -> Option<PathBuf> {
             }
         }
     }
-    ["/usr/bin/turnserver", "/usr/local/bin/turnserver", "/opt/homebrew/bin/turnserver"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
+    [
+        "/usr/bin/turnserver",
+        "/usr/local/bin/turnserver",
+        "/opt/homebrew/bin/turnserver",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
 }
 
 /// `turnserver --version` (first line), if it answers.
@@ -919,7 +1090,9 @@ pub fn coturn_version(bin: &Path) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -936,7 +1109,10 @@ pub fn coturn_version(bin: &Path) -> Option<String> {
     {
         let _ = e.read_to_string(&mut text);
     }
-    text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(80).collect())
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(80).collect())
 }
 
 fn is_root() -> bool {
@@ -962,10 +1138,24 @@ fn sudo_ok() -> bool {
 
 /// How coturn gets installed on this box: the argv lists to run, or why not.
 pub fn install_plan() -> std::result::Result<Vec<Vec<String>>, String> {
-    let has = |b: &str| ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/sbin"].iter().any(|d| Path::new(d).join(b).is_file());
+    let has = |b: &str| {
+        [
+            "/usr/bin",
+            "/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/bin",
+            "/usr/sbin",
+        ]
+        .iter()
+        .any(|d| Path::new(d).join(b).is_file())
+    };
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     if cfg!(target_os = "macos") {
-        return if has("brew") { Ok(vec![s(&["brew", "install", "coturn"])]) } else { Err("install Homebrew, then `brew install coturn`".into()) };
+        return if has("brew") {
+            Ok(vec![s(&["brew", "install", "coturn"])])
+        } else {
+            Err("install Homebrew, then `brew install coturn`".into())
+        };
     }
     let prefix: Vec<String> = if is_root() {
         Vec::new()
@@ -977,12 +1167,23 @@ pub fn install_plan() -> std::result::Result<Vec<Vec<String>>, String> {
     let with = |v: &[&str]| prefix.iter().cloned().chain(s(v)).collect::<Vec<_>>();
     if has("apt-get") {
         Ok(vec![
-            with(&["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "coturn"]),
+            with(&[
+                "env",
+                "DEBIAN_FRONTEND=noninteractive",
+                "apt-get",
+                "install",
+                "-y",
+                "--no-install-recommends",
+                "coturn",
+            ]),
             // The distro unit would run its own coturn on 3478; c0mpute runs it instead.
             with(&["systemctl", "disable", "--now", "coturn"]),
         ])
     } else if has("dnf") {
-        Ok(vec![with(&["dnf", "install", "-y", "coturn"]), with(&["systemctl", "disable", "--now", "coturn"])])
+        Ok(vec![
+            with(&["dnf", "install", "-y", "coturn"]),
+            with(&["systemctl", "disable", "--now", "coturn"]),
+        ])
     } else if has("apk") {
         Ok(vec![with(&["apk", "add", "coturn"])])
     } else {
@@ -995,13 +1196,17 @@ pub fn install(say: &dyn Fn(&str)) -> Result<PathBuf> {
     let plan = install_plan().map_err(|e| anyhow!(e))?;
     for (i, argv) in plan.iter().enumerate() {
         say(&format!("running: {}", argv.join(" ")));
-        let st = std::process::Command::new(&argv[0]).args(&argv[1..]).status().with_context(|| format!("run {}", argv[0]))?;
+        let st = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .status()
+            .with_context(|| format!("run {}", argv[0]))?;
         // Disabling a unit that does not exist is fine.
         if !st.success() && i == 0 {
             bail!("`{}` failed ({st})", argv.join(" "));
         }
     }
-    find_binary(&RtcRelayConfig::default()).ok_or_else(|| anyhow!("installed, but no turnserver binary found"))
+    find_binary(&RtcRelayConfig::default())
+        .ok_or_else(|| anyhow!("installed, but no turnserver binary found"))
 }
 
 // ── readiness (doctor) ──────────────────────────────────────────────────
@@ -1056,19 +1261,34 @@ pub fn readiness(cfg: &crate::Config) -> Readiness {
 
 /// Mint a credential with this node's own secret (operator testing: point
 /// `turnutils_uclient` at the relay with it).
-pub fn local_credential(cfg: &crate::Config, account: &str, ttl_secs: u64) -> Result<TurnCredential> {
-    let site = cfg.rtc_relay.site_key.as_deref().and_then(parse_key_hex).ok_or_else(|| anyhow!("no [rtc_relay] site_key"))?;
+pub fn local_credential(
+    cfg: &crate::Config,
+    account: &str,
+    ttl_secs: u64,
+) -> Result<TurnCredential> {
+    let site = cfg
+        .rtc_relay
+        .site_key
+        .as_deref()
+        .and_then(parse_key_hex)
+        .ok_or_else(|| anyhow!("no [rtc_relay] site_key"))?;
     let node = load_or_create_node_key(&node_key_path())?;
     let secret = relay_secret(&node, &site, cfg.rtc_relay.generation);
     mint(&secret, account, unix_now(), ttl_secs)
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // ── supervisor ──────────────────────────────────────────────────────────
@@ -1078,14 +1298,22 @@ pub fn start(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) {
     tokio::spawn(async move {
         if let Err(e) = supervise(net, cfg).await {
             warn!(err = %format!("{e:#}"), "rtc-relay: stopped");
-            set_status(RelayStatus { reason: Some(format!("{e:#}")), updated_unix: unix_now(), ..Default::default() });
+            set_status(RelayStatus {
+                reason: Some(format!("{e:#}")),
+                updated_unix: unix_now(),
+                ..Default::default()
+            });
         }
     });
 }
 
 fn gated(reason: String) {
     info!(%reason, "rtc-relay: not serving");
-    set_status(RelayStatus { reason: Some(reason), updated_unix: unix_now(), ..Default::default() });
+    set_status(RelayStatus {
+        reason: Some(reason),
+        updated_unix: unix_now(),
+        ..Default::default()
+    });
 }
 
 async fn supervise(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) -> Result<()> {
@@ -1094,7 +1322,11 @@ async fn supervise(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) -> 
         gated(p);
         return Ok(());
     }
-    let site = rc.site_key.as_deref().and_then(parse_key_hex).context("site key")?;
+    let site = rc
+        .site_key
+        .as_deref()
+        .and_then(parse_key_hex)
+        .context("site key")?;
     let mut bin = find_binary(&rc);
     if bin.is_none() && rc.auto_install_enabled() {
         info!("rtc-relay: coturn missing, installing it");
@@ -1104,7 +1336,11 @@ async fn supervise(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) -> 
         }
     }
     let Some(bin) = bin else {
-        gated(install_plan().err().unwrap_or_else(|| "coturn is not installed (`c0mpute rtc-relay setup`)".into()));
+        gated(
+            install_plan()
+                .err()
+                .unwrap_or_else(|| "coturn is not installed (`c0mpute rtc-relay setup`)".into()),
+        );
         return Ok(());
     };
     let Some(host) = public_host(&cfg) else {
@@ -1115,13 +1351,19 @@ async fn supervise(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) -> 
         gated(format!("{host} does not resolve to a public IP"));
         return Ok(());
     };
-    let addrs = Addrs { public, local: local_route_ip(public) };
+    let addrs = Addrs {
+        public,
+        local: local_route_ip(public),
+    };
     let node = load_or_create_node_key(&node_key_path())?;
     let secret = relay_secret(&node, &site, rc.generation);
     let pidfile = dir().join("turnserver.pid");
     let conf_path = dir().join("turnserver.conf");
     std::fs::create_dir_all(dir())?;
-    write_private(&conf_path, turnserver_conf(&rc, &secret, Some(&addrs), &pidfile).as_bytes())?;
+    write_private(
+        &conf_path,
+        turnserver_conf(&rc, &secret, Some(&addrs), &pidfile).as_bytes(),
+    )?;
     let version = coturn_version(&bin);
     let base = RelayStatus {
         host: Some(host.clone()),
@@ -1141,7 +1383,14 @@ async fn supervise(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) -> 
     info!(%host, port = rc.port, coturn = ?version, "rtc-relay: starting coturn");
     let meter = Arc::new(Mutex::new(Meter::default()));
     let bound = epoch_bound(&rc);
-    let check_addr = SocketAddr::new(if public.is_ipv4() { IpAddr::from([127, 0, 0, 1]) } else { IpAddr::from([0u16, 0, 0, 0, 0, 0, 0, 1]) }, rc.port);
+    let check_addr = SocketAddr::new(
+        if public.is_ipv4() {
+            IpAddr::from([127, 0, 0, 1])
+        } else {
+            IpAddr::from([0u16, 0, 0, 0, 0, 0, 0, 1])
+        },
+        rc.port,
+    );
     let _ = net.subscribe(&topic()).await;
     let mut restarts = 0u64;
     let mut backoff = Duration::from_secs(5);
@@ -1164,7 +1413,19 @@ async fn supervise(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) -> 
             }
         };
         let started = std::time::Instant::now();
-        for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
+        for pipe in [
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let m = meter.clone();
             tokio::spawn(async move {
                 use tokio::io::AsyncBufReadExt;
@@ -1177,31 +1438,44 @@ async fn supervise(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) -> 
                 }
             });
         }
-        let mut status = RelayStatus { running: true, restarts, ..base.clone() };
+        let mut status = RelayStatus {
+            running: true,
+            restarts,
+            ..base.clone()
+        };
         set_status(status.clone());
         // First check soon after start, then once per epoch.
         let mut next_check = tokio::time::Instant::now() + Duration::from_secs(3);
         let exit = loop {
             let now = unix_ms();
             let epoch_end = (epoch_of(now) + 1) * EPOCH_SECS * 1000;
-            let until_epoch = tokio::time::Instant::now() + Duration::from_millis(epoch_end.saturating_sub(now) + 50);
+            let until_epoch = tokio::time::Instant::now()
+                + Duration::from_millis(epoch_end.saturating_sub(now) + 50);
             let wake = until_epoch.min(next_check);
             tokio::select! {
                 st = child.wait() => break st,
                 _ = tokio::time::sleep_until(wake) => {}
             }
-            let ok = tokio::task::spawn_blocking(move || stun_check(check_addr, Duration::from_secs(2))).await.unwrap_or(false);
+            let ok =
+                tokio::task::spawn_blocking(move || stun_check(check_addr, Duration::from_secs(2)))
+                    .await
+                    .unwrap_or(false);
             let now_s = unix_now();
             if ok {
                 status.last_ok_unix = now_s;
             }
-            status.healthy = now_s.saturating_sub(status.last_ok_unix) <= HEALTH_WINDOW_SECS && status.last_ok_unix > 0;
-            status.reason = (!status.healthy).then(|| "coturn does not answer STUN on its port".to_string());
+            status.healthy = now_s.saturating_sub(status.last_ok_unix) <= HEALTH_WINDOW_SECS
+                && status.last_ok_unix > 0;
+            status.reason =
+                (!status.healthy).then(|| "coturn does not answer STUN on its port".to_string());
             let mut lines = Vec::new();
             if tokio::time::Instant::now() >= until_epoch - Duration::from_millis(50) {
                 let epoch = epoch_of(unix_ms()).saturating_sub(1);
                 let per_account = meter.lock().map(|mut m| m.take_epoch()).unwrap_or_default();
-                lines = receipt_lines(&secret, per_account, bound).into_iter().map(|(a, b)| (a, b, epoch)).collect();
+                lines = receipt_lines(&secret, per_account, bound)
+                    .into_iter()
+                    .map(|(a, b)| (a, b, epoch))
+                    .collect();
             }
             if let Ok(m) = meter.lock() {
                 status.allocations = m.allocations() as u64;
@@ -1231,9 +1505,18 @@ async fn supervise(net: Arc<c0mpute_net::Libp2pNetwork>, cfg: crate::Config) -> 
         if let Ok(mut m) = meter.lock() {
             m.reset_sessions();
         }
-        let reason = format!("coturn exited ({}); restarting", exit.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()));
+        let reason = format!(
+            "coturn exited ({}); restarting",
+            exit.map(|s| s.to_string())
+                .unwrap_or_else(|e| e.to_string())
+        );
         warn!(%reason, "rtc-relay");
-        set_status(RelayStatus { reason: Some(reason), restarts, updated_unix: unix_now(), ..base.clone() });
+        set_status(RelayStatus {
+            reason: Some(reason),
+            restarts,
+            updated_unix: unix_now(),
+            ..base.clone()
+        });
         crate::capabilities::readvertise_now();
         if started.elapsed() > Duration::from_secs(600) {
             backoff = Duration::from_secs(5);
@@ -1272,9 +1555,17 @@ mod tests {
         let b = site_relay_secret(&site, &node_pub, 1);
         assert_eq!(a, b);
         assert_eq!(a, SECRET);
-        assert_ne!(relay_secret(&node, &site_pub, 2), a, "a new generation rotates the secret");
+        assert_ne!(
+            relay_secret(&node, &site_pub, 2),
+            a,
+            "a new generation rotates the secret"
+        );
         let other = StaticSecret::from([9u8; 32]);
-        assert_ne!(relay_secret(&other, &site_pub, 1), a, "another node, another secret");
+        assert_ne!(
+            relay_secret(&other, &site_pub, 1),
+            a,
+            "another node, another secret"
+        );
     }
 
     #[test]
@@ -1283,25 +1574,58 @@ mod tests {
         assert_eq!(c.username, "1800000600:acct_123");
         assert_eq!(c.password, VECTOR_HMAC);
         assert_eq!(c.expires_at, 1_800_000_600);
-        assert_eq!(verify(SECRET, &c.username, &c.password, 1_800_000_000), Ok("acct_123".into()));
-        assert_eq!(verify(SECRET, &c.username, &c.password, 1_800_000_600), Err(CredError::Expired));
-        assert_eq!(verify(SECRET, "1800000601:acct_123", &c.password, 1_800_000_000), Err(CredError::BadPassword), "a moved expiry fails");
-        assert_eq!(verify("0".repeat(64).as_str(), &c.username, &c.password, 1_800_000_000), Err(CredError::BadPassword));
-        assert_eq!(verify(SECRET, "nocolon", &c.password, 0), Err(CredError::Malformed));
-        assert_eq!(verify(SECRET, "x:acct", &c.password, 0), Err(CredError::Malformed));
+        assert_eq!(
+            verify(SECRET, &c.username, &c.password, 1_800_000_000),
+            Ok("acct_123".into())
+        );
+        assert_eq!(
+            verify(SECRET, &c.username, &c.password, 1_800_000_600),
+            Err(CredError::Expired)
+        );
+        assert_eq!(
+            verify(SECRET, "1800000601:acct_123", &c.password, 1_800_000_000),
+            Err(CredError::BadPassword),
+            "a moved expiry fails"
+        );
+        assert_eq!(
+            verify(
+                "0".repeat(64).as_str(),
+                &c.username,
+                &c.password,
+                1_800_000_000
+            ),
+            Err(CredError::BadPassword)
+        );
+        assert_eq!(
+            verify(SECRET, "nocolon", &c.password, 0),
+            Err(CredError::Malformed)
+        );
+        assert_eq!(
+            verify(SECRET, "x:acct", &c.password, 0),
+            Err(CredError::Malformed)
+        );
         // TTL is clamped.
-        assert_eq!(mint(SECRET, "a", 0, 999_999).unwrap().expires_at, MAX_TTL_SECS);
+        assert_eq!(
+            mint(SECRET, "a", 0, 999_999).unwrap().expires_at,
+            MAX_TTL_SECS
+        );
         assert_eq!(mint(SECRET, "a", 0, 1).unwrap().expires_at, 60);
         assert!(mint(SECRET, "has:colon", 0, 600).is_err());
         assert!(mint(SECRET, "", 0, 600).is_err());
         assert!(mint(SECRET, &"a".repeat(65), 0, 600).is_err());
-        assert_eq!(account_tag(SECRET, "acct_123"), "74c895c16d5be9c8ea27547cecbf94d3");
+        assert_eq!(
+            account_tag(SECRET, "acct_123"),
+            "74c895c16d5be9c8ea27547cecbf94d3"
+        );
     }
 
     #[test]
     fn config_denies_private_peers_and_needs_the_secret() {
         let rc = RtcRelayConfig::default();
-        let addrs = Addrs { public: "198.51.100.7".parse().unwrap(), local: Some("10.0.0.5".parse().unwrap()) };
+        let addrs = Addrs {
+            public: "198.51.100.7".parse().unwrap(),
+            local: Some("10.0.0.5".parse().unwrap()),
+        };
         let conf = turnserver_conf(&rc, SECRET, Some(&addrs), Path::new("/x/turnserver.pid"));
         let has = |l: &str| conf.lines().any(|x| x == l);
         assert!(has("use-auth-secret"));
@@ -1330,14 +1654,25 @@ mod tests {
         ] {
             assert!(has(&format!("denied-peer-ip={r}")), "{r} denied");
         }
-        assert!(!has("denied-peer-ip=198.51.100.7"), "two callers on one relay reach each other through its public address");
+        assert!(
+            !has("denied-peer-ip=198.51.100.7"),
+            "two callers on one relay reach each other through its public address"
+        );
         assert!(has("no-tls"), "no TLS without a cert");
-        assert!(!conf.contains("allow-loopback-peers") && !conf.contains("no-auth") && !conf.contains("allowed-peer-ip"));
+        assert!(
+            !conf.contains("allow-loopback-peers")
+                && !conf.contains("no-auth")
+                && !conf.contains("allowed-peer-ip")
+        );
         // Metadata addresses fall inside a denied range.
         let meta: std::net::Ipv4Addr = "169.254.169.254".parse().unwrap();
         assert!(!crate::net_guard::is_public_ip(IpAddr::V4(meta)));
 
-        let tls = RtcRelayConfig { tls_cert: Some("/c.pem".into()), tls_key: Some("/k.pem".into()), ..Default::default() };
+        let tls = RtcRelayConfig {
+            tls_cert: Some("/c.pem".into()),
+            tls_key: Some("/k.pem".into()),
+            ..Default::default()
+        };
         let conf = turnserver_conf(&tls, SECRET, None, Path::new("/p"));
         assert!(conf.contains("tls-listening-port=5349\n") && conf.contains("cert=/c.pem\n"));
         assert!(!conf.contains("external-ip"));
@@ -1346,7 +1681,10 @@ mod tests {
     #[test]
     fn config_problems() {
         let mut rc = RtcRelayConfig::default();
-        assert!(rc.problem().unwrap().contains("site key"), "off until a site key is pinned");
+        assert!(
+            rc.problem().unwrap().contains("site key"),
+            "off until a site key is pinned"
+        );
         rc.site_key = Some(SITE_PUB.into());
         assert_eq!(rc.problem(), None);
         rc.port = 49200;
@@ -1358,15 +1696,30 @@ mod tests {
         rc.realm = "bad realm".into();
         assert!(rc.problem().is_some());
         // Caps are clamped.
-        let big = RtcRelayConfig { max_kbps_per_session: 1_000_000, user_quota: 99, ..Default::default() };
-        assert_eq!(big.session_bytes_per_sec(), u64::from(MAX_SESSION_KBPS) * 125);
+        let big = RtcRelayConfig {
+            max_kbps_per_session: 1_000_000,
+            user_quota: 99,
+            ..Default::default()
+        };
+        assert_eq!(
+            big.session_bytes_per_sec(),
+            u64::from(MAX_SESSION_KBPS) * 125
+        );
         assert_eq!(big.user_quota(), MAX_USER_QUOTA);
         assert!(epoch_bound(&big) <= max_receipt_bytes());
         let parsed: crate::Config = toml::from_str("roles = [\"rtc-relay\"]\n[rtc_relay]\npublic_host = \"turn.example.com\"\nregion = \"eu\"\n").unwrap();
         assert!(parsed.roles.contains(&c0mpute_proto::Role::RtcRelay));
-        assert_eq!(parsed.rtc_relay.public_host.as_deref(), Some("turn.example.com"));
+        assert_eq!(
+            parsed.rtc_relay.public_host.as_deref(),
+            Some("turn.example.com")
+        );
         assert_eq!(parsed.rtc_relay.port, 3478);
-        assert!(!crate::Config::default().roles.contains(&c0mpute_proto::Role::RtcRelay), "off by default");
+        assert!(
+            !crate::Config::default()
+                .roles
+                .contains(&c0mpute_proto::Role::RtcRelay),
+            "off by default"
+        );
     }
 
     #[test]
@@ -1381,10 +1734,27 @@ mod tests {
             "50: (1234): INFO: session 001000000000000002: closed (2nd stage), user <1800000600:acct_b> realm <c0mpute.com> origin <>, local 0.0.0.0:3478, remote 203.0.113.9:5000, reason: allocation timeout",
             "garbage line",
         ];
-        assert_eq!(parse_log_line(lines[0]), Some(TurnEvent::Allocated { session: "001000000000000001".into() }));
-        assert_eq!(parse_log_line(lines[2]), Some(TurnEvent::Usage { session: "001000000000000001".into(), username: "1800000600:acct_a".into(), bytes: 1900 }));
+        assert_eq!(
+            parse_log_line(lines[0]),
+            Some(TurnEvent::Allocated {
+                session: "001000000000000001".into()
+            })
+        );
+        assert_eq!(
+            parse_log_line(lines[2]),
+            Some(TurnEvent::Usage {
+                session: "001000000000000001".into(),
+                username: "1800000600:acct_a".into(),
+                bytes: 1900
+            })
+        );
         assert_eq!(parse_log_line(lines[3]), None, "peer side is not counted");
-        assert_eq!(parse_log_line(lines[6]), Some(TurnEvent::Closed { session: "001000000000000002".into() }));
+        assert_eq!(
+            parse_log_line(lines[6]),
+            Some(TurnEvent::Closed {
+                session: "001000000000000002".into()
+            })
+        );
         let mut m = Meter::default();
         for l in lines {
             m.on_line(l);
@@ -1397,7 +1767,10 @@ mod tests {
         assert!(m.take_epoch().is_empty());
         let r = receipt_lines(SECRET, per, 1000);
         assert_eq!(r.len(), 2);
-        assert!(r.iter().all(|(t, b)| valid_tag(t) && *b <= 1000), "tagged and bounded");
+        assert!(
+            r.iter().all(|(t, b)| valid_tag(t) && *b <= 1000),
+            "tagged and bounded"
+        );
     }
 
     #[test]
@@ -1410,8 +1783,14 @@ mod tests {
         assert!(r.verify());
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["t"], "call_relay");
-        assert!(!serde_json::to_string(&r).unwrap().contains("acct_123"), "no account id on the wire");
-        assert_eq!(parse_receipt(&serde_json::to_vec(&r).unwrap()), Some(r.clone()));
+        assert!(
+            !serde_json::to_string(&r).unwrap().contains("acct_123"),
+            "no account id on the wire"
+        );
+        assert_eq!(
+            parse_receipt(&serde_json::to_vec(&r).unwrap()),
+            Some(r.clone())
+        );
         let mut bad = r.clone();
         bad.bytes += 1;
         assert!(!bad.verify());
@@ -1431,7 +1810,11 @@ mod tests {
         let future = CallRelayReceipt::sign_with(&k, &tag, 1, epoch + 5, 1).unwrap();
         assert_eq!(book.on_receipt(&future, now), None);
         let huge = CallRelayReceipt::sign_with(&k, &tag, u64::MAX, epoch - 1, 1).unwrap();
-        assert_eq!(book.on_receipt(&huge, now).unwrap().bytes, max_receipt_bytes(), "bounded");
+        assert_eq!(
+            book.on_receipt(&huge, now).unwrap().bytes,
+            max_receipt_bytes(),
+            "bounded"
+        );
         book.evict(now + 3_600_000);
         assert!(book.seen.is_empty());
     }
@@ -1446,8 +1829,14 @@ mod tests {
         let mut resp = req;
         resp[0..2].copy_from_slice(&[0x01, 0x01]);
         assert!(is_binding_success(&resp, &txid));
-        assert!(!is_binding_success(&resp, &[8u8; 12]), "someone else's transaction");
-        assert!(!is_binding_success(&req, &txid), "a request is not a response");
+        assert!(
+            !is_binding_success(&resp, &[8u8; 12]),
+            "someone else's transaction"
+        );
+        assert!(
+            !is_binding_success(&req, &txid),
+            "a request is not a response"
+        );
         assert!(!is_binding_success(&resp[..10], &txid));
         // Nothing listening: false, quickly.
         let free = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1513,7 +1902,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let _ = std::fs::remove_dir_all(&d);
     }
