@@ -7,12 +7,12 @@ authors:
 created: 2026-12-07
 updated: 2026-12-07
 requires: 0052, 0031, 0040, 0041
-implementation: apps/web/src/lib/sandbox/ (blobs.ts, crypto.ts, tokens.ts, processes.ts, service.ts), apps/web/src/app/api/v1/sandboxes/
+implementation: apps/web/src/lib/sandbox/ (blobs.ts, crypto.ts, tokens.ts, processes.ts, host.ts, storage-billing.ts, service.ts), apps/web/src/app/api/v1/sandboxes/, node c0mpute-core/src/rent_sandbox.rs (+ rent.rs, apps/mod.rs), c0mpute-cli/src/sandbox_cli.rs
 ---
 
 ## Summary
 
-Four additions to agent sandboxes (DIP 0052):
+Five additions to agent sandboxes (DIP 0052):
 
 1. A sandbox's `/work` snapshot is stored **encrypted, off the `sandboxes`
    row**, in c0mpute private storage (or encrypted in the site database when
@@ -24,13 +24,17 @@ Four additions to agent sandboxes (DIP 0052):
    256 MiB, the size of the exec container's `/work` tmpfs).
 2. **Long-running processes** (`POST /processes {cmd, port?}`) with list,
    logs and stop, billed per minute in 5-minute blocks like browser sessions
-   (DIP 0041). The web side is complete; no host on the network runs them
-   yet, so starting one answers **501** with what is missing (see "Not done").
+   (DIP 0041), at **$0.002 a minute** ($0.12 an hour) for 1 vCPU / 1 GiB.
+   They run on our rent hosts as the **`sandbox` rent kind**; with no host
+   offering it, starting one answers **501**.
 3. An **HTTPS preview URL** per process port, on the apps gateway's existing
-   route (`https://gateway.c0mpute.com/a/<app_id>/`, DIP 0031).
+   route (`https://gateway.c0mpute.com/a/<app_id>/`, DIP 0031), served by the
+   host that runs the process under its own key.
 4. **Scoped sandbox tokens**: `POST /tokens {ttl_s <= 3600, scopes}` returns
    a `c0sbt_...` token that works only on that sandbox's endpoints, only for
    its scopes, until it expires. Only its SHA-256 is stored.
+5. **Snapshot storage pricing**: the first GiB of snapshots per account is
+   free, then **$0.10 per GiB-month**, charged daily.
 
 ## Motivation
 
@@ -145,28 +149,111 @@ So the design reuses both: a process is a **rental-style order** (billing,
 `paid_until`, host poll) whose host runs it the way an **app** runs (a
 container from the sandbox image, the port published on the apps gateway).
 The web side is behind a `ProcessBackend` interface (`start`, `status`,
-`logs`, `stop`, `extend`); the default backend answers 501 before anything
-is recorded or charged.
+`logs`, `stop`, `extend`).
+
+**How a process gets to a host (the `sandbox` rent kind).** Rent hosts are
+our own nodes with the `rent` role (listed in `C0MPUTE_RENT_HOSTS` or linked
+to one of our admin accounts, so a fleet node that is linked hosts with no
+site change). Every rent host offers `sandbox` by default: it is in
+`rent::Kind::ALL`, so a node with no `[rent] kinds` in its config offers it
+after upgrading; a node whose config lists kinds needs `"sandbox"` added (or
+`c0mpute rent host enable sandbox`). The host's signed poll
+(`POST /api/v1/nodes/rentals`) reports `kinds` with `"sandbox"` and
+`sandbox_free` (room, `[rent] max_sandboxes`, default 8, counted apart from
+`max_rentals`). The web's backend (`host.ts`) records each poll from one of
+our hosts that offers the kind (`sandbox_process_hosts`); `start()` picks the
+host with the most room that polled in the last two minutes (less what it
+was handed and has not reported yet) and records a job
+(`sandbox_process_jobs`). No host: **501 not_implemented**; all full:
+**503 hosts_full**. The host's next poll answer carries the job next to its
+rentals:
+
+```
+{id: "sbp_...", kind: "sandbox", action: "run" | "stop", expires: <paid_until, unix s>,
+ sandbox: {image, env, network, cmd, port, app_name, snapshot_url}}
+```
+
+The kind is only ever sent to a host whose poll lists it: an older node
+cannot parse it and would drop every rental in that answer. The host
+(`c0mpute-core/src/rent_sandbox.rs`) refuses anything off-spec (process id,
+an image outside exec's pinned four, cmd up to 8 KiB, at most 64 env
+variables, a port only with network and the matching app name, an https
+`snapshot_url`, paid time at most a day out), then:
+
+1. `docker create`: the exec image (pinned digest), the shell rentals'
+   isolation: the `c0mpute-apps` bridge behind the apps egress guard
+   (`rent::guard_rules`; `--network none` for a sandbox without network),
+   `--cap-drop ALL`, no-new-privileges, `--memory 1024m --memory-swap 1024m
+   --cpus 1 --pids-limit 512`, no host mounts or host network, json logs
+   capped at 2 x 5 MiB, the port (if any) published on `127.0.0.1` only.
+   Unlike exec the root is writable, so files can be copied in before start.
+2. `/work`: a one-entry tar makes the directory, then the host fetches
+   `snapshot_url` (gzipped tar, at most 512 MiB; read-only `x=ro_` URL,
+   15 minutes), gunzips it (at most 2 GiB) and `docker cp`s it in.
+3. The expiry file, then `docker start`. The command runs under a wrapper
+   whose watchdog TERMs (then KILLs) it when `/etc/c0mpute-expires` passes,
+   so a process stops on time even if the node stops polling; the wrapper
+   exits with the command's own code.
+
+Each later poll reports the process (`status` running | exited | stopped |
+failed, `sandbox: {exit_code, stdout, stderr}` with the last 8 KiB of each
+stream from `docker logs`); the web keeps up to 16 KiB of each, which
+`GET .../logs?tail=N` cuts to N lines. Extending is the rental extend: the
+site moves `expires`, the host rewrites the expiry file. The host stops a
+process at its expiry, on `action: "stop"`, or when the site stops listing
+it. The web fails a live process whose host stops reporting for 4 minutes,
+loses it from its reports, or stops offering the kind, so it is never billed
+for minutes nobody can see.
 
 Billing is the browser-session model: nothing until the host reports the
 process running, then 5-minute blocks at `C0MPUTE_SANDBOX_PROCESS_USD_PER_MINUTE`
-(default $0.006, exec's $0.0001/s; **the price is Anthony's decision**),
-each one idempotent house usage charge (`sbxproc:<id>:b<n>`, kind
-`sandbox.process`), the next block charged when under two minutes are left,
-stopped when a block cannot be paid or `max_minutes` (5..1440, default 60)
-is reached. The host is told `paid_until` and must stop the process there
-even if nobody polls. A process that never starts within 10 minutes is
-failed at no charge. At most 5 running per sandbox, one per port.
+(default **$0.002**, $0.12 an hour, for the 1 vCPU / 1 GiB container;
+$0.01 a block), each one idempotent house usage charge (`sbxproc:<id>:b<n>`,
+kind `sandbox.process`), the next block charged when under two minutes are
+left, stopped when a block cannot be paid or `max_minutes` (5..1440,
+default 60) is reached. Billing runs on every read, on every host poll (at
+most every 20 s) and hourly from the server's ticker; a paid block moves
+`paid_until`, which goes to the host in the same poll answer. A process that
+never starts within 10 minutes is failed at no charge. At most 5 running per
+sandbox, one per port. A port needs a sandbox created with `network: true`.
 
 ### Preview URLs
 
 The apps gateway already routes `/a/<app_id>/` on every gateway, with
-`app_id = blake3("c0mpute-app\n<owner hex>\n<name>")[..20]`. A process host
-publishes the port as an app named `sbx-<sha256(sandbox id)[..16]>-<port>`
-under its owner key (`C0MPUTE_SANDBOX_APPS_OWNER`, default the dev2 apps
-owner), so the URL is known before the process starts:
-`https://gateway.c0mpute.com/a/<app_id>/` (`C0MPUTE_SANDBOX_PREVIEW_GATEWAY`).
-The TS `appIdFor` is checked against the live hits-demo app id.
+`app_id = blake3("c0mpute-app\n<owner hex>\n<name>")[..20]`. A preview is
+**not** an apps record (no owner signature, no image site, no placement):
+the host that runs the process serves it under **its own ed25519 identity
+key**. So:
+
+- the name is `sbx-<sha256(sandbox id)[..16]>-<port>` and the owner is the
+  host's key (from its peer id), so `start()` returns
+  `https://gateway.c0mpute.com/a/<app_id_for(host key, name)>/`
+  (`C0MPUTE_SANDBOX_PREVIEW_GATEWAY`) as soon as the host is picked;
+- the host serves the `sandbox.preview.http` RPC (the `apps.http` envelope)
+  for the app ids of the ported processes it runs, forwarding to the
+  loopback port (`proxy::forward_local`);
+- a gateway that gets `/a/<app_id>/` for an id it holds no record for asks
+  `GET https://c0mpute.com/api/v1/sandboxes/previews/<app_id>` (public,
+  answers `{peer, name}` for a running process; cached 60 s, misses 20 s),
+  **checks `app_id == app_id_for(<that peer's key>, name)`** and that the name
+  is a sandbox name, then sends the request to that peer over the RPC. The
+  lookup can only point a preview at the host whose key it is bound to.
+
+Previews are buffered HTTP like `apps.http` (700 KiB requests, 5 MiB
+responses, 15 s upstream timeout). WebSockets and server-sent events (a dev
+server's hot reload) are not carried yet. `C0MPUTE_SANDBOX_APPS_OWNER`
+(`previewOwner`) is only the fallback for a backend that returns no URL.
+
+### Snapshot storage pricing
+
+Each account's snapshots (the gzipped `/work` of every sandbox it owns:
+`snapshot_bytes`, or the decoded size of a v1 inline snapshot) are free up
+to **1 GiB** in total, then **$0.10 per GiB-month**. Metered daily: once per
+UTC day (the server's hourly ticker), an account over the free GiB is charged
+one day of its excess at its size then, (bytes - 1 GiB) / 1 GiB x $0.10 / 30,
+as one idempotent house charge (`sbxstore:<user id>:<YYYY-MM-DD>`, kind
+`sandbox.storage`). A day that cannot be charged (no CoinPay account, no
+balance) is skipped, not carried over, and nothing is deleted for it.
 
 ## API
 
@@ -174,13 +261,20 @@ The TS `appIdFor` is checked against the live hits-demo app id.
 POST   /api/v1/sandboxes/<id>/tokens {ttl_s?, scopes, label?}     account only
 GET    /api/v1/sandboxes/<id>/tokens                              account only
 DELETE /api/v1/sandboxes/<id>/tokens/<token id>                   account only
-POST   /api/v1/sandboxes/<id>/processes {cmd, port?, max_minutes?}  scope processes (501 until a backend exists)
+POST   /api/v1/sandboxes/<id>/processes {cmd, port?, max_minutes?}  scope processes (501 no host offers sandbox, 503 all full)
 GET    /api/v1/sandboxes/<id>/processes                           scope processes
 GET    /api/v1/sandboxes/<id>/processes/<pid>                     scope processes
 DELETE /api/v1/sandboxes/<id>/processes/<pid>                     scope processes
 GET    /api/v1/sandboxes/<id>/processes/<pid>/logs?tail=200       scope processes
 GET|PUT|POST /api/v1/sandboxes/<id>/snapshot?x&op&exp&sig[&part&enc]  signed URLs, for the container only
+GET    /api/v1/sandboxes/previews/<app_id>                        public: {peer, name} for gateways
+POST   /api/v1/nodes/rentals                                      rent hosts: sandbox jobs ride `rentals`
 ```
+
+CLI: `c0mpute sandbox create|list|get|delete`, `exec <id> -- <cmd>`,
+`files ls|put|get|rm`, `process start <id> [--port P] [--max-minutes M] -- <cmd>`,
+`process list|get|logs|stop` (account key from `c0mpute login`, or a scoped
+token in `C0MPUTE_SANDBOX_TOKEN`).
 
 Sandbox views gain `snapshot_storage` (`c0mpute` | `database` | `inline`)
 and `max_snapshot_bytes` per sandbox. MCP: `sandbox_process_start`,
@@ -189,17 +283,18 @@ and `max_snapshot_bytes` per sandbox. MCP: `sandbox_process_start`,
 
 ## Not done
 
-- **The process host.** A `sandbox` kind for rent hosts (node
-  `c0mpute-core/src/rent.rs`): take `{image, env, network, cmd, port,
-  app_name, snapshot_url, paid_until}` from the signed poll, fetch `/work`,
-  run the command in exec's hardened container profile without `--rm`, keep
-  logs, publish the port as an app under the host's owner key, stop at
-  `paid_until`, report state. Then a `ProcessBackend` over the poll and a
-  timer calling `tick()`. Until then every start is a 501.
-- A `c0mpute sandbox` CLI subcommand and TUI pane (the CLI has `exec` only).
+- WebSockets and server-sent events through a preview (hot reload): the
+  preview RPC is buffered like `apps.http`; streaming would reuse the apps
+  stream protocol.
+- A TUI pane for sandboxes.
 - Live checks after deploy: alpine's busybox `wget` reaching
   `https://c0mpute.com` through the exec egress guard (needs `ssl_client` in
   the image), and the sealed ingest accepting the server's own tickets. The
-  `debian` image has no HTTP client, so its big snapshots cannot load (a
-  clear `restore_failed`).
-- Pricing for stored snapshots and for processes (Anthony's call).
+  `debian` image has no HTTP client, so its big snapshots cannot load in
+  exec (a clear `restore_failed`); process hosts fetch `/work` themselves,
+  so this does not apply to processes.
+- A process sees `/work` only when the sandbox's snapshot is stored off the
+  row (`readUrl` needs the snapshot store); a v1 inline sandbox starts with
+  an empty `/work` until its next save moves it off the row.
+- Storage that cannot be charged is not acted on (no grace period, no
+  deletion beyond the existing 30-day idle sweep).

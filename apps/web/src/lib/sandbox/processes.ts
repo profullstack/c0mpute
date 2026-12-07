@@ -7,14 +7,16 @@
 // container) is not. The container lives on a ProcessBackend: the host side
 // that starts the sandbox's image with its /work, runs the command, keeps it
 // up until it is stopped or its paid time runs out, and publishes the port as
-// an app on the apps gateway. No host on the network runs this yet, so the
-// default backend answers 501 with what is missing (see the DIP).
+// an app on the apps gateway. The server's backend is our rent hosts (the
+// `sandbox` rent kind, host.ts); with no backend configured every start is a
+// clear 501.
 //
 // Billing is the browser-session model (DIP 0041): per minute, charged in
 // 5-minute blocks as the process runs, each block one idempotent charge
 // (sbxproc:<id>:b<n>), nothing charged before the backend reports it running,
 // and `paid_until` handed to the backend so an unpaid process stops on the
-// host even if nobody polls. The price is a constant/env var: Anthony's call.
+// host even if nobody polls. $0.002 a minute ($0.12 an hour) for the
+// 1 vCPU / 1 GiB container.
 
 import { createHash, randomBytes } from "node:crypto";
 import { blake3 } from "@noble/hashes/blake3";
@@ -23,8 +25,11 @@ import type { Buyer } from "../exec/service";
 import type { Charger } from "../rentals/service";
 import { SandboxError, type Sandbox } from "./service";
 
-/** Default price per running minute (env C0MPUTE_SANDBOX_PROCESS_USD_PER_MINUTE). Exec's $0.0001/s, per minute. Pricing is Anthony's decision. */
-export const PROCESS_USD_PER_MINUTE_DEFAULT = 0.006;
+/** Default price per running minute (env C0MPUTE_SANDBOX_PROCESS_USD_PER_MINUTE): $0.12 an hour for 1 vCPU / 1 GiB. */
+export const PROCESS_USD_PER_MINUTE_DEFAULT = 0.002;
+/** What one process gets on its host (the node's rent_sandbox MEMORY_MB / CPUS). */
+export const PROCESS_VCPUS = 1;
+export const PROCESS_MEMORY_MB = 1024;
 export const PROCESS_BLOCK_MINUTES = 5;
 export const PROCESS_DEFAULT_MINUTES = 60;
 export const PROCESS_MAX_MINUTES = 24 * 60;
@@ -96,9 +101,9 @@ export interface ProcessBackend {
 }
 
 export const PROCESSES_UNAVAILABLE =
-  "Long-running sandbox processes need a host that keeps the sandbox's container up between commands and publishes its port on the apps gateway. No host on the c0mpute network runs that yet (the node side of DIP 0055 is not built), so nothing was started or charged. Run one-off commands with POST /api/v1/sandboxes/<id>/exec meanwhile.";
+  "Long-running sandbox processes need a host that keeps the sandbox's container up between commands and publishes its port on the apps gateway. This server has no process backend configured, so nothing was started or charged. Run one-off commands with POST /api/v1/sandboxes/<id>/exec meanwhile.";
 
-/** The default backend until a node runs sandbox processes: every start is a clear 501. */
+/** The backend when none is configured: every start is a clear 501. */
 export const unavailableBackend: ProcessBackend = {
   name: "none",
   async start() {
@@ -118,9 +123,11 @@ export const unavailableBackend: ProcessBackend = {
 //
 // The apps gateway routes `/a/<app_id>/` on every gateway (DIP 0031), where
 // app_id = first 20 hex of blake3("c0mpute-app\n<owner hex>\n<name>"), the
-// Rust `app_id_for`. A preview is an app published by the process host under
-// its owner key with a name derived from the sandbox and port, so its URL is
-// known before the process starts.
+// Rust `app_id_for`. A preview is served by the process host under its own
+// ed25519 key with a name derived from the sandbox and port, so its URL is
+// known once the host is picked (the backend returns it from start()). The
+// configured owner (previewOwner) is the fallback for a backend that names
+// no URL.
 
 /** The apps-record name for a sandbox port: lowercase, digits, '-' (app names allow nothing else). */
 export function previewAppName(sandboxId: string, port: number): string {
@@ -284,6 +291,8 @@ export function createProcessService(d: ProcessDeps) {
       paid_until: p.paid_until,
       cost_usd: round6(p.cost_usd),
       usd_per_minute: d.usdPerMinute,
+      vcpus: PROCESS_VCPUS,
+      memory_mb: PROCESS_MEMORY_MB,
       exit_code: p.exit_code,
       error: p.error,
       created_at: p.created_at,
@@ -315,6 +324,7 @@ export function createProcessService(d: ProcessDeps) {
       if (b.port != null) {
         port = Number(b.port);
         if (!Number.isInteger(port) || port < MIN_PORT || port > MAX_PORT) throw new SandboxError(400, "bad_request", `port: ${MIN_PORT} to ${MAX_PORT} (the port the process listens on, for its preview URL)`);
+        if (!sbx.network) throw new SandboxError(400, "bad_request", "port: a preview needs a sandbox created with network: true (a sandbox without network has no way in)");
       }
       const maxMinutes = b.max_minutes == null ? PROCESS_DEFAULT_MINUTES : Math.floor(Number(b.max_minutes));
       if (!Number.isFinite(maxMinutes) || maxMinutes < PROCESS_BLOCK_MINUTES || maxMinutes > PROCESS_MAX_MINUTES) throw new SandboxError(400, "bad_request", `max_minutes: ${PROCESS_BLOCK_MINUTES} to ${PROCESS_MAX_MINUTES} (the most this process may run and cost)`);
@@ -347,7 +357,7 @@ export function createProcessService(d: ProcessDeps) {
       const ts = iso();
       await d.sql.run(
         `INSERT INTO sandbox_processes (id, sandbox_id, user_id, coinpay_sub, cmd, port, state, handle, preview_url, max_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)`,
-        [id, sbx.id, user.id, user.coinpay_sub, cmd.slice(0, MAX_PROCESS_CMD), port, started.handle, started.preview_url ?? preview, maxMinutes, ts],
+        [id, sbx.id, user.id, user.coinpay_sub, cmd.slice(0, MAX_PROCESS_CMD), port, started.handle, started.preview_url !== undefined ? started.preview_url : preview, maxMinutes, ts],
       );
       return view(await refresh((await get(id))!));
     },

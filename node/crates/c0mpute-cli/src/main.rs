@@ -52,6 +52,7 @@ mod rag_cli;
 mod gallery_cli;
 mod experts_cli;
 mod grid_cli;
+mod sandbox_cli;
 mod external;
 mod referral_cli;
 mod site_owner;
@@ -772,6 +773,16 @@ enum Cmd {
     Grid {
         #[command(subcommand)]
         cmd: grid_cli::GridCmd,
+    },
+
+    /// Agent sandboxes: a persistent /work on the network. `create`, `list`,
+    /// `get`, `delete`, `exec <id> -- <cmd>`, `files ls|put|get|rm`, and
+    /// long-running processes with an HTTPS preview: `process start <id>
+    /// --port 3000 -- <cmd>`, `process list|get|logs|stop`. Needs `c0mpute
+    /// login` (or a scoped token in C0MPUTE_SANDBOX_TOKEN).
+    Sandbox {
+        #[command(subcommand)]
+        cmd: sandbox_cli::SandboxCmd,
     },
 
     /// Ask a c0mpute Expert: `c0mpute ask security-analyst "question"`
@@ -2691,6 +2702,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Gallery { cmd } => gallery_cli::run(cmd).await,
         Cmd::Experts { cmd } => experts_cli::run(cmd).await,
         Cmd::Grid { cmd } => grid_cli::run(cmd).await,
+        Cmd::Sandbox { cmd } => sandbox_cli::run(cmd).await,
         Cmd::Ask(a) => experts_cli::ask(a).await,
         Cmd::Connections { cmd } => tools_cli::connections(cmd).await,
         Cmd::Tools { cmd } => tools_cli::tools(cmd).await,

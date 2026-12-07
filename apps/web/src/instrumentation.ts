@@ -62,6 +62,14 @@ export async function register() {
   } catch (e) {
     console.error("marketers: could not start", e);
   }
+  // Sandboxes (DIP 0055): bill live processes hourly (host polls bill them
+  // more often) and charge each day's snapshot storage over the free GiB.
+  try {
+    const { startSandboxTicker } = await import("./lib/sandbox/server");
+    startSandboxTicker();
+  } catch (e) {
+    console.error("sandboxes: could not start the ticker", e);
+  }
   // Rent-a-GPU on cloud providers: bill each hour, renew, delete ended boxes.
   try {
     const { startGpuRentals } = await import("./lib/gpu-cloud/server");

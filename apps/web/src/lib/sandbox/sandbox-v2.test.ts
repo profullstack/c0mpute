@@ -422,6 +422,11 @@ describe("scoped sandbox tokens", () => {
     expect(routes.length).toBeGreaterThanOrEqual(10);
     for (const r of routes) {
       const src = readFileSync(r, "utf8");
+      if (r.endsWith(join("previews", "[app]", "route.ts"))) {
+        // Public lookups for gateways (which host serves a preview): no account, no sandbox.
+        expect(src).not.toContain("sandboxCaller");
+        continue;
+      }
       if (r.endsWith(join("snapshot", "route.ts"))) {
         // Capability URLs, signed per sandbox and command: no account or token at all.
         expect(src).not.toContain("sandboxCaller");

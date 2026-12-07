@@ -57,7 +57,7 @@ export const SANDBOX_TOOLS = [
   {
     name: "sandbox_process_start",
     description:
-      "Start a long-running process in a sandbox (a dev server, a worker) that keeps running after the call returns, with /work as it is now. port: the port it listens on, for an HTTPS preview URL on the apps gateway. Billed per minute while it runs, in 5-minute blocks, up to max_minutes (default 60). Answers not_implemented while no host on the network runs sandbox processes.",
+      "Start a long-running process in a sandbox (a dev server, a worker) that keeps running after the call returns, with /work as it is now. port: the port it listens on, for an HTTPS preview URL on the apps gateway. 1 vCPU / 1 GiB, $0.002 per minute ($0.12/hour) while it runs, billed in 5-minute blocks, up to max_minutes (default 60, at most 1440). A port needs a sandbox created with network: true. Answers not_implemented when no host on the network is taking sandbox processes.",
     inputSchema: {
       type: "object",
       properties: { id, command: { type: "string" }, port: { type: "number" }, max_minutes: { type: "number" } },
