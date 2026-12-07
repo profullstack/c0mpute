@@ -16,20 +16,27 @@
 //!   the stream window of [`STREAM_WINDOW`] cells). A stream ends when
 //!   either side closes; there is no half-close.
 //!
-//! Path selection: the #383 planner ([`crate::scallion::rank_routes`])
-//! needs client-measured link samples and operator, family and ASN data
-//! that relay descriptors do not carry yet, so it is not usable here. Until
-//! live path measurement exists, a path is a uniformly random guard, middle
-//! and exit with three distinct peer ids, never this node, the exit
-//! advertising the destination port, and no two hops declaring the same
-//! operator label. Labels are self-declared: this is not verified operator
-//! diversity.
+//! Path selection and lifecycle ([`crate::scallion_paths`]): the guard is
+//! the first usable one of a small pinned guard set, persisted across
+//! restarts and rotated every 30 to 60 days. Middle and exit come from the
+//! #383 planner ([`crate::scallion::rank_routes_with`]) fed only by timings
+//! of this client's own circuit builds and streams (no probes), with a
+//! share of circuits on a uniformly random middle and exit. Every path has
+//! three distinct peer ids, never this node, an exit advertising the
+//! destination port, and no two hops declaring the same operator label.
+//! Labels are self-declared: this is not verified operator diversity.
+//!
+//! Circuit rotation: a circuit takes new streams for
+//! [`PathPolicy::circuit_lifetime`] after it was built; later streams go on
+//! a fresh circuit. Streams already on a retired circuit run until they end
+//! and the circuit closes after its last one; nothing is cut mid-flight.
 //!
 //! This is NOT a VPN and makes no anonymity claim. It has had no independent
 //! security review and no multi-host testing. Spec:
 //! docs/protocol/scallion-link.md.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,6 +53,7 @@ use tracing::{debug, info};
 use crate::Libp2pNetwork;
 use crate::scallion_handshake::{HOPS, VerifiedRelay};
 use crate::scallion_link::{ClientCircuit, LinkLimits, ScallionStream, Session, StreamRefused};
+use crate::scallion_paths::{Choice, PathPlanner, PathPolicy, PathStatus, unix_now_ms};
 use crate::scallion_stream::{EndReason, MAX_STREAM_DATA, STREAM_WINDOW};
 
 /// The port `c0mpute scallion start` listens on unless told otherwise.
@@ -160,6 +168,11 @@ pub struct SocksOptions {
     pub listen: SocketAddr,
     pub limits: SocksLimits,
     pub relays: RelaySource,
+    /// Path choice, guards and circuit rotation.
+    pub paths: PathPolicy,
+    /// Where the pinned guard set is kept. `None`: in memory only, a new
+    /// guard set every start.
+    pub guard_file: Option<PathBuf>,
 }
 
 /// One circuit in [`SocksStatus`]. Peer ids are public; no key material.
@@ -173,6 +186,12 @@ pub struct CircuitStatus {
     pub exit_ports: Vec<u16>,
     pub streams: usize,
     pub age_secs: u64,
+    /// How long each build step took to answer, in ms, guard first.
+    pub build_ms: Vec<u64>,
+    /// "ranked", "explored" or "uniform".
+    pub chosen: String,
+    /// Past its lifetime: takes no new streams, closes after its last one.
+    pub retired: bool,
 }
 
 /// What a running client reports.
@@ -191,6 +210,12 @@ pub struct SocksStatus {
     pub circuit_failures: u64,
     /// `BIND`, `UDP ASSOCIATE`, unknown commands or address types.
     pub commands_refused: u64,
+    /// Circuits built on a ranked path.
+    pub circuits_ranked: u64,
+    /// Circuits closed after their lifetime, once their streams ended.
+    pub circuits_rotated: u64,
+    /// Guards, measurement summary, rotation period.
+    pub paths: PathStatus,
 }
 
 #[derive(Default)]
@@ -201,6 +226,8 @@ struct Counters {
     circuits_built: AtomicU64,
     circuit_failures: AtomicU64,
     commands_refused: AtomicU64,
+    circuits_ranked: AtomicU64,
+    circuits_rotated: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -210,16 +237,25 @@ fn bump(c: &AtomicU64) {
 struct Pooled {
     id: u64,
     session: Arc<Session>,
-    path: Vec<String>,
+    path: Arc<Vec<String>>,
     exit_ports: Vec<u16>,
     streams: Arc<AtomicUsize>,
     built: Instant,
+    build_ms: Vec<u64>,
+    chosen: Choice,
+}
+
+impl Pooled {
+    fn retired(&self, lifetime: Duration) -> bool {
+        self.built.elapsed() >= lifetime
+    }
 }
 
 /// A stream's claim on a circuit; released when dropped.
 struct Slot {
     session: Arc<Session>,
     streams: Arc<AtomicUsize>,
+    path: Arc<Vec<String>>,
 }
 
 impl Drop for Slot {
@@ -248,6 +284,8 @@ struct Shared {
     pending: Arc<Semaphore>,
     next_circuit: AtomicU64,
     counters: Counters,
+    paths: Mutex<PathPlanner>,
+    lifetime: Duration,
 }
 
 /// A running client. Dropping it closes the listener, every proxied
@@ -277,10 +315,18 @@ impl SocksHandle {
             .map(|c| CircuitStatus {
                 id: c.id,
                 hops: c.path.len(),
-                path: c.path.clone(),
+                path: c.path.to_vec(),
                 exit_ports: c.exit_ports.clone(),
                 streams: c.streams.load(Ordering::Relaxed).min(per),
                 age_secs: c.built.elapsed().as_secs(),
+                build_ms: c.build_ms.clone(),
+                chosen: match c.chosen {
+                    Choice::Ranked => "ranked",
+                    Choice::Explored => "explored",
+                    Choice::Uniform => "uniform",
+                }
+                .to_string(),
+                retired: c.retired(s.lifetime),
             })
             .collect();
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -295,6 +341,9 @@ impl SocksHandle {
             circuits_built: load(&s.counters.circuits_built),
             circuit_failures: load(&s.counters.circuit_failures),
             commands_refused: load(&s.counters.commands_refused),
+            circuits_ranked: load(&s.counters.circuits_ranked),
+            circuits_rotated: load(&s.counters.circuits_rotated),
+            paths: s.lock_paths().status(unix_now_ms()),
         }
     }
 }
@@ -315,9 +364,12 @@ pub async fn start_socks(net: Arc<Libp2pNetwork>, options: SocksOptions) -> Resu
     let listen = listener.local_addr()?;
     // Checked again on the bound address, in case the OS chose otherwise.
     require_loopback(&listen)?;
+    let lifetime = options.paths.circuit_lifetime.max(Duration::from_millis(1));
     let shared = Arc::new(Shared {
         net,
         relays: options.relays,
+        paths: Mutex::new(PathPlanner::new(options.paths, options.guard_file)),
+        lifetime,
         streams: Arc::new(Semaphore::new(options.limits.max_streams)),
         pending: Arc::new(Semaphore::new(options.limits.max_pending.max(1))),
         limits: options.limits,
@@ -335,8 +387,14 @@ pub async fn start_socks(net: Arc<Libp2pNetwork>, options: SocksOptions) -> Resu
 async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     // Owned here, so aborting this task aborts every connection too.
     let mut conns = JoinSet::new();
+    // Closes retired circuits whose last stream has ended, even when no new
+    // request comes in to notice.
+    let period = (shared.lifetime / 4).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let mut reap = tokio::time::interval(period);
+    reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = reap.tick() => shared.reap(),
             accepted = listener.accept() => {
                 let Ok((tcp, peer)) = accepted else {
                     // Out of file descriptors, say: back off instead of spinning.
@@ -363,20 +421,49 @@ impl Shared {
         self.pool.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn lock_paths(&self) -> std::sync::MutexGuard<'_, PathPlanner> {
+        self.paths.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drop closed circuits, and retired ones with no stream left (which
+    /// closes them).
+    fn reap(&self) {
+        let mut pool = self.lock_pool();
+        let before = pool.len();
+        pool.retain(|c| c.session.is_open());
+        let closed = before - pool.len();
+        let lifetime = self.lifetime;
+        let mut rotated = 0;
+        pool.retain(|c| {
+            let done = c.retired(lifetime) && c.streams.load(Ordering::Relaxed) == 0;
+            rotated += done as u64;
+            !done
+        });
+        drop(pool);
+        if rotated > 0 {
+            self.counters.circuits_rotated.fetch_add(rotated, Ordering::Relaxed);
+            debug!(rotated, closed, "scallion socks: closed retired circuits");
+        }
+    }
+
     fn per_circuit(&self) -> usize {
         self.limits.streams_per_circuit.clamp(1, LinkLimits::default().max_streams_per_circuit)
     }
 
-    /// A slot on an open circuit whose exit allows `port`, if one has room.
+    /// A slot on an open, unretired circuit whose exit allows `port`, if
+    /// one has room. A retired circuit never takes a new stream.
     fn existing(&self, port: u16) -> Option<Slot> {
+        self.reap();
         let per = self.per_circuit();
-        let mut pool = self.lock_pool();
-        pool.retain(|c| c.session.is_open());
-        let c = pool
-            .iter()
-            .find(|c| c.exit_ports.contains(&port) && c.streams.load(Ordering::Relaxed) < per)?;
+        let pool = self.lock_pool();
+        let c = pool.iter().find(|c| {
+            c.session.is_open()
+                && !c.retired(self.lifetime)
+                && c.exit_ports.contains(&port)
+                && c.streams.load(Ordering::Relaxed) < per
+        })?;
         c.streams.fetch_add(1, Ordering::Relaxed);
-        Some(Slot { session: c.session.clone(), streams: c.streams.clone() })
+        Some(Slot { session: c.session.clone(), streams: c.streams.clone(), path: c.path.clone() })
     }
 
     async fn circuit_for(&self, port: u16) -> std::result::Result<Slot, NoCircuit> {
@@ -388,7 +475,9 @@ impl Shared {
             return Ok(slot);
         }
         let local = self.net.peer_id().to_string();
-        let path = pick_path(&(self.relays)(), &local, port).ok_or(NoCircuit::NoPath)?;
+        let relays = (self.relays)();
+        let chosen = self.lock_paths().choose(&relays, &local, port, unix_now_ms()).ok_or(NoCircuit::NoPath)?;
+        let path = chosen.relays;
         {
             // Make room: drop an idle circuit, or refuse.
             let mut pool = self.lock_pool();
@@ -401,7 +490,10 @@ impl Shared {
                 }
             }
         }
-        let circuit = match ClientCircuit::build(&self.net, &path, self.limits.build_timeout).await {
+        let mut steps = Vec::with_capacity(HOPS);
+        let built = ClientCircuit::build_measured(&self.net, &path, self.limits.build_timeout, &mut steps).await;
+        self.lock_paths().record_build(&path, &steps, built.is_ok(), unix_now_ms());
+        let circuit = match built {
             Ok(c) => c,
             Err(e) => {
                 debug!(err = %format!("{e:#}"), "scallion socks: circuit build failed");
@@ -409,21 +501,28 @@ impl Shared {
             }
         };
         bump(&self.counters.circuits_built);
+        if chosen.how == Choice::Ranked {
+            bump(&self.counters.circuits_ranked);
+        }
         let pooled = Pooled {
             id: self.next_circuit.fetch_add(1, Ordering::Relaxed),
-            path: circuit.path(),
+            path: Arc::new(circuit.path()),
             session: Arc::new(circuit.into_session()),
             exit_ports: path[HOPS - 1].exit_ports().to_vec(),
             streams: Arc::new(AtomicUsize::new(1)),
             built: Instant::now(),
+            build_ms: steps.iter().map(|d| d.as_millis() as u64).collect(),
+            chosen: chosen.how,
         };
-        let slot = Slot { session: pooled.session.clone(), streams: pooled.streams.clone() };
+        let slot = Slot { session: pooled.session.clone(), streams: pooled.streams.clone(), path: pooled.path.clone() };
         self.lock_pool().push(pooled);
         Ok(slot)
     }
 }
 
-/// A random three-hop path whose exit advertises `port`: guard, middle and
+/// A random three-hop path with no pinned guard, kept for reference and
+/// tests; the client chooses through [`crate::scallion_paths::PathPlanner`].
+/// Guard, middle and
 /// exit are three distinct peers, none of them `local`, and no two declare
 /// the same non-empty operator label. `None` when no such path exists.
 pub fn pick_path(relays: &[VerifiedRelay], local: &str, port: u16) -> Option<[VerifiedRelay; HOPS]> {
@@ -614,16 +713,20 @@ async fn serve(shared: Arc<Shared>, mut tcp: TcpStream, pending: tokio::sync::Ow
         return;
     }
     bump(&shared.counters.streams_opened);
-    pump(tcp, stream).await;
+    let started = Instant::now();
+    let bytes = pump(tcp, stream).await;
+    shared.lock_paths().record_throughput(&slot.path, bytes, started.elapsed(), unix_now_ms());
     drop(slot);
 }
 
 /// Move bytes both ways until either side closes or fails, then end the
 /// stream. The stream layer has no half-close, so an app that shuts down its
-/// sending side ends the stream.
-async fn pump(tcp: TcpStream, stream: ScallionStream) {
+/// sending side ends the stream. Returns the bytes moved, both ways.
+async fn pump(tcp: TcpStream, stream: ScallionStream) -> u64 {
     let (mut reader, mut writer) = stream.split();
     let (mut rd, mut wr) = tcp.into_split();
+    let moved = Arc::new(AtomicU64::new(0));
+    let (up_count, down_count) = (moved.clone(), moved.clone());
     let up = async move {
         let mut buf = vec![0u8; MAX_STREAM_DATA];
         loop {
@@ -633,6 +736,7 @@ async fn pump(tcp: TcpStream, stream: ScallionStream) {
                     if writer.write(&buf[..n]).await.is_err() {
                         return;
                     }
+                    up_count.fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
         }
@@ -642,6 +746,7 @@ async fn pump(tcp: TcpStream, stream: ScallionStream) {
             if wr.write_all(&data).await.is_err() {
                 return;
             }
+            down_count.fetch_add(data.len() as u64, Ordering::Relaxed);
         }
         let _ = wr.shutdown().await;
     };
@@ -650,6 +755,7 @@ async fn pump(tcp: TcpStream, stream: ScallionStream) {
         _ = up => {}
         _ = down => {}
     }
+    moved.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

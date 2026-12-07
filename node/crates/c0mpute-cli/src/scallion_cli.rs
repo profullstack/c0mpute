@@ -26,6 +26,7 @@ use c0mpute_core::scallion_client::{self as client, CLIENT_NOTE, ClientRun};
 use c0mpute_core::scallion_node::{self as node, NOT_CARRYING, RELAYS_PATH, ScallionEnv};
 use c0mpute_net::scallion_clients::{ClientMode, current_readiness, implemented_pieces};
 use c0mpute_net::scallion_participation::Participation;
+use c0mpute_net::scallion_paths::PathPolicy;
 use c0mpute_net::scallion_socks::{DEFAULT_SOCKS_PORT, require_loopback};
 use clap::{Subcommand, ValueEnum};
 
@@ -127,6 +128,11 @@ pub enum ScallionCmd {
         /// is refused.
         #[arg(long, default_value = "127.0.0.1")]
         bind: IpAddr,
+        /// Choose middle and exit uniformly at random instead of ranking
+        /// them by this client's own circuit timings. The guard is pinned
+        /// either way.
+        #[arg(long)]
+        uniform_paths: bool,
     },
     /// Stop a running `c0mpute scallion start`.
     Stop,
@@ -205,16 +211,41 @@ fn print_client_status(status: Option<&serde_json::Value>) {
         socks["streams_refused"].as_u64().unwrap_or(0),
         socks["no_path"].as_u64().unwrap_or(0)
     );
+    let paths = &socks["paths"];
+    println!(
+        "  paths: {} middle and exit, {} edges measured from own circuits, new circuit every {} s",
+        paths["selection"].as_str().unwrap_or("?"),
+        paths["edges_measured"].as_u64().unwrap_or(0),
+        paths["circuit_lifetime_secs"].as_u64().unwrap_or(0)
+    );
+    let guards = paths["guards"].as_array().cloned().unwrap_or_default();
+    println!("  pinned guards: {}", guards.len());
+    for g in &guards {
+        let state = match (g["listed"].as_bool(), g["usable"].as_bool()) {
+            (Some(true), Some(true)) => "usable",
+            (Some(true), _) => "waiting after a failure",
+            _ => "not heard",
+        };
+        println!("    {} ({state})", g["peer_id"].as_str().unwrap_or("?"));
+    }
     let circuits = socks["circuits"].as_array().cloned().unwrap_or_default();
-    println!("  circuits: {}", circuits.len());
+    println!(
+        "  circuits: {} ({} built on a ranked path, {} rotated out)",
+        circuits.len(),
+        socks["circuits_ranked"].as_u64().unwrap_or(0),
+        socks["circuits_rotated"].as_u64().unwrap_or(0)
+    );
     for c in &circuits {
         let path: Vec<&str> = c["path"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
         println!(
-            "    #{}: {} hops, {} streams, exit ports {}",
+            "    #{}: {} hops, {} streams, exit ports {}, {} path, build steps {} ms{}",
             c["id"],
             c["hops"],
             c["streams"],
-            list_of(&c["exit_ports"])
+            list_of(&c["exit_ports"]),
+            c["chosen"].as_str().unwrap_or("?"),
+            list_of(&c["build_ms"]),
+            if c["retired"].as_bool() == Some(true) { ", retired (no new streams)" } else { "" }
         );
         for (role, peer) in ["guard ", "middle", "exit  "].iter().zip(&path) {
             println!("      {role} {peer}");
@@ -340,10 +371,11 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
             print_client_status(socks_client.as_ref());
             println!("{CLIENT_NOTE}");
         }
-        ScallionCmd::Start { port, bind } => {
+        ScallionCmd::Start { port, bind, uniform_paths } => {
             let listen = socks_listen(bind, port)?;
             println!("{CLIENT_NOTE}");
-            let run = ClientRun::start(&client::client_dir(), listen).await?;
+            let paths = PathPolicy { ranking: !uniform_paths, ..PathPolicy::default() };
+            let run = ClientRun::start(&client::client_dir(), listen, paths).await?;
             let addr = run.local_addr();
             println!("Scallion SOCKS5 client listening on {addr} (loopback only).");
             println!("  Use remote DNS: socks5h://{addr}, e.g. `curl --socks5-hostname {addr} https://example.com/`.");
@@ -577,10 +609,15 @@ mod tests {
             assert!(socks_listen(bind.parse().unwrap(), 9150).is_err(), "{bind}");
         }
         match TestRoot::try_parse_from(["scallion", "start"]).unwrap().command {
-            ScallionCmd::Start { port, bind } => {
+            ScallionCmd::Start { port, bind, uniform_paths } => {
                 assert_eq!(port, DEFAULT_SOCKS_PORT);
                 assert!(bind.is_loopback());
+                assert!(!uniform_paths, "ranked paths unless asked");
             }
+            other => panic!("{other:?}"),
+        }
+        match TestRoot::try_parse_from(["scallion", "start", "--uniform-paths"]).unwrap().command {
+            ScallionCmd::Start { uniform_paths, .. } => assert!(uniform_paths),
             other => panic!("{other:?}"),
         }
     }

@@ -1,4 +1,4 @@
-# Scallion Network: threat model (v0.1, draft for review)
+# Scallion Network: threat model (v0.2, draft for review)
 
 **Status:** draft. Written before the data plane exists, so the design can be
 checked against it. It has not been reviewed by anyone outside the project.
@@ -7,6 +7,10 @@ Scallion is **not a working VPN** and makes no anonymity claim; see
 
 Version this document. A change to a goal, a non-goal or an adversary is a
 new version, and the code that depends on it says which version it targets.
+
+v0.2 (issue #386 item 4) adds what path measurement, guard pinning and
+circuit rotation reveal and the new weaknesses they bring; see
+[Path measurement and guards](#path-measurement-and-guards).
 
 ## What Scallion is for
 
@@ -69,9 +73,9 @@ one link, can tell both who the client is and what they are talking to.
 | Network attacker on a link | read, drop, inject, replay | Noise NK per hop, AEAD, explicit sequence numbers with a sliding window | implemented, not wired |
 | Impersonator | answers in a relay's place | descriptor signed by the relay's libp2p identity; handshake bound to the peer id and the link id | implemented, not wired |
 | Later key theft | steals a relay static key | ephemeral-ephemeral key agreement in every handshake | implemented, not wired |
-| Colluding guard and exit | compare timing and volume | guard pinning limits how often a client meets a hostile guard; path selection requires distinct operators and ASNs | planner only; operator claims are unverified |
+| Colluding guard and exit | compare timing and volume | guard pinning limits how often a client meets a hostile guard; path selection requires distinct peers and distinct declared operators | guard pinning wired into the SOCKS5 client; operator claims are unverified and ASN is not checked |
 | Sybil operator | runs many relays under different labels | not solved. Declared operator and ASN are claims. Needs measured diversity, stake or reputation | open |
-| Lying relay | advertises speed or roles it does not have | routes ranked from the client's own measurements, never self-report; exit role only via signed descriptor | planner implemented; measurement not wired |
+| Lying relay | advertises speed or roles it does not have | routes ranked from the client's own passive measurements, never self-report; exit role only via signed descriptor | wired into the SOCKS5 client; earlier hops can still bias later ones (below) |
 | Malicious exit | reads or alters plaintext, attacks the destination | application TLS is the only defence for content; exit policy limits where an exit will connect | policy implemented, no exit service |
 | Malicious client | uses relays to attack third parties or the relay | exit policy (ports, public addresses only, no rebinding), per-circuit and per-peer quotas, abuse handling | policy implemented; quotas open |
 | Resource exhaustion | opens circuits, never finishes | bounded message sizes; per-peer and total circuit caps, a `Create` rate limit, idle and extend timeouts (`scallion_relay`). Bandwidth and byte quotas are still needed | partly; not wired |
@@ -103,6 +107,91 @@ Stated here so a reviewer does not have to find them:
   still not designed.
 - **No revocation.** A stolen relay key is valid until its descriptor expires
   (at most 7 days).
+
+## Path measurement and guards
+
+What the experimental SOCKS5 client (`scallion_paths`) does, and what it
+gives away. None of it has been reviewed.
+
+**What is measured.** Only the client's own circuits, passively:
+
+- the time each handshake step takes to answer while a circuit is built
+  (`Create` to the guard, then each `Extend`). Step k is a round trip from
+  the client through hops 0..k, so step 0 estimates client to guard and the
+  difference of two steps estimates one relay-to-relay edge;
+- whether a step answered at all (a missing answer is loss on that edge);
+- bytes and duration of streams the user opened, as a throughput lower
+  bound for the three relays of that circuit (streams under 64 KiB ignored).
+
+No probe, ping, test stream or extra cell is ever sent, so a relay sees
+exactly the traffic it would see from a client that measures nothing.
+Measurements live in the client process's memory, expire after an hour, are
+capped in number, are never sent anywhere and are gone when the client
+stops. Only a summary (how many edges are measured, and each live circuit's
+build step times) goes into the client's local `status.json`.
+
+**What the choice reveals.** Measuring costs nothing on the wire, but
+choosing by measurement does:
+
+- *Location.* Ranking favours middles and exits close (in network terms) to
+  the guard. Because the guard is pinned, the client to guard edge is the
+  same on every candidate path and drops out of the ranking: the choice
+  reflects the guard's position, not the client's. An exit or destination
+  that sees many circuits still learns something about where the guard
+  tends to be. Known result for latency-aware onion routing; it is why the
+  ranking is softened below and can be switched off.
+- *Steering by an earlier hop.* A hop cannot look faster than its network
+  path, but it can make others look slower. A guard sees the middle's id and
+  can delay `Extend` answers for middles it does not control; a middle sees
+  the exit and can do the same to exits. Colluding guard and middle could so
+  push the client toward a colluding exit, which is the end-to-end
+  correlation the design is meant to make rare. The same hop can fail
+  extends outright to the same end (selective denial); Tor's path-bias
+  detection for this is **not** implemented.
+- *Softening.* A ranked path is drawn at random among all paths within 50%
+  of the fastest estimate; 20% of circuits, and every circuit with no fully
+  measured path, use a uniformly random middle and exit; edge estimates are
+  floored at 1 ms. These limit, and do not remove, both effects above.
+  `c0mpute scallion start --uniform-paths` turns ranking off entirely (the
+  guard stays pinned).
+
+**Guards.** Pinned as in Tor, for the same reason: the guard sees the
+client's address, and a client that picks a new first hop for every circuit
+will sooner or later pick a hostile one. Pinning a few guards for weeks
+makes the chance of ever meeting a hostile guard roughly the share of
+hostile guards, instead of approaching certainty over time.
+
+- Up to 3 usable guards, sampled at random from relays whose verified
+  descriptor has the guard role; circuits use the first usable one in
+  sampling order, the others are fallbacks.
+- Each guard is kept for a random 30 to 60 days so guards do not rotate
+  together, then replaced.
+- A guard that does not answer is skipped for 10 minutes. One unlisted or
+  failing for a day, as seen by the running client, is dropped. While no
+  relay at all is heard (start up, network down) nothing is dropped.
+- At most 6 guards are ever held. An attacker who knocks guards offline
+  makes the client fail closed, not walk through ever more guards (Tor's
+  guard-discovery concern).
+- The set is persisted (`<data dir>/scallion-client/guards.json`, mode
+  0600, peer ids and two timestamps each) and outlives the client's
+  per-start libp2p identity. Cost of this choice: the same guard sees the
+  same client address across restarts, so restarts do not unlink sessions
+  at the guard. A guard sees the address anyway; what pinning protects is
+  how many relays ever do. Anyone who can read the file learns which guards
+  this machine uses.
+
+**Circuit rotation.** A circuit takes new streams for 10 minutes after it is
+built (Tor's `MaxCircuitDirtiness`); later streams go on a fresh circuit,
+through the same guard and a newly chosen middle and exit. Streams already
+on a retired circuit are never cut; the circuit closes after its last
+stream ends. Rotation limits how much traffic one exit links together; it
+does nothing about a single long stream, which stays on one exit for its
+whole life.
+
+**Not done.** Path-bias detection (counting extends that fail behind a
+guard), verified family or ASN diversity (the planner's `Strict` rule
+cannot be met because descriptors carry neither), stream isolation by
+destination or by application, and any review of the parameters above.
 
 ## Release gates that follow from this
 

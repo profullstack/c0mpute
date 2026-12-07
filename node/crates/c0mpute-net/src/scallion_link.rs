@@ -931,18 +931,40 @@ impl ClientCircuit {
     /// step must answer within `timeout`. The guard learns the middle's peer
     /// id and nothing about the exit.
     pub async fn build(net: &Libp2pNetwork, path: &[VerifiedRelay; HOPS], timeout: Duration) -> Result<Self> {
+        Self::build_measured(net, path, timeout, &mut Vec::new()).await
+    }
+
+    /// [`Self::build`], timing each handshake step on the way. `steps[k]`
+    /// is how long hop `k` took to answer: from sending `Create` (k = 0) or
+    /// the `Extend` toward hop k (k = 1, 2) to the answer arriving. Opening
+    /// the link to the guard (dialing) is not timed. Step k is a round trip
+    /// from the client through hops 0..=k, so the difference of two steps
+    /// estimates one inter-relay edge. Nothing is sent beyond the normal
+    /// handshake: these are timings of the build itself, not probes. On
+    /// failure, `steps.len()` is the hop that did not answer.
+    pub async fn build_measured(
+        net: &Libp2pNetwork,
+        path: &[VerifiedRelay; HOPS],
+        timeout: Duration,
+        steps: &mut Vec<Duration>,
+    ) -> Result<Self> {
+        steps.clear();
         let guard: PeerId = path[0].peer_id().parse().map_err(|_| anyhow!("guard peer id is invalid"))?;
         ensure!(guard != net.peer_id(), "a node may not be its own Scallion guard");
         let stream = open_link(net, guard, timeout).await?;
         let (reader, writer) = stream.split();
         let (client, create) = CircuitClient::start(&path[0])?;
         let mut circuit = Self { client, reader, writer, timeout };
+        let started = Instant::now();
         circuit.write(&create).await?;
         circuit.expect_hop(1).await?;
+        steps.push(started.elapsed());
         for (i, relay) in path[1..].iter().enumerate() {
             let cell = circuit.client.extend(relay)?;
+            let started = Instant::now();
             circuit.write(&cell).await?;
             circuit.expect_hop(i + 2).await?;
+            steps.push(started.elapsed());
         }
         ensure!(circuit.client.is_complete(), "Scallion circuit did not complete");
         Ok(circuit)

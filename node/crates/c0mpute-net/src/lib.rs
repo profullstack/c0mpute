@@ -28,6 +28,7 @@ pub mod scallion_frames;
 pub mod scallion_handshake;
 pub mod scallion_link;
 pub mod scallion_participation;
+pub mod scallion_paths;
 pub mod scallion_relay;
 pub mod scallion_socks;
 pub mod scallion_stream;

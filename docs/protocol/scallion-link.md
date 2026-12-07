@@ -8,7 +8,8 @@ ready.
 
 Code: `c0mpute_net::scallion_link` (links, relay, client),
 `c0mpute_net::scallion_stream` (stream cells, exit),
-`c0mpute_net::scallion_socks` (SOCKS5 client) and
+`c0mpute_net::scallion_socks` (SOCKS5 client),
+`c0mpute_net::scallion_paths` (guards, measurement, rotation) and
 `c0mpute_core::scallion_client` (`c0mpute scallion start`).
 Handshake and cell format: [scallion-handshake.md](scallion-handshake.md).
 Threat model: [scallion-threat-model.md](scallion-threat-model.md).
@@ -138,7 +139,28 @@ three relays, with a TCP echo server on loopback:
   still carries a permitted stream afterwards;
 - the stream limit refuses the stream over it and frees a slot on close;
 - path selection: three distinct peers, an exit for the port, never the
-  client, no shared declared operator.
+  client, no shared declared operator;
+- circuit rotation: past its lifetime a circuit is shown retired and takes
+  no new stream, the next stream builds a fresh circuit, the stream on the
+  retired circuit keeps echoing, and the retired circuit closes only after
+  that stream ends;
+- guard pinning and measurement over live circuits: four circuits in a row
+  use one guard, each build reports three step timings, circuits after the
+  first are built from ranked paths, an 80 KiB echo gives a throughput
+  sample, and the guard set file holds the guard and no measurements.
+
+`scallion_paths` unit tests (no network) cover: build steps to per-edge
+round trips (smoothing, jitter floored at 1 ms), a hop that does not answer
+as loss on its edge only, expiry and caps on measurements, throughput lower
+bounds; guards sampled only from the guard role and never the client,
+persisted with mode 0600 and reloaded in order, rotated at the end of their
+lifetime, skipped for 10 minutes after a failure and dropped after a day of
+failing or being unlisted, never more than `max_sampled` however many are
+knocked offline, not dropped while no relay is heard, a corrupt file set
+aside; ranked choice following measurements, slack and exploration
+spreading paths, unmeasured paths explored, uniform mode never ranking, a
+lossy edge losing its rank, and a failed guard moving circuits to the next
+pinned guard.
 
 The exit's connector in these tests answers a public-looking address for the
 test hostname and then connects to the loopback echo, so the real exit policy
@@ -147,7 +169,7 @@ runs unchanged; a real exit never reaches loopback.
 ## SOCKS5 client
 
 ```
-c0mpute scallion start [--port 9150] [--bind 127.0.0.1|::1]
+c0mpute scallion start [--port 9150] [--bind 127.0.0.1|::1] [--uniform-paths]
 c0mpute scallion status [--json]
 c0mpute scallion stop
 ```
@@ -174,12 +196,11 @@ Behaviour:
   to the proxy, and nothing on the proxy side can prevent that.
 - `BIND`, `UDP ASSOCIATE` and unknown commands get reply 7, unknown address
   types reply 8, an app without the no-auth method gets 0xFF.
-- Each connection is a stream on a three-hop circuit. Path: the #383 planner
-  needs client-measured link samples and operator, family and ASN data that
-  descriptors do not carry, so until live measurement exists a path is a
-  uniformly random guard, middle and exit: three distinct peer ids, never the
-  client itself, the exit advertising the destination port, and no two hops
-  declaring the same operator label (self-declared, not verified).
+- Each connection is a stream on a three-hop circuit: three distinct peer
+  ids, never the client itself, the exit advertising the destination port,
+  and no two hops declaring the same operator label (self-declared, not
+  verified). How the hops are chosen and retired is in
+  [Paths, guards and rotation](#paths-guards-and-rotation).
 - **Fails closed.** No relays, no exit for the port, or fewer than three
   distinct peers: reply 3 and nothing is connected. A circuit that fails to
   build: reply 1. There is no direct connection anywhere, and a failed stream
@@ -201,6 +222,63 @@ streams (the relay's per-circuit cap), a 10 s handshake timeout, 20 s per
 circuit build step, 30 s for the exit to answer. A stream over the limit gets
 reply 1. Buffers: one 16 KiB read buffer and one window of 16 cells per
 stream, at most about 8.5 MiB for all streams together.
+
+## Paths, guards and rotation
+
+Code: `c0mpute_net::scallion_paths`. What this reveals and what it costs:
+[threat model, Path measurement and guards](scallion-threat-model.md#path-measurement-and-guards).
+
+**Guard.** The first usable guard of a pinned set (`GuardParams`): up to 3
+usable, sampled at random from relays advertising the guard role, each kept
+a random 30 to 60 days, skipped 10 minutes after it fails to answer, dropped
+after a day unlisted or failing, never more than 6 held. Saved in
+`<data dir>/scallion-client/guards.json` (mode 0600, written atomically;
+version, then each guard's peer id, sampling time and expiry). An unreadable
+file is renamed `guards.json.bad` and a new set is sampled. If no pinned
+guard can make a path for the port, the next one is tried; if none can, the
+request gets reply 3.
+
+**Middle and exit.** With the guard fixed, the #383 planner
+(`rank_routes_with`, rule `Diversity::DeclaredOperator`) ranks every middle
+and exit pair that has a fresh measurement on all three edges, by summed
+round trip plus a loss penalty (and a bandwidth term when
+`payload_hint_kib` is set; 0 by default). One path is drawn at random among
+those within 50% of the fastest. 20% of circuits, and any circuit with no
+fully measured candidate, take a uniformly random middle and exit instead,
+which is also how new relays get measured. `--uniform-paths` turns ranking
+off.
+
+**Measurement** is passive: the time each build step takes to answer
+(`ClientCircuit::build_measured`; dialing the guard is not timed), whether
+it answered, and bytes over time of user streams of at least 64 KiB. Edge
+estimate: step 0 for client to guard, step k minus step k-1 for the edge
+into hop k, floored at 1 ms, smoothed (3/4 old, 1/4 new); a missing answer
+counts as loss. Kept in memory for an hour, at most 4096 edges and 1024
+throughput figures, never sent or saved.
+
+**Rotation.** A circuit takes new streams for 10 minutes after it is built
+(`PathPolicy::circuit_lifetime`). After that it is shown `retired`, the
+next stream builds a fresh circuit, streams already on it run until they
+end, and a reaper closes it once its last stream has ended. Nothing is cut
+mid-flight.
+
+Defaults (`PathPolicy`):
+
+| Setting | Default |
+|---|---|
+| ranking | on (`--uniform-paths` turns it off) |
+| exploration | 20% of circuits |
+| slack around the fastest | 50% |
+| measurement lifetime | 1 h |
+| circuit lifetime for new streams | 10 min |
+| guards usable / held at most | 3 / 6 |
+| guard lifetime | 30 to 60 days, random per guard |
+| guard retry after failure / drop after down | 10 min / 1 day |
+
+`status` adds the selection mode, pinned guards (listed, usable), the number
+of measured edges, the rotation period, circuits built on ranked paths and
+rotated out, and per circuit its build step times, how its path was chosen
+and whether it is retired.
 
 ## Leak check (for multi-host testing)
 
@@ -254,7 +332,7 @@ evidence for those hosts and that build only; it is not a security review.
 
 ## Not done
 
-Live path measurement feeding the #383 planner and a session lifecycle
-(circuit rotation, guard pinning), multi-host, leak and chaos tests, padding
-or any traffic-analysis defence, a native TUN client, and an independent
-security assessment, which gates any anonymity claim.
+Multi-host, leak and chaos tests, path-bias detection, verified family or
+ASN diversity, stream isolation, padding or any traffic-analysis defence, a
+native TUN client, and an independent security assessment, which gates any
+anonymity claim.
