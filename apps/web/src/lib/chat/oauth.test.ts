@@ -110,6 +110,12 @@ describe("the profile scope", () => {
     expect(meShowsBalance({ token_kind: "session", token_scope: null })).toBe(true);
   });
 
+  test("GET /api/v1/me shows a profile-only key who it is and nothing else", async () => {
+    const { profileOnlyMe } = await import("./oauth");
+    const me = profileOnlyMe({ id: "u_1", did: "did:x", name: "Ann", token_kind: "oauth", coinpay_sub: "cp", adult_verified_at: "2026-01-01" } as never);
+    expect(me).toEqual({ id: "u_1", did: "did:x", name: "Ann", auth: "oauth", balance: null });
+  });
+
   test("a profile key is a user only where profile is accepted", async () => {
     const { scopedUser } = await import("./server");
     const key = { token_kind: "oauth", token_scope: "profile" };
@@ -117,5 +123,41 @@ describe("the profile scope", () => {
     expect(scopedUser(key, { scope: "inference" })).toBeNull();
     expect(scopedUser(key, { scope: "db" })).toBeNull();
     expect(scopedUser(key, { oauth: true })).toBeNull();
+  });
+});
+
+describe("a profile key reaches nothing but GET /api/v1/me", () => {
+  // Scopes are enforced in one place (currentUser -> scopedUser): an OAuth key is signed out
+  // everywhere a route does not name its scope. This pins that shape, so a new route that
+  // accepts "profile", or reads keys around currentUser, fails here first.
+  const { readdirSync, readFileSync, statSync } = require("node:fs") as typeof import("node:fs");
+  const { join, relative } = require("node:path") as typeof import("node:path");
+  const root = join(import.meta.dir, "..", "..");
+  const files: string[] = [];
+  const walk = (d: string) => {
+    for (const n of readdirSync(d)) {
+      const p = join(d, n);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/\.(ts|tsx)$/.test(n) && !/\.test\.tsx?$/.test(n)) files.push(p);
+    }
+  };
+  walk(root);
+  const src = (f: string) => readFileSync(f, "utf8");
+  const rel = (f: string) => relative(root, f);
+
+  test("only the who-am-I route accepts the profile scope", () => {
+    const accepting = files.filter((f) => /scope:\s*["']profile["']/.test(src(f))).map(rel);
+    expect(accepting).toEqual(["app/api/v1/me/route.ts"]);
+    const me = src(join(root, "app/api/v1/me/route.ts"));
+    expect(me).toMatch(/export async function GET|export const GET/);
+    expect(me).not.toMatch(/export (async function|const) (POST|PUT|PATCH|DELETE)\b/);
+  });
+
+  test("keys are looked up only through currentUser, and raw scope checks name their own scope", () => {
+    expect(files.filter((f) => /\.userForToken\(/.test(src(f))).map(rel)).toEqual(["lib/chat/server.ts"]);
+    for (const f of files.filter((f) => /tokenScopes\(/.test(src(f)) && rel(f) !== "lib/chat/server.ts")) {
+      // Any route reading scopes itself must require a specific non-profile scope.
+      expect(src(f)).toMatch(/tokenScopes\([^)]*\)\.includes\(["'](?!profile)[a-z:]+["']\)/);
+    }
   });
 });

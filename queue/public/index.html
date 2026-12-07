@@ -53,7 +53,7 @@
 c0q worker run --url __ORIGIN__ --token &lt;worker token&gt; --slots 2 --threads 2</code></pre>
 
   <h2>How to use it</h2>
-  <p><b>In the browser.</b> Press <a href="/auth/c0mpute">Sign in with c0mpute</a>. The first time, an operator approves your account, because this is a pilot. After that you drop your videos on the page, close it if you like, and come back for the results.</p>
+  <p><b>In the browser.</b> Press <a href="/auth/c0mpute">Sign in with c0mpute</a>. The first time, an operator approves your account, because this is a pilot. c0mpute tells the queue only who you are (your account id and name): it cannot spend from your account or see anything else there. After that you drop your videos on the page, close it if you like, and come back for the results.</p>
   <p><b>From a terminal.</b> Sign in on this page first and press "Make an API key" on your home screen. Then:</p>
   <pre><code>curl -fsSL __ORIGIN__/install.sh | sh        # needs bun
 c0q login --url __ORIGIN__ --key &lt;api key&gt;

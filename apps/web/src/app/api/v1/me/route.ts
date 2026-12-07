@@ -1,6 +1,6 @@
 import { fleetFor } from "@/lib/accounts/server";
 import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
-import { meShowsBalance } from "@/lib/chat/oauth";
+import { meShowsBalance, profileOnlyMe } from "@/lib/chat/oauth";
 import { balanceFor, currentUser, json, unauthorized } from "@/lib/chat/server";
 
 export const dynamic = "force-dynamic";
@@ -13,6 +13,8 @@ async function read(req: Request) {
     (await currentUser(req, { scope: "inference" })) ?? (await currentUser(req, { scope: "db" })) ?? (await currentUser(req, { scope: "profile" }));
   if (!user) return unauthorized();
   const money = meShowsBalance(user);
+  // A profile-only key: identity and nothing else (no balance, CoinPay link, payouts or age check).
+  if (!money) return json(profileOnlyMe(user));
   // What this person can spend on inference: money they topped up plus what
   // their nodes earned. Null when Infernet is unreachable or no account is
   // linked yet, which is not an error - chat then runs on the free tier.

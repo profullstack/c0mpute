@@ -39,6 +39,19 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
   });
   app.notFound((c) => c.json({ error: { code: 'not_found', message: 'not found' } }, 404));
 
+  // An older hostname moves to PUBLIC_URL for good: 301, or 308 so a POST stays a POST. A request
+  // that carries an API key is still answered there, because fetch drops the Authorization header
+  // on a cross-origin redirect: a CLI or worker saved with the old URL would only see 401s.
+  if (cfg.legacyHosts.length) {
+    app.use('*', async (c, next) => {
+      const host = (c.req.header('host') ?? '').toLowerCase();
+      if (!(cfg.legacyHosts.includes(host) || cfg.legacyHosts.includes(host.replace(/:\d+$/, ''))) || c.req.header('authorization')) return next();
+      const u = new URL(c.req.url);
+      c.header('cache-control', 'no-store');
+      return c.redirect(`${cfg.publicUrl}${u.pathname}${u.search}`, ['GET', 'HEAD'].includes(c.req.method) ? 301 : 308);
+    });
+  }
+
   const bearer = (c: Context) => (c.req.header('authorization') ?? '').replace(/^Bearer\s+/i, '').trim();
   const limits = () => ({
     version: VERSION,
@@ -209,12 +222,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
     }
     return new Response(body, { headers });
   };
-  app.get('/', (c) => {
-    // An older hostname still answers the API; a person opening the page there is sent to the current one.
-    const host = (c.req.header('host') ?? '').toLowerCase();
-    if (cfg.legacyHosts.includes(host)) return c.redirect(`${cfg.publicUrl}/`, 302);
-    return asset('index.html')!;
-  });
+  app.get('/', () => asset('index.html')!);
   for (const f of ['app.js', 'md5.js', 'app.css', 'sw.js', 'manifest.webmanifest', 'icon.svg']) app.get(`/${f}`, (c) => asset(f) ?? c.notFound());
   app.get('/cli.js', (c) =>
     existsSync(DIST_CLI)

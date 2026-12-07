@@ -5,7 +5,7 @@
 set -eu
 
 ROOT="${C0Q_ROOT:-/mnt/vdb/c0q}"
-DOMAIN="${C0Q_DOMAIN:-queue.vienna.profullstack.com}"
+DOMAIN="${C0Q_DOMAIN:-queue.c0mpute.com}"
 REMOTE="${C0Q_REMOTE:-https://github.com/profullstack/c0mpute.git}"
 PORT="${C0Q_PORT:-8790}"
 # Real binaries, not version-manager shims: systemd units run without a login shell.
