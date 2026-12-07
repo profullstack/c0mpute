@@ -29,7 +29,7 @@
 [module]
 id          = "mine"
 name        = "Mine — pooled crypto mining on idle GPU/CPU (5% house fee)"
-version     = "0.3.172"
+version     = "0.3.173"
 kind        = "donation"
 category    = "infrastructure"
 status      = "available"

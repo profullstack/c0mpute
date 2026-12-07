@@ -189,7 +189,9 @@ pub fn parse_disks(body: &Value) -> Vec<HostDisk> {
             .as_f64()
             .or_else(|| data["capacity"]["free_gib"].as_f64())
             .unwrap_or(0.0);
-        let free_gib = match c["hosting"]["max_gib"].as_f64() {
+        // What the node says is left of its hosting budget; from an older
+        // node, the budget itself (it may be used up: the gossip knows).
+        let free_gib = match c["hosting"]["free_gib"].as_f64().or_else(|| c["hosting"]["max_gib"].as_f64()) {
             Some(m) => disk_free.min(m),
             None => disk_free,
         };
@@ -378,6 +380,22 @@ mod tests {
         assert_eq!(a.free_bytes, 5 * 1024 * 1024 * 1024, "capped at hosting max_gib");
         assert_eq!(a.standing, Some(90.0));
         assert!(parse_disks(&serde_json::json!({"oops": 1})).is_empty());
+    }
+
+    /// c0mpute#751: a node whose 100 GiB budget was used up still read
+    /// "100 GiB free".
+    #[test]
+    fn free_space_is_what_is_left_of_the_hosting_budget() {
+        let row = |hosting: Value| {
+            serde_json::json!({ "disks": [{
+                "name": "w", "status": "active", "free_gib": 177.0, "per_gib_month": 0.004,
+                "data": { "c0mpute": { "peer_id": pid(1), "roles": ["hosting"], "hosting": hosting } }
+            }]})
+        };
+        let used_up = parse_disks(&row(serde_json::json!({ "max_gib": 100.0, "free_gib": 0.03 })));
+        assert_eq!(used_up[0].free_bytes, (0.03 * GIB) as u64);
+        let older = parse_disks(&row(serde_json::json!({ "max_gib": 100.0 })));
+        assert_eq!(older[0].free_bytes, 100 * 1024 * 1024 * 1024);
     }
 
     #[test]
