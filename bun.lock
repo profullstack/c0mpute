@@ -20,7 +20,7 @@
     },
     "apps/desktop": {
       "name": "@c0mpute/desktop",
-      "version": "0.3.168",
+      "version": "0.3.176",
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@types/bun": "latest",
@@ -36,7 +36,7 @@
     },
     "apps/tui": {
       "name": "@c0mpute/tui",
-      "version": "0.3.168",
+      "version": "0.3.176",
       "bin": {
         "c0mpute-tui": "./src/index.ts",
       },
@@ -50,14 +50,14 @@
     },
     "apps/web": {
       "name": "c0mpute",
-      "version": "0.3.168",
+      "version": "0.3.176",
       "dependencies": {
         "@c0mpute/dbml-engine": "workspace:*",
         "@c0mpute/shared": "workspace:*",
         "@dbml/core": "13.1.0",
         "@novnc/novnc": "1.7.0",
         "@profullstack/ai-providers": "^0.3.3",
-        "@profullstack/chat-plugins": "^0.4.0",
+        "@profullstack/chat-plugins": "^0.5.0",
         "@profullstack/checkout": "^0.1.0",
         "@profullstack/coinpay-onboard": "^0.5.1",
         "@profullstack/cross-promo": "^0.2.0",
@@ -88,28 +88,28 @@
     },
     "packages/captcha": {
       "name": "@profullstack/c0mpute-captcha",
-      "version": "0.3.168",
+      "version": "0.3.176",
       "bin": {
         "c0mpute-captcha": "./bin/c0mpute-captcha.js",
       },
     },
     "packages/dbml-engine": {
       "name": "@c0mpute/dbml-engine",
-      "version": "0.3.168",
+      "version": "0.3.176",
       "dependencies": {
         "@dbml/core": "13.1.0",
       },
     },
     "packages/git-coinpay": {
       "name": "@profullstack/c0mpute-git-coinpay",
-      "version": "0.1.0",
+      "version": "0.3.176",
       "bin": {
         "c0mpute-git-coinpay": "cli.mjs",
       },
     },
     "packages/sealed": {
       "name": "@profullstack/c0mpute-sealed",
-      "version": "0.3.168",
+      "version": "0.3.176",
       "dependencies": {
         "@noble/curves": "^1.9.7",
         "@noble/hashes": "^1.8.0",
@@ -117,7 +117,7 @@
     },
     "packages/shared": {
       "name": "@c0mpute/shared",
-      "version": "0.3.168",
+      "version": "0.3.176",
       "devDependencies": {
         "typescript": "^7.0.2",
       },
@@ -386,7 +386,7 @@
 
     "@profullstack/c0mpute-sealed": ["@profullstack/c0mpute-sealed@workspace:packages/sealed"],
 
-    "@profullstack/chat-plugins": ["@profullstack/chat-plugins@0.4.0", "", {}, "sha512-lRjYrxs84yqV26abry7v1FRE37ULLBVHYqHf8nDg5NJT5i9OsxRQEXKv2ST4+qYpBv6WPbg8/ofgXSk5MDOn1w=="],
+    "@profullstack/chat-plugins": ["@profullstack/chat-plugins@0.5.0", "", {}, "sha512-UVva3WTUomCS+ugvKO7MXZlDNehpXcp4RGSrTytXFDIBGe/r/Ek3jh6TR+TYF1cocZ2OQ1YMr5DkC6ZN7eRlkQ=="],
 
     "@profullstack/checkout": ["@profullstack/checkout@0.1.0", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"] }, "sha512-gPkruQ3Gq+ltQZQaUlCIlL2b7WTyEvBYusrfWGVjSYiuDCdeAtMyEKBEqVgh9d358lSMAl6ht4BbjRcAHaDfRw=="],
 

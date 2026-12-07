@@ -99,6 +99,8 @@ export type PluginAuth =
       token_endpoint: string;
       registration_endpoint?: string;
       scopes?: string[];
+      /** The sign-in server reads client ID metadata documents (ours: /api/v1/chat/plugins/client.json). */
+      client_id_metadata_document_supported?: boolean;
       resource?: string;
       /** false: works without sign-in, signing in adds more. */
       required?: boolean;

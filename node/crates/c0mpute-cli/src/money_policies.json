@@ -194,5 +194,25 @@
       "sim_trade_input_order",
       "sim_trade_modify_order"
     ]
+  },
+  "mozart": {
+    "kind": "credits",
+    "hosts": [
+      "api.mozartai.com"
+    ],
+    "read_only": [
+      "estimate_cost",
+      "get_credit_balance",
+      "get_download_link",
+      "get_job",
+      "get_limits",
+      "get_song",
+      "get_waveform",
+      "list_models",
+      "list_songs",
+      "whoami",
+      "write_lyrics"
+    ],
+    "paper_writes": []
   }
 }

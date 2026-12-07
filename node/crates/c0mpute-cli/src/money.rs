@@ -24,7 +24,7 @@ const MERCURY_NOTE: &str = "Mercury payment and transfer requests still need an 
 pub struct Policy {
     #[serde(skip)]
     pub slug: String,
-    /// "banking" | "crypto" | "trading"
+    /// "banking" | "crypto" | "trading" | "credits" (Mozart: spends the person's own credits there)
     pub kind: String,
     pub hosts: Vec<String>,
     pub read_only: BTreeSet<String>,
@@ -630,7 +630,12 @@ mod tests {
     #[test]
     fn embedded_allowlists_load() {
         let p = policies();
-        assert_eq!(p.len(), 3);
+        assert_eq!(p.len(), 4);
+        // Mozart spends the person's own credits there: reads run, anything that spends or changes asks.
+        assert_eq!(policy_for_url("https://api.mozartai.com/mcp").unwrap().slug, "mozart");
+        assert!(!policy_for_slug("mozart").unwrap().needs_confirmation("get_credit_balance"));
+        assert!(policy_for_slug("mozart").unwrap().needs_confirmation("create_song"));
+        assert!(policy_for_slug("mozart").unwrap().needs_confirmation("master_song"));
         assert!(policy_for_slug("coinpay").unwrap().read_only.contains("invoice_list"));
         assert!(policy_for_slug("coinpay").unwrap().needs_confirmation("invoice_create_draft"));
         // Unknown names are never read-only.
