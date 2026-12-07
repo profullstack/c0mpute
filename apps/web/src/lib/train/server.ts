@@ -11,16 +11,22 @@
 //   C0MPUTE_TRAIN_BASE_MODELS            comma list of allowed base models (default: any Hugging Face id)
 //   C0MPUTE_TRAIN_TOKENS_PER_SECOND      throughput used for the estimate (default 1500)
 //   C0MPUTE_TRAIN_SSH_PUBKEY             a key to put on the boxes for debugging (default: a throwaway key)
+//   C0MPUTE_TRAIN_KEY                    64 hex: master key adapter serving keys are sealed under (default: derived from C0MPUTE_STORAGE_TICKET_KEY)
+//   C0MPUTE_TRAIN_STORAGE_GATEWAY        where sealed adapter objects are read back (default: C0MPUTE_STORAGE_INGEST_URL)
+//   C0MPUTE_TEXT_INFER_URL / _TOKEN      the speech gateway (`c0mpute speech serve`) whose /v1/text/infer serves adapters
+//                                        (default: C0MPUTE_SCREENSHOT_URL / C0MPUTE_CAPTCHA_URL and their tokens)
 // The hourly GPU price and margin are lib/gpu-cloud's (C0MPUTE_GPU_MARGIN, C0MPUTE_GPU_MAX_COST_PER_HOUR).
 
-import { balanceFor, cloudSql, env, json, siteUrl, storageIngestUrl, storageStore } from "../chat/server";
+import { openSealed } from "@profullstack/c0mpute-sealed";
+import { balanceFor, cloudSql, env, infernet, json, siteUrl, storageIngestUrl, storageStore } from "../chat/server";
 import { StorageError } from "../chat/storage";
 import { charge } from "../rentals/charge";
 import { gpuService } from "../gpu-cloud/server";
 import { GpuRentalError } from "../gpu-cloud/service";
 import { safeFetch, ToolNetError } from "../tools/net";
 import { createTrainService, DEFAULT_MAX_COST_USD, DEFAULT_MAX_DATASET_BYTES, DEFAULT_MAX_HOURS, DEFAULT_TOKENS_PER_SECOND, TrainError, type TrainService } from "./service";
-import { createTrainStore } from "./store";
+import { createAdapterServing, completionBody, completionSse, priceFrom, ServeError, servingMaster, type AdapterServing, type Price } from "./serving";
+import { createTrainStore, type TrainStore } from "./store";
 
 const numEnv = (name: string, d: number, lo: number, hi: number) => {
   const n = Number(env(name));
@@ -51,10 +57,33 @@ async function fetchDataset(url: string, maxBytes: number): Promise<Uint8Array> 
   }
 }
 
+const master = () => servingMaster(env("C0MPUTE_TRAIN_KEY"), env("C0MPUTE_STORAGE_TICKET_KEY"));
+
+/** Read a c0mpute storage object back from the gateway and open it (multipart parts too), in memory. */
+async function openObject(ref: string, key: string): Promise<Uint8Array> {
+  const gateway = (env("C0MPUTE_TRAIN_STORAGE_GATEWAY") || storageIngestUrl()).replace(/\/$/, "");
+  const fetchObject = async (siteId: string) => {
+    const r = await fetch(`${gateway}/s/${siteId}/o`, { cache: "no-store", signal: AbortSignal.timeout(120_000) });
+    if (!r.ok) throw new Error(`storage gateway answered ${r.status} for ${siteId}`);
+    return new Uint8Array(await r.arrayBuffer());
+  };
+  const siteId = ref.replace(/^c0p1:/, "");
+  const root = await openSealed(await fetchObject(siteId), key, siteId);
+  const parts = Array.isArray(root.meta.parts) ? (root.meta.parts as { site_id: string; key: string }[]) : [];
+  if (!parts.length) return root.content;
+  const out: Uint8Array[] = [];
+  for (const p of parts) out.push((await openSealed(await fetchObject(p.site_id), p.key, p.site_id)).content);
+  return Buffer.concat(out);
+}
+
+let _store: TrainStore | null = null;
+const trainStore = () => (_store ??= createTrainStore(cloudSql));
+
 let _svc: TrainService | null = null;
 export const trainService = () =>
   (_svc ??= createTrainService({
-    store: createTrainStore(cloudSql),
+    store: trainStore(),
+    serving: { master, verify: async (ref, key) => void (await openObject(ref, key)) },
     gpu: {
       offers: (q) => gpuService().offers(q),
       create: (u, b, i) => gpuService().create(u, b, i),
@@ -100,21 +129,54 @@ export function trainErrorResponse(e: unknown) {
   return json({ error: { message: e instanceof Error ? e.message : String(e), code: "internal", status: 500 } }, 500);
 }
 
-/** The 501 a finished adapter gets on /v1/chat/completions until nodes serve adapters. */
-export function adapterServingNotLive(model: string, adapterRef: string | null) {
-  return json(
-    {
-      error: {
-        message: `${model} finished training, but serving fine-tuned adapters on /v1/chat/completions is not live yet. The adapter is sealed in your c0mpute storage (${adapterRef ?? "no ref"}): fetch it with \`c0mpute storage get ${adapterRef ?? "<ref>"}\` and chat with it locally via \`c0mpute infernet text chat --adapter <dir>\`.`,
-        type: "c0mpute_error",
-        code: "adapter_serving_not_live",
-        status: 501,
-        adapter_ref: adapterRef,
-      },
-    },
-    501,
-  );
+let priceCache: { at: number; table: unknown } | null = null;
+async function postedPrice(model: string): Promise<Price> {
+  if (!priceCache || Date.now() - priceCache.at > 10 * 60_000) {
+    try {
+      const r = await infernet("/api/v1/pricing", { signal: AbortSignal.timeout(8_000), cache: "no-store" });
+      if (r.ok) priceCache = { at: Date.now(), table: await r.json() };
+    } catch {
+      /* keep the last table, else the defaults */
+    }
+  }
+  return priceFrom(priceCache?.table ?? null, model);
 }
+
+function inferGateway() {
+  const url = (env("C0MPUTE_TEXT_INFER_URL") || env("C0MPUTE_SCREENSHOT_URL") || env("C0MPUTE_CAPTCHA_URL")).replace(/\/$/, "");
+  if (!url) return null;
+  const token = env("C0MPUTE_TEXT_INFER_TOKEN") || (env("C0MPUTE_TEXT_INFER_URL") ? "" : env("C0MPUTE_SCREENSHOT_URL") ? env("C0MPUTE_SCREENSHOT_TOKEN") || env("C0MPUTE_CAPTCHA_TOKEN") : env("C0MPUTE_CAPTCHA_TOKEN"));
+  return async (body: Record<string, unknown>, signal?: AbortSignal) => {
+    const s = AbortSignal.timeout(280_000);
+    const r = await fetch(`${url}/v1/text/infer`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+      signal: signal ? AbortSignal.any([signal, s]) : s,
+    });
+    const parsed = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+    return { status: r.status, body: parsed && typeof parsed === "object" ? parsed : {} };
+  };
+}
+
+let _serving: AdapterServing | null = null;
+const adapterServing = () =>
+  (_serving ??= createAdapterServing({
+    load: (id) => trainStore().serving(id),
+    remember: (id, digest, hash) => trainStore().rememberDigest(id, digest, hash),
+    master,
+    openObject,
+    gateway: inferGateway(),
+    price: postedPrice,
+    balance: async (sub) => {
+      const b = (await balanceFor(sub)) as { total_spendable_usd?: unknown; balance_usd?: unknown } | null;
+      const n = Number(b?.total_spendable_usd ?? b?.balance_usd);
+      return b && Number.isFinite(n) ? n : null;
+    },
+    charge,
+    topUpUrl: `${siteUrl()}/checkout`,
+    siteUrl: siteUrl(),
+  }));
 
 let started = false;
 /** Advance fine-tuning jobs every minute (from instrumentation.ts). */
@@ -141,14 +203,20 @@ export function startTrainJobs(everyMs = 60_000) {
 
 /**
  * `model: "ft:<base>:<job id>"` on /v1/chat/completions: the owner's finished
- * job answers 501 (adapter serving is not live on the network yet); anyone
- * else's, or an unknown one, 404; an unfinished one, 409.
+ * job answers from its LoRA adapter on a c0mpute worker (lib/train/serving.ts);
+ * anyone else's, or an unknown one, 404; an unfinished one, 409; no worker
+ * serving infernet.text.infer, 503 no_adapter_worker. Never a paid fallback.
  */
-export async function fineTunedChatResponse(user: { id: string; coinpay_sub?: string | null }, model: string): Promise<Response> {
+export async function fineTunedChatResponse(user: { id: string; coinpay_sub?: string | null }, raw: Record<string, unknown>, signal?: AbortSignal): Promise<Response> {
+  const model = String(raw.model);
   try {
     const j = await trainService().resolveModel({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }, model);
-    return adapterServingNotLive(model, j.adapter_ref);
+    const r = await adapterServing().chat(user, j, model, raw, signal);
+    const headers = { "cache-control": "no-store", "x-c0mpute-adapter": j.id, ...(r.answer.worker ? { "x-c0mpute-node": r.answer.worker } : {}) };
+    if (r.stream) return new Response(completionSse(model, r.answer, r.includeUsage), { headers: { ...headers, "content-type": "text/event-stream; charset=utf-8", "x-accel-buffering": "no" } });
+    return json(completionBody(model, r.answer), 200, headers);
   } catch (e) {
+    if (e instanceof ServeError) return json({ error: { message: e.message, type: "c0mpute_error", code: e.code, status: e.status, ...e.extra } }, e.status);
     if (e instanceof TrainError) return json({ error: { message: e.message, type: "c0mpute_error", code: e.code, status: e.status } }, e.status);
     return trainErrorResponse(e);
   }

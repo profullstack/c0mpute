@@ -180,6 +180,55 @@ async fn trains_peer_to_peer_with_pieces_and_conversations() {
     let cached = tmp.path().join("w/cache/text/adapters").join(out["adapter_hash"].as_str().unwrap().trim_start_matches("sha256:"));
     assert!(!cached.join("adapter_model.safetensors").exists(), "a sealed adapter must not be cached");
     let _ = &want;
+
+    // ── a gateway serving an account's adapter (DIP 0056) ──────────────
+    // The app names the adapter by digest; the files ride only when the
+    // gateway does not hold it. The worker caches the opened adapter under
+    // (manifest, key), so the second chat moves no weights.
+    use base64::Engine;
+    let only = tmp.path().join("adapter-only");
+    std::fs::create_dir_all(&only).unwrap();
+    let mut files = std::collections::HashMap::new();
+    for f in text::ADAPTER_FILES {
+        let p = tmp.path().join("adapter").join(f);
+        if p.exists() {
+            std::fs::copy(&p, only.join(f)).unwrap();
+            files.insert(f.to_string(), base64::engine::general_purpose::STANDARD.encode(std::fs::read(&p).unwrap()));
+        }
+    }
+    let (digest, weights) = text::adapter_cache_key(&only).unwrap();
+    assert_eq!(weights, out["adapter_hash"].as_str().unwrap());
+    let book = text::AdapterBook::default();
+    let req = |files: Option<std::collections::HashMap<String, String>>, base: &str| text::GatewayInferRequest {
+        adapter_hash: weights.clone(),
+        adapter_digest: digest.clone(),
+        base_model: base.into(),
+        messages: vec![json!({"role": "user", "content": "Price it?"})],
+        max_new_tokens: 32,
+        adapter_files: files,
+        timeout_ms: Some(60_000),
+    };
+    let base = "HuggingFaceTB/SmolLM2-135M-Instruct";
+    let unknown = book.infer(&buyer, &store, req(None, base), 1.0).await;
+    assert!(matches!(unknown, Err(text::GatewayInferError::AdapterUnknown)), "{unknown:?}");
+    let mut bad = files.clone();
+    bad.insert("adapter_config.json".into(), base64::engine::general_purpose::STANDARD.encode(b"{}"));
+    let refused = book.infer(&buyer, &store, req(Some(bad), base), 1.0).await;
+    assert!(matches!(refused, Err(text::GatewayInferError::Bad(_))), "files that are not the digest are refused: {refused:?}");
+    let first = book.infer(&buyer, &store, req(Some(files.clone()), base), 1.0).await.expect("gateway chat answered");
+    assert_eq!(first["text"], format!("[{base}] user=Price it?"), "{first}");
+    assert_eq!(first["adapter_sent"], true);
+    assert_eq!(first["worker_peer_id"], wid);
+    let slots: Vec<_> = std::fs::read_dir(tmp.path().join("w/cache/text/adapter-cache")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    assert!(slots.iter().any(|s| s.starts_with("sealed-")), "the worker cached the sealed adapter: {slots:?}");
+    let second = book.infer(&buyer, &store, req(None, base), 1.0).await.expect("second chat by digest only");
+    assert_eq!(second["adapter_sent"], false);
+    assert_eq!(second["text"], first["text"]);
+    // No worker runs this base model: a clear 503-style error, not a hang.
+    let none = book.infer(&buyer, &store, req(None, "someorg/not-served-here"), 1.0).await;
+    assert!(matches!(none, Err(text::GatewayInferError::NoWorker(_))), "{none:?}");
+    // The idle-cache prune leaves fresh entries alone.
+    assert_eq!(text::prune_adapter_cache(&tmp.path().join("w/cache"), text::ADAPTER_CACHE_MAX_IDLE), 0);
 }
 
 /// A corpus with conversations is never placed on a worker whose runner

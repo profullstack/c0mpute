@@ -45,6 +45,16 @@ export const TRAIN_SCHEMA = [
      job_id  TEXT PRIMARY KEY,
      corpus  TEXT NOT NULL
    )`,
+  // Serving keys (lib/train/serving.ts): the adapter files' storage data keys,
+  // sealed under the site's master key to the job, and the adapter's digest
+  // once known. Never part of a job view.
+  `CREATE TABLE IF NOT EXISTS train_serving (
+     job_id         TEXT PRIMARY KEY,
+     sealed_keys    TEXT NOT NULL,
+     adapter_digest TEXT,
+     adapter_hash   TEXT,
+     updated_at     TEXT NOT NULL
+   )`,
 ];
 
 /**
@@ -181,6 +191,21 @@ export function createTrainStore(sql: Sql) {
     async dropCorpus(id: string): Promise<void> {
       await ensure();
       await sql.run(`DELETE FROM train_datasets WHERE job_id = ?`, [id]);
+    },
+    /** Keep (or replace) a job's sealed serving keys; a new key set forgets the old digest. */
+    async putServing(jobId: string, sealed: string): Promise<void> {
+      await ensure();
+      await sql.run(`DELETE FROM train_serving WHERE job_id = ?`, [jobId]);
+      await sql.run(`INSERT INTO train_serving (job_id, sealed_keys, updated_at) VALUES (?, ?, ?)`, [jobId, sealed, new Date().toISOString()]);
+    },
+    async serving(jobId: string): Promise<{ sealed: string; digest: string | null; adapter_hash: string | null } | null> {
+      await ensure();
+      const r = (await sql.all(`SELECT sealed_keys, adapter_digest, adapter_hash FROM train_serving WHERE job_id = ?`, [jobId]))[0];
+      return r ? { sealed: String(r.sealed_keys), digest: s(r.adapter_digest), adapter_hash: s(r.adapter_hash) } : null;
+    },
+    async rememberDigest(jobId: string, digest: string, adapterHash: string): Promise<void> {
+      await ensure();
+      await sql.run(`UPDATE train_serving SET adapter_digest = ?, adapter_hash = ?, updated_at = ? WHERE job_id = ?`, [digest, adapterHash, new Date().toISOString(), jobId]);
     },
     async forUser(userId: string, limit = 50): Promise<TrainJob[]> {
       await ensure();

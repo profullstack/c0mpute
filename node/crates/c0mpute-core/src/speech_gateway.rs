@@ -85,6 +85,8 @@ struct GatewayState {
     /// The task running each tracked request, so `DELETE /v1/result/{id}`
     /// can stop it (and its workload, to leave the queue board).
     tasks: TrackedTasks,
+    /// Accounts' fine-tuned adapters stored here for `/v1/text/infer`.
+    adapters: crate::text::AdapterBook,
 }
 
 /// Running tracked requests by request id: the task's abort handle and its workload.
@@ -375,6 +377,7 @@ pub fn router_with(
         penalties,
         adult_peers: AdultPeers::default(),
         tasks: TrackedTasks::default(),
+        adapters: crate::text::AdapterBook::default(),
     };
     state.adult_peers.watch(state.net.clone());
     resume_pending(&state);
@@ -400,6 +403,12 @@ pub fn router_with(
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/captcha", post(captcha_solve))
         .route("/v1/screenshot", post(screenshot))
+        // A fine-tuned LoRA adapter's answer (DIP 0056): the adapter files
+        // ride the first request only (base64 JSON, up to 128 MiB raw).
+        .route(
+            "/v1/text/infer",
+            post(text_infer).layer(DefaultBodyLimit::max(TEXT_INFER_MAX_BODY)),
+        )
         // Warm, pinned sessions: open once per call, then say a sentence at a
         // time with no auction and no model reload in the way.
         .route("/v1/sessions", post(open_session).get(list_sessions))
@@ -2317,6 +2326,41 @@ async fn screenshot(
     let mut response = Json(body).into_response();
     set_job_headers(response.headers_mut(), &job_id, &worker);
     Ok(response)
+}
+
+/// Base64 of the largest adapter bundle plus the request around it.
+const TEXT_INFER_MAX_BODY: usize = 180 * 1024 * 1024;
+
+/// `POST /v1/text/infer`: one answer from an account's fine-tuned LoRA
+/// adapter (`infernet.text.infer`, sealed to the winning worker). Body:
+/// `{adapter_hash, adapter_digest, base_model, messages, max_new_tokens,
+/// adapter_files?, timeout_ms?}`. 409 `adapter_unknown` asks the caller to
+/// resend with `adapter_files`; 503 `no_adapter_worker` means no worker
+/// serving the workload for this base model bid.
+async fn text_infer(State(state): State<GatewayState>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
+    use crate::text::GatewayInferError as E;
+    authenticate(&state, &headers)?;
+    let fail = |status: StatusCode, code: &str, detail: String| {
+        Ok((status, Json(serde_json::json!({ "ok": false, "error": code, "detail": detail }))).into_response())
+    };
+    let req: crate::text::GatewayInferRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return fail(StatusCode::BAD_REQUEST, "bad_request", format!("invalid request: {e}")),
+    };
+    let _long_job = c0mpute_update::LongJob::start();
+    match state.adapters.infer(&state.net, &state.store, req, state.max_price_usd).await {
+        Ok(v) => {
+            let job = v["job_id"].as_str().unwrap_or("").to_string();
+            let worker = v["worker_peer_id"].as_str().unwrap_or("").to_string();
+            let mut response = Json(v).into_response();
+            set_job_headers(response.headers_mut(), &job, &worker);
+            Ok(response)
+        }
+        Err(E::Bad(m)) => fail(StatusCode::BAD_REQUEST, "bad_request", m),
+        Err(E::AdapterUnknown) => fail(StatusCode::CONFLICT, "adapter_unknown", "this gateway does not hold that adapter; resend with adapter_files".into()),
+        Err(E::NoWorker(m)) => fail(StatusCode::SERVICE_UNAVAILABLE, "no_adapter_worker", m),
+        Err(E::Failed(m)) => fail(StatusCode::BAD_GATEWAY, "adapter_infer_failed", m),
+    }
 }
 
 #[derive(Debug, Deserialize)]

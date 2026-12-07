@@ -13,7 +13,9 @@
 //   4. seal the adapter files to the owner's linked storage identity ON THE
 //      BOX (uploadSealed, with this site's /agent/api/v1/storage/* standing in
 //      for the storage:write API), so plaintext weights never touch our servers;
-//   5. POST /agent/finish with the refs. The site then deletes the box.
+//   5. POST /agent/finish with the refs and each file's storage data key
+//      (kept sealed under the site's master key, so the adapter can be served
+//      on /v1/chat/completions; lib/train/serving.ts). The site then deletes the box.
 // The token only reaches this job's agent routes, and stops working when the job ends.
 
 export const AGENT_DIR = "/opt/c0train";
@@ -92,7 +94,7 @@ async function seal(path, name) {
   const { uploadSealed } = await import(join(DIR, "node_modules/@profullstack/c0mpute-sealed/src/index.js"));
   const blob = await openAsBlob(path);
   const up = await uploadSealed(blob, { token: TOKEN, baseUrl: URL0, fileName: name });
-  return { name, ref: up.ref, bytes: statSync(path).size };
+  return { name, ref: up.ref, key: up.key, bytes: statSync(path).size };
 }
 async function relay() {
   let buf = [], complete = false, queue = Promise.resolve();
