@@ -91,6 +91,12 @@ const GUARD_CHECK_EVERY: Duration = Duration::from_secs(30);
 /// How often a running app's disk use is measured (docker walks the
 /// container's writable layer to answer).
 const DISK_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// Tries of one holder for a request safe to repeat, when the connection to it
+/// drops. An app with one holder otherwise turns every dropped connection into
+/// a 503 for the visitor.
+const FORWARD_ATTEMPTS: u32 = 3;
+/// Pause before the second try; the third waits twice as long.
+const FORWARD_RETRY_PAUSE: Duration = Duration::from_millis(150);
 /// Logged once per run by a node that runs apps without the egress guard.
 const NO_VM_RUNTIME_NOTE: &str = "apps: isolation auto: docker has no VM runtime, so apps run as containers that share this host's kernel; install Kata Containers to give each app its own VM (docs/apps.md)";
 const OPEN_EGRESS_WARNING: &str = "apps: no egress guard on this node (it needs a root worker, or the root c0mpute-apps-guard service for a non-root one, iptables and [apps] egress_guard on): app containers can reach this machine's LAN, the host itself and cloud metadata addresses. Set [apps] require_egress_guard = true to run apps only behind the guard";
@@ -2548,19 +2554,33 @@ impl Apps {
                 let Ok(pid) = peer.parse::<c0mpute_net::PeerId>() else {
                     continue;
                 };
-                match self.0.net.rpc(pid, RPC_HTTP, body.clone()).await {
-                    Ok(b) => match serde_json::from_slice::<proxy::HttpResp>(&b) {
-                        Ok(r) => r,
-                        Err(_) if retry_on_error => continue,
-                        Err(_) => return (proxy::unavailable("the app sent a malformed answer"), None),
-                    },
-                    Err(e) => {
-                        debug!(app = %req.app_id, %peer, err = %e, "apps: forward failed");
-                        if retry_on_error {
-                            continue;
+                // A connection to a holder can drop mid-request ("closed before a
+                // response was received", "failed to dial") while the holder is fine.
+                // With one holder there is no next peer to fail over to, so a request
+                // safe to repeat is tried on the same holder again before moving on.
+                let mut answer = None;
+                for attempt in 0..FORWARD_ATTEMPTS {
+                    match self.0.net.rpc(pid, RPC_HTTP, body.clone()).await {
+                        Ok(b) => {
+                            answer = Some(b);
+                            break;
                         }
-                        return (proxy::unavailable("the app's holder did not answer"), None);
+                        Err(e) => {
+                            debug!(app = %req.app_id, %peer, attempt, err = %e, "apps: forward failed");
+                            if !retry_on_error {
+                                return (proxy::unavailable("the app's holder did not answer"), None);
+                            }
+                            if attempt + 1 < FORWARD_ATTEMPTS {
+                                tokio::time::sleep(FORWARD_RETRY_PAUSE * (attempt + 1)).await;
+                            }
+                        }
                     }
+                }
+                let Some(b) = answer else { continue };
+                match serde_json::from_slice::<proxy::HttpResp>(&b) {
+                    Ok(r) => r,
+                    Err(_) if retry_on_error => continue,
+                    Err(_) => return (proxy::unavailable("the app sent a malformed answer"), None),
                 }
             };
             if proxy::not_serving(&resp) {
