@@ -122,9 +122,10 @@ turns seeding on by itself.
   (`cap_bytes_now` in the status) drops below `max_bytes` so seeding takes
   nothing new; what it already holds stays counted as its own.
 - **Shared with hosting.** Hosting's automatic budget is computed from the
-  disk's free space above that same floor, so whatever seeding holds is
-  already taken out of the room hosting sees. With a fixed `[hosting]
-  max_bytes`, size the two so they fit on the disk together.
+  disk's free space above its reserve (a fifth of the disk, 20 to 200 GiB),
+  so whatever seeding holds is already taken out of the room hosting sees.
+  With a fixed `[hosting] max_bytes`, size the two so they fit on the disk
+  together.
 - **Withdrawn torrents are deleted.** When a torrent leaves the plan (removed
   from the published list, listed in `skip`, or no longer fitting), the node
   stops seeding it and deletes its files. Any `data/<info hash>/` directory

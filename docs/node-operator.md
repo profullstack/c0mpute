@@ -45,6 +45,14 @@ refuses any write that would leave less than 20 GiB free (a tenth of the disk on
 0.3.174 it also gives copies back when something else fills the disk: the ones other nodes hold too, never
 the last copy of anything. `C0MPUTE_STORAGE_MIN_FREE_GB` changes the number.
 
+**To make a node hold less later**, lower `[hosting] max_bytes` in the config and restart the worker, or
+run `c0mpute hosting release --keep-gib N` (no restart; `--cancel` takes it back). In releases after 0.3.176 a node
+over its budget gives copies back down to it, only copies two other nodes prove they hold, and sweeps the
+leftovers of sites it does not hold every 6 hours. `c0mpute storage status` shows what is held against both
+limits and what the node is doing about it. A plain `install.sh` (without this script) now writes limits
+into a new config too, and a node with no `[storage] cap_bytes` sets its own from the disk.
+See [hosting.md](hosting.md#what-a-node-holds-and-how-it-gives-it-back).
+
 **It also turns sleep off** (`systemctl mask sleep.target suspend.target hibernate.target
 hybrid-sleep.target`), so closing a laptop's lid or leaving it idle does not take the node offline and end
 its rentals. `--allow-sleep` leaves suspend alone; the line it prints says how to undo it.

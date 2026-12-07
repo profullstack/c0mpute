@@ -771,23 +771,139 @@ async fn rm(config_path: &std::path::Path, hash: &str, yes: bool) -> Result<()> 
     Ok(())
 }
 
+/// The cap `[storage]` runs with: the operator's, else what the running
+/// worker worked out when it started, else (no worker has run since the
+/// upgrade) what a worker starting now would work out.
+fn cap_in_force(cfg: &config::Config, root: &std::path::Path, used: u64) -> (u64, &'static str) {
+    if let Some(cap) = cfg.storage.cap_bytes {
+        return (cap, "[storage] cap_bytes");
+    }
+    if let Some(c) = c0mpute_core::opendisk::StorageCap::read(root).filter(|c| c.automatic) {
+        return (c.cap_bytes, "set by the node from the disk when the worker started");
+    }
+    let (free, total) = c0mpute_store::free_space_at(root);
+    (
+        c0mpute_store::default_cap(used, free, total, cfg.hosting.max_bytes),
+        "what a worker starting now would set from the disk",
+    )
+}
+
+/// How old a report from the worker is, in words.
+fn ago(at: u64) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_sub(at);
+    match secs {
+        0..=119 => format!("{secs} s ago"),
+        120..=7199 => format!("{} min ago", secs / 60),
+        _ => format!("{} h ago", secs / 3600),
+    }
+}
+
+/// The lines about the hosting role: what it holds against its budget, what
+/// it is doing when it is over, and what the last sweep did.
+fn hosting_lines(usage: &c0mpute_core::hosting::upkeep::Usage) -> Vec<String> {
+    let mut out = Vec::new();
+    let from = match usage.budget_from.as_str() {
+        "config" => "[hosting] max_bytes",
+        "release" => "c0mpute hosting release",
+        _ => "automatic, from the disk",
+    };
+    out.push(format!(
+        "hosting   holds {} of a {} budget ({from}); reported {}",
+        human(usage.held_bytes),
+        human(usage.budget_bytes),
+        ago(usage.at)
+    ));
+    if usage.over_bytes > 0 {
+        out.push(format!(
+            "          OVER the budget by {}: taking no new copies and giving copies back",
+            human(usage.over_bytes)
+        ));
+        match &usage.shed {
+            Some(s) => {
+                out.push(format!(
+                    "          last pass ({}): gave back {} in {} copies ({} since the worker started)",
+                    ago(s.at),
+                    human(s.released_bytes),
+                    s.released_copies,
+                    human(s.released_total_bytes)
+                ));
+                if s.unproven_bytes > 0 {
+                    out.push(format!(
+                        "          {} waits for two other nodes to prove their copies (asked again every few minutes)",
+                        human(s.unproven_bytes)
+                    ));
+                }
+                if s.too_few_bytes > 0 {
+                    out.push(format!(
+                        "          {} is kept: fewer than two other nodes hold it, so letting go could lose it",
+                        human(s.too_few_bytes)
+                    ));
+                }
+                if s.paid_bytes > 0 {
+                    out.push(format!("          {} is kept: this node is a paid host for it", human(s.paid_bytes)));
+                }
+            }
+            None => out.push("          the first pass has not run yet (it runs within a minute)".into()),
+        }
+    }
+    match &usage.sweep {
+        Some(s) => {
+            let mut line = format!(
+                "sweep     last ran {}: deleted {} chunks ({}) of sites not held here",
+                ago(s.at),
+                s.chunks,
+                human(s.bytes)
+            );
+            if s.kept_recent > 0 {
+                line.push_str(&format!("; left {} written in the last day", s.kept_recent));
+            }
+            if s.kept_short > 0 {
+                line.push_str(&format!("; left {} sites or groups the network has under 3 other copies of", s.kept_short));
+            }
+            out.push(line);
+            if let Some(why) = &s.stopped {
+                out.push(format!("          it stopped early: {why}"));
+            }
+        }
+        None => out.push("sweep     has not run yet (30 minutes after the worker starts, then every 6 hours)".into()),
+    }
+    out
+}
+
 async fn status(config_path: &std::path::Path) -> Result<()> {
     let root = storage_root(config_path)?;
     let storage = open(config_path).await?;
     let cfg = config::Config::load_or_default(config_path)?;
     let used = storage_api::DiskBudget::scan(&root);
     let objects = storage.list().await?;
+    let (cap, cap_from) = cap_in_force(&cfg, &root, used);
 
     println!("root      {}", root.display());
     println!("objects   {}", objects.len());
-    println!(
-        "used      {} of {}",
-        human(used),
-        cfg.storage
-            .cap_bytes
-            .map(human)
-            .unwrap_or_else(|| "uncapped".into())
-    );
+    println!("used      {} of {} ({cap_from})", human(used), human(cap));
+    if used > cap {
+        println!(
+            "          OVER the cap by {}: the storage API takes no new objects",
+            human(used - cap)
+        );
+        println!("          (stored objects are never deleted to get under it; site copies and leftovers are, see below)");
+    }
+    let (free, total) = c0mpute_store::free_space_at(&root);
+    if total != u64::MAX {
+        println!("disk      {} free of {}", human(free), human(total));
+    }
+    match c0mpute_core::hosting::upkeep::Usage::read(&root.join("hosting")) {
+        Some(usage) => {
+            for line in hosting_lines(&usage) {
+                println!("{line}");
+            }
+        }
+        None => println!("hosting   no report from a worker here yet (it writes one a minute after it starts)"),
+    }
 
     let mut logical = 0u64;
     let mut degraded = 0usize;
@@ -816,8 +932,70 @@ async fn status(config_path: &std::path::Path) -> Result<()> {
         println!("degraded  {degraded} block(s) missing at least one shard");
     }
     println!();
+    println!("`used` is everything under shards/: stored objects, and the site copies");
+    println!("the hosting role holds. Give site copies back with: c0mpute hosting release --keep-gib N");
+    println!();
     println!("single-node: every shard is on this disk, so the erasure coding is");
     println!("overhead without durability until cross-node placement (CIP-003).");
+    Ok(())
+}
+
+/// `c0mpute hosting release`: ask the running worker to hold less for the
+/// network, take the ask back, or show where it stands.
+pub fn hosting_release(config_path: &std::path::Path, keep_gib: Option<f64>, cancel: bool, json: bool) -> Result<()> {
+    release_in(&storage_root(config_path)?.join("hosting"), keep_gib, cancel, json)
+}
+
+/// [`hosting_release`] for the hosting directory `dir` (next to the catalog).
+fn release_in(dir: &std::path::Path, keep_gib: Option<f64>, cancel: bool, json: bool) -> Result<()> {
+    use c0mpute_core::hosting::upkeep::{ReleaseRequest, Usage};
+    if let Some(gib) = keep_gib {
+        if !gib.is_finite() || gib < 0.0 {
+            bail!("--keep-gib takes a size in GiB, 0 or more");
+        }
+        let keep_bytes = (gib * (1u64 << 30) as f64) as u64;
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        ReleaseRequest { keep_bytes, at }
+            .write(&dir)
+            .with_context(|| format!("write the request under {}", dir.display()))?;
+        if !json {
+            println!("asked the worker to hold at most {} for the network.", human(keep_bytes));
+            println!("It reads this within a minute, takes no new copies, and gives copies back");
+            println!("that two other nodes prove they hold. Run this command again to follow it.");
+            println!("Take it back with: c0mpute hosting release --cancel");
+            println!();
+        }
+    } else if cancel {
+        let had = ReleaseRequest::clear(&dir);
+        if !json {
+            println!("{}", if had { "request cancelled: the budget is as configured again." } else { "there was no request." });
+            println!();
+        }
+    }
+    let usage = Usage::read(&dir);
+    let request = ReleaseRequest::read(&dir);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "request": request, "usage": usage }))?
+        );
+        return Ok(());
+    }
+    match &request {
+        Some(r) => println!("request   hold at most {} (asked {})", human(r.keep_bytes), ago(r.at)),
+        None => println!("request   none"),
+    }
+    match usage {
+        Some(u) => {
+            for line in hosting_lines(&u) {
+                println!("{line}");
+            }
+        }
+        None => println!("hosting   no report from a worker here yet: is one running with the hosting role? (c0mpute status)"),
+    }
     Ok(())
 }
 
@@ -902,6 +1080,77 @@ mod tests {
         assert_eq!(human(1024), "1.0 KiB");
         assert_eq!(human(1024 * 1024 * 3 / 2), "1.5 MiB");
         assert_eq!(human(1u64 << 40), "1.0 TiB");
+    }
+
+    /// c0mpute#760: with both limits at 2 GiB the status said "used 117.3
+    /// GiB of 2.0 GiB" and nothing else. It now says the node is over and
+    /// what it is doing about it.
+    #[test]
+    fn a_node_over_its_hosting_budget_says_so_and_what_it_is_doing() {
+        use c0mpute_core::hosting::upkeep::{Shed, SweepReport, Usage};
+        const G: u64 = 1 << 30;
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mut usage = Usage {
+            at,
+            held_bytes: 117 * G,
+            budget_bytes: 2 * G,
+            budget_from: "config".into(),
+            disk_free_bytes: 11 * G,
+            disk_total_bytes: 460 * G,
+            over_bytes: 115 * G,
+            shed: Some(Shed {
+                at,
+                over_bytes: 115 * G,
+                released_bytes: 6 * G,
+                released_copies: 9,
+                released_total_bytes: 31 * G,
+                unproven_bytes: 4 * G,
+                too_few_bytes: 12 * G,
+                paid_bytes: 0,
+            }),
+            sweep: Some(SweepReport { at, sites: 2, chunks: 128_344, bytes: 117 * G, kept_recent: 3, kept_short: 1, stopped: None }),
+        };
+        let text = hosting_lines(&usage).join("\n");
+        assert!(text.contains("holds 117.0 GiB of a 2.0 GiB budget ([hosting] max_bytes)"), "{text}");
+        assert!(text.contains("OVER the budget by 115.0 GiB: taking no new copies and giving copies back"), "{text}");
+        assert!(text.contains("gave back 6.0 GiB in 9 copies (31.0 GiB since the worker started)"), "{text}");
+        assert!(text.contains("4.0 GiB waits for two other nodes to prove their copies"), "{text}");
+        assert!(text.contains("12.0 GiB is kept: fewer than two other nodes hold it"), "{text}");
+        assert!(text.contains("deleted 128344 chunks (117.0 GiB) of sites not held here"), "{text}");
+        assert!(!text.contains("paid host"), "{text}");
+
+        // Within the budget: one line for hosting, one for the sweep.
+        usage.held_bytes = G;
+        usage.over_bytes = 0;
+        usage.shed = None;
+        usage.sweep = None;
+        usage.budget_from = "automatic".into();
+        let lines = hosting_lines(&usage);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("holds 1.0 GiB of a 2.0 GiB budget (automatic, from the disk)"), "{lines:?}");
+        assert!(lines[1].starts_with("sweep     has not run yet"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_release_request_is_written_shown_and_cancelled() {
+        use c0mpute_core::hosting::upkeep::ReleaseRequest;
+        let tmp = std::env::temp_dir().join(format!("c0-release-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // The directory, not a config file: a config outside the user's
+        // config dir is refused on a machine that has one.
+        let dir = tmp.join("data").join("hosting");
+        release_in(&dir, Some(1.5), false, true).unwrap();
+        assert_eq!(ReleaseRequest::read(&dir).unwrap().keep_bytes, 3 << 29);
+        release_in(&dir, Some(0.0), false, true).unwrap();
+        assert_eq!(ReleaseRequest::read(&dir).unwrap().keep_bytes, 0);
+        assert!(release_in(&dir, Some(-1.0), false, true).is_err());
+        release_in(&dir, None, true, true).unwrap();
+        assert!(ReleaseRequest::read(&dir).is_none());
+        // Showing it changes nothing.
+        release_in(&dir, None, false, false).unwrap();
+        assert!(ReleaseRequest::read(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

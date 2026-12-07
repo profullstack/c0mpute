@@ -1465,6 +1465,31 @@ enum HostingCmd {
         #[arg(long)]
         from: Vec<String>,
     },
+    /// Give back copies this node holds for the network (the holder's side;
+    /// `hosting rm` is the site owner's).
+    ///
+    /// `--keep-gib N` tells the running worker to hold at most N GiB: it
+    /// takes no new copies and lets go of what it holds until it is under
+    /// that, most-copied first. A copy goes only when two other nodes prove
+    /// they hold it, so the network is never left with fewer than two;
+    /// copies it holds too few of stay, and the command says how much that
+    /// is. Nothing is deleted at once: a copy is announced as given back,
+    /// and its files are removed a few minutes later. The request stands
+    /// (across restarts) until `--cancel`; to make it permanent set
+    /// `[hosting] max_bytes` in the config instead. Without a flag it shows
+    /// what the node holds against its budget.
+    Release {
+        /// Hold at most this many GiB for the network (0: give back
+        /// everything that can be).
+        #[arg(long, value_name = "GIB")]
+        keep_gib: Option<f64>,
+        /// Take the request back: the budget is as configured again.
+        #[arg(long, conflicts_with = "keep_gib")]
+        cancel: bool,
+        /// Print the worker's usage report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// List the sites a gateway knows, with live copy counts.
     Ls {
         /// Gateway to ask.
@@ -2489,6 +2514,9 @@ async fn run_app(cli: Cli) -> Result<()> {
             run_jobs(cmd).await
         }
         Cmd::Crawl { cmd } => run_crawl(cmd, &config_path).await,
+        Cmd::Hosting { cmd: HostingCmd::Release { keep_gib, cancel, json } } => {
+            storage::hosting_release(&config_path, keep_gib, cancel, json)
+        }
         Cmd::Hosting { cmd } => run_hosting(cmd).await,
         Cmd::Apps { cmd } => run_apps(cmd).await,
         Cmd::Swarm { cmd } => swarm_cli::run(cmd, &config_path).await,
@@ -5970,6 +5998,8 @@ async fn run_hosting(cmd: HostingCmd) -> Result<()> {
             }
             Ok(())
         }
+        // Handled before this is called (it needs the config path).
+        HostingCmd::Release { .. } => bail!("c0mpute hosting release: not reachable here"),
         HostingCmd::Money { range, json, add, link } => chat_push::money(&range, json, &add, link).await,
         HostingCmd::Ls { gateway, mine, json } => {
             let url = format!("{}/hosting/v1/sites", gateway.trim_end_matches('/'));
