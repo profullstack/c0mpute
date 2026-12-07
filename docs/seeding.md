@@ -11,7 +11,7 @@ engine) and [`seeding_node.rs`](../node/crates/c0mpute-core/src/seeding_node.rs)
 
 ## What a node seeds, and what it never does
 
-A node seeds exactly two things:
+A node seeds exactly three things:
 
 1. **The published list.** Torrents named in a manifest that c0mpute signs
    with its release key. The node fetches it, checks the minisign signature
@@ -20,6 +20,9 @@ A node seeds exactly two things:
    on any doubt (see [Manifest checks](#manifest-checks)).
 2. **Your own torrents.** `.torrent` files you list in
    `[seeding] local_torrents`. Only list content you may distribute.
+3. **Your shared folders.** Folders you list in `[seeding] share_dirs`
+   (`c0mpute seeding share ~/Downloads`): one torrent per file or folder at
+   the top of each, seeded where it is. See [Share a folder](#share-a-folder).
 
 Nothing else can add a torrent:
 
@@ -68,6 +71,50 @@ until you delete it.
 
 A private node (`c0mpute private on`, `C0MPUTE_PRIVATE=1`) never seeds,
 whatever the seeding settings say.
+
+## Share a folder
+
+Seed your own files over BitTorrent, straight from the folder they are in:
+
+```sh
+c0mpute seeding share ~/Downloads     # also turns seeding on
+c0mpute seeding shared                # magnet links, once the worker has scanned
+c0mpute seeding unshare ~/Downloads   # stop (the files stay where they are)
+```
+
+Restart the worker after `share` or `unshare`. Then:
+
+- **One torrent per entry.** Each file at the top of the folder is one
+  torrent, and each subfolder is one torrent with everything in it. Hidden
+  entries and partial downloads (`.part`, `.crdownload`, `.!qB`, `.aria2`,
+  `.torrent`, ...) are left out, and so is anything changed in the last two
+  minutes, which is picked up on a later scan. At most 500 entries per folder.
+- **In place.** Files are seeded from where they are: nothing is copied, so
+  sharing takes no extra disk and does not count toward `[seeding] max_bytes`.
+  Stopping a shared torrent (unshare, or the file changed or went away) never
+  deletes or rewrites your files.
+- **Rescanned every five minutes.** A new file is seeded within minutes; a
+  changed one gets a new torrent (and a new magnet link). Torrents are made
+  once and cached in `<seeding dir>/shared/` (`index.json` and one
+  `<info hash>.torrent` each), so a restart does not hash everything again.
+- **Found through public trackers.** There is no DHT on the engine, so shared
+  torrents list public trackers (opentrackr, stealth.si, torrent.eu.org).
+  Peers reach the node on its seeding port (`[seeding] port`, TCP 4241 by
+  default): open it in your firewall or router.
+- **Plaintext and public.** Anyone with a magnet link can download what you
+  share. Share only what you may distribute. Private mode does not seed.
+
+Tested live (2026-12-07): a 50 MB file and a two-level folder shared on one
+node were downloaded by WebTorrent on another machine, found only through the
+magnet link's public trackers; every file matched its sha256. The loopback
+test `a_shared_folder_is_seeded_in_place_and_never_deleted` (engine.rs) does
+the same against a second librqbit client on every CI run, and
+`cargo run -p c0mpute-seeding --example share_seed -- <folder> <port>` repeats
+the live test.
+
+What is planned next (the network seeding the encrypted copies it holds, and
+shared files kept on three nodes) is in
+[DIP 0057](../dips/0057-bittorrent-for-storage.md).
 
 ## See what it does
 
