@@ -74,6 +74,7 @@ pub fn node_state() -> Value {
             "uncensored": settings.uncensored != Some(false),
             "storage": eff.as_ref().map(|e| e.storage),
             "hosting": eff.as_ref().map(|e| e.hosting),
+            "disk_share_bytes": eff.as_ref().and_then(|e| e.disk_share_bytes),
         },
         "disk": disk,
         "update_error": update_error,
@@ -81,7 +82,7 @@ pub fn node_state() -> Value {
 }
 
 /// Apply one settings command (models, house-models, uncensored, hosting,
-/// storage). Returns (report text, whether the worker must restart for it).
+/// storage, disk). Returns (report text, whether the worker must restart for it).
 pub fn apply_setting(action: &str, args: &str) -> std::result::Result<(String, bool), String> {
     use c0mpute_core::fleet_settings as fs;
     let parsed: Value = serde_json::from_str(if args.trim().is_empty() { "{}" } else { args }).map_err(|_| "args are not JSON".to_string())?;

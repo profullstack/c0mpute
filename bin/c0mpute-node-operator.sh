@@ -46,8 +46,11 @@
 #                             disk for each image
 #   --rate <usd>              your price for a desktop per hour (default: the site's rate)
 #   --max-rentals <n>         rentals at once (default: by RAM, 1 to 4)
-#   --hosting-gib <n>         disk offered for site hosting, and again for storage (default: a quarter of the
-#                             free space, at most 100)
+#   --disk-gib <n>            the most disk the network may use on this machine, everything together
+#                             (storage, hosted sites, seeding). Change it later with
+#                             `c0mpute disk share <size>` or from c0mpute.com/dashboard/nodes
+#   --hosting-gib <n>         disk offered for site hosting, and again for storage (default: --disk-gib,
+#                             else a quarter of the free space, at most 100)
 #   --services <a,b>          exactly these, in place of everything supported:
 #                               ai       the network's standard jobs (inference, speech, images, ...)
 #                               storage  keep other people's encrypted data
@@ -77,7 +80,7 @@
 set -euo pipefail
 
 OS="$(uname -s)"
-ENROLL="${C0MPUTE_ENROLL:-}"; NAME="${C0MPUTE_NAME:-}"; KINDS=""; RATE=""; MAXR=""; HOSTING_GIB=""
+ENROLL="${C0MPUTE_ENROLL:-}"; NAME="${C0MPUTE_NAME:-}"; KINDS=""; RATE=""; MAXR=""; HOSTING_GIB=""; DISK_GIB=""
 RENT=1; GUARD_SYNC=1; TS_KEY=""; W3BS_TOKEN=""; AUTH_KEY=""; DESKTOPS=""; SERVICES=""; ASSUME_YES=0; ALLOW_SLEEP=0; SSH=auto
 SITE="${C0MPUTE_URL:-https://c0mpute.com}"
 
@@ -98,6 +101,7 @@ while [ $# -gt 0 ]; do
     --rate) need "$@"; RATE="$2"; shift 2 ;;
     --max-rentals) need "$@"; MAXR="$2"; shift 2 ;;
     --hosting-gib) need "$@"; HOSTING_GIB="$2"; shift 2 ;;
+    --disk-gib) need "$@"; DISK_GIB="$2"; shift 2 ;;
     --no-rent) RENT=0; shift ;;
     --no-guard-sync) GUARD_SYNC=0; shift ;;
     --tailscale-authkey) need "$@"; TS_KEY="$2"; shift 2 ;;
@@ -142,7 +146,8 @@ if [ -n "$DESKTOPS" ]; then
   case ",$KINDS," in *,desktop,*) ;; *) die "--desktops needs desktop in --kinds" ;; esac
   [ -e /dev/kvm ] || die "--desktops: this machine has no /dev/kvm (turn virtualization on in the firmware; most VPSes cannot do this)"
 fi
-for v in "$RATE" "$MAXR" "$HOSTING_GIB"; do case "$v" in *[!0-9.]*) die "numbers only for --rate, --max-rentals and --hosting-gib" ;; esac; done
+for v in "$RATE" "$MAXR" "$HOSTING_GIB" "$DISK_GIB"; do case "$v" in *[!0-9.]*) die "numbers only for --rate, --max-rentals, --hosting-gib and --disk-gib" ;; esac; done
+[ -z "$DISK_GIB" ] || [ "${DISK_GIB%%.*}" -ge 1 ] 2>/dev/null || die "--disk-gib: at least 1"
 
 ME="$(id -un)"; HOME_DIR="$HOME"
 BIN="$HOME_DIR/.c0mpute/bin/c0mpute"
@@ -165,6 +170,7 @@ else
   FREE_GIB=$(df -BG --output=avail "$HOME_DIR" | tail -1 | tr -dc '0-9')
 fi
 [ -n "$MAXR" ] || { MAXR=$(( (RAM_GB - 8) / 8 )); [ "$MAXR" -ge 1 ] || MAXR=1; [ "$MAXR" -le 4 ] || MAXR=4; }
+[ -n "$HOSTING_GIB" ] || [ -z "$DISK_GIB" ] || HOSTING_GIB="${DISK_GIB%%.*}"
 [ -n "$HOSTING_GIB" ] || { HOSTING_GIB=$(( FREE_GIB / 4 )); [ "$HOSTING_GIB" -le 100 ] || HOSTING_GIB=100; }
 
 # ---------------------------------------------------------------- what this machine can offer
@@ -303,7 +309,7 @@ try:
     t = sys.stdin.read(); print(",".join(json.loads(t[t.index("{"):]).get("roles") or []))
 except Exception:
     print("")' 2>/dev/null || true)"
-CFG="$CFG" RENT="$RENT" KINDS="$KINDS" RATE="$RATE" MAXR="$MAXR" HOSTING_GIB="$HOSTING_GIB" DATA_DIR="$DATA_DIR" SITE="$SITE" DESKTOPS="$DESKTOPS" SERVICES="$SERVICES" BASE_ROLES="$BASE_ROLES" python3 - <<'PY'
+CFG="$CFG" RENT="$RENT" KINDS="$KINDS" RATE="$RATE" MAXR="$MAXR" HOSTING_GIB="$HOSTING_GIB" DISK_GIB="$DISK_GIB" DATA_DIR="$DATA_DIR" SITE="$SITE" DESKTOPS="$DESKTOPS" SERVICES="$SERVICES" BASE_ROLES="$BASE_ROLES" python3 - <<'PY'
 import os, re
 p = os.environ["CFG"]; s = open(p).read()
 rent = os.environ["RENT"] == "1"
@@ -367,6 +373,13 @@ elif "storage" in services:
         set_in("storage", "cap_bytes", str(cap))
 if "hosting" in services and not has("hosting"):
     s += '\n[hosting]\nenabled = true\nmax_bytes = %d\nprice_usd_per_gib_month = 0.004\n' % (int(float(os.environ["HOSTING_GIB"])) * 1024 ** 3)
+# --disk-gib: one allotment for everything the network keeps here. The worker fits storage,
+# hosting and seeding inside it; passing it again replaces it.
+if os.environ.get("DISK_GIB"):
+    share = int(float(os.environ["DISK_GIB"]) * 1024 ** 3)
+    if not has("disk"):
+        s += "\n[disk]\n"
+    set_in("disk", "share_bytes", str(share))
 if rent:
     kinds = "[" + ", ".join('"%s"' % k for k in os.environ["KINDS"].split(",") if k) + "]"
     if not has("rent"):
@@ -569,6 +582,7 @@ logs() {
 echo "node      $PEER"
 "$BIN" node status 2>/dev/null | grep '^linked to account' || { echo "NOT linked"; ok=0; }
 [ "$MAC_HOST" = 1 ] || echo "services  ${SERVICES:-none}"
+[ "$MAC_HOST" = 1 ] || [ -z "$DISK_GIB" ] || echo "disk      sharing at most ${DISK_GIB} GiB with the network (change it: c0mpute disk share <size>)"
 if [ "$CONTAINERS" = 1 ]; then
   "$BIN" apps guard status 2>&1 | grep -c '^ok' >/dev/null && echo "guard     trusted by the worker" || { echo "guard     NOT trusted (sudo journalctl -u c0mpute-apps-guard)"; ok=0; }
 fi

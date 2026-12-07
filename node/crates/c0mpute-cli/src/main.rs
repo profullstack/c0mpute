@@ -25,6 +25,7 @@ mod app_owner;
 mod apps_mcp;
 mod autoscale;
 mod container_cli;
+mod disk_cli;
 mod ai_chat;
 mod debug;
 mod account_cli;
@@ -166,6 +167,18 @@ enum Cmd {
     Seeding {
         #[command(subcommand)]
         cmd: seeding_cli::SeedingCmd,
+    },
+    /// How much of this machine's disk the network may use, all together:
+    /// storage shards, hosted sites and seeded torrents.
+    ///
+    /// Examples:
+    ///   c0mpute disk                 # the allotment, what is held, the disk
+    ///   c0mpute disk share 500GiB    # share at most 500 GiB, then restart the worker
+    ///   c0mpute disk share auto      # back to sizing from the disk
+    #[command(verbatim_doc_comment)]
+    Disk {
+        #[command(subcommand)]
+        cmd: Option<disk_cli::DiskCmd>,
     },
     /// Benchmark this machine (fib / matmul / hash at 1…N threads) and record
     /// a score the worker advertises to the network. Report lands in
@@ -2509,6 +2522,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Doctor { fix } => run_doctor(fix).await,
         Cmd::Scallion { cmd } => scallion_cli::run(cmd, &config_path).await,
         Cmd::Seeding { cmd } => seeding_cli::run(cmd, &config_path).await,
+        Cmd::Disk { cmd } => disk_cli::run(cmd, &config_path).await,
         Cmd::Bench {
             cmd,
             quick,
@@ -3279,10 +3293,23 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             tokio::spawn(referral_cli::claim_if_pending(false, false));
             let default_speech_roles = roles.is_none();
             effective_worker_roles(&mut cfg, roles.as_deref(), gpu, no_storage, no_hosting, no_live);
+            // The operator's disk allotment (`c0mpute disk share`, or the
+            // fleet's `disk` setting): fit storage, hosting and seeding inside
+            // it. This copy of the config is never saved.
+            if let Some(share) = cfg.disk.share() {
+                cfg.apply_disk_share();
+                eprintln!(
+                    "disk: sharing at most {} with the network (storage and hosted sites {}, seeding {}); change it with `c0mpute disk share <size>`",
+                    disk_cli::human(share),
+                    disk_cli::human(cfg.storage.cap_bytes.unwrap_or(share)),
+                    if cfg.seeding.enabled { disk_cli::human(cfg.seeding.max_bytes) } else { "off".into() },
+                );
+            }
             c0mpute_core::fleet_settings::set_effective(c0mpute_core::fleet_settings::Effective {
                 storage: cfg.roles.contains(&Role::Storage),
                 hosting: cfg.roles.contains(&Role::Hosting),
                 storage_root: Some(cfg.storage.root.clone()),
+                disk_share_bytes: cfg.disk.share(),
             });
             if cfg.roles.contains(&Role::LiveStream) {
                 eprintln!(
@@ -7100,6 +7127,9 @@ fn effective_worker_roles(
     }
     if let Some(on) = fleet.hosting {
         cfg.hosting.enabled = on;
+    }
+    if let Some(bytes) = fleet.disk_share_bytes {
+        cfg.disk.share_bytes = Some(bytes);
     }
     if no_storage {
         cfg.storage.enabled = false;

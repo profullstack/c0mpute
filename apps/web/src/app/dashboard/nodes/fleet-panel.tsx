@@ -20,8 +20,8 @@ type Node = {
   paused: boolean | null;
   pending_commands: number;
   node_state: {
-    settings: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null };
-    effective: { served_models: string[]; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null };
+    settings: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes?: number | null };
+    effective: { served_models: string[]; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes?: number | null };
     disk: { free_bytes: number; total_bytes: number } | null;
     update_error: { version: string; error: string } | null;
   } | null;
@@ -36,7 +36,8 @@ const usd = (n: number) => `$${n.toFixed(4)}`;
 const gb = (b: number | null | undefined) => (b ? `${Math.round(b / 1e9)}G` : "–");
 const ago = (s: number | null) => (s == null ? "–" : s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`);
 const btn = "border border-[var(--color-rule)] px-2.5 py-1 hover:text-[var(--color-accent)] hover:border-[var(--color-accent)] disabled:opacity-40";
-const NODE_SIDE = ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "name"];
+const NODE_SIDE = ["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "disk", "name"];
+const gib = (b: number | null | undefined) => (b ? (b >= 2 ** 40 ? `${(b / 2 ** 40).toFixed(1)} TiB` : `${Math.round(b / 2 ** 30)} GiB`) : null);
 const TOGGLES: { action: string; label: string; restarts?: boolean }[] = [
   { action: "house-models", label: "house models" },
   { action: "uncensored", label: "uncensored" },
@@ -108,6 +109,7 @@ export function FleetPanel() {
       const v = args.on === true ? "ON" : args.on === false ? "OFF" : "back to the node's own config";
       if (!confirm(`Turn ${t.label} ${v} on ${sel.size} node(s)?${t.restarts ? " Each node restarts after its running jobs finish." : ""}`)) return;
     }
+    if (action === "disk" && !confirm(`${args.share_bytes ? `Share at most ${args.share_bytes} of disk` : "Let each node size its disk share itself"} on ${sel.size} node(s)? Each node restarts after its running jobs finish.`)) return;
     if (action === "models") {
       const list = (args.models as string[]) ?? [];
       if (!confirm(list.length ? `Serve only ${list.join(", ")} on ${sel.size} node(s)?` : `Serve every model each of ${sel.size} node(s) has?`)) return;
@@ -231,6 +233,19 @@ export function FleetPanel() {
             >
               models
             </button>
+            <button
+              className={btn}
+              disabled={!sel.size || busy}
+              title="The most disk each node gives the network: storage, hosted sites and seeding together"
+              onClick={() => {
+                const first = fleet.nodes.find((n) => sel.has(n.node));
+                const cur = gib(first?.node_state?.settings.disk_share_bytes ?? first?.node_state?.effective.disk_share_bytes)?.replace(" ", "") ?? "";
+                const t = prompt("Disk to share with the network per node, e.g. 500GiB or 2TiB (at least 1 GiB; empty or auto: the node sizes it from its disk)", cur);
+                if (t !== null) act("disk", { share_bytes: t.trim() === "" || t.trim().toLowerCase() === "auto" ? null : t.trim() });
+              }}
+            >
+              disk share
+            </button>
             {TOGGLES.map((t) => (
               <span key={t.action} className="inline-flex">
                 <button className={btn} disabled={!sel.size || busy} onClick={() => act(t.action, { on: true })} title={`${t.label} on`}>
@@ -306,6 +321,7 @@ export function FleetPanel() {
                         <span title={`models served: ${n.node_state.effective.served_models.join(", ") || "none"}${n.state_at ? ` · reported ${n.state_at.slice(0, 16).replace("T", " ")}` : ""}`}>
                           {n.node_state.effective.served_models.length} models{n.node_state.settings.models ? " (allowlist)" : ""} · house {onoff(n.node_state.effective.house_models)} · uncensored{" "}
                           {onoff(n.node_state.effective.uncensored)} · hosting {onoff(n.node_state.effective.hosting)} · storage {onoff(n.node_state.effective.storage)}
+                          {" "}· disk share {gib(n.node_state.effective.disk_share_bytes) ?? "auto"}
                           {n.node_state.update_error && <span className="ml-1 text-[var(--color-warn)]">update failed</span>}
                         </span>
                       ) : (
@@ -318,7 +334,7 @@ export function FleetPanel() {
             </table>
           </div>
           <p className="text-xs text-[var(--color-dim)]">
-            Earnings are buyer-agreed amounts before the 5% fee. Pause stops a node bidding on new jobs (running jobs finish); update installs the latest release; restart re-executes the worker. Node settings are signed commands the node applies to its own fleet-settings.json: models and the house/uncensored switches take effect at once, hosting and storage after the worker restarts (it waits for running jobs). Alerts for these nodes: <a className="underline" href="/account#alerts">account</a>.{" "}
+            Earnings are buyer-agreed amounts before the 5% fee. Pause stops a node bidding on new jobs (running jobs finish); update installs the latest release; restart re-executes the worker. Node settings are signed commands the node applies to its own fleet-settings.json: models and the house/uncensored switches take effect at once, hosting, storage and the disk share after the worker restarts (it waits for running jobs). The disk share is the most each node keeps for the network, everything together; on the node itself it is <code>c0mpute disk share 500GiB</code>. Alerts for these nodes: <a className="underline" href="/account#alerts">account</a>.{" "}
             <button
               className="underline"
               onClick={async () => {

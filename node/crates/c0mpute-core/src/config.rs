@@ -173,6 +173,11 @@ pub struct Config {
     /// operator opts in.
     #[serde(default)]
     pub seeding: crate::seeding_node::SeedingConfig,
+    /// How much of this machine's disk the network may use, all together
+    /// (`c0mpute disk share 500GiB`). Unset: storage, hosting and seeding
+    /// each follow their own setting or the disk.
+    #[serde(default, skip_serializing_if = "DiskConfig::is_unset")]
+    pub disk: DiskConfig,
     /// Jobs at once per role, overriding what the node's resource budget
     /// derives (`crate::budget`): `[capacity] diffusion = 2`, `tts = 8`.
     /// Keys: transcode, tts, stt, workflow, crawl, screenshot, video, diffusion, music,
@@ -1028,9 +1033,45 @@ impl Default for Config {
             text: Default::default(),
             scallion: Default::default(),
             seeding: Default::default(),
+            disk: Default::default(),
             capacity: Default::default(),
         }
     }
+}
+
+/// `[disk]`: the operator's allotment of disk for the network.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskConfig {
+    /// The most bytes this node keeps for other people, everything together:
+    /// storage shards, hosted sites (they live with the shards) and seeded
+    /// torrents. A worker starting with it set caps each of those inside it
+    /// ([`Config::apply_disk_share`]); a smaller `[storage] cap_bytes`,
+    /// `[hosting] max_bytes` or `[seeding] max_bytes` still wins, and the
+    /// free-disk floor still applies. Unset or 0: no allotment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_bytes: Option<u64>,
+}
+
+impl DiskConfig {
+    fn is_unset(&self) -> bool {
+        self.share_bytes.is_none()
+    }
+
+    /// The allotment in force, if any (0 counts as none).
+    pub fn share(&self) -> Option<u64> {
+        self.share_bytes.filter(|b| *b > 0)
+    }
+}
+
+/// How an allotment of `share` bytes is divided: (storage and hosting,
+/// seeding). Seeding, when on, takes its own cap but at most a quarter of
+/// the allotment; the rest is for storage, which hosted sites count toward.
+pub fn split_disk_share(share: u64, seeding_on: bool, seeding_max: u64) -> (u64, u64) {
+    if !seeding_on {
+        return (share, 0);
+    }
+    let seed = seeding_max.min(share / 4);
+    (share - seed, seed)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1295,6 +1336,21 @@ impl Config {
         }
     }
 
+    /// Fit storage, hosting and seeding inside `[disk] share_bytes`. Only
+    /// the worker calls this, on its own copy at start: the values it sets
+    /// must never be saved back over the operator's own settings.
+    pub fn apply_disk_share(&mut self) {
+        let Some(share) = self.disk.share() else { return };
+        let (store, seed) = split_disk_share(share, self.seeding.enabled, self.seeding.max_bytes);
+        self.storage.cap_bytes = Some(self.storage.cap_bytes.map_or(store, |c| c.min(store)));
+        if self.hosting.max_bytes == 0 || self.hosting.max_bytes > store {
+            self.hosting.max_bytes = store;
+        }
+        if self.seeding.enabled {
+            self.seeding.max_bytes = seed;
+        }
+    }
+
     pub fn load_or_default(path: &Path) -> Result<Self> {
         let mut cfg = Self::load_raw(path)?;
         cfg.apply_disk_provider_defaults();
@@ -1431,6 +1487,51 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link survives");
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "roles = [\"gateway\"]\n");
         assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn disk_share_round_trips_and_is_absent_by_default() {
+        let cfg: Config = toml::from_str("[disk]\nshare_bytes = 5\n").unwrap();
+        assert_eq!(cfg.disk.share(), Some(5));
+        assert!(!toml::to_string_pretty(&Config::default()).unwrap().contains("[disk]"));
+        let zero: Config = toml::from_str("[disk]\nshare_bytes = 0\n").unwrap();
+        assert_eq!(zero.disk.share(), None);
+    }
+
+    #[test]
+    fn disk_share_caps_storage_hosting_and_seeding() {
+        let gib = 1u64 << 30;
+        // Nothing set: storage and hosting get the whole allotment.
+        let mut cfg = Config::default();
+        cfg.disk.share_bytes = Some(100 * gib);
+        cfg.apply_disk_share();
+        assert_eq!(cfg.storage.cap_bytes, Some(100 * gib));
+        assert_eq!(cfg.hosting.max_bytes, 100 * gib);
+
+        // Smaller own settings win; bigger ones are cut to the allotment.
+        let mut cfg = Config::default();
+        cfg.disk.share_bytes = Some(100 * gib);
+        cfg.storage.cap_bytes = Some(40 * gib);
+        cfg.hosting.max_bytes = 500 * gib;
+        cfg.apply_disk_share();
+        assert_eq!(cfg.storage.cap_bytes, Some(40 * gib));
+        assert_eq!(cfg.hosting.max_bytes, 100 * gib);
+
+        // Seeding on: at most a quarter, the rest for storage.
+        let mut cfg = Config::default();
+        cfg.disk.share_bytes = Some(100 * gib);
+        cfg.seeding.enabled = true;
+        cfg.seeding.max_bytes = 500 * gib;
+        cfg.apply_disk_share();
+        assert_eq!(cfg.seeding.max_bytes, 25 * gib);
+        assert_eq!(cfg.storage.cap_bytes, Some(75 * gib));
+        assert_eq!(cfg.hosting.max_bytes, 75 * gib);
+
+        // No allotment: nothing changes.
+        let mut cfg = Config::default();
+        let before = toml::to_string(&cfg).unwrap();
+        cfg.apply_disk_share();
+        assert_eq!(toml::to_string(&cfg).unwrap(), before);
     }
 
     #[test]
