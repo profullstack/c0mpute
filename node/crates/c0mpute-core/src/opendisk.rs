@@ -163,7 +163,7 @@ pub fn note_storage_cap(storage: &StorageConfig, limit: Option<u64>, used: u64) 
         info!(
             cap_gib = cap / (1 << 30),
             used_gib = used / (1 << 30),
-            "storage: no [storage] cap_bytes set, so this node caps itself from the disk (it keeps a fifth of the disk free, 20 to 200 GiB)"
+            "storage: no [storage] cap_bytes set, so this node caps itself from the disk (it shares everything but 20 GiB free; `c0mpute disk share <size>` sets less)"
         );
     }
     if used > cap {

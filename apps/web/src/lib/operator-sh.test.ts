@@ -225,15 +225,25 @@ describe("operator.sh on Linux", () => {
     expect(after.match(/^cap_bytes/gm)!.length).toBe(1);
   }, 30_000);
 
-  test("--disk-gib writes one allotment, sizes storage and hosting to it, and a second run replaces it", () => {
+  test("by default no size is written: the node shares everything but 20 GiB", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting"]);
+    expect(r.code).toBe(0);
+    const cfg = readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8");
+    expect(cfg).toMatch(/^\[storage\]$/m);
+    expect(cfg).toMatch(/^\[hosting\]$/m);
+    expect(cfg).not.toContain("cap_bytes");
+    expect(cfg).not.toContain("max_bytes");
+    expect(cfg).not.toContain("share_bytes");
+  }, 30_000);
+
+  test("--disk-gib writes one allotment (the worker fits storage and hosting in it), and a second run replaces it", () => {
     const first = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting", "--disk-gib", "500"]);
     expect(first.code).toBe(0);
     const cfgPath = join(first.home, ".config/c0mpute/config.toml");
     const cfg = readFileSync(cfgPath, "utf8");
     expect(cfg).toMatch(/^\[disk\]$/m);
     expect(cfg).toContain(`share_bytes = ${500 * 1024 ** 3}`);
-    expect(cfg).toContain(`cap_bytes = ${500 * 1024 ** 3}`);
-    expect(cfg).toContain(`max_bytes = ${500 * 1024 ** 3}`);
+    expect(cfg).not.toContain("cap_bytes");
     expect(first.out).toContain("sharing at most 500 GiB");
     const env = { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" };
     expect(Bun.spawnSync(["bash", SCRIPT, "--services", "storage,hosting", "--disk-gib", "200"], { env }).exitCode).toBe(0);
@@ -313,15 +323,16 @@ describe("operator.sh on a Mac", () => {
     expect(cfg).toContain('roles = ["storage", "gateway", "verifier", "tts", "stt", "crawl", "hosting", "embed", "inference", "mailbox"]');
     expect(cfg).not.toContain("[rent]");
     expect(cfg).toContain(`root = "${data}"`);
-    // A quarter of the 360 GiB free: 90.
-    expect(cfg).toContain(`max_bytes = ${90 * 1024 ** 3}`);
+    // No size of its own: everything but 20 GiB is shared.
+    expect(cfg).not.toContain("max_bytes");
+    expect(cfg).not.toContain("cap_bytes");
     const plist = readFileSync(join(r.home, "Library/LaunchAgents/com.c0mpute.worker.plist"), "utf8");
     expect(plist).toContain("<string>/usr/bin/caffeinate</string><string>-s</string>");
     expect(plist).toContain(`<string>${r.home}/.c0mpute/bin/c0mpute</string><string>worker</string><string>start</string>`);
     expect(plist).toContain("<key>KeepAlive</key><true/>");
     expect(r.log).toMatch(/launchctl bootstrap gui\/\d+ .*com\.c0mpute\.worker\.plist/);
     expect(r.out).toContain("worker    running under launchd");
-    expect(r.out).toContain("storage   on, hosting on (90 GiB)");
+    expect(r.out).toContain("storage   on, hosting on (all the disk but 20 GiB, which stays free)");
   });
 
   test("--authorize-key on a Mac adds the key and turns Remote Login on, with one sudo prompt; --no-ssh leaves it alone", () => {

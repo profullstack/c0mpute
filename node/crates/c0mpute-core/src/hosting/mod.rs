@@ -88,12 +88,12 @@ const OVERLAP_CACHE: usize = 4096;
 /// `[hosting] max_bytes = 0` (the default): the budget follows the disk, see
 /// [`auto_budget`].
 pub const DEFAULT_MAX_BYTES: u64 = 0;
-/// Share of the space above the reserve ([`c0mpute_store::auto_reserve`]) an
-/// automatic budget may use, in percent. Half: a node listed on d1sks offers
-/// its disk, and at a quarter the network could not place three copies of a
-/// 600 GiB collection with 10 TB free across its disks (11-11). See
-/// [`auto_budget`].
-pub const AUTO_BUDGET_PERCENT: u64 = 50;
+/// Share of the space above the reserve ([`c0mpute_store::auto_reserve`],
+/// 20 GiB) an automatic budget may use, in percent. All of it: a node shares
+/// its whole disk but the reserve unless the operator sets `[disk]
+/// share_bytes` (2026-12-07). It was half up to 0.3.183, a quarter before
+/// 11-11. See [`auto_budget`].
+pub const AUTO_BUDGET_PERCENT: u64 = 100;
 /// Most bytes of FREE sites a node holds for any one owner key, so one
 /// publisher cannot fill every volunteer's disk. Sites a node is a preferred
 /// (paid) host for are not counted: it was picked, and is paid, for them.
@@ -4475,12 +4475,10 @@ fn slice_chunk(i: u64, bytes: &[u8], start: u64, end_incl: u64) -> &[u8] {
 /// The automatic hosting budget (`[hosting] max_bytes = 0`):
 /// [`AUTO_BUDGET_PERCENT`] of the disk space that is neither someone else's
 /// nor the reserve. That space is what the node holds plus what is free,
-/// less [`c0mpute_store::auto_reserve`] (a fifth of the disk, 20 to
-/// 200 GiB).
+/// less [`c0mpute_store::auto_reserve`] (20 GiB).
 ///
 /// So the budget stays where it is while the node fills it, and at the
-/// budget the disk still has the reserve free plus as much again as the
-/// node holds. Up to 0.3.176 it was "what is held plus half the free space
+/// budget the disk still has the reserve free. Up to 0.3.176 it was "what is held plus half the free space
 /// above the 5% floor", worked out again on every admission: each copy
 /// taken raised the budget, and the node kept taking half of what was left
 /// until only the floor was (a 460 GiB laptop at 11 GiB free, 2026-12-06,
@@ -5388,12 +5386,12 @@ mod tests {
     #[test]
     fn auto_budget_follows_the_disk() {
         let g = GIB_BYTES;
-        // 1.8 TiB disk with 57 GiB free: under the 200 GiB reserve, nothing.
-        assert_eq!(auto_budget(0, 57 * g, 1843 * g), 0);
+        // 1.8 TiB disk with 15 GiB free: under the 20 GiB reserve, nothing.
+        assert_eq!(auto_budget(0, 15 * g, 1843 * g), 0);
         // Under the reserve with copies held: they stay, nothing new.
-        assert_eq!(auto_budget(3 * g, 40 * g, 1843 * g), 3 * g);
-        // A big empty disk takes a lot: half of what is above the reserve.
-        assert_eq!(auto_budget(0, 3000 * g, 4000 * g), 1400 * g);
+        assert_eq!(auto_budget(3 * g, 10 * g, 1843 * g), 3 * g);
+        // A big empty disk is shared whole but the reserve.
+        assert_eq!(auto_budget(0, 3000 * g, 4000 * g), 2980 * g);
         // Unknown disk: the old 5 GiB.
         assert_eq!(auto_budget(0, 0, 0), 5 * g);
         assert_eq!(auto_budget(g, u64::MAX, u64::MAX), 6 * g);
@@ -5405,25 +5403,25 @@ mod tests {
     #[test]
     fn auto_budget_stays_put_while_it_fills_and_leaves_the_reserve() {
         let g = GIB_BYTES;
-        // A 460 GiB laptop with 128 GiB free and nothing held: a fifth of
-        // the disk (92 GiB) is the reserve, half of the other 36 the budget.
+        // A 460 GiB laptop with 128 GiB free and nothing held: all but the
+        // 20 GiB reserve.
         let (total, free0) = (460 * g, 128 * g);
         let budget = auto_budget(0, free0, total);
-        assert_eq!(budget, 18 * g);
+        assert_eq!(budget, 108 * g);
         // Fill it copy by copy: the budget does not move.
         let mut held = 0;
         while held < budget {
             held += g;
             assert_eq!(auto_budget(held, free0 - held, total), budget, "at {} GiB held", held / g);
         }
-        // Full: the disk still has the reserve and as much again as is held.
-        assert_eq!(free0 - held, 92 * g + 18 * g);
+        // Full: the disk still has the reserve free.
+        assert_eq!(free0 - held, 20 * g);
         // Something else fills the disk: nothing new, and what is held stays.
-        assert_eq!(auto_budget(held, 30 * g, total), held);
+        assert_eq!(auto_budget(held, 10 * g, total), held);
         // The same laptop as it was found: 117 GiB held, 11 GiB free.
         assert_eq!(auto_budget(117 * g, 11 * g, total), 117 * g);
-        // A small VPS: 80 GiB disk, 50 free. Reserve 20, budget 15.
-        assert_eq!(auto_budget(0, 50 * g, 80 * g), 15 * g);
+        // A small VPS: 80 GiB disk, 50 free. Reserve 20, budget 30.
+        assert_eq!(auto_budget(0, 50 * g, 80 * g), 30 * g);
     }
 
     #[test]

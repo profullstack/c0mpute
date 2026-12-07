@@ -1189,80 +1189,42 @@ EOF
 }
 
 # ────────────────────────────────────────────────────────────────────────
-# Limit what a fresh install keeps for the network.
+# How much disk a fresh install shares with the network.
 #
-# Every node stores shards and holds sites by default. Up to 0.3.176 nothing
-# limited that but a 20 GiB free-space floor: a 460 GiB laptop was at 11 GiB
-# free two days after it joined (2026-12-06, c0mpute#760). The node now
-# limits itself when the config says nothing, and a fresh install also gets
-# the numbers written down where the owner can see and change them:
+# By default a node shares its whole disk but 20 GiB, which it always keeps
+# free (re-read at every start and admission), so nothing is written here.
+# Up to 0.3.183 the installer wrote a cap of half the free space above a
+# fifth of the disk, at most 100 GiB; caps it wrote then are the operator's
+# now and are left alone.
 #
-#   allowance = half of the free space above the reserve, at most 100 GiB
-#   reserve   = a fifth of the disk, between 20 and 200 GiB
-#   [storage] cap_bytes = allowance       everything under shards/
-#   [hosting] max_bytes = half of it      the site copies among that
-#
-# Only when there is no config file yet: an existing one is the operator's
-# and is never edited here. Under 2 GiB of allowance nothing is written (the
-# node works its own limits out at each start).
-#
-# Opt out: C0MPUTE_INSTALL_NO_CAP=1 (the node operator script sets its own).
+# C0MPUTE_DISK_GIB=N writes [disk] share_bytes, the most the network may use
+# on this machine (storage, hosted sites and seeding together). Change it
+# later with `c0mpute disk share <size>`. Only when there is no config yet.
+# C0MPUTE_INSTALL_NO_CAP=1 skips this as before.
 # ────────────────────────────────────────────────────────────────────────
 
 write_storage_cap() {
   if [ "${C0MPUTE_INSTALL_NO_CAP:-0}" = "1" ]; then return 0; fi
+  share_gib="${C0MPUTE_DISK_GIB:-}"
+  case "$share_gib" in ''|*[!0-9]*|0) return 0 ;; esac
 
   case "$(uname -s)" in
-    Darwin)
-      cap_cfg_dir="$HOME/Library/Application Support/com.c0mpute.c0mpute"
-      cap_data_dir="$cap_cfg_dir"
-      ;;
-    *)
-      cap_cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/c0mpute"
-      cap_data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/c0mpute"
-      ;;
+    Darwin) cap_cfg_dir="$HOME/Library/Application Support/com.c0mpute.c0mpute" ;;
+    *) cap_cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/c0mpute" ;;
   esac
   cap_cfg="${C0MPUTE_CONFIG:-$cap_cfg_dir/config.toml}"
   if [ -e "$cap_cfg" ]; then return 0; fi
 
-  # The disk the data dir is (or will be) on: follow it up to something
-  # that exists. `df` resolves the symlink detect_storage_volume may have made.
-  cap_probe="$cap_data_dir"
-  while [ ! -e "$cap_probe" ] && [ "$cap_probe" != "/" ] && [ -n "$cap_probe" ]; do
-    cap_probe="$(dirname "$cap_probe")"
-  done
-  cap_total_kb="$(df -Pk "$cap_probe/." 2>/dev/null | awk 'NR==2 {print $2}')"
-  cap_free_kb="$(df -Pk "$cap_probe/." 2>/dev/null | awk 'NR==2 {print $4}')"
-  case "$cap_total_kb" in ''|*[!0-9]*) return 0 ;; esac
-  case "$cap_free_kb" in ''|*[!0-9]*) return 0 ;; esac
-
-  cap_gib_kb=1048576
-  cap_reserve_kb=$(( cap_total_kb / 5 ))
-  if [ "$cap_reserve_kb" -lt $(( 20 * cap_gib_kb )) ]; then cap_reserve_kb=$(( 20 * cap_gib_kb )); fi
-  if [ "$cap_reserve_kb" -gt $(( 200 * cap_gib_kb )) ]; then cap_reserve_kb=$(( 200 * cap_gib_kb )); fi
-  if [ "$cap_free_kb" -le "$cap_reserve_kb" ]; then return 0; fi
-  cap_gib=$(( (cap_free_kb - cap_reserve_kb) / 2 / cap_gib_kb ))
-  if [ "$cap_gib" -gt 100 ]; then cap_gib=100; fi
-  if [ "$cap_gib" -lt 2 ]; then return 0; fi
-  cap_hosting_gib=$(( cap_gib / 2 ))
-
   mkdir -p "$(dirname "$cap_cfg")" 2>/dev/null || return 0
   cat > "$cap_cfg" <<CAPEOF 2>/dev/null || return 0
-# Written by the c0mpute installer. Change the numbers as you like, then
-# restart the worker. See what is in use with: c0mpute storage status
+# Written by the c0mpute installer (C0MPUTE_DISK_GIB). Change it with
+# c0mpute disk share <size>, or delete it to share everything but 20 GiB.
 
-[storage]
-# The most c0mpute keeps for the network on this disk, in bytes
-# (${cap_gib} GiB). Delete the line and the node sets its own at each start.
-cap_bytes = $(( cap_gib * 1073741824 ))
-
-[hosting]
-# How much of that may be copies of websites, in bytes (${cap_hosting_gib} GiB).
-# 0 follows the disk instead: half of the space above a reserve of a fifth
-# of the disk. Lower it later and the node gives copies back down to it.
-max_bytes = $(( cap_hosting_gib * 1073741824 ))
+[disk]
+# The most this machine gives the network, in bytes (${share_gib} GiB).
+share_bytes = $(( share_gib * 1073741824 ))
 CAPEOF
-  ok "this node keeps at most ${cap_gib} GiB for the network (${cap_hosting_gib} GiB of it websites): $cap_cfg"
+  ok "this node shares at most ${share_gib} GiB with the network: $cap_cfg"
 }
 
 # ────────────────────────────────────────────────────────────────────────
@@ -1564,8 +1526,8 @@ have the model). Check it with:
 
 Disk provider (on by default): every node stores shards and holds sites for the
 network, and lists its disk on d1sks (https://d1sks.pwa.pit.world) with a signed
-heartbeat, behind NAT or not. It limits itself: [storage] cap_bytes and
-[hosting] max_bytes say how much (see: c0mpute storage status), and
+heartbeat, behind NAT or not. It shares everything but 20 GiB of free disk;
+c0mpute disk share 500GiB sets less (see: c0mpute disk), and
 c0mpute hosting release --keep-gib N gives website copies back. Or opt out in
 ~/.config/c0mpute/config.toml:
   [storage] enabled = false        # no storage role, not listed (or --no-storage, C0MPUTE_STORAGE=0)

@@ -127,27 +127,24 @@ pub fn min_free_floor(total: u64) -> u64 {
     min_free_from_env().unwrap_or_else(|| DEFAULT_MIN_FREE_BYTES.min(total / 10))
 }
 
-/// The most a storage cap set by the node itself adds to what is already
-/// held (see [`default_cap`]).
-pub const DEFAULT_CAP_HEADROOM_MAX: u64 = 100 * 1024 * 1024 * 1024;
-
-/// Free space the node's own limits always leave on a disk of `total` bytes:
-/// a fifth of it, between 20 and 200 GiB. The storage cap a node gives
-/// itself and the automatic hosting budget both stop here.
+/// Free space the node's own limits always leave on a disk: 20 GiB, whatever
+/// its size (`C0MPUTE_STORAGE_MIN_FREE_GB` sets it). By default a node shares
+/// everything above it; an operator who wants less sets `[disk] share_bytes`
+/// (`c0mpute disk share 500GiB`). The storage cap a node gives itself and the
+/// automatic hosting budget both stop here (Anthony 2026-12-07: "just
+/// enforce 20gb free disk and share it all by default").
 ///
-/// The write floor ([`min_free_floor`], 20 GiB at most) is the last line: it
-/// let a 460 GiB laptop run down to 11 GiB free in two days (2026-12-06,
-/// c0mpute#760), and at 20 GiB free the apps role already refuses to start
-/// anything.
-pub fn auto_reserve(total: u64) -> u64 {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    (total / 5).clamp(20 * GIB, 200 * GIB)
+/// Up to 0.3.183 it was a fifth of the disk (20 to 200 GiB) and a node took
+/// only part of the rest: that grew from a 460 GiB laptop running down to
+/// 11 GiB free (2026-12-06, c0mpute#760), when nothing held the line at all.
+/// The line is now this reserve, re-read at every start and admission.
+pub fn auto_reserve(_total: u64) -> u64 {
+    min_free_from_env().unwrap_or(DEFAULT_MIN_FREE_BYTES)
 }
 
 /// The storage cap a node gives itself when `[storage] cap_bytes` is not
 /// set, from one reading of the disk: the `used` bytes already under
-/// `shards/`, plus a quarter of the free space above the reserve
-/// ([`auto_reserve`]), at most [`DEFAULT_CAP_HEADROOM_MAX`] more.
+/// `shards/`, plus all the free space above the reserve ([`auto_reserve`]).
 ///
 /// It is worked out once, when the storage API starts. A later start reads
 /// the disk again, so however often a node restarts, storage it accepts on
@@ -164,7 +161,7 @@ pub fn default_cap(used: u64, free: u64, total: u64, hosting_max: u64) -> u64 {
     let headroom = if total == 0 || total == u64::MAX || free == u64::MAX {
         10 * GIB
     } else {
-        (free.saturating_sub(auto_reserve(total)) / 4).min(DEFAULT_CAP_HEADROOM_MAX)
+        free.saturating_sub(auto_reserve(total))
     };
     used.saturating_add(headroom).max(hosting_max)
 }
@@ -415,24 +412,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_reserve_is_a_fifth_of_the_disk_between_20_and_200_gib() {
+    fn the_reserve_is_20_gib_on_every_disk() {
         const G: u64 = 1 << 30;
         assert_eq!(auto_reserve(40 * G), 20 * G);
-        assert_eq!(auto_reserve(460 * G), 92 * G);
-        assert_eq!(auto_reserve(4000 * G), 200 * G);
+        assert_eq!(auto_reserve(460 * G), 20 * G);
+        assert_eq!(auto_reserve(4000 * G), 20 * G);
     }
 
     #[test]
-    fn a_node_caps_its_own_storage_above_the_reserve() {
+    fn a_node_shares_everything_above_the_reserve() {
         const G: u64 = 1 << 30;
-        // A 460 GiB laptop with 128 GiB free and nothing held: 92 GiB are
-        // the reserve, a quarter of the other 36 is the cap.
-        assert_eq!(default_cap(0, 128 * G, 460 * G, 0), 9 * G);
+        // A 460 GiB laptop with 128 GiB free and nothing held: all but the
+        // 20 GiB reserve.
+        assert_eq!(default_cap(0, 128 * G, 460 * G, 0), 108 * G);
         // The same laptop two days into c0mpute#760: 117 GiB held, 11 GiB
-        // free. Nothing more is taken.
+        // free. Under the reserve: nothing more is taken.
         assert_eq!(default_cap(117 * G, 11 * G, 460 * G, 0), 117 * G);
-        // A big empty disk: 100 GiB more at most.
-        assert_eq!(default_cap(50 * G, 7000 * G, 12000 * G, 0), 150 * G);
+        // A big disk: what is held plus everything free above 20 GiB.
+        assert_eq!(default_cap(50 * G, 7000 * G, 12000 * G, 0), 7030 * G);
         // The operator's hosting budget stands for storage too.
         assert_eq!(default_cap(905 * G, 181 * G, 3700 * G, 2900 * G), 2900 * G);
         // A disk that cannot be read.
