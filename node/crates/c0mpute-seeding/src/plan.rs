@@ -17,6 +17,9 @@ pub enum Origin {
     Published { trackers: Vec<String> },
     /// A `.torrent` file the operator listed in `[seeding] local_torrents`.
     Local { torrent: PathBuf },
+    /// An entry of a folder the operator shares (`[seeding] share_dirs`),
+    /// seeded in place from `folder`; its files are never moved or deleted.
+    Shared { torrent: PathBuf, folder: PathBuf },
 }
 
 impl Origin {
@@ -24,6 +27,7 @@ impl Origin {
         match self {
             Origin::Published { .. } => "published",
             Origin::Local { .. } => "local",
+            Origin::Shared { .. } => "shared",
         }
     }
 }
@@ -117,7 +121,7 @@ pub fn candidates(
         }
         let refused = match c.origin {
             Origin::Published { .. } => narrow.refuses(&c.info_hash),
-            Origin::Local { .. } => None,
+            Origin::Local { .. } | Origin::Shared { .. } => None,
         };
         match refused {
             Some(reason) => skipped.push(Skipped {

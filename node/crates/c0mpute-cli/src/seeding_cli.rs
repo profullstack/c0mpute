@@ -46,6 +46,24 @@ pub enum SeedingCmd {
     /// Stop seeding (the default). Data already downloaded stays on disk
     /// until you delete the seeding directory.
     Off,
+    /// Seed a folder of your own over BitTorrent (plaintext, in place): one
+    /// torrent per file or folder at its top, rescanned every few minutes.
+    /// Turns seeding on. Takes no extra disk. Only share what you may
+    /// distribute: anyone with a magnet link can download it.
+    Share {
+        /// The folder, e.g. ~/Downloads.
+        dir: PathBuf,
+    },
+    /// Stop seeding a shared folder (its files stay where they are).
+    Unshare {
+        dir: PathBuf,
+    },
+    /// The magnet links of what your shared folders seed.
+    Shared {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// What a running worker seeds, and how much disk it uses.
     #[command(alias = "ls")]
     List {
@@ -312,6 +330,61 @@ pub async fn run(cmd: SeedingCmd, config_path: &Path) -> Result<()> {
             }
             println!("{RESTART_HINT}");
             println!("{WHAT_IT_SEEDS}");
+        }
+        SeedingCmd::Share { dir } => {
+            let dir = c0mpute_seeding::share::expand_home(&dir);
+            let dir = dir.canonicalize().with_context(|| format!("{} is not a folder here", dir.display()))?;
+            ensure!(dir.is_dir(), "{} is not a folder", dir.display());
+            let mut cfg = Config::load_raw(config_path)?;
+            if !cfg.seeding.share_dirs.contains(&dir) {
+                cfg.seeding.share_dirs.push(dir.clone());
+            }
+            cfg.seeding.enabled = true;
+            cfg.save(config_path)?;
+            println!("sharing {}: each file and folder in it is seeded over BitTorrent from where it is.", dir.display());
+            println!("Anyone with a magnet link can download it, so share only what you may distribute.");
+            println!("Magnet links: c0mpute seeding shared (after the next scan, a few minutes after the worker starts).");
+            if resolved_for(&cfg).enabled {
+                println!("{RESTART_HINT}");
+            } else {
+                println!("note: the environment or private mode keeps seeding off here ({}).", resolved_for(&cfg).source);
+            }
+        }
+        SeedingCmd::Unshare { dir } => {
+            let dir = c0mpute_seeding::share::expand_home(&dir);
+            let canon = dir.canonicalize().unwrap_or(dir.clone());
+            let mut cfg = Config::load_raw(config_path)?;
+            let before = cfg.seeding.share_dirs.len();
+            cfg.seeding.share_dirs.retain(|d| d != &dir && d != &canon);
+            ensure!(cfg.seeding.share_dirs.len() < before, "{} is not shared", dir.display());
+            cfg.save(config_path)?;
+            println!("no longer sharing {} (its files stay where they are).", dir.display());
+            println!("{RESTART_HINT}");
+        }
+        SeedingCmd::Shared { json } => {
+            let cfg = Config::load_or_default(config_path)?;
+            let resolved = resolved_for(&cfg);
+            let list = c0mpute_seeding::share::list(&resolved.dir);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                    "share_dirs": cfg.seeding.share_dirs,
+                    "shared": list,
+                }))?);
+                return Ok(());
+            }
+            if cfg.seeding.share_dirs.is_empty() {
+                println!("no shared folders (c0mpute seeding share ~/Downloads)");
+                return Ok(());
+            }
+            for d in &cfg.seeding.share_dirs {
+                println!("folder  {}", d.display());
+            }
+            if list.is_empty() {
+                println!("nothing seeded yet: the worker makes the torrents a few minutes after it starts.");
+            }
+            for s in &list {
+                println!("\n{}  ({})\n  {}", s.path.display(), human_bytes(s.bytes), s.magnet);
+            }
         }
         SeedingCmd::Off => {
             let mut cfg = Config::load_or_default(config_path)?;

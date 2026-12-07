@@ -62,6 +62,8 @@ const REFRESH_EVERY: Duration = Duration::from_secs(60 * 60);
 const RETRY_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often the published status is refreshed from the engine.
 const STATS_EVERY: Duration = Duration::from_secs(30);
+/// How often shared folders are rescanned for new or changed entries.
+const SHARE_RESCAN_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// `[seeding]`: seed the torrents c0mpute publishes. Off by default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +101,12 @@ pub struct SeedingConfig {
     /// Where seeding keeps its data. Default: `<storage root>/seeding`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<PathBuf>,
+    /// Folders whose files this node seeds in place, plaintext, one torrent
+    /// per entry at the top of each (`c0mpute seeding share ~/Downloads`).
+    /// They take no extra disk and do not count against `max_bytes`. Only
+    /// share what you may distribute. See `c0mpute_seeding::share`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub share_dirs: Vec<PathBuf>,
 }
 
 fn default_max_bytes() -> u64 {
@@ -128,6 +136,7 @@ impl Default for SeedingConfig {
             only: Vec::new(),
             skip: Vec::new(),
             local_torrents: Vec::new(),
+            share_dirs: Vec::new(),
             dir: None,
         }
     }
@@ -473,6 +482,8 @@ impl Running {
                 "error": self.list.error,
             },
             "torrents": torrents,
+            "share_dirs": self.config.share_dirs,
+            "shared": c0mpute_seeding::share::list(&self.resolved.dir),
             "skipped": self.skipped.iter().map(skipped_json).collect::<Vec<_>>(),
             "note": WHAT_IT_SEEDS,
         })
@@ -518,7 +529,17 @@ impl Running {
             total,
             crate::hosting::free_disk_floor(total),
         );
-        let plan = build_plan(self.list.manifest.as_ref(), &self.config, self.cap_now);
+        let mut plan = build_plan(self.list.manifest.as_ref(), &self.config, self.cap_now);
+        // Shared folders: seeded in place, outside the cap (they take no disk).
+        if !self.config.share_dirs.is_empty() {
+            let (shared, skipped) = c0mpute_seeding::share::scan(&self.config.share_dirs, &self.resolved.dir).await;
+            for c in shared {
+                if !plan.seed.iter().any(|p| p.info_hash == c.info_hash) {
+                    plan.seed.push(c);
+                }
+            }
+            plan.skipped.extend(skipped);
+        }
         info!(
             seed = plan.seed.len(),
             skipped = plan.skipped.len(),
@@ -543,8 +564,16 @@ impl Running {
             ticker.tick().await;
             if Instant::now() >= next_refresh {
                 let settled = self.refresh().await;
-                next_refresh =
-                    Instant::now() + if settled { REFRESH_EVERY } else { RETRY_EVERY };
+                // A shared folder is rescanned more often, so a new file is
+                // seeded within minutes.
+                let every = if !self.config.share_dirs.is_empty() {
+                    SHARE_RESCAN_EVERY
+                } else if settled {
+                    REFRESH_EVERY
+                } else {
+                    RETRY_EVERY
+                };
+                next_refresh = Instant::now() + every;
             }
             self.publish();
         }
