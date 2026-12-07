@@ -142,6 +142,8 @@ enum Cmd {
     ///   c0mpute scallion relays
     ///   c0mpute scallion start [--port 9150]   (experimental SOCKS5 client, loopback only)
     ///   c0mpute scallion stop
+    ///   c0mpute scallion openvpn on|off|serve|profile|status|stop
+    ///       (experimental OpenVPN entry gateway, off by default, Linux; it sees clients' IPs)
     #[command(verbatim_doc_comment)]
     Scallion {
         #[command(subcommand)]
@@ -2261,6 +2263,16 @@ mod sigpipe_tests {
 }
 
 fn main() -> Result<()> {
+    // The Scallion OpenVPN gateway's namespace helper: this binary re-run by
+    // `c0mpute scallion openvpn serve` inside the gateway's new network
+    // namespace. Handled before anything else (no self-update, no config).
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.get(1).map(String::as_str) == Some(c0mpute_core::scallion_openvpn::HELPER_ARG) {
+            std::process::exit(c0mpute_core::scallion_openvpn::helper_main(&args[2..]));
+        }
+    }
+
     // Rust ignores SIGPIPE, so writing to a closed pipe returns EPIPE and the
     // stdlib panics on it. For a CLI that prints lists that is a crash on
     // `c0mpute storage ls | head`, which is ordinary shell usage. Restore the

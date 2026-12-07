@@ -95,6 +95,24 @@ pub struct ScallionConfig {
     /// `C0MPUTE_SCALLION_CARRY=1`). Experimental and unreviewed.
     #[serde(default)]
     pub carry: bool,
+    /// Allow `c0mpute scallion openvpn serve`: the EXPERIMENTAL OpenVPN entry
+    /// gateway (a supervised stock `openvpn` server whose clients' TCP goes
+    /// through Scallion circuits). Off by default and never implied by any
+    /// other setting: `c0mpute scallion openvpn on` or
+    /// `C0MPUTE_SCALLION_OPENVPN=1`. The gateway sees its clients' IP
+    /// addresses; it is not a VPN product and makes no anonymity claim.
+    #[serde(default)]
+    pub openvpn_gateway: bool,
+    /// The gateway's public port (the profile dials it).
+    #[serde(default = "default_openvpn_port")]
+    pub openvpn_port: u16,
+    /// `udp` (default) or `tcp`.
+    #[serde(default)]
+    pub openvpn_proto: crate::scallion_openvpn::GatewayProto,
+}
+
+fn default_openvpn_port() -> u16 {
+    crate::scallion_openvpn::DEFAULT_PORT
 }
 
 fn default_true() -> bool {
@@ -113,6 +131,9 @@ impl Default for ScallionConfig {
             exit_ports: default_exit_ports(),
             operator: None,
             carry: false,
+            openvpn_gateway: false,
+            openvpn_port: default_openvpn_port(),
+            openvpn_proto: Default::default(),
         }
     }
 }

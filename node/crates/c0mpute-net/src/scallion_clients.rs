@@ -2,8 +2,10 @@
 //!
 //! Native Scallion and OpenVPN Connect are *alternative* entry transports.
 //! Neither is operational merely because a client can select its mode.
-//! This file defines capability gating and a hardened OpenVPN profile
-//! generator. It does not run an OpenVPN server or forward traffic.
+//! This file defines capability gating and hardened OpenVPN profile
+//! generators. It does not run an OpenVPN server or forward traffic: the
+//! EXPERIMENTAL opt-in entry gateway lives in `scallion_openvpn` (traffic)
+//! and `c0mpute-core` (the supervised `openvpn` server).
 //!
 //! The live client must fail closed, without fallback to direct Internet
 //! access or from one client mode to another, until audited multipath
@@ -79,7 +81,9 @@ pub fn readiness(mode: ClientMode, components: VerifiedComponents) -> ModeReadin
             blockers.push("native TUN client transport is not implemented");
         }
         ClientMode::OpenVpn if !components.openvpn_gateway_adapter => {
-            blockers.push("opt-in OpenVPN protocol entry gateway is not implemented");
+            blockers.push(
+                "the opt-in OpenVPN entry gateway exists only as an experiment: not tested with stock clients across hosts, no leak tests, not reviewed",
+            );
         }
         _ => {}
     }
@@ -100,6 +104,7 @@ pub fn implemented_pieces() -> Vec<&'static str> {
         "stream layer (begin, data, end, per-stream flow-control windows) with an exit that enforces the operator's exit policy (exit opt-in only; private, loopback, link-local and metadata addresses refused; no direct fallback)",
         "loopback-only SOCKS5 client (`c0mpute scallion start`, foreground): CONNECT by name or IPv4/IPv6, names resolved at the exit, UDP ASSOCIATE and BIND refused, fails closed with no direct fallback when no three-hop path exists",
         "client path lifecycle: a persisted guard set (rotated every 30 to 60 days), middle and exit ranked from passive timings of the client's own circuit builds with random slack and exploration, circuits retired for new streams after 10 minutes without cutting open streams",
+        "experimental opt-in OpenVPN entry gateway (`c0mpute scallion openvpn on`, then `serve`, Linux only): a supervised stock `openvpn` server in an isolated network namespace, TCP sent through the SOCKS5 client over three-hop circuits, DNS answered by the gateway and resolved at the exit, UDP other than DNS dropped, IPv6 blocked, no direct fallback; the gateway sees each client's IP address; `c0mpute scallion openvpn profile` issues a per-device certificate profile",
         "tested only in-process on loopback swarms: no multi-host, leak or adversarial testing yet",
     ]
 }
@@ -153,6 +158,73 @@ pub fn create_openvpn_profile(gateway: &OpenVpnGatewayProfile) -> Result<String>
     ))
 }
 
+/// A per-device client certificate issued by the gateway's own CA, put in
+/// the profile instead of a password (no `auth-user-pass`, so the server
+/// runs no password script). The private key exists only in the profile.
+#[derive(Clone)]
+pub struct OpenVpnClientCertificate {
+    pub certificate_pem: String,
+    pub private_key_pem: String,
+}
+
+impl std::fmt::Debug for OpenVpnClientCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenVpnClientCertificate").field("private_key_pem", &"<redacted>").finish_non_exhaustive()
+    }
+}
+
+/// The comment block at the top of every gateway profile. Plain words, no
+/// claims the code does not back.
+pub const GATEWAY_PROFILE_HEADER: &str = "\
+# c0mpute Scallion OpenVPN entry gateway profile (EXPERIMENTAL)
+#
+# Not a VPN product. No anonymity claim. Not production-ready: no independent
+# security review, not tested with stock clients across hosts.
+#
+# The entry gateway SEES THIS DEVICE'S IP ADDRESS and every destination it
+# connects to. The gateway operator can log both.
+#
+# What the gateway does with this device's traffic:
+# - TCP goes through a three-hop Scallion circuit; if no circuit is available
+#   the connection fails. There is no direct fallback.
+# - DNS is answered by the gateway; names are resolved at the circuit's exit.
+# - UDP other than DNS (QUIC, voice, games) is dropped. IPv6 is blocked.
+#
+# Kill switch: this profile routes everything into the tunnel, but while the
+# app is disconnected or reconnecting your OS may send traffic directly. Turn
+# on your platform's always-on VPN / block-without-VPN setting for that.
+#
+# This file holds this device's private key. Keep it private; do not share it.
+";
+
+/// A full-tunnel OpenVPN Connect profile for the operator's own entry
+/// gateway, authenticated with a per-device certificate. Unlike
+/// [`create_openvpn_profile`] it routes everything into the tunnel
+/// (`redirect-gateway def1 ipv6`), blocks IPv6 (`block-ipv6`) and points DNS
+/// at the gateway: the gateway itself enforces fail-closed handling
+/// server-side, so the full tunnel cannot leak through it. It cannot stop
+/// the OS from sending traffic while the tunnel is down (see the header).
+pub fn create_openvpn_gateway_profile(
+    gateway: &OpenVpnGatewayProfile,
+    client: &OpenVpnClientCertificate,
+) -> Result<String> {
+    let host = validate_host(&gateway.host)?;
+    ensure!(gateway.port != 0, "OpenVPN port must be non-zero");
+    let expected = validate_cert_name(&gateway.expected_server_name)?;
+    let ca = validate_single_pem(&gateway.ca_certificate_pem, "CERTIFICATE")?;
+    let cert = validate_single_pem(&client.certificate_pem, "CERTIFICATE")?;
+    let key = validate_single_pem(&client.private_key_pem, "PRIVATE KEY")?;
+    let proto = match gateway.transport {
+        OpenVpnTransport::Udp => "udp",
+        OpenVpnTransport::Tcp => "tcp-client",
+    };
+    let dns = crate::scallion_openvpn::GATEWAY_DNS;
+    Ok(format!(
+        "{GATEWAY_PROFILE_HEADER}client\ndev tun\nproto {proto}\nremote {host} {port}\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nremote-cert-tls server\nverify-x509-name {expected} name\ntls-version-min 1.2\ndata-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM\nredirect-gateway def1 ipv6 bypass-dhcp\nblock-ipv6\ndhcp-option DNS {dns}\nauth-nocache\nverb 3\n<ca>\n{ca}\n</ca>\n<cert>\n{cert}\n</cert>\n<key>\n{key}\n</key>\n",
+        port = gateway.port,
+    ))
+}
+
 fn validate_host(input: &str) -> Result<&str> {
     ensure!(!input.is_empty() && input.len() <= 253, "invalid OpenVPN gateway hostname length");
     ensure!(input.is_ascii(), "gateway name must be DNS ASCII (IDNA-encoded)");
@@ -188,19 +260,27 @@ fn validate_cert_name(input: &str) -> Result<&str> {
 }
 
 fn validate_single_pem_certificate(pem: &str) -> Result<String> {
+    validate_single_pem(pem, "CERTIFICATE")
+}
+
+/// One PEM block with this label and nothing else, so nothing can be
+/// injected into the profile around it.
+fn validate_single_pem(pem: &str, label: &str) -> Result<String> {
     let pem = pem.replace("\r\n", "\n");
     let lines: Vec<_> = pem.trim().lines().collect();
-    ensure!(lines.len() >= 3, "CA certificate must contain a PEM block");
-    ensure!(lines.first() == Some(&"-----BEGIN CERTIFICATE-----"), "CA PEM header missing");
-    ensure!(lines.last() == Some(&"-----END CERTIFICATE-----"), "CA PEM footer missing");
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    ensure!(lines.len() >= 3, "{label} must contain a PEM block");
+    ensure!(lines.first() == Some(&begin.as_str()), "{label} PEM header missing");
+    ensure!(lines.last() == Some(&end.as_str()), "{label} PEM footer missing");
     let body = &lines[1..lines.len() - 1];
     ensure!(body.iter().all(|line| {
         !line.is_empty()
             && line.len() <= 128
             && line.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
-    }), "CA PEM contains invalid or injected content");
+    }), "{label} PEM contains invalid or injected content");
     let encoded_len: usize = body.iter().map(|line| line.len()).sum();
-    ensure!((64..=64_000).contains(&encoded_len), "CA PEM payload outside accepted limits");
+    ensure!((64..=64_000).contains(&encoded_len), "{label} PEM payload outside accepted limits");
     // A production certificate provisioner must also parse X.509 and
     // validate the root's identity independently of this syntax check.
     Ok(lines.join("\n"))
@@ -301,6 +381,70 @@ mod tests {
         cfg = demo_profile();
         cfg.ca_certificate_pem = "NO CERTIFICATE".into();
         assert!(create_openvpn_profile(&cfg).is_err());
+    }
+
+    // A fake key, assembled at run time so secret scanners do not read the
+    // test source as a leaked private key.
+    const KEY_LABEL: &str = "PRIVATE KEY";
+
+    fn sample_key() -> String {
+        format!("-----BEGIN {KEY_LABEL}-----\n{}\n-----END {KEY_LABEL}-----", "B".repeat(64))
+    }
+
+    const SAMPLE_CERT: &str = "-----BEGIN CERTIFICATE-----\nCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n-----END CERTIFICATE-----";
+
+    fn device() -> OpenVpnClientCertificate {
+        OpenVpnClientCertificate { certificate_pem: SAMPLE_CERT.into(), private_key_pem: sample_key() }
+    }
+
+    #[test]
+    fn gateway_profile_is_full_tunnel_with_ipv6_blocked_and_gateway_dns() {
+        let profile = create_openvpn_gateway_profile(&demo_profile(), &device()).unwrap();
+        for line in [
+            "\nclient\n",
+            "remote entry.example.org 1194\n",
+            "redirect-gateway def1 ipv6 bypass-dhcp\n",
+            "block-ipv6\n",
+            "dhcp-option DNS 198.18.0.1\n",
+            "remote-cert-tls server\n",
+            "verify-x509-name entry.example.org name\n",
+            "<cert>\n-----BEGIN CERTIFICATE-----\nCCCC",
+        ] {
+            assert!(profile.contains(line), "missing {line:?}");
+        }
+        assert!(profile.contains(&format!("<key>\n-----BEGIN {KEY_LABEL}-----\nBBBB")));
+        // Certificate auth: no password prompt, no password-only marker,
+        // no scripts, no plaintext secret other than this device's own key.
+        for banned in ["auth-user-pass\n", "setenv CLIENT_CERT 0", "script-security", "\nup ", "\ndown ", "password", "tls-auth", "<secret>"] {
+            assert!(!profile.contains(banned), "has {banned:?}");
+        }
+        assert_eq!(profile.matches(&format!("BEGIN {KEY_LABEL}")).count(), 1);
+        // The honest header comes first.
+        assert!(profile.starts_with("# c0mpute Scallion OpenVPN entry gateway profile (EXPERIMENTAL)"));
+        assert!(profile.contains("SEES THIS DEVICE'S IP ADDRESS"));
+        assert!(profile.contains("No anonymity claim"));
+        assert!(profile.contains("Not a VPN product"));
+        // Debug output never shows the key.
+        assert!(!format!("{:?}", device()).contains("BBBB"));
+    }
+
+    #[test]
+    fn gateway_profile_refuses_injected_or_wrong_pem() {
+        let mut d = device();
+        d.private_key_pem = sample_key().replace(
+            &format!("-----END {KEY_LABEL}-----"),
+            &format!("</key>\nscript-security 3\n-----END {KEY_LABEL}-----"),
+        );
+        assert!(create_openvpn_gateway_profile(&demo_profile(), &d).is_err());
+        let mut d = device();
+        d.private_key_pem = SAMPLE_CERT.into();
+        assert!(create_openvpn_gateway_profile(&demo_profile(), &d).is_err(), "a certificate is not a key");
+        let mut d = device();
+        d.certificate_pem = format!("{SAMPLE_CERT}\n{SAMPLE_CERT}");
+        assert!(create_openvpn_gateway_profile(&demo_profile(), &d).is_err(), "one block only");
+        let mut cfg = demo_profile();
+        cfg.host = "10.0.0.1".into();
+        assert!(create_openvpn_gateway_profile(&cfg, &device()).is_err());
     }
 
     #[test]

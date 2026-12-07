@@ -49,3 +49,10 @@ c429b7a6b38238f67f348c2323c1fbff41348a5e:node/crates/c0mpute-core/src/webhook.rs
 2f8c73c34a463a3285cfba1418a206e9fed8e214:plugins/x402/module.toml:generic-api-key:54
 2f8c73c34a463a3285cfba1418a206e9fed8e214:node/crates/c0mpute-core/src/x402.rs:generic-api-key:21
 2f8c73c34a463a3285cfba1418a206e9fed8e214:node/crates/c0mpute-core/src/x402.rs:generic-api-key:519
+
+# A fake PEM private key ("BBBB..." body) in the Scallion OpenVPN gateway
+# profile tests, PR #792 (#389). Not a key. The test now assembles the PEM
+# label at run time; these entries cover the first commit of branch
+# `feat/389-openvpn-gateway` until that branch is deleted.
+fe6af36d356b798ecc9175ef7b9a101ef75f7ceb:node/crates/c0mpute-net/src/scallion_clients.rs:private-key:386
+fe6af36d356b798ecc9175ef7b9a101ef75f7ceb:node/crates/c0mpute-net/src/scallion_clients.rs:private-key:405

@@ -744,20 +744,25 @@ dependencies = [
  "hmac 0.12.1",
  "hyper",
  "hyper-util",
+ "ipstack",
  "jmespath",
  "libc",
  "libp2p",
  "libp2p-stream",
  "quick-xml 0.37.5",
  "rand 0.8.8",
+ "rcgen",
  "reqwest 0.12.28",
  "rml_rtmp",
+ "rustls-pki-types",
+ "rustls-webpki",
  "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sysinfo",
  "tempfile",
+ "time",
  "tokio",
  "tokio-tungstenite",
  "toml",
@@ -1785,6 +1790,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "etherparse"
+version = "0.20.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73d959354dc058031f9944438972841ce014100e8692bbfe56d4ba7947fed59c"
+dependencies = [
+ "arrayvec",
+]
+
+[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2691,6 +2705,21 @@ name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+
+[[package]]
+name = "ipstack"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e889a45c1ce3e97268ad2249951528563ec1d02a120fecbd4db690beac34f7fd"
+dependencies = [
+ "ahash 0.8.12",
+ "etherparse",
+ "log",
+ "rand 0.10.3",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
 
 [[package]]
 name = "is_terminal_polyfill"

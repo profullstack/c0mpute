@@ -67,11 +67,22 @@ unicode-normalization = "0.1"
 # Pure-Rust zstd decoder: the official Ollama Linux release is .tar.zst and
 # many hosts have no `zstd` binary.
 ruzstd = "0.8"
+# Scallion OpenVPN entry gateway: its own CA and device certificates
+# (already in the tree through libp2p-tls).
+rcgen = "0.13"
+time = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# The Scallion OpenVPN gateway's userspace TCP/IP stack (Linux only: it reads
+# the TUN device in the gateway's network namespace).
+[target.'cfg(target_os = "linux")'.dependencies]
+ipstack = "1"
 
 [dev-dependencies]
 libp2p = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tempfile = { workspace = true }
+rustls-webpki = { version = "0.103", features = ["ring"] }
+rustls-pki-types = "1"
