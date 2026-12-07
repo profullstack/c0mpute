@@ -143,7 +143,8 @@ fn spec(name: &str, host: &str, env: &str) -> AppSpec {
         snapshot_secs: 60,
         memory_mb: 128,
         millicpus: 250,
-        replicas: 1,
+        // The minimum; only the one host on `hosts` can take a copy.
+        replicas: 2,
         domains: vec![],
         hosts: vec![host.into()],
     }
