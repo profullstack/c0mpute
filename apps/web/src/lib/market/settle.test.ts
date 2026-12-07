@@ -97,6 +97,17 @@ describe("market settlement", () => {
     expect(settledElsewhere("ffmpeg.transcode")).toBe(false);
   });
 
+  test("adapter jobs (LoRA training, answers from an adapter) settle here", async () => {
+    const w = await buyerAndSeller();
+    expect(settledElsewhere("infernet.text.train")).toBe(false);
+    expect(settledElsewhere("infernet.text.infer")).toBe(false);
+    expect(settledElsewhere("infernet.temporal.train")).toBe(true);
+    const jobs = [job({ job_id: "train", type: "infernet.text.train" }), job({ job_id: "ask", type: "infernet.text.infer" }), job({ job_id: "bridged-ask", type: "infernet.text.infer", billed_elsewhere: true })];
+    expect(await fileMarketJobs(jobs, w.store)).toBe(2);
+    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0)).toMatchObject({ charged: 2 });
+    expect(w.charges.map((c) => c.kind)).toEqual(["market.infernet.text.train", "market.infernet.text.infer"]);
+  });
+
   test("the aggregator's feed row keeps the buyer only when it is a peer id", () => {
     const row = { job_id: "j", node: NODE.slice(-8), type: "ffmpeg.transcode", completed_at_ms: T0, seen_at_ms: T0, busy_s: 1, paid_usd: 1, peer: NODE };
     expect(cleanJob({ ...row, buyer: BUYER })?.buyer).toBe(BUYER);

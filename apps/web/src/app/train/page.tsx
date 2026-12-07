@@ -125,8 +125,9 @@ infernet model runtime setup --peft --yes           # PyTorch + transformers + p
 c0mpute infernet text serve                         # take training and chat jobs`}</Code>
         <p>
           A worker trains one job at a time, answers chat requests between them, and advertises only what its
-          Infernet can run (CPU or CUDA, RAM bucket). Each receipt records the winning bid; payouts for these jobs
-          are not settled yet.{" "}
+          Infernet can run (CPU or CUDA, RAM bucket). Each receipt records the winning bid. When the buyer&apos;s machine is linked to a c0mpute account
+          (<code>c0mpute node link</code>), that bid is charged to their balance and paid to your node, less the 5% house fee.
+          A text worker bids the buyer&apos;s cap (<code>--max-price</code>: $1 a training run and $0.05 an answer by default).{" "}
           <Link href="/nodes">See who is online.</Link>
         </p>
       </section>
@@ -137,7 +138,7 @@ c0mpute infernet text serve                         # take training and chat job
           <li><span className="accent">privacy</span> — the worker sees the corpus it trains on and the question it answers. Use a worker you trust (<code>--worker &lt;peer-id&gt;</code>) for anything private.</li>
           <li><span className="accent">reachability</span> — the worker fetches your corpus and sends progress to a small token-gated server on your machine. Behind a firewall, pass <code>--bind 0.0.0.0:&lt;port&gt; --public-url http://&lt;reachable ip&gt;:&lt;port&gt;</code>.</li>
           <li><span className="accent">size</span> — CPU workers make 135M to 1.5B models practical. Bigger bases need a CUDA worker (<code>--gpu</code>).</li>
-          <li><span className="accent">early</span> — few text workers are online yet, so a job may wait for one. Payment settlement beyond the bid on the receipt is not built.</li>
+          <li><span className="accent">early</span> — few text workers are online yet, so a job may wait for one. A job from a machine that is not linked to an account is not charged, and the worker is not paid for it.</li>
         </ul>
         <p>
           Spec: <a href="https://github.com/profullstack/c0mpute/blob/master/dips/0027-infernet-text-train.md">DIP 0027</a>
