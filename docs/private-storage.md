@@ -197,7 +197,24 @@ API (all `Authorization: Bearer <token>`, CORS open):
 | `GET <ingest_url>/storage/v1/sealed/<site_id>` | `{published, copies, target}` (public); with the ticket also `{received, finished}` |
 | `POST /api/v1/storage/uploads/<id>` `{ref, site_ids}` | record what was published; returns replication status |
 | `GET /api/v1/storage/uploads/<id>`, `GET /api/v1/storage/objects/<ref>` | `{status: publishing\|replicating\|replicated, copies, target, objects}` |
+| `DELETE /api/v1/storage/uploads/<id>` `{records}` | delete: one tombstone per object (`deleteSealed`); the owner or the app that made it; `{status: "deleted", deleted_at, objects: [{site_id, holders_before, tombstone_holders}]}`, 502 `partial` if the gateway refused some |
+| `POST <ingest_url>/storage/v1/sealed/<site_id>/delete` `{record}` | the gateway side: publishes a tombstone the object key signed (no ticket: the signature is the authorization) |
 | `GET /api/v1/storage/config` | public: ingest URL, ticket issuer key, limits |
+
+Deleting from an app's server: c0mpute.com never holds an object's key, so
+it cannot delete on its own. An app that needs to (voicemail expiry) uploads
+with `keepDeleteKeys: true`, keeps the per-object signing seeds server-side,
+and later calls `deleteSealed(uploadId, deleteKeys, { token })`. Each object
+gets an empty version (`{"v":1,"name":<name>,"files":{}}`, size 0) signed
+with its own key; c0mpute.com checks the upload is this account's and, for
+an OAuth key, that the same app made it, then hands the tombstones to the
+gateway, which verifies each signature and gossips it. Holders switch to the
+empty version and drop the ciphertext. The receipt is a count, not a proof:
+`holders_before` is how many held it as the gateway saw, and `GET
+/api/v1/storage/uploads/<id>` then shows `status: "dropping"` / `"dropped"`
+with `copies` = holders announcing the empty version. A holder that is
+offline drops it when it next syncs records. Deleted uploads leave the
+account's list and stop counting against the all-time quota.
 
 Limits (per account, c0mpute.com settings): one upload (one file, all parts)
 up to 4 GiB of ciphertext, 20 GiB per rolling 24 hours, 200 GiB through apps

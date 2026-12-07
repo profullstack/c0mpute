@@ -47,7 +47,24 @@ export interface UploadOptions extends ClientOptions {
   fileName?: string;
   /** Stored encrypted inside the object. Defaults to File.type. */
   contentType?: string;
+  /** Return `deleteKeys` so your server can delete the upload later (deleteSealed). */
+  keepDeleteKeys?: boolean;
   onProgress?: (p: Progress) => void;
+}
+
+/** Signs a tombstone for one object (never opens it). Keep server-side. */
+export interface DeleteKey {
+  site_id: string;
+  name: string;
+  /** The object's ed25519 signing seed, hex. */
+  seed: string;
+}
+
+export interface DeleteResult {
+  upload_id: string;
+  status: "deleted" | "partial";
+  deleted_at: string | null;
+  objects: { site_id: string; status: "deleted" | "failed"; holders_before?: number; tombstone_holders?: number; error?: string }[];
 }
 
 export interface UploadResult {
@@ -63,6 +80,8 @@ export interface UploadResult {
   copies: number;
   /** Ciphertext bytes sent. */
   bytes: number;
+  /** Only with `keepDeleteKeys`: one per object, for deleteSealed. */
+  deleteKeys?: DeleteKey[];
 }
 
 export interface ObjectStatus {
@@ -84,6 +103,8 @@ export function identity(opts: ClientOptions): Promise<Identity>;
 export function linkStatus(opts: ClientOptions): Promise<Identity | { linked: false }>;
 export function uploadSealed(file: Source, opts: UploadOptions): Promise<UploadResult>;
 export function status(ref: string, opts: ClientOptions): Promise<ObjectStatus>;
+export function deleteSealed(uploadId: string, deleteKeys: DeleteKey[], opts: ClientOptions): Promise<DeleteResult>;
+export function tombstoneRecord(key: { site_id?: string; name: string; seed: string | Uint8Array }, seq?: number): SiteRecord;
 export function link(ref: string, key: string, opts?: { gateway?: string }): string;
 
 export interface SiteRecord {

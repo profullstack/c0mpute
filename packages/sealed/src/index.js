@@ -17,6 +17,7 @@ import {
   parseIdentity,
   planObject,
   signRecord,
+  tombstoneRecord,
 } from "./format.js";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -250,7 +251,12 @@ async function putPiece(f, url, ticket, piece, offset, signal) {
  * uploadId, status, copies }. `key` and `link` open the object: show them to
  * the person if useful, never store or send them anywhere.
  *
- * opts: { token, baseUrl?, fileName?, contentType?, onProgress?, signal?, fetch? }
+ * With `keepDeleteKeys: true` it also returns `deleteKeys` ([{site_id, name,
+ * seed}], one per object): what deleteSealed needs to delete the upload later
+ * from your server (voicemail expiry, say). They sign tombstones for these
+ * objects only and never open them; keep them server-side like any secret.
+ *
+ * opts: { token, baseUrl?, fileName?, contentType?, keepDeleteKeys?, onProgress?, signal?, fetch? }
  * onProgress({ phase: "hashing"|"uploading"|"publishing"|"done", done, total, object, objects })
  */
 export async function uploadSealed(file, opts = {}) {
@@ -308,6 +314,24 @@ export async function uploadSealed(file, opts = {}) {
     status: fin?.status ?? "publishing",
     copies: fin?.copies ?? 0,
     bytes: plan.totalBytes,
+    ...(opts.keepDeleteKeys ? { deleteKeys: plan.objects.map((o) => ({ site_id: o.siteId, name: o.name, seed: bytesToHex(o.seed) })) } : {}),
   };
+}
+
+/**
+ * Delete an upload: sign a tombstone for each of its objects with the keys
+ * uploadSealed returned in `deleteKeys`, and send them to c0mpute.com, which
+ * checks the upload is this account's (and this app's) and hands them to the
+ * gateway. Holders then drop the ciphertext. Returns { upload_id, status,
+ * objects: [{ site_id, status, holders_before, tombstone_holders }] };
+ * `GET /api/v1/storage/uploads/<id>` follows the holders as they catch up.
+ *
+ * opts: { token, baseUrl?, signal?, fetch? }
+ */
+export async function deleteSealed(uploadId, deleteKeys, opts = {}) {
+  if (!Array.isArray(deleteKeys) || deleteKeys.length === 0) throw new TypeError("deleteKeys: the list uploadSealed returned with keepDeleteKeys");
+  const seq = Date.now();
+  const records = deleteKeys.map((k) => tombstoneRecord(k, seq));
+  return api(opts, "DELETE", `/api/v1/storage/uploads/${encodeURIComponent(uploadId)}`, { records });
 }
 

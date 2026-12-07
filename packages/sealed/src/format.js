@@ -402,6 +402,23 @@ export function signRecord(p, manifestHashHex, seq) {
   };
 }
 
+/**
+ * A tombstone for one object: an empty version (manifest with no files, size
+ * 0) signed with the object's key. Publishing it (DELETE
+ * /api/v1/storage/uploads/<id>, or the gateway's /storage/v1/sealed/<id>/delete)
+ * makes holders drop the ciphertext. `key` is { site_id, name, seed } as
+ * uploadSealed returns in `deleteKeys` (seed: hex or bytes).
+ */
+export function tombstoneRecord(key, seq = Date.now()) {
+  const seed = typeof key.seed === "string" ? hexToBytes(key.seed) : key.seed;
+  if (!(seed instanceof Uint8Array) || seed.length !== 32) throw new TypeError("seed: the object's 32-byte signing seed");
+  const owner = ownerHex(seed);
+  const siteId = siteIdFor(owner, key.name);
+  if (key.site_id && key.site_id !== siteId) throw new Error(`that key does not sign object ${key.site_id}`);
+  const manifest = bytesToHex(blake3(utf8ToBytes(`{"v":1,"name":${JSON.stringify(key.name)},"files":{}}`)));
+  return signRecord({ siteId, name: key.name, objOwner: owner, blobSize: 0, seed }, manifest, seq);
+}
+
 /** Running BLAKE3 over 1 MiB boundaries of a byte stream (the manifest's chunk list). */
 export function chunkHasher() {
   let h = blake3.create({});

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Delete from the app's server: `uploadSealed(..., { keepDeleteKeys: true })`
+  returns `deleteKeys`; `deleteSealed(uploadId, deleteKeys, { token })` signs
+  an empty version (tombstone) of each object and sends it to
+  `DELETE /api/v1/storage/uploads/<id>`; `tombstoneRecord` for your own
+  transport. Needs a gateway on a node with `/storage/v1/sealed/<id>/delete`.
+
 ## 0.1.0
 
 - First release: the `c0mpute-private-v1` sealed format in JavaScript

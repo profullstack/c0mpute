@@ -23,6 +23,14 @@
 //!   verify and publish. 200 `"status": "published"`, or 202
 //!   `"status": "publishing"` when the publish is still running after
 //!   [`FINISH_WAIT`] (it goes on; the GET above shows when it is done)
+//! * `POST /storage/v1/sealed/{site_id}/delete` body `{"record": SiteRecord}`:
+//!   a tombstone (an empty version of the object, see [`tombstone_ok`])
+//!   signed by the object's own key. The signature is the authorization, so
+//!   no ticket: only whoever holds the per-object key (the owner through
+//!   custody, or the app that made it) can sign one. Holders switch to the
+//!   empty version and drop the ciphertext; the answer counts the holders
+//!   before (`holders_before`) and those already on the tombstone
+//!   (`tombstone_holders`).
 //!
 //! Off unless the operator names the ticket issuer's ed25519 public key
 //! (`[hosting] sealed_ingest_issuer`, or `C0MPUTE_SEALED_INGEST_ISSUER`).
@@ -266,6 +274,7 @@ pub fn router() -> Router<Hosting> {
     Router::new()
         .route("/storage/v1/sealed/{site_id}", get(status).put(put_piece).options(preflight))
         .route("/storage/v1/sealed/{site_id}/finish", post(finish).options(preflight))
+        .route("/storage/v1/sealed/{site_id}/delete", post(delete).options(preflight))
         .layer(DefaultBodyLimit::max(MAX_PIECE_BYTES + 64 * 1024))
 }
 
@@ -487,6 +496,110 @@ async fn finish(State(h): State<Hosting>, AxPath(site_id): AxPath<String>, heade
     }
 }
 
+/// The manifest of a deleted object: version 1, its name, no files. Byte for
+/// byte what `@profullstack/c0mpute-sealed`'s `tombstoneRecord` signs.
+pub fn tombstone_manifest(name: &str) -> super::site::SiteManifest {
+    super::site::SiteManifest {
+        v: 1,
+        name: name.to_string(),
+        files: BTreeMap::new(),
+    }
+}
+
+/// A record is a tombstone for `site_id`: plain v1, this site, no domains, no
+/// bytes, pinning the empty manifest, and signed by the object's key.
+pub fn tombstone_ok(record: &SiteRecord, site_id: &str) -> Result<(), &'static str> {
+    if record.v != 1 || !record.domains.is_empty() || record.site_id != site_id || !record.preferred_hosts.is_empty() {
+        return Err("record must be a plain v1 record for this site id, without domains");
+    }
+    if record.size != 0 || Hash::of(&tombstone_manifest(&record.name).to_bytes()).to_hex() != record.manifest {
+        return Err("a delete record pins the empty manifest ({\"v\":1,\"name\":<name>,\"files\":{}}) with size 0");
+    }
+    if !record.verify() {
+        return Err("record signature does not verify");
+    }
+    Ok(())
+}
+
+/// Sign a tombstone for object `name` with its per-object seed.
+pub fn sign_tombstone_with_seed(mut seed: zeroize::Zeroizing<[u8; 32]>, name: &str, seq: u64) -> anyhow::Result<SiteRecord> {
+    let keypair = c0mpute_net::libp2p::identity::Keypair::ed25519_from_bytes(seed.as_mut()).map_err(|e| anyhow::anyhow!("object key: {e}"))?;
+    SiteRecord::sign(&keypair, name, &Hash::of(&tombstone_manifest(name).to_bytes()), seq, 0, vec![])
+}
+
+/// `POST /storage/v1/sealed/{site_id}/delete`: publish a tombstone the
+/// object's key signed. Only for objects this gateway knows (it holds them
+/// or heard their record), so it never becomes a relay for arbitrary names.
+async fn delete(State(h): State<Hosting>, AxPath(site_id): AxPath<String>, body: Bytes) -> Response {
+    if config().is_none() {
+        return refuse(StatusCode::NOT_FOUND, "this gateway does not take app uploads");
+    }
+    let site_id = site_id.to_ascii_lowercase();
+    if !valid_site_id(&site_id) {
+        return refuse(StatusCode::BAD_REQUEST, "expected /storage/v1/sealed/<20-hex site id>/delete");
+    }
+    let Ok(FinishBody { record }) = serde_json::from_slice::<FinishBody>(&body) else {
+        return refuse(StatusCode::BAD_REQUEST, "body must be {\"record\": <signed tombstone record>}");
+    };
+    if let Err(e) = tombstone_ok(&record, &site_id) {
+        let status = if e.contains("signature") { StatusCode::FORBIDDEN } else { StatusCode::BAD_REQUEST };
+        return refuse(status, e);
+    }
+    let Some(cur) = h.record_for(&site_id).await else {
+        return refuse(StatusCode::NOT_FOUND, "this gateway does not know that object");
+    };
+    if cur.owner != record.owner || cur.name != record.name {
+        return refuse(StatusCode::FORBIDDEN, "record is not signed by this object's key");
+    }
+    let holders_before = h.copies(&site_id).await;
+    let already = cur == record || (cur.size == 0 && cur.manifest == record.manifest);
+    if !already {
+        if cur.seq >= record.seq {
+            return refuse(StatusCode::CONFLICT, "an equal or newer version of this object is already on the network; sign with a higher seq");
+        }
+        let scanned = super::site::ScannedSite {
+            manifest: tombstone_manifest(&record.name),
+            locations: Default::default(),
+        };
+        if let Err(e) = h.publish_scanned(&scanned, record.clone()).await {
+            return refuse(StatusCode::CONFLICT, format!("delete refused: {e:#}"));
+        }
+        info!(site = %site_id, holders = holders_before, "sealed ingest: an app upload was deleted (tombstone)");
+        // Keep telling the network for a while, as for a fresh upload: a
+        // holder that missed the gossip would keep the ciphertext.
+        let h2 = h.clone();
+        let rec = record.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            while started.elapsed() < REGOSSIP_FOR {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                h2.reannounce(&rec).await;
+                if h2.copies(&rec.site_id).await >= TARGET_REPLICAS {
+                    break;
+                }
+            }
+        });
+    }
+    let now = h.record_for(&site_id).await;
+    reply(
+        StatusCode::OK,
+        serde_json::json!({
+            "site_id": site_id,
+            "ref": crate::sealed_store::plain_ref(&site_id),
+            "status": "deleted",
+            "seq": now.as_ref().map(|r| r.seq),
+            // Holders of the version before the delete, as this gateway saw
+            // them, and holders already announcing the empty version (they
+            // dropped the ciphertext; this gateway counts once it holds it).
+            // The second grows as holders catch up: GET
+            // /storage/v1/sealed/{site_id} shows it as `copies` with `size` 0.
+            "holders_before": holders_before,
+            "tombstone_holders": h.copies(&site_id).await,
+            "target": TARGET_REPLICAS,
+        }),
+    )
+}
+
 /// The answer for a published object. The copy count is read from the
 /// node's map; should that ever be slow, the answer goes out without it.
 async fn published_reply(h: &Hosting, site_id: &str) -> Response {
@@ -600,6 +713,25 @@ mod tests {
         assert!(verify_ticket(&forged, &issuer(&k), 999).is_err());
         let bad_id = Ticket { upload: "../../etc".into(), ..t };
         assert!(verify_ticket(&ticket(&k, &bad_id), &issuer(&k), 999).is_err());
+    }
+
+    #[test]
+    fn tombstones_pin_the_empty_manifest_and_the_object_key() {
+        // Byte for byte what the JS library signs (packages/sealed tombstoneRecord).
+        assert_eq!(tombstone_manifest("abc").to_bytes(), br#"{"v":1,"name":"abc","files":{}}"#.to_vec());
+        let seed = zeroize::Zeroizing::new([7u8; 32]);
+        let rec = sign_tombstone_with_seed(seed.clone(), "abc", 5).unwrap();
+        assert_eq!(tombstone_ok(&rec, &rec.site_id), Ok(()));
+        assert!(tombstone_ok(&rec, "00000000000000000000").is_err(), "another site");
+        let mut big = rec.clone();
+        big.size = 1;
+        assert!(tombstone_ok(&big, &rec.site_id).is_err(), "not empty");
+        let mut forged = rec.clone();
+        forged.seq = 6;
+        assert_eq!(tombstone_ok(&forged, &rec.site_id), Err("record signature does not verify"));
+        // A record for real content is not a tombstone.
+        let other = crate::sealed_store::sign_record_with_seed(seed, "abc", &crate::sealed_store::built_site("abc", &[1u8; 100]), 7).unwrap();
+        assert!(tombstone_ok(&other, &rec.site_id).is_err());
     }
 
     #[test]

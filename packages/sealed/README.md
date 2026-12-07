@@ -80,11 +80,22 @@ on c0mpute.com.
 | --- | --- |
 | `identity({ token })` | the linked identity `{ identity: "c0ps1...", x25519, fingerprint, ingest_url }`; throws `code: "not_linked"` (409) |
 | `linkStatus({ token })` | same, or `{ linked: false }` |
-| `uploadSealed(file, { token, fileName?, contentType?, onProgress?, signal? })` | `{ ref, siteId, key, link, uploadId, status, copies, bytes }` |
+| `uploadSealed(file, { token, fileName?, contentType?, keepDeleteKeys?, onProgress?, signal? })` | `{ ref, siteId, key, link, uploadId, status, copies, bytes }`, plus `deleteKeys` with `keepDeleteKeys: true` |
+| `deleteSealed(uploadId, deleteKeys, { token })` | delete the upload: `{ status: "deleted", deleted_at, objects: [{ site_id, holders_before, tombstone_holders }] }` |
 | `status(ref, { token })` | `{ status: "publishing" \| "replicating" \| "replicated", copies, target, objects }` |
 | `link(ref, key, { gateway? })` | `https://gateway.c0mpute.com/p/<id>/#k=<key>` |
 
-Low level, for your own transport: `planSealed(file, { identity })`,
+Deleting later (voicemail that expires, say): upload with `keepDeleteKeys: true`
+and store `deleteKeys` on your server. They sign an empty version (a tombstone)
+of those objects only; they never open them. `deleteSealed` signs the
+tombstones and sends them to `DELETE /api/v1/storage/uploads/<id>`, which
+checks the upload is this person's and was made by your app, and hands them to
+the gateway; holders then drop the ciphertext. `GET
+/api/v1/storage/uploads/<id>` follows them (`status: "dropping"` then
+`"dropped"`, `copies` = holders on the empty version). The owner can still
+delete with `c0mpute storage rm` without these keys.
+
+Low level, for your own transport: `tombstoneRecord(deleteKey, seq?)`, `planSealed(file, { identity })`,
 `streamObject(plannedObject, write)` (returns the signed hosting record),
 `openSealed(blob, key)`, `fingerprint(identity)`.
 
