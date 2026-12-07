@@ -17,6 +17,9 @@
 //          /v1/info, /v1/sql (read-only) and collection queries, like a read replica.
 //   GET    /v1/info                             version, pgvector, size, connections, collections
 //   POST   /v1/sql             {query, params?} -> {rows, count}   (params bind as $1..$n)
+//          {statements: [{query, params?}, ...], readOnly?} -> {results: [...]}: one transaction (tx.ts)
+//   POST   /v1/tx, /v1/tx/:id/sql, /v1/tx/:id/commit, /v1/tx/:id/rollback: a transaction across
+//          calls, pinned to one connection, rolled back when idle (tx.ts)
 //          {query, params?, readOnly: true, maxRows?, timeoutMs?} -> {rows, count, truncated}:
 //          one statement, run as the read-only role c0mpute_ro in a READ ONLY transaction
 //          (for agent layers such as agent.database.pit.world; see docs/postgres.md)
@@ -34,6 +37,7 @@
 import { SQL } from 'bun';
 import { timingSafeEqual, createHash, randomBytes } from 'node:crypto';
 import { ensureReplicationRole, resetSyncStandbys, startStreamLoops, streamStatus } from './stream.ts';
+import { isTxControl, parseStatements, Sessions, TxError } from './tx.ts';
 
 const PORT = Number(process.env.PORT || 8080);
 const TOKEN = process.env.DB_TOKEN || '';
@@ -213,6 +217,71 @@ async function readOnlySql(b: any, params: unknown[] | undefined): Promise<Respo
     ms: Math.round(performance.now() - started),
     truncated: all.length > maxRows,
   });
+}
+
+const resultOf = (rows: any) => ({ rows: [...rows], count: rows.count ?? rows.length, command: rows.command ?? null });
+
+/** Statements of an array call, all in one transaction; the first error rolls everything back. */
+async function batchSql(b: any, readOnly: boolean): Promise<Response> {
+  const statements = parseStatements(b.statements);
+  for (const [i, st] of statements.entries()) {
+    if (isTxControl(st.query)) throw new HttpError(400, `statements[${i}]: the array is one transaction already; leave out BEGIN/COMMIT/ROLLBACK`);
+    if (readOnly && statementCount(st.query) !== 1) throw new HttpError(400, `statements[${i}]: readOnly takes one SQL statement each`);
+    if (readOnly && CONTROL.test(st.query)) throw new HttpError(400, `statements[${i}]: readOnly does not take transaction or session control statements`);
+  }
+  const pool = readOnly ? ro ?? (READ_ONLY_COPY ? db : null) : db;
+  if (!pool) throw new HttpError(503, 'read-only mode is not available on this database (role setup failed; see logs)');
+  const started = performance.now();
+  let at = 0;
+  try {
+    const results = await pool.begin(async (tx: any) => {
+      if (readOnly) {
+        await tx.unsafe('SET TRANSACTION READ ONLY');
+        if (!ro) await tx.unsafe(`SET LOCAL ROLE ${RO_ROLE}`);
+      }
+      const out = [];
+      for (at = 0; at < statements.length; at++) {
+        const st = statements[at];
+        out.push(resultOf(st.params && st.params.length ? await tx.unsafe(st.query, st.params) : await tx.unsafe(st.query)));
+      }
+      return out;
+    });
+    return json({ results, ms: Math.round(performance.now() - started) });
+  } catch (e) {
+    const err = e as { message?: string; code?: string; errno?: string };
+    if (err?.code || err?.errno) return json({ error: err.message, code: err.errno || err.code, statement: at, rolled_back: true }, 400);
+    throw e;
+  }
+}
+
+const sessions = new Sessions(() => db.reserve() as any, () => randomBytes(16).toString('hex'));
+
+async function txRoute(path: string, method: string, req: Request, who: 'rw' | 'ro'): Promise<Response> {
+  if (method !== 'POST') throw new HttpError(405, 'method not allowed');
+  if (who !== 'rw') throw new HttpError(403, 'transactions across calls need the owner token');
+  if (READ_ONLY_COPY) throw new HttpError(409, 'this copy is a read replica: open transactions on the primary');
+  if (path === '/v1/tx') {
+    const b = await req.json().catch(() => ({}));
+    const s = await sessions.begin(b && typeof b === 'object' ? b : {});
+    return json({ tx: s.id, idle_timeout_ms: s.idleMs, expires_at: new Date(s.started + 5 * 60_000).toISOString() }, 201);
+  }
+  const m = /^\/v1\/tx\/([0-9a-f]{32})\/(sql|commit|rollback)$/.exec(path);
+  if (!m) throw new HttpError(404, 'not found');
+  if (m[2] === 'sql') {
+    const b = await readJson(req);
+    if (typeof b.query !== 'string' || !b.query.trim()) throw new HttpError(400, 'query (string) is required');
+    if (b.params !== undefined && !Array.isArray(b.params)) throw new HttpError(400, 'params must be an array');
+    const started = performance.now();
+    try {
+      const rows = await sessions.run(m[1], { query: b.query, params: b.params });
+      return json({ ...resultOf(rows), ms: Math.round(performance.now() - started) });
+    } catch (e) {
+      const err = e as { message?: string; code?: string; errno?: string };
+      if (err?.code || err?.errno) return json({ error: err.message, code: err.errno || err.code, aborted: true }, 400);
+      throw e;
+    }
+  }
+  return json(await sessions.end(m[1], m[2] as 'commit' | 'rollback'));
 }
 
 const METRICS = {
@@ -482,8 +551,16 @@ async function route(req: Request): Promise<Response> {
     return json({ ...v, postgis, extensions: [...extensions], capabilities, collections, replication });
   }
 
+  if (path === '/v1/tx' || path.startsWith('/v1/tx/')) return txRoute(path, method, req, who);
+
   if (path === '/v1/sql' && method === 'POST') {
     const b = await readJson(req);
+    if (b.statements !== undefined) {
+      if (b.query !== undefined) throw new HttpError(400, 'give query or statements, not both');
+      if (b.readOnly !== undefined && typeof b.readOnly !== 'boolean') throw new HttpError(400, 'readOnly must be a boolean');
+      if (who === 'ro' && b.readOnly === false) throw new HttpError(403, 'the read-only token cannot run readOnly: false');
+      return batchSql(b, b.readOnly === true || who === 'ro' || READ_ONLY_COPY);
+    }
     if (typeof b.query !== 'string' || !b.query.trim()) throw new HttpError(400, 'query (string) is required');
     const params = b.params === undefined ? undefined : b.params;
     if (params !== undefined && !Array.isArray(params)) throw new HttpError(400, 'params must be an array');
@@ -584,7 +661,7 @@ export async function handle(req: Request): Promise<Response> {
   try {
     return await route(req);
   } catch (e) {
-    if (e instanceof HttpError) return json({ error: e.message }, e.status);
+    if (e instanceof HttpError || e instanceof TxError) return json({ error: e.message }, e.status);
     // Postgres errors (syntax, constraint, timeout) are the caller's to see: 400 with the message.
     const err = e as { message?: string; code?: string; errno?: string };
     if (err?.code || err?.errno) return json({ error: err.message, code: err.errno || err.code }, 400);
