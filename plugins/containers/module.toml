@@ -15,7 +15,7 @@
 [module]
 id          = "containers"
 name        = "Containers — remote docker builds and jobs"
-version     = "0.3.173"
+version     = "0.3.174"
 kind        = "workload"
 category    = "developer"
 status      = "available"
