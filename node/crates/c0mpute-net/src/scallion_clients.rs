@@ -99,6 +99,7 @@ pub fn implemented_pieces() -> Vec<&'static str> {
         "relay bounds: links and circuits per peer and in total, queued frames per link, max frame size, handshake and idle timeouts",
         "stream layer (begin, data, end, per-stream flow-control windows) with an exit that enforces the operator's exit policy (exit opt-in only; private, loopback, link-local and metadata addresses refused; no direct fallback)",
         "loopback-only SOCKS5 client (`c0mpute scallion start`, foreground): CONNECT by name or IPv4/IPv6, names resolved at the exit, UDP ASSOCIATE and BIND refused, fails closed with no direct fallback when no three-hop path exists",
+        "client path lifecycle: a persisted guard set (rotated every 30 to 60 days), middle and exit ranked from passive timings of the client's own circuit builds with random slack and exploration, circuits retired for new streams after 10 minutes without cutting open streams",
         "tested only in-process on loopback swarms: no multi-host, leak or adversarial testing yet",
     ]
 }

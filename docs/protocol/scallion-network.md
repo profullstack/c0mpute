@@ -117,6 +117,9 @@ tests of route decisions**, not cryptographic or multi-node E2E tests.
    direct-network leak fallback.
 5. Integrate route metrics and leases with actual libp2p connections,
    authenticated link samples and client-controlled guard selection.
+   Done experimentally for the SOCKS5 client (#386 item 4): passive
+   timings of the client's own circuit builds, a persisted guard set and
+   circuit rotation; see [scallion-link.md](scallion-link.md#paths-guards-and-rotation).
 6. Add full multi-node and failure-injection tests for streamed APIs,
    persistent shells, GPU inference and legal-compliance boundaries.
 7. Conduct an independent security audit before marketing privacy claims.

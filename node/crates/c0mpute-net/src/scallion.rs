@@ -7,6 +7,8 @@
 //!
 //! Guard selection is deliberately out of scope: callers pin a stable entry
 //! identity rather than cycling guards every time they look for a faster path.
+//! The SOCKS5 client feeds it from `scallion_paths` (a persisted guard set and
+//! timings of the client's own circuit builds).
 //! See docs/protocol/scallion-network.md for the threat model and limitations.
 
 use std::collections::HashMap;
@@ -58,6 +60,32 @@ fn fresh(now: u64, recorded: u64, max_age_ms: u64) -> bool {
     now.checked_sub(recorded).is_some_and(|age| age <= max_age_ms)
 }
 
+/// How two hops of one path must differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Diversity {
+    /// Distinct peers, and non-empty, different operator, family and ASN on
+    /// every pair of hops. What an anonymity claim would need, once those
+    /// fields are verified; relay descriptors do not carry family or ASN
+    /// yet, so nothing can satisfy this today.
+    #[default]
+    Strict,
+    /// Distinct peers, and no two hops declaring the same non-empty
+    /// operator label. The rule the SOCKS5 client applies to descriptors
+    /// today. Labels are self-declared: this is NOT verified diversity.
+    DeclaredOperator,
+}
+
+impl Diversity {
+    fn allows(self, a: &RelayCandidate, b: &RelayCandidate) -> bool {
+        match self {
+            Self::Strict => independent(a, b),
+            Self::DeclaredOperator => {
+                a.peer_id != b.peer_id && (a.operator_id.is_empty() || a.operator_id != b.operator_id)
+            }
+        }
+    }
+}
+
 fn independent(a: &RelayCandidate, b: &RelayCandidate) -> bool {
     a.peer_id != b.peer_id
         && !a.operator_id.is_empty()
@@ -101,6 +129,30 @@ pub fn rank_routes(
     estimated_payload_kib: u64,
     min_bandwidth_kbps: u64,
 ) -> Vec<RoutePlan> {
+    rank_routes_with(
+        Diversity::Strict,
+        pinned_guard,
+        relays,
+        samples,
+        now_ms,
+        max_age_ms,
+        estimated_payload_kib,
+        min_bandwidth_kbps,
+    )
+}
+
+/// [`rank_routes`] with an explicit [`Diversity`] rule between hops.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_routes_with(
+    diversity: Diversity,
+    pinned_guard: &str,
+    relays: &[RelayCandidate],
+    samples: &[LinkSample],
+    now_ms: u64,
+    max_age_ms: u64,
+    estimated_payload_kib: u64,
+    min_bandwidth_kbps: u64,
+) -> Vec<RoutePlan> {
     let eligible: Vec<_> = relays
         .iter()
         .filter(|r| fresh(now_ms, r.last_seen_ms, max_age_ms))
@@ -125,14 +177,14 @@ pub fn rank_routes(
 
     let mut routes = Vec::new();
     for middle in eligible.iter().copied().filter(|r| r.can_middle) {
-        if !independent(guard, middle) {
+        if !diversity.allows(guard, middle) {
             continue;
         }
         let Some(second) = fresh_link(&links, &guard.peer_id, &middle.peer_id, now_ms, max_age_ms) else {
             continue;
         };
         for exit in eligible.iter().copied().filter(|r| r.can_exit && r.exit_opt_in) {
-            if !independent(guard, exit) || !independent(middle, exit) {
+            if !diversity.allows(guard, exit) || !diversity.allows(middle, exit) {
                 continue;
             }
             let Some(third) = fresh_link(&links, &middle.peer_id, &exit.peer_id, now_ms, max_age_ms) else {
@@ -373,6 +425,22 @@ mod tests {
         leases.detach("ssh-connection");
         assert_eq!(leases.live_circuits(), 1);
         assert_eq!(leases.attach("api-connection", 180_000, &[], 0).unwrap(), b);
+    }
+
+    #[test]
+    fn declared_operator_diversity_needs_no_asn_but_still_separates_operators() {
+        let mut nodes = peers();
+        for n in &mut nodes {
+            n.asn = 0;
+            n.family_id.clear();
+        }
+        assert!(rank_routes("guard", &nodes, &links(), 1_000, 200, 0, 10).is_empty(), "strict needs ASN and family");
+        let routes = rank_routes_with(Diversity::DeclaredOperator, "guard", &nodes, &links(), 1_000, 200, 0, 10);
+        assert_eq!(routes.len(), 4);
+        nodes[3].operator_id = "alpha".into(); // exit1 declares the guard's operator
+        let routes = rank_routes_with(Diversity::DeclaredOperator, "guard", &nodes, &links(), 1_000, 200, 0, 10);
+        assert!(routes.iter().all(|r| r.exit != "exit1"));
+        assert_eq!(routes.len(), 2);
     }
 
     #[test]

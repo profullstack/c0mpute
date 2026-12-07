@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use c0mpute_net::libp2p::identity::Keypair;
+use c0mpute_net::scallion_paths::PathPolicy;
 use c0mpute_net::scallion_socks::{SocksHandle, SocksLimits, SocksOptions, start_socks};
 use c0mpute_net::{Libp2pNetwork, NetworkConfig, bootstrap};
 use serde_json::{Value, json};
@@ -37,6 +38,8 @@ pub const CLIENT_NOTE: &str = "The Scallion SOCKS5 client is EXPERIMENTAL and NO
 
 const STATUS_FILE: &str = "status.json";
 const STOP_FILE: &str = "stop";
+/// The pinned guard set (peer ids and their sampling and expiry times).
+const GUARD_FILE: &str = "guards.json";
 /// A status file not rewritten for this long belongs to a client that is
 /// gone (killed without cleaning up).
 const STALE_MS: u64 = 5_000;
@@ -94,7 +97,7 @@ impl ClientRun {
     /// Boot a fresh-identity libp2p node, start hearing relay descriptors and
     /// bind the SOCKS5 listener on `listen` (loopback only, checked before
     /// anything else). Refuses when another client is running from `dir`.
-    pub async fn start(dir: &Path, listen: SocketAddr) -> Result<Self> {
+    pub async fn start(dir: &Path, listen: SocketAddr, paths: PathPolicy) -> Result<Self> {
         c0mpute_net::scallion_socks::require_loopback(&listen)?;
         if let Some(running) = read_status(dir) {
             bail!(
@@ -119,7 +122,17 @@ impl ClientRun {
         let heard = registry.clone();
         let relays: c0mpute_net::scallion_socks::RelaySource =
             Arc::new(move || heard.scallion_relays().into_iter().map(|r| r.relay).collect::<Vec<_>>());
-        let socks = start_socks(net.clone(), SocksOptions { listen, limits: SocksLimits::default(), relays }).await?;
+        // The guard set outlives the per-start identity on purpose: a client
+        // that picked new guards every start would meet many more relays
+        // that see its address (see the threat model).
+        let options = SocksOptions {
+            listen,
+            limits: SocksLimits::default(),
+            relays,
+            paths,
+            guard_file: Some(dir.join(GUARD_FILE)),
+        };
+        let socks = start_socks(net.clone(), options).await?;
         let run = Self { dir: dir.to_path_buf(), net, registry, socks, started_ms: unix_now_ms() };
         run.write_status()?;
         Ok(run)
@@ -218,7 +231,7 @@ mod tests {
     async fn a_non_loopback_listen_is_refused_before_anything_starts() {
         let dir = tempdir("bind");
         for addr in ["0.0.0.0:9150", "[::]:9150", "192.168.1.2:9150"] {
-            let err = ClientRun::start(&dir, addr.parse().unwrap()).await.err().unwrap().to_string();
+            let err = ClientRun::start(&dir, addr.parse().unwrap(), PathPolicy::default()).await.err().unwrap().to_string();
             assert!(err.contains("loopback only"), "{addr}: {err}");
         }
         assert!(!dir.join("node").exists(), "a refused start created a node");

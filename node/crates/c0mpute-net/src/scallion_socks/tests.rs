@@ -91,7 +91,12 @@ impl World {
 }
 
 async fn socks_with(net: &Arc<Libp2pNetwork>, limits: SocksLimits, relays: RelaySource) -> SocksHandle {
-    start_socks(net.clone(), SocksOptions { listen: "127.0.0.1:0".parse().unwrap(), limits, relays }).await.unwrap()
+    socks_paths(net, limits, relays, PathPolicy::default()).await
+}
+
+async fn socks_paths(net: &Arc<Libp2pNetwork>, limits: SocksLimits, relays: RelaySource, paths: PathPolicy) -> SocksHandle {
+    let options = SocksOptions { listen: "127.0.0.1:0".parse().unwrap(), limits, relays, paths, guard_file: None };
+    start_socks(net.clone(), options).await.unwrap()
 }
 
 /// A client and three relays, meshed. With `exit`, the third is an exit
@@ -289,6 +294,8 @@ async fn non_loopback_binds_are_refused() {
             listen: "0.0.0.0:0".parse().unwrap(),
             limits: SocksLimits::default(),
             relays: Arc::new(Vec::<VerifiedRelay>::new),
+            paths: PathPolicy::default(),
+            guard_file: None,
         },
     )
     .await;
@@ -496,4 +503,99 @@ fn hops_never_share_a_declared_operator() {
         let p = pick_path(&[exit.clone(), same.clone(), unlabeled.clone(), other.clone()], "me", 443).unwrap();
         assert!(p.iter().all(|r| r.peer_id() != same.peer_id()), "two hops declared one operator");
     }
+}
+
+/// Circuit rotation: past its lifetime a circuit takes no new stream (the
+/// next one builds a fresh circuit), the stream already on it keeps working,
+/// and the retired circuit closes only after that stream ends.
+#[tokio::test]
+async fn retired_circuits_keep_their_streams_and_new_streams_get_fresh_circuits() {
+    let w = world("rotate", true).await;
+    let paths = PathPolicy { circuit_lifetime: Duration::from_millis(400), ..PathPolicy::default() };
+    let socks = socks_paths(&w.client, SocksLimits::default(), w.source(), paths).await;
+    let proxy = socks.local_addr();
+    let port = w.echo.port();
+
+    let (mut old, code) = connect(proxy, Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    echoes(&mut old, b"before rotation").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let status = socks.status();
+    assert_eq!(status.circuits.len(), 1, "{status:?}");
+    assert!(status.circuits[0].retired, "past its lifetime");
+
+    let (mut new, code) = connect(proxy, Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    echoes(&mut new, b"after rotation").await;
+    let status = socks.status();
+    assert_eq!(status.circuits_built, 2, "the new stream went on a fresh circuit: {status:?}");
+    // The stream on the retired circuit was not cut.
+    echoes(&mut old, b"still on the old circuit").await;
+    assert_eq!(status.circuits_rotated, 0, "nothing closed while it has a stream");
+
+    drop(old);
+    eventually("the retired circuit closed after its last stream", || socks.status().circuits_rotated == 1).await;
+    eventually("one circuit left", || socks.status().circuits.len() == 1).await;
+    echoes(&mut new, b"unaffected").await;
+}
+
+/// Guard pinning and measurement over live circuits: every circuit uses the
+/// same guard, each build reports three step timings, the planner hears
+/// them (later circuits are ranked) and the guard set is saved.
+#[tokio::test]
+async fn circuits_pin_one_guard_and_feed_their_timings_to_the_planner() {
+    let w = world("pin", true).await;
+    let dir = std::env::temp_dir().join(format!("c0mpute-scallion-pin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let guard_file = dir.join("guards.json");
+    let paths = PathPolicy {
+        circuit_lifetime: Duration::from_millis(1),
+        explore_percent: 0,
+        ..PathPolicy::default()
+    };
+    let options = SocksOptions {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        limits: SocksLimits::default(),
+        relays: w.source(),
+        paths,
+        guard_file: Some(guard_file.clone()),
+    };
+    let socks = start_socks(w.client.clone(), options).await.unwrap();
+    let proxy = socks.local_addr();
+    let mut guards = std::collections::HashSet::new();
+    let mut payload = vec![0u8; 80 * 1024];
+    rand::Rng::fill(&mut rand::thread_rng(), &mut payload[..]);
+    for i in 0..4 {
+        let (mut s, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
+        assert_eq!(code, 0, "stream {i}");
+        let status = socks.status();
+        let c = status.circuits.iter().max_by_key(|c| c.id).unwrap();
+        assert_eq!(c.build_ms.len(), 3, "{c:?}");
+        guards.insert(c.path[0].clone());
+        if i == 0 {
+            // Enough bytes for a throughput sample.
+            echoes(&mut s, &payload).await;
+        }
+        drop(s);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = socks.status();
+    assert_eq!(guards.len(), 1, "one pinned guard for every circuit: {guards:?}");
+    assert!(status.circuits_built >= 4, "{status:?}");
+    assert!(status.circuits_ranked >= 3, "circuits after the first are ranked from measurements: {status:?}");
+    assert!(status.paths.edges_measured >= 3, "{status:?}");
+    assert_eq!(status.paths.selection, "ranked");
+    let guard = guards.into_iter().next().unwrap();
+    assert!(status.paths.guards.iter().any(|g| g.peer_id == guard && g.usable));
+    eventually("the first stream's throughput was recorded", || {
+        let now = unix_now_ms();
+        let planner = socks.shared.lock_paths();
+        planner.measurements().capacity_kbps(&guard, now, 3_600_000).is_some()
+    })
+    .await;
+    let saved = std::fs::read_to_string(&guard_file).unwrap();
+    assert!(saved.contains(&guard), "the guard set is persisted: {saved}");
+    // Measurements stay in memory: only the guard set is written.
+    assert!(!saved.contains("rtt") && !saved.contains("kbps"), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
