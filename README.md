@@ -104,6 +104,14 @@ minisign -Vm c0mpute-linux-x86_64.tar.gz -P RWQqOew3QbWhAWH36TA5roreh18RgRqgozSw
 
 See [SECURITY.md](SECURITY.md).
 
+### Extending the CLI
+
+Like git and cargo, `c0mpute <name> ...` runs a `c0mpute-<name>` program from your
+`PATH` when `<name>` is not a built-in command (built-ins always win). It gets the
+remaining arguments as they were, `C0MPUTE_CONFIG` when `--config` was given,
+`C0MPUTE_DEBUG=1` with `--debug`, and `C0MPUTE_BIN` (the `c0mpute` binary) to call back
+in. So a project can ship `c0mpute-call` and users type `c0mpute call ...`.
+
 ## What c0mpute does
 
 ```sh
