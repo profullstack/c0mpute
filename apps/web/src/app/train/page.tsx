@@ -127,7 +127,7 @@ c0mpute infernet text serve                         # take training and chat job
           A worker trains one job at a time, answers chat requests between them, and advertises only what its
           Infernet can run (CPU or CUDA, RAM bucket). Each receipt records the winning bid. When the buyer&apos;s machine is linked to a c0mpute account
           (<code>c0mpute node link</code>), that bid is charged to their balance and paid to your node, less the 5% house fee.
-          Set your floor with <code>c0mpute pricing set --min 0.01</code>.{" "}
+          A text worker bids the buyer&apos;s cap (<code>--max-price</code>: $1 a training run and $0.05 an answer by default).{" "}
           <Link href="/nodes">See who is online.</Link>
         </p>
       </section>
