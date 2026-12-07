@@ -599,3 +599,41 @@ async fn circuits_pin_one_guard_and_feed_their_timings_to_the_planner() {
     assert!(!saved.contains("rtt") && !saved.contains("kbps"), "{saved}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A relay that dies in the middle of a stream (its process gone: relay
+/// stopped and swarm dropped, so its connections close) ends the app's
+/// connection promptly, whichever hop it was, and nothing is reconnected
+/// outside a circuit. A regression guard: in one process this passed before
+/// the stream-first teardown too; the ~20 s hang it addresses showed only
+/// across real hosts (multi-host chaos test, issue #386).
+#[tokio::test]
+async fn a_relay_dying_mid_stream_ends_the_app_connection_promptly() {
+    for (hop, role) in ["guard", "middle", "exit"].into_iter().enumerate() {
+        let mut w = world(&format!("dies-{role}"), true).await;
+        let socks = w.socks(SocksLimits::default()).await;
+        let (mut s, code) = connect(socks.local_addr(), Dest::Name(ECHO_HOST), w.echo.port()).await;
+        assert_eq!(code, Reply::Succeeded.code());
+        echoes(&mut s, b"before the relay dies").await;
+        let victim_peer = socks.status().circuits[0].path[hop].clone();
+        let i = w.relays.iter().position(|r| r.verified.peer_id() == victim_peer).unwrap();
+        let relay = w.relays.remove(i);
+        let net = w._nets.remove(i);
+        drop(relay);
+        drop(net);
+        let connects = w.connects.load(Ordering::SeqCst);
+        // Well under the 20 s build step and 30 s exit timeouts.
+        let mut buf = [0u8; 64];
+        let ended = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let _ = s.write_all(b"still there?").await;
+                match s.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "{role} died: the app connection stayed open");
+        assert_eq!(w.connects.load(Ordering::SeqCst), connects, "{role} died: something reconnected");
+    }
+}

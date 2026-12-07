@@ -26,7 +26,7 @@
 //! an [`ExitService`] answers every exit request with `NotAnExit`.
 //!
 //! This is NOT a VPN and makes no anonymity claim. It has had no independent
-//! security review and no multi-host testing. Spec:
+//! security review; multi-host tests only on the project's own hosts. Spec:
 //! docs/protocol/scallion-link.md. Threat model:
 //! docs/protocol/scallion-threat-model.md.
 
@@ -1283,16 +1283,20 @@ impl Driver {
             }
         }
         reader_task.abort();
-        if !self.client.is_closed() {
-            let destroy = self.client.destroy();
-            let _ = tokio::time::timeout(self.timeout, write_frame(&mut self.writer, &destroy)).await;
-        }
-        let _ = tokio::time::timeout(self.timeout, self.writer.close()).await;
+        // Tell the streams first. Dropping each one's sender ends the app's
+        // connection now; the goodbye to the guard below can take up to two
+        // write timeouts when the guard link is the thing that died (seen in
+        // multi-host chaos tests: apps hung ~20 s after a relay was killed).
         for (_, mut s) in self.streams.drain() {
             if let Some((reply, _)) = s.opening.take() {
                 let _ = reply.send(Err(anyhow!("the Scallion circuit closed")));
             }
         }
+        if !self.client.is_closed() {
+            let destroy = self.client.destroy();
+            let _ = tokio::time::timeout(self.timeout, write_frame(&mut self.writer, &destroy)).await;
+        }
+        let _ = tokio::time::timeout(self.timeout, self.writer.close()).await;
     }
 
     /// Seal a stream cell for the exit and write it. False ends the session.

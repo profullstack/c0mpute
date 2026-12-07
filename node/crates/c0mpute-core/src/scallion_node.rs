@@ -54,7 +54,7 @@ pub const OPERATOR_ENV: &str = "C0MPUTE_SCALLION_OPERATOR";
 pub const CARRY_ENV: &str = "C0MPUTE_SCALLION_CARRY";
 
 /// Said when this node carries circuits, so it is never read as a VPN.
-pub const CARRYING: &str = "Scallion relay carrying is ON and EXPERIMENTAL: this node forwards layered-encrypted circuit cells over libp2p (and opens exit streams only if exit is also opted in, under the exit policy). It has had no independent security review and no multi-host testing. This is not a VPN and makes no anonymity claim.";
+pub const CARRYING: &str = "Scallion relay carrying is ON and EXPERIMENTAL: this node forwards layered-encrypted circuit cells over libp2p (and opens exit streams only if exit is also opted in, under the exit policy). It has had no independent security review and multi-host tests only on the project's own hosts. This is not a VPN and makes no anonymity claim.";
 
 /// The key of the descriptor inside a capability ad's `hardware` blob.
 pub const AD_FIELD: &str = "scallion";
@@ -390,6 +390,10 @@ struct Local {
     key: RelayStaticKey,
     participation: Participation,
     operator: String,
+    /// The relay for this node is running: said in every ad next to the
+    /// descriptor, so clients only build circuits through relays that
+    /// actually carry.
+    carry: bool,
     current: Option<Current>,
 }
 
@@ -412,7 +416,7 @@ pub fn start(net: &Arc<Libp2pNetwork>, resolved: &Resolved) {
     for w in &resolved.warnings {
         warn!("{w}");
     }
-    start_carrying(net, resolved);
+    let carry = start_carrying(net, resolved);
     let mut local = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     *local = None;
     let Some(roles) = resolved.participation.roles() else {
@@ -426,16 +430,25 @@ pub fn start(net: &Arc<Libp2pNetwork>, resolved: &Resolved) {
             return;
         }
     };
-    info!(
-        roles = ?role_names(roles),
-        exit_ports = ?resolved.participation.exit_ports(),
-        "scallion: advertising relay roles in the capability ad (advertise only: nothing is relayed yet)"
-    );
+    if carry {
+        info!(
+            roles = ?role_names(roles),
+            exit_ports = ?resolved.participation.exit_ports(),
+            "scallion: advertising relay roles in the capability ad, marked as carrying"
+        );
+    } else {
+        info!(
+            roles = ?role_names(roles),
+            exit_ports = ?resolved.participation.exit_ports(),
+            "scallion: advertising relay roles in the capability ad (advertise only: nothing is relayed)"
+        );
+    }
     *local = Some(Local {
         peer_id: net.peer_id().to_string(),
         key,
         participation: resolved.participation.clone(),
         operator: resolved.operator.clone(),
+        carry,
         current: None,
     });
 }
@@ -447,18 +460,18 @@ static RELAY: Mutex<Option<RelayHandle>> = Mutex::new(None);
 /// Start (or stop) the experimental relay to match `resolved`. Only an
 /// explicit carry opt-in starts it, and only an explicit exit opt-in gives
 /// it an exit service; a failure leaves it off rather than stopping the
-/// worker.
-fn start_carrying(net: &Arc<Libp2pNetwork>, resolved: &Resolved) {
+/// worker. Returns whether the relay is running.
+fn start_carrying(net: &Arc<Libp2pNetwork>, resolved: &Resolved) -> bool {
     let mut relay = RELAY.lock().unwrap_or_else(|e| e.into_inner());
     *relay = None;
     if !resolved.carry {
-        return;
+        return false;
     }
     let key = match net.scallion_relay_key() {
         Ok(k) => k,
         Err(e) => {
             warn!(err = %format!("{e:#}"), "scallion: relay key unavailable; not carrying circuits");
-            return;
+            return false;
         }
     };
     let exit = if resolved.participation.exits() {
@@ -480,8 +493,12 @@ fn start_carrying(net: &Arc<Libp2pNetwork>, resolved: &Resolved) {
                 "scallion: carrying circuits (EXPERIMENTAL: unreviewed, not a VPN, no anonymity claim)"
             );
             *relay = Some(handle);
+            true
         }
-        Err(e) => warn!(err = %format!("{e:#}"), "scallion: could not start the relay"),
+        Err(e) => {
+            warn!(err = %format!("{e:#}"), "scallion: could not start the relay");
+            false
+        }
     }
 }
 
@@ -496,9 +513,10 @@ pub fn relay_stats_json() -> Option<Value> {
     }))
 }
 
-/// This node's signed descriptor for an ad published at `now_ms`, base64.
-/// The same one is reused until it nears expiry, then a fresh one is signed.
-fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<String> {
+/// This node's signed descriptor for an ad published at `now_ms`, base64,
+/// and whether this node carries circuits. The same descriptor is reused
+/// until it nears expiry, then a fresh one is signed.
+fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<(String, bool)> {
     let mut guard = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     let local = guard.as_mut()?;
     // Another network in this process (tests run several) is not this node.
@@ -508,7 +526,7 @@ fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<String> {
     if let Some(c) = &local.current
         && c.expires_at_ms.saturating_sub(now_ms) > DESCRIPTOR_REFRESH_BEFORE_MS
     {
-        return Some(c.b64.clone());
+        return Some((c.b64.clone(), local.carry));
     }
     let descriptor = local.participation.descriptor(
         &local.peer_id,
@@ -527,7 +545,7 @@ fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<String> {
                 expires_at_ms = descriptor.expires_at_ms,
                 "scallion: signed a fresh relay descriptor"
             );
-            Some(b64)
+            Some((b64, local.carry))
         }
         Err(e) => {
             warn!(err = %format!("{e:#}"), "scallion: could not sign the relay descriptor");
@@ -536,9 +554,18 @@ fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<String> {
     }
 }
 
-/// The ad field for a signed, encoded descriptor.
-pub fn ad_value(encoded: &[u8]) -> Value {
-    json!({ "v": 1, "descriptor": B64.encode(encoded) })
+/// The ad field for a signed, encoded descriptor. `carry`: this node runs
+/// the relay (the field is left out when it does not, as older nodes do).
+pub fn ad_value(encoded: &[u8], carry: bool) -> Value {
+    field(B64.encode(encoded), carry)
+}
+
+fn field(b64: String, carry: bool) -> Value {
+    if carry {
+        json!({ "v": 1, "descriptor": b64, "carry": true })
+    } else {
+        json!({ "v": 1, "descriptor": b64 })
+    }
 }
 
 /// Put this node's descriptor into an outgoing ad's hardware blob, or make
@@ -548,8 +575,8 @@ pub fn attach(hardware: &mut Value, net: &Libp2pNetwork) {
         return;
     };
     match current_descriptor(net, unix_now_ms()) {
-        Some(b64) => {
-            obj.insert(AD_FIELD.to_string(), json!({ "v": 1, "descriptor": b64 }));
+        Some((b64, carry)) => {
+            obj.insert(AD_FIELD.to_string(), field(b64, carry));
         }
         None => {
             obj.remove(AD_FIELD);
@@ -565,9 +592,16 @@ pub fn descriptor_from_hardware(hardware: &Value) -> Option<Vec<u8>> {
         .flatten()
 }
 
+/// Whether an ad's Scallion field says the node carries circuits. Only an
+/// explicit `"carry": true` counts; older nodes never send it.
+pub fn carry_from_hardware(hardware: &Value) -> bool {
+    hardware.get(AD_FIELD).and_then(|f| f.get("carry")).and_then(Value::as_bool) == Some(true)
+}
+
 /// Feed one received capability ad to the relay directory. A descriptor is
 /// kept only if it verifies and names `source`, the peer libp2p says signed
-/// the ad. An ad without one withdraws the peer.
+/// the ad (so the carry claim next to it is that peer's too). An ad without
+/// one withdraws the peer.
 pub fn observe(directory: &RwLock<RelayDirectory>, source: &PeerId, hardware: &Value, now_ms: u64) {
     let peer = source.to_string();
     let mut dir = directory.write().unwrap_or_else(|e| e.into_inner());
@@ -579,7 +613,7 @@ pub fn observe(directory: &RwLock<RelayDirectory>, source: &PeerId, hardware: &V
         debug!(%peer, "scallion: ad carries an unreadable relay descriptor");
         return;
     };
-    if let Err(e) = dir.accept(&peer, &encoded, now_ms) {
+    if let Err(e) = dir.accept(&peer, &encoded, now_ms, carry_from_hardware(hardware)) {
         debug!(%peer, err = %e, "scallion: relay descriptor refused");
     }
 }
@@ -593,6 +627,7 @@ pub fn local_json() -> Option<Value> {
         "roles": local.participation.roles().map(role_names).unwrap_or_default(),
         "exit_ports": local.participation.exit_ports(),
         "operator": local.operator,
+        "carry": local.carry,
     }))
 }
 
@@ -604,6 +639,7 @@ pub fn relay_json(record: &RelayRecord) -> Value {
         "roles": role_names(r.roles()),
         "exit_ports": r.exit_ports(),
         "operator": r.operator(),
+        "carry": record.carries,
         "issued_at_ms": r.issued_at_ms(),
         "expires_at_ms": r.expires_at_ms(),
         "last_seen_ms": record.last_seen_ms,
@@ -881,7 +917,7 @@ mod tests {
         let b_peer = b.public().to_peer_id();
         let directory = RwLock::new(RelayDirectory::new());
 
-        let a_ad = json!({ "version": "x", AD_FIELD: ad_value(&signed(&a, &Participation::relay_only())) });
+        let a_ad = json!({ "version": "x", AD_FIELD: ad_value(&signed(&a, &Participation::relay_only()), false) });
         observe(&directory, &a_peer, &a_ad, NOW);
         // B replays A's descriptor in its own ad: refused.
         observe(&directory, &b_peer, &a_ad, NOW);
@@ -898,9 +934,12 @@ mod tests {
         let row = relay_json(&listed[0]);
         assert_eq!(row["roles"], json!(["guard", "middle"]));
         assert_eq!(row["exit_ports"], json!([]));
+        // A's ad never said it carries: listed, but not as a carrying relay.
+        assert_eq!(row["carry"], json!(false));
+        assert!(!listed[0].carries);
 
         let b_ad =
-            json!({ AD_FIELD: ad_value(&signed(&b, &Participation::with_exit([443]).unwrap())) });
+            json!({ AD_FIELD: ad_value(&signed(&b, &Participation::with_exit([443]).unwrap()), true) });
         observe(&directory, &b_peer, &b_ad, NOW);
         let listed = directory.read().unwrap().list(NOW);
         let exit = listed
@@ -912,6 +951,8 @@ mod tests {
             json!(["guard", "middle", "exit"])
         );
         assert_eq!(relay_json(exit)["exit_ports"], json!([443]));
+        assert!(exit.carries, "B's ad says it carries");
+        assert_eq!(relay_json(exit)["carry"], json!(true));
 
         // An ad with no descriptor withdraws the peer (it turned participation off).
         observe(
@@ -921,6 +962,18 @@ mod tests {
             NOW + 60_000,
         );
         assert_eq!(directory.read().unwrap().list(NOW + 60_000).len(), 1);
+    }
+
+    #[test]
+    fn only_an_explicit_carry_true_in_the_ad_counts() {
+        assert!(!carry_from_hardware(&json!({})));
+        assert!(!carry_from_hardware(&json!({ AD_FIELD: { "v": 1, "descriptor": "x" } })));
+        assert!(!carry_from_hardware(&json!({ AD_FIELD: { "v": 1, "descriptor": "x", "carry": "yes" } })));
+        assert!(!carry_from_hardware(&json!({ AD_FIELD: { "v": 1, "descriptor": "x", "carry": false } })));
+        assert!(carry_from_hardware(&json!({ AD_FIELD: { "v": 1, "descriptor": "x", "carry": true } })));
+        // What attach writes: the flag only when carrying.
+        assert_eq!(ad_value(b"d", false).get("carry"), None);
+        assert_eq!(ad_value(b"d", true)["carry"], json!(true));
     }
 
     #[test]

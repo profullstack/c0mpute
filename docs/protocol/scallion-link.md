@@ -1,10 +1,12 @@
 # Scallion link, stream layers and SOCKS5 client (experimental, v1)
 
-**Status:** implemented and tested in one process, on loopback libp2p swarms.
-Off by default. No independent security review, no multi-host, leak or
-adversarial testing. **Not a VPN, not production-ready, and no anonymity
-claim.** `c0mpute scallion doctor` still reports both client modes as not
-ready.
+**Status:** implemented, tested in one process on loopback libp2p swarms,
+and run across three hosts on two networks with leak and chaos checks
+([results](scallion-multihost-results.md); all three hosts have one
+operator, so this is not the independent-operator bar). Off by default. No
+independent security review ([review packet](scallion-review-packet.md)).
+**Not a VPN, not production-ready, and no anonymity claim.** `c0mpute
+scallion doctor` still reports both client modes as not ready.
 
 Code: `c0mpute_net::scallion_link` (links, relay, client),
 `c0mpute_net::scallion_stream` (stream cells, exit),
@@ -26,7 +28,11 @@ is a separate opt-in:
 | neither | the link protocol is not even advertised; peers get "unsupported protocol" |
 
 Carrying needs relay participation on and is never on in private mode. An
-unclear environment value leaves it off. A relay started without the exit
+unclear environment value leaves it off. A node that carries says so in its
+capability ad (`"carry": true` next to the descriptor), and clients only use
+relays that do: every worker advertises guard and middle by default without
+carrying anything, and on the live network some advertise exit too
+([participation](scallion-participation.md)). A relay started without the exit
 opt-in answers every exit request with `NotAnExit`, whatever its descriptor
 says.
 
@@ -144,6 +150,9 @@ three relays, with a TCP echo server on loopback:
   no new stream, the next stream builds a fresh circuit, the stream on the
   retired circuit keeps echoing, and the retired circuit closes only after
   that stream ends;
+- a relay that dies mid-stream (guard, middle or exit: relay stopped and
+  its swarm dropped) ends the app's connection within seconds, not after the
+  circuit's write timeouts, and nothing is reconnected outside a circuit;
 - guard pinning and measurement over live circuits: four circuits in a row
   use one guard, each build reports three step timings, circuits after the
   first are built from ranked paths, an 80 KiB echo gives a throughput
@@ -288,8 +297,10 @@ machine. Before any multi-host claim, check on the client host, with the
 client the only thing running that should use the network:
 
 1. **What the client is expected to send.** Its libp2p connections to relays
-   and bootstrap peers (TCP, Noise-encrypted), the bootstrap list fetch from
-   `c0mpute.com/bootstrap.json` at start, and nothing else. In particular no
+   and bootstrap peers (TCP, Noise-encrypted), and nothing else. (There is no
+   HTTPS bootstrap fetch unless `C0MPUTE_BOOTSTRAP_FETCH=1` or
+   `C0MPUTE_BOOTSTRAP_URL` asks for one.) The client never reserves a slot on
+   a circuit relay, so it is not reachable at any public address. In particular no
    DNS query for any destination and no connection to any destination.
 2. **Sockets.** While a few proxied connections are open:
 
@@ -330,9 +341,19 @@ client the only thing running that should use the network:
 Record the version, commit, hosts and captures with the result. A pass is
 evidence for those hosts and that build only; it is not a security review.
 
+`scripts/scallion-multihost-test.sh` automates this (and the chaos tests:
+killing each hop mid-transfer, and latency, loss and a blackhole with
+`tc netem` on a veth between two namespaces it creates). Every capture has a
+positive control, a direct lookup and a direct connection from the client
+host, so a capture that sees nothing fails instead of passing. On Ubuntu,
+read captures through stdin (`tcpdump -r - < file`): the tcpdump AppArmor
+profile refuses most paths and `tcpdump -r file` prints only "Permission
+denied". Results: [scallion-multihost-results.md](scallion-multihost-results.md).
+
 ## Not done
 
-Multi-host, leak and chaos tests, path-bias detection, verified family or
+Leak and chaos tests across independent operators (ours used three hosts
+of one operator), path-bias detection, verified family or
 ASN diversity, stream isolation, padding or any traffic-analysis defence, a
 native TUN client, and an independent security assessment, which gates any
 anonymity claim.

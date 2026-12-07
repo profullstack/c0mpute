@@ -167,12 +167,19 @@ pub struct RelayRecord {
     pub relay: VerifiedRelay,
     /// When this node last heard the relay advertise this descriptor.
     pub last_seen_ms: u64,
+    /// The relay said, in the ad that carried the descriptor, that it
+    /// actually carries circuits (the operator's carry opt-in). A descriptor
+    /// alone only says which roles a node WOULD take: every worker
+    /// advertises guard and middle by default and carries nothing, so a
+    /// client must only build circuits through relays with this set.
+    pub carries: bool,
 }
 
 struct Entry {
     relay: VerifiedRelay,
     encoded: Vec<u8>,
     last_seen_ms: u64,
+    carries: bool,
 }
 
 /// Verified relay descriptors heard from peers, in memory only. It is a
@@ -191,15 +198,19 @@ impl RelayDirectory {
     /// only if it verifies at `now_ms` and names `source_peer`; a descriptor
     /// older than the one already held for that peer is refused, so an old
     /// one (say, from before the operator turned exit off) cannot be played
-    /// back. Returns whether the directory changed its entry for the peer.
-    pub fn accept(&mut self, source_peer: &str, encoded: &[u8], now_ms: u64) -> Result<bool> {
+    /// back. `carries` is what the same ad says about carrying (see
+    /// [`RelayRecord::carries`]); the latest ad always wins. Returns whether
+    /// the directory changed its entry for the peer.
+    pub fn accept(&mut self, source_peer: &str, encoded: &[u8], now_ms: u64, carries: bool) -> Result<bool> {
         if let Some(held) = self.relays.get_mut(source_peer)
             && held.encoded == encoded
         {
             // The same bytes verified before; only the expiry can have changed.
             if held.relay.expires_at_ms() > now_ms {
                 held.last_seen_ms = now_ms;
-                return Ok(false);
+                let changed = held.carries != carries;
+                held.carries = carries;
+                return Ok(changed);
             }
             self.relays.remove(source_peer);
             bail!("Scallion descriptor has expired");
@@ -227,6 +238,7 @@ impl RelayDirectory {
                 relay,
                 encoded: encoded.to_vec(),
                 last_seen_ms: now_ms,
+                carries,
             },
         );
         Ok(true)
@@ -255,6 +267,7 @@ impl RelayDirectory {
             .map(|e| RelayRecord {
                 relay: e.relay.clone(),
                 last_seen_ms: e.last_seen_ms,
+                carries: e.carries,
             })
             .collect();
         out.sort_by(|a, b| a.relay.peer_id().cmp(b.relay.peer_id()));
@@ -419,18 +432,18 @@ mod tests {
         let mut dir = RelayDirectory::new();
 
         let a_wire = signed(&a, &Participation::relay_only(), NOW);
-        assert!(dir.accept(&a_peer, &a_wire, NOW).unwrap());
+        assert!(dir.accept(&a_peer, &a_wire, NOW, false).unwrap());
         // Hearing the same bytes again only refreshes last-seen.
-        assert!(!dir.accept(&a_peer, &a_wire, NOW + 60_000).unwrap());
+        assert!(!dir.accept(&a_peer, &a_wire, NOW + 60_000, false).unwrap());
         assert_eq!(dir.list(NOW + 60_000)[0].last_seen_ms, NOW + 60_000);
 
         // A's descriptor relayed by B is refused, as is garbage.
-        assert!(dir.accept(&b_peer, &a_wire, NOW).is_err());
-        assert!(dir.accept(&b_peer, b"not a descriptor", NOW).is_err());
+        assert!(dir.accept(&b_peer, &a_wire, NOW, false).is_err());
+        assert!(dir.accept(&b_peer, b"not a descriptor", NOW, false).is_err());
         assert_eq!(dir.len(), 1);
 
         let b_wire = signed(&b, &Participation::with_exit([443]).unwrap(), NOW);
-        assert!(dir.accept(&b_peer, &b_wire, NOW).unwrap());
+        assert!(dir.accept(&b_peer, &b_wire, NOW, false).unwrap());
         let listed = dir.list(NOW);
         assert_eq!(listed.len(), 2);
         let exit = listed.iter().find(|r| r.relay.peer_id() == b_peer).unwrap();
@@ -441,18 +454,35 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_records_whether_each_relay_carries_and_the_latest_ad_wins() {
+        let a = Keypair::generate_ed25519();
+        let a_peer = a.public().to_peer_id().to_string();
+        let mut dir = RelayDirectory::new();
+        let wire = signed(&a, &Participation::relay_only(), NOW);
+        assert!(dir.accept(&a_peer, &wire, NOW, false).unwrap());
+        assert!(!dir.list(NOW)[0].carries, "a descriptor alone never means carrying");
+        // Same descriptor, the ad now says it carries: the entry changes.
+        assert!(dir.accept(&a_peer, &wire, NOW + 1_000, true).unwrap());
+        assert!(dir.list(NOW + 1_000)[0].carries);
+        assert!(!dir.accept(&a_peer, &wire, NOW + 2_000, true).unwrap());
+        // And back off again (the operator turned carrying off).
+        assert!(dir.accept(&a_peer, &wire, NOW + 3_000, false).unwrap());
+        assert!(!dir.list(NOW + 3_000)[0].carries);
+    }
+
+    #[test]
     fn a_newer_descriptor_replaces_an_older_one_and_not_the_reverse() {
         let id = Keypair::generate_ed25519();
         let peer = id.public().to_peer_id().to_string();
         let mut dir = RelayDirectory::new();
         let with_exit = signed(&id, &Participation::with_exit([443]).unwrap(), NOW);
         let without = signed(&id, &Participation::relay_only(), NOW + 1_000);
-        assert!(dir.accept(&peer, &with_exit, NOW).unwrap());
+        assert!(dir.accept(&peer, &with_exit, NOW, false).unwrap());
         // The operator turned exit off: the new descriptor wins.
-        assert!(dir.accept(&peer, &without, NOW + 1_000).unwrap());
+        assert!(dir.accept(&peer, &without, NOW + 1_000, false).unwrap());
         assert!(!dir.list(NOW + 1_000)[0].relay.roles().exit);
         // The old exit descriptor cannot be played back over it.
-        assert!(dir.accept(&peer, &with_exit, NOW + 2_000).is_err());
+        assert!(dir.accept(&peer, &with_exit, NOW + 2_000, false).is_err());
         assert!(!dir.list(NOW + 2_000)[0].relay.roles().exit);
     }
 
@@ -464,8 +494,8 @@ mod tests {
         let b_peer = b.public().to_peer_id().to_string();
         let mut dir = RelayDirectory::new();
         let a_wire = signed(&a, &Participation::relay_only(), NOW);
-        dir.accept(&a_peer, &a_wire, NOW).unwrap();
-        dir.accept(&b_peer, &signed(&b, &Participation::relay_only(), NOW), NOW)
+        dir.accept(&a_peer, &a_wire, NOW, false).unwrap();
+        dir.accept(&b_peer, &signed(&b, &Participation::relay_only(), NOW), NOW, false)
             .unwrap();
 
         // B advertises without a descriptor: it turned participation off.
@@ -477,10 +507,10 @@ mod tests {
         assert!(dir.is_empty());
 
         // An expired descriptor is neither listed nor accepted again.
-        dir.accept(&a_peer, &a_wire, NOW).unwrap();
+        dir.accept(&a_peer, &a_wire, NOW, false).unwrap();
         assert!(dir.list(NOW + DESCRIPTOR_LIFETIME_MS).is_empty());
         assert!(
-            dir.accept(&a_peer, &a_wire, NOW + DESCRIPTOR_LIFETIME_MS)
+            dir.accept(&a_peer, &a_wire, NOW + DESCRIPTOR_LIFETIME_MS, false)
                 .is_err()
         );
         assert!(dir.is_empty());

@@ -34,7 +34,7 @@ use tracing::warn;
 use crate::capabilities::Registry;
 
 /// Said wherever the client's state is shown.
-pub const CLIENT_NOTE: &str = "The Scallion SOCKS5 client is EXPERIMENTAL and NOT production-ready: three-hop circuits over libp2p with DNS resolved at the exit and no direct fallback, but no independent security review, no multi-host or leak testing, and no traffic-analysis defence. This is not a VPN and makes no anonymity claim.";
+pub const CLIENT_NOTE: &str = "The Scallion SOCKS5 client is EXPERIMENTAL and NOT production-ready: three-hop circuits over libp2p with DNS resolved at the exit and no direct fallback, but no independent security review, multi-host leak and chaos tests only on the project's own hosts (one operator), and no traffic-analysis defence. This is not a VPN and makes no anonymity claim.";
 
 const STATUS_FILE: &str = "status.json";
 const STOP_FILE: &str = "stop";
@@ -83,6 +83,14 @@ pub fn request_stop(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// The relays a circuit may use: those whose ad says they carry. Every
+/// worker advertises guard and middle (and some exit) by default without
+/// carrying anything; picking one of those as a hop fails every circuit,
+/// and with guard pinning it burns through the whole guard set.
+pub fn usable_relays(records: Vec<c0mpute_net::scallion_participation::RelayRecord>) -> Vec<c0mpute_net::scallion_handshake::VerifiedRelay> {
+    records.into_iter().filter(|r| r.carries).map(|r| r.relay).collect()
+}
+
 /// A started client: its own libp2p node, the relay directory it hears, and
 /// the SOCKS5 listener.
 pub struct ClientRun {
@@ -115,13 +123,16 @@ impl ClientRun {
         let cfg = NetworkConfig::for_dir(&node_dir)
             .with_keypair(Keypair::generate_ed25519())
             .with_listen(vec!["/ip4/127.0.0.1/tcp/0".parse()?])
-            .with_bootstrap(seeds);
+            .with_bootstrap(seeds)
+            // It only dials out: a relay reservation would make it reachable
+            // at a public circuit address (seen on the live network).
+            .without_relay_reservations();
         let net = Arc::new(Libp2pNetwork::spawn(cfg).await?);
         let registry = Registry::new();
         registry.run(net.clone());
         let heard = registry.clone();
         let relays: c0mpute_net::scallion_socks::RelaySource =
-            Arc::new(move || heard.scallion_relays().into_iter().map(|r| r.relay).collect::<Vec<_>>());
+            Arc::new(move || usable_relays(heard.scallion_relays()));
         // The guard set outlives the per-start identity on purpose: a client
         // that picked new guards every start would meet many more relays
         // that see its address (see the threat model).
@@ -146,7 +157,8 @@ impl ClientRun {
     /// What `c0mpute scallion status` shows. Peer ids and counters only.
     pub fn status_json(&self) -> Value {
         let relays = self.registry.scallion_relays();
-        let exits = relays.iter().filter(|r| r.relay.roles().exit).count();
+        let carrying = relays.iter().filter(|r| r.carries).count();
+        let exits = relays.iter().filter(|r| r.carries && r.relay.roles().exit).count();
         json!({
             "running": true,
             "pid": std::process::id(),
@@ -155,6 +167,7 @@ impl ClientRun {
             "started_ms": self.started_ms,
             "updated_ms": unix_now_ms(),
             "relays_known": relays.len(),
+            "relays_carrying": carrying,
             "exits_known": exits,
             "socks": self.socks.status(),
             "experimental": true,
@@ -225,6 +238,29 @@ mod tests {
         assert!(request_stop(&dir).unwrap());
         assert!(stop_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_relays_that_carry_are_used_for_circuits() {
+        use c0mpute_net::libp2p::identity::Keypair;
+        use c0mpute_net::scallion_handshake::RelayStaticKey;
+        use c0mpute_net::scallion_participation::{Participation, RelayDirectory};
+        let now = unix_now_ms();
+        let mut dir = RelayDirectory::new();
+        let mut ids = Vec::new();
+        for (i, carries) in [false, true, false, true].into_iter().enumerate() {
+            let id = Keypair::generate_ed25519();
+            let peer = id.public().to_peer_id().to_string();
+            let p = if i == 3 { Participation::with_exit([443]).unwrap() } else { Participation::relay_only() };
+            let wire = p.descriptor(&peer, RelayStaticKey::generate().public(), "", now).unwrap().sign(&id).unwrap().encode();
+            dir.accept(&peer, &wire, now, carries).unwrap();
+            ids.push((peer, carries));
+        }
+        let usable: Vec<String> = usable_relays(dir.list(now)).iter().map(|r| r.peer_id().to_string()).collect();
+        assert_eq!(usable.len(), 2);
+        for (peer, carries) in ids {
+            assert_eq!(usable.contains(&peer), carries, "{peer}");
+        }
     }
 
     #[tokio::test]
