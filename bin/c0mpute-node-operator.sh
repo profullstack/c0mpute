@@ -278,7 +278,9 @@ inst=(--no-tui --no-devvm)
 [ -z "$NAME" ] || inst+=(--name "$NAME")
 # Downloaded first, then run with no stdin, so the installer cannot stop to ask a question.
 INSTALLER="$(mktemp)"; curl -fsSL "$SITE/install.sh" -o "$INSTALLER"
-sh "$INSTALLER" "${inst[@]}" </dev/null; rm -f "$INSTALLER"
+# This script writes the storage and hosting sizes itself (--hosting-gib), so the installer
+# must not write its own first: a cap that is already set is left alone below.
+C0MPUTE_INSTALL_NO_CAP=1 sh "$INSTALLER" "${inst[@]}" </dev/null; rm -f "$INSTALLER"
 [ -x "$BIN" ] || die "c0mpute did not install to $BIN"
 "$BIN" --version | tail -1
 linked() { "$BIN" node status 2>/dev/null | grep -c '^linked to account' >/dev/null; }

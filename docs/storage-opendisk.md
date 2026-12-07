@@ -55,7 +55,7 @@ announce = "https://disk.example.net"   # optional: TLS in front of :7777
 enabled                 = true             # false: not a disk provider at all
 list_on_d1sks           = true             # false: store for the network, stay off d1sks
 country                 = "DE"             # optional, shown and filterable on d1sks
-cap_bytes               = 500_000_000_000  # offer 500 GB, not the whole disk
+cap_bytes               = 500_000_000_000  # offer 500 GB; unset: the node sets its own, see below
 price_usd_per_gib_month = 0.004            # the default
 trusted_writers         = []               # extra ed25519 keys (64 hex) allowed to write
 opendisk                = true             # false: no descriptor, no listing
@@ -63,6 +63,46 @@ opendisk                = true             # false: no descriptor, no listing
 [hosting]
 enabled = true                             # false: hold no sites for the network
 ```
+
+**The cap.** `cap_bytes` is the most the node keeps under `shards/` before its storage
+API refuses new objects (`507`). The site copies of the hosting role are in the same
+directory and count toward it; their own limit is `[hosting] max_bytes`
+([hosting.md](hosting.md#what-a-node-holds-and-how-it-gives-it-back)).
+
+With no `cap_bytes` the node used to take objects until the disk was at the 20 GiB write
+floor. In releases after 0.3.176 it sets a cap itself each time the worker starts:
+
+```
+reserve = a fifth of the disk, at least 20 GiB, at most 200 GiB
+cap     = what is under shards/ now + (free space - reserve) / 4, at most 100 GiB more
+```
+
+and never less than `[hosting] max_bytes` when you set one (you said the node may hold
+that much for the network, and the directory is shared). So however often it restarts,
+what a node accepts on its own never takes the disk under the reserve. The worker logs
+the number at start, writes it to `storage-cap.json` in the data folder, and the d1sks
+listing offers what is left of it instead of the whole disk. A fresh install also gets
+both limits written into a new `config.toml` by `install.sh` (half of the free space
+above the reserve, at most 100 GiB, for storage, and half of that for hosting); a config
+file that already exists is never edited.
+
+`c0mpute storage status` says where things stand, and says so plainly when the node is
+over the cap:
+
+```
+used      117.3 GiB of 2.0 GiB ([storage] cap_bytes)
+          OVER the cap by 115.3 GiB: the storage API takes no new objects
+          (stored objects are never deleted to get under it; site copies and leftovers are, see below)
+disk      11.0 GiB free of 460.4 GiB
+hosting   holds 2.1 GiB of a 2.0 GiB budget ([hosting] max_bytes); reported 30 s ago
+          OVER the budget by 100.0 MiB: taking no new copies and giving copies back
+          ...
+sweep     last ran 2 h ago: deleted 128344 chunks (115.0 GiB) of sites not held here
+```
+
+Lowering `cap_bytes` deletes nothing: objects stored here belong to their owners. What
+shrinks a node is `[hosting] max_bytes` or `c0mpute hosting release` (site copies are
+given back) and the sweep (leftovers of sites it does not hold).
 
 | Opt-out | Config | CLI | Environment |
 |---|---|---|---|

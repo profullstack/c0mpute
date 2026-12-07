@@ -51,6 +51,11 @@ pub struct Limits {
     pub max_object_bytes: u64,
     /// Total bytes this node will hold, if capped.
     pub disk_budget_bytes: Option<u64>,
+    /// With no `disk_budget_bytes`: give the node the cap it works out from
+    /// its disk ([`c0mpute_store::default_cap`]) instead of none. The value
+    /// is the operator's hosting budget (0: none set), which that cap is
+    /// never below. `None` (a local single-operator store, tests): no cap.
+    pub auto_cap: Option<u64>,
 }
 
 impl Default for Limits {
@@ -58,6 +63,7 @@ impl Default for Limits {
         Self {
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
             disk_budget_bytes: None,
+            auto_cap: None,
         }
     }
 }
@@ -149,8 +155,17 @@ pub struct StorageApiState {
 
 impl StorageApiState {
     pub fn new(storage: Storage, auth: Arc<dyn Authorizer>, limits: Limits) -> Self {
-        let used = DiskBudget::scan(storage.chunk_store().root());
-        let budget = Arc::new(DiskBudget::new(limits.disk_budget_bytes, used));
+        let root = storage.chunk_store().root();
+        let used = DiskBudget::scan(root);
+        // No cap from the operator: the node sets its own from the disk, so
+        // a plain install cannot fill it (c0mpute#760).
+        let limit = limits.disk_budget_bytes.or_else(|| {
+            limits.auto_cap.map(|hosting_max| {
+                let (free, total) = c0mpute_store::free_space_at(root);
+                c0mpute_store::default_cap(used, free, total, hosting_max)
+            })
+        });
+        let budget = Arc::new(DiskBudget::new(limit, used));
         Self {
             storage,
             auth,

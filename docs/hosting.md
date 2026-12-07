@@ -11,6 +11,7 @@ c0mpute hosting publish ./public --name my-site --domain blog.example.org
 c0mpute hosting ls                                         # sites a gateway knows, with copy counts
 c0mpute hosting get <site_id> movies/a.mp4                 # download one file, shows MB/s
 c0mpute hosting rm --name my-site                          # take it down (publishes an empty version)
+c0mpute hosting release --keep-gib 20                      # a node gives back copies it holds for others
 ```
 
 `publish` signs the site with your **account key**, seeds it, and stays up until three
@@ -115,19 +116,120 @@ settled, the default counts announcements for filling, as every version before d
 | Files per site | 10,000,000 |
 | One file | 128 GiB |
 | Small sites other features publish (ad creatives, app images, podcast shows, git repos) | 1 GiB, built in memory |
-| Node budget | `[hosting] max_bytes`; `0` (default) = what it holds plus 50% of the free space above the free-disk floor |
-| Free-disk floor | a copy must leave max(10 GiB, 5% of the disk), capped at 50 GiB, free |
-| Giving space back | when the disk falls under the store's floor (20 GiB free, or a tenth of a small disk; `C0MPUTE_STORAGE_MIN_FREE_GB`) for any reason, the node lets go of copies other nodes also hold, most-held first and then largest, until it is back above it. It never gives up the last copy of anything |
+| Node budget | `[hosting] max_bytes`; `0` (default) = automatic, see [What a node holds](#what-a-node-holds-and-how-it-gives-it-back) |
+| Free-disk floor | a copy must leave max(10 GiB, 5% of the disk), capped at 50 GiB, free, whatever the budget says |
+| Giving space back | see [What a node holds](#what-a-node-holds-and-how-it-gives-it-back) |
 | Per owner, per node | none during the beta; after it, 16 GiB of free (v1) sites. Paid (v2) sites have no per-owner limit: their groups spread over every hosting node with room, and the payer pays each holder for the bytes it holds (preferred hosts their agreed share) |
 
 ```toml
 # ~/.config/c0mpute/config.toml
 [hosting]
 max_bytes = 0            # 0 = follow the disk; or a fixed number of bytes
+sweep     = true         # false: never delete leftovers of sites not held here
 ```
 
 The budget advertised to d1sks (`max_gib`) is the same number, so `--disks auto` only
 picks disks with room for their share of the site.
+
+### What a node holds, and how it gives it back
+
+Site copies live in the node's chunk store, `shards/` under `[storage] root`, next to
+everything else the node stores (objects of the storage role, job inputs and results, app
+snapshots). `c0mpute storage status` shows the whole directory against `[storage]
+cap_bytes`, and what the hosting role holds against its own budget.
+
+**The automatic budget** (`max_bytes = 0`) is half of the disk space that is neither the
+reserve nor used by something else:
+
+```
+reserve = a fifth of the disk, at least 20 GiB, at most 200 GiB
+budget  = (what the node holds + what is free - reserve) / 2
+```
+
+It does not move while the node fills it, and a node at its budget still has the reserve
+free plus as much again as it holds. A 460 GiB laptop with 128 GiB free gets 18 GiB and is
+left with 110 GiB free; an 80 GiB VPS with 50 GiB free gets 15 GiB. (Up to 0.3.176 the
+budget was "what it holds plus half the free space above the floor", worked out again for
+every copy, so each copy taken raised it and a node filled its disk down to the 5% floor.)
+When the rest of the machine fills the disk the automatic budget stops taking copies, and
+once less than the reserve is free it gives copies back (by the rule below) until the
+reserve is free again or nothing more can safely go. That is also what brings a node that
+filled its disk under an older release back to the reserve. A value you set in `max_bytes`
+always wins.
+
+**Over the budget.** A node that holds more than its budget (you lowered `max_bytes`,
+asked for copies back, or, with the automatic budget, the disk has less than the reserve
+free) takes nothing new and lets copies go until it is under it,
+most-copied first. A copy goes only when at least two other nodes hand over a chunk of it
+the node picks, there and then. The node announces that it no longer holds the copy, keeps
+the files one holder TTL (200 s) so nobody is refused meanwhile, and deletes them only if
+at least two other nodes still announce the copy by then; if another holder let go at the
+same moment it takes the copy back instead. The site is then one copy short and the
+network fills it from the two that are left, as it does when a node goes away. Copies the
+network has fewer than two others of, and copies the node is a paid (preferred) host for,
+are kept however far over the budget that leaves it. It looks at up to eight sites (and
+four striped sites) every 400 s.
+
+**Giving copies back on demand** is the holder's command (`hosting rm` is the owner's):
+
+```sh
+c0mpute hosting release --keep-gib 20   # hold at most 20 GiB for the network
+c0mpute hosting release --keep-gib 0    # give back everything that can be
+c0mpute hosting release                 # how far along it is
+c0mpute hosting release --cancel        # the budget is as configured again
+c0mpute hosting release --json          # the request and the worker's report
+```
+
+It writes `hosting/release.json` next to the catalog; the running worker reads it within
+a minute, with no restart, and it stands until `--cancel`. It is the same as a lower
+`max_bytes`: set that in the config to make it permanent. The worker writes what it holds,
+its budget and what the last pass did to `hosting/usage.json` once a minute, which is what
+the command and `c0mpute storage status` print:
+
+```
+request   hold at most 20.0 GiB (asked 3 min ago)
+hosting   holds 117.3 GiB of a 20.0 GiB budget (c0mpute hosting release); reported 40 s ago
+          OVER the budget by 97.3 GiB: taking no new copies and giving copies back
+          last pass (2 min ago): gave back 6.1 GiB in 9 copies (31.0 GiB since the worker started)
+          4.2 GiB waits for two other nodes to prove their copies (asked again every few minutes)
+          12.0 GiB is kept: fewer than two other nodes hold it, so letting go could lose it
+sweep     last ran 5 h ago: deleted 128344 chunks (117.0 GiB) of sites not held here
+```
+
+**Short of disk.** When the disk falls under the store's floor (20 GiB free, or a tenth of
+a small disk; `C0MPUTE_STORAGE_MIN_FREE_GB`) for any reason, the node lets go of copies
+other nodes also hold, most-held first and then largest, until it is back above it. This
+is the emergency rule, so one other holder is enough. It never gives up the last copy of
+anything.
+
+**The sweep.** Garbage collection runs when a node lets a site go: a holder TTL after the
+announcement it deletes the chunks no other site it holds uses. Chunks could still be
+left behind for good: by a copy that failed part way and was never tried again, by a site
+taken out of the catalog at startup because one chunk was missing, or by a restart during
+that wait. One laptop had 128,344 such files (117 GiB) while the network counted it as a
+holder of nothing. Now the worker journals every copy it lets go in the catalog file, so a
+restart finishes the job, and 30 minutes after it starts and every 6 hours after that it
+sweeps: for every site it knows of and does not hold (or a striped site it holds some
+groups of), it deletes the chunks on its disk when all of this is true:
+
+* the site's manifest is on this disk and names the chunk, so the chunk is known to be a
+  site's (the sweep never walks `shards/` deleting what it does not recognise: the
+  directory is shared with stored objects, job files and app snapshots, which have no
+  catalog here);
+* no site held here and no copy being received right now uses it (the same pin the
+  per-site collection respects: a copy under way skips chunks that are already on disk,
+  so they must not be deleted from under it);
+* no copy of that site was tried here in the last 24 hours, and the node is not a paid
+  host for it;
+* at least three other nodes announce the site (for a striped site, that group). When the
+  network is short of copies the chunks stay: this node may be the next to take the copy,
+  and then it does not have to fetch them again;
+* the chunk was written more than 24 hours ago;
+* no stored object names the same chunk.
+
+The manifest goes with the last chunk. The log line is `hosting: swept chunks no site
+held here uses` with the chunk count, MiB and sites, and the same numbers are in
+`hosting/usage.json`. `[hosting] sweep = false` turns the sweep off.
 
 Errors say which limit was hit and what to do (`--disks auto` for a free site over
 64 GiB, split the folder above 4 TiB). A hosting node logs the limit that made it

@@ -62,6 +62,7 @@ use tracing::{debug, info, warn};
 use crate::payments::{Micros, Payee};
 use proof::Receipt;
 pub mod pressure;
+pub mod upkeep;
 use replicas::{Action, ReplicaMap};
 use site::{Manifest, ManifestPart, PartRef, SiteManifest, SiteRecord};
 
@@ -87,11 +88,11 @@ const OVERLAP_CACHE: usize = 4096;
 /// `[hosting] max_bytes = 0` (the default): the budget follows the disk, see
 /// [`auto_budget`].
 pub const DEFAULT_MAX_BYTES: u64 = 0;
-/// Share of the free space above the free-disk floor an automatic budget may
-/// use, in percent. Half: a node listed on d1sks offers its disk, and at a
-/// quarter the network could not place three copies of a 600 GiB collection
-/// with 10 TB free across its disks (11-11). The free-disk floor still
-/// guards the rest.
+/// Share of the space above the reserve ([`c0mpute_store::auto_reserve`]) an
+/// automatic budget may use, in percent. Half: a node listed on d1sks offers
+/// its disk, and at a quarter the network could not place three copies of a
+/// 600 GiB collection with 10 TB free across its disks (11-11). See
+/// [`auto_budget`].
 pub const AUTO_BUDGET_PERCENT: u64 = 50;
 /// Most bytes of FREE sites a node holds for any one owner key, so one
 /// publisher cannot fill every volunteer's disk. Sites a node is a preferred
@@ -373,6 +374,11 @@ struct Catalog {
     /// here for a lower-id site (see [`Hosting::volunteer`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     shared: BTreeSet<String>,
+    /// Copies let go of whose chunks are still on disk (deleted a holder
+    /// TTL after the announcement): kept here so a restart during the wait
+    /// does not leave them for good (see [`upkeep`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gone: Vec<upkeep::Gone>,
 }
 
 struct Inner {
@@ -437,6 +443,8 @@ struct Inner {
     /// When this node last let copies go because the disk was under its
     /// floor (see [`Hosting::relieve_disk_pressure`]).
     pressure_at: std::sync::Mutex<Option<Instant>>,
+    /// The sweep, shedding over the budget, and the usage file ([`upkeep`]).
+    upkeep: upkeep::State,
     /// When this node first asked the announced holders of a site to prove
     /// their copies because it would otherwise take one itself (see
     /// [`Hosting::fill_due`]).
@@ -614,6 +622,12 @@ pub struct Options {
     /// start only after the check. Off by default (tests restart nodes and
     /// expect the catalog back when `start` returns); the worker turns it on.
     pub restore_in_background: bool,
+    /// Sweep the chunks of sites this node does not hold (see
+    /// [`Hosting::sweep_once`]). `None` (the default): never. Only a worker
+    /// turns it on: a publisher, a download or a test shares the chunk
+    /// store with whatever else runs on the machine and holds its own sites
+    /// in memory only.
+    pub sweep: Option<upkeep::Sweep>,
 }
 
 impl Default for Options {
@@ -638,6 +652,7 @@ impl Default for Options {
             sandbox_shared_sites: None,
             moderation: None,
             restore_in_background: false,
+            sweep: None,
         }
     }
 }
@@ -739,6 +754,7 @@ impl Hosting {
             short_since: std::sync::Mutex::new(HashMap::new()),
             over_since: std::sync::Mutex::new(HashMap::new()),
             pressure_at: std::sync::Mutex::new(None),
+            upkeep: upkeep::State::new(opts.sweep),
             unproven_since: std::sync::Mutex::new(HashMap::new()),
             proving: std::sync::Mutex::new(HashSet::new()),
             prove_slots: Semaphore::new(PROOF_SLOTS),
@@ -815,6 +831,8 @@ impl Hosting {
     /// still here.
     async fn restore_catalog(&self, catalog: Catalog) {
         let h = self;
+        // Copies let go before the restart whose chunks are still here.
+        h.0.catalog.write().await.gone = catalog.gone.clone();
         for (id, rec) in catalog.sites {
             match catalog.stripes.get(&id) {
                 Some(groups) => {
@@ -901,6 +919,7 @@ impl Hosting {
         self.spawn_repair();
         self.spawn_challenger();
         self.spawn_policy();
+        self.spawn_sweeper();
         self.0.net.register_rpc(RPC_RECORD, Arc::new(RecordRpc(self.clone())));
         Ok(())
     }
@@ -1209,18 +1228,22 @@ impl Hosting {
     }
 
     /// The most this node holds for the network right now: `[hosting]
-    /// max_bytes` when set, else [`auto_budget`] of the disk.
+    /// max_bytes` when set, else [`auto_budget`] of the disk; less when the
+    /// operator asked for copies back (`c0mpute hosting release`).
     pub async fn budget(&self) -> u64 {
         let held = self.held_bytes().await;
         self.budget_with(held)
     }
 
     fn budget_with(&self, held: u64) -> u64 {
-        if self.0.max_bytes > 0 {
-            return self.0.max_bytes;
-        }
-        let (free, total) = self.disk();
-        auto_budget(held, free, total)
+        let budget = if self.0.max_bytes > 0 {
+            self.0.max_bytes
+        } else {
+            let (free, total) = self.disk();
+            auto_budget(held, free, total)
+        };
+        // `c0mpute hosting release` lowers it without a restart.
+        budget.min(self.0.upkeep.keep())
     }
 
     /// Bytes this node can still take: within its budget, and leaving the
@@ -1559,6 +1582,8 @@ impl Hosting {
             self.repair_striped(rec).await;
         }
         self.relieve_disk_pressure().await;
+        self.shed_over_budget().await;
+        self.write_usage(false).await;
     }
 
     /// Give disk back when the machine runs short of it.
@@ -2125,8 +2150,11 @@ impl Hosting {
         // Copies still being fetched count: several sites admitted at once
         // each saw the same `held` and together went past the budget.
         let reserving = self.0.reserving.load(Ordering::Relaxed);
-        let held = self.held_bytes().await.saturating_add(reserving);
-        let budget = self.budget_with(held);
+        let on_disk = self.held_bytes().await;
+        let held = on_disk.saturating_add(reserving);
+        // The automatic budget is worked out from what is held, not from
+        // what is on its way: bytes not written yet are still free space.
+        let budget = self.budget_with(on_disk);
         if held + extra > budget {
             bail!(
                 "over this node's hosting budget ({} GiB held of {} GiB; set [hosting] max_bytes to change it)",
@@ -2579,6 +2607,7 @@ impl Hosting {
             }
             rec
         };
+        self.gone_add(&rec).await;
         self.save_catalog().await;
         self.announce_holding().await;
         info!(site = %site_id, groups = groups.len(), "hosting: released surplus groups");
@@ -2586,7 +2615,9 @@ impl Hosting {
         let grace = self.0.timing.holder_ttl;
         tokio::spawn(async move {
             tokio::time::sleep(grace).await;
-            h.collect_garbage(&rec, None).await;
+            if h.collect_garbage(&rec, None).await {
+                h.gone_done(&rec).await;
+            }
         });
     }
 
@@ -2599,6 +2630,7 @@ impl Hosting {
             cat.stripes.remove(site_id);
             cat.shared.remove(site_id);
         }
+        self.gone_add(&rec).await;
         self.save_catalog().await;
         // Tell the network first, and keep the chunks (still served to
         // fetches and challenges) until peers have certainly seen that we no
@@ -2612,9 +2644,12 @@ impl Hosting {
             tokio::time::sleep(grace).await;
             // Taken back in the meantime: keep everything.
             if h.0.catalog.read().await.sites.contains_key(&rec.site_id) {
+                h.gone_done(&rec).await;
                 return;
             }
-            h.collect_garbage(&rec, None).await;
+            if h.collect_garbage(&rec, None).await {
+                h.gone_done(&rec).await;
+            }
         });
         Ok(())
     }
@@ -2628,6 +2663,7 @@ impl Hosting {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, (rec.clone(), groups));
+        self.0.upkeep.note_attempt(&rec.site_id);
         Inflight(self.clone(), id)
     }
 
@@ -2658,9 +2694,11 @@ impl Hosting {
     }
 
     /// Delete chunks of `old` that no held site (and not `keep`) still uses.
-    async fn collect_garbage(&self, old: &SiteRecord, keep: Option<&Manifest>) {
+    /// False when it could not be done now (a chunk list is unreadable) and
+    /// is worth trying again.
+    async fn collect_garbage(&self, old: &SiteRecord, keep: Option<&Manifest>) -> bool {
         let Ok(old_manifest) = self.manifest(old).await else {
-            return;
+            return false;
         };
         let mut live: HashSet<String> = HashSet::new();
         if let Some(k) = keep {
@@ -2685,7 +2723,7 @@ impl Hosting {
             // Deleting on a partial view could take a chunk another site
             // still uses; leaving garbage is the safe side.
             warn!(site = %old.site_id, "hosting: garbage collection skipped, a site's chunk list is unreadable");
-            return;
+            return false;
         }
         let doomed = self.chunk_set(&old.site_id, &old_manifest).await;
         for h in doomed.into_iter().chain([old.manifest.clone()]) {
@@ -2695,6 +2733,7 @@ impl Hosting {
                 let _ = self.0.store.delete(&hash).await;
             }
         }
+        true
     }
 
     async fn save_catalog(&self) {
@@ -4433,10 +4472,25 @@ fn slice_chunk(i: u64, bytes: &[u8], start: u64, end_incl: u64) -> &[u8] {
     &bytes[from..to.max(from)]
 }
 
-/// The automatic hosting budget (`[hosting] max_bytes = 0`): what the node
-/// already holds plus [`AUTO_BUDGET_PERCENT`] of the free space above the
-/// free-disk floor. It follows the disk: a nearly full disk takes nothing new,
-/// a big empty one takes a lot.
+/// The automatic hosting budget (`[hosting] max_bytes = 0`):
+/// [`AUTO_BUDGET_PERCENT`] of the disk space that is neither someone else's
+/// nor the reserve. That space is what the node holds plus what is free,
+/// less [`c0mpute_store::auto_reserve`] (a fifth of the disk, 20 to
+/// 200 GiB).
+///
+/// So the budget stays where it is while the node fills it, and at the
+/// budget the disk still has the reserve free plus as much again as the
+/// node holds. Up to 0.3.176 it was "what is held plus half the free space
+/// above the 5% floor", worked out again on every admission: each copy
+/// taken raised the budget, and the node kept taking half of what was left
+/// until only the floor was (a 460 GiB laptop at 11 GiB free, 2026-12-06,
+/// c0mpute#760).
+///
+/// Never under what is held: when the rest of the machine fills the disk,
+/// an automatic budget stops taking copies. Giving them back is
+/// [`Hosting::shed_limit`]'s line (less than the reserve free, copies two
+/// others prove) and [`Hosting::relieve_disk_pressure`]'s (under the write
+/// floor).
 /// Whether [`Hosting::replicate_groups`] commits each group to the catalog
 /// (and announces it) as soon as it lands, rather than all at the end.
 ///
@@ -4461,10 +4515,13 @@ fn retry_wait(fails: u32, base: Duration, cap: Duration) -> Duration {
 }
 
 pub fn auto_budget(held: u64, disk_free: u64, disk_total: u64) -> u64 {
-    if disk_total == 0 {
+    if disk_total == 0 || disk_total == u64::MAX {
         return held + 5 * GIB_BYTES;
     }
-    held + disk_free.saturating_sub(free_disk_floor(disk_total)) / 100 * AUTO_BUDGET_PERCENT
+    // What would be free if this node held nothing, less the reserve.
+    let usable = held.saturating_add(disk_free).saturating_sub(c0mpute_store::auto_reserve(disk_total));
+    let share = (usable as u128 * AUTO_BUDGET_PERCENT as u128 / 100) as u64;
+    share.max(held)
 }
 
 /// A multiaddr string with a public IP over TCP.
@@ -4795,7 +4852,11 @@ struct Inflight(Hosting, u64);
 
 impl Drop for Inflight {
     fn drop(&mut self) {
-        self.0.0.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        let was = self.0.0.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        // The sweep leaves a site alone for its grace after the last try.
+        if let Some((rec, _)) = was {
+            self.0.0.upkeep.note_attempt(&rec.site_id);
+        }
     }
 }
 
@@ -5327,14 +5388,42 @@ mod tests {
     #[test]
     fn auto_budget_follows_the_disk() {
         let g = GIB_BYTES;
-        // 1.8 TiB disk with 57 GiB free: floor 50 GiB, its share of 7 GiB.
-        assert_eq!(auto_budget(0, 57 * g, 1843 * g), 7 * g / 100 * AUTO_BUDGET_PERCENT);
-        // Below the floor: nothing new.
+        // 1.8 TiB disk with 57 GiB free: under the 200 GiB reserve, nothing.
+        assert_eq!(auto_budget(0, 57 * g, 1843 * g), 0);
+        // Under the reserve with copies held: they stay, nothing new.
         assert_eq!(auto_budget(3 * g, 40 * g, 1843 * g), 3 * g);
-        // A big empty disk takes a lot.
-        assert!(auto_budget(0, 3000 * g, 4000 * g) > 700 * g);
+        // A big empty disk takes a lot: half of what is above the reserve.
+        assert_eq!(auto_budget(0, 3000 * g, 4000 * g), 1400 * g);
         // Unknown disk: the old 5 GiB.
         assert_eq!(auto_budget(0, 0, 0), 5 * g);
+        assert_eq!(auto_budget(g, u64::MAX, u64::MAX), 6 * g);
+    }
+
+    /// c0mpute#760: the budget was "held plus half the free space", worked
+    /// out again for every copy, so each copy taken raised it and a node
+    /// kept taking half of what was left until only the 5% floor was.
+    #[test]
+    fn auto_budget_stays_put_while_it_fills_and_leaves_the_reserve() {
+        let g = GIB_BYTES;
+        // A 460 GiB laptop with 128 GiB free and nothing held: a fifth of
+        // the disk (92 GiB) is the reserve, half of the other 36 the budget.
+        let (total, free0) = (460 * g, 128 * g);
+        let budget = auto_budget(0, free0, total);
+        assert_eq!(budget, 18 * g);
+        // Fill it copy by copy: the budget does not move.
+        let mut held = 0;
+        while held < budget {
+            held += g;
+            assert_eq!(auto_budget(held, free0 - held, total), budget, "at {} GiB held", held / g);
+        }
+        // Full: the disk still has the reserve and as much again as is held.
+        assert_eq!(free0 - held, 92 * g + 18 * g);
+        // Something else fills the disk: nothing new, and what is held stays.
+        assert_eq!(auto_budget(held, 30 * g, total), held);
+        // The same laptop as it was found: 117 GiB held, 11 GiB free.
+        assert_eq!(auto_budget(117 * g, 11 * g, total), 117 * g);
+        // A small VPS: 80 GiB disk, 50 free. Reserve 20, budget 15.
+        assert_eq!(auto_budget(0, 50 * g, 80 * g), 15 * g);
     }
 
     #[test]

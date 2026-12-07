@@ -122,11 +122,79 @@ fn hosting_room() -> Option<u64> {
     }
 }
 
+/// The storage cap this process's storage API runs with when the operator
+/// set none, and what was under `shards/` when it was worked out
+/// (`u64::MAX`: not worked out, e.g. the storage role is off).
+static AUTO_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static AUTO_CAP_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The file a worker writes its storage cap to, for `c0mpute storage status`.
+pub const STORAGE_CAP_FILE: &str = "storage-cap.json";
+
+/// The storage cap in force, as the worker last wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StorageCap {
+    pub cap_bytes: u64,
+    /// The node worked it out from the disk (no `[storage] cap_bytes`).
+    pub automatic: bool,
+    /// Bytes under `shards/` when the worker started.
+    pub used_bytes: u64,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+impl StorageCap {
+    /// What the worker using `root` last wrote, if anything.
+    pub fn read(root: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(root.join(STORAGE_CAP_FILE)).ok()?).ok()
+    }
+}
+
+/// Record the cap the storage API started with (`limit`) and say it in the
+/// log. With no `[storage] cap_bytes` that is the cap the node gave itself
+/// ([`c0mpute_store::default_cap`]): the listing then offers what is left
+/// of it, not the whole disk.
+pub fn note_storage_cap(storage: &StorageConfig, limit: Option<u64>, used: u64) {
+    let Some(cap) = limit else { return };
+    let automatic = storage.cap_bytes.is_none();
+    if automatic {
+        AUTO_CAP_USED.store(used, std::sync::atomic::Ordering::Relaxed);
+        AUTO_CAP.store(cap, std::sync::atomic::Ordering::Relaxed);
+        info!(
+            cap_gib = cap / (1 << 30),
+            used_gib = used / (1 << 30),
+            "storage: no [storage] cap_bytes set, so this node caps itself from the disk (it keeps a fifth of the disk free, 20 to 200 GiB)"
+        );
+    }
+    if used > cap {
+        warn!(
+            cap_gib = cap / (1 << 30),
+            used_gib = used / (1 << 30),
+            "storage: over the cap, taking no new objects (c0mpute storage status says what is held)"
+        );
+    }
+    let doc = StorageCap { cap_bytes: cap, automatic, used_bytes: used, at: unix_now() };
+    if let Ok(bytes) = serde_json::to_vec(&doc) {
+        let _ = std::fs::write(storage.root.join(STORAGE_CAP_FILE), bytes);
+    }
+}
+
 /// What this node offers: the operator's cap when set (minus what is already
-/// held), never more than the disk really has free.
+/// held), never more than the disk really has free. With no cap set, what is
+/// left of the cap the node gave itself ([`note_storage_cap`]).
 pub fn capacity(storage: &StorageConfig, used_bytes: u64) -> Capacity {
     let (disk_free, disk_total) = disk_for(&storage.root);
-    offered(storage.cap_bytes, used_bytes, disk_free, disk_total)
+    let auto = match AUTO_CAP.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => None,
+        cap => Some((cap, AUTO_CAP_USED.load(std::sync::atomic::Ordering::Relaxed))),
+    };
+    match (storage.cap_bytes, auto) {
+        (None, Some((cap, at_start))) => Capacity {
+            free_bytes: cap.saturating_sub(used_bytes.max(at_start)).min(disk_free),
+            total_bytes: disk_total,
+        },
+        (cap, _) => offered(cap, used_bytes, disk_free, disk_total),
+    }
 }
 
 fn offered(cap: Option<u64>, used: u64, disk_free: u64, disk_total: u64) -> Capacity {

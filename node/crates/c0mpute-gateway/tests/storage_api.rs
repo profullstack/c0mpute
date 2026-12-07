@@ -545,6 +545,7 @@ async fn object_over_the_limit_is_413() {
         Limits {
             max_object_bytes: 1024,
             disk_budget_bytes: None,
+            auto_cap: None,
         },
     )
     .await;
@@ -562,6 +563,7 @@ async fn exhausted_disk_budget_is_507() {
             max_object_bytes: u64::MAX,
             // 10 KiB of raw disk; a 50 KiB object at 1.4x needs 70 KiB.
             disk_budget_bytes: Some(10_240),
+            auto_cap: None,
         },
     )
     .await;
