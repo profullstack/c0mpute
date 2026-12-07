@@ -3,9 +3,11 @@
 # First-party, compiled into the c0mpute binary, OFF by default. Code:
 # node/crates/c0mpute-core/src/x402.rs. Docs: docs/x402-hosting.md.
 #
-# Charge bots for files this node's gateway serves. AI training crawlers
-# (GPTBot, ClaudeBot, CCBot, Bytespider, meta-externalagent, ...) fetching
-# hosted sites (/s/<site>/..., custom domains, optionally /storage/v1 reads)
+# Charge bots for what this node's gateway serves. AI training crawlers
+# (GPTBot, ClaudeBot, CCBot, Bytespider, meta-externalagent, ...) and SEO
+# resale crawlers (AhrefsBot, SemrushBot, ...) fetching hosted sites
+# (/s/<site>/..., custom domains), apps (/a/<app>/...) and optionally
+# /storage/v1 reads
 # get HTTP 402 with an x402 v2 offer, pay USDC through CoinPay straight to
 # the operator's wallet, and get a signed day pass. People, retrieval agents
 # (ChatGPT-User, Claude-User, PerplexityBot) and the network's own hosting
@@ -21,12 +23,12 @@
 [module]
 id          = "x402"
 name        = "x402 — charge bots for hosted files"
-version     = "0.3.176"
+version     = "0.3.177"
 kind        = "service"
 category    = "applications"
 status      = "available"
 builtin     = true
-description = "Sell day passes to AI training crawlers that fetch the sites and files your gateway serves: HTTP 402 with an x402 offer, paid in USDC through CoinPay to your own wallet. People and search/retrieval agents stay free. Off by default."
+description = "Sell day passes ($2 a day by default) to AI training and SEO crawlers that fetch the sites, apps and files your gateway serves: HTTP 402 with an x402 offer, paid in USDC through CoinPay to your own wallet. People and search/retrieval agents stay free. Off by default."
 author      = "Profullstack"
 license     = "MIT"
 homepage    = "https://c0mpute.com/plugins/x402"
@@ -47,10 +49,13 @@ cli = "c0mpute config"
 
 [module.config.defaults]
 enabled                 = false
-price_cents             = 100
+price_cents             = 200
 pass_minutes            = 1440
 max_days                = 30
 path                    = "/_x402/crawl"
 api_key_env             = "C0MPUTE_X402_COINPAY_KEY"  # env var NAME, not a key  gitleaks:allow
 gate_storage            = false
 charge_spoofed_browsers = false
+gate_apps               = true
+charge_headless         = false
+report                  = true
