@@ -186,6 +186,20 @@ are also the failover targets) and keeps the read-replica surface.
    gateway splicing `postgres://<gateway>:<port>` to it over a libp2p stream
    (the same transport as `apps.http`, without buffering). SNI or a
    per-database port picks the app. TLS terminates in Postgres.
+
+   **Private access for apps, shipped 2026-12-07 (#782).** Not a public port: an app on c0mpute
+   lists its databases in its record (`C0MPUTE_DATABASES=<link>=<db app id>`), and every node that
+   runs it gives the container `/run/c0mpute/db/<link>/.s.PGSQL.5432` (a read-only mount). Each
+   connection becomes a `/c0mpute/apps-sock/1.0.0` stream with `purpose: app` to the database's
+   primary of the moment, which admits it only when the database admits the app (same owner key,
+   or the app id in the database's `C0MPUTE_DB_CLIENTS`), the connecting node is a live holder
+   running that app's current version, and the epoch is the primary's; then the same socket and
+   `pg_hba` as streaming (password per login, superuser and replication role refused). Needs a
+   streaming database (the primary's socket only exists then). `c0mpute db grant <db> --app <app>`
+   makes a login and prints the `DATABASE_URL`. A public `postgres://` endpoint (this item as first
+   written) is still not built; note a new `tcp_port` record field would not be "ignored by older
+   nodes": they re-serialize records to verify them and would reject it, so it would have to ride
+   in env like the switches above.
 2. **Streaming replication between holders**: standbys run Postgres as hot
    standbys fed by WAL over a holder-to-holder libp2p stream (a tunnel to
    the primary's `127.0.0.1:5432`, `primary_conninfo` pointing at it).

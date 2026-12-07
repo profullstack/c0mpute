@@ -117,7 +117,9 @@ fn ctl(dir: &Path, id: &str) -> PathBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_streaming_app_tunnels_its_followers_and_fails_over_to_the_most_wal() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("c0mpute_core=info,c0mpute_net=warn")
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "c0mpute_core=info,c0mpute_net=warn".into()),
+        )
         .with_test_writer()
         .try_init();
     let tmp = tempdir().unwrap();
@@ -263,6 +265,67 @@ async fn a_streaming_app_tunnels_its_followers_and_fails_over_to_the_most_wal() 
         assert_eq!(&got, b"pg:hello");
         // Keep it open: a live replication connection.
         std::mem::forget(c);
+    }
+
+    // Private access: an app of the same owner that lists the database reaches
+    // the primary's socket from wherever it runs; another owner's app does not.
+    let app_spec = |name: &str, db: &str| AppSpec {
+        name: name.into(),
+        image: ImageSource::Pull { reference: format!("ghcr.io/profullstack/web@sha256:{}", "d".repeat(64)) },
+        port: 8080,
+        health_path: "/health".into(),
+        env: BTreeMap::from([(c0mpute_core::apps::record::DATABASES_ENV.to_string(), format!("main={db}"))]),
+        secrets_hash: None,
+        state_path: None,
+        snapshot_secs: 10,
+        memory_mb: 64,
+        millicpus: 100,
+        replicas: 2,
+        domains: vec![],
+        hosts: vec![],
+    };
+    let web = AppRecord::sign(&owner_key, app_spec("web", &id), 1).unwrap();
+    let stranger_key = libp2p::identity::Keypair::generate_ed25519();
+    let stranger = AppRecord::sign(&stranger_key, app_spec("snoop", &id), 1).unwrap();
+    owner.publish_record(web.clone()).await.unwrap();
+    owner.publish_record(stranger.clone()).await.unwrap();
+    let socket_of = |app: &str| -> Vec<PathBuf> {
+        dirs.iter().map(|d| ctl(d, app).join("db").join("main").join(".s.PGSQL.5432")).collect()
+    };
+    wait_for("the app's private database sockets", 60, || {
+        let socks = socket_of(&web.app_id);
+        async move { socks.iter().filter(|p| p.exists()).count() >= 1 }
+    })
+    .await;
+    // The database's node admits the app once gossip says the connecting node
+    // runs it (within an announcement of the app starting): retry until then.
+    for sock in socket_of(&web.app_id).into_iter().filter(|p| p.exists()) {
+        wait_for("the database answers the app", 30, || {
+            let sock = sock.clone();
+            async move {
+                let Ok(mut c) = tokio::net::UnixStream::connect(&sock).await else { return false };
+                if c.write_all(b"app1").await.is_err() {
+                    return false;
+                }
+                let mut got = [0u8; 7];
+                matches!(tokio::time::timeout(Duration::from_secs(10), c.read_exact(&mut got)).await, Ok(Ok(_))) && &got == b"pg:app1"
+            }
+        })
+        .await;
+    }
+    let log = std::fs::read_to_string(fake.join("log")).unwrap();
+    assert!(log.lines().any(|l| l.starts_with("create ") && l.contains("/run/c0mpute/db:ro") && l.contains(&web.app_id)), "the app's container gets the sockets");
+    wait_for("the stranger's sockets", 60, || {
+        let socks = socket_of(&stranger.app_id);
+        async move { socks.iter().any(|p| p.exists()) }
+    })
+    .await;
+    for sock in socket_of(&stranger.app_id).into_iter().filter(|p| p.exists()) {
+        let mut c = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let _ = c.write_all(b"let me in").await;
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(20), c.read_to_end(&mut got)).await.expect("closed, not hung");
+        assert!(got.is_empty(), "another owner's app not on the client list is refused (closed or reset): {got:?}");
     }
 
     // Containers: the primary's and both followers', with roles and mounts.

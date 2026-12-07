@@ -37,6 +37,16 @@ pub const DEFAULT_SNAPSHOT_SECS: u32 = 30;
 /// record field, because a record is verified by re-serializing it: an older
 /// node would drop a field it does not know and reject the signature.
 pub const REPLICATION_ENV: &str = "C0MPUTE_REPLICATION";
+/// Public env of an app that reaches databases privately (DIP 0047 phase 2):
+/// `C0MPUTE_DATABASES=notes=<db app id>,cache=<db app id>`. Each appears in
+/// the container as `/run/c0mpute/db/<name>/.s.PGSQL.5432`.
+pub const DATABASES_ENV: &str = "C0MPUTE_DATABASES";
+/// Public env of a database: app ids of another owner's apps allowed to
+/// reach it privately (`C0MPUTE_DB_CLIENTS=<app id>,<app id>`). The owner's
+/// own apps need no entry.
+pub const DB_CLIENTS_ENV: &str = "C0MPUTE_DB_CLIENTS";
+/// Most private database links one app may have.
+pub const MAX_DB_LINKS: usize = 8;
 
 /// Where the image comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +302,39 @@ impl AppRecord {
         self.state_path.is_some() && self.env.get(REPLICATION_ENV).is_some_and(|v| v == "stream")
     }
 
+    /// The databases this app reaches privately: `(name, db app id)`, well
+    /// formed ones only (a name is 1-32 of a-z, 0-9, '-' and '_').
+    pub fn db_links(&self) -> Vec<(String, String)> {
+        let Some(raw) = self.env.get(DATABASES_ENV) else { return Vec::new() };
+        let mut out: Vec<(String, String)> = Vec::new();
+        for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let Some((name, id)) = part.split_once('=') else { continue };
+            let (name, id) = (name.trim(), id.trim());
+            let name_ok = !name.is_empty()
+                && name.len() <= 32
+                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+            if name_ok && valid_app_id(id) && !out.iter().any(|(n, _)| n == name) {
+                out.push((name.to_string(), id.to_string()));
+            }
+        }
+        out.truncate(MAX_DB_LINKS);
+        out
+    }
+
+    /// May `client` (another app's record) reach this database privately?
+    /// Both sides must say so: the client lists this database, and it is
+    /// either the same owner's app or on this database's client list.
+    pub fn admits_client(&self, client: &AppRecord) -> bool {
+        if self.deleted || client.deleted || !client.db_links().iter().any(|(_, id)| *id == self.app_id) {
+            return false;
+        }
+        client.owner == self.owner
+            || self
+                .env
+                .get(DB_CLIENTS_ENV)
+                .is_some_and(|v| v.split(',').map(str::trim).any(|id| id == client.app_id))
+    }
+
     pub fn check_fields(&self) -> Result<()> {
         if self.v != 1 {
             bail!("unsupported app record version {}", self.v);
@@ -447,6 +490,26 @@ pub(crate) mod tests {
         assert!(valid_tag("demo:1.2-rc"));
         assert!(!valid_tag("--network=host"));
         assert!(!valid_tag("-t"));
+    }
+
+    #[test]
+    fn private_database_links_need_both_sides() {
+        let alice = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let bob = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let db = AppRecord::sign(&alice, spec("notes"), 1).unwrap();
+        let mut sp = spec("api");
+        sp.env.insert(DATABASES_ENV.into(), format!("notes={}, bad name=x, dup={0}, Upper={0}, gone=../../etc", db.app_id));
+        let api = AppRecord::sign(&alice, sp.clone(), 1).unwrap();
+        assert_eq!(api.db_links(), vec![("notes".to_string(), db.app_id.clone()), ("dup".to_string(), db.app_id.clone())]);
+        assert!(db.admits_client(&api), "the owner's own app that lists it");
+        let quiet = AppRecord::sign(&alice, spec("other"), 1).unwrap();
+        assert!(!db.admits_client(&quiet), "an app that does not list the database");
+        let theirs = AppRecord::sign(&bob, sp, 1).unwrap();
+        assert!(!db.admits_client(&theirs), "another owner's app, not on the client list");
+        let mut dsp = spec("notes");
+        dsp.env.insert(DB_CLIENTS_ENV.into(), format!("{} ,ffff", theirs.app_id));
+        let open = AppRecord::sign(&alice, dsp, 2).unwrap();
+        assert!(open.admits_client(&theirs), "on the database's client list");
     }
 
     pub fn spec(name: &str) -> AppSpec {

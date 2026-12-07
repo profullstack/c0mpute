@@ -42,6 +42,7 @@ const STREAM_TS: &str = include_str!("../../../../plugins/postgres/app/stream.ts
 /// otherwise: how its copies replicate, and whether commits wait for one.
 const REPLICATION_KEY: &str = c0mpute_core::apps::record::REPLICATION_ENV;
 const SYNC_KEY: &str = "DB_SYNC";
+const CLIENTS_KEY: &str = c0mpute_core::apps::record::DB_CLIENTS_ENV;
 
 pub const DEFAULT_GATEWAY: &str = "http://127.0.0.1:7777";
 const PASSWORD_KEY: &str = "POSTGRES_PASSWORD";
@@ -97,6 +98,11 @@ pub enum DbCmd {
         /// commit) or `off`. A redeploy without it keeps the current one.
         #[arg(long, value_parser = ["off", "on", "strict"])]
         sync: Option<String>,
+        /// App id of another owner's app allowed to reach this database
+        /// privately (repeatable; your own apps need none). `--client none`
+        /// clears the list; a redeploy without it keeps the current one.
+        #[arg(long = "client")]
+        clients: Vec<String>,
         #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
         gateway: String,
         /// Give up waiting for a healthy primary after this many seconds.
@@ -171,6 +177,28 @@ pub enum DbCmd {
         wait_secs: u64,
         #[arg(long, value_enum, default_value_t = KeyArg::Auto)]
         key: KeyArg,
+    },
+    /// Make a login for an app that reaches this database privately (from
+    /// inside c0mpute, without the public gateway; the database must stream:
+    /// `db create --replication stream`). Prints the DATABASE_URL to give the
+    /// app as a secret and the env line its deploy needs.
+    ///
+    ///   c0mpute db grant notes --app web
+    ///   c0mpute db grant notes --app 0123456789abcdef0123 --read-only
+    #[command(verbatim_doc_comment)]
+    Grant {
+        name: String,
+        /// The app: its name (deployed from this machine) or its app id.
+        #[arg(long)]
+        app: String,
+        /// Login role (default app_<app name or id>).
+        #[arg(long)]
+        role: Option<String>,
+        /// Reads only (pg_read_all_data); otherwise reads and writes.
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long, env = "C0MPUTE_GATEWAY", default_value = DEFAULT_GATEWAY)]
+        gateway: String,
     },
     /// Delete a database and its state everywhere (irreversible).
     Destroy {
@@ -465,14 +493,16 @@ struct Resources {
     /// `Some("stream")`/`Some("snapshot")` to change the mode, `None` to keep it.
     replication: Option<String>,
     sync: Option<String>,
+    /// Another owner's apps allowed in privately; empty keeps the list.
+    clients: Vec<String>,
 }
 
 /// The public env of a (re)deployed database: what the last record had for
 /// the replication mode and sync, changed only where a flag says so. A
 /// redeploy (a scale, an autoscale step) must never turn streaming off.
-fn db_env(prev: Option<&BTreeMap<String, String>>, replication: Option<&str>, sync: Option<&str>) -> Result<BTreeMap<String, String>> {
+fn db_env(prev: Option<&BTreeMap<String, String>>, replication: Option<&str>, sync: Option<&str>, clients: &[String]) -> Result<BTreeMap<String, String>> {
     let mut env = BTreeMap::new();
-    for k in [REPLICATION_KEY, SYNC_KEY] {
+    for k in [REPLICATION_KEY, SYNC_KEY, CLIENTS_KEY] {
         if let Some(v) = prev.and_then(|p| p.get(k)) {
             env.insert(k.to_string(), v.clone());
         }
@@ -501,7 +531,55 @@ fn db_env(prev: Option<&BTreeMap<String, String>>, replication: Option<&str>, sy
         Some(other) => bail!("--sync is off, on or strict, not {other}"),
         None => {}
     }
+    if clients.iter().any(|c| c == "none") {
+        env.remove(CLIENTS_KEY);
+    } else if !clients.is_empty() {
+        for c in clients {
+            if !c0mpute_core::apps::record::valid_app_id(c) {
+                bail!("--client takes an app id (20 hex characters), not {c}");
+            }
+        }
+        env.insert(CLIENTS_KEY.into(), clients.join(","));
+    }
     Ok(env)
+}
+
+/// A login role name from an app name or id: `app_` + lowercase letters,
+/// digits and `_`, at most 40 characters.
+fn grant_role(app: &str, role: Option<&str>) -> Result<String> {
+    let r = match role {
+        Some(r) => r.to_string(),
+        None => format!("app_{}", app.replace('-', "_")),
+    };
+    if r.is_empty() || r.len() > 40 || !r.starts_with(|c: char| c.is_ascii_lowercase()) || !r.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        bail!("role names are lowercase letters, digits and _, starting with a letter, at most 40 characters: {r}");
+    }
+    if r == "postgres" || r.starts_with("c0mpute_") || r.starts_with("pg_") {
+        bail!("{r} is reserved");
+    }
+    Ok(r)
+}
+
+/// The statements that make (or re-key) the login, and its URL inside the app.
+fn grant_sql(role: &str, password: &str, read_only: bool) -> Vec<String> {
+    let mut v = vec![
+        format!("DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') THEN CREATE ROLE {role}; END IF; END $$"),
+        format!("ALTER ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{password}'"),
+        format!("GRANT pg_read_all_data TO {role}"),
+    ];
+    if read_only {
+        v.push(format!("REVOKE pg_write_all_data FROM {role}"));
+        v.push(format!("ALTER ROLE {role} SET default_transaction_read_only = on"));
+    } else {
+        v.push(format!("GRANT pg_write_all_data TO {role}"));
+        v.push(format!("GRANT USAGE, CREATE ON SCHEMA public TO {role}"));
+        v.push(format!("ALTER ROLE {role} RESET default_transaction_read_only"));
+    }
+    v
+}
+
+fn private_url(role: &str, password: &str, link: &str) -> String {
+    format!("postgresql://{role}:{password}@localhost/postgres?host=/run/c0mpute/db/{link}")
 }
 
 fn millicpus(cpus: f64) -> Result<u32> {
@@ -571,7 +649,7 @@ async fn deploy_db(
         source: deploy::Source::Build(build.clone()),
         port: PORT,
         health_path: HEALTH.into(),
-        env: db_env(prev.as_ref().map(|r| &r.env), res.replication.as_deref(), res.sync.as_deref())?,
+        env: db_env(prev.as_ref().map(|r| &r.env), res.replication.as_deref(), res.sync.as_deref(), &res.clients)?,
         state_path: Some(STATE.into()),
         snapshot_secs: res.snapshot_secs,
         memory_mb: res.memory_mb,
@@ -767,6 +845,7 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             hosts,
             replication,
             sync,
+            clients,
             gateway,
             wait_secs,
             key,
@@ -779,6 +858,7 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                 hosts,
                 replication,
                 sync,
+                clients,
             };
             let id = deploy_db(&name, res, &gateway, Duration::from_secs(wait_secs), key).await?;
             println!("{id}");
@@ -1042,6 +1122,7 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                 hosts: prev.hosts.clone(),
                 replication: None,
                 sync: None,
+                clients: Vec::new(),
             };
             eprintln!(
                 "{name}: {} MiB / {} cpu / {} copies -> {} MiB / {} cpu / {} copies (redeploy; Postgres re-sizes from the memory limit)",
@@ -1054,6 +1135,46 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             );
             let id = deploy_db(&name, res, &gateway, wait, key).await?;
             println!("{id}");
+            Ok(())
+        }
+        DbCmd::Grant {
+            name,
+            app,
+            role,
+            read_only,
+            gateway,
+        } => {
+            let conn = DbConn::open(&name, &gateway)?;
+            let rec = deploy::load_owner(&name).record;
+            if let Some(r) = &rec
+                && r.env.get(REPLICATION_KEY).map(String::as_str) != Some("stream")
+            {
+                eprintln!("note: {name} does not stream yet; private access needs `c0mpute db create {name} --replication stream`");
+            }
+            let app_id = if c0mpute_core::apps::record::valid_app_id(&app) {
+                app.clone()
+            } else {
+                deploy::app_id_of(&app, &app_owner::unlock_remembered)
+            };
+            let role = grant_role(&app, role.as_deref())?;
+            let password = random_secret();
+            for q in grant_sql(&role, &password, read_only) {
+                conn.sql(&q, &[]).await.with_context(|| format!("creating the login {role}"))?;
+            }
+            let db_id = app_id_here(&name).unwrap_or_default();
+            let link = name.replace(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'), "_").chars().take(32).collect::<String>();
+            println!("DATABASE_URL={}", private_url(&role, &password, &link));
+            eprintln!();
+            eprintln!("login {role} ({}) on {name}. Give it to the app and redeploy it with the socket:", if read_only { "reads only" } else { "reads and writes" });
+            eprintln!("  c0mpute apps secrets set <app> DATABASE_URL='<the line above>'");
+            eprintln!("  c0mpute apps deploy ... --env C0MPUTE_DATABASES={link}={db_id}");
+            eprintln!("Inside the app: /run/c0mpute/db/{link}/.s.PGSQL.5432 (libpq host=/run/c0mpute/db/{link}).");
+            if let Some(r) = &rec {
+                eprintln!(
+                    "If app {app_id} is not signed by the key that owns {name}, also: c0mpute db create {name} --client {app_id}{}",
+                    r.env.get(CLIENTS_KEY).map(|c| format!(" (now: {c})")).unwrap_or_default()
+                );
+            }
             Ok(())
         }
         DbCmd::Destroy { name, yes, key } => {
@@ -1125,21 +1246,42 @@ mod tests {
             ("OTHER".to_string(), "dropped".to_string()),
         ]);
         // A scale or an autoscale step (no flags): streaming and sync stay.
-        let env = db_env(Some(&stream), None, None).unwrap();
+        let env = db_env(Some(&stream), None, None, &[]).unwrap();
         assert_eq!(env.get(REPLICATION_KEY).map(String::as_str), Some("stream"));
         assert_eq!(env.get(SYNC_KEY).map(String::as_str), Some("on"));
         assert!(!env.contains_key("OTHER"));
         // A new database, or an old one, stays on snapshots unless asked.
-        assert!(db_env(None, None, None).unwrap().is_empty());
-        assert!(db_env(Some(&BTreeMap::new()), None, None).unwrap().is_empty());
+        assert!(db_env(None, None, None, &[]).unwrap().is_empty());
+        assert!(db_env(Some(&BTreeMap::new()), None, None, &[]).unwrap().is_empty());
         // Turning it on, sync on top, and back off (sync goes with it).
-        let on = db_env(None, Some("stream"), Some("strict")).unwrap();
+        let on = db_env(None, Some("stream"), Some("strict"), &[]).unwrap();
         assert_eq!(on.get(SYNC_KEY).map(String::as_str), Some("strict"));
-        let off = db_env(Some(&on), Some("snapshot"), None).unwrap();
+        let off = db_env(Some(&on), Some("snapshot"), None, &[]).unwrap();
         assert!(off.is_empty());
-        assert!(db_env(Some(&on), None, Some("off")).unwrap().get(SYNC_KEY).is_none());
+        assert!(db_env(Some(&on), None, Some("off"), &[]).unwrap().get(SYNC_KEY).is_none());
         // Sync without streaming has nothing to wait for.
-        assert!(db_env(None, None, Some("on")).is_err());
+        assert!(db_env(None, None, Some("on"), &[]).is_err());
+    }
+
+    #[test]
+    fn grants_make_a_bounded_login_and_a_socket_url() {
+        assert_eq!(grant_role("web-api", None).unwrap(), "app_web_api");
+        assert_eq!(grant_role("x", Some("reporter")).unwrap(), "reporter");
+        for bad in ["Robert'); DROP", "postgres", "c0mpute_repl", "pg_monitor", "1abc"] {
+            assert!(grant_role("x", Some(bad)).is_err(), "{bad}");
+        }
+        let rw = grant_sql("app_web", "pw", false).join(";");
+        assert!(rw.contains("GRANT pg_write_all_data TO app_web") && rw.contains("NOSUPERUSER") && rw.contains("NOREPLICATION"));
+        let ro = grant_sql("app_web", "pw", true).join(";");
+        assert!(ro.contains("REVOKE pg_write_all_data") && ro.contains("default_transaction_read_only = on"));
+        assert_eq!(private_url("app_web", "pw", "notes"), "postgresql://app_web:pw@localhost/postgres?host=/run/c0mpute/db/notes");
+        // Clients carried and changed like the other keys.
+        let id = "0123456789abcdef0123".to_string();
+        let env = db_env(None, None, None, std::slice::from_ref(&id)).unwrap();
+        assert_eq!(env.get(CLIENTS_KEY), Some(&id));
+        assert_eq!(db_env(Some(&env), None, None, &[]).unwrap().get(CLIENTS_KEY), Some(&id));
+        assert!(db_env(Some(&env), None, None, &["none".into()]).unwrap().get(CLIENTS_KEY).is_none());
+        assert!(db_env(None, None, None, &["web".into()]).is_err());
     }
 
     #[test]

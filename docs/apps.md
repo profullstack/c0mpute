@@ -214,6 +214,16 @@ sockets with the host) or the best standby stopped streaming before the
 newest snapshot. Follower containers are not metered or probed for health in
 this release; a stopped one is restarted.
 
+### Private database sockets
+
+An app whose record sets `C0MPUTE_DATABASES=<link>=<db app id>[,...]` gets
+`/run/c0mpute/db/<link>/.s.PGSQL.5432` (read-only mount) on every node that
+runs it. Each connection there becomes a `/c0mpute/apps-sock/1.0.0` stream
+(`purpose: app`) to the database's current primary, admitted when the
+database admits the app (same owner, or the app id in the database's
+`C0MPUTE_DB_CLIENTS`), the connecting node runs the app, and the epoch is the
+primary's. See [postgres.md](postgres.md#private-access-from-apps-on-c0mpute).
+
 ## Changing where an app runs
 
 `c0mpute apps hosts` changes an app's host allowlist (and, with

@@ -233,10 +233,48 @@ c0mpute db status shop      # each copy's WAL position, and each standby's lag a
   reserved). Standby containers are not metered in this release; only the
   primary's use is billed, as before.
 
+## Private access from apps on c0mpute
+
+An app running on c0mpute can reach its database without the public gateway:
+a real Postgres connection (`psql`, any driver, ORMs, transactions, no 700 KiB
+or 15 s limits) to a Unix socket inside its container, carried over the
+c0mpute connection between the app's node and the database primary's node.
+The database must stream (`--replication stream`).
+
+```sh
+c0mpute db create notes --replication stream
+c0mpute db grant notes --app web                 # prints DATABASE_URL=postgresql://app_web:...@localhost/postgres?host=/run/c0mpute/db/notes
+c0mpute apps secrets set web DATABASE_URL='postgresql://app_web:...@localhost/postgres?host=/run/c0mpute/db/notes'
+c0mpute apps deploy . --name web --env C0MPUTE_DATABASES=notes=<notes app id>
+```
+
+Inside `web`, `/run/c0mpute/db/notes/.s.PGSQL.5432` is the database
+(`psql "$DATABASE_URL"`, or libpq `host=/run/c0mpute/db/notes`). It follows
+the primary through failovers: a new connection after a failover reaches the
+new primary.
+
+Who gets in, checked by the database primary's node on every connection:
+
+- the app lists the database in its signed record (`C0MPUTE_DATABASES=<link>=<db app id>`,
+  up to 8 links), and the app is signed by the database's owner key or is on
+  the database's client list (`c0mpute db create notes --client <app id>`,
+  repeatable; `--client none` clears it);
+- the connecting node really runs that app now (a live holder running the
+  version in its record), for the database's current primary epoch;
+- then Postgres wants the login's password (`db grant` makes one per app:
+  reads and writes, or `--read-only`). The superuser and the replication role
+  cannot log in over these sockets.
+
+Limits: an app node that runs apps in a VM per app (Kata) cannot share Unix
+sockets with the container, so the app gets no socket there (use the HTTP API).
+Account databases made on c0mpute.com are owned by the cloud node's key, so
+an app needs `--client` on the database, which today means the cloud node
+redeploying it (not exposed in the web API yet).
+
 ## Limits today (DIP 0047 phase 1)
 
-- **HTTP only.** No `postgres://` URL yet (phase 2), so no `psql` or
-  wire-protocol drivers. Requests up to 700 KiB, responses up to 5 MiB,
+- **HTTP from outside c0mpute.** No public `postgres://` URL; apps on
+  c0mpute get a real Postgres socket (above), everyone else the HTTP API. Requests up to 700 KiB, responses up to 5 MiB,
   12 s per statement.
 - **Failover can lose up to one snapshot interval** of writes (30 s by
   default; `--snapshot-secs`), unless the database streams
