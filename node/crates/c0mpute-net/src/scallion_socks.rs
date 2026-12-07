@@ -32,7 +32,7 @@
 //! and the circuit closes after its last one; nothing is cut mid-flight.
 //!
 //! This is NOT a VPN and makes no anonymity claim. It has had no independent
-//! security review and no multi-host testing. Spec:
+//! security review; multi-host tests only on the project's own hosts. Spec:
 //! docs/protocol/scallion-link.md.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

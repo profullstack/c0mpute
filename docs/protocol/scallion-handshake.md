@@ -3,7 +3,7 @@
 **Status:** a state machine with unit tests, now carried over libp2p streams
 by the experimental, off-by-default link layer
 ([scallion-link.md](scallion-link.md)). It has had no independent review and
-no multi-host testing. **Not a working VPN.** `c0mpute scallion doctor` still
+multi-host tests only on hosts of one operator ([results](scallion-multihost-results.md)). **Not a working VPN.** `c0mpute scallion doctor` still
 reports both client modes as not ready.
 
 Code: `c0mpute_net::scallion_handshake`.

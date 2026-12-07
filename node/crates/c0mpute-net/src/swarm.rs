@@ -571,6 +571,12 @@ pub struct NetworkConfig {
     /// Optional local chunk source — when peers request a chunk we hold,
     /// we serve it from here. None = serve nothing (read-only client).
     pub local_source: Option<Arc<dyn ChunkSource>>,
+    /// Reserve slots on circuit relays when not publicly reachable, so
+    /// peers can dial us through them (on by default; also off with
+    /// `C0MPUTE_DISABLE_RELAY=1`). A node that only dials out, like the
+    /// Scallion SOCKS5 client, turns it off: a reservation would make it
+    /// reachable, and listed, at a public circuit address.
+    pub relay_reservations: bool,
 }
 
 impl NetworkConfig {
@@ -581,7 +587,14 @@ impl NetworkConfig {
             bootstrap: vec![],
             listen: vec!["/ip4/0.0.0.0/tcp/0".parse().unwrap()],
             local_source: None,
+            relay_reservations: true,
         }
+    }
+
+    /// Never reserve a relay slot (see [`Self::relay_reservations`]).
+    pub fn without_relay_reservations(mut self) -> Self {
+        self.relay_reservations = false;
+        self
     }
 
     pub fn with_keypair(mut self, keypair: identity::Keypair) -> Self {
@@ -686,6 +699,7 @@ impl Libp2pNetwork {
             task.declared_public = true;
             task.relay_ready.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        task.no_relay_reservations = !config.relay_reservations;
         for addr in &config.listen {
             task.swarm
                 .lock()
@@ -1279,6 +1293,9 @@ struct SwarmTask {
     /// The operator declared a public address (`C0MPUTE_P2P_EXTERNAL` or
     /// [`Libp2pNetwork::add_external_address`]): public whatever AutoNAT says.
     declared_public: bool,
+    /// The caller turned relay reservations off
+    /// ([`NetworkConfig::relay_reservations`]).
+    no_relay_reservations: bool,
     /// When AutoNAT last said Public ([`PUBLIC_GRACE`]).
     last_public: Option<std::time::Instant>,
     /// Shared with the relay server's reservation gate: true while we hold
@@ -1443,6 +1460,7 @@ impl SwarmTask {
             relay_failed: HashMap::new(),
             nat_public: false,
             declared_public: false,
+            no_relay_reservations: false,
             last_public: None,
             relay_ready,
             conns: HashMap::new(),
@@ -2026,7 +2044,11 @@ impl SwarmTask {
         }
         let public = effectively_public(self.declared_public, self.nat_public, self.last_public.map(|t| t.elapsed()));
         if self.relay_listeners.contains_key(&relay)
-            || !wants_relay_reservation(relay_client_disabled(), public, self.relay_listeners.len())
+            || !wants_relay_reservation(
+                relay_client_disabled() || self.no_relay_reservations,
+                public,
+                self.relay_listeners.len(),
+            )
         {
             return;
         }

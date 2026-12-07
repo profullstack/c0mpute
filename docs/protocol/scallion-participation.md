@@ -110,6 +110,15 @@ On `c0mpute worker start`, when participation is on:
    remain, then a fresh one is signed, so a listed descriptor never gets close
    to expiry while the node is up.
 
+   A node whose relay is running (the carry opt-in) adds `"carry": true`
+   next to the descriptor. The descriptor only says which roles a node
+   would take, and every worker advertises guard and middle by default
+   without carrying anything; clients build circuits only through relays
+   whose latest ad says `"carry": true` (found missing on the live network,
+   issue #386 item 5). The flag is not inside the signed descriptor; it is
+   in the gossip message the sender signed, and a node that claims it falsely
+   only makes circuits through itself fail.
+
 A worker that does not participate sends its ad without the `scallion` field.
 
 ## What every node does with descriptors it hears

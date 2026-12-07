@@ -61,7 +61,7 @@ pub fn readiness(mode: ClientMode, components: VerifiedComponents) -> ModeReadin
     let mut blockers = Vec::new();
     if !components.encrypted_multihop_transport {
         blockers.push(
-            "layered-encrypted multi-hop transport exists only as an unaudited experiment (no independent review, no multi-host tests)",
+            "layered-encrypted multi-hop transport exists only as an unaudited experiment (no independent review; multi-host tests only on the project's own hosts, one operator)",
         );
     }
     if !components.opt_in_exit_policy {
@@ -105,7 +105,7 @@ pub fn implemented_pieces() -> Vec<&'static str> {
         "loopback-only SOCKS5 client (`c0mpute scallion start`, foreground): CONNECT by name or IPv4/IPv6, names resolved at the exit, UDP ASSOCIATE and BIND refused, fails closed with no direct fallback when no three-hop path exists",
         "client path lifecycle: a persisted guard set (rotated every 30 to 60 days), middle and exit ranked from passive timings of the client's own circuit builds with random slack and exploration, circuits retired for new streams after 10 minutes without cutting open streams",
         "experimental opt-in OpenVPN entry gateway (`c0mpute scallion openvpn on`, then `serve`, Linux only): a supervised stock `openvpn` server in an isolated network namespace, TCP sent through the SOCKS5 client over three-hop circuits, DNS answered by the gateway and resolved at the exit, UDP other than DNS dropped, IPv6 blocked, no direct fallback; the gateway sees each client's IP address; `c0mpute scallion openvpn profile` issues a per-device certificate profile",
-        "tested only in-process on loopback swarms: no multi-host, leak or adversarial testing yet",
+        "tested in-process on loopback swarms and across three hosts of one operator (leak and chaos checks, docs/protocol/scallion-multihost-results.md): no independent-operator or adversarial testing yet",
     ]
 }
 

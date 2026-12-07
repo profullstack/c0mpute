@@ -1,4 +1,4 @@
-# Scallion Network: threat model (v0.2, draft for review)
+# Scallion Network: threat model (v0.3, draft for review)
 
 **Status:** draft. Written before the data plane exists, so the design can be
 checked against it. It has not been reviewed by anyone outside the project.
@@ -11,6 +11,14 @@ new version, and the code that depends on it says which version it targets.
 v0.2 (issue #386 item 4) adds what path measurement, guard pinning and
 circuit rotation reveal and the new weaknesses they bring; see
 [Path measurement and guards](#path-measurement-and-guards).
+
+v0.3 (issue #386 item 5) brings the State column up to date with the code
+(the handshake, link, stream layer, exit and SOCKS5 client are wired to real
+libp2p connections), records what the multi-host leak and chaos runs showed
+([results](scallion-multihost-results.md), hosts of one operator only), and
+drops a stale weakness (streams and flow control now exist). No goal,
+non-goal or adversary changed. Review entry point:
+[review packet](scallion-review-packet.md).
 
 ## What Scallion is for
 
@@ -69,18 +77,18 @@ one link, can tell both who the client is and what they are talking to.
 
 | Adversary | Capability | Answer | State |
 |---|---|---|---|
-| Curious single relay | reads what it is given | layered encryption; telescoped build so each hop knows only its neighbours; per-link circuit ids | handshake implemented, not wired |
-| Network attacker on a link | read, drop, inject, replay | Noise NK per hop, AEAD, explicit sequence numbers with a sliding window | implemented, not wired |
-| Impersonator | answers in a relay's place | descriptor signed by the relay's libp2p identity; handshake bound to the peer id and the link id | implemented, not wired |
-| Later key theft | steals a relay static key | ephemeral-ephemeral key agreement in every handshake | implemented, not wired |
+| Curious single relay | reads what it is given | layered encryption; telescoped build so each hop knows only its neighbours; per-link circuit ids | wired over libp2p streams; tested in process and across three hosts of one operator |
+| Network attacker on a link | read, drop, inject, replay | Noise NK per hop, AEAD, explicit sequence numbers with a sliding window | wired; not reviewed |
+| Impersonator | answers in a relay's place | descriptor signed by the relay's libp2p identity; handshake bound to the peer id and the link id | wired; not reviewed |
+| Later key theft | steals a relay static key | ephemeral-ephemeral key agreement in every handshake | wired; not reviewed |
 | Colluding guard and exit | compare timing and volume | guard pinning limits how often a client meets a hostile guard; path selection requires distinct peers and distinct declared operators | guard pinning wired into the SOCKS5 client; operator claims are unverified and ASN is not checked |
 | Sybil operator | runs many relays under different labels | not solved. Declared operator and ASN are claims. Needs measured diversity, stake or reputation | open |
-| Lying relay | advertises speed or roles it does not have | routes ranked from the client's own passive measurements, never self-report; exit role only via signed descriptor | wired into the SOCKS5 client; earlier hops can still bias later ones (below) |
-| Malicious exit | reads or alters plaintext, attacks the destination | application TLS is the only defence for content; exit policy limits where an exit will connect | policy implemented, no exit service |
-| Malicious client | uses relays to attack third parties or the relay | exit policy (ports, public addresses only, no rebinding), per-circuit and per-peer quotas, abuse handling | policy implemented; quotas open |
-| Resource exhaustion | opens circuits, never finishes | bounded message sizes; per-peer and total circuit caps, a `Create` rate limit, idle and extend timeouts (`scallion_relay`). Bandwidth and byte quotas are still needed | partly; not wired |
+| Lying relay | advertises speed or roles it does not have, or claims to carry when it does not | routes ranked from the client's own passive measurements, never self-report; exit role only via signed descriptor | wired into the SOCKS5 client; earlier hops can still bias later ones (below) |
+| Malicious exit | reads or alters plaintext, attacks the destination | application TLS is the only defence for content; exit policy limits where an exit will connect | exit service enforces the policy (opt-in only) |
+| Malicious client | uses relays to attack third parties or the relay | exit policy (ports, public addresses only, no rebinding), per-circuit and per-peer quotas, abuse handling | policy enforced at the exit; circuit, link and stream caps; byte quotas and abuse handling open |
+| Resource exhaustion | opens circuits, never finishes | bounded message sizes; per-peer and total link and circuit caps, queued frames per link, idle, handshake and write timeouts (`scallion_link::LinkLimits`). Bandwidth and byte quotas are still needed | partly; wired |
 | Downgrade | forces an older or weaker protocol | one protocol version and one Noise pattern, named in the handshake prologue; no negotiation | implemented |
-| Local leak | DNS, IPv6 or an app bypassing the tunnel | SOCKS5 with remote DNS first; TUN with a kill switch later; leak tests gate release | not implemented |
+| Local leak | DNS, IPv6 or an app bypassing the tunnel | SOCKS5 with remote DNS first; TUN with a kill switch later; leak tests gate release | SOCKS5 with remote DNS implemented; multi-host leak checks passed on hosts of one operator; apps that resolve locally or ignore the proxy still leak; no TUN |
 | Traffic analysis | cell sizes, counts and timing | not addressed yet. Cells are not padded to a fixed size and there is no cover traffic | open |
 
 ## Known weaknesses of the current handshake design
@@ -92,8 +100,12 @@ Stated here so a reviewer does not have to find them:
   cells need a different layering and are a later version.
 - **A relay knows it is forwarding.** It is told its next hop when asked to
   extend, and so learns whether it is the last hop.
-- **One stream per circuit.** There is no stream multiplexing or flow control
-  yet; the payload is opaque bytes.
+- **Carrying is a claim outside the signed descriptor.** The `"carry": true`
+  flag rides in the gossip message the relay signed, not in the descriptor.
+  Before it existed (found on the live network in the multi-host runs) every
+  default worker looked like a usable guard and middle, and some like an
+  exit, while carrying nothing. A false claim only fails circuits through
+  the liar.
 - **No rekeying.** A circuit uses one set of keys for its life. Circuits must
   be short-lived until rekeying exists.
 - **Link-level destroy is unauthenticated.** Any hop can tear a circuit down.
