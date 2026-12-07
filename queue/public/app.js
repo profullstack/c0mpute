@@ -270,7 +270,14 @@ async function route() {
   how.hidden = !(onHow || !me || me.role === 'pending');
   loadLimits();
   if (onHow) requestAnimationFrame(() => how.scrollIntoView({ block: 'start' }));
-  if (onHow) { view.innerHTML = me ? `<p><a href="#/">&larr; Back to ${me.role === 'operator' ? 'the queue' : 'your conversions'}</a></p>` : ''; if (!me) await landing(); return; }
+  if (onHow) {
+    if (!me) return landing();
+    const back = Object.assign(document.createElement('a'), { href: '#/', textContent: me.role === 'operator' ? '\u2190 Back to the queue' : '\u2190 Back to your conversions' });
+    const p = document.createElement('p');
+    p.append(back);
+    view.replaceChildren(p);
+    return;
+  }
   if (!me) return landing();
   if (me.role === 'pending') {
     pending();
