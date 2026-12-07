@@ -8,6 +8,7 @@ import { gate, modelAllowed, modelMatches, monthKey, parsePolicyPatch, resetsAt,
 import { createGridStore, GridError } from "./store";
 import { gridGate, gridMeter, keyIdOf, paidFallbackChat, plainMessages, wantsPaidFallback, type GridDeps } from "./gateway";
 import { createGridService } from "./service";
+import { DEFAULT_GRID_KEY_CAP_USD } from "./policy";
 import { GRID_TOOLS, gridTool } from "./mcp";
 
 function memSql(): Sql & { db: Database } {
@@ -254,7 +255,7 @@ describe("paid fallback (c0mpute first, then Claude/OpenAI)", () => {
     expect(charges).toHaveLength(0);
   });
 
-  test("c0mpute fails: Claude answers, charged 2x list price before it is handed over, streamed as SSE", async () => {
+  test("c0mpute fails: Claude answers, charged 1.25x list price before it is handed over, streamed as SSE", async () => {
     const charges: Array<{ cost_usd: number; kind: string }> = [];
     const r = (await paidFallbackChat(
       textDeps(async () => {
@@ -271,11 +272,11 @@ describe("paid fallback (c0mpute first, then Claude/OpenAI)", () => {
     expect(text.trim().endsWith("data: [DONE]")).toBe(true);
     expect(charges).toHaveLength(1);
     expect(charges[0]!.kind).toBe("ai.fallback");
-    // Haiku 5.5: 1000 x $0.1/M + 1000 x $0.5/M = $0.0006, charged 2x.
-    expect(charges[0]!.cost_usd).toBeCloseTo(0.0012);
+    // Haiku 5.5: 1000 x $0.1/M + 1000 x $0.5/M = $0.0006, charged 1.25x.
+    expect(charges[0]!.cost_usd).toBeCloseTo(0.00075, 8);
     const m = sseMeter("auto");
     m.push(new TextEncoder().encode(text));
-    expect(m.result(0)).toMatchObject({ provider: "anthropic", charged_usd: 0.0012 });
+    expect(m.result(0)).toMatchObject({ provider: "anthropic", charged_usd: 0.00075 });
   });
 
   test("tool calls are not plain: the normal path keeps them", async () => {
@@ -318,6 +319,26 @@ describe("service + MCP", () => {
     await expect(s.createKey("u1", { org_id: "org_notmine123" })).rejects.toMatchObject({ status: 403 });
     await expect(s.usage("u1", "bogus")).rejects.toMatchObject({ status: 400 });
     expect((await s.usage("u1", "account")).totals.requests).toBe(0);
+  });
+
+  test("a new key with no cap gets the $25 default; null or \"none\" means uncapped; an explicit cap wins", async () => {
+    const s = svc();
+    const d = await s.createKey("u1", { label: "default" });
+    expect(d.policy.monthly_cap_usd).toBe(DEFAULT_GRID_KEY_CAP_USD);
+    expect(DEFAULT_GRID_KEY_CAP_USD).toBe(25);
+    expect(d.default_cap).toBe(true);
+    expect(d.note).toContain("Monthly cap $25");
+    expect((await s.key("u1", d.id)).remaining_usd).toBe(25);
+    const n = await s.createKey("u1", { label: "uncapped", monthly_cap_usd: null });
+    expect(n.policy.monthly_cap_usd).toBeNull();
+    expect(n.default_cap).toBe(false);
+    expect((await s.createKey("u1", { monthly_cap_usd: "none" })).policy.monthly_cap_usd).toBeNull();
+    expect((await s.createKey("u1", { monthly_cap_usd: 7, fallback: "paid" })).policy).toMatchObject({ monthly_cap_usd: 7, fallback: "paid" });
+    // Other fields alone still get the default cap.
+    expect((await s.createKey("u1", { allowed_models: ["auto:*"] })).policy).toMatchObject({ monthly_cap_usd: 25, allowed_models: ["auto:*"] });
+    await expect(s.createKey("u1", { monthly_cap_usd: "lots" })).rejects.toMatchObject({ status: 400 });
+    // Keys with no policy (legacy) stay unlimited: nothing is written for them.
+    expect(parsePolicyPatch({ monthly_cap_usd: "none" })).toEqual({ monthly_cap_usd: null });
   });
 
   test("MCP tools: listed with schemas, and they talk", async () => {

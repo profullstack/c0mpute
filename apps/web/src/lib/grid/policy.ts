@@ -7,6 +7,8 @@
 //
 // Pure: no database, no network (store.ts and server.ts wire those).
 
+import { MARKUP } from "../ai/text";
+
 export type FallbackMode = "off" | "paid";
 
 export type KeyPolicy = {
@@ -28,6 +30,14 @@ export type OrgRole = "owner" | "admin" | "member";
 export type UsageRow = { model: string; provider: string; requests: number; prompt_tokens: number; completion_tokens: number; cost_usd: number };
 
 export const MAX_CAP_USD = 100_000;
+/**
+ * The monthly cap a NEW Grid key gets when its creator names none (POST
+ * /api/v1/grid/keys, `c0mpute grid setup`, MCP grid_key_create): $25, so a
+ * leaked or runaway coding-agent key cannot drain a balance. Pass
+ * monthly_cap_usd: null (or "none") for no cap. Keys made before this, and
+ * keys with no Grid policy, keep no cap (DIP 0054).
+ */
+export const DEFAULT_GRID_KEY_CAP_USD = 25;
 export const MAX_ALLOWED_MODELS = 50;
 export const MAX_PATTERN_LEN = 120;
 
@@ -74,7 +84,7 @@ export function parsePolicyPatch(raw: unknown): PolicyPatch | string {
   const out: PolicyPatch = {};
   if ("monthly_cap_usd" in b) {
     const v = b.monthly_cap_usd;
-    if (v === null) out.monthly_cap_usd = null;
+    if (v === null || (typeof v === "string" && /^(none|null|off|unlimited)$/i.test(v.trim()))) out.monthly_cap_usd = null;
     else {
       const n = Number(v);
       if (typeof v === "boolean" || !Number.isFinite(n) || n < 0 || n > MAX_CAP_USD) return `monthly_cap_usd: a number from 0 to ${MAX_CAP_USD}, or null for no cap`;
@@ -101,7 +111,7 @@ export function parsePolicyPatch(raw: unknown): PolicyPatch | string {
     else out.org_id = v;
   }
   if ("fallback" in b) {
-    if (b.fallback !== "off" && b.fallback !== "paid") return 'fallback: "off" (c0mpute only) or "paid" (c0mpute first, then OpenAI or Claude, billed to you at 2x list price)';
+    if (b.fallback !== "off" && b.fallback !== "paid") return `fallback: "off" (c0mpute only) or "paid" (c0mpute first, then OpenAI or Claude, billed to you at ${MARKUP}x list price)`;
     out.fallback = b.fallback;
   }
   if (!Object.keys(out).length) return "nothing to change: send monthly_cap_usd, allowed_models, org_id or fallback";

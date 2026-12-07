@@ -2,7 +2,7 @@
 // Pure apart from the deps passed in.
 
 import { GridError, type GridStore } from "./store";
-import { MAX_CAP_USD, monthKey, parsePolicyPatch, resetsAt, totals, type KeyPolicy } from "./policy";
+import { DEFAULT_GRID_KEY_CAP_USD, MAX_CAP_USD, monthKey, parsePolicyPatch, resetsAt, totals, type KeyPolicy } from "./policy";
 
 export type KeyInfo = { id: string; label: string; prefix: string; created_at: string; last_used_at: string | null };
 
@@ -59,18 +59,25 @@ export function createGridService(d: GridServiceDeps) {
       return { ...k, ...(await withSpend(await d.store.policy(keyId), keyId)) };
     },
 
-    /** A new API key with its policy set in the same call (the key is shown once). */
+    /**
+     * A new API key with its policy set in the same call (the key is shown
+     * once). With no monthly_cap_usd it gets DEFAULT_GRID_KEY_CAP_USD ($25);
+     * monthly_cap_usd: null (or "none") makes it uncapped.
+     */
     async createKey(userId: string, raw: unknown) {
       const b = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
       const label = typeof b.label === "string" && b.label.trim() ? b.label.trim().slice(0, 80) : "grid key";
       const { label: _l, ...rest } = b;
-      const patch = Object.keys(rest).length ? parsePolicyPatch(rest) : null;
+      const defaulted = !("monthly_cap_usd" in rest);
+      const patch = parsePolicyPatch(defaulted ? { ...rest, monthly_cap_usd: DEFAULT_GRID_KEY_CAP_USD } : rest);
       if (typeof patch === "string") throw bad(patch);
-      if (patch?.org_id && !(await d.store.role(patch.org_id, userId))) throw new GridError(403, "not_a_member", `you are not a member of ${patch.org_id}`);
+      if (patch.org_id && !(await d.store.role(patch.org_id, userId))) throw new GridError(403, "not_a_member", `you are not a member of ${patch.org_id}`);
       const key = await d.createKey(userId, label);
       const keyId = d.keyIdOf(key);
-      const policy = patch ? await d.store.setPolicy(userId, keyId, patch) : null;
-      return { key, id: keyId, label, policy, note: "Shown once. Use it as Authorization: Bearer <key> (or x-api-key for /v1/messages)." };
+      const policy = await d.store.setPolicy(userId, keyId, patch);
+      const capNote =
+        policy.monthly_cap_usd == null ? "No monthly cap." : `Monthly cap $${policy.monthly_cap_usd}${defaulted ? " (the default for new keys; pass monthly_cap_usd: null for none, or a number)" : ""}.`;
+      return { key, id: keyId, label, policy, default_cap: defaulted, note: `Shown once. Use it as Authorization: Bearer <key> (or x-api-key for /v1/messages). ${capNote}` };
     },
 
     async setPolicy(userId: string, keyId: string, raw: unknown) {

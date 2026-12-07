@@ -21,7 +21,8 @@ import { chatMosh } from "@/lib/mosh/server";
 import { shellNodeOf } from "@/lib/chat/shell-connect";
 import { storeChatTurn } from "@/lib/store/server";
 import { gridGate, gridMeter, paidFallbackChat, wantsPaidFallback, type GridCtx } from "@/lib/grid/gateway";
-import { gridDeps } from "@/lib/grid/server";
+import { gridDeps, gridToolFallbackDeps } from "@/lib/grid/server";
+import { toolChatWithPaidFallback } from "@/lib/grid/tool-fallback";
 import { aiTextDeps } from "@/lib/ai/server";
 import { fineTunedChatResponse } from "@/lib/train/server";
 
@@ -150,6 +151,13 @@ async function serve(req: Request, user: ChatUser, raw: Record<string, unknown> 
   // own tool loop, so server-side plugins, resumable runs and the multi-step
   // router stay out of it. Only tool-capable models take it; never dropped.
   if (parsed.tooling) {
+    // Paid fallback for tool calls (DIP 0054): Claude Code / Codex on a key
+    // with fallback "paid" get c0mpute first with the short wait, then OpenAI
+    // or Claude with the same tools, billed at MARKUP (1.25x) list price.
+    if (raw && wantsPaidFallback(grid, raw)) {
+      const upstream = infernetFor(billingSubject(user));
+      return toolChatWithPaidFallback(await gridToolFallbackDeps(upstream, parsed, raw.model), { id: user.id, coinpay_sub: user.coinpay_sub ?? null }, raw, parsed, req.signal);
+    }
     return toolChatResponse({ upstream: infernetFor(billingSubject(user)), req: parsed, rawModel: raw?.model, signal: req.signal });
   }
 
@@ -161,7 +169,8 @@ async function serve(req: Request, user: ChatUser, raw: Record<string, unknown> 
   // Paid fallback (DIP 0054): a key with fallback "paid" (or a body with
   // c0mpute_fallback: "paid") gets plain text chats c0mpute first, then OpenAI
   // or Claude when the network fails or is slow (lib/ai/fallback.ts), billed
-  // to the person at 2x list price. Tool calls, plugins and runs stay on c0mpute.
+  // to the person at MARKUP (1.25x) list price. Tool calls take their own
+  // fallback above; plugins and runs stay on c0mpute.
   if (raw && wantsPaidFallback(grid, raw) && !parsed.tooling && !withPlugins && raw.resumable !== true && raw.mosh !== true) {
     const r = await paidFallbackChat(aiTextDeps(), { id: user.id, coinpay_sub: user.coinpay_sub ?? null }, raw, { stream: !!parsed.stream });
     if (r) return r;

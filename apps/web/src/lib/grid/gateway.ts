@@ -121,7 +121,7 @@ export function plainMessages(messages: unknown): AiMessage[] | null {
   return out.length ? out : null;
 }
 
-/** Should this call take the paid-fallback route? Only plain text chats on a key (or request) that asked for it. */
+/** Should this call take a paid-fallback route (plain chats: paidFallbackChat; tool calls: tool-fallback.ts)? Only on a key (or request) that asked for it. */
 export function wantsPaidFallback(ctx: GridCtx | null, raw: Record<string, unknown> | null): boolean {
   const ask = raw?.c0mpute_fallback;
   if (ask === "off" || ask === false) return false;
@@ -130,8 +130,8 @@ export function wantsPaidFallback(ctx: GridCtx | null, raw: Record<string, unkno
 
 /**
  * Answer a plain chat c0mpute first, then OpenAI or Claude, billed to the
- * person (the network bills its own tokens; a paid answer costs 2x its list
- * price, charged before it is handed over). Returns null when the chat is
+ * person (the network bills its own tokens; a paid answer costs MARKUP (1.25x)
+ * its list price, charged before it is handed over). Returns null when the chat is
  * not plain text (the caller goes on down the normal path).
  */
 export async function paidFallbackChat(

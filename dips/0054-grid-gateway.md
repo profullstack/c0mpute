@@ -61,12 +61,33 @@ with `fallback: "paid"`, or a body with `c0mpute_fallback: "paid"`, sends
 plain text chats through `lib/ai/text.ts` (`aiText`) and so through
 `lib/ai/fallback.ts`: c0mpute gets a short first-token wait (20 s, or 40 s
 across models), then the paid providers in rotation. The person pays: the
-network bills its own tokens, a paid answer is charged 2x its list price
-(Infernet usage kind `ai.fallback`) before it is handed over, and only a
-person whose balance covers the worst case gets the fallback at all. The
-answer carries `x_c0mpute_billed` and `x-c0mpute-provider`. Tool calls,
-plugins, resumable runs and moshscript stay on c0mpute (`fallback.ts` is
-text only). `c0mpute_fallback: "off"` turns it off per request.
+network bills its own tokens, a paid answer is charged **1.25x its list
+price** (`MARKUP` in `lib/ai/text.ts`, the one constant every path reads; the
+same 25% margin as GPU rentals; was 2x until 2026-12-07) as Infernet usage
+kind `ai.fallback` before it is handed over, and only a person whose balance
+covers the worst case gets the fallback at all. The answer carries
+`x_c0mpute_billed` and `x-c0mpute-provider`. `c0mpute_fallback: "off"` turns
+it off per request. Plugins, resumable runs and moshscript stay on c0mpute.
+
+Tool calls (Claude Code through `/v1/messages`, Codex, any client sending
+OpenAI `tools`) take `lib/grid/tool-fallback.ts`: the normal c0mpute tool
+path first, cut off after `C0MPUTE_AI_BUDGET_MS` (default 40 s) when a paid
+provider can take over, then OpenAI (`/v1/chat/completions` with the
+client's own messages and tools, `AI_OPENAI_MODEL`, default gpt-5-mini) or
+Anthropic (the same request mapped to Messages: tool_calls become tool_use,
+role "tool" becomes tool_result; `AI_ANTHROPIC_MODEL`, default
+claude-haiku-5-5), taking turns call by call and skipping a provider with
+no key or that fails. Same billing as above (1.25x, charged first), same
+balance check. A 4xx from the network (402 balance, 400 bad request) is
+final and never paid over.
+
+Default cap. A key created through the Grid (`POST /api/v1/grid/keys`,
+`c0mpute grid setup`, MCP `grid_key_create`) with no `monthly_cap_usd`
+gets **$25 a month** (`DEFAULT_GRID_KEY_CAP_USD`), so a leaked or runaway
+coding-agent key cannot drain a balance. `monthly_cap_usd: null` (or the
+string `"none"`; `--cap none` on the CLI) makes it uncapped; any number wins.
+Keys made before 2026-12-07 and keys with no Grid policy (plain
+`/api/v1/keys`) are unchanged: no policy, no cap, no surprise 429.
 
 Teams. An owner creates a team with an optional cap; members (added by
 account id or DID) attach their own keys to it; usage is recorded under the
@@ -82,7 +103,7 @@ admins or deletes the team. A member who leaves has their keys detached.
   manage policies (they must not raise their own caps).
 - MCP: `grid_keys`, `grid_key_create`, `grid_key_policy`, `grid_usage`,
   `grid_orgs`, `grid_org_create`, `grid_org_member_add`.
-- CLI: `c0mpute grid setup [--client claude|codex|all] [--cap N]
+- CLI: `c0mpute grid setup [--client claude|codex|all] [--cap N|none]
   [--models ..] [--fallback paid] [--apply]`, `grid keys`, `grid policy`,
   `grid usage`, `grid orgs`, `grid org-create`. Setup writes
   `~/.c0mpute/grid/claude-code.env` (ANTHROPIC_BASE_URL,
@@ -92,8 +113,10 @@ admins or deletes the team. A member who leaves has their keys detached.
 
 ## Not in this DIP
 
-- Paid fallback for tool calls (Claude Code always sends tools). That needs
-  a tool-capable passthrough to the provider; until then Claude Code on
-  c0mpute runs on the network only, at the network's speed.
-- Default caps for new keys and the fallback markup are pricing decisions
-  (currently: no default cap, 2x list price).
+- Streaming token-by-token from the paid provider on the tool path: the
+  paid answer is fetched whole, charged, then sent as OpenAI SSE chunks
+  (the network's own tool path already works this way).
+
+Decided 2026-12-07: default cap $25 for new Grid keys; fallback markup 1.25x
+list price; tool calls fall back too; OPENAI_API_KEY in prod so the paid
+legs alternate OpenAI and Anthropic.
