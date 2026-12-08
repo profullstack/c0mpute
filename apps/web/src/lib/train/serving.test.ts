@@ -13,6 +13,7 @@ import {
   parseGrant,
   priceFrom,
   sealKeys,
+  ndjsonEvents,
   ServeError,
   servingMaster,
   type GatewayAnswer,
@@ -162,7 +163,7 @@ describe("responses", () => {
   });
 });
 
-function harness(o: { gateway?: (b: Record<string, unknown>) => GatewayAnswer; noGateway?: boolean; balance?: number | null; granted?: boolean } = {}) {
+function harness(o: { gateway?: (b: Record<string, unknown>, opts?: { stream?: boolean }) => GatewayAnswer; noGateway?: boolean; balance?: number | null; granted?: boolean } = {}) {
   const master = servingMaster("33".repeat(32), "")!;
   const store = createTrainStore(memSql());
   const weights = randomBytes(64);
@@ -172,7 +173,7 @@ function harness(o: { gateway?: (b: Record<string, unknown>) => GatewayAnswer; n
   const calls: Record<string, unknown>[] = [];
   const charges: { idem_key: string; kind: string; cost_usd: number; provider: string }[] = [];
   let held = false;
-  const gw = o.gateway ?? ((b: Record<string, unknown>): GatewayAnswer => {
+  const gw = o.gateway ?? ((b: Record<string, unknown>, _opts?: { stream?: boolean }): GatewayAnswer => {
     if (b.adapter_files) held = true;
     if (!held) return { status: 409, body: { ok: false, error: "adapter_unknown" } };
     return { status: 200, body: { ok: true, text: "answer", tokens: 4, job_id: `job${calls.length}`, worker_peer_id: "12D3KooWAbCdEfGhJkLmNpQrStUvWxYz123456789abcdefghijk" } };
@@ -188,9 +189,9 @@ function harness(o: { gateway?: (b: Record<string, unknown>) => GatewayAnswer; n
     },
     gateway: o.noGateway
       ? null
-      : async (b) => {
+      : async (b, _signal, opts) => {
           calls.push(b);
-          return gw(b);
+          return gw(b, opts);
         },
     price: async () => ({ inPerM: 1, outPerM: 2 }),
     balance: async () => (o.balance === undefined ? 10 : o.balance),
@@ -221,7 +222,7 @@ describe("serving a fine-tune (fake gateway, no network)", () => {
     const h = harness();
     await h.grant();
     const r1 = await h.svc.chat(user, JOB, MODEL, ask());
-    expect(r1.answer.text).toBe("answer");
+    expect(r1.answer!.text).toBe("answer");
     expect(h.calls).toHaveLength(1);
     const b1 = h.calls[0]!;
     const want = adapterDigest({ "adapter_model.safetensors": h.weights, "adapter_config.json": h.config });
@@ -244,7 +245,7 @@ describe("serving a fine-tune (fake gateway, no network)", () => {
     expect(h.charges[0]!.kind).toBe("chat.adapter");
     expect(h.charges[0]!.idem_key).toBe(`ft:${JOB.id}:job1`);
     expect(h.charges[0]!.provider).toBe("c0mpute:12D3KooWAbCdEfGhJkLmNpQrStUvWxYz123456789abcdefghijk");
-    expect(h.charges[0]!.cost_usd).toBeCloseTo((r1.answer.promptTokens * 1 + 4 * 2) / 1e6, 9);
+    expect(h.charges[0]!.cost_usd).toBeCloseTo((r1.answer!.promptTokens * 1 + 4 * 2) / 1e6, 9);
   });
 
   test("a gateway that forgot the adapter (restart) gets the files again", async () => {
@@ -253,7 +254,7 @@ describe("serving a fine-tune (fake gateway, no network)", () => {
     await h.svc.chat(user, JOB, MODEL, ask());
     h.setHeld(false);
     const r = await h.svc.chat(user, JOB, MODEL, ask());
-    expect(r.answer.text).toBe("answer");
+    expect(r.answer!.text).toBe("answer");
     expect(h.calls.map((c) => !!c.adapter_files)).toEqual([true, false, true]);
   });
 
@@ -285,6 +286,125 @@ describe("serving a fine-tune (fake gateway, no network)", () => {
     expect((await err(h.svc.chat(user, JOB, MODEL, ask())))?.slice(0, 2)).toEqual([402, "insufficient_balance"]);
     expect((await err(h.svc.chat({ id: "u1", coinpay_sub: null }, JOB, MODEL, ask())))?.slice(0, 2)).toEqual([402, "payment_required"]);
     expect(h.calls).toHaveLength(0);
+  });
+});
+
+const WORKER = "12D3KooWAbCdEfGhJkLmNpQrStUvWxYz123456789abcdefghijk";
+
+/** SSE text -> the JSON chunks (and "[DONE]"). */
+function chunks(sse: string): Array<Record<string, unknown> | "[DONE]"> {
+  return sse
+    .split("\n\n")
+    .filter((l) => l.startsWith("data: "))
+    .map((l) => (l === "data: [DONE]" ? "[DONE]" : (JSON.parse(l.slice(6)) as Record<string, unknown>)));
+}
+
+describe("token streaming (stream: true)", () => {
+  // A gateway that streams: deltas as the worker writes them, then done.
+  function streaming(lines: Array<Record<string, unknown>>, gate?: Promise<void>) {
+    const asked: Array<{ stream?: boolean } | undefined> = [];
+    const gateway = (_b: Record<string, unknown>, opts?: { stream?: boolean }): GatewayAnswer => {
+      asked.push(opts);
+      if (!opts?.stream) return { status: 200, body: { ok: true, text: "whole", tokens: 1, job_id: "j", worker_peer_id: WORKER } };
+      return {
+        status: 200,
+        body: {},
+        events: (async function* () {
+          for (const [i, l] of lines.entries()) {
+            if (i === 1 && gate) await gate;
+            yield l;
+          }
+        })(),
+      };
+    };
+    return { asked, gateway };
+  }
+
+  test("deltas go out as chat.completion.chunks as they arrive; billed once on done", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const g = streaming(
+      [
+        { type: "delta", text: "Charge " },
+        { type: "delta", text: "for " },
+        { type: "delta", text: "value." },
+        { type: "done", ok: true, text: "Charge for value.", tokens: 4, job_id: "jobS", worker_peer_id: WORKER },
+      ],
+      gate,
+    );
+    const h = harness({ gateway: g.gateway });
+    await h.grant();
+    const r = await h.svc.chat(user, JOB, MODEL, ask({ stream: true, stream_options: { include_usage: true } }));
+    expect(g.asked[0]).toEqual({ stream: true });
+    expect(r.answer).toBeNull();
+    const reader = r.sse!.getReader();
+    const dec = new TextDecoder();
+    // The first token is readable while the worker is still writing the rest.
+    const first = chunks(dec.decode((await reader.read()).value));
+    expect((first[0] as { choices: Array<{ delta: unknown }> }).choices[0]!.delta).toEqual({ role: "assistant", content: "Charge " });
+    expect(h.charges).toHaveLength(0);
+    release();
+    let rest = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      rest += dec.decode(value);
+    }
+    const all = chunks(rest);
+    const deltas = all.filter((c): c is Record<string, unknown> => c !== "[DONE]").map((c) => (c.choices as Array<{ delta: { content?: string } }>)[0]?.delta.content ?? "");
+    expect(deltas.join("")).toBe("for value.");
+    const stop = all.at(-2) as { choices: Array<{ finish_reason: string }>; usage: { completion_tokens: number }; x_c0mpute: { cost_usd: number; job_id: string } };
+    expect(stop.choices[0]!.finish_reason).toBe("stop");
+    expect(stop.usage.completion_tokens).toBe(4);
+    expect(stop.x_c0mpute.job_id).toBe("jobS");
+    expect(all.at(-1)).toBe("[DONE]");
+    expect(h.charges).toHaveLength(1);
+    expect(h.charges[0]!.idem_key).toBe(`ft:${JOB.id}:jobS`);
+    expect(stop.x_c0mpute.cost_usd).toBeCloseTo(h.charges[0]!.cost_usd, 9);
+  });
+
+  test("a worker failure mid-stream ends with an error chunk and no charge", async () => {
+    const g = streaming([
+      { type: "delta", text: "Char" },
+      { type: "error", status: 502, error: "adapter_infer_failed", detail: "generate failed" },
+    ]);
+    const h = harness({ gateway: g.gateway });
+    await h.grant();
+    const r = await h.svc.chat(user, JOB, MODEL, ask({ stream: true }));
+    const all = chunks(await new Response(r.sse).text());
+    expect((all[1] as { error: { code: string } }).error.code).toBe("adapter_infer_failed");
+    expect(all.at(-1)).toBe("[DONE]");
+    expect(h.charges).toHaveLength(0);
+  });
+
+  test("a gateway or worker that cannot stream answers whole: one chunk (fallback), still billed", async () => {
+    const h = harness();
+    await h.grant();
+    const r = await h.svc.chat(user, JOB, MODEL, ask({ stream: true }));
+    expect(r.sse).toBeNull();
+    expect(r.stream).toBe(true);
+    expect(r.answer!.text).toBe("answer");
+    expect(h.charges).toHaveLength(1);
+    // A non-streamed request never asks the gateway to stream.
+    const g = streaming([]);
+    const h2 = harness({ gateway: g.gateway });
+    await h2.grant();
+    await h2.svc.chat(user, JOB, MODEL, ask());
+    expect(g.asked).toEqual([undefined]);
+  });
+
+  test("NDJSON from the gateway: split across reads, junk lines skipped", async () => {
+    const enc = new TextEncoder();
+    const parts = ['{"type":"delta","te', 'xt":"a"}\nnot json\n\n{"type":"de', 'lta","text":"b"}\n{"type":"done","ok":true,"text":"ab"}'];
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (const p of parts) c.enqueue(enc.encode(p));
+        c.close();
+      },
+    });
+    const out = [];
+    for await (const ev of ndjsonEvents(body)) out.push(ev);
+    expect(out).toEqual([{ type: "delta", text: "a" }, { type: "delta", text: "b" }, { type: "done", ok: true, text: "ab" }]);
   });
 });
 

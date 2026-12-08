@@ -380,6 +380,13 @@ pub fn router_with(
         adapters: crate::text::AdapterBook::default(),
     };
     state.adult_peers.watch(state.net.clone());
+    // Token-streamed adapter answers come back to this node on their own
+    // protocol (crate::text_stream); one accept per swarm.
+    if tokio::runtime::Handle::try_current().is_ok()
+        && let Err(e) = crate::text_stream::serve(state.net.clone())
+    {
+        tracing::debug!(err = %format!("{e:#}"), "text: answer streams not accepted here");
+    }
     resume_pending(&state);
     Router::new()
         .route("/healthz", get(healthz))
@@ -2337,30 +2344,146 @@ const TEXT_INFER_MAX_BODY: usize = 180 * 1024 * 1024;
 /// adapter_files?, timeout_ms?}`. 409 `adapter_unknown` asks the caller to
 /// resend with `adapter_files`; 503 `no_adapter_worker` means no worker
 /// serving the workload for this base model bid.
+///
+/// With `Accept: application/x-ndjson` the answer is token-streamed when the
+/// worker can ([`crate::text_stream`]): `{"type":"delta","text"}` lines as
+/// the model writes, then `{"type":"done", ...the JSON answer}` (or
+/// `{"type":"error","status","error","detail"}`). Until the first text
+/// arrives nothing is committed, so a request that fails before it (or a
+/// worker that cannot stream) gets exactly the plain JSON answer or error.
 async fn text_infer(State(state): State<GatewayState>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
-    use crate::text::GatewayInferError as E;
     authenticate(&state, &headers)?;
-    let fail = |status: StatusCode, code: &str, detail: String| {
-        Ok((status, Json(serde_json::json!({ "ok": false, "error": code, "detail": detail }))).into_response())
-    };
     let req: crate::text::GatewayInferRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return fail(StatusCode::BAD_REQUEST, "bad_request", format!("invalid request: {e}")),
+        Err(e) => return Ok(text_infer_fail(StatusCode::BAD_REQUEST, "bad_request", format!("invalid request: {e}"))),
     };
+    let streamed = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("application/x-ndjson"));
+    if streamed {
+        return Ok(text_infer_streamed(state, req).await);
+    }
     let _long_job = c0mpute_update::LongJob::start();
-    match state.adapters.infer(&state.net, &state.store, req, state.max_price_usd).await {
+    Ok(text_infer_whole(state.adapters.infer(&state.net, &state.store, req, state.max_price_usd).await))
+}
+
+fn text_infer_fail(status: StatusCode, code: &str, detail: String) -> Response {
+    (status, Json(serde_json::json!({ "ok": false, "error": code, "detail": detail }))).into_response()
+}
+
+fn text_infer_error(e: crate::text::GatewayInferError) -> (StatusCode, &'static str, String) {
+    use crate::text::GatewayInferError as E;
+    match e {
+        E::Bad(m) => (StatusCode::BAD_REQUEST, "bad_request", m),
+        E::AdapterUnknown => (StatusCode::CONFLICT, "adapter_unknown", "this gateway does not hold that adapter; resend with adapter_files".into()),
+        E::NoWorker(m) => (StatusCode::SERVICE_UNAVAILABLE, "no_adapter_worker", m),
+        E::Failed(m) => (StatusCode::BAD_GATEWAY, "adapter_infer_failed", m),
+    }
+}
+
+fn text_infer_whole(r: Result<serde_json::Value, crate::text::GatewayInferError>) -> Response {
+    match r {
         Ok(v) => {
             let job = v["job_id"].as_str().unwrap_or("").to_string();
             let worker = v["worker_peer_id"].as_str().unwrap_or("").to_string();
             let mut response = Json(v).into_response();
             set_job_headers(response.headers_mut(), &job, &worker);
-            Ok(response)
+            response
         }
-        Err(E::Bad(m)) => fail(StatusCode::BAD_REQUEST, "bad_request", m),
-        Err(E::AdapterUnknown) => fail(StatusCode::CONFLICT, "adapter_unknown", "this gateway does not hold that adapter; resend with adapter_files".into()),
-        Err(E::NoWorker(m)) => fail(StatusCode::SERVICE_UNAVAILABLE, "no_adapter_worker", m),
-        Err(E::Failed(m)) => fail(StatusCode::BAD_GATEWAY, "adapter_infer_failed", m),
+        Err(e) => {
+            let (status, code, detail) = text_infer_error(e);
+            text_infer_fail(status, code, detail)
+        }
     }
+}
+
+fn ndjson_line(v: &serde_json::Value) -> Bytes {
+    let mut b = serde_json::to_vec(v).unwrap_or_default();
+    b.push(b'\n');
+    Bytes::from(b)
+}
+
+/// The NDJSON lines after the answer: what the deltas missed of its text
+/// (a frame lost or late), then `done` with the answer, or the error.
+fn text_infer_tail(emitted: &str, r: Result<serde_json::Value, crate::text::GatewayInferError>) -> Vec<serde_json::Value> {
+    match r {
+        Ok(mut v) => {
+            let mut out = Vec::new();
+            if let Some(rest) = v["text"].as_str().and_then(|t| t.strip_prefix(emitted))
+                && !rest.is_empty()
+            {
+                out.push(serde_json::json!({"type": "delta", "text": rest}));
+            }
+            v["type"] = serde_json::json!("done");
+            out.push(v);
+            out
+        }
+        Err(e) => {
+            let (status, code, detail) = text_infer_error(e);
+            vec![serde_json::json!({"type": "error", "ok": false, "status": status.as_u16(), "error": code, "detail": detail})]
+        }
+    }
+}
+
+async fn text_infer_streamed(state: GatewayState, req: crate::text::GatewayInferRequest) -> Response {
+    use crate::text::GatewayInferError as E;
+    let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (rtx, mut rrx) = tokio::sync::oneshot::channel();
+    let st = state;
+    tokio::spawn(async move {
+        let _long_job = c0mpute_update::LongJob::start();
+        let r = st.adapters.infer_with(&st.net, &st.store, req, st.max_price_usd, Some(dtx)).await;
+        let _ = rtx.send(r);
+    });
+    let gone = || Err(E::Failed("the gateway lost the request".into()));
+    // Nothing is committed until the first text: an early failure (409
+    // adapter_unknown, 503 no worker) keeps its status, and a worker that
+    // cannot stream gets the plain JSON answer.
+    let first = tokio::select! {
+        d = drx.recv() => match d {
+            Some(d) => d,
+            None => return text_infer_whole((&mut rrx).await.unwrap_or_else(|_| gone())),
+        },
+        r = &mut rrx => return text_infer_whole(r.unwrap_or_else(|_| gone())),
+    };
+    let (otx, orx) = tokio::sync::mpsc::channel::<Bytes>(256);
+    tokio::spawn(async move {
+        let mut emitted = first.clone();
+        if otx.send(ndjson_line(&serde_json::json!({"type": "delta", "text": first}))).await.is_err() {
+            return;
+        }
+        let result = loop {
+            tokio::select! {
+                d = drx.recv() => match d {
+                    Some(d) => {
+                        emitted.push_str(&d);
+                        if otx.send(ndjson_line(&serde_json::json!({"type": "delta", "text": d}))).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => break (&mut rrx).await.unwrap_or_else(|_| gone()),
+                },
+                r = &mut rrx => break r.unwrap_or_else(|_| gone()),
+            }
+        };
+        while let Ok(d) = drx.try_recv() {
+            emitted.push_str(&d);
+            if otx.send(ndjson_line(&serde_json::json!({"type": "delta", "text": d}))).await.is_err() {
+                return;
+            }
+        }
+        for line in text_infer_tail(&emitted, result) {
+            if otx.send(ndjson_line(&line)).await.is_err() {
+                return;
+            }
+        }
+    });
+    let body = axum::body::Body::from_stream(futures::stream::unfold(orx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, std::convert::Infallible>(b), rx)) }));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-accel-buffering", "no")
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2577,6 +2700,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn streamed_text_infer_tail_fills_what_the_deltas_missed() {
+        let ok = |t: &str| Ok(serde_json::json!({"ok": true, "text": t, "job_id": "j", "worker_peer_id": "w"}));
+        // Every token arrived: only done.
+        let lines = text_infer_tail("Charge for value.", ok("Charge for value."));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["type"], "done");
+        assert_eq!(lines[0]["text"], "Charge for value.");
+        // The last frame was lost or late: the rest goes out before done.
+        let lines = text_infer_tail("Charge ", ok("Charge for value."));
+        assert_eq!(lines[0], serde_json::json!({"type": "delta", "text": "for value."}));
+        assert_eq!(lines[1]["type"], "done");
+        // A failure after some text: one error line with the HTTP status it would have had.
+        let lines = text_infer_tail("Char", Err(crate::text::GatewayInferError::Failed("worker died".into())));
+        assert_eq!(lines, vec![serde_json::json!({"type": "error", "ok": false, "status": 502, "error": "adapter_infer_failed", "detail": "worker died"})]);
+    }
 
     #[test]
     fn adult_jobs_route_only_to_peers_advertising_the_adult_tag() {

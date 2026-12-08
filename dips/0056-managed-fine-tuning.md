@@ -157,9 +157,27 @@ Workers. Any node running `c0mpute infernet text serve` with Infernet >=
 `no_adapter_worker` naming what is missing. A fine-tune never falls back to
 a paid model.
 
-Streaming. The worker answers in one piece; with `stream: true` the whole
-answer is one SSE chunk, then a stop chunk (with usage when
-`stream_options.include_usage`) and `[DONE]`.
+Streaming. With `stream: true` (on /v1/chat/completions, and as Anthropic
+stream events on /v1/messages) the answer is token-streamed: the site asks
+the gateway for NDJSON (`Accept: application/x-ndjson`), the gateway puts a
+fresh `stream_token` in the sealed spec, and the worker runs `infernet model
+generate --stream` (Infernet >= 0.1.116; `TextIteratorStreamer`) and sends
+each piece of text to the buyer peer on the libp2p protocol
+`/c0mpute/text-infer-stream/1` (node `text_stream.rs`) as it is written. The
+site sends every piece on as a chat.completion.chunk, then a stop chunk (usage
+when `stream_options.include_usage`, and always `x_c0mpute` with the cost)
+and `[DONE]`; the bill is settled on the gateway's final `done` line, which
+carries the sealed answer of record (anything the deltas missed is sent
+before it). A failure after some text ends in an error chunk, unbilled. A
+gateway, worker or Infernet without streaming answers whole and the caller
+gets it as one chunk (`x-c0mpute-stream: whole`; streamed answers say
+`tokens`).
+
+Grid keys. An `ft:` model goes through the Grid gate like any model (DIP
+0054): a key's allowed models must match it (`ft:*` or the exact id) or it is
+403 `model_not_allowed`; a spent key or team cap is 429; each answer is
+metered at what it was charged (`x_c0mpute.cost_usd`). Owner-only resolution
+and no paid fallback still hold.
 
 Money. Serving is billed as normal inference: prompt and completion tokens
 at the network's posted price for the base model (Infernet
@@ -192,8 +210,8 @@ if a staged start is wanted; remove it to take paid jobs.
 ## Open questions
 
 - Pricing: margin and setup fee (Anthony).
-- Adapter serving: the worker generates in one piece (no token streaming),
-  and a long answer on a CPU worker can take minutes.
+- Adapter serving: a long answer on a CPU worker can take minutes (now
+  streamed token by token, so the first words show in seconds).
 - `storage_ref` datasets: the owner would have to share the object key with
   the job (or the box) for it to be readable.
 - The box-side script is exercised only with fakes in CI; the first live job

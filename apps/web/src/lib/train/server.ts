@@ -25,7 +25,7 @@ import { gpuService } from "../gpu-cloud/server";
 import { GpuRentalError } from "../gpu-cloud/service";
 import { safeFetch, ToolNetError } from "../tools/net";
 import { createTrainService, DEFAULT_MAX_COST_USD, DEFAULT_MAX_DATASET_BYTES, DEFAULT_MAX_HOURS, DEFAULT_TOKENS_PER_SECOND, TrainError, type TrainService } from "./service";
-import { createAdapterServing, completionBody, completionSse, priceFrom, ServeError, servingMaster, type AdapterServing, type Price } from "./serving";
+import { createAdapterServing, completionBody, completionSse, ndjsonEvents, priceFrom, ServeError, servingMaster, type AdapterServing, type GatewayAnswer, type Price } from "./serving";
 import { createTrainStore, type TrainStore } from "./store";
 
 const numEnv = (name: string, d: number, lo: number, hi: number) => {
@@ -146,14 +146,17 @@ function inferGateway() {
   const url = (env("C0MPUTE_TEXT_INFER_URL") || env("C0MPUTE_SCREENSHOT_URL") || env("C0MPUTE_CAPTCHA_URL")).replace(/\/$/, "");
   if (!url) return null;
   const token = env("C0MPUTE_TEXT_INFER_TOKEN") || (env("C0MPUTE_TEXT_INFER_URL") ? "" : env("C0MPUTE_SCREENSHOT_URL") ? env("C0MPUTE_SCREENSHOT_TOKEN") || env("C0MPUTE_CAPTCHA_TOKEN") : env("C0MPUTE_CAPTCHA_TOKEN"));
-  return async (body: Record<string, unknown>, signal?: AbortSignal) => {
+  return async (body: Record<string, unknown>, signal?: AbortSignal, opts?: { stream?: boolean }): Promise<GatewayAnswer> => {
     const s = AbortSignal.timeout(280_000);
     const r = await fetch(`${url}/v1/text/infer`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      // A gateway that can stream answers NDJSON when it has text to send; an
+      // older one ignores the Accept header and answers JSON.
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}`, ...(opts?.stream ? { accept: "application/x-ndjson, application/json" } : {}) },
       body: JSON.stringify(body),
       signal: signal ? AbortSignal.any([signal, s]) : s,
     });
+    if (r.ok && r.body && (r.headers.get("content-type") ?? "").includes("ndjson")) return { status: r.status, body: {}, events: ndjsonEvents(r.body) };
     const parsed = (await r.json().catch(() => ({}))) as Record<string, unknown>;
     return { status: r.status, body: parsed && typeof parsed === "object" ? parsed : {} };
   };
@@ -212,8 +215,11 @@ export async function fineTunedChatResponse(user: { id: string; coinpay_sub?: st
   try {
     const j = await trainService().resolveModel({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }, model);
     const r = await adapterServing().chat(user, j, model, raw, signal);
+    const sse = { "content-type": "text/event-stream; charset=utf-8", "x-accel-buffering": "no" };
+    if (r.sse) return new Response(r.sse, { headers: { "cache-control": "no-store", "x-c0mpute-adapter": j.id, "x-c0mpute-stream": "tokens", ...sse } });
     const headers = { "cache-control": "no-store", "x-c0mpute-adapter": j.id, ...(r.answer.worker ? { "x-c0mpute-node": r.answer.worker } : {}) };
-    if (r.stream) return new Response(completionSse(model, r.answer, r.includeUsage), { headers: { ...headers, "content-type": "text/event-stream; charset=utf-8", "x-accel-buffering": "no" } });
+    // One chunk: the gateway or the worker cannot stream yet.
+    if (r.stream) return new Response(completionSse(model, r.answer, r.includeUsage), { headers: { ...headers, ...sse, "x-c0mpute-stream": "whole" } });
     return json(completionBody(model, r.answer), 200, headers);
   } catch (e) {
     if (e instanceof ServeError) return json({ error: { message: e.message, type: "c0mpute_error", code: e.code, status: e.status, ...e.extra } }, e.status);
