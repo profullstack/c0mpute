@@ -69,13 +69,14 @@ already running `c0mpute scallion start` instead (loopback only).
 
 ```
 device (OpenVPN Connect)
-   |  OpenVPN over UDP/TCP, TLS with a per-device certificate
+   |  OpenVPN over UDP/TCP, tls-crypt, TLS with a per-device certificate
    v
 serve: public port relay (host network namespace)
    |  sockets opened inside the namespace by the helper
    v
-openvpn server  (new network namespace: lo, its tun, scshim0, nothing else)
-   |  kernel forwards client packets, default route via scshim0
+openvpn server  (new network namespace: lo, tun0, scshim0, nothing else)
+   |  kernel forwards client packets, default route via scshim0;
+   |  FIB rule: iif tun0 to 10.89.0.0/24 prohibit (no client to client)
    v
 scshim0 fd -> userspace TCP/IP stack (ipstack) in serve
    |-- TCP           -> SOCKS5 CONNECT on loopback -> Scallion SOCKS5 client
@@ -90,8 +91,20 @@ namespace created for the gateway. That namespace has no interface to the
 outside world: no physical interface, no veth, no route to the host. The
 host's routing table, firewall and resolver are never touched. If anything
 inside the namespace (OpenVPN included) tried to reach the internet
-directly, there is no interface to do it with. The only way out of the
-namespace is `scshim0`, whose packets are read by the gateway process.
+directly, there is no interface to do it with. The namespace's only route
+to the outside is `scshim0`, whose packets are read by the gateway process.
+
+**Clients cannot reach each other.** The namespace forwards IPv4, and the
+tunnel subnet (`10.89.0.0/24`, `topology subnet`) is a connected route on
+OpenVPN's `tun0`, so without a guard the kernel would send a packet from
+one client to another straight back out `tun0` (OpenVPN's
+`client-to-client` is off, but that only covers OpenVPN's own internal
+routing). The helper therefore adds, over rtnetlink, the equivalent of
+`ip rule add pref 100 iif tun0 to 10.89.0.0/24 prohibit`: anything a client
+sends to another tunnel address is refused with ICMP "administratively
+prohibited". The rule sits after the local table's rule, so the
+namespace's own addresses are unaffected; it is in place before `openvpn`
+starts.
 
 **TCP: three-hop circuits, fail closed.** Every TCP flow becomes a SOCKS5
 `CONNECT` to the loopback Scallion SOCKS5 client. The gateway's traffic
@@ -109,8 +122,13 @@ client sends, to that address or to any other resolver on port 53 (UDP or
 TCP), arrives at the gateway's userspace stack and is answered there:
 
 - An `A` query gets a synthetic address from `198.18.0.0/15` (reserved for
-  benchmarking), TTL 60 seconds, one address per name, at most 65,536 names
-  held (the oldest forgotten first).
+  benchmarking), TTL 60 seconds, one address per name.
+- **Each client has its own table**, keyed by its tunnel address: at most
+  4,096 names per client (that client's oldest forgotten first), addresses
+  picked at random from the pool. A client cannot resolve, connect to or
+  evict another client's synthetic addresses, and the addresses say nothing
+  about how many lookups others made. Sources outside the tunnel subnet get
+  no answer.
 - A TCP connection to a synthetic address is sent to the SOCKS5 client by
   **name**, so the exit resolves it. The gateway never resolves a name and
   never asks the host resolver.
@@ -119,8 +137,8 @@ TCP), arrives at the gateway's userspace stack and is answered there:
   local or reverse suffixes (`localhost`, `local`, `internal`, `lan`,
   `home`, `test`, `invalid`, `onion`, `arpa`, `localdomain`, `corp`) get
   `NXDOMAIN`. Malformed queries get `FORMERR`.
-- A synthetic address the gateway no longer holds is refused, never
-  guessed: the app looks the name up again.
+- A synthetic address the gateway does not hold for that client is
+  refused, never guessed: the app looks the name up again.
 
 Consequence: apps see `198.18.x.y` addresses. An app that ignores the
 system resolver and uses DNS over HTTPS reaches its DoH server by TCP
@@ -137,11 +155,11 @@ packets are answered with "no route" instead of leaving the device outside
 the tunnel. IPv6 forwarding is off in the namespace and the userspace stack
 drops IPv6.
 
-**Authentication: per-device certificates, no scripts.** The gateway keeps
-its own CA (ECDSA P-256, `<data dir>/scallion-openvpn/pki`, directory mode
-0700, files 0600). The server requires a client certificate from that CA
-(`verify-client-cert require`, `remote-cert-tls client`), uses TLS 1.2 or
-newer, ECDHE only (`dh none`), AEAD data ciphers, runs with
+**Authentication: per-device certificates, tls-crypt, no scripts.** The
+gateway keeps its own CA (ECDSA P-256, `<data dir>/scallion-openvpn/pki`,
+directory mode 0700, files 0600). The server requires a client certificate
+from that CA (`verify-client-cert require`, `remote-cert-tls client`), uses
+TLS 1.2 or newer, ECDHE only (`dh none`), AEAD data ciphers, runs with
 `script-security 1` (no scripts) and checks no passwords. `profile` issues
 a certificate for one device (default 30 days, at most 397), puts the
 device's private key in the profile file only (mode 0600, refuses to
@@ -150,9 +168,42 @@ expiry. No private key is printed to the terminal or written to logs.
 There is no revocation list yet: certificates expire, and `reset` replaces
 the CA, which disconnects every device for good.
 
-**Bounds.** `max-clients` (default 8, at most 256), public relay sessions
-(4 per client for UDP, idle 120 s), 512 TCP flows and 128 DNS flows at
-once; the SOCKS5 client's own stream and circuit limits apply on top.
+The PKI also holds a 2048-bit `tls-crypt` key (`pki/tls-crypt.key`, 0600).
+The server runs `tls-crypt` with it and every profile carries it in a
+`<tls-crypt>` block, so every control-channel packet is authenticated and
+encrypted: `openvpn` sends nothing back to a sender without a profile, and
+scanners cannot fingerprint it. The key is shared by all of one gateway's
+profiles (it is OpenVPN's `tls-crypt`, not `tls-crypt-v2`): it keeps out
+the internet, not a device that already holds a profile. It is written only
+into profile files at the path `profile` is given, never served or printed.
+A PKI made before `tls-crypt` existed gets a key on the next `serve` or
+`profile`; profiles issued before that must be issued again.
+
+**What `openvpn` can read.** `serve` copies only `ca.crt`, `server.crt`,
+`server.key` and `tls-crypt.key` into `<data dir>/scallion-openvpn/openvpn`
+(mode 0700, files 0600) and points the server configuration there. The CA
+key (`pki/ca.key`, 0600) is never copied and the configuration never names
+the PKI directory. Run as root, the configuration adds `user nobody` and
+`group nogroup` (or `group nobody` where there is no `nogroup` group,
+chosen at run time): `openvpn` reads its keys and opens `tun0` as root,
+then drops to `nobody`; `persist-key` and `persist-tun` keep it from
+needing either again. Run as an ordinary user, `openvpn` is uid 0 in a user
+namespace that maps only the operator's own uid, so there is no other user
+to switch to: it keeps the operator's rights, and a compromised `openvpn`
+could read anything the operator can (the CA key included). Run the gateway
+as root, or as a dedicated user that owns nothing else, if that matters.
+
+**Bounds.** `max-clients` (default 8, at most 256). Public relay sessions,
+keyed by source address: at most 4 x `max-clients` for UDP and 2 x
+`max-clients` for TCP, at most 4 per source IP. A session `openvpn` has not
+answered within 5 seconds is closed, and when a limit is reached the oldest
+unanswered session is pushed out before a newcomer is refused, so junk
+from many source addresses cannot lock real clients out (with `tls-crypt`,
+`openvpn` answers only senders holding a profile). Answered UDP sessions
+end after 120 s of silence. In the userspace stack: 512 TCP flows and 128
+DNS flows at once, and at most 128 TCP flows and 16 DNS flows per client
+tunnel address, so one device cannot take every slot. The SOCKS5 client's
+own stream and circuit limits apply on top.
 
 ## The profile
 
@@ -183,6 +234,7 @@ verb 3
 <ca> ... </ca>
 <cert> ... </cert>
 <key> ... </key>
+<tls-crypt> ... </tls-crypt>
 ```
 
 No `auth-user-pass`, no `setenv CLIENT_CERT 0` (that is for password-only
@@ -228,6 +280,8 @@ to the circuits themselves.
   untested.
 - No certificate revocation list; no per-client circuit isolation (all
   devices share the gateway's circuits); no traffic-analysis defence.
+- `tls-crypt` uses one key per gateway, not per device (`tls-crypt-v2`).
+- Rootless `openvpn` cannot drop privileges (see above).
 - TCP connections are cut when the circuit they use fails; they are not
   moved to a new circuit.
 - macOS and Windows hosts cannot run the gateway (clients on any platform

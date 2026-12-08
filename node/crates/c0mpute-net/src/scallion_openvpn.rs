@@ -16,7 +16,9 @@
 //!   pool ([`FAKE_POOL`]); a TCP connection to that address is sent to the
 //!   SOCKS5 client by NAME, so the name is resolved at the exit. `A` only;
 //!   every other type gets an empty answer, local and reverse names
-//!   NXDOMAIN.
+//!   NXDOMAIN. Each client (tunnel address) has its own name table with
+//!   randomly chosen addresses ([`ClientDns`]), so one client can neither
+//!   see, use nor evict another client's lookups.
 //! - **UDP other than DNS** (QUIC, games, voice, NTP) is dropped and
 //!   counted: Scallion circuits carry TCP streams only.
 //! - **IPv6** is dropped: the profile and server push `block-ipv6`.
@@ -35,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use rand::Rng;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -59,8 +62,10 @@ pub const VPN_SUBNET: (Ipv4Addr, Ipv4Addr) =
 pub const VPN_SUBNET6: &str = "fd89:5ca1:1::/64";
 /// TTL on synthetic answers: short, so apps look names up again.
 pub const FAKE_TTL_SECS: u32 = 60;
-/// Most names held at once; the oldest is forgotten first.
+/// Most names held at once in one table; the oldest is forgotten first.
 pub const MAX_FAKE_NAMES: usize = 65_536;
+/// Most names held at once for one client (tunnel address).
+pub const MAX_FAKE_NAMES_PER_CLIENT: usize = 4_096;
 /// Largest DNS message read (UDP or TCP).
 pub const MAX_DNS_MESSAGE: usize = 4096;
 
@@ -100,12 +105,13 @@ fn in_pool(ip: Ipv4Addr) -> bool {
     (u32::from(ip) & mask) == (u32::from(base) & mask)
 }
 
-/// Names and the synthetic addresses handed out for them, bounded.
+/// Names and the synthetic addresses handed out for them, bounded. One
+/// table per client; addresses are picked at random from the pool, so they
+/// say nothing about the order or number of lookups.
 pub struct FakeDns {
     by_name: HashMap<String, (Ipv4Addr, u64)>,
     by_ip: HashMap<Ipv4Addr, (String, u64)>,
     order: VecDeque<(Ipv4Addr, u64)>,
-    next: u32,
     generation: u64,
     capacity: usize,
 }
@@ -118,15 +124,16 @@ impl Default for FakeDns {
 
 impl FakeDns {
     pub fn with_capacity(capacity: usize) -> Self {
-        let (base, len) = FAKE_POOL;
+        let (_, len) = FAKE_POOL;
         let pool = (1u64 << (32 - len)) as usize;
         Self {
             by_name: HashMap::new(),
             by_ip: HashMap::new(),
             order: VecDeque::new(),
-            next: u32::from(base) + 2,
             generation: 0,
-            capacity: capacity.clamp(1, pool - 4),
+            // At most half the pool, so a random pick finds a free address
+            // in a couple of tries.
+            capacity: capacity.clamp(1, pool / 2),
         }
     }
 
@@ -169,17 +176,16 @@ impl FakeDns {
         ip
     }
 
+    /// A random free address in the pool (never the network, gateway DNS
+    /// or broadcast address). The table is at most half the pool, so this
+    /// ends quickly.
     fn next_free(&mut self) -> Ipv4Addr {
         let (base, len) = FAKE_POOL;
         let first = u32::from(base) + 2;
         let last = u32::from(base) + (1u32 << (32 - len)) - 2;
+        let mut rng = rand::thread_rng();
         loop {
-            let ip = Ipv4Addr::from(self.next);
-            self.next = if self.next >= last {
-                first
-            } else {
-                self.next + 1
-            };
+            let ip = Ipv4Addr::from(rng.gen_range(first..=last));
             if ip != GATEWAY_DNS && !self.by_ip.contains_key(&ip) {
                 return ip;
             }
@@ -235,6 +241,69 @@ impl FakeDns {
         }
         let ip = self.address_for(&name);
         Some(respond(&q, RCODE_NOERROR, Some(ip)))
+    }
+}
+
+/// The synthetic DNS tables, one per client tunnel address. A lookup, a
+/// synthetic address and an eviction only ever touch the asking client's
+/// own table. Only addresses in the tunnel subnet get a table, so the
+/// number of tables is bounded by the subnet.
+pub struct ClientDns {
+    tables: HashMap<Ipv4Addr, FakeDns>,
+    per_client: usize,
+}
+
+impl Default for ClientDns {
+    fn default() -> Self {
+        Self::with_per_client_capacity(MAX_FAKE_NAMES_PER_CLIENT)
+    }
+}
+
+/// Whether `ip` is a tunnel address the OpenVPN server hands out.
+pub fn in_vpn_subnet(ip: Ipv4Addr) -> bool {
+    let (net, mask) = VPN_SUBNET;
+    (u32::from(ip) & u32::from(mask)) == u32::from(net)
+}
+
+impl ClientDns {
+    pub fn with_per_client_capacity(per_client: usize) -> Self {
+        Self {
+            tables: HashMap::new(),
+            per_client,
+        }
+    }
+
+    fn client_v4(client: IpAddr) -> Option<Ipv4Addr> {
+        match client {
+            IpAddr::V4(v4) if in_vpn_subnet(v4) => Some(v4),
+            _ => None,
+        }
+    }
+
+    /// Answer `query` from `client`'s own table. `None` (dropped) for a
+    /// source outside the tunnel subnet or a message not worth answering.
+    pub fn answer(&mut self, client: IpAddr, query: &[u8]) -> Option<Vec<u8>> {
+        let v4 = Self::client_v4(client)?;
+        let per_client = self.per_client;
+        self.tables
+            .entry(v4)
+            .or_insert_with(|| FakeDns::with_capacity(per_client))
+            .answer(query)
+    }
+
+    /// The name `client` looked up for synthetic address `ip`, if held.
+    pub fn name_for(&self, client: IpAddr, ip: Ipv4Addr) -> Option<&str> {
+        let v4 = Self::client_v4(client)?;
+        self.tables.get(&v4)?.name_for(ip)
+    }
+
+    /// Names held across all clients.
+    pub fn len(&self) -> usize {
+        self.tables.values().map(FakeDns::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -434,7 +503,9 @@ pub enum UdpAction {
     Drop(Refusal),
 }
 
-pub fn decide_tcp(dst: SocketAddr, dns: &FakeDns) -> TcpAction {
+/// `client` is the flow's source (the client's tunnel address): a
+/// synthetic address is looked up in that client's table only.
+pub fn decide_tcp(client: IpAddr, dst: SocketAddr, dns: &ClientDns) -> TcpAction {
     let IpAddr::V4(ip) = dst.ip() else {
         return TcpAction::Refuse(Refusal::Ipv6);
     };
@@ -445,7 +516,7 @@ pub fn decide_tcp(dst: SocketAddr, dns: &FakeDns) -> TcpAction {
         return TcpAction::Dns;
     }
     if in_pool(ip) {
-        return match dns.name_for(ip) {
+        return match dns.name_for(client, ip) {
             Some(name) => TcpAction::Connect(Target {
                 host: name.to_string(),
                 port: dst.port(),
@@ -581,6 +652,11 @@ where
 pub struct ShimLimits {
     pub max_tcp_flows: usize,
     pub max_dns_flows: usize,
+    /// TCP flows one client (tunnel address) may hold at once, so one
+    /// device cannot take every slot.
+    pub max_tcp_flows_per_client: usize,
+    /// DNS flows one client may hold at once.
+    pub max_dns_flows_per_client: usize,
     /// How long a SOCKS5 CONNECT (circuit build included) may take.
     pub connect_timeout: Duration,
     /// Idle time after which a DNS-over-TCP or DNS UDP flow is closed.
@@ -592,6 +668,8 @@ impl Default for ShimLimits {
         Self {
             max_tcp_flows: 512,
             max_dns_flows: 128,
+            max_tcp_flows_per_client: 128,
+            max_dns_flows_per_client: 16,
             connect_timeout: Duration::from_secs(90),
             dns_idle: Duration::from_secs(30),
         }
@@ -632,13 +710,61 @@ fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Open flows per client address, capped. A [`ClientPermit`] gives its
+/// slot back when dropped.
+struct PerClient {
+    open: Mutex<HashMap<IpAddr, usize>>,
+    max: usize,
+}
+
+struct ClientPermit {
+    owner: Arc<PerClient>,
+    client: IpAddr,
+}
+
+impl PerClient {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            open: Mutex::new(HashMap::new()),
+            max,
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, client: IpAddr) -> Option<ClientPermit> {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let n = open.entry(client).or_insert(0);
+        if *n >= self.max {
+            return None;
+        }
+        *n += 1;
+        Some(ClientPermit {
+            owner: self.clone(),
+            client,
+        })
+    }
+}
+
+impl Drop for ClientPermit {
+    fn drop(&mut self) {
+        let mut open = self.owner.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = open.get_mut(&self.client) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                open.remove(&self.client);
+            }
+        }
+    }
+}
+
 /// Hands each flow from the userspace stack to the SOCKS5 client, the
 /// synthetic DNS, or nowhere.
 pub struct GatewayShim {
     socks: SocketAddr,
-    dns: Mutex<FakeDns>,
+    dns: Mutex<ClientDns>,
     tcp_flows: Arc<Semaphore>,
     dns_flows: Arc<Semaphore>,
+    tcp_per_client: Arc<PerClient>,
+    dns_per_client: Arc<PerClient>,
     limits: ShimLimits,
     counters: Counters,
 }
@@ -651,9 +777,11 @@ impl GatewayShim {
             .context("the gateway only ever connects to a loopback SOCKS5 client")?;
         Ok(Arc::new(Self {
             socks,
-            dns: Mutex::new(FakeDns::default()),
+            dns: Mutex::new(ClientDns::default()),
             tcp_flows: Arc::new(Semaphore::new(limits.max_tcp_flows)),
             dns_flows: Arc::new(Semaphore::new(limits.max_dns_flows)),
+            tcp_per_client: PerClient::new(limits.max_tcp_flows_per_client),
+            dns_per_client: PerClient::new(limits.max_dns_flows_per_client),
             limits,
             counters: Counters::default(),
         }))
@@ -663,26 +791,36 @@ impl GatewayShim {
         self.socks
     }
 
-    pub fn tcp_action(&self, dst: SocketAddr) -> TcpAction {
-        decide_tcp(dst, &self.dns.lock().unwrap_or_else(|e| e.into_inner()))
+    pub fn tcp_action(&self, client: IpAddr, dst: SocketAddr) -> TcpAction {
+        decide_tcp(
+            client,
+            dst,
+            &self.dns.lock().unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
-    fn answer(&self, query: &[u8]) -> Option<Vec<u8>> {
+    fn answer(&self, client: IpAddr, query: &[u8]) -> Option<Vec<u8>> {
         let reply = self
             .dns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .answer(query);
+            .answer(client, query);
         if reply.is_some() {
             bump(&self.counters.dns_answered);
         }
         reply
     }
 
-    /// Serve one TCP flow the client opened to `dst`. Returns when it ends.
-    /// A flow that cannot go through the SOCKS5 client is closed.
-    pub async fn serve_tcp<S: AsyncRead + AsyncWrite + Unpin>(&self, mut flow: S, dst: SocketAddr) {
-        match self.tcp_action(dst) {
+    /// Serve one TCP flow the client at `client` (its tunnel address)
+    /// opened to `dst`. Returns when it ends. A flow that cannot go through
+    /// the SOCKS5 client is closed.
+    pub async fn serve_tcp<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut flow: S,
+        client: IpAddr,
+        dst: SocketAddr,
+    ) {
+        match self.tcp_action(client, dst) {
             TcpAction::Refuse(why) => {
                 if why == Refusal::Ipv6 {
                     bump(&self.counters.ipv6_dropped);
@@ -693,14 +831,25 @@ impl GatewayShim {
                 shutdown_retrying(&mut flow).await;
             }
             TcpAction::Dns => {
-                let Ok(_permit) = self.dns_flows.clone().try_acquire_owned() else {
+                let Some(_mine) = self.dns_per_client.try_acquire(client) else {
                     bump(&self.counters.other_dropped);
+                    shutdown_retrying(&mut flow).await;
                     return;
                 };
-                let _ = self.serve_dns_tcp(&mut flow).await;
+                let Ok(_permit) = self.dns_flows.clone().try_acquire_owned() else {
+                    bump(&self.counters.other_dropped);
+                    shutdown_retrying(&mut flow).await;
+                    return;
+                };
+                let _ = self.serve_dns_tcp(&mut flow, client).await;
                 shutdown_retrying(&mut flow).await;
             }
             TcpAction::Connect(target) => {
+                let Some(_mine) = self.tcp_per_client.try_acquire(client) else {
+                    bump(&self.counters.tcp_over_limit);
+                    shutdown_retrying(&mut flow).await;
+                    return;
+                };
                 let Ok(_permit) = self.tcp_flows.clone().try_acquire_owned() else {
                     bump(&self.counters.tcp_over_limit);
                     shutdown_retrying(&mut flow).await;
@@ -711,7 +860,7 @@ impl GatewayShim {
                     socks5_connect(self.socks, &target),
                 )
                 .await;
-                let mut upstream = match connected {
+                let upstream = match connected {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
                         bump(&self.counters.tcp_socks_failed);
@@ -731,7 +880,11 @@ impl GatewayShim {
         }
     }
 
-    async fn serve_dns_tcp<S: AsyncRead + AsyncWrite + Unpin>(&self, flow: &mut S) -> Result<()> {
+    async fn serve_dns_tcp<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        flow: &mut S,
+        client: IpAddr,
+    ) -> Result<()> {
         loop {
             let mut len = [0u8; 2];
             match tokio::time::timeout(self.limits.dns_idle, flow.read_exact(&mut len)).await {
@@ -744,7 +897,7 @@ impl GatewayShim {
             tokio::time::timeout(self.limits.dns_idle, flow.read_exact(&mut msg))
                 .await
                 .map_err(|_| anyhow!("dns read timeout"))??;
-            let Some(reply) = self.answer(&msg) else {
+            let Some(reply) = self.answer(client, &msg) else {
                 return Ok(());
             };
             let mut out = Vec::with_capacity(reply.len() + 2);
@@ -758,11 +911,20 @@ impl GatewayShim {
     /// Serve one UDP flow (each read is one datagram, each write one reply,
     /// as the userspace stack's UDP streams behave). DNS is answered; every
     /// other datagram is dropped.
-    pub async fn serve_udp<S: AsyncRead + AsyncWrite + Unpin>(&self, mut flow: S, dst: SocketAddr) {
+    pub async fn serve_udp<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut flow: S,
+        client: IpAddr,
+        dst: SocketAddr,
+    ) {
         match decide_udp(dst) {
             UdpAction::Drop(Refusal::Ipv6) => bump(&self.counters.ipv6_dropped),
             UdpAction::Drop(_) => bump(&self.counters.udp_dropped),
             UdpAction::Dns => {
+                let Some(_mine) = self.dns_per_client.try_acquire(client) else {
+                    bump(&self.counters.other_dropped);
+                    return;
+                };
                 let Ok(_permit) = self.dns_flows.clone().try_acquire_owned() else {
                     bump(&self.counters.other_dropped);
                     return;
@@ -775,7 +937,7 @@ impl GatewayShim {
                         Ok(Ok(n)) if n > 0 => n,
                         _ => break,
                     };
-                    if let Some(reply) = self.answer(&buf[..n]) {
+                    if let Some(reply) = self.answer(client, &buf[..n]) {
                         if flow.write_all(&reply).await.is_err() {
                             break;
                         }
@@ -819,7 +981,50 @@ impl GatewayShim {
 // OpenVPN server configuration
 // ---------------------------------------------------------------------------
 
-/// Input for the server configuration the gateway hands `openvpn`.
+/// The TUN device `openvpn` creates in its namespace. Named explicitly so
+/// the namespace's FIB rule (no client-to-client forwarding) matches it.
+pub const OPENVPN_TUN: &str = "tun0";
+
+/// The unprivileged user and group `openvpn` switches to after start-up
+/// (root mode only: in a rootless user namespace only one uid is mapped,
+/// so there is nobody to switch to).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunAs {
+    pub user: String,
+    pub group: String,
+}
+
+impl RunAs {
+    /// `nobody` and the matching group: `nogroup` where it exists (Debian,
+    /// Ubuntu), `nobody` elsewhere. `group_exists` asks the system.
+    pub fn nobody(group_exists: impl Fn(&str) -> bool) -> Self {
+        let group = if group_exists("nogroup") {
+            "nogroup"
+        } else {
+            "nobody"
+        };
+        Self {
+            user: "nobody".into(),
+            group: group.into(),
+        }
+    }
+}
+
+fn plain_account_name(name: &str) -> Result<&str> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "bad user or group name {name:?}"
+    );
+    Ok(name)
+}
+
+/// Input for the server configuration the gateway hands `openvpn`. The
+/// paths point into the gateway's openvpn directory, which holds only what
+/// `openvpn` needs (never the CA key).
 #[derive(Clone, Debug)]
 pub struct ServerConfigInput<'a> {
     pub transport: OpenVpnTransport,
@@ -830,6 +1035,11 @@ pub struct ServerConfigInput<'a> {
     pub ca: &'a Path,
     pub cert: &'a Path,
     pub key: &'a Path,
+    /// The `tls-crypt` key: every control packet is authenticated and
+    /// encrypted with it, so `openvpn` answers nothing without it.
+    pub tls_crypt: &'a Path,
+    /// Drop to this user and group after start-up (root mode).
+    pub run_as: Option<RunAs>,
 }
 
 fn quoted_path(p: &Path) -> Result<String> {
@@ -845,8 +1055,9 @@ fn quoted_path(p: &Path) -> Result<String> {
 }
 
 /// The `openvpn` server configuration. No scripts (`script-security 1`),
-/// no password checking, client certificates required, IPv6 blocked,
-/// every client's default route and DNS pushed into the tunnel.
+/// no password checking, client certificates required, `tls-crypt` on the
+/// control channel, IPv6 blocked, every client's default route and DNS
+/// pushed into the tunnel, privileges dropped after start-up when root.
 pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
     ensure!(input.inner_port != 0, "inner port must be non-zero");
     ensure!(
@@ -862,17 +1073,26 @@ pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
         OpenVpnTransport::Udp => "explicit-exit-notify 1\n",
         OpenVpnTransport::Tcp => "",
     };
+    let drop_privileges = match &input.run_as {
+        Some(r) => format!(
+            "user {}\ngroup {}\n",
+            plain_account_name(&r.user)?,
+            plain_account_name(&r.group)?
+        ),
+        None => String::new(),
+    };
     Ok(format!(
         "# c0mpute Scallion OpenVPN entry gateway: generated, do not edit.\n\
          # EXPERIMENTAL. Runs inside an isolated network namespace whose only way out\n\
          # is the gateway's userspace stack, which sends TCP to the Scallion SOCKS5\n\
-         # client and answers DNS itself. No scripts, no passwords.\n\
+         # client and answers DNS itself. A FIB rule in the namespace drops\n\
+         # traffic between clients. No scripts, no passwords.\n\
          mode server\n\
          tls-server\n\
          proto {proto}\n\
          local 127.0.0.1\n\
          port {port}\n\
-         dev tun\n\
+         dev {OPENVPN_TUN}\n\
          dev-type tun\n\
          topology subnet\n\
          server {net} {mask}\n\
@@ -884,6 +1104,7 @@ pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
          ca {ca}\n\
          cert {cert}\n\
          key {key}\n\
+         tls-crypt {tls_crypt}\n\
          dh none\n\
          tls-version-min 1.2\n\
          data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM\n\
@@ -898,12 +1119,14 @@ pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
          push \"block-outside-dns\"\n\
          persist-key\n\
          persist-tun\n\
+         {drop_privileges}\
          verb 3\n",
         port = input.inner_port,
         max = input.max_clients,
         ca = quoted_path(input.ca)?,
         cert = quoted_path(input.cert)?,
         key = quoted_path(input.key)?,
+        tls_crypt = quoted_path(input.tls_crypt)?,
     ))
 }
 
@@ -926,6 +1149,10 @@ mod tests {
         q.extend_from_slice(&1u16.to_be_bytes());
         q
     }
+
+    /// Two clients' tunnel addresses.
+    const A: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 89, 0, 2));
+    const B: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 89, 0, 3));
 
     fn rcode(reply: &[u8]) -> u16 {
         u16::from_be_bytes([reply[2], reply[3]]) & 0xF
@@ -1009,12 +1236,65 @@ mod tests {
     }
 
     #[test]
-    fn tcp_decisions_never_go_around_the_circuit() {
+    fn synthetic_addresses_are_random_not_sequential() {
         let mut dns = FakeDns::default();
-        let ip = answer_ip(&dns.answer(&query("example.com", 1)).unwrap()).unwrap();
+        let ips: Vec<u32> = (0..64)
+            .map(|i| {
+                let name = format!("n{i}.example.com");
+                u32::from(answer_ip(&dns.answer(&query(&name, 1)).unwrap()).unwrap())
+            })
+            .collect();
+        let mut sorted = ips.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 64, "distinct");
+        for ip in &ips {
+            let ip = Ipv4Addr::from(*ip);
+            assert!(in_pool(ip) && ip != GATEWAY_DNS && ip != FAKE_POOL.0);
+        }
+        let consecutive = ips.windows(2).filter(|w| w[1] == w[0] + 1).count();
+        assert!(consecutive < 8, "not handed out in order ({consecutive})");
+    }
+
+    #[test]
+    fn clients_cannot_see_use_or_evict_each_others_names() {
+        let mut dns = ClientDns::with_per_client_capacity(2);
+        let b_ip = answer_ip(&dns.answer(B, &query("bank.example.com", 1)).unwrap()).unwrap();
+        assert_eq!(dns.name_for(B, b_ip), Some("bank.example.com"));
+        // A cannot resolve B's synthetic address, so a flow from A to it is
+        // refused instead of reaching B's destination.
+        assert_eq!(dns.name_for(A, b_ip), None);
+        assert_eq!(
+            decide_tcp(A, SocketAddr::new(b_ip.into(), 443), &dns),
+            TcpAction::Refuse(Refusal::UnknownSyntheticAddress)
+        );
+        assert_eq!(
+            decide_tcp(B, SocketAddr::new(b_ip.into(), 443), &dns),
+            TcpAction::Connect(Target {
+                host: "bank.example.com".into(),
+                port: 443
+            })
+        );
+        // A fills and churns its own table well past capacity: B's name stays.
+        for i in 0..50 {
+            dns.answer(A, &query(&format!("x{i}.example.org"), 1))
+                .unwrap();
+        }
+        assert_eq!(dns.name_for(B, b_ip), Some("bank.example.com"));
+        assert_eq!(dns.len(), 3, "A holds 2, B holds 1");
+        // A source outside the tunnel subnet gets nothing.
+        let outside: IpAddr = "192.0.2.9".parse().unwrap();
+        assert!(dns.answer(outside, &query("example.com", 1)).is_none());
+        assert_eq!(dns.name_for(outside, b_ip), None);
+    }
+
+    #[test]
+    fn tcp_decisions_never_go_around_the_circuit() {
+        let mut dns = ClientDns::default();
+        let ip = answer_ip(&dns.answer(A, &query("example.com", 1)).unwrap()).unwrap();
         let a = |s: &str| s.parse::<SocketAddr>().unwrap();
         assert_eq!(
-            decide_tcp(SocketAddr::new(ip.into(), 443), &dns),
+            decide_tcp(A, SocketAddr::new(ip.into(), 443), &dns),
             TcpAction::Connect(Target {
                 host: "example.com".into(),
                 port: 443
@@ -1022,11 +1302,11 @@ mod tests {
             "synthetic address goes out by NAME, resolved at the exit"
         );
         assert_eq!(
-            decide_tcp(a("198.18.200.7:443"), &dns),
+            decide_tcp(A, a("198.18.200.7:443"), &dns),
             TcpAction::Refuse(Refusal::UnknownSyntheticAddress)
         );
         assert_eq!(
-            decide_tcp(a("93.184.216.34:80"), &dns),
+            decide_tcp(A, a("93.184.216.34:80"), &dns),
             TcpAction::Connect(Target {
                 host: "93.184.216.34".into(),
                 port: 80
@@ -1041,18 +1321,18 @@ mod tests {
             "10.89.0.1:22",
         ] {
             assert_eq!(
-                decide_tcp(a(private), &dns),
+                decide_tcp(A, a(private), &dns),
                 TcpAction::Refuse(Refusal::PrivateDestination),
                 "{private}"
             );
         }
         assert_eq!(
-            decide_tcp(a("[2606:4700::1111]:443"), &dns),
+            decide_tcp(A, a("[2606:4700::1111]:443"), &dns),
             TcpAction::Refuse(Refusal::Ipv6)
         );
-        assert_eq!(decide_tcp(a("8.8.8.8:53"), &dns), TcpAction::Dns);
+        assert_eq!(decide_tcp(A, a("8.8.8.8:53"), &dns), TcpAction::Dns);
         assert_eq!(
-            decide_tcp(a("8.8.8.8:0"), &dns),
+            decide_tcp(A, a("8.8.8.8:0"), &dns),
             TcpAction::Refuse(Refusal::BadPort)
         );
     }
@@ -1137,12 +1417,12 @@ mod tests {
     async fn a_dns_answer_then_tcp_goes_through_socks_by_name() {
         let (socks, mut seen) = mock_socks(0).await;
         let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
-        let reply = shim.answer(&query("example.com", 1)).unwrap();
+        let reply = shim.answer(A, &query("example.com", 1)).unwrap();
         let ip = answer_ip(&reply).unwrap();
         let (mut app, flow) = tokio::io::duplex(4096);
         let s2 = shim.clone();
         let task =
-            tokio::spawn(async move { s2.serve_tcp(flow, SocketAddr::new(ip.into(), 443)).await });
+            tokio::spawn(async move { s2.serve_tcp(flow, A, SocketAddr::new(ip.into(), 443)).await });
         app.write_all(b"ping").await.unwrap();
         let mut back = [0u8; 4];
         app.read_exact(&mut back).await.unwrap();
@@ -1228,7 +1508,7 @@ mod tests {
         };
         let s2 = shim.clone();
         tokio::spawn(async move {
-            s2.serve_tcp(flow, "93.184.216.34:80".parse().unwrap())
+            s2.serve_tcp(flow, A, "93.184.216.34:80".parse().unwrap())
                 .await
         });
         app.write_all(b"GET ").await.unwrap();
@@ -1247,7 +1527,7 @@ mod tests {
         let (socks, mut seen) = mock_socks(3).await; // network unreachable: no path
         let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
         let (mut app, flow) = tokio::io::duplex(4096);
-        shim.serve_tcp(flow, "93.184.216.34:443".parse().unwrap())
+        shim.serve_tcp(flow, A, "93.184.216.34:443".parse().unwrap())
             .await;
         let mut buf = [0u8; 1];
         assert_eq!(app.read(&mut buf).await.unwrap(), 0, "flow closed");
@@ -1260,7 +1540,7 @@ mod tests {
         // A private destination is refused before anything is contacted.
         let local = target.local_addr().unwrap();
         let (mut app, flow) = tokio::io::duplex(4096);
-        shim.serve_tcp(flow, local).await;
+        shim.serve_tcp(flow, A, local).await;
         assert_eq!(app.read(&mut buf).await.unwrap(), 0);
         assert!(
             tokio::time::timeout(Duration::from_millis(100), target.accept())
@@ -1282,7 +1562,7 @@ mod tests {
             .unwrap();
         let shim = GatewayShim::new(free, ShimLimits::default()).unwrap();
         let (mut app, flow) = tokio::io::duplex(4096);
-        shim.serve_tcp(flow, "93.184.216.34:443".parse().unwrap())
+        shim.serve_tcp(flow, A, "93.184.216.34:443".parse().unwrap())
             .await;
         let mut buf = [0u8; 1];
         assert_eq!(app.read(&mut buf).await.unwrap(), 0);
@@ -1359,7 +1639,7 @@ mod tests {
             let (send, mut replies, flow) = datagrams();
             send.send(query("example.net", 1)).unwrap();
             drop(send);
-            shim.serve_udp(flow, dst.parse().unwrap()).await;
+            shim.serve_udp(flow, A, dst.parse().unwrap()).await;
             let reply = replies.recv().await.unwrap();
             assert!(in_pool(answer_ip(&reply).unwrap()));
         }
@@ -1367,7 +1647,7 @@ mod tests {
         let (send, mut replies, flow) = datagrams();
         send.send(vec![0xC0; 1200]).unwrap();
         drop(send);
-        shim.serve_udp(flow, "142.250.0.1:443".parse().unwrap())
+        shim.serve_udp(flow, A, "142.250.0.1:443".parse().unwrap())
             .await;
         assert!(replies.try_recv().is_err());
         assert!(
@@ -1386,7 +1666,7 @@ mod tests {
         let (mut app, flow) = tokio::io::duplex(4096);
         let s2 = shim.clone();
         let task =
-            tokio::spawn(async move { s2.serve_tcp(flow, "1.1.1.1:53".parse().unwrap()).await });
+            tokio::spawn(async move { s2.serve_tcp(flow, A, "1.1.1.1:53".parse().unwrap()).await });
         let q = query("example.com", 1);
         app.write_all(&(q.len() as u16).to_be_bytes())
             .await
@@ -1405,15 +1685,89 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn one_client_cannot_take_every_flow_slot() {
+        let (socks, _seen) = mock_socks(0).await;
+        let limits = ShimLimits {
+            max_tcp_flows_per_client: 1,
+            max_dns_flows_per_client: 1,
+            ..ShimLimits::default()
+        };
+        let shim = GatewayShim::new(socks, limits).unwrap();
+        // A holds one relayed flow open.
+        let (mut app_a, flow) = tokio::io::duplex(4096);
+        let s2 = shim.clone();
+        let held = tokio::spawn(async move {
+            s2.serve_tcp(flow, A, "93.184.216.34:80".parse().unwrap())
+                .await
+        });
+        let mut one = [0u8; 1];
+        app_a.write_all(b"x").await.unwrap();
+        app_a.read_exact(&mut one).await.unwrap();
+        // A's second flow is refused; B still gets through.
+        let (mut app_a2, flow) = tokio::io::duplex(4096);
+        shim.serve_tcp(flow, A, "93.184.216.34:81".parse().unwrap())
+            .await;
+        let mut buf = [0u8; 1];
+        assert_eq!(app_a2.read(&mut buf).await.unwrap(), 0, "closed");
+        assert_eq!(shim.status().tcp_over_limit, 1);
+        let (mut app_b, flow) = tokio::io::duplex(4096);
+        let s3 = shim.clone();
+        let b_task = tokio::spawn(async move {
+            s3.serve_tcp(flow, B, "93.184.216.34:80".parse().unwrap())
+                .await
+        });
+        app_b.write_all(b"y").await.unwrap();
+        app_b.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"y");
+        // When A's flow ends its slot comes back.
+        drop(app_a);
+        held.await.unwrap();
+        let (mut app_a3, flow) = tokio::io::duplex(4096);
+        let s4 = shim.clone();
+        let a3 = tokio::spawn(async move {
+            s4.serve_tcp(flow, A, "93.184.216.34:80".parse().unwrap())
+                .await
+        });
+        app_a3.write_all(b"z").await.unwrap();
+        app_a3.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"z");
+        assert_eq!(shim.status().tcp_over_limit, 1);
+        drop(app_b);
+        drop(app_a3);
+        b_task.await.unwrap();
+        a3.await.unwrap();
+        // DNS per client: A holds one DNS flow; a second from A is dropped.
+        let (send, _replies, flow) = datagrams();
+        let s5 = shim.clone();
+        let dns_held = tokio::spawn(async move {
+            s5.serve_udp(flow, A, "198.18.0.1:53".parse().unwrap())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = shim.status().other_dropped;
+        let (send2, mut replies2, flow2) = datagrams();
+        send2.send(query("example.com", 1)).unwrap();
+        drop(send2);
+        shim.serve_udp(flow2, A, "198.18.0.1:53".parse().unwrap())
+            .await;
+        assert!(replies2.try_recv().is_err());
+        assert_eq!(shim.status().other_dropped, before + 1);
+        drop(send);
+        dns_held.await.unwrap();
+    }
+
     #[test]
     fn server_config_pushes_full_tunnel_and_runs_no_scripts() {
         let cfg = openvpn_server_config(&ServerConfigInput {
             transport: OpenVpnTransport::Udp,
             inner_port: 1194,
             max_clients: 8,
-            ca: Path::new("/var/lib/c0mpute/scallion-openvpn/pki/ca.crt"),
-            cert: Path::new("/var/lib/c0mpute/scallion-openvpn/pki/server.crt"),
-            key: Path::new("/var/lib/c0mpute/scallion-openvpn/pki/server.key"),
+            ca: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/ca.crt"),
+            cert: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/server.crt"),
+            key: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/server.key"),
+            tls_crypt: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/tls-crypt.key"),
+            run_as: None,
         })
         .unwrap();
         for line in [
@@ -1427,6 +1781,10 @@ mod tests {
             "script-security 1\n",
             "proto udp\n",
             "max-clients 8\n",
+            "dev tun0\n",
+            "tls-crypt \"/var/lib/c0mpute/scallion-openvpn/openvpn/tls-crypt.key\"\n",
+            "persist-key\n",
+            "persist-tun\n",
         ] {
             assert!(cfg.contains(line), "missing {line:?}");
         }
@@ -1439,9 +1797,41 @@ mod tests {
             "\ndown ",
             "client-connect",
             "<key>",
+            "ca.key",
+            "/pki/",
+            "\nuser ",
+            "\ngroup ",
         ] {
             assert!(!cfg.contains(banned), "has {banned:?}");
         }
+        // Root mode: privileges dropped after start-up.
+        let root = openvpn_server_config(&ServerConfigInput {
+            transport: OpenVpnTransport::Udp,
+            inner_port: 1194,
+            max_clients: 8,
+            ca: Path::new("/a/ca.crt"),
+            cert: Path::new("/a/s.crt"),
+            key: Path::new("/a/s.key"),
+            tls_crypt: Path::new("/a/tc.key"),
+            run_as: Some(RunAs::nobody(|g| g == "nogroup")),
+        })
+        .unwrap();
+        assert!(root.contains("\nuser nobody\ngroup nogroup\n"), "{root}");
+        assert_eq!(RunAs::nobody(|_| false).group, "nobody");
+        let evil = openvpn_server_config(&ServerConfigInput {
+            transport: OpenVpnTransport::Udp,
+            inner_port: 1194,
+            max_clients: 8,
+            ca: Path::new("/a/ca.crt"),
+            cert: Path::new("/a/s.crt"),
+            key: Path::new("/a/s.key"),
+            tls_crypt: Path::new("/a/tc.key"),
+            run_as: Some(RunAs {
+                user: "nobody\nup /bin/sh".into(),
+                group: "nogroup".into(),
+            }),
+        });
+        assert!(evil.is_err(), "no injection through the user name");
         let tcp = openvpn_server_config(&ServerConfigInput {
             transport: OpenVpnTransport::Tcp,
             inner_port: 1194,
@@ -1449,6 +1839,8 @@ mod tests {
             ca: Path::new("/a/ca.crt"),
             cert: Path::new("/a/s.crt"),
             key: Path::new("/a/s.key"),
+            tls_crypt: Path::new("/a/tc.key"),
+            run_as: None,
         })
         .unwrap();
         assert!(tcp.contains("proto tcp-server\n") && !tcp.contains("explicit-exit-notify"));
@@ -1460,6 +1852,8 @@ mod tests {
                 ca: Path::new(bad),
                 cert: Path::new("/a/s.crt"),
                 key: Path::new("/a/s.key"),
+                tls_crypt: Path::new("/a/tc.key"),
+                run_as: None,
             });
             assert!(r.is_err(), "{bad:?}");
         }
