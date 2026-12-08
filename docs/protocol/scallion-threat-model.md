@@ -82,7 +82,8 @@ one link, can tell both who the client is and what they are talking to.
 | Impersonator | answers in a relay's place | descriptor signed by the relay's libp2p identity; handshake bound to the peer id and the link id | wired; not reviewed |
 | Later key theft | steals a relay static key | ephemeral-ephemeral key agreement in every handshake | wired; not reviewed |
 | Colluding guard and exit | compare timing and volume | guard pinning limits how often a client meets a hostile guard; path selection requires distinct peers and distinct declared operators | guard pinning wired into the SOCKS5 client; operator claims are unverified and ASN is not checked |
-| Sybil operator | runs many relays under different labels | not solved. Declared operator and ASN are claims. Needs measured diversity, stake or reputation | open |
+| Sybil operator | runs many relays under different labels | not solved. The operator label is display only; mutual signed families only let honest operators keep their own relays apart. Needs measured diversity, stake or reputation | open |
+| Label or family capture | copies another operator's label, or names honest relays as its family, to exclude them from paths behind its guard | labels are never used for separation; a family counts only when both relays declare it | fixed (#386 internal review) |
 | Lying relay | advertises speed or roles it does not have, or claims to carry when it does not | routes ranked from the client's own passive measurements, never self-report; exit role only via signed descriptor | wired into the SOCKS5 client; earlier hops can still bias later ones (below) |
 | Malicious exit | reads or alters plaintext, attacks the destination | application TLS is the only defence for content; exit policy limits where an exit will connect | exit service enforces the policy (opt-in only) |
 | Malicious client | uses relays to attack third parties or the relay | exit policy (ports, public addresses only, no rebinding), per-circuit and per-peer quotas, relay-enforced path length (early cells), abuse handling | policy enforced at the exit; circuit, link and stream caps; loops through honest relays refused; byte quotas and abuse handling open |
@@ -195,9 +196,26 @@ hostile guards, instead of approaching certainty over time.
 - A guard that does not answer is skipped for 10 minutes. One unlisted or
   failing for a day, as seen by the running client, is dropped. While no
   relay at all is heard (start up, network down) nothing is dropped.
-- At most 6 guards are ever held. An attacker who knocks guards offline
-  makes the client fail closed, not walk through ever more guards (Tor's
-  guard-discovery concern).
+- At most 6 guards are ever held. A guard dropped for being unlisted or
+  failing stays as a tombstone that still takes one of the 6 places for 20
+  days (Tor's removal delay for unlisted guards), or until its own lifetime
+  would have ended if sooner, and is persisted with the set. An attacker who
+  knocks guards offline therefore makes the client fail closed, not walk
+  through more than 6 guards in that window (Tor's guard-discovery concern).
+  Until #386's internal review a dropped guard freed its place at once, so
+  the bound held only at an instant. Cost: a client whose guards all die
+  stays without circuits until a tombstone expires.
+
+**Hop separation.** The hops of one path are distinct relays, never one
+mutual family (each relay's signed family declaration lists the other; see
+participation), and, where the client knows dial addresses, never in one
+IPv4 /16 or IPv6 /32 (private, loopback and link-local addresses are
+ignored for this). The self-declared operator label is display only. It
+used to separate hops, and a guard that copied the honest majority's label
+excluded every honest middle and exit: in the reviewer's test, 200 of 200
+paths behind such a guard used the attacker's middle and exit. A one-sided
+family claim excludes nobody either. Families and addresses are not fed to
+the SOCKS5 client yet, so today it separates by peer id only.
 - The set is persisted (`<data dir>/scallion-client/guards.json`, mode
   0600, peer ids and two timestamps each) and outlives the client's
   per-start libp2p identity. Cost of this choice: the same guard sees the
@@ -215,8 +233,8 @@ does nothing about a single long stream, which stays on one exit for its
 whole life.
 
 **Not done.** Path-bias detection (counting extends that fail behind a
-guard), verified family or ASN diversity (the planner's `Strict` rule
-cannot be met because descriptors carry neither), stream isolation by
+guard), ASN diversity, wiring family declarations and dial addresses into
+the client, a cap per source network in the relay directory, stream isolation by
 destination or by application, and any review of the parameters above.
 
 ## Release gates that follow from this

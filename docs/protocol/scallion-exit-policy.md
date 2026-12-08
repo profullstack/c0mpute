@@ -18,6 +18,26 @@ c0mpute compute workers do not become exits by virtue of running a node.
   link-local, shared, reserved, documentation, multicast or a known
   transition range. Never select a good-looking address from a result
   that contains a bad one.
+- Refuse the exit host's own addresses: a public address of the exit
+  itself passes the public-range check, so without this a client could
+  reach services the exit host listens on (an admin port bound to the
+  public interface, for example). `ExitService::tcp` collects the
+  host's interface addresses at start (`local_interface_addrs`: on
+  Linux `/proc/net/fib_trie` and `/proc/net/if_inet6`, everywhere the
+  source address the system would use toward a public IPv4 and IPv6
+  destination, found with a UDP `connect` that sends nothing) and
+  `ExitPolicy::refusing_self` refuses them on IP literals before any
+  lookup and on every resolved answer. Behind NAT the public address is
+  on no interface; the caller adds observed external addresses with
+  `ExitService::refusing_self` (the node does not pass them yet).
+  Addresses are collected once, at start.
+- Cap concurrent system lookups. The exit resolves with the system
+  resolver (getaddrinfo), which blocks a thread of tokio's blocking pool
+  until it returns; a timeout gives up on the answer but cannot stop the
+  thread. At most 64 lookups (`MAX_EXIT_RESOLVES`) run at once across
+  the process, each slot held by the blocking thread itself until the
+  lookup returns. A `Begin` waits up to 500 ms for a slot and is then
+  ended with reason `Limit`. The per-answer policy check is unchanged.
 - Refuse local and ambiguous hostnames, Unicode that was not
   IDNA-normalized to ASCII, numeric IP shorthand, userinfo, slashes
   and zone identifiers.
@@ -72,8 +92,12 @@ cargo test -p c0mpute-net scallion_exit
 Unit tests check default-deny behavior, explicit ports, private and
 special-use IPv4/IPv6 (including mapped and transition addresses),
 local and malformed names, mixed public/private DNS results, DNS
-answer limits, HTTPS-target hostnames, approved socket pinning and
-rejected rebinding. Live integrated exit tests will be required once
+answer limits, HTTPS-target hostnames, approved socket pinning,
+rejected rebinding, refusal of an injected set of the exit's own
+addresses (as literals, as DNS answers, IPv4-mapped), parsing of the
+Linux address files, and (in `scallion_stream`) that timed-out lookups
+keep their slot until the resolver thread returns and a full cap ends
+the stream with `Limit`. Live integrated exit tests will be required once
 an actual exit service exists.
 
 See [Scallion Network](scallion-network.md) for the overall roadmap.

@@ -138,6 +138,7 @@ fn params() -> GuardParams {
         lifetime_max: d(60 * DAY_MS),
         retry_after: d(10 * 60_000),
         drop_after_down: d(DAY_MS),
+        tombstone_for: d(20 * DAY_MS),
     }
 }
 
@@ -228,6 +229,60 @@ fn knocking_guards_offline_cannot_walk_the_client_through_many() {
 }
 
 #[test]
+fn dropped_guards_stay_counted_so_unreachable_guards_cannot_reopen_sampling() {
+    // Every guard the client picks is unreachable (an attacker knocks each
+    // one offline). Guards are dropped a day after they start failing; the
+    // client keeps asking for paths for the whole tombstone window.
+    let file = tempfile("tombstones");
+    let relays = guards(40);
+    let p = params();
+    let mut set = GuardSet::load(Some(file.clone()), p.clone());
+    let mut seen = HashSet::new();
+    let window = 20 * DAY_MS;
+    let mut now = T0;
+    while now < T0 + window - DAY_MS {
+        for g in set.usable(&relays, "me", now) {
+            seen.insert(g.clone());
+            set.record(&g, false, now);
+        }
+        // Every guard ever sampled, usable or not, also counts.
+        seen.extend(set.entries().iter().map(|e| e.peer_id.clone()));
+        now += HOUR;
+    }
+    assert!(seen.len() <= p.max_sampled, "{} guards in the window", seen.len());
+    assert_eq!(set.entries().len() + set.dropped().len(), p.max_sampled);
+    assert!(!set.dropped().is_empty(), "failing guards became tombstones");
+    // A restart does not forget them.
+    let mut again = GuardSet::load(Some(file.clone()), p.clone());
+    assert_eq!(again.dropped(), set.dropped());
+    for g in again.usable(&relays, "me", now) {
+        assert!(seen.contains(&g), "no new guard after a restart: {g}");
+    }
+    // After the window, tombstones expire and sampling resumes.
+    let later = T0 + window + 3 * DAY_MS;
+    let fresh = again.usable(&relays, "me", later);
+    assert_eq!(fresh.len(), p.set_size, "new guards once the tombstones expire");
+    assert!(again.dropped().is_empty());
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn a_guard_file_without_tombstones_still_loads() {
+    let file = tempfile("old-format");
+    let relays = guards(3);
+    let id = relays[0].peer_id();
+    let old = format!(
+        r#"{{"version":1,"guards":[{{"peer_id":"{id}","added_ms":{T0},"expires_ms":{}}}]}}"#,
+        T0 + 40 * DAY_MS
+    );
+    std::fs::write(&file, old).unwrap();
+    let set = GuardSet::load(Some(file.clone()), params());
+    assert_eq!(set.entries().len(), 1);
+    assert!(set.dropped().is_empty());
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
 fn hearing_no_relays_does_not_drop_guards() {
     let relays = guards(3);
     let mut set = GuardSet::load(None, params());
@@ -257,11 +312,16 @@ fn a_corrupt_guard_file_is_set_aside() {
 /// A guard, two middles and two exits; measurements make guard -> m1 -> e1
 /// the fastest combination.
 fn measured(policy: PathPolicy) -> (PathPlanner, Vec<VerifiedRelay>, u64) {
-    let g = relay(RelayRoles { guard: true, middle: false, exit: false }, vec![], "a");
-    let m1 = relay(MIDDLE, vec![], "b");
-    let m2 = relay(MIDDLE, vec![], "c");
-    let e1 = relay(EXIT, vec![443], "d");
-    let e2 = relay(EXIT, vec![443], "e");
+    measured_labels(policy, ["a", "b", "c", "d", "e"])
+}
+
+/// [`measured`] with the operator labels of g, m1, m2, e1, e2.
+fn measured_labels(policy: PathPolicy, labels: [&str; 5]) -> (PathPlanner, Vec<VerifiedRelay>, u64) {
+    let g = relay(RelayRoles { guard: true, middle: false, exit: false }, vec![], labels[0]);
+    let m1 = relay(MIDDLE, vec![], labels[1]);
+    let m2 = relay(MIDDLE, vec![], labels[2]);
+    let e1 = relay(EXIT, vec![443], labels[3]);
+    let e2 = relay(EXIT, vec![443], labels[4]);
     let now = unix_now_ms();
     let mut planner = PathPlanner::new(policy, None);
     let ids = |a: &VerifiedRelay, b: &VerifiedRelay, c: &VerifiedRelay| {
@@ -365,6 +425,132 @@ fn a_guard_that_fails_moves_circuits_to_the_next_pinned_guard() {
     let status = planner.status(now + 1);
     assert_eq!(status.guards.len(), 2);
     assert!(status.guards.iter().any(|g| g.peer_id == primary && g.listed && !g.usable));
+}
+
+const GUARD: RelayRoles = RelayRoles { guard: true, middle: false, exit: false };
+
+#[test]
+fn a_guard_copying_the_honest_operator_label_cannot_funnel_paths() {
+    // Ten honest middles and ten honest exits, all labelled "honest". The
+    // attacker runs a guard labelled "honest" too, plus its own middle and
+    // exit. Before the fix the copied label excluded every honest relay and
+    // 200 of 200 paths behind the bad guard used the attacker's middle and exit.
+    let bad_guard = relay(GUARD, vec![], "honest");
+    let bad_middle = relay(MIDDLE, vec![], "evil");
+    let bad_exit = relay(EXIT, vec![443], "evil");
+    let mut relays = vec![bad_guard.clone(), bad_middle.clone(), bad_exit.clone()];
+    for _ in 0..10 {
+        relays.push(relay(MIDDLE, vec![], "honest"));
+        relays.push(relay(EXIT, vec![443], "honest"));
+    }
+    let meta = RelayMeta::default();
+    let mut funnelled = 0;
+    let mut honest_hops = 0;
+    for _ in 0..200 {
+        let p = pick_with_guard(&relays, "me", 443, &bad_guard, &meta).unwrap();
+        if p[1].peer_id() == bad_middle.peer_id() && p[2].peer_id() == bad_exit.peer_id() {
+            funnelled += 1;
+        }
+        honest_hops += [&p[1], &p[2]].iter().filter(|r| r.operator() == "honest").count();
+    }
+    // Uniform over 11 middles and 11 exits: about 2 of 200 use both.
+    assert!(funnelled < 30, "{funnelled} of 200 paths used the attacker's middle and exit");
+    assert!(honest_hops > 200, "honest relays are used: {honest_hops} honest hops");
+
+    // A one-sided family claim does not exclude anyone either: the attacker
+    // guard declaring every honest relay as its family changes nothing.
+    let mut meta = RelayMeta::default();
+    meta.declare_family(bad_guard.peer_id(), relays.iter().skip(3).map(|r| r.peer_id().to_string()));
+    let mut funnelled = 0;
+    for _ in 0..200 {
+        let p = pick_with_guard(&relays, "me", 443, &bad_guard, &meta).unwrap();
+        if p[1].peer_id() == bad_middle.peer_id() && p[2].peer_id() == bad_exit.peer_id() {
+            funnelled += 1;
+        }
+    }
+    assert!(funnelled < 30, "{funnelled} of 200 paths funnelled by a one-sided family claim");
+}
+
+#[test]
+fn a_mutual_family_never_shares_a_path() {
+    // One honest operator runs a guard, a middle and an exit and declares
+    // them as one family from every side. Another middle and exit exist.
+    let g = relay(GUARD, vec![], "");
+    let fm = relay(MIDDLE, vec![], "");
+    let fe = relay(EXIT, vec![443], "");
+    let m = relay(MIDDLE, vec![], "");
+    let e = relay(EXIT, vec![443], "");
+    let relays = vec![g.clone(), fm.clone(), fe.clone(), m.clone(), e.clone()];
+    let family = [&g, &fm, &fe];
+    let mut meta = RelayMeta::default();
+    for r in family {
+        meta.declare_family(r.peer_id(), family.iter().map(|x| x.peer_id().to_string()));
+    }
+    assert!(meta.same_family(g.peer_id(), fm.peer_id()));
+    for _ in 0..100 {
+        let p = pick_with_guard(&relays, "me", 443, &g, &meta).unwrap();
+        assert_eq!(p[1].peer_id(), m.peer_id());
+        assert_eq!(p[2].peer_id(), e.peer_id());
+    }
+    // With only family members to choose from there is no path: fail closed.
+    let only_family = vec![g.clone(), fm.clone(), fe.clone()];
+    assert!(pick_with_guard(&only_family, "me", 443, &g, &meta).is_none());
+    // The same family, fed from directory records, applies to ranked paths.
+    let policy = PathPolicy { explore_percent: 0, slack_percent: 100, ..PathPolicy::default() };
+    let (mut planner, r, now) = measured(policy);
+    let mut meta = RelayMeta::default();
+    meta.declare_family(r[0].peer_id(), [r[1].peer_id().to_string()]);
+    meta.declare_family(r[1].peer_id(), [r[0].peer_id().to_string()]);
+    planner.set_relay_meta(meta);
+    for _ in 0..100 {
+        let p = planner.choose(&r, "me", 443, now).unwrap();
+        assert_eq!(p.how, Choice::Ranked);
+        assert_eq!(p.relays[1].peer_id(), r[2].peer_id(), "m1 is the guard's family");
+    }
+}
+
+#[test]
+fn a_copied_label_does_not_change_the_ranking() {
+    // Guard, the fastest middle and the fastest exit all carry one label:
+    // the fastest path is still chosen, the label is display only.
+    let policy = PathPolicy { explore_percent: 0, slack_percent: 0, ..PathPolicy::default() };
+    let (mut planner, r, now) = measured_labels(policy, ["x", "x", "c", "x", "e"]);
+    for _ in 0..20 {
+        let p = planner.choose(&r, "me", 443, now).unwrap();
+        assert_eq!(p.how, Choice::Ranked);
+        let ids: Vec<&str> = p.relays.iter().map(|x| x.peer_id()).collect();
+        assert_eq!(ids, [r[0].peer_id(), r[1].peer_id(), r[3].peer_id()]);
+    }
+}
+
+#[test]
+fn relays_in_one_known_network_never_share_a_path() {
+    let g = relay(GUARD, vec![], "");
+    let near = relay(MIDDLE, vec![], "");
+    let far = relay(MIDDLE, vec![], "");
+    let e = relay(EXIT, vec![443], "");
+    let relays = vec![g.clone(), near.clone(), far.clone(), e.clone()];
+    let mut meta = RelayMeta::default();
+    meta.set_addresses(g.peer_id(), ["203.0.114.10".parse().unwrap()]);
+    meta.set_addresses(near.peer_id(), ["203.0.200.7".parse().unwrap()]); // same /16
+    meta.set_addresses(far.peer_id(), ["198.100.1.1".parse().unwrap()]);
+    meta.set_addresses(e.peer_id(), ["2a01:4f8:1::1".parse().unwrap()]);
+    assert!(meta.same_network(g.peer_id(), near.peer_id()));
+    for _ in 0..50 {
+        let p = pick_with_guard(&relays, "me", 443, &g, &meta).unwrap();
+        assert_eq!(p[1].peer_id(), far.peer_id());
+    }
+    // IPv6 compares /32s; IPv4-mapped IPv6 compares as IPv4.
+    assert_eq!(net_block("2a01:4f8:1::1".parse().unwrap()), net_block("2a01:4f8:ffff::2".parse().unwrap()));
+    assert_ne!(net_block("2a01:4f8::1".parse().unwrap()), net_block("2a01:4f9::1".parse().unwrap()));
+    assert_eq!(net_block("::ffff:203.0.114.1".parse().unwrap()), net_block("203.0.1.1".parse().unwrap()));
+    // Private and loopback addresses say nothing about the operator: ignored.
+    assert_eq!(net_block("10.1.2.3".parse().unwrap()), None);
+    assert_eq!(net_block("127.0.0.1".parse().unwrap()), None);
+    let mut lan = RelayMeta::default();
+    lan.set_addresses("a", ["192.168.1.2".parse().unwrap()]);
+    lan.set_addresses("b", ["192.168.1.3".parse().unwrap()]);
+    assert!(lan.separate("a", "b"));
 }
 
 #[test]
