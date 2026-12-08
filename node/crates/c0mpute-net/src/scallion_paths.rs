@@ -24,9 +24,19 @@
 //! [`GuardParams::lifetime_max`], persisted across restarts, used in the
 //! order they were sampled. A guard that fails is retried after
 //! [`GuardParams::retry_after`]; one that stays unlisted or failing for
-//! [`GuardParams::drop_after_down`] is dropped. The set never holds more
-//! than [`GuardParams::max_sampled`] entries, so an attacker who knocks
-//! guards offline cannot make the client walk through many of them.
+//! [`GuardParams::drop_after_down`] is dropped, but stays behind as a
+//! tombstone (persisted too) that still counts toward
+//! [`GuardParams::max_sampled`] until its own lifetime would have ended or
+//! [`GuardParams::tombstone_for`] passes, whichever is first. So an attacker
+//! who knocks guards offline cannot make the client walk through more than
+//! `max_sampled` guards in that window, only stall it.
+//!
+//! **Hop separation.** No two hops of a path are the same relay, the same
+//! mutual family ([`RelayMeta`]: each relay's signed family declaration
+//! lists the other) or, where the client knows dial addresses, the same
+//! IPv4 /16 or IPv6 /32. The self-declared operator label is display only:
+//! it used to separate hops, which let a guard copy the honest majority's
+//! label and exclude every honest middle and exit.
 //!
 //! **Path choice.** With the guard fixed, the planner ranks middle and exit
 //! pairs from fresh measurements, and one is chosen at random among those
@@ -42,6 +52,7 @@
 //! and guards"). EXPERIMENTAL: unreviewed, not a VPN, no anonymity claim.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -93,6 +104,10 @@ pub struct GuardParams {
     /// A guard unlisted or failing for this long, as seen by this run, is
     /// dropped.
     pub drop_after_down: Duration,
+    /// A dropped guard still counts toward `max_sampled` for this long
+    /// (never past its own lifetime), so dropping guards cannot reopen
+    /// sampling. Tor removes unlisted guards after 20 days; same here.
+    pub tombstone_for: Duration,
 }
 
 impl Default for GuardParams {
@@ -104,6 +119,7 @@ impl Default for GuardParams {
             lifetime_max: Duration::from_millis(60 * DAY_MS),
             retry_after: Duration::from_secs(10 * 60),
             drop_after_down: Duration::from_millis(DAY_MS),
+            tombstone_for: Duration::from_millis(20 * DAY_MS),
         }
     }
 }
@@ -342,10 +358,22 @@ pub struct GuardEntry {
     pub failing_since_ms: Option<u64>,
 }
 
+/// A guard dropped for being unlisted or failing. It is never used and
+/// never sampled again while it lasts, and it still counts toward
+/// [`GuardParams::max_sampled`] until `until_ms`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuardTombstone {
+    pub peer_id: String,
+    pub until_ms: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 struct GuardFile {
     version: u32,
     guards: Vec<GuardEntry>,
+    /// Absent in files written before tombstones existed: none.
+    #[serde(default)]
+    dropped: Vec<GuardTombstone>,
 }
 
 /// A guard as `c0mpute scallion status` shows it.
@@ -363,6 +391,7 @@ pub struct GuardStatus {
 pub struct GuardSet {
     params: GuardParams,
     entries: Vec<GuardEntry>,
+    dropped: Vec<GuardTombstone>,
     path: Option<PathBuf>,
     /// Peer ids listed as guards at the last [`Self::usable`].
     listed: HashSet<String>,
@@ -373,10 +402,14 @@ impl GuardSet {
     /// parse is set aside as `<path>.bad` and the set starts empty.
     pub fn load(path: Option<PathBuf>, params: GuardParams) -> Self {
         let mut entries = Vec::new();
+        let mut dropped = Vec::new();
         if let Some(p) = &path {
             match std::fs::read(p) {
                 Ok(raw) => match serde_json::from_slice::<GuardFile>(&raw) {
-                    Ok(file) if file.version == GUARD_FILE_VERSION => entries = file.guards,
+                    Ok(file) if file.version == GUARD_FILE_VERSION => {
+                        entries = file.guards;
+                        dropped = file.dropped;
+                    }
                     _ => {
                         warn!(path = %p.display(), "scallion: guard file unreadable; starting a new guard set");
                         let _ = std::fs::rename(p, p.with_extension("json.bad"));
@@ -386,26 +419,36 @@ impl GuardSet {
                 Err(e) => warn!(path = %p.display(), err = %e, "scallion: could not read the guard file"),
             }
         }
+        // Live guards first; tombstones fill what is left of the cap. A
+        // tombstone beyond the cap could not change anything: the set is
+        // already full.
         entries.truncate(params.max_sampled);
-        Self { params, entries, path, listed: HashSet::new() }
+        dropped.truncate(params.max_sampled - entries.len());
+        Self { params, entries, dropped, path, listed: HashSet::new() }
     }
 
     pub fn entries(&self) -> &[GuardEntry] {
         &self.entries
     }
 
+    /// Dropped guards still counting toward the cap.
+    pub fn dropped(&self) -> &[GuardTombstone] {
+        &self.dropped
+    }
+
     fn save(&self) {
         let Some(path) = &self.path else { return };
-        if let Err(e) = write_guard_file(path, &self.entries) {
+        if let Err(e) = write_guard_file(path, &self.entries, &self.dropped) {
             warn!(path = %path.display(), err = %format!("{e:#}"), "scallion: could not save the guard set");
         }
     }
 
     /// Bring the set up to date against the relays heard now and return the
-    /// usable guards, in the order to try them. Expired guards and guards
-    /// unlisted or failing for too long are dropped; new ones are sampled
-    /// at random from listed guards while fewer than `set_size` are usable
-    /// and the set is below `max_sampled`.
+    /// usable guards, in the order to try them. Expired guards are removed;
+    /// guards unlisted or failing for too long become tombstones. New ones
+    /// are sampled at random from listed guards (never a tombstoned one)
+    /// while fewer than `set_size` are usable and guards plus tombstones are
+    /// below `max_sampled`.
     pub fn usable(&mut self, relays: &[VerifiedRelay], local: &str, now_ms: u64) -> Vec<String> {
         let p = &self.params;
         let drop_after = ms(p.drop_after_down);
@@ -426,21 +469,43 @@ impl GuardSet {
                 e.unlisted_since_ms.get_or_insert(now_ms);
             }
         }
-        self.entries.retain(|e| {
-            e.expires_ms > now_ms
-                && e.peer_id != local
-                && e.unlisted_since_ms.is_none_or(|t| now_ms.saturating_sub(t) < drop_after)
-                && e.failing_since_ms.is_none_or(|t| now_ms.saturating_sub(t) < drop_after)
-        });
+        let before_dropped = self.dropped.clone();
+        self.dropped.retain(|t| t.until_ms > now_ms);
+        let tombstone_for = ms(p.tombstone_for);
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for e in std::mem::take(&mut self.entries) {
+            let down = e.unlisted_since_ms.is_some_and(|t| now_ms.saturating_sub(t) >= drop_after)
+                || e.failing_since_ms.is_some_and(|t| now_ms.saturating_sub(t) >= drop_after);
+            if e.expires_ms <= now_ms || e.peer_id == local {
+                // Its lifetime ended (ordinary rotation) or it is this node:
+                // gone, and its slot is free.
+            } else if down {
+                // Dropped for being unreachable: the slot stays taken, or an
+                // attacker who knocks guards offline could walk the client
+                // through as many guards as it likes.
+                let until = e.expires_ms.min(now_ms.saturating_add(tombstone_for));
+                if until > now_ms {
+                    self.dropped.push(GuardTombstone { peer_id: e.peer_id, until_ms: until });
+                }
+            } else {
+                kept.push(e);
+            }
+        }
+        self.entries = kept;
         let usable_now = |e: &GuardEntry, listed: &HashSet<String>| listed.contains(&e.peer_id) && e.retry_at_ms <= now_ms;
         let mut rng = rand::thread_rng();
         loop {
             let usable = self.entries.iter().filter(|e| usable_now(e, &self.listed)).count();
-            if usable >= p.set_size || self.entries.len() >= p.max_sampled {
+            if usable >= p.set_size || self.entries.len() + self.dropped.len() >= p.max_sampled {
                 break;
             }
-            let fresh: Vec<&String> =
-                self.listed.iter().filter(|id| !self.entries.iter().any(|e| &e.peer_id == *id)).collect();
+            let fresh: Vec<&String> = self
+                .listed
+                .iter()
+                .filter(|id| {
+                    !self.entries.iter().any(|e| &e.peer_id == *id) && !self.dropped.iter().any(|t| &t.peer_id == *id)
+                })
+                .collect();
             let Some(id) = fresh.choose(&mut rng) else { break };
             let lo = ms(p.lifetime_min);
             let hi = ms(p.lifetime_max).max(lo);
@@ -455,7 +520,7 @@ impl GuardSet {
             });
         }
         let persisted = |v: &[GuardEntry]| v.iter().map(|e| (e.peer_id.clone(), e.added_ms, e.expires_ms)).collect::<Vec<_>>();
-        if persisted(&before) != persisted(&self.entries) {
+        if persisted(&before) != persisted(&self.entries) || before_dropped != self.dropped {
             self.save();
         }
         self.entries.iter().filter(|e| usable_now(e, &self.listed)).map(|e| e.peer_id.clone()).collect()
@@ -493,11 +558,15 @@ impl GuardSet {
 }
 
 /// Write the guard file atomically, readable by its owner only.
-fn write_guard_file(path: &Path, entries: &[GuardEntry]) -> Result<()> {
+fn write_guard_file(path: &Path, entries: &[GuardEntry], dropped: &[GuardTombstone]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    let body = serde_json::to_vec_pretty(&GuardFile { version: GUARD_FILE_VERSION, guards: entries.to_vec() })?;
+    let body = serde_json::to_vec_pretty(&GuardFile {
+        version: GUARD_FILE_VERSION,
+        guards: entries.to_vec(),
+        dropped: dropped.to_vec(),
+    })?;
     let tmp = path.with_extension("json.tmp");
     {
         let mut opts = std::fs::OpenOptions::new();
@@ -513,6 +582,128 @@ fn write_guard_file(path: &Path, entries: &[GuardEntry]) -> Result<()> {
     }
     std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Hop separation
+// ---------------------------------------------------------------------------
+
+/// The network a relay address counts as for hop separation: an IPv4 /16 or
+/// an IPv6 /32 (IPv4-mapped IPv6 counts as IPv4). `None` for loopback,
+/// private, link-local and other non-public addresses: their prefix says
+/// nothing about who runs the relay, and every relay on one LAN shares it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NetBlock {
+    V4([u8; 2]),
+    V6([u16; 2]),
+}
+
+pub fn net_block(ip: IpAddr) -> Option<NetBlock> {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    };
+    if !crate::scallion_exit::public_ip(ip) {
+        return None;
+    }
+    Some(match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            NetBlock::V4([o[0], o[1]])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            NetBlock::V6([s[0], s[1]])
+        }
+    })
+}
+
+/// The IP addresses in `addrs` that reach the peer itself: `/ip4` or `/ip6`
+/// addresses, skipping relayed (`/p2p-circuit`) ones, whose IP is the
+/// relay's, and unspecified ones (`0.0.0.0` listeners).
+pub fn multiaddr_ips(addrs: &[libp2p::Multiaddr]) -> Vec<IpAddr> {
+    use libp2p::multiaddr::Protocol;
+    let mut out: Vec<IpAddr> = addrs
+        .iter()
+        .filter(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit)))
+        .filter_map(|a| {
+            a.iter().find_map(|p| match p {
+                Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+                Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+                _ => None,
+            })
+        })
+        .filter(|ip| !ip.is_unspecified())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the client knows about relays beyond their descriptors, for keeping
+/// the hops of one path apart: family declarations that verified
+/// ([`crate::scallion_participation::RelayFamily`]) and the addresses the
+/// client would dial. Both are optional: a relay with no declaration has no
+/// family, and a relay whose addresses are unknown is only kept apart from
+/// the others by peer id and family.
+#[derive(Clone, Debug, Default)]
+pub struct RelayMeta {
+    families: HashMap<String, HashSet<String>>,
+    blocks: HashMap<String, HashSet<NetBlock>>,
+}
+
+impl RelayMeta {
+    /// Build from directory records: their verified family declarations.
+    pub fn from_records(records: &[crate::scallion_participation::RelayRecord]) -> Self {
+        let mut meta = Self::default();
+        for r in records {
+            meta.declare_family(r.relay.peer_id(), r.family.iter().cloned());
+        }
+        meta
+    }
+
+    /// `peer` declares `members` as its family (from a verified declaration).
+    pub fn declare_family(&mut self, peer: &str, members: impl IntoIterator<Item = String>) {
+        let members: HashSet<String> = members.into_iter().filter(|m| m != peer).collect();
+        if members.is_empty() {
+            self.families.remove(peer);
+        } else {
+            self.families.insert(peer.to_string(), members);
+        }
+    }
+
+    /// The addresses the client would dial `peer` at.
+    pub fn set_addresses(&mut self, peer: &str, addrs: impl IntoIterator<Item = IpAddr>) {
+        let blocks: HashSet<NetBlock> = addrs.into_iter().filter_map(net_block).collect();
+        if blocks.is_empty() {
+            self.blocks.remove(peer);
+        } else {
+            self.blocks.insert(peer.to_string(), blocks);
+        }
+    }
+
+    /// Each of `a` and `b` declares the other. One side alone means nothing:
+    /// anyone can name an honest relay in its own declaration.
+    pub fn same_family(&self, a: &str, b: &str) -> bool {
+        let lists = |x: &str, y: &str| self.families.get(x).is_some_and(|m| m.contains(y));
+        a != b && lists(a, b) && lists(b, a)
+    }
+
+    /// `a` and `b` have a known address in the same /16 (IPv4) or /32 (IPv6).
+    pub fn same_network(&self, a: &str, b: &str) -> bool {
+        match (self.blocks.get(a), self.blocks.get(b)) {
+            (Some(x), Some(y)) => !x.is_disjoint(y),
+            _ => false,
+        }
+    }
+
+    /// Whether `a` and `b` may be two hops of one path: different relays,
+    /// not one mutual family, not one known network. The operator label is
+    /// never consulted: it is a self-declared claim, and copying another
+    /// operator's label must not exclude that operator's relays.
+    pub fn separate(&self, a: &str, b: &str) -> bool {
+        a != b && !self.same_family(a, b) && !self.same_network(a, b)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -542,6 +733,7 @@ pub struct PathPlanner {
     policy: PathPolicy,
     guards: GuardSet,
     measurements: Measurements,
+    meta: RelayMeta,
 }
 
 /// The path state `c0mpute scallion status` shows. No measurements leave
@@ -558,11 +750,21 @@ pub struct PathStatus {
 impl PathPlanner {
     pub fn new(policy: PathPolicy, guard_file: Option<PathBuf>) -> Self {
         let guards = GuardSet::load(guard_file, policy.guards.clone());
-        Self { policy, guards, measurements: Measurements::default() }
+        Self { policy, guards, measurements: Measurements::default(), meta: RelayMeta::default() }
     }
 
     pub fn policy(&self) -> &PathPolicy {
         &self.policy
+    }
+
+    /// Replace what the planner knows about relay families and addresses
+    /// ([`RelayMeta`]). Until it is set, hops are kept apart by peer id only.
+    pub fn set_relay_meta(&mut self, meta: RelayMeta) {
+        self.meta = meta;
+    }
+
+    pub fn relay_meta(&self) -> &RelayMeta {
+        &self.meta
     }
 
     pub fn guards(&self) -> &GuardSet {
@@ -592,7 +794,7 @@ impl PathPlanner {
                     return Some(ChosenPath { relays: path, how: Choice::Ranked });
                 }
             }
-            if let Some(path) = pick_with_guard(relays, local, port, guard) {
+            if let Some(path) = pick_with_guard(relays, local, port, guard, &self.meta) {
                 let how = if self.policy.ranking { Choice::Explored } else { Choice::Uniform };
                 return Some(ChosenPath { relays: path, how });
             }
@@ -616,8 +818,11 @@ impl PathPlanner {
                 let exit = r.roles().exit && r.exit_ports().contains(&port);
                 RelayCandidate {
                     peer_id: r.peer_id().to_string(),
-                    operator_id: r.operator().to_string(),
-                    family_id: r.operator().to_string(),
+                    // Left empty so the planner separates by peer id only;
+                    // family and network separation is applied to its
+                    // ranking below. The operator label is not used.
+                    operator_id: String::new(),
+                    family_id: String::new(),
                     asn: 0,
                     // Heard now, with a verified, unexpired descriptor.
                     last_seen_ms: now_ms,
@@ -633,7 +838,7 @@ impl PathPlanner {
             })
             .collect();
         let samples = self.measurements.samples(now_ms, max_age);
-        let ranked = rank_routes_with(
+        let mut ranked = rank_routes_with(
             Diversity::DeclaredOperator,
             guard.peer_id(),
             &candidates,
@@ -643,6 +848,8 @@ impl PathPlanner {
             self.policy.payload_hint_kib,
             0,
         );
+        let sep = |a: &str, b: &str| self.meta.separate(a, b);
+        ranked.retain(|p| sep(&p.guard, &p.middle) && sep(&p.guard, &p.exit) && sep(&p.middle, &p.exit));
         let plan = choose_near_fastest(&ranked, self.policy.slack_percent, rand::random::<u64>())?;
         let find = |id: &str| relays.iter().find(|r| r.peer_id() == id).cloned();
         Some([find(&plan.guard)?, find(&plan.middle)?, find(&plan.exit)?])
@@ -674,18 +881,18 @@ impl PathPlanner {
     }
 }
 
-/// A uniformly random middle and exit behind a fixed `guard`: three distinct
-/// peers, none of them `local`, the exit advertising `port`, no two
-/// declaring the same non-empty operator label.
+/// A uniformly random middle and exit behind a fixed `guard`: three
+/// distinct peers, none of them `local`, the exit advertising `port`, no two
+/// in one mutual family or one known network ([`RelayMeta::separate`]). The
+/// operator label is not consulted.
 pub fn pick_with_guard(
     relays: &[VerifiedRelay],
     local: &str,
     port: u16,
     guard: &VerifiedRelay,
+    meta: &RelayMeta,
 ) -> Option<[VerifiedRelay; HOPS]> {
-    fn distinct(a: &VerifiedRelay, b: &VerifiedRelay) -> bool {
-        a.peer_id() != b.peer_id() && (a.operator().is_empty() || a.operator() != b.operator())
-    }
+    let distinct = |a: &VerifiedRelay, b: &VerifiedRelay| meta.separate(a.peer_id(), b.peer_id());
     if guard.peer_id() == local || !guard.roles().guard {
         return None;
     }

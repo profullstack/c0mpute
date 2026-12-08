@@ -230,9 +230,72 @@ pub trait ExitConnector: Send + Sync + 'static {
     async fn connect(&self, dest: &ApprovedDestination) -> Result<Box<dyn ExitIo>>;
 }
 
-/// System resolver and plain TCP, each bounded by a timeout. Connects only to
-/// the approved socket addresses, never by name, and checks the connected
-/// peer against them.
+/// System lookups an exit runs at once, across every stream and circuit.
+/// The system resolver (getaddrinfo) blocks a thread from tokio's blocking
+/// pool for as long as it takes, and a timeout cannot stop that thread, so
+/// without a cap a burst of `Begin`s for names that never answer would fill
+/// the pool and stall everything else that needs it.
+pub const MAX_EXIT_RESOLVES: usize = 64;
+
+/// How long a `Begin` waits for a lookup slot before it is refused.
+pub const EXIT_RESOLVE_QUEUE_WAIT: Duration = Duration::from_millis(500);
+
+/// Every lookup slot is taken: the exit refused the stream rather than
+/// queueing it. Ends the stream with [`EndReason::Limit`].
+#[derive(Debug)]
+pub struct ResolverBusy;
+
+impl std::fmt::Display for ResolverBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("every Scallion exit DNS lookup slot is in use")
+    }
+}
+
+impl std::error::Error for ResolverBusy {}
+
+/// The process-wide lookup slots ([`MAX_EXIT_RESOLVES`]).
+fn exit_resolve_slots() -> Arc<Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_EXIT_RESOLVES))).clone()
+}
+
+/// Run a blocking `lookup` under one of `slots`. The slot is held by the
+/// blocking thread itself and given back only when the lookup returns, not
+/// when `timeout` gives up on it, so the slots bound the threads actually
+/// stuck in the resolver. With every slot taken, waits up to `queue_wait`
+/// and then fails with [`ResolverBusy`].
+pub async fn resolve_bounded<F>(
+    slots: &Arc<Semaphore>,
+    queue_wait: Duration,
+    timeout: Duration,
+    lookup: F,
+) -> Result<Vec<IpAddr>>
+where
+    F: FnOnce() -> std::io::Result<Vec<IpAddr>> + Send + 'static,
+{
+    let permit = match tokio::time::timeout(queue_wait, slots.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) | Err(_) => return Err(ResolverBusy.into()),
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let answers = lookup();
+        drop(permit);
+        answers
+    });
+    let answers = tokio::time::timeout(timeout, task)
+        .await
+        .map_err(|_| anyhow!("DNS lookup timed out"))?
+        .map_err(|e| anyhow!("DNS lookup task failed: {e}"))??;
+    let mut ips = answers;
+    ips.sort();
+    ips.dedup();
+    Ok(ips)
+}
+
+/// System resolver and plain TCP, each bounded by a timeout. Lookups share
+/// the process-wide cap of [`MAX_EXIT_RESOLVES`]. Connects only to the
+/// approved socket addresses, never by name, and checks the connected peer
+/// against them.
 #[derive(Clone, Debug)]
 pub struct TcpConnector {
     pub resolve_timeout: Duration,
@@ -251,13 +314,12 @@ impl ExitConnector for TcpConnector {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        let answers = tokio::time::timeout(self.resolve_timeout, tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| anyhow!("DNS lookup timed out"))??;
-        let mut ips: Vec<IpAddr> = answers.map(|a| a.ip()).collect();
-        ips.sort();
-        ips.dedup();
-        Ok(ips)
+        let target = (host.to_string(), port);
+        resolve_bounded(&exit_resolve_slots(), EXIT_RESOLVE_QUEUE_WAIT, self.resolve_timeout, move || {
+            use std::net::ToSocketAddrs;
+            Ok(target.to_socket_addrs()?.map(|a| a.ip()).collect())
+        })
+        .await
     }
 
     async fn connect(&self, dest: &ApprovedDestination) -> Result<Box<dyn ExitIo>> {
@@ -288,12 +350,30 @@ pub struct ExitService {
 
 impl ExitService {
     /// An exit to `ports` over plain TCP. Fails on an empty list or port 0.
+    /// The host's own interface addresses, collected now, are refused as
+    /// destinations ([`ExitPolicy::refusing_self`]); add observed external
+    /// addresses with [`Self::refusing_self`].
     pub fn tcp(ports: impl IntoIterator<Item = u16>) -> Result<Self> {
         Ok(Self {
-            policy: ExitPolicy::opt_in(ports)?,
+            policy: ExitPolicy::opt_in(ports)?.refusing_self(crate::scallion_exit::local_interface_addrs()),
             connector: Arc::new(TcpConnector::default()),
             open_timeout: Duration::from_secs(20),
         })
+    }
+
+    /// Also refuse `addrs` as destinations: addresses this node is known
+    /// to be reachable at that are not on any interface (behind NAT).
+    pub fn refusing_self(mut self, addrs: impl IntoIterator<Item = IpAddr>) -> Self {
+        self.policy = self.policy.refusing_self(addrs);
+        self
+    }
+
+    /// Refuse `addrs` from now on, on this service and every clone of it
+    /// (the running relay holds one): for addresses learned after start,
+    /// such as the node's observed external address. Returns how many were
+    /// new.
+    pub fn add_self_addrs(&self, addrs: impl IntoIterator<Item = IpAddr>) -> usize {
+        self.policy.add_self_addrs(addrs)
     }
 }
 
@@ -306,7 +386,9 @@ pub async fn open_exit(
     port: u16,
 ) -> std::result::Result<Box<dyn ExitIo>, EndReason> {
     let host = policy.precheck(host, port).map_err(|_| EndReason::ExitPolicy)?;
-    let ips = connector.resolve(&host, port).await.map_err(|_| EndReason::Unreachable)?;
+    let ips = connector.resolve(&host, port).await.map_err(|e| {
+        if e.downcast_ref::<ResolverBusy>().is_some() { EndReason::Limit } else { EndReason::Unreachable }
+    })?;
     let dest = policy.approve(&host, port, &ips).map_err(|_| EndReason::ExitPolicy)?;
     connector.connect(&dest).await.map_err(|_| EndReason::Unreachable)
 }
@@ -526,6 +608,62 @@ mod tests {
             assert_eq!(open_exit(&policy, &counter, host, port).await.err(), Some(EndReason::ExitPolicy), "{host}");
         }
         assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exit_lookups_are_capped_by_threads_stuck_in_the_resolver() {
+        // Two slots. Two lookups hang (a resolver that never answers): their
+        // timeouts fire, but the threads are still stuck, so the slots stay
+        // taken and a third lookup is refused instead of starting a thread.
+        let slots = Arc::new(Semaphore::new(2));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        let hang = |gate: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>| {
+            move || {
+                let _ = gate.lock().unwrap().recv();
+                Ok(vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))])
+            }
+        };
+        let quick = || Ok(vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+        let wait = Duration::from_millis(50);
+        let timeout = Duration::from_millis(50);
+        for _ in 0..2 {
+            let err = resolve_bounded(&slots, wait, timeout, hang(gate.clone())).await.unwrap_err();
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+        assert_eq!(slots.available_permits(), 0, "timed-out lookups still hold their slots");
+        let busy = resolve_bounded(&slots, wait, timeout, quick).await.unwrap_err();
+        assert!(busy.downcast_ref::<ResolverBusy>().is_some(), "{busy}");
+        // The resolver answers: the threads finish, the slots come back.
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slots.available_permits() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("slots returned");
+        assert_eq!(resolve_bounded(&slots, wait, timeout, quick).await.unwrap(), vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]);
+    }
+
+    struct BusyResolver;
+
+    #[async_trait]
+    impl ExitConnector for BusyResolver {
+        async fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<IpAddr>> {
+            Err(ResolverBusy.into())
+        }
+        async fn connect(&self, _dest: &ApprovedDestination) -> Result<Box<dyn ExitIo>> {
+            bail!("not in tests")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_resolver_ends_the_stream_with_limit() {
+        let policy = ExitPolicy::opt_in([443]).unwrap();
+        assert_eq!(open_exit(&policy, &BusyResolver, "example.com", 443).await.err(), Some(EndReason::Limit));
+        assert!(MAX_EXIT_RESOLVES <= 128, "well under tokio's 512 blocking threads");
     }
 
     #[tokio::test]

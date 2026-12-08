@@ -41,7 +41,8 @@ worker's descriptor, the ad field, the local listing),
 relay = true          # advertise guard + middle (default true)
 exit = false          # advertise exit too (default false, opt-in)
 exit_ports = [80, 443] # only read when exit is on
-# operator = "example operator"   # optional self-declared label
+# operator = "example operator"   # optional label, display only
+# family = ["12D3KooW...", "12D3KooW..."]  # other relays you run (mutual)
 ```
 
 The default exit ports are 80 and 443, chosen conservatively in this slice
@@ -49,8 +50,54 @@ The default exit ports are 80 and 443, chosen conservatively in this slice
 ports). The port list goes through the same checks as `ExitPolicy::opt_in`.
 
 `operator` is a printable ASCII label of at most 64 bytes that rides in the
-descriptor so nodes run by one operator can say so. It is a claim, not proof;
-see the threat model on self-declared operator labels.
+descriptor. It is **display only**: it is shown in listings and never used to
+keep the hops of a path apart. Until #386's internal review it was, and a
+guard that copied the honest majority's label made every honest middle and
+exit "the same operator", so every path behind it used the attacker's own
+middle and exit.
+
+### Relay families
+
+Relays run by one operator declare it with a **family declaration**
+(`RelayFamily`): a list of at most 8 other relays by peer id, signed by the
+relay's own libp2p identity under the domain
+`c0mpute/scallion/relay-family/v1\0`, valid for at most a descriptor
+lifetime. It is a separate signed object, not a descriptor field, so the
+descriptor format is unchanged and every existing descriptor verifies exactly
+as before; a relay that publishes no declaration has no family.
+
+Two relays are one family only when **each** one's declaration lists the
+other (mutual, as in Tor). One side alone means nothing: anyone can name an
+honest relay in its own declaration, but cannot make the honest relay name it
+back. The directory keeps a declaration only if it verifies, names the peer
+it arrived from, that peer's descriptor is already held, and it is not older
+than the one held (`RelayDirectory::accept_family`, `same_family`).
+
+Wire format (big-endian): body `SC1F | version(1)=1 | len(1) peer id |
+count(1) | count x (len(1) peer id) | issued_at_ms(8) | expires_at_ms(8)`,
+members sorted and distinct, never the relay itself; envelope `SC1G |
+len(2) protobuf public key | len(2) body | len(2) signature`.
+
+**Configuring a family.** `[scallion] family = ["<peer id>", ...]` lists
+the other relays the operator runs (at most 8; default empty, no family).
+A malformed id or too long a list is ignored with a warning. Each relay
+must list the others in its own config: one side alone counts for nothing.
+The node signs the declaration with its identity key, refreshes it with
+the descriptor, and puts it in its capability ad next to the descriptor as
+`hardware.scallion.family` (base64). Older nodes ignore the field. An ad
+without it means the relay declares no family, and a directory forgets any
+declaration it held for that relay.
+
+**How the client uses it.** Before every path choice the SOCKS5 client
+hands the planner (`PathPlanner::set_relay_meta`) the verified families from
+its directory and the addresses where it has had a **direct libp2p
+connection** to a relay (`Libp2pNetwork::connected_addrs`). Addresses a
+relay merely lists (identify, DHT) are not used: a relay that could claim
+any address could claim the honest relays' networks and exclude them from
+paths behind it, the same funnel the label allowed. The client connects
+only to its guard and to DHT peers (connecting to every relay would show
+each one the client's address), so address separation mostly keeps the
+guard's network off the other hops.
 
 ## Environment
 
@@ -136,15 +183,21 @@ keeps it only if:
 
 The directory is in memory only, holds at most 4096 relays, and forgets a
 relay when its descriptor expires, when it has not been heard for 5 minutes,
-or when the peer sends an ad without a descriptor.
+or when the peer sends an ad without a descriptor. When it is full, a new
+relay is not refused: the relay heard least recently is forgotten instead,
+preferring one whose ad does not say it carries circuits. A flood of fresh
+identities can still push honest relays out, but each comes back with its
+next ad. A cap per source network is not applied: the directory does not
+know the address an ad came from.
 
 ## What this does not do
 
 - It does not relay, forward or exit anything itself. Carrying circuits is
   the link layer's job ([scallion-link.md](scallion-link.md)).
 - It does not use the directory to plan or build circuits.
-- It does not prove that two relays have different operators. The operator
-  label is self-declared.
+- It does not prove that two relays have different operators. A mutual
+  family proves two relays agree they share one; nothing proves that two
+  relays do not (a Sybil operator simply declares no family).
 - It does not hide who asks for the directory, and it does not design private
   descriptor fetching. Every node hears every ad.
 - It does not revoke a descriptor before it expires (6 hours at most here).
@@ -165,5 +218,9 @@ descriptor with the exit role and its ports; that exit off never advertises
 exit; that participation off produces no descriptor; that a descriptor
 round-trips through sign and verify and fails after expiry or tampering; that
 the directory refuses a descriptor relayed by another peer, garbage and a
-replayed older descriptor; that doubtful exit settings leave exit off; and
-that the relay key file persists with mode 600.
+replayed older descriptor; that a family declaration round-trips, is bounded,
+fails after expiry, tampering or signing by another identity, counts only
+when mutual and cannot be replayed older; that a full directory evicts the
+least recently seen relay (non-carriers first) instead of refusing a new one;
+that doubtful exit settings leave exit off; and that the relay key file
+persists with mode 600.

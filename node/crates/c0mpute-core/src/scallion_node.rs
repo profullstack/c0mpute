@@ -29,11 +29,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use c0mpute_net::scallion_handshake::RelayStaticKey;
+use c0mpute_net::scallion_paths::multiaddr_ips;
 use c0mpute_net::scallion_link::{LinkLimits, RelayHandle, RelayOptions, start_relay};
 use c0mpute_net::scallion_stream::ExitService;
 use c0mpute_net::scallion_participation::{
-    DEFAULT_EXIT_PORTS, DESCRIPTOR_REFRESH_BEFORE_MS, Participation, RelayDirectory, RelayRecord,
-    role_names, sanitize_operator,
+    DEFAULT_EXIT_PORTS, DESCRIPTOR_REFRESH_BEFORE_MS, Participation, RelayDirectory, RelayFamily,
+    RelayRecord, role_names, sanitize_family, sanitize_operator,
 };
 use c0mpute_net::{Libp2pNetwork, PeerId};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,13 @@ pub struct ScallionConfig {
     /// proof of anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator: Option<String>,
+    /// Other relays this operator runs, by libp2p peer id (at most 8).
+    /// Published as a signed family declaration next to the descriptor.
+    /// Clients keep two relays off one path only when EACH lists the other,
+    /// so list this node in the other relays' config too. Empty (the
+    /// default): no family.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub family: Vec<String>,
     /// Actually carry circuits: accept Scallion link streams and forward
     /// cells (and, only when `exit` is also on, open exit streams under the
     /// exit policy). Off by default and never implied by `relay` or `exit`:
@@ -130,6 +138,7 @@ impl Default for ScallionConfig {
             exit: false,
             exit_ports: default_exit_ports(),
             operator: None,
+            family: Vec::new(),
             carry: false,
             openvpn_gateway: false,
             openvpn_port: default_openvpn_port(),
@@ -166,8 +175,11 @@ impl ScallionEnv {
 #[derive(Clone, Debug)]
 pub struct Resolved {
     pub participation: Participation,
-    /// The operator label for the descriptor ("" when none).
+    /// The operator label for the descriptor ("" when none). Display only.
     pub operator: String,
+    /// The family this node declares (`[scallion] family`, checked). Empty
+    /// when none, or when not participating.
+    pub family: Vec<String>,
     pub relay_source: String,
     pub exit_source: String,
     /// Settings that were ignored, each worded for the operator.
@@ -226,6 +238,12 @@ impl ScallionConfig {
         } else {
             source.to_string()
         };
+        if resolved.participation.relays() {
+            match sanitize_family(&self.family, None) {
+                Ok(family) => resolved.family = family,
+                Err(e) => resolved.warnings.push(format!("scallion family ignored: {e:#}")),
+            }
+        }
         resolved
     }
 
@@ -245,6 +263,7 @@ impl ScallionConfig {
         let off = |relay_source: &str, operator: String, warnings: Vec<String>| Resolved {
             participation: Participation::off(),
             operator,
+            family: Vec::new(),
             relay_source: relay_source.to_string(),
             exit_source: "relay participation is off".to_string(),
             warnings,
@@ -279,6 +298,7 @@ impl ScallionConfig {
         let relay_only = |exit_source: &str, operator: String, warnings: Vec<String>| Resolved {
             participation: Participation::relay_only(),
             operator,
+            family: Vec::new(),
             relay_source: relay_source.to_string(),
             exit_source: exit_source.to_string(),
             warnings,
@@ -296,6 +316,7 @@ impl ScallionConfig {
             Ok(participation) => Resolved {
                 participation,
                 operator,
+                family: Vec::new(),
                 relay_source: relay_source.to_string(),
                 exit_source: exit_source.to_string(),
                 warnings,
@@ -321,6 +342,7 @@ pub fn status_json(resolved: &Resolved) -> Value {
         "roles": p.roles().map(role_names).unwrap_or_default(),
         "exit_ports": p.exit_ports(),
         "operator": resolved.operator,
+        "family": resolved.family,
         "relay_source": resolved.relay_source,
         "exit_source": resolved.exit_source,
         "carry": resolved.carry,
@@ -382,6 +404,8 @@ fn roles_line(resolved: &Resolved) -> String {
 
 struct Current {
     b64: String,
+    /// The signed family declaration, base64, when this node declares one.
+    family_b64: Option<String>,
     expires_at_ms: u64,
 }
 
@@ -390,6 +414,8 @@ struct Local {
     key: RelayStaticKey,
     participation: Participation,
     operator: String,
+    /// Other relays this operator runs (never this node). Empty: no family.
+    family: Vec<String>,
     /// The relay for this node is running: said in every ad next to the
     /// descriptor, so clients only build circuits through relays that
     /// actually carry.
@@ -443,11 +469,17 @@ pub fn start(net: &Arc<Libp2pNetwork>, resolved: &Resolved) {
             "scallion: advertising relay roles in the capability ad (advertise only: nothing is relayed)"
         );
     }
+    let peer_id = net.peer_id().to_string();
+    let family: Vec<String> = resolved.family.iter().filter(|m| **m != peer_id).cloned().collect();
+    if !family.is_empty() {
+        info!(members = family.len(), "scallion: declaring a relay family (counts only where the others list this node too)");
+    }
     *local = Some(Local {
-        peer_id: net.peer_id().to_string(),
+        peer_id,
         key,
         participation: resolved.participation.clone(),
         operator: resolved.operator.clone(),
+        family,
         carry,
         current: None,
     });
@@ -486,6 +518,7 @@ fn start_carrying(net: &Arc<Libp2pNetwork>, resolved: &Resolved) -> bool {
         None
     };
     let exits = exit.is_some();
+    let exit_policy = exit.clone();
     match start_relay(net.clone(), RelayOptions { key, exit, limits: LinkLimits::default() }) {
         Ok(handle) => {
             warn!(
@@ -493,6 +526,9 @@ fn start_carrying(net: &Arc<Libp2pNetwork>, resolved: &Resolved) -> bool {
                 "scallion: carrying circuits (EXPERIMENTAL: unreviewed, not a VPN, no anonymity claim)"
             );
             *relay = Some(handle);
+            if let Some(service) = exit_policy {
+                refuse_observed_addresses(net, service);
+            }
             true
         }
         Err(e) => {
@@ -500,6 +536,33 @@ fn start_carrying(net: &Arc<Libp2pNetwork>, resolved: &Resolved) -> bool {
             false
         }
     }
+}
+
+/// How often an exit re-reads the addresses this node is reachable at.
+const SELF_ADDR_REFRESH: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Keep the exit refusing this node's own addresses as libp2p learns them:
+/// the confirmed external addresses (AutoNAT, `C0MPUTE_P2P_EXTERNAL`) and
+/// the listen addresses, which behind NAT are not on any interface the exit
+/// saw at start. Runs while the network is alive; does nothing outside a
+/// tokio runtime.
+fn refuse_observed_addresses(net: &Arc<Libp2pNetwork>, service: ExitService) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = Arc::downgrade(net);
+    rt.spawn(async move {
+        loop {
+            let Some(net) = weak.upgrade() else { return };
+            let addrs = net.advertised_addrs().await;
+            drop(net);
+            let added = service.add_self_addrs(multiaddr_ips(&addrs));
+            if added > 0 {
+                info!(added, "scallion: exit now refuses more of this node's own addresses");
+            }
+            tokio::time::sleep(SELF_ADDR_REFRESH).await;
+        }
+    });
 }
 
 /// What the running relay has done, when this process carries circuits.
@@ -513,10 +576,18 @@ pub fn relay_stats_json() -> Option<Value> {
     }))
 }
 
-/// This node's signed descriptor for an ad published at `now_ms`, base64,
-/// and whether this node carries circuits. The same descriptor is reused
-/// until it nears expiry, then a fresh one is signed.
-fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<(String, bool)> {
+/// What goes into this node's ad: the signed descriptor and family
+/// declaration, base64, and whether this node carries circuits.
+struct AdParts {
+    descriptor: String,
+    family: Option<String>,
+    carry: bool,
+}
+
+/// This node's ad parts for an ad published at `now_ms`. The same
+/// descriptor (and family declaration) is reused until it nears expiry,
+/// then fresh ones are signed.
+fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<AdParts> {
     let mut guard = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     let local = guard.as_mut()?;
     // Another network in this process (tests run several) is not this node.
@@ -526,8 +597,21 @@ fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<(String, bool)
     if let Some(c) = &local.current
         && c.expires_at_ms.saturating_sub(now_ms) > DESCRIPTOR_REFRESH_BEFORE_MS
     {
-        return Some((c.b64.clone(), local.carry));
+        return Some(AdParts { descriptor: c.b64.clone(), family: c.family_b64.clone(), carry: local.carry });
     }
+    let family_b64 = if local.family.is_empty() {
+        None
+    } else {
+        match RelayFamily::new(&local.peer_id, local.family.iter().cloned(), now_ms)
+            .and_then(|f| net.sign_relay_family(&f))
+        {
+            Ok(signed) => Some(B64.encode(signed.encode())),
+            Err(e) => {
+                warn!(err = %format!("{e:#}"), "scallion: could not sign the relay family; advertising none");
+                None
+            }
+        }
+    };
     let descriptor = local.participation.descriptor(
         &local.peer_id,
         local.key.public(),
@@ -539,13 +623,14 @@ fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<(String, bool)
             let b64 = B64.encode(signed.encode());
             local.current = Some(Current {
                 b64: b64.clone(),
+                family_b64: family_b64.clone(),
                 expires_at_ms: descriptor.expires_at_ms,
             });
             debug!(
                 expires_at_ms = descriptor.expires_at_ms,
                 "scallion: signed a fresh relay descriptor"
             );
-            Some((b64, local.carry))
+            Some(AdParts { descriptor: b64, family: family_b64, carry: local.carry })
         }
         Err(e) => {
             warn!(err = %format!("{e:#}"), "scallion: could not sign the relay descriptor");
@@ -557,15 +642,26 @@ fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<(String, bool)
 /// The ad field for a signed, encoded descriptor. `carry`: this node runs
 /// the relay (the field is left out when it does not, as older nodes do).
 pub fn ad_value(encoded: &[u8], carry: bool) -> Value {
-    field(B64.encode(encoded), carry)
+    field(B64.encode(encoded), carry, None)
 }
 
-fn field(b64: String, carry: bool) -> Value {
+/// [`ad_value`] with a signed, encoded family declaration next to the
+/// descriptor.
+pub fn ad_value_with_family(encoded: &[u8], carry: bool, family: &[u8]) -> Value {
+    field(B64.encode(encoded), carry, Some(B64.encode(family)))
+}
+
+fn field(b64: String, carry: bool, family: Option<String>) -> Value {
+    let mut v = json!({ "v": 1, "descriptor": b64 });
     if carry {
-        json!({ "v": 1, "descriptor": b64, "carry": true })
-    } else {
-        json!({ "v": 1, "descriptor": b64 })
+        v["carry"] = json!(true);
     }
+    // Left out when there is none, as older nodes do; they ignore it when
+    // present.
+    if let Some(f) = family {
+        v["family"] = json!(f);
+    }
+    v
 }
 
 /// Put this node's descriptor into an outgoing ad's hardware blob, or make
@@ -575,8 +671,8 @@ pub fn attach(hardware: &mut Value, net: &Libp2pNetwork) {
         return;
     };
     match current_descriptor(net, unix_now_ms()) {
-        Some((b64, carry)) => {
-            obj.insert(AD_FIELD.to_string(), field(b64, carry));
+        Some(parts) => {
+            obj.insert(AD_FIELD.to_string(), field(parts.descriptor, parts.carry, parts.family));
         }
         None => {
             obj.remove(AD_FIELD);
@@ -615,7 +711,28 @@ pub fn observe(directory: &RwLock<RelayDirectory>, source: &PeerId, hardware: &V
     };
     if let Err(e) = dir.accept(&peer, &encoded, now_ms, carry_from_hardware(hardware)) {
         debug!(%peer, err = %e, "scallion: relay descriptor refused");
+        return;
     }
+    // The family declaration rides next to the descriptor; an ad without
+    // one means the relay declares no family (any older one is forgotten).
+    match family_from_hardware(hardware) {
+        Some(family) => {
+            if let Err(e) = dir.accept_family(&peer, &family, now_ms) {
+                debug!(%peer, err = %e, "scallion: relay family refused");
+            }
+        }
+        None => {
+            dir.clear_family(&peer);
+        }
+    }
+}
+
+/// The signed family declaration bytes in an ad's hardware blob, if any.
+pub fn family_from_hardware(hardware: &Value) -> Option<Vec<u8>> {
+    let raw = hardware.get(AD_FIELD)?.get("family")?.as_str()?;
+    (raw.len() <= MAX_DESCRIPTOR_B64)
+        .then(|| B64.decode(raw).ok())
+        .flatten()
 }
 
 /// What this process advertises about itself, for the local listing.
@@ -627,6 +744,7 @@ pub fn local_json() -> Option<Value> {
         "roles": local.participation.roles().map(role_names).unwrap_or_default(),
         "exit_ports": local.participation.exit_ports(),
         "operator": local.operator,
+        "family": local.family,
         "carry": local.carry,
     }))
 }
@@ -639,6 +757,7 @@ pub fn relay_json(record: &RelayRecord) -> Value {
         "roles": role_names(r.roles()),
         "exit_ports": r.exit_ports(),
         "operator": r.operator(),
+        "family": record.family,
         "carry": record.carries,
         "issued_at_ms": r.issued_at_ms(),
         "expires_at_ms": r.expires_at_ms(),
@@ -962,6 +1081,76 @@ mod tests {
             NOW + 60_000,
         );
         assert_eq!(directory.read().unwrap().list(NOW + 60_000).len(), 1);
+    }
+
+    fn family_wire(id: &Keypair, members: &[&Keypair]) -> Vec<u8> {
+        let peer = id.public().to_peer_id().to_string();
+        RelayFamily::new(&peer, members.iter().map(|k| k.public().to_peer_id().to_string()), NOW)
+            .unwrap()
+            .sign(id)
+            .unwrap()
+            .encode()
+    }
+
+    #[test]
+    fn the_family_setting_is_checked_and_round_trips() {
+        let a = Keypair::generate_ed25519().public().to_peer_id().to_string();
+        let b = Keypair::generate_ed25519().public().to_peer_id().to_string();
+        let cfg = ScallionConfig { family: vec![b.clone(), format!(" {a} "), b.clone()], ..ScallionConfig::default() };
+        let r = cfg.resolve(&ScallionEnv::default(), false);
+        let mut want = vec![a.clone(), b.clone()];
+        want.sort();
+        assert_eq!(r.family, want);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(status_json(&r)["family"], json!(want));
+        // The default is no family, and it is left out of the written config.
+        assert!(ScallionConfig::default().resolve(&ScallionEnv::default(), false).family.is_empty());
+        let text = toml::to_string_pretty(&crate::Config::default()).unwrap();
+        assert!(!text.contains("family"), "{text}");
+        let mut with = crate::Config::default();
+        with.scallion.family = vec![a.clone()];
+        let back: crate::Config = toml::from_str(&toml::to_string_pretty(&with).unwrap()).unwrap();
+        assert_eq!(back.scallion.family, vec![a.clone()]);
+        // A malformed id or too many members: ignored with a warning, never half-applied.
+        let bad = ScallionConfig { family: vec!["not a peer id".into()], ..ScallionConfig::default() };
+        let r = bad.resolve(&ScallionEnv::default(), false);
+        assert!(r.family.is_empty() && r.warnings.iter().any(|w| w.contains("family")));
+        // Not participating: no family either.
+        let off = ScallionConfig { relay: false, family: vec![a], ..ScallionConfig::default() };
+        assert!(off.resolve(&ScallionEnv::default(), false).family.is_empty());
+    }
+
+    #[test]
+    fn ads_carry_family_declarations_into_the_directory() {
+        let a = Keypair::generate_ed25519();
+        let b = Keypair::generate_ed25519();
+        let x = Keypair::generate_ed25519();
+        let [a_peer, b_peer, x_peer] = [&a, &b, &x].map(|k| k.public().to_peer_id());
+        let directory = RwLock::new(RelayDirectory::new());
+        let ad = |id: &Keypair, family: Option<Vec<u8>>| {
+            let d = signed(id, &Participation::relay_only());
+            match family {
+                Some(f) => json!({ AD_FIELD: ad_value_with_family(&d, true, &f) }),
+                None => json!({ AD_FIELD: ad_value(&d, true) }),
+            }
+        };
+        observe(&directory, &a_peer, &ad(&a, Some(family_wire(&a, &[&b]))), NOW);
+        observe(&directory, &b_peer, &ad(&b, Some(family_wire(&b, &[&a]))), NOW);
+        // X claims A, and relays A's own declaration as its own: neither counts.
+        observe(&directory, &x_peer, &ad(&x, Some(family_wire(&a, &[&x]))), NOW);
+        {
+            let dir = directory.read().unwrap();
+            assert!(dir.same_family(&a_peer.to_string(), &b_peer.to_string(), NOW));
+            assert!(!dir.same_family(&a_peer.to_string(), &x_peer.to_string(), NOW));
+            let listed = dir.list(NOW);
+            let row = relay_json(listed.iter().find(|r| r.relay.peer_id() == a_peer.to_string()).unwrap());
+            assert_eq!(row["family"], json!([b_peer.to_string()]));
+        }
+        // B's next ad has no family: the operator removed it.
+        observe(&directory, &b_peer, &ad(&b, None), NOW + 1_000);
+        assert!(!directory.read().unwrap().same_family(&a_peer.to_string(), &b_peer.to_string(), NOW + 1_000));
+        // Older nodes ignore the field; an ad without it is exactly the old shape.
+        assert!(ad(&b, None)[AD_FIELD].get("family").is_none());
     }
 
     #[test]

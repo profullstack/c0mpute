@@ -1,7 +1,9 @@
 //! Scallion Network: explicit exit consent and destination checks.
 //!
 //! This is a policy primitive for a future, audited Scallion exit service.
-//! It does NOT open sockets, resolve DNS, or act as a network proxy.
+//! It does NOT resolve DNS or act as a network proxy, and opens no socket
+//! except a UDP socket in [`local_interface_addrs`] whose `connect` sends
+//! nothing (it only asks the system which source address it would use).
 //! Callers must connect to an already validated IP, never resolve a second
 //! time after approval. See docs/protocol/scallion-network.md.
 //!
@@ -10,6 +12,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, bail, ensure};
 
@@ -21,6 +24,12 @@ pub struct ExitPolicy {
     enabled: bool,
     allowed_ports: BTreeSet<u16>,
     max_resolved_ips: usize,
+    /// The exit host's own addresses ([`Self::refusing_self`]). A public
+    /// address of the exit itself passes [`public_ip`], so without this a
+    /// client could reach services the exit host listens on. Shared by
+    /// every clone of one policy, so addresses learned after start
+    /// ([`Self::add_self_addrs`]) apply to streams opened from then on.
+    self_addrs: Arc<RwLock<BTreeSet<IpAddr>>>,
 }
 
 impl Default for ExitPolicy {
@@ -35,7 +44,33 @@ impl ExitPolicy {
             enabled: false,
             allowed_ports: BTreeSet::new(),
             max_resolved_ips: 32,
+            self_addrs: Default::default(),
         }
+    }
+
+    /// Also refuse `addrs`, the exit host's own addresses: its interface
+    /// addresses ([`local_interface_addrs`]) and any external address the
+    /// node has been observed at. Checked on IP literals before DNS and on
+    /// every resolved answer. Adds to any addresses already refused.
+    pub fn refusing_self(self, addrs: impl IntoIterator<Item = IpAddr>) -> Self {
+        self.add_self_addrs(addrs);
+        self
+    }
+
+    /// [`Self::refusing_self`] on a running policy: every clone of it
+    /// refuses `addrs` from now on. Returns how many were new.
+    pub fn add_self_addrs(&self, addrs: impl IntoIterator<Item = IpAddr>) -> usize {
+        let mut set = self.self_addrs.write().unwrap_or_else(|e| e.into_inner());
+        addrs.into_iter().map(canonical_ip).filter(|ip| set.insert(*ip)).count()
+    }
+
+    /// The addresses refused as the exit's own.
+    pub fn self_addrs(&self) -> BTreeSet<IpAddr> {
+        self.self_addrs.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn is_self(&self, ip: IpAddr) -> bool {
+        self.self_addrs.read().unwrap_or_else(|e| e.into_inner()).contains(&canonical_ip(ip))
     }
 
     /// Explicit opt-in. Ports must still be supplied, and port zero cannot
@@ -49,6 +84,7 @@ impl ExitPolicy {
             enabled: true,
             allowed_ports: ports,
             max_resolved_ips: 32,
+            self_addrs: Default::default(),
         })
     }
 
@@ -60,7 +96,11 @@ impl ExitPolicy {
     pub fn precheck(&self, host: &str, port: u16) -> Result<String> {
         ensure!(self.enabled, "Scallion exit is not enabled by the operator");
         ensure!(self.allowed_ports.contains(&port), "exit destination port is not allowed");
-        normalize_host(host)
+        let host = normalize_host(host)?;
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            ensure!(!self.is_self(ip), "the exit's own address is blocked");
+        }
+        Ok(host)
     }
 
     /// Whether the operator opted in. A default policy is disabled.
@@ -97,6 +137,7 @@ impl ExitPolicy {
         }
         for ip in resolved {
             ensure!(public_ip(*ip), "private or special-use exit address is blocked");
+            ensure!(!self.is_self(*ip), "the exit's own address is blocked");
         }
 
         let mut ips = resolved.to_vec();
@@ -170,6 +211,73 @@ fn normalize_host(raw: &str) -> Result<String> {
         "local or non-public DNS suffix is blocked");
     ensure!(!name.starts_with("0x"), "ambiguous numeric destination is blocked");
     Ok(name)
+}
+
+/// IPv4-mapped IPv6 as IPv4, so one address has one spelling.
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+/// This host's interface addresses, as well as they can be found without
+/// a platform library: on Linux every local address in `/proc/net/fib_trie`
+/// and `/proc/net/if_inet6`; everywhere, the source address the system
+/// would use toward a public IPv4 and IPv6 destination (found by
+/// `connect` on a UDP socket, which sends nothing). An exit refuses these
+/// ([`ExitPolicy::refusing_self`]). Behind NAT the public address is not
+/// on any interface: the caller should add the node's observed external
+/// addresses as well.
+pub fn local_interface_addrs() -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    if let Ok(trie) = std::fs::read_to_string("/proc/net/fib_trie") {
+        out.extend(parse_fib_trie_local(&trie));
+    }
+    if let Ok(v6) = std::fs::read_to_string("/proc/net/if_inet6") {
+        out.extend(parse_if_inet6(&v6));
+    }
+    for probe in ["192.0.2.1:9", "[2001:db8::1]:9"] {
+        let bind = if probe.starts_with('[') { "[::]:0" } else { "0.0.0.0:0" };
+        if let Ok(sock) = std::net::UdpSocket::bind(bind)
+            && sock.connect(probe).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && !local.ip().is_unspecified()
+        {
+            out.insert(local.ip());
+        }
+    }
+    out.into_iter().map(canonical_ip).collect()
+}
+
+/// Local addresses in Linux's `/proc/net/fib_trie`: an address line
+/// (`|-- 203.0.113.5`) followed by `/32 host LOCAL`.
+fn parse_fib_trie_local(trie: &str) -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    let mut last: Option<Ipv4Addr> = None;
+    for line in trie.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("|--") {
+            last = rest.trim().parse().ok();
+        } else if t.starts_with("/32") && t.contains("host LOCAL") {
+            if let Some(ip) = last {
+                out.insert(IpAddr::V4(ip));
+            }
+        }
+    }
+    out
+}
+
+/// Addresses in Linux's `/proc/net/if_inet6`: the first field of each line,
+/// 32 hex digits.
+fn parse_if_inet6(raw: &str) -> BTreeSet<IpAddr> {
+    raw.lines()
+        .filter_map(|line| {
+            let hex = line.split_whitespace().next()?;
+            (hex.len() == 32).then_some(())?;
+            u128::from_str_radix(hex, 16).ok().map(|v| IpAddr::V6(Ipv6Addr::from(v)))
+        })
+        .collect()
 }
 
 /// Conservative public Internet address check. This deliberately refuses
@@ -278,6 +386,44 @@ mod tests {
         assert!(policy.approve("api.example.com", 443, &[ip("8.8.8.8")]).is_ok());
         assert!(policy.approve("2001:4860:4860::8888", 443, &[ip("2001:4860:4860::8888")]).is_ok());
         assert!(policy.approve("api.example.com.", 443, &[ip("8.8.8.8")]).is_ok());
+    }
+
+    #[test]
+    fn the_exit_refuses_its_own_addresses() {
+        // An injected self-address set: one public IPv4, one public IPv6.
+        let policy = ExitPolicy::opt_in([443])
+            .unwrap()
+            .refusing_self([ip("203.0.114.5"), ip("2a01:4f8:1::5")]);
+        // As an IP literal, refused before any lookup.
+        assert!(policy.precheck("203.0.114.5", 443).is_err());
+        assert!(policy.precheck("2a01:4f8:1::5", 443).is_err());
+        // As a DNS answer (a name pointed at the exit), alone or among others.
+        assert!(policy.approve("self.example.com", 443, &[ip("203.0.114.5")]).is_err());
+        assert!(policy.approve("self.example.com", 443, &[ip("8.8.8.8"), ip("2a01:4f8:1::5")]).is_err());
+        // IPv4-mapped IPv6 is the same address.
+        assert!(policy.approve("self.example.com", 443, &[ip("::ffff:203.0.114.5")]).is_err());
+        // Other public addresses are still fine.
+        assert!(policy.approve("api.example.com", 443, &[ip("203.0.114.6"), ip("8.8.8.8")]).is_ok());
+        assert!(policy.precheck("203.0.114.6", 443).is_ok());
+        // An address learned later (the node's observed external address)
+        // applies to every clone of the running policy.
+        let running = policy.clone();
+        assert_eq!(policy.add_self_addrs([ip("198.100.7.7"), ip("203.0.114.5")]), 1);
+        assert!(running.approve("nat.example.com", 443, &[ip("198.100.7.7")]).is_err());
+        // Without the set, the same public address passed: that was the gap.
+        assert!(ExitPolicy::opt_in([443]).unwrap().approve("self.example.com", 443, &[ip("203.0.114.5")]).is_ok());
+    }
+
+    #[test]
+    fn local_addresses_are_read_from_linux_proc_files() {
+        let trie = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     |-- 203.0.114.5\n        /32 link BROADCAST\n        /32 host LOCAL\n     |-- 203.0.114.255\n        /32 link BROADCAST\n     |-- 127.0.0.1\n        /32 host LOCAL\n";
+        let found = parse_fib_trie_local(trie);
+        assert_eq!(found, [ip("127.0.0.1"), ip("203.0.114.5")].into_iter().collect());
+        let v6 = "2a0104f8000100000000000000000005 02 40 00 80     eth0\n00000000000000000000000000000001 01 80 10 80       lo\nbogus\n";
+        let found = parse_if_inet6(v6);
+        assert_eq!(found, [ip("::1"), ip("2a01:4f8:1::5")].into_iter().collect());
+        // On a real host this finds at least something, and never panics.
+        let _ = local_interface_addrs();
     }
 
     #[test]

@@ -23,8 +23,12 @@
 //! of this client's own circuit builds and streams (no probes), with a
 //! share of circuits on a uniformly random middle and exit. Every path has
 //! three distinct peer ids, never this node, an exit advertising the
-//! destination port, and no two hops declaring the same operator label.
-//! Labels are self-declared: this is not verified operator diversity.
+//! destination port, no two hops in one mutual family (each relay's signed
+//! family declaration lists the other) and, where the client knows dial
+//! addresses, no two hops in one IPv4 /16 or IPv6 /32
+//! ([`crate::scallion_paths::RelayMeta`], from [`SocksOptions::meta`]).
+//! The self-declared operator label is never used: it is display only. None
+//! of this is verified operator diversity.
 //!
 //! Circuit rotation: a circuit takes new streams for
 //! [`PathPolicy::circuit_lifetime`] after it was built; later streams go on
@@ -53,7 +57,7 @@ use tracing::{debug, info};
 use crate::Libp2pNetwork;
 use crate::scallion_handshake::{HOPS, VerifiedRelay};
 use crate::scallion_link::{ClientCircuit, LinkLimits, ScallionStream, Session, StreamRefused};
-use crate::scallion_paths::{Choice, PathPlanner, PathPolicy, PathStatus, unix_now_ms};
+use crate::scallion_paths::{Choice, PathPlanner, PathPolicy, PathStatus, RelayMeta, unix_now_ms};
 use crate::scallion_stream::{EndReason, MAX_STREAM_DATA, STREAM_WINDOW};
 
 /// The port `c0mpute scallion start` listens on unless told otherwise.
@@ -162,12 +166,20 @@ impl SocksLimits {
 /// Where the client gets relay descriptors from, each already verified.
 pub type RelaySource = Arc<dyn Fn() -> Vec<VerifiedRelay> + Send + Sync>;
 
+/// Where the client gets what it knows about relays beyond their
+/// descriptors: verified family declarations and known dial addresses.
+/// Read before every path choice.
+pub type RelayMetaSource = Arc<dyn Fn() -> RelayMeta + Send + Sync>;
+
 /// What the client is started with.
 pub struct SocksOptions {
     /// Must be a loopback address.
     pub listen: SocketAddr,
     pub limits: SocksLimits,
     pub relays: RelaySource,
+    /// Families and dial addresses for hop separation. `None`: hops are
+    /// kept apart by peer id only.
+    pub meta: Option<RelayMetaSource>,
     /// Path choice, guards and circuit rotation.
     pub paths: PathPolicy,
     /// Where the pinned guard set is kept. `None`: in memory only, a new
@@ -275,6 +287,7 @@ enum NoCircuit {
 struct Shared {
     net: Arc<Libp2pNetwork>,
     relays: RelaySource,
+    meta: Option<RelayMetaSource>,
     limits: SocksLimits,
     listen: SocketAddr,
     pool: Mutex<Vec<Pooled>>,
@@ -368,6 +381,7 @@ pub async fn start_socks(net: Arc<Libp2pNetwork>, options: SocksOptions) -> Resu
     let shared = Arc::new(Shared {
         net,
         relays: options.relays,
+        meta: options.meta,
         paths: Mutex::new(PathPlanner::new(options.paths, options.guard_file)),
         lifetime,
         streams: Arc::new(Semaphore::new(options.limits.max_streams)),
@@ -476,7 +490,14 @@ impl Shared {
         }
         let local = self.net.peer_id().to_string();
         let relays = (self.relays)();
-        let chosen = self.lock_paths().choose(&relays, &local, port, unix_now_ms()).ok_or(NoCircuit::NoPath)?;
+        let meta = self.meta.as_ref().map(|m| m());
+        let chosen = {
+            let mut paths = self.lock_paths();
+            if let Some(meta) = meta {
+                paths.set_relay_meta(meta);
+            }
+            paths.choose(&relays, &local, port, unix_now_ms()).ok_or(NoCircuit::NoPath)?
+        };
         let path = chosen.relays;
         {
             // Make room: drop an idle circuit, or refuse.
@@ -522,15 +543,14 @@ impl Shared {
 
 /// A random three-hop path with no pinned guard, kept for reference and
 /// tests; the client chooses through [`crate::scallion_paths::PathPlanner`].
-/// Guard, middle and
-/// exit are three distinct peers, none of them `local`, and no two declare
-/// the same non-empty operator label. `None` when no such path exists.
-pub fn pick_path(relays: &[VerifiedRelay], local: &str, port: u16) -> Option<[VerifiedRelay; HOPS]> {
+/// Guard, middle and exit are three distinct peers, none of them `local`,
+/// no two in one mutual family or one known network
+/// ([`RelayMeta::separate`]); the operator label is not consulted. `None`
+/// when no such path exists.
+pub fn pick_path(relays: &[VerifiedRelay], local: &str, port: u16, meta: &RelayMeta) -> Option<[VerifiedRelay; HOPS]> {
     let mut rng = rand::thread_rng();
     let usable: Vec<&VerifiedRelay> = relays.iter().filter(|r| r.peer_id() != local).collect();
-    fn distinct(a: &VerifiedRelay, b: &VerifiedRelay) -> bool {
-        a.peer_id() != b.peer_id() && (a.operator().is_empty() || a.operator() != b.operator())
-    }
+    let distinct = |a: &VerifiedRelay, b: &VerifiedRelay| meta.separate(a.peer_id(), b.peer_id());
     let mut exits: Vec<&VerifiedRelay> =
         usable.iter().copied().filter(|r| r.roles().exit && r.exit_ports().contains(&port)).collect();
     exits.shuffle(&mut rng);

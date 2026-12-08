@@ -18,14 +18,16 @@
 //! EXPERIMENTAL: unreviewed, tested in one process only, not a VPN, no
 //! anonymity claim. Spec: docs/protocol/scallion-link.md.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use c0mpute_net::libp2p::identity::Keypair;
-use c0mpute_net::scallion_paths::PathPolicy;
+use c0mpute_net::scallion_participation::RelayRecord;
+use c0mpute_net::scallion_paths::{PathPolicy, RelayMeta, multiaddr_ips};
 use c0mpute_net::scallion_socks::{SocksHandle, SocksLimits, SocksOptions, start_socks};
 use c0mpute_net::{Libp2pNetwork, NetworkConfig, bootstrap};
 use serde_json::{Value, json};
@@ -91,6 +93,54 @@ pub fn usable_relays(records: Vec<c0mpute_net::scallion_participation::RelayReco
     records.into_iter().filter(|r| r.carries).map(|r| r.relay).collect()
 }
 
+/// Per relay peer id, the IPs where this client has had a direct
+/// connection to it.
+type ReachedAddrs = Arc<std::sync::RwLock<HashMap<String, Vec<IpAddr>>>>;
+
+/// How often the reached-address table is refreshed from the swarm.
+const REACHED_REFRESH: Duration = Duration::from_secs(15);
+
+/// What the path planner knows beyond descriptors: each relay's verified
+/// family declaration (a family counts only where both relays declare it,
+/// [`RelayMeta::same_family`]) and the addresses this client reached it at.
+///
+/// Only addresses of direct connections are used, never addresses a relay
+/// merely lists (identify, DHT): a relay that could claim any address could
+/// claim the honest relays' networks and so exclude them from paths behind
+/// it, the same funnel the operator label allowed. A connection proves the
+/// relay is reachable there. The client connects to its guard and to DHT
+/// peers only (connecting to every relay would show each one the client's
+/// address), so this mostly separates the guard from the other hops.
+pub fn relay_meta(records: &[RelayRecord], reached: &HashMap<String, Vec<IpAddr>>) -> RelayMeta {
+    let mut meta = RelayMeta::from_records(records);
+    for r in records {
+        if let Some(ips) = reached.get(r.relay.peer_id()) {
+            meta.set_addresses(r.relay.peer_id(), ips.iter().copied());
+        }
+    }
+    meta
+}
+
+/// Keep `reached` up to date with the swarm's direct-connection addresses
+/// while the network lives.
+fn track_reached_addrs(net: &Arc<Libp2pNetwork>, reached: ReachedAddrs) {
+    let weak = Arc::downgrade(net);
+    tokio::spawn(async move {
+        loop {
+            let Some(net) = weak.upgrade() else { return };
+            let seen = net.connected_addrs().await;
+            drop(net);
+            let table: HashMap<String, Vec<IpAddr>> = seen
+                .into_iter()
+                .map(|(peer, addrs)| (peer.to_string(), multiaddr_ips(&addrs)))
+                .filter(|(_, ips)| !ips.is_empty())
+                .collect();
+            *reached.write().unwrap_or_else(|e| e.into_inner()) = table;
+            tokio::time::sleep(REACHED_REFRESH).await;
+        }
+    });
+}
+
 /// A started client: its own libp2p node, the relay directory it hears, and
 /// the SOCKS5 listener.
 pub struct ClientRun {
@@ -133,6 +183,15 @@ impl ClientRun {
         let heard = registry.clone();
         let relays: c0mpute_net::scallion_socks::RelaySource =
             Arc::new(move || usable_relays(heard.scallion_relays()));
+        // Families (verified, mutual) and the addresses where this client has
+        // actually reached each relay, for keeping hops apart.
+        let reached: ReachedAddrs = Default::default();
+        track_reached_addrs(&net, reached.clone());
+        let heard = registry.clone();
+        let meta: c0mpute_net::scallion_socks::RelayMetaSource = Arc::new(move || {
+            let reached = reached.read().unwrap_or_else(|e| e.into_inner());
+            relay_meta(&heard.scallion_relays(), &reached)
+        });
         // The guard set outlives the per-start identity on purpose: a client
         // that picked new guards every start would meet many more relays
         // that see its address (see the threat model).
@@ -140,6 +199,7 @@ impl ClientRun {
             listen,
             limits: SocksLimits::default(),
             relays,
+            meta: Some(meta),
             paths,
             guard_file: Some(dir.join(GUARD_FILE)),
         };
@@ -260,6 +320,51 @@ mod tests {
         assert_eq!(usable.len(), 2);
         for (peer, carries) in ids {
             assert_eq!(usable.contains(&peer), carries, "{peer}");
+        }
+    }
+
+    #[test]
+    fn the_planner_gets_mutual_families_and_reached_addresses() {
+        use c0mpute_net::libp2p::identity::Keypair;
+        use c0mpute_net::scallion_handshake::RelayStaticKey;
+        use c0mpute_net::scallion_participation::{Participation, RelayDirectory, RelayFamily};
+        use c0mpute_net::scallion_paths::{PathPlanner, PathPolicy};
+        let now = unix_now_ms();
+        let mut dir = RelayDirectory::new();
+        // seed.vienna, inference.vienna (one /16), a relay elsewhere, and
+        // two relays of one operator that declare each other.
+        let keys: Vec<Keypair> = (0..5).map(|_| Keypair::generate_ed25519()).collect();
+        let peers: Vec<String> = keys.iter().map(|k| k.public().to_peer_id().to_string()).collect();
+        for (k, peer) in keys.iter().zip(&peers) {
+            let wire = Participation::with_exit([443])
+                .unwrap()
+                .descriptor(peer, RelayStaticKey::generate().public(), "", now)
+                .unwrap()
+                .sign(k)
+                .unwrap()
+                .encode();
+            dir.accept(peer, &wire, now, true).unwrap();
+        }
+        for (me, other) in [(3usize, 4usize), (4, 3)] {
+            let fam = RelayFamily::new(&peers[me], [peers[other].clone()], now).unwrap().sign(&keys[me]).unwrap();
+            dir.accept_family(&peers[me], &fam.encode(), now).unwrap();
+        }
+        let mut reached = HashMap::new();
+        reached.insert(peers[0].clone(), vec!["152.53.47.37".parse().unwrap()]);
+        reached.insert(peers[1].clone(), vec!["152.53.113.127".parse().unwrap()]);
+        reached.insert(peers[2].clone(), vec!["198.100.1.1".parse().unwrap()]);
+        let records = dir.list(now);
+        let meta = relay_meta(&records, &reached);
+        assert!(meta.same_network(&peers[0], &peers[1]), "seed.vienna and inference.vienna share a /16");
+        assert!(meta.same_family(&peers[3], &peers[4]));
+        let relays = usable_relays(records);
+        let mut planner = PathPlanner::new(PathPolicy::default(), None);
+        planner.set_relay_meta(meta);
+        for _ in 0..200 {
+            let p = planner.choose(&relays, "me", 443, now).unwrap();
+            let ids: Vec<&str> = p.relays.iter().map(|r| r.peer_id()).collect();
+            assert!(!(ids.contains(&peers[0].as_str()) && ids.contains(&peers[1].as_str())), "both Vienna relays");
+            assert!(!(ids.contains(&peers[3].as_str()) && ids.contains(&peers[4].as_str())), "one family twice");
         }
     }
 
