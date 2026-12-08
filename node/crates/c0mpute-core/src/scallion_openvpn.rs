@@ -19,7 +19,9 @@
 //!    OpenVPN's own, and `scshim0`, whose file descriptor is passed back to
 //!    `serve`. It has no other interface, so nothing in it can reach the
 //!    host's network or the host's DNS resolver.
-//! 3. The kernel in the namespace forwards client packets to `scshim0`;
+//! 3. The kernel in the namespace forwards client packets to `scshim0`
+//!    (a FIB rule refuses packets from OpenVPN's TUN back to the tunnel
+//!    subnet, so clients cannot reach each other);
 //!    `serve` reads them into a userspace TCP/IP stack (`ipstack`) and hands
 //!    each flow to `c0mpute_net::scallion_openvpn::GatewayShim`: TCP goes to
 //!    the Scallion SOCKS5 client (three-hop circuits, names resolved at the
@@ -30,8 +32,14 @@
 //!    opens inside the namespace.
 //!
 //! Client authentication is a per-device certificate from the gateway's own
-//! CA (`c0mpute scallion openvpn profile`); the server runs no scripts and
-//! checks no passwords. Spec: docs/protocol/scallion-openvpn-gateway.md.
+//! CA (`c0mpute scallion openvpn profile`), and every control packet is
+//! wrapped with the gateway's `tls-crypt` key, so `openvpn` answers nothing
+//! to a sender without a profile. The server runs no scripts, checks no
+//! passwords, and when run as root drops to `nobody` after start-up. It
+//! reads its certificates from a directory that holds only what it needs
+//! (never the CA key). Clients cannot reach each other: a FIB rule in the
+//! namespace refuses traffic from the OpenVPN TUN to the tunnel subnet.
+//! Spec: docs/protocol/scallion-openvpn-gateway.md.
 
 use std::path::{Path, PathBuf};
 
@@ -98,6 +106,12 @@ pub fn gateway_dir() -> PathBuf {
 
 pub fn pki_dir(gateway: &Path) -> PathBuf {
     gateway.join("pki")
+}
+
+/// What `openvpn` reads: copies of the CA certificate, the server
+/// certificate and key, and the `tls-crypt` key. Never the CA key.
+pub fn openvpn_dir(gateway: &Path) -> PathBuf {
+    gateway.join("openvpn")
 }
 
 /// The gateway's own SOCKS5 client directory (separate from
@@ -179,8 +193,12 @@ const CA_KEY: &str = "ca.key";
 const CA_CERT: &str = "ca.crt";
 const SERVER_KEY: &str = "server.key";
 const SERVER_CERT: &str = "server.crt";
+const TLS_CRYPT: &str = "tls-crypt.key";
 const META: &str = "gateway.json";
 const ISSUED: &str = "issued.json";
+
+const STATIC_KEY_BEGIN: &str = "-----BEGIN OpenVPN Static key V1-----";
+const STATIC_KEY_END: &str = "-----END OpenVPN Static key V1-----";
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
@@ -218,6 +236,52 @@ fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
     rand::thread_rng().fill_bytes(&mut b);
     hex::encode(b)
+}
+
+/// A new 2048-bit OpenVPN static key (the `tls-crypt` key format: 16 lines
+/// of 32 hex digits between the V1 markers).
+fn new_static_key() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 256];
+    rand::thread_rng().fill_bytes(&mut b);
+    let mut out = format!("#\n# 2048 bit OpenVPN static key\n#\n{STATIC_KEY_BEGIN}\n");
+    for line in b.chunks(16) {
+        out.push_str(&hex::encode(line));
+        out.push('\n');
+    }
+    out.push_str(STATIC_KEY_END);
+    out.push('\n');
+    out
+}
+
+/// The key block of an OpenVPN static key file, checked so nothing else can
+/// ride along into a profile.
+fn static_key_block(text: &str) -> Result<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .collect();
+    ensure!(
+        lines.len() == 18
+            && lines[0] == STATIC_KEY_BEGIN
+            && lines[17] == STATIC_KEY_END
+            && lines[1..17]
+                .iter()
+                .all(|l| l.len() == 32 && l.bytes().all(|b| b.is_ascii_hexdigit())),
+        "the tls-crypt key is not a 2048-bit OpenVPN static key"
+    );
+    Ok(lines.join("\n"))
+}
+
+/// Create the `tls-crypt` key if this PKI does not have one yet (PKIs made
+/// before it existed get one; their old profiles must be issued again).
+fn ensure_tls_crypt(dir: &Path) -> Result<()> {
+    let path = dir.join(TLS_CRYPT);
+    if !path.exists() {
+        write_private(&path, new_static_key().as_bytes())?;
+    }
+    Ok(())
 }
 
 fn ca_params(common_name: &str) -> Result<rcgen::CertificateParams> {
@@ -287,6 +351,7 @@ fn leaf_params(common_name: &str, days: i64, server: bool) -> Result<rcgen::Cert
 pub fn load_or_create_pki(dir: &Path) -> Result<Pki> {
     private_dir(dir)?;
     if dir.join(META).exists() {
+        ensure_tls_crypt(dir)?;
         return load_pki(dir);
     }
     let id = random_hex(4);
@@ -301,6 +366,7 @@ pub fn load_or_create_pki(dir: &Path) -> Result<Pki> {
     write_private(&dir.join(CA_CERT), ca_cert.pem().as_bytes())?;
     write_private(&dir.join(SERVER_KEY), server_key.serialize_pem().as_bytes())?;
     write_private(&dir.join(SERVER_CERT), server_cert.pem().as_bytes())?;
+    ensure_tls_crypt(dir)?;
     let meta = PkiMeta {
         ca_common_name: ca_cn,
         server_name,
@@ -331,6 +397,47 @@ pub fn server_cert_path(pki: &Pki) -> PathBuf {
 }
 pub fn server_key_path(pki: &Pki) -> PathBuf {
     pki.dir.join(SERVER_KEY)
+}
+pub fn tls_crypt_path(pki: &Pki) -> PathBuf {
+    pki.dir.join(TLS_CRYPT)
+}
+
+/// The files `openvpn` is pointed at, in [`openvpn_dir`].
+#[derive(Clone, Debug)]
+pub struct OpenVpnFiles {
+    pub dir: PathBuf,
+    pub ca: PathBuf,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub tls_crypt: PathBuf,
+}
+
+/// Copy what `openvpn` needs out of the PKI into `dir` (mode 0700, files
+/// 0600), replacing what was there. The CA key is never copied: it stays
+/// in the PKI directory, which `openvpn` is never told about.
+pub fn stage_openvpn_files(pki: &Pki, dir: &Path) -> Result<OpenVpnFiles> {
+    private_dir(dir)?;
+    // Anything else in the directory (an older layout, a stray file) goes.
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    let copy = |name: &str| -> Result<PathBuf> {
+        let src = pki.dir.join(name);
+        let bytes = std::fs::read(&src).with_context(|| format!("read {}", src.display()))?;
+        let dst = dir.join(name);
+        write_private(&dst, &bytes)?;
+        Ok(dst)
+    };
+    Ok(OpenVpnFiles {
+        dir: dir.to_path_buf(),
+        ca: copy(CA_CERT)?,
+        cert: copy(SERVER_CERT)?,
+        key: copy(SERVER_KEY)?,
+        tls_crypt: copy(TLS_CRYPT)?,
+    })
 }
 
 /// A device name: lowercase letters, digits and dashes, 1 to 32.
@@ -411,6 +518,8 @@ pub fn reset_pki(dir: &Path) -> Result<()> {
 
 /// The profile text for one device. `host`/`port`/`proto` are what the
 /// device dials (the operator's public name or address for this gateway).
+/// It carries the gateway's `tls-crypt` key, so it only ever goes into this
+/// device's profile file (mode 0600), never anywhere public.
 pub fn device_profile(
     pki: &Pki,
     host: &str,
@@ -418,7 +527,10 @@ pub fn device_profile(
     proto: GatewayProto,
     device: &OpenVpnClientCertificate,
 ) -> Result<String> {
-    create_openvpn_gateway_profile(
+    let tls_crypt = std::fs::read_to_string(tls_crypt_path(pki))
+        .context("read the gateway's tls-crypt key")?;
+    let tls_crypt = static_key_block(&tls_crypt)?;
+    let mut profile = create_openvpn_gateway_profile(
         &OpenVpnGatewayProfile {
             host: host.to_string(),
             port,
@@ -427,7 +539,11 @@ pub fn device_profile(
             ca_certificate_pem: pki.ca_cert_pem.clone(),
         },
         device,
-    )
+    )?;
+    profile.push_str("<tls-crypt>\n");
+    profile.push_str(&tls_crypt);
+    profile.push_str("\n</tls-crypt>\n");
+    Ok(profile)
 }
 
 /// Write a profile file (mode 0600). Refuses to overwrite unless `force`.
@@ -591,6 +707,8 @@ mod linux {
 
     use std::collections::HashMap;
     use std::ffi::CString;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicBool;
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -605,15 +723,16 @@ mod linux {
 
     use anyhow::{Context, Result, anyhow, bail, ensure};
     use c0mpute_net::scallion_openvpn::{
-        GatewayShim, ServerConfigInput, ShimLimits, openvpn_server_config,
+        GatewayShim, OPENVPN_TUN, RunAs, ServerConfigInput, ShimLimits, VPN_SUBNET,
+        openvpn_server_config,
     };
     use c0mpute_net::scallion_paths::PathPolicy;
     use c0mpute_net::scallion_socks::require_loopback;
     use serde_json::json;
     use tokio::io::unix::AsyncFd;
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
     use tokio::net::{TcpListener, UdpSocket};
-    use tokio::sync::{Mutex, mpsc};
+    use tokio::sync::Mutex;
     use tracing::{info, warn};
 
     use super::*;
@@ -682,13 +801,6 @@ mod linux {
 
     /// `ip route add default dev <ifindex>` over rtnetlink.
     fn add_default_route(ifindex: u32) -> io::Result<()> {
-        let fd = unsafe {
-            OwnedFd::from_raw_fd(cvt(libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_ROUTE,
-            ))?)
-        };
         let mut msg = Vec::with_capacity(36);
         msg.extend_from_slice(&36u32.to_ne_bytes()); // nlmsg_len
         msg.extend_from_slice(&(libc::RTM_NEWROUTE as u16).to_ne_bytes());
@@ -713,6 +825,86 @@ mod linux {
         msg.extend_from_slice(&8u16.to_ne_bytes());
         msg.extend_from_slice(&(libc::RTA_OIF as u16).to_ne_bytes());
         msg.extend_from_slice(&ifindex.to_ne_bytes());
+        netlink_request(&msg)
+    }
+
+    // rtnetlink FIB rule constants (linux/fib_rules.h, linux/rtnetlink.h).
+    const RTM_NEWRULE: u16 = 32;
+    const FRA_DST: u16 = 1;
+    const FRA_IIFNAME: u16 = 3;
+    const FRA_PRIORITY: u16 = 6;
+    const FR_ACT_PROHIBIT: u8 = 8;
+    /// Before the main table's rule (32766), after the local table's (0),
+    /// so the namespace's own addresses still answer.
+    const NO_CLIENT_TO_CLIENT_PRIORITY: u32 = 100;
+
+    fn push_attr(msg: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+        let len = 4 + payload.len();
+        msg.extend_from_slice(&(len as u16).to_ne_bytes());
+        msg.extend_from_slice(&kind.to_ne_bytes());
+        msg.extend_from_slice(payload);
+        while msg.len() % 4 != 0 {
+            msg.push(0);
+        }
+    }
+
+    /// The RTM_NEWRULE message for `ip rule add pref <priority> iif <iif>
+    /// to <dst>/<dst_len> prohibit`.
+    fn prohibit_rule_msg(iif: &str, dst: Ipv4Addr, dst_len: u8, priority: u32) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(64);
+        msg.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_len, set below
+        msg.extend_from_slice(&RTM_NEWRULE.to_ne_bytes());
+        let flags =
+            (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_EXCL) as u16;
+        msg.extend_from_slice(&flags.to_ne_bytes());
+        msg.extend_from_slice(&1u32.to_ne_bytes()); // seq
+        msg.extend_from_slice(&0u32.to_ne_bytes()); // pid
+        // struct fib_rule_hdr
+        msg.extend_from_slice(&[
+            libc::AF_INET as u8,
+            dst_len,
+            0, // src_len
+            0, // tos
+            0, // table: RT_TABLE_UNSPEC (a prohibit rule looks up no table)
+            0, // res1
+            0, // res2
+            FR_ACT_PROHIBIT,
+        ]);
+        msg.extend_from_slice(&0u32.to_ne_bytes()); // flags
+        push_attr(&mut msg, FRA_DST, &dst.octets());
+        let mut name = iif.as_bytes().to_vec();
+        name.push(0);
+        push_attr(&mut msg, FRA_IIFNAME, &name);
+        push_attr(&mut msg, FRA_PRIORITY, &priority.to_ne_bytes());
+        let len = msg.len() as u32;
+        msg[..4].copy_from_slice(&len.to_ne_bytes());
+        msg
+    }
+
+    /// Clients must not reach each other through the namespace's
+    /// forwarding: refuse (ICMP administratively prohibited) anything that
+    /// arrives on OpenVPN's TUN for the tunnel subnet. Without this the
+    /// connected route sends client-to-client packets back out the TUN.
+    fn forbid_client_to_client() -> io::Result<()> {
+        let (net, mask) = VPN_SUBNET;
+        let len = u32::from(mask).count_ones() as u8;
+        netlink_request(&prohibit_rule_msg(
+            OPENVPN_TUN,
+            net,
+            len,
+            NO_CLIENT_TO_CLIENT_PRIORITY,
+        ))
+    }
+
+    /// Send one rtnetlink request and wait for its ACK.
+    fn netlink_request(msg: &[u8]) -> io::Result<()> {
+        let fd = unsafe {
+            OwnedFd::from_raw_fd(cvt(libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_ROUTE,
+            ))?)
+        };
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
         let sent = unsafe {
@@ -770,6 +962,8 @@ mod linux {
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         ensure!(index != 0, "no index for {SHIM_IF}");
         add_default_route(index).context("route the namespace's traffic to the shim")?;
+        forbid_client_to_client()
+            .context("add the FIB rule that keeps clients from reaching each other")?;
         let _ = write_sysctl(&format!("/proc/sys/net/ipv4/conf/{SHIM_IF}/rp_filter"), "0");
         Ok(tun)
     }
@@ -1228,6 +1422,130 @@ mod linux {
     }
 
     const UDP_IDLE: Duration = Duration::from_secs(120);
+    /// A relay session openvpn has not answered yet is dropped after this
+    /// long, and is the first to go when the table is full. With
+    /// `tls-crypt`, openvpn answers only senders holding a profile.
+    const PREAUTH_IDLE: Duration = Duration::from_secs(5);
+    /// Relay sessions one source address may hold at once.
+    const MAX_SESSIONS_PER_IP: usize = 4;
+
+    struct RelayEntry<V> {
+        id: u64,
+        replied: Arc<AtomicBool>,
+        value: Option<V>,
+        task: Option<tokio::task::AbortHandle>,
+    }
+
+    /// A session just let in.
+    struct Admitted {
+        id: u64,
+        replied: Arc<AtomicBool>,
+        /// The never-answered session pushed out to make room, if any.
+        evicted: Option<SocketAddr>,
+    }
+
+    /// The public relay's sessions, keyed by the client's source address:
+    /// at most `max_total`, at most `max_per_ip` per source address, and
+    /// sessions openvpn never answered are evicted (oldest first) before a
+    /// newcomer is refused.
+    struct RelaySessions<V> {
+        entries: HashMap<SocketAddr, RelayEntry<V>>,
+        next_id: u64,
+        max_total: usize,
+        max_per_ip: usize,
+    }
+
+    impl<V: Clone> RelaySessions<V> {
+        fn new(max_total: usize, max_per_ip: usize) -> Self {
+            Self {
+                entries: HashMap::new(),
+                next_id: 0,
+                max_total: max_total.max(1),
+                max_per_ip: max_per_ip.max(1),
+            }
+        }
+
+        fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        fn get(&self, src: &SocketAddr) -> Option<V> {
+            self.entries.get(src).and_then(|e| e.value.clone())
+        }
+
+        fn oldest_unreplied(&self, pick: impl Fn(&SocketAddr) -> bool) -> Option<SocketAddr> {
+            self.entries
+                .iter()
+                .filter(|(k, e)| pick(k) && !e.replied.load(Ordering::Relaxed))
+                .min_by_key(|(_, e)| e.id)
+                .map(|(k, _)| *k)
+        }
+
+        fn evict(&mut self, src: &SocketAddr) {
+            if let Some(e) = self.entries.remove(src) {
+                if let Some(task) = e.task {
+                    task.abort();
+                }
+            }
+        }
+
+        /// Let `src` in (it must not hold a session already), evicting a
+        /// never-answered session when a limit is reached. `None`: refused,
+        /// every session in the way has been answered by openvpn.
+        fn admit(&mut self, src: SocketAddr) -> Option<Admitted> {
+            let mut evicted = None;
+            let same_ip = self.entries.keys().filter(|k| k.ip() == src.ip()).count();
+            if same_ip >= self.max_per_ip {
+                let victim = self.oldest_unreplied(|k| k.ip() == src.ip())?;
+                self.evict(&victim);
+                evicted = Some(victim);
+            }
+            if self.entries.len() >= self.max_total {
+                let victim = self.oldest_unreplied(|_| true)?;
+                self.evict(&victim);
+                evicted = Some(victim);
+            }
+            self.next_id += 1;
+            let replied = Arc::new(AtomicBool::new(false));
+            self.entries.insert(
+                src,
+                RelayEntry {
+                    id: self.next_id,
+                    replied: replied.clone(),
+                    value: None,
+                    task: None,
+                },
+            );
+            Some(Admitted {
+                id: self.next_id,
+                replied,
+                evicted,
+            })
+        }
+
+        /// Attach the session's value and task (if it is still there).
+        fn set(&mut self, src: SocketAddr, id: u64, value: V, task: tokio::task::AbortHandle) {
+            match self.entries.get_mut(&src) {
+                Some(e) if e.id == id => {
+                    e.value = Some(value);
+                    e.task = Some(task);
+                }
+                _ => task.abort(),
+            }
+        }
+
+        /// Forget session `id` of `src` (not a newer one from the same
+        /// address).
+        fn remove(&mut self, src: SocketAddr, id: u64) {
+            if self.entries.get(&src).is_some_and(|e| e.id == id) {
+                self.entries.remove(&src);
+            }
+        }
+    }
+
+    fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     async fn udp_relay(
         public: Arc<UdpSocket>,
@@ -1235,51 +1553,130 @@ mod linux {
         max_sessions: usize,
         active: Arc<AtomicUsize>,
     ) -> Result<()> {
-        let mut sessions: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
-        let (gone_tx, mut gone_rx) = mpsc::unbounded_channel::<SocketAddr>();
+        let table = Arc::new(StdMutex::new(RelaySessions::<Arc<UdpSocket>>::new(
+            max_sessions,
+            MAX_SESSIONS_PER_IP,
+        )));
         let mut buf = vec![0u8; 65_535];
         loop {
-            tokio::select! {
-                r = public.recv_from(&mut buf) => {
-                    let (n, src) = r?;
-                    let inner = match sessions.get(&src) {
-                        Some(s) => s.clone(),
-                        None => {
-                            if sessions.len() >= max_sessions {
-                                continue;
-                            }
-                            let fd = match helper.connect(TAG_UDP).await {
-                                Ok(fd) => fd,
-                                Err(e) => {
-                                    warn!(err = %format!("{e:#}"), "scallion openvpn: no inner socket");
-                                    continue;
-                                }
-                            };
-                            let std_sock = std::net::UdpSocket::from(fd);
-                            std_sock.set_nonblocking(true)?;
-                            let sock = Arc::new(UdpSocket::from_std(std_sock)?);
-                            sessions.insert(src, sock.clone());
-                            active.store(sessions.len(), Ordering::Relaxed);
-                            let (back, public, gone) = (sock.clone(), public.clone(), gone_tx.clone());
-                            tokio::spawn(async move {
-                                let mut b = vec![0u8; 65_535];
-                                while let Ok(Ok(n)) = tokio::time::timeout(UDP_IDLE, back.recv(&mut b)).await {
-                                    if public.send_to(&b[..n], src).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                let _ = gone.send(src);
-                            });
-                            sock
+            let (n, src) = public.recv_from(&mut buf).await?;
+            let existing = lock(&table).get(&src);
+            let inner = match existing {
+                Some(s) => s,
+                None => {
+                    let admitted = lock(&table).admit(src);
+                    let Some(admitted) = admitted else {
+                        continue;
+                    };
+                    if admitted.evicted.is_some() {
+                        tracing::debug!("scallion openvpn: pushed out an unanswered udp relay session");
+                    }
+                    let sock = match helper.connect(TAG_UDP).await.and_then(|fd| {
+                        let std_sock = std::net::UdpSocket::from(fd);
+                        std_sock.set_nonblocking(true)?;
+                        Ok(Arc::new(UdpSocket::from_std(std_sock)?))
+                    }) {
+                        Ok(sock) => sock,
+                        Err(e) => {
+                            warn!(err = %format!("{e:#}"), "scallion openvpn: no inner socket");
+                            lock(&table).remove(src, admitted.id);
+                            continue;
                         }
                     };
-                    let _ = inner.send(&buf[..n]).await;
+                    let task = tokio::spawn(udp_session(
+                        sock.clone(),
+                        public.clone(),
+                        src,
+                        admitted.replied.clone(),
+                        table.clone(),
+                        admitted.id,
+                        active.clone(),
+                    ));
+                    let mut t = lock(&table);
+                    t.set(src, admitted.id, sock.clone(), task.abort_handle());
+                    active.store(t.len(), Ordering::Relaxed);
+                    sock
                 }
-                Some(src) = gone_rx.recv() => {
-                    sessions.remove(&src);
-                    active.store(sessions.len(), Ordering::Relaxed);
+            };
+            let _ = inner.send(&buf[..n]).await;
+        }
+    }
+
+    /// openvpn's side of one UDP relay session: replies go back to `src`.
+    /// Ends after [`PREAUTH_IDLE`] if openvpn never answered, after
+    /// [`UDP_IDLE`] of silence once it has.
+    async fn udp_session(
+        back: Arc<UdpSocket>,
+        public: Arc<UdpSocket>,
+        src: SocketAddr,
+        replied: Arc<AtomicBool>,
+        table: Arc<StdMutex<RelaySessions<Arc<UdpSocket>>>>,
+        id: u64,
+        active: Arc<AtomicUsize>,
+    ) {
+        let mut b = vec![0u8; 65_535];
+        loop {
+            let idle = if replied.load(Ordering::Relaxed) {
+                UDP_IDLE
+            } else {
+                PREAUTH_IDLE
+            };
+            match tokio::time::timeout(idle, back.recv(&mut b)).await {
+                Ok(Ok(n)) => {
+                    replied.store(true, Ordering::Relaxed);
+                    if public.send_to(&b[..n], src).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let mut t = lock(&table);
+        t.remove(src, id);
+        active.store(t.len(), Ordering::Relaxed);
+    }
+
+    /// Copy both ways until both sides are done, noting in `replied` when
+    /// `inner` (openvpn) first sends anything. If it has sent nothing after
+    /// `preauth`, both sides are dropped.
+    async fn relay_watching_replies<C, I>(
+        client: C,
+        inner: I,
+        replied: &AtomicBool,
+        preauth: Duration,
+    ) where
+        C: AsyncRead + AsyncWrite + Unpin,
+        I: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (mut cr, mut cw) = tokio::io::split(client);
+        let (mut ir, mut iw) = tokio::io::split(inner);
+        let up = async {
+            let _ = tokio::io::copy(&mut cr, &mut iw).await;
+            let _ = iw.shutdown().await;
+        };
+        let down = async {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let n = match ir.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                replied.store(true, Ordering::Relaxed);
+                if cw.write_all(&buf[..n]).await.is_err() {
+                    break;
                 }
             }
+            let _ = cw.shutdown().await;
+        };
+        let watchdog = async {
+            tokio::time::sleep(preauth).await;
+            if replied.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = async { tokio::join!(up, down) } => {}
+            _ = watchdog => {}
         }
     }
 
@@ -1289,25 +1686,54 @@ mod linux {
         max_conns: usize,
         active: Arc<AtomicUsize>,
     ) -> Result<()> {
+        let table = Arc::new(StdMutex::new(RelaySessions::<()>::new(
+            max_conns,
+            MAX_SESSIONS_PER_IP,
+        )));
         loop {
-            let (mut client, _) = listener.accept().await?;
-            if active.load(Ordering::Relaxed) >= max_conns {
+            let (client, peer) = listener.accept().await?;
+            let admitted = lock(&table).admit(peer);
+            let Some(admitted) = admitted else {
                 continue;
+            };
+            if admitted.evicted.is_some() {
+                tracing::debug!("scallion openvpn: pushed out an unanswered tcp relay session");
             }
-            let (helper, active) = (helper.clone(), active.clone());
-            active.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
+            let (helper, table2, active2) = (helper.clone(), table.clone(), active.clone());
+            let replied = admitted.replied.clone();
+            let id = admitted.id;
+            let task = tokio::spawn(async move {
                 if let Ok(fd) = helper.connect(TAG_TCP).await {
                     let std_stream = std::net::TcpStream::from(fd);
                     if std_stream.set_nonblocking(true).is_ok() {
-                        if let Ok(mut inner) = tokio::net::TcpStream::from_std(std_stream) {
-                            let _ = tokio::io::copy_bidirectional(&mut client, &mut inner).await;
+                        if let Ok(inner) = tokio::net::TcpStream::from_std(std_stream) {
+                            relay_watching_replies(client, inner, &replied, PREAUTH_IDLE).await;
                         }
                     }
                 }
-                active.fetch_sub(1, Ordering::Relaxed);
+                let mut t = lock(&table2);
+                t.remove(peer, id);
+                active2.store(t.len(), Ordering::Relaxed);
             });
+            let mut t = lock(&table);
+            t.set(peer, id, (), task.abort_handle());
+            active.store(t.len(), Ordering::Relaxed);
         }
+    }
+
+    /// `nobody` and its group, for dropping openvpn's privileges in root
+    /// mode. `None` when not root (a rootless user namespace maps only one
+    /// uid, so there is no other user to switch to).
+    fn openvpn_run_as() -> Option<RunAs> {
+        if unsafe { libc::geteuid() } != 0 {
+            return None;
+        }
+        Some(RunAs::nobody(|g| {
+            let Ok(name) = CString::new(g) else {
+                return false;
+            };
+            !unsafe { libc::getgrnam(name.as_ptr()) }.is_null()
+        }))
     }
 
     fn spawn_helper(
@@ -1360,14 +1786,24 @@ mod linux {
         let _ = std::fs::remove_file(opts.dir.join(STOP_FILE));
         let bin = find_openvpn(opts.openvpn.as_deref())?;
         let pki = load_or_create_pki(&pki_dir(&opts.dir))?;
+        // openvpn reads only these copies; the CA key stays in the PKI.
+        let files = stage_openvpn_files(&pki, &openvpn_dir(&opts.dir))?;
+        let run_as = openvpn_run_as();
+        if run_as.is_none() {
+            warn!(
+                "scallion openvpn: not root, so openvpn keeps this user's rights inside its user namespace (it cannot switch to nobody)"
+            );
+        }
         let conf = opts.dir.join("openvpn-server.conf");
         let text = openvpn_server_config(&ServerConfigInput {
             transport: opts.proto.transport(),
             inner_port: INNER_PORT,
             max_clients: opts.max_clients,
-            ca: &ca_path(&pki),
-            cert: &server_cert_path(&pki),
-            key: &server_key_path(&pki),
+            ca: &files.ca,
+            cert: &files.cert,
+            key: &files.key,
+            tls_crypt: &files.tls_crypt,
+            run_as,
         })?;
         write_private(&conf, text.as_bytes())?;
 
@@ -1406,12 +1842,12 @@ mod linux {
                 let shim = shim_for_stack.clone();
                 match stream {
                     ipstack::IpStackStream::Tcp(tcp) => {
-                        let dst = tcp.peer_addr();
-                        tokio::spawn(async move { shim.serve_tcp(tcp, dst).await });
+                        let (client, dst) = (tcp.local_addr().ip(), tcp.peer_addr());
+                        tokio::spawn(async move { shim.serve_tcp(tcp, client, dst).await });
                     }
                     ipstack::IpStackStream::Udp(udp) => {
-                        let dst = udp.peer_addr();
-                        tokio::spawn(async move { shim.serve_udp(udp, dst).await });
+                        let (client, dst) = (udp.local_addr().ip(), udp.peer_addr());
+                        tokio::spawn(async move { shim.serve_udp(udp, client, dst).await });
                     }
                     ipstack::IpStackStream::UnknownTransport(other) => {
                         shim.drop_other(other.dst_addr().is_ipv6())
@@ -1556,6 +1992,151 @@ mod linux {
         }
 
         #[test]
+        fn the_client_to_client_rule_is_iif_tun0_to_the_subnet_prohibit() {
+            let (net, mask) = VPN_SUBNET;
+            assert_eq!(u32::from(mask).count_ones(), 24);
+            let m = prohibit_rule_msg(OPENVPN_TUN, net, 24, NO_CLIENT_TO_CLIENT_PRIORITY);
+            let u16_at = |i: usize| u16::from_ne_bytes([m[i], m[i + 1]]);
+            let u32_at = |i: usize| u32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
+            // nlmsghdr
+            assert_eq!(u32_at(0) as usize, m.len());
+            assert_eq!(m.len() % 4, 0);
+            assert_eq!(u16_at(4), RTM_NEWRULE);
+            let flags = u16_at(6) as libc::c_int;
+            for f in [libc::NLM_F_REQUEST, libc::NLM_F_ACK, libc::NLM_F_CREATE] {
+                assert_ne!(flags & f, 0);
+            }
+            // fib_rule_hdr: AF_INET, dst_len 24, no src, action prohibit.
+            assert_eq!(m[16], libc::AF_INET as u8);
+            assert_eq!(m[17], 24);
+            assert_eq!(m[18], 0);
+            assert_eq!(m[23], FR_ACT_PROHIBIT);
+            // Attributes.
+            let mut attrs = HashMap::new();
+            let mut i = 28;
+            while i + 4 <= m.len() {
+                let len = u16_at(i) as usize;
+                attrs.insert(u16_at(i + 2), m[i + 4..i + len].to_vec());
+                i += (len + 3) & !3;
+            }
+            assert_eq!(attrs[&FRA_DST], vec![10, 89, 0, 0]);
+            assert_eq!(attrs[&FRA_IIFNAME], b"tun0\0".to_vec());
+            assert_eq!(
+                attrs[&FRA_PRIORITY],
+                NO_CLIENT_TO_CLIENT_PRIORITY.to_ne_bytes().to_vec()
+            );
+            assert!(NO_CLIENT_TO_CLIENT_PRIORITY > 0 && NO_CLIENT_TO_CLIENT_PRIORITY < 32766);
+        }
+
+        fn addr(s: &str) -> SocketAddr {
+            s.parse().unwrap()
+        }
+
+        #[test]
+        fn relay_sessions_cap_each_source_ip() {
+            let mut t = RelaySessions::<()>::new(32, MAX_SESSIONS_PER_IP);
+            let mut ids = Vec::new();
+            for port in 1..=4 {
+                let a = t.admit(addr(&format!("203.0.113.5:{port}"))).unwrap();
+                assert!(a.evicted.is_none());
+                a.replied.store(true, Ordering::Relaxed);
+                ids.push(a.id);
+            }
+            // A fifth from the same address: every one of its sessions was
+            // answered, so it is refused; another address still gets in.
+            assert!(t.admit(addr("203.0.113.5:5")).is_none());
+            assert!(t.admit(addr("198.51.100.7:1")).is_some());
+            assert_eq!(t.len(), 5);
+            // The same address with an unanswered session: that one is
+            // replaced, never an answered one.
+            t.remove(addr("203.0.113.5:4"), ids[3]);
+            let junk = t.admit(addr("203.0.113.5:6")).unwrap();
+            assert!(junk.evicted.is_none());
+            let next = t.admit(addr("203.0.113.5:7")).unwrap();
+            assert_eq!(next.evicted, Some(addr("203.0.113.5:6")));
+            assert_eq!(t.len(), 5);
+        }
+
+        #[test]
+        fn a_full_relay_evicts_unanswered_sessions_first() {
+            let mut t = RelaySessions::<()>::new(4, MAX_SESSIONS_PER_IP);
+            // Two real clients (openvpn answered), two junk senders.
+            for (i, ip) in ["192.0.2.1", "192.0.2.2"].iter().enumerate() {
+                let a = t.admit(addr(&format!("{ip}:{}", 1000 + i))).unwrap();
+                a.replied.store(true, Ordering::Relaxed);
+            }
+            t.admit(addr("198.51.100.1:1")).unwrap();
+            t.admit(addr("198.51.100.2:1")).unwrap();
+            // A flood of new junk sources only ever pushes out junk, oldest
+            // first; the answered sessions survive.
+            let n = t.admit(addr("198.51.100.3:1")).unwrap();
+            assert_eq!(n.evicted, Some(addr("198.51.100.1:1")));
+            for i in 4..50 {
+                let a = t.admit(addr(&format!("198.51.100.{i}:1"))).unwrap();
+                assert!(a.evicted.is_some_and(|e| e.ip().to_string().starts_with("198.51.100.")));
+            }
+            assert_eq!(t.len(), 4);
+            assert!(t.entries.contains_key(&addr("192.0.2.1:1000")));
+            assert!(t.entries.contains_key(&addr("192.0.2.2:1001")));
+            // Full of answered sessions: refused.
+            let mut full = RelaySessions::<()>::new(1, MAX_SESSIONS_PER_IP);
+            full.admit(addr("192.0.2.9:1"))
+                .unwrap()
+                .replied
+                .store(true, Ordering::Relaxed);
+            assert!(full.admit(addr("198.51.100.200:1")).is_none());
+            // A stale removal never touches a newer session from the same
+            // address.
+            let mut t = RelaySessions::<()>::new(4, MAX_SESSIONS_PER_IP);
+            let first = t.admit(addr("192.0.2.3:9")).unwrap();
+            t.remove(addr("192.0.2.3:9"), first.id);
+            let second = t.admit(addr("192.0.2.3:9")).unwrap();
+            t.remove(addr("192.0.2.3:9"), first.id);
+            assert_eq!(t.len(), 1);
+            t.remove(addr("192.0.2.3:9"), second.id);
+            assert_eq!(t.len(), 0);
+        }
+
+        #[tokio::test]
+        async fn a_relay_openvpn_never_answers_is_dropped_quickly() {
+            // openvpn silent: the relay gives up after the pre-auth window.
+            let (client, mut app) = tokio::io::duplex(1024);
+            let (inner, _openvpn) = tokio::io::duplex(1024);
+            let replied = AtomicBool::new(false);
+            let started = std::time::Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                relay_watching_replies(client, inner, &replied, Duration::from_millis(100)),
+            )
+            .await
+            .expect("dropped after the pre-auth window");
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            assert!(!replied.load(Ordering::Relaxed));
+            let mut b = [0u8; 1];
+            assert_eq!(app.read(&mut b).await.unwrap(), 0, "client side closed");
+            // openvpn answers: the session outlives the window.
+            let (client, mut app) = tokio::io::duplex(1024);
+            let (inner, mut openvpn) = tokio::io::duplex(1024);
+            let replied = Arc::new(AtomicBool::new(false));
+            let r2 = replied.clone();
+            let task = tokio::spawn(async move {
+                relay_watching_replies(client, inner, &r2, Duration::from_millis(100)).await
+            });
+            openvpn.write_all(b"hi").await.unwrap();
+            let mut got = [0u8; 2];
+            app.read_exact(&mut got).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(replied.load(Ordering::Relaxed));
+            assert!(!task.is_finished(), "an answered session stays up");
+            app.write_all(b"ok").await.unwrap();
+            openvpn.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ok");
+            drop(app);
+            drop(openvpn);
+            task.await.unwrap();
+        }
+
+        #[test]
         fn fds_pass_over_the_control_socket() {
             let (a, b) = seqpacket_pair().unwrap();
             let (r, w) = {
@@ -1681,9 +2262,13 @@ mod tests {
             !issued.contains("PRIVATE KEY") && !issued.contains(&body(&device.private_key_pem))
         );
         assert_eq!(issued_devices(&pki).len(), 1);
+        // The tls-crypt key rides in the device's profile (and only there).
+        let tc = static_key_block(&std::fs::read_to_string(dir.join(TLS_CRYPT)).unwrap()).unwrap();
+        assert!(profile.contains(&format!("<tls-crypt>\n{tc}\n</tls-crypt>\n")));
+        assert_eq!(profile.matches("<tls-crypt>").count(), 1);
         #[cfg(unix)]
         {
-            for f in [CA_KEY, SERVER_KEY, CA_CERT, SERVER_CERT, META, ISSUED] {
+            for f in [CA_KEY, SERVER_KEY, CA_CERT, SERVER_CERT, TLS_CRYPT, META, ISSUED] {
                 assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
             }
             assert_eq!(mode(&dir), 0o700);
@@ -1766,6 +2351,76 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn tls_crypt_keys_are_well_formed_and_checked() {
+        let k = new_static_key();
+        let block = static_key_block(&k).unwrap();
+        assert_eq!(block.lines().count(), 18);
+        assert_ne!(static_key_block(&new_static_key()).unwrap(), block, "random");
+        for bad in [
+            k.replace(STATIC_KEY_END, ""),
+            k.replacen('0', "z", 1).replacen('1', "z", 1).replacen('a', "z", 1),
+            format!("{k}\nremote evil.example 1194\n"),
+            String::new(),
+        ] {
+            assert!(static_key_block(&bad).is_err(), "{bad:?}");
+        }
+        // A PKI made before tls-crypt existed gets a key on next load.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pki");
+        load_or_create_pki(&dir).unwrap();
+        std::fs::remove_file(dir.join(TLS_CRYPT)).unwrap();
+        load_or_create_pki(&dir).unwrap();
+        assert!(static_key_block(&std::fs::read_to_string(dir.join(TLS_CRYPT)).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn openvpn_reads_a_directory_without_the_ca_key() {
+        use c0mpute_net::scallion_openvpn::{ServerConfigInput, openvpn_server_config};
+        let tmp = tempfile::tempdir().unwrap();
+        let gw = tmp.path().join("gw");
+        let pki = load_or_create_pki(&pki_dir(&gw)).unwrap();
+        // A stray file (say, a CA key from an older layout) is cleared out.
+        std::fs::create_dir_all(openvpn_dir(&gw)).unwrap();
+        std::fs::write(openvpn_dir(&gw).join(CA_KEY), b"old").unwrap();
+        let files = stage_openvpn_files(&pki, &openvpn_dir(&gw)).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&files.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [CA_CERT, SERVER_CERT, SERVER_KEY, TLS_CRYPT]);
+        let ca_key = std::fs::read(pki_dir(&gw).join(CA_KEY)).unwrap();
+        for f in &names {
+            assert_ne!(std::fs::read(files.dir.join(f)).unwrap(), ca_key, "{f}");
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&files.dir), 0o700);
+            for f in &names {
+                assert_eq!(mode(&files.dir.join(f)), 0o600, "{f}");
+            }
+            assert_eq!(mode(&pki_dir(&gw).join(CA_KEY)), 0o600);
+        }
+        let cfg = openvpn_server_config(&ServerConfigInput {
+            transport: GatewayProto::Udp.transport(),
+            inner_port: INNER_PORT,
+            max_clients: DEFAULT_MAX_CLIENTS,
+            ca: &files.ca,
+            cert: &files.cert,
+            key: &files.key,
+            tls_crypt: &files.tls_crypt,
+            run_as: None,
+        })
+        .unwrap();
+        assert!(!cfg.contains("ca.key"), "no CA key path in the server config");
+        assert!(
+            !cfg.contains(pki_dir(&gw).to_str().unwrap()),
+            "nothing from the PKI directory"
+        );
+        assert!(cfg.contains("tls-crypt "));
     }
 
     fn pem_body(pem: &str) -> Vec<u8> {
