@@ -752,8 +752,13 @@ fn unix_ms() -> u64 {
 pub(crate) fn live_tags(workload_type: &str, advertised: &[String], inference_models: &[String]) -> Vec<String> {
     let mut tags = advertised.to_vec();
     // SIE: bid only while the container answers its health check.
-    if crate::sie::Task::from_workload(workload_type).is_some() {
-        tags.retain(|t| t.as_str() != crate::sie::ROLE_TAG && !t.starts_with(crate::sie::TASK_TAG_PREFIX));
+    if crate::sie::Task::from_workload(workload_type).is_some() || workload_type == crate::sie::WORKLOAD_LOAD {
+        tags.retain(|t| {
+            t.as_str() != crate::sie::ROLE_TAG
+                && !t.starts_with(crate::sie::TASK_TAG_PREFIX)
+                && !t.starts_with(crate::sie::WARM_TAG_PREFIX)
+                && !t.starts_with(crate::sie::CACHED_TAG_PREFIX)
+        });
         tags.extend(crate::sie::role_tags());
     }
     if workload_type == crate::inference::WORKLOAD {

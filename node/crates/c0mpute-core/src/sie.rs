@@ -41,7 +41,23 @@ use crate::runner::{AcceptedJob, WorkerLoad, publish_receipt};
 pub const WORKLOAD_ENCODE: &str = "sie.encode";
 pub const WORKLOAD_SCORE: &str = "sie.score";
 pub const WORKLOAD_EXTRACT: &str = "sie.extract";
-pub const WORKLOADS: &[&str] = &[WORKLOAD_ENCODE, WORKLOAD_SCORE, WORKLOAD_EXTRACT];
+/// Download and load a model on a node without running inference (free; c0mpute.com's
+/// `POST /v1/models/{id}/load`). Answers once the model is warm.
+pub const WORKLOAD_LOAD: &str = "sie.load";
+pub const WORKLOADS: &[&str] = &[WORKLOAD_ENCODE, WORKLOAD_SCORE, WORKLOAD_EXTRACT, WORKLOAD_LOAD];
+/// Gossip topic on which SIE nodes publish which models they hold warm,
+/// cached or loading (with download progress), and bridges listen.
+pub const STATE_TOPIC: &str = "c0mpute/sie/state/1";
+/// Per-model tags in the capability ad (non-cold models only).
+pub const WARM_TAG_PREFIX: &str = "c0mpute:sie:warm:";
+pub const CACHED_TAG_PREFIX: &str = "c0mpute:sie:cached:";
+/// Models every SIE node keeps warm by default, so common calls never cold-start.
+pub const DEFAULT_PRELOAD: &[&str] = &[
+    "BAAI/bge-m3",
+    "sentence-transformers/all-MiniLM-L6-v2",
+    "BAAI/bge-reranker-v2-m3",
+    "urchade/gliner_multi-v2.1",
+];
 /// Capability tag: this node runs a healthy SIE container.
 pub const ROLE_TAG: &str = "c0mpute:role:sie";
 /// Prefix of the per-task tags (`c0mpute:sie:task:encode`, ...).
@@ -300,6 +316,13 @@ pub struct SieConfig {
     /// Container memory cap; default min(50% of RAM, 16 GB).
     #[serde(default)]
     pub memory_limit_gb: Option<u64>,
+    /// Models kept warm (loaded at start, re-loaded if evicted). `[]` for none.
+    #[serde(default = "default_preload")]
+    pub preload: Vec<String>,
+}
+
+fn default_preload() -> Vec<String> {
+    DEFAULT_PRELOAD.iter().map(|s| s.to_string()).collect()
 }
 
 fn default_true() -> bool {
@@ -329,6 +352,7 @@ impl Default for SieConfig {
             min_free_disk_gb: default_min_free_disk_gb(),
             min_ram_gb: default_min_ram_gb(),
             memory_limit_gb: None,
+            preload: default_preload(),
         }
     }
 }
@@ -372,7 +396,53 @@ fn state_path() -> PathBuf {
 // ─── runtime state ───────────────────────────────────────────────────────
 
 static HEALTHY: AtomicBool = AtomicBool::new(false);
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static PORT: AtomicU16 = AtomicU16::new(0);
+
+/// Point this process at a running container (`c0mpute models --local`):
+/// the port and cache the worker recorded in its state file.
+pub fn attach_local() -> Result<SieConfig> {
+    let st = read_state().context("no SIE runtime on this node (the worker has not started c0mpute-sie)")?;
+    if st.port == 0 {
+        bail!("the SIE runtime has no port yet: {}", st.reason.unwrap_or_default());
+    }
+    PORT.store(st.port, Ordering::Relaxed);
+    HEALTHY.store(true, Ordering::Relaxed);
+    Ok(SieConfig { cache_dir: st.cache_dir, ..SieConfig::default() })
+}
+
+/// [`refresh_states`] for the CLI, returning this model's state (cold when absent).
+pub async fn local_state(config: &SieConfig, id: &str) -> ModelState {
+    refresh_states(config).await;
+    model_states().into_iter().find(|m| m.id == id).unwrap_or(ModelState {
+        id: id.to_string(),
+        state: ModelStatus::Cold,
+        phase: None,
+        bytes_done: None,
+        bytes_total: None,
+        percent: None,
+        eta_s: None,
+    })
+}
+
+/// Free a model on this node: delete its weights from the cache and, when it
+/// is in memory, restart the container (SIE has no per-model unload; the
+/// other models load again on demand and the preload set is re-warmed).
+pub async fn unload_local(config: &SieConfig, id: &str) -> Result<String> {
+    let m = model(id).with_context(|| format!("{id} is not an allowlisted SIE model"))?;
+    let warm = sie_model_states().await.and_then(|s| s.get(id).cloned()).as_deref() == Some("loaded");
+    let dir = config.cache_dir().join("hub").join(cache_dir_name(&m.hf));
+    let mut done = Vec::new();
+    if dir.is_dir() {
+        std::fs::remove_dir_all(&dir).with_context(|| format!("delete {}", dir.display()))?;
+        done.push("deleted its cached weights".to_string());
+    }
+    if warm {
+        docker(&["restart", CONTAINER], Duration::from_secs(120)).await?;
+        done.push("restarted c0mpute-sie to free its memory (other models reload on demand)".to_string());
+    }
+    Ok(if done.is_empty() { format!("{id} was not on this node") } else { format!("{id}: {}", done.join("; ")) })
+}
 
 /// The runtime answered its last health check.
 pub fn healthy() -> bool {
@@ -386,6 +456,13 @@ pub fn role_tags() -> Vec<String> {
     }
     let mut tags = vec![ROLE_TAG.to_string()];
     tags.extend(Task::ALL.iter().map(|t| t.tag()));
+    for m in model_states() {
+        match m.state {
+            ModelStatus::Warm => tags.push(format!("{WARM_TAG_PREFIX}{}", m.id)),
+            ModelStatus::Cached => tags.push(format!("{CACHED_TAG_PREFIX}{}", m.id)),
+            _ => {}
+        }
+    }
     tags
 }
 
@@ -397,6 +474,9 @@ pub struct State {
     pub image: String,
     pub reason: Option<String>,
     pub updated_unix: u64,
+    /// The Hugging Face cache the container mounts (for `c0mpute models --local`).
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
 }
 
 pub fn read_state() -> Option<State> {
@@ -411,6 +491,7 @@ fn write_state(healthy: bool, reason: Option<String>, image: &str) {
         image: image.to_string(),
         reason,
         updated_unix: now_secs(),
+        cache_dir: CACHE_DIR.get().cloned(),
     };
     let _ = std::fs::create_dir_all(sie_root());
     if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
@@ -624,8 +705,9 @@ pub fn run_args(
         ("HF_HOME", "/hf"),
         ("SIE_DATA_DIR", "/hf/sie-data"),
         ("HOME", "/hf/home"),
-        // Unload models idle for 15 minutes so RAM goes back to the box.
-        ("SIE_IDLE_EVICT_S", "900"),
+        // Unload models idle for 30 minutes so RAM goes back to the box
+        // (the preload set is warmed again by the state loop).
+        ("SIE_IDLE_EVICT_S", "1800"),
     ] {
         a.push("-e".into());
         a.push(format!("{k}={v}"));
@@ -799,6 +881,7 @@ async fn start(config: &SieConfig) -> Result<()> {
         bail!(reason);
     }
     std::fs::create_dir_all(cache.join("home")).context("create the SIE cache")?;
+    let _ = CACHE_DIR.set(cache.clone());
     std::fs::create_dir_all(cache.join("sie-data"))?;
     let image = image_for(config);
     let gpu = image == CUDA_IMAGE;
@@ -1010,6 +1093,528 @@ pub fn error_detail(bytes: &[u8]) -> String {
         None => text.trim().to_string(),
     };
     s.chars().take(500).collect()
+}
+
+// ─── model state: cold / cached / loading / warm, with load progress ────
+
+/// Where a model stands on this node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelStatus {
+    /// Not on disk.
+    Cold,
+    /// Weights on disk, not in memory.
+    Cached,
+    /// Downloading or loading into memory.
+    Loading,
+    /// In memory: answers at once.
+    Warm,
+}
+
+/// One non-cold model on this node, as gossiped and shown on c0mpute.com.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelState {
+    pub id: String,
+    pub state: ModelStatus,
+    /// While loading: `downloading` (weights coming from Hugging Face) or
+    /// `loading` (into memory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_s: Option<u64>,
+}
+
+/// What a node publishes on [`STATE_TOPIC`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeState {
+    pub v: u32,
+    /// The node's public name (`c0mpute node name`), when it set one.
+    #[serde(default)]
+    pub name: Option<String>,
+    pub models: Vec<ModelState>,
+    pub published_at_ms: u64,
+}
+
+/// `<cache>/hub/models--org--name` for a Hugging Face repo.
+pub fn cache_dir_name(hf: &str) -> String {
+    format!("models--{}", hf.replace('/', "--"))
+}
+
+/// The state from SIE's own word (`loaded`, `loading`, `available`, ...)
+/// and whether the weights are on disk.
+pub fn classify(sie_state: Option<&str>, on_disk: bool, loading_here: bool) -> ModelStatus {
+    match sie_state {
+        Some("loaded") => ModelStatus::Warm,
+        Some("loading") => ModelStatus::Loading,
+        _ if loading_here => ModelStatus::Loading,
+        _ if on_disk => ModelStatus::Cached,
+        _ => ModelStatus::Cold,
+    }
+}
+
+/// Bytes a load downloads: the repo's files, without the formats SIE does
+/// not read (ONNX/OpenVINO exports, TF/Flax/Rust weights, and `.bin` /
+/// `.pt` weights when safetensors are there). `siblings` is (path, size).
+pub fn download_bytes(siblings: &[(String, u64)]) -> u64 {
+    let has_safetensors = siblings.iter().any(|(p, _)| p.ends_with(".safetensors"));
+    siblings
+        .iter()
+        .filter(|(p, _)| {
+            let p = p.to_ascii_lowercase();
+            !(p.starts_with("onnx/")
+                || p.starts_with("openvino/")
+                || p.contains("/onnx/")
+                || p.ends_with(".onnx")
+                || p.ends_with(".onnx_data")
+                || p.ends_with(".h5")
+                || p.ends_with(".msgpack")
+                || p.ends_with(".ot")
+                || p.ends_with(".tflite")
+                || p.ends_with(".gguf")
+                || (has_safetensors && (p.ends_with(".bin") || p.ends_with(".pt") || p.ends_with(".pth"))))
+        })
+        .map(|(_, s)| *s)
+        .sum()
+}
+
+/// Percent done (0..=99 until the model is warm: the last bytes still have to
+/// load into memory) and seconds left at the recent rate. `samples` are
+/// (seconds since start, bytes done), oldest first.
+pub fn progress(done: u64, total: Option<u64>, samples: &[(f64, u64)]) -> (Option<f64>, Option<u64>) {
+    let Some(total) = total.filter(|t| *t > 0) else {
+        return (None, None);
+    };
+    let pct = ((done as f64 / total as f64) * 100.0).clamp(0.0, 99.0);
+    let pct = (pct * 10.0).round() / 10.0;
+    let eta = match (samples.first(), samples.last()) {
+        (Some(a), Some(b)) if b.0 > a.0 && b.1 > a.1 => {
+            let rate = (b.1 - a.1) as f64 / (b.0 - a.0);
+            Some((total.saturating_sub(done) as f64 / rate).ceil() as u64)
+        }
+        _ => None,
+    };
+    (Some(pct), eta)
+}
+
+#[derive(Default)]
+struct Tracker {
+    started: Option<Instant>,
+    total: Option<u64>,
+    samples: std::collections::VecDeque<(f64, u64)>,
+}
+
+fn trackers() -> &'static std::sync::Mutex<std::collections::HashMap<String, Tracker>> {
+    static T: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Tracker>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+fn states_cell() -> &'static std::sync::RwLock<Vec<ModelState>> {
+    static S: OnceLock<std::sync::RwLock<Vec<ModelState>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// The non-cold models on this node, as of the last refresh.
+pub fn model_states() -> Vec<ModelState> {
+    states_cell().read().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// SIE's state for every model it knows: `GET /v1/models` -> name -> state.
+async fn sie_model_states() -> Option<std::collections::HashMap<String, String>> {
+    let r = client()
+        .get(format!("{}/v1/models", base_url()))
+        .header("accept", "application/json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .ok()?;
+    let v: Value = r.json().await.ok()?;
+    let list = v.get("models").and_then(Value::as_array)?;
+    Some(
+        list.iter()
+            .filter_map(|m| {
+                let name = m.get("name")?.as_str()?.to_string();
+                let state = m
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| m.get("loaded").and_then(Value::as_bool).map(|l| if l { "loaded" } else { "available" }.to_string()))?;
+                Some((name, state))
+            })
+            .collect(),
+    )
+}
+
+/// Sizes of a repo's files from the Hugging Face API, for the progress bar.
+async fn repo_bytes(hf: &str) -> Option<u64> {
+    let r = client()
+        .get(format!("https://huggingface.co/api/models/{hf}?blobs=true"))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    let v: Value = r.json().await.ok()?;
+    let siblings: Vec<(String, u64)> = v
+        .get("siblings")?
+        .as_array()?
+        .iter()
+        .filter_map(|s| Some((s.get("rfilename")?.as_str()?.to_string(), s.get("size")?.as_u64()?)))
+        .collect();
+    Some(download_bytes(&siblings)).filter(|b| *b > 0)
+}
+
+/// Re-read every allowlisted model's state (SIE's word + the cache on disk),
+/// updating download progress for loading ones. True while any is loading.
+async fn refresh_states(config: &SieConfig) -> bool {
+    let sie = sie_model_states().await.unwrap_or_default();
+    let cache = config.cache_dir().join("hub");
+    let mut out = Vec::new();
+    let mut loading_any = false;
+    for m in &allowlist().models {
+        let dir = cache.join(cache_dir_name(&m.hf));
+        let on_disk = dir.is_dir();
+        let here = trackers().lock().map(|t| t.contains_key(&m.id)).unwrap_or(false);
+        let status = classify(sie.get(&m.id).map(String::as_str), on_disk, here);
+        match status {
+            ModelStatus::Cold => {}
+            ModelStatus::Cached | ModelStatus::Warm => {
+                if let Ok(mut t) = trackers().lock() {
+                    t.remove(&m.id);
+                }
+                out.push(ModelState { id: m.id.clone(), state: status, phase: None, bytes_done: None, bytes_total: None, percent: None, eta_s: None });
+            }
+            ModelStatus::Loading => {
+                loading_any = true;
+                let need_total = trackers().lock().map(|t| t.get(&m.id).is_none_or(|x| x.total.is_none())).unwrap_or(false);
+                let total = if need_total { repo_bytes(&m.hf).await } else { None };
+                let dir2 = dir.clone();
+                let done = tokio::task::spawn_blocking(move || if dir2.is_dir() { dir_size_and_last_use(&dir2).0 } else { 0 })
+                    .await
+                    .unwrap_or(0);
+                let (total, samples) = {
+                    let mut t = match trackers().lock() {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    };
+                    let tr = t.entry(m.id.clone()).or_default();
+                    let started = *tr.started.get_or_insert_with(Instant::now);
+                    if total.is_some() {
+                        tr.total = total;
+                    }
+                    tr.samples.push_back((started.elapsed().as_secs_f64(), done));
+                    while tr.samples.len() > 8 {
+                        tr.samples.pop_front();
+                    }
+                    (tr.total, tr.samples.iter().copied().collect::<Vec<_>>())
+                };
+                let (pct, eta) = progress(done, total, &samples);
+                // Downloading until the bytes are in (or stop growing); then
+                // SIE is reading them into memory.
+                let grew = samples.len() >= 2 && samples[samples.len() - 1].1 > samples[samples.len() - 2].1;
+                let downloading = total.is_some_and(|t| done < t * 98 / 100) || grew;
+                out.push(ModelState {
+                    id: m.id.clone(),
+                    state: ModelStatus::Loading,
+                    phase: Some(if downloading { "downloading" } else { "loading" }.into()),
+                    bytes_done: Some(done),
+                    bytes_total: total,
+                    percent: pct,
+                    eta_s: if downloading { eta } else { None },
+                });
+            }
+        }
+    }
+    if let Ok(mut s) = states_cell().write() {
+        *s = out;
+    }
+    loading_any
+}
+
+/// A tiny request for `model`'s first task: SIE loads a model on its first
+/// request. Sent in the background; its answer does not matter.
+fn warmup_body(model: &Model) -> (Task, Value) {
+    let task = model.tasks[0];
+    let body = match task {
+        Task::Encode => json!({"items": [{"text": "warmup"}]}),
+        Task::Score => json!({"query": {"text": "warmup"}, "items": [{"text": "warmup"}]}),
+        Task::Extract => json!({"items": [{"text": "warmup"}], "params": {"labels": ["thing"]}}),
+    };
+    (task, body)
+}
+
+/// Start loading `model` (idempotent: a warm or loading model is left be).
+pub fn trigger_load(model: &'static Model) {
+    if let Ok(mut t) = trackers().lock() {
+        t.entry(model.id.clone()).or_default().started.get_or_insert_with(Instant::now);
+    }
+    let (task, body) = warmup_body(model);
+    let url = format!("{}/v1/{}/{}", base_url(), task.name(), model.id);
+    tokio::spawn(async move {
+        let _ = client()
+            .post(url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+            .timeout(JOB_TIMEOUT)
+            .body(body.to_string())
+            .send()
+            .await;
+    });
+}
+
+/// Load `model` and wait until it is warm (or `budget` passes). The cache
+/// cap applies as for any model (the prune loop keeps it).
+pub async fn load_and_wait(model: &'static Model, budget: Duration) -> Result<ModelStatus> {
+    let started = Instant::now();
+    let mut kicked = Instant::now() - Duration::from_secs(3600);
+    loop {
+        let state = sie_model_states().await.and_then(|m| m.get(&model.id).cloned());
+        match state.as_deref() {
+            Some("loaded") => return Ok(ModelStatus::Warm),
+            Some("failed") => bail!("SIE could not load {}", model.id),
+            Some("loading") => {}
+            _ => {
+                // Not loading: ask for it (again every 30 s, in case the
+                // first request was refused before the load started).
+                if kicked.elapsed() > Duration::from_secs(30) {
+                    trigger_load(model);
+                    kicked = Instant::now();
+                }
+            }
+        }
+        if started.elapsed() >= budget {
+            return Ok(ModelStatus::Loading);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Publish this node's model states on [`STATE_TOPIC`] (every second while a
+/// model loads, every 30 s otherwise) and keep the preload set warm. Started
+/// once, by the first sie.* subscription.
+pub fn spawn_state_loop(net: Arc<Libp2pNetwork>, config: SieConfig) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = net.subscribe(STATE_TOPIC).await;
+        let mut last_publish = Instant::now() - Duration::from_secs(3600);
+        let mut last_preload = Instant::now() - Duration::from_secs(3600);
+        loop {
+            let loading = if healthy() { refresh_states(&config).await } else { false };
+            if healthy() && last_preload.elapsed() >= Duration::from_secs(5 * 60) {
+                last_preload = Instant::now();
+                let states = model_states();
+                for id in &config.preload {
+                    let Some(m) = model(id) else { continue };
+                    if !states.iter().any(|s| s.id == *id && matches!(s.state, ModelStatus::Warm | ModelStatus::Loading)) {
+                        info!(model = %id, "sie: preloading");
+                        trigger_load(m);
+                    }
+                }
+            }
+            if loading || last_publish.elapsed() >= Duration::from_secs(30) {
+                last_publish = Instant::now();
+                let msg = NodeState {
+                    v: 1,
+                    name: crate::capabilities::node_name(),
+                    models: if healthy() { model_states() } else { Vec::new() },
+                    published_at_ms: now_secs() * 1000,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&msg) {
+                    let _ = net.publish(STATE_TOPIC, bytes).await;
+                }
+            }
+            tokio::time::sleep(if loading { Duration::from_secs(1) } else { Duration::from_secs(5) }).await;
+        }
+    });
+}
+
+/// A `sie.load` job: `{"v": 1, "model": "<allowlisted id>"}`.
+pub fn parse_load_spec(spec: &Value) -> std::result::Result<&'static Model, String> {
+    if spec.get("v").and_then(Value::as_u64) != Some(1) {
+        return Err("unsupported sie.load spec version (want v: 1)".into());
+    }
+    let id = spec.get("model").and_then(Value::as_str).ok_or("spec needs a model")?;
+    model(id).ok_or_else(|| format!("model {id:?} is not served on c0mpute"))
+}
+
+pub fn spawn_load_runner(net: Arc<Libp2pNetwork>, store: ChunkStore, load: WorkerLoad) -> mpsc::Sender<AcceptedJob> {
+    let (tx, mut rx) = mpsc::channel::<AcceptedJob>(16);
+    tokio::spawn(async move {
+        while let Some(job) = rx.recv().await {
+            let Some(slot) = load.acquire().await else {
+                return;
+            };
+            let net = net.clone();
+            let store = store.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let run = async {
+                    let spec = crate::workflow::resolve_spec(&net, &job).await?;
+                    let m = parse_load_spec(&spec).map_err(anyhow::Error::msg)?;
+                    if !healthy() {
+                        bail!("the SIE runtime is not running on this node");
+                    }
+                    let started = Instant::now();
+                    let status = load_and_wait(m, JOB_TIMEOUT).await?;
+                    let result = json!({
+                        "v": 1,
+                        "ok": true,
+                        "model": m.id,
+                        "response": {"status": status, "model": m.id, "duration_ms": started.elapsed().as_millis() as u64},
+                    });
+                    crate::pieces::publish_result_bytes(&net, &store, &job.accept, &serde_json::to_vec(&result)?)
+                        .await
+                        .context("publish sie.load result")
+                };
+                match crate::job_control::cancellable(&job.accept.job_id, run).await {
+                    Ok(hash) => publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await,
+                    Err(e) => {
+                        warn!(job_id = %job.accept.job_id, err = %format!("{e:#}"), "sie load: failed");
+                        publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
+                    }
+                }
+            });
+        }
+    });
+    tx
+}
+
+/// Bridge side: the latest state each SIE node gossiped, for routing (warm,
+/// then cached nodes first) and for c0mpute.com's model status and load
+/// progress.
+#[derive(Clone, Default)]
+pub struct Board(Arc<std::sync::RwLock<std::collections::HashMap<String, (NodeState, u64)>>>);
+
+/// A node's state is dropped this long after its last message.
+const BOARD_TTL_MS: u64 = 90_000;
+
+impl Board {
+    pub fn run(&self, net: Arc<Libp2pNetwork>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = net.subscribe(STATE_TOPIC).await {
+                warn!(err = %e, "sie board: subscribe failed");
+                return;
+            }
+            let mut rx = net.messages();
+            loop {
+                let msg = match rx.recv().await {
+                    Ok(m) => m,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                if msg.topic != STATE_TOPIC {
+                    continue;
+                }
+                let (Some(source), Ok(state)) = (msg.source, serde_json::from_slice::<NodeState>(&msg.data)) else {
+                    continue;
+                };
+                me.observe(&source.to_base58(), state, now_secs() * 1000);
+            }
+        });
+    }
+
+    pub fn observe(&self, peer: &str, mut state: NodeState, now_ms: u64) {
+        // Only allowlisted ids, and a name that passes the public-name rule.
+        state.models.retain(|m| model(&m.id).is_some());
+        state.models.truncate(allowlist().models.len());
+        state.name = state.name.as_deref().and_then(crate::capabilities::sanitize_node_name);
+        if let Ok(mut b) = self.0.write() {
+            b.insert(peer.to_string(), (state, now_ms));
+            b.retain(|_, (_, at)| now_ms.saturating_sub(*at) < BOARD_TTL_MS);
+        }
+    }
+
+    fn fresh(&self, now_ms: u64) -> Vec<(String, NodeState)> {
+        self.0
+            .read()
+            .map(|b| {
+                b.iter()
+                    .filter(|(_, (_, at))| now_ms.saturating_sub(*at) < BOARD_TTL_MS)
+                    .map(|(p, (s, _))| (p.clone(), s.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// SIE nodes that published `name` as their public name.
+    pub fn peers_named(&self, name: &str, now_ms: u64) -> Vec<String> {
+        let name = name.trim().to_ascii_lowercase();
+        self.fresh(now_ms).into_iter().filter(|(_, s)| s.name.as_deref() == Some(name.as_str())).map(|(p, _)| p).collect()
+    }
+
+    /// Peers to prefer for `model`: warm ones, then loading, then cached.
+    pub fn preferred(&self, model_id: &str, now_ms: u64) -> Vec<String> {
+        let mut ranked: Vec<(u8, String)> = self
+            .fresh(now_ms)
+            .into_iter()
+            .filter_map(|(p, s)| {
+                let m = s.models.iter().find(|m| m.id == model_id)?;
+                let rank = match m.state {
+                    ModelStatus::Warm => 0,
+                    ModelStatus::Loading => 1,
+                    ModelStatus::Cached => 2,
+                    ModelStatus::Cold => return None,
+                };
+                Some((rank, p))
+            })
+            .collect();
+        ranked.sort();
+        ranked.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// `{ status, warm_nodes, cached_nodes, loading: [{node, peer, phase, ...}] }` for one model.
+    pub fn model_view(&self, model_id: &str, now_ms: u64) -> Value {
+        let mut warm = Vec::new();
+        let mut cached = 0usize;
+        let mut loading = Vec::new();
+        for (peer, s) in self.fresh(now_ms) {
+            let Some(m) = s.models.iter().find(|m| m.id == model_id) else { continue };
+            let node = s.name.clone().unwrap_or_else(|| format!("node {}", &peer[peer.len().saturating_sub(8)..]));
+            match m.state {
+                ModelStatus::Warm => warm.push(node),
+                ModelStatus::Cached => cached += 1,
+                ModelStatus::Loading => loading.push(json!({
+                    "node": node,
+                    "peer": peer,
+                    "phase": m.phase,
+                    "bytes_done": m.bytes_done,
+                    "bytes_total": m.bytes_total,
+                    "percent": m.percent,
+                    "eta_s": m.eta_s,
+                })),
+                ModelStatus::Cold => {}
+            }
+        }
+        let status = if !warm.is_empty() {
+            "warm"
+        } else if !loading.is_empty() {
+            "loading"
+        } else if cached > 0 {
+            "cached"
+        } else {
+            "cold"
+        };
+        json!({ "id": model_id, "status": status, "warm_nodes": warm.len(), "warm_on": warm, "cached_nodes": cached, "loading": loading })
+    }
+
+    /// Every allowlisted model's status (`cold` ones included), and how many SIE nodes report.
+    pub fn summary(&self, now_ms: u64) -> Value {
+        let nodes = self.fresh(now_ms).len();
+        let models: serde_json::Map<String, Value> = allowlist()
+            .models
+            .iter()
+            .map(|m| (m.id.clone(), self.model_view(&m.id, now_ms)))
+            .collect();
+        json!({ "nodes": nodes, "models": models })
+    }
 }
 
 // ─── worker runner ───────────────────────────────────────────────────────
@@ -1339,6 +1944,63 @@ mod tests {
     }
 
     #[test]
+    fn model_states_and_progress() {
+        assert_eq!(cache_dir_name("BAAI/bge-m3"), "models--BAAI--bge-m3");
+        assert_eq!(classify(Some("loaded"), true, false), ModelStatus::Warm);
+        assert_eq!(classify(Some("loading"), false, false), ModelStatus::Loading);
+        assert_eq!(classify(Some("available"), true, false), ModelStatus::Cached);
+        assert_eq!(classify(Some("available"), false, false), ModelStatus::Cold);
+        assert_eq!(classify(None, false, true), ModelStatus::Loading);
+        // ONNX exports and .bin twins of safetensors are not downloaded.
+        let files = vec![
+            ("model.safetensors".to_string(), 1000),
+            ("pytorch_model.bin".to_string(), 1000),
+            ("onnx/model.onnx".to_string(), 500),
+            ("tokenizer.json".to_string(), 10),
+            ("config.json".to_string(), 1),
+        ];
+        assert_eq!(download_bytes(&files), 1011);
+        assert_eq!(download_bytes(&[("pytorch_model.bin".to_string(), 7)]), 7);
+        // 400 of 1000 bytes, 100 bytes/s over the last samples: 6 s left.
+        let (pct, eta) = progress(400, Some(1000), &[(1.0, 200), (3.0, 400)]);
+        assert_eq!(pct, Some(40.0));
+        assert_eq!(eta, Some(6));
+        // Never 100% before the model is warm; no rate, no ETA; no total, nothing.
+        assert_eq!(progress(1000, Some(1000), &[(0.0, 1000)]), (Some(99.0), None));
+        assert_eq!(progress(5, None, &[]), (None, None));
+        assert_eq!(progress(0, Some(0), &[]), (None, None));
+    }
+
+    #[test]
+    fn board_ranks_and_views() {
+        let b = Board::default();
+        let st = |s: ModelStatus| ModelState { id: "BAAI/bge-m3".into(), state: s, phase: None, bytes_done: None, bytes_total: None, percent: None, eta_s: None };
+        let node = |name: &str, s: ModelStatus| NodeState { v: 1, name: Some(name.into()), models: vec![st(s)], published_at_ms: 0 };
+        b.observe("peerCACHED", node("cached.example", ModelStatus::Cached), 1_000);
+        b.observe("peerWARM", node("warm.example", ModelStatus::Warm), 1_000);
+        let mut loading = node("Loading.Example", ModelStatus::Loading);
+        loading.models[0].phase = Some("downloading".into());
+        loading.models[0].percent = Some(42.0);
+        loading.models.push(ModelState { id: "not/allowlisted".into(), ..st(ModelStatus::Warm) });
+        b.observe("peerLOADING", loading, 1_000);
+        assert_eq!(b.preferred("BAAI/bge-m3", 2_000), vec!["peerWARM", "peerLOADING", "peerCACHED"]);
+        let v = b.model_view("BAAI/bge-m3", 2_000);
+        assert_eq!(v["status"], "warm");
+        assert_eq!(v["warm_nodes"], 1);
+        assert_eq!(v["cached_nodes"], 1);
+        assert_eq!(v["loading"][0]["node"], "loading.example");
+        assert_eq!(v["loading"][0]["percent"], 42.0);
+        assert_eq!(b.model_view("urchade/gliner_multi-v2.1", 2_000)["status"], "cold");
+        // Stale nodes drop out.
+        assert!(b.preferred("BAAI/bge-m3", 1_000 + BOARD_TTL_MS + 1).is_empty());
+        assert_eq!(b.summary(2_000)["nodes"], 3);
+        assert!(parse_load_spec(&json!({"v":1,"model":"BAAI/bge-m3"})).is_ok());
+        assert!(parse_load_spec(&json!({"v":1,"model":"nope"})).is_err());
+        assert!(DEFAULT_PRELOAD.iter().all(|id| model(id).is_some()));
+        assert_eq!(SieConfig::default().preload.len(), 4);
+    }
+
+    #[test]
     fn docker_args() {
         let a = run_args(
             CPU_IMAGE,
@@ -1397,5 +2059,9 @@ mod tests {
         let out = call(&spec, JOB_TIMEOUT).await.unwrap();
         assert!(valid_result(&out), "{out}");
         assert_eq!(out["response"]["items"].as_array().map(Vec::len), Some(2));
+        let m = model("sentence-transformers/all-MiniLM-L6-v2").unwrap();
+        assert_eq!(load_and_wait(m, JOB_TIMEOUT).await.unwrap(), ModelStatus::Warm);
+        refresh_states(&config).await;
+        assert!(model_states().iter().any(|s| s.id == m.id && s.state == ModelStatus::Warm), "{:?}", model_states());
     }
 }

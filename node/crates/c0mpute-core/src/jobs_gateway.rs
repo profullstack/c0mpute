@@ -73,6 +73,8 @@ enum Workload {
     CrackRun,
     /// SIE (DIP: c0mpute.com /v1/embeddings, /v1/rerank, /v1/sie/*).
     Sie(crate::sie::Task),
+    /// `sie.load`: download and load a model without running it.
+    SieLoad,
 }
 
 impl Workload {
@@ -89,6 +91,7 @@ impl Workload {
         Workload::Sie(crate::sie::Task::Encode),
         Workload::Sie(crate::sie::Task::Score),
         Workload::Sie(crate::sie::Task::Extract),
+        Workload::SieLoad,
     ];
 
     fn parse(name: &str) -> Option<Self> {
@@ -106,6 +109,7 @@ impl Workload {
             Workload::Inference => crate::inference::WORKLOAD,
             Workload::CrackRun => crate::crack::WORKLOAD_RUN,
             Workload::Sie(task) => task.workload(),
+            Workload::SieLoad => crate::sie::WORKLOAD_LOAD,
         }
     }
     /// Reject a spec no worker could run before auctioning it. `workflow.step`
@@ -122,6 +126,7 @@ impl Workload {
             Workload::Inference => crate::inference::parse_spec(spec).map(|_| ()),
             Workload::CrackRun => crate::crack::parse_spec(spec).map(|_| ()),
             Workload::Sie(task) => crate::sie::parse_spec(task, spec).map(|_| ()),
+            Workload::SieLoad => crate::sie::parse_load_spec(spec).map(|_| ()),
         }
     }
     fn required_capabilities(self, spec: &Value) -> Vec<String> {
@@ -144,6 +149,7 @@ impl Workload {
             Workload::Inference => crate::inference::required_capabilities(spec),
             Workload::CrackRun => crate::crack::required_capabilities_for(spec),
             Workload::Sie(task) => crate::sie::required_capabilities(task),
+            Workload::SieLoad => vec![crate::sie::ROLE_TAG.to_string()],
         }
     }
     fn max_result_bytes(self) -> usize {
@@ -156,7 +162,7 @@ impl Workload {
             Workload::RenderFrame => crate::render::MAX_RESULT_BYTES,
             Workload::Inference => crate::inference::MAX_RESULT_BYTES,
             Workload::CrackRun => crate::crack::MAX_RESULT_BYTES as usize,
-            Workload::Sie(_) => crate::sie::MAX_RESULT_BYTES,
+            Workload::Sie(_) | Workload::SieLoad => crate::sie::MAX_RESULT_BYTES,
         }
     }
     fn valid_result(self, spec: &Value, value: &Value) -> bool {
@@ -177,7 +183,7 @@ impl Workload {
                 .is_ok_and(|parsed| crate::render::valid_result(&parsed, value)),
             Workload::Inference => crate::inference::valid_result(value),
             Workload::CrackRun => value.is_object(),
-            Workload::Sie(_) => crate::sie::valid_result(value),
+            Workload::Sie(_) | Workload::SieLoad => crate::sie::valid_result(value),
         }
     }
 }
@@ -213,6 +219,10 @@ pub struct JobsBridge {
     /// Requeues before a job ends with [`NETWORK_BUSY`]
     /// (`C0MPUTE_JOBS_MAX_REQUEUES`, default [`DEFAULT_MAX_REQUEUES`]).
     max_requeues: u32,
+    /// Which SIE nodes hold which models warm, cached or loading (gossiped
+    /// by the nodes): sie.* jobs prefer warm nodes, and c0mpute.com reads
+    /// model status and load progress from `GET /v1/sie/models`.
+    sie_board: crate::sie::Board,
 }
 
 impl JobsBridge {
@@ -260,8 +270,10 @@ impl JobsBridge {
             bail!("maximum job price must be a non-negative number");
         }
         let registry = crate::capabilities::Registry::new();
+        let sie_board = crate::sie::Board::default();
         if tokio::runtime::Handle::try_current().is_ok() {
             registry.run(net.clone());
+            sie_board.run(net.clone());
         }
         Ok(Self {
             net,
@@ -285,6 +297,7 @@ impl JobsBridge {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(DEFAULT_MAX_REQUEUES),
+            sie_board,
         })
     }
 
@@ -384,6 +397,8 @@ pub fn router(state: JobsBridge) -> Router {
             post(upload_blob).layer(DefaultBodyLimit::max(crate::container_run::MAX_INPUT_BYTES as usize)),
         )
         .route("/v1/blobs/{id}", get(download_blob))
+        .route("/v1/sie/models", get(sie_models))
+        .route("/v1/sie/models/{*id}", get(sie_model))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -443,6 +458,38 @@ async fn healthz(State(state): State<JobsBridge>) -> Json<Value> {
         "peer_id": state.net.peer_id().to_base58(),
         "workloads": workloads,
     }))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `GET /v1/sie/models`: every allowlisted model's status across the SIE
+/// nodes this bridge hears (warm / loading / cached / cold).
+async fn sie_models(State(state): State<JobsBridge>, headers: HeaderMap) -> Response {
+    if !matches!(check_bearer(&headers, &state.token), BearerCheck::Ok) {
+        return ApiError(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })).into_response();
+    }
+    Json(state.sie_board.summary(now_ms())).into_response()
+}
+
+/// `GET /v1/sie/models/{id}`: one model's status, warm nodes and load progress.
+async fn sie_model(
+    State(state): State<JobsBridge>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if !matches!(check_bearer(&headers, &state.token), BearerCheck::Ok) {
+        return ApiError(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })).into_response();
+    }
+    let id = id.trim_start_matches('/');
+    if crate::sie::model(id).is_none() {
+        return ApiError(StatusCode::NOT_FOUND, json!({ "error": "unknown_model" })).into_response();
+    }
+    Json(state.sie_board.model_view(id, now_ms())).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -555,8 +602,39 @@ async fn submit_inner(
         Some(p) if p.is_finite() && p >= 0.0 => p.min(state.max_price_usd),
         Some(_) => return Err(bad_request("max_price must be a non-negative number")),
     };
-    let allowed = effective_allow_peers(&state.allow_peers, req.allow_peers.as_deref())?;
-    let preferred = preferred_peers(req.prefer_peers.as_deref());
+    let mut allowed = effective_allow_peers(&state.allow_peers, req.allow_peers.as_deref())?;
+    // `sie.load` on a named node (`c0mpute models load <id> --node <name>`).
+    if workload == Workload::SieLoad
+        && let Some(name) = req.spec.get("node").and_then(Value::as_str).filter(|n| !n.is_empty())
+    {
+        let peers: Vec<String> = state
+            .sie_board
+            .peers_named(name, now_ms())
+            .into_iter()
+            .filter(|p| allowed.is_empty() || allowed.contains(p))
+            .collect();
+        if peers.is_empty() {
+            return Err(ApiError(
+                StatusCode::NOT_FOUND,
+                json!({ "error": "unknown_node", "detail": format!("no SIE node named {name:?} is reporting") }),
+            ));
+        }
+        allowed = peers;
+    }
+    let mut preferred = preferred_peers(req.prefer_peers.as_deref());
+    // SIE: nodes with the model warm first, then loading, then cached.
+    if matches!(workload, Workload::Sie(_) | Workload::SieLoad)
+        && let Some(id) = req.spec.get("model").and_then(Value::as_str)
+    {
+        for p in state.sie_board.preferred(id, now_ms()) {
+            if preferred.len() >= MAX_PREFER_PEERS {
+                break;
+            }
+            if !preferred.contains(&p) {
+                preferred.push(p);
+            }
+        }
+    }
     let timeout = request_timeout(req.timeout_ms);
 
     match tokio::time::timeout(
@@ -1458,6 +1536,10 @@ mod tests {
         assert!(Workload::Sie(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":false,"error":"bad input"})));
         assert!(!Workload::Sie(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":true})));
         assert_eq!(Workload::Sie(Task::Encode).max_result_bytes(), crate::sie::MAX_RESULT_BYTES);
+        assert_eq!(Workload::parse("sie.load"), Some(Workload::SieLoad));
+        assert!(Workload::SieLoad.check_spec(&json!({"v":1,"model":"BAAI/bge-m3"})).is_ok());
+        assert!(Workload::SieLoad.check_spec(&json!({"v":1,"model":"nope"})).is_err());
+        assert_eq!(Workload::SieLoad.required_capabilities(&json!({})), vec!["c0mpute:role:sie"]);
     }
 
     #[test]

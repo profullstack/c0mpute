@@ -27,6 +27,7 @@ mod autoscale;
 mod container_cli;
 mod disk_cli;
 mod ai_chat;
+mod models_cli;
 mod debug;
 mod account_cli;
 mod fleet_agent;
@@ -532,6 +533,15 @@ enum Cmd {
         #[arg(long, default_value_t = 24)]
         fps: u32,
     },
+    /// The models c0mpute sells (c0mpute.com/models) and their status;
+    /// `c0mpute models load <id>` downloads and loads an SIE model on a node
+    /// with a live progress bar (`--local` on a node with the SIE role,
+    /// `--no-wait` to return at once); `status <id>`; `unload <id>` on a node.
+    Models {
+        #[command(subcommand)]
+        cmd: Option<models_cli::ModelsCmd>,
+    },
+
     /// Embeddings plugin: embed texts on a c0mpute worker (`embed.text`,
     /// fastembed on CPU) and print `{model, dims, vectors}`.
     /// `c0mpute embed setup` provisions the runtime on this machine.
@@ -2646,6 +2656,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             })
             .await
         }
+        Cmd::Models { cmd } => models_cli::run(cmd).await,
         Cmd::Embed {
             cmd,
             texts,

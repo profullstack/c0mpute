@@ -657,7 +657,8 @@ impl Supervisor {
             // subscribe once it answers. The three workloads share it; ensure()
             // is serialized and retries after a back-off when the box could
             // not start it.
-            if let Some(task) = crate::sie::Task::from_workload(&workload_type) {
+            let sie_task = crate::sie::Task::from_workload(&workload_type);
+            if sie_task.is_some() || workload_type == crate::sie::WORKLOAD_LOAD {
                 let net = net.clone();
                 let store = self.store.clone();
                 let config = self.config.clone();
@@ -669,11 +670,16 @@ impl Supervisor {
                     while !crate::sie::ensure(&config.sie).await {
                         tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
                     }
-                    let runner_tx = crate::sie::spawn_runner(task, net.clone(), store, load.clone());
-                    info!(workload_type = task.workload(), "subscribing to job topic");
+                    // Model states + load progress on the gossip topic, and the preload set.
+                    crate::sie::spawn_state_loop(net.clone(), config.sie.clone());
+                    let runner_tx = match sie_task {
+                        Some(task) => crate::sie::spawn_runner(task, net.clone(), store, load.clone()),
+                        None => crate::sie::spawn_load_runner(net.clone(), store, load.clone()),
+                    };
+                    info!(%workload_type, "subscribing to job topic");
                     dispatch::run_worker_subscriber_with_load(
                         net,
-                        task.workload().to_string(),
+                        workload_type.clone(),
                         capabilities::tags_from_config(&config),
                         Some(runner_tx),
                         None,
