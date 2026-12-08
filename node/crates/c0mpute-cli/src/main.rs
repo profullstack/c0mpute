@@ -3356,7 +3356,7 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             }
             if default_speech_roles {
                 eprintln!(
-                    "TTS, STT, workflow-step, diffusion and music (CPU images and songs, on boxes with the RAM) are enabled by default; pass --roles to choose a specific role set"
+                    "default roles scale with RAM: light roles everywhere, speech/OCR/embeddings from 4 GiB, images, music, video, inference and transcoding from 8 GiB; pass --roles (or list roles in config) to choose"
                 );
             }
             // Only gateway workers run the Infernet provider bootstrap. A
@@ -7097,6 +7097,41 @@ fn run_uninstall(all: bool, purge: bool, yes: bool) -> Result<()> {
 
 /// The roles `worker start` runs with: `--roles` when given, otherwise the
 /// config's roles plus the defaults; then transcode for `--gpu`, and storage,
+/// RAM a machine needs before the speech, OCR, embedding and captcha roles
+/// join by default.
+const DEFAULT_ROLES_MID_RAM: u64 = 4 << 30;
+/// RAM a machine needs before images, music, video, render, inference and
+/// transcoding join by default.
+const DEFAULT_ROLES_FULL_RAM: u64 = 8 << 30;
+
+/// The roles a worker started without `--roles` adds to its config's, by
+/// total RAM (`0`: unknown, every default as before). Light roles everywhere;
+/// a role listed in config or `--roles` always runs, whatever the RAM.
+fn default_roles_for(ram_total: u64, ffmpeg: bool) -> Vec<Role> {
+    let mut out = vec![
+        Role::Storage,
+        Role::WorkflowStep,
+        Role::Crawl,
+        Role::Hosting,
+        Role::LiveStream,
+        Role::Mailbox,
+        Role::Dbml,
+    ];
+    let known = ram_total > 0;
+    if !known || ram_total >= DEFAULT_ROLES_MID_RAM {
+        out.extend([Role::Tts, Role::Stt, Role::Ocr, Role::Embed, Role::Captcha]);
+    }
+    if !known || ram_total >= DEFAULT_ROLES_FULL_RAM {
+        out.extend([Role::Diffusion, Role::Music, Role::Video, Role::Render, Role::Inference]);
+        // Transcoding needs nothing but ffmpeg: a node that has it serves
+        // it, CPU encoders included, without `--gpu`.
+        if ffmpeg {
+            out.push(Role::Transcode);
+        }
+    }
+    out
+}
+
 /// hosting and live-stream unless opted out. Shared with `c0mpute status
 /// --json`, so the TUI reports the role set the worker actually has.
 fn effective_worker_roles(
@@ -7114,33 +7149,14 @@ fn effective_worker_roles(
         // no default, GPU or disk-provider role joins it.
         return;
     } else {
-        for role in [
-            Role::Storage,
-            Role::Tts,
-            Role::Stt,
-            Role::WorkflowStep,
-            Role::Diffusion,
-            Role::Music,
-            Role::Video,
-            Role::Crawl,
-            Role::Hosting,
-            Role::Ocr,
-            Role::Embed,
-            Role::Captcha,
-            Role::LiveStream,
-            Role::Render,
-            Role::Inference,
-            Role::Mailbox,
-            Role::Dbml,
-        ] {
+        // Defaults scale with the machine: a 1.7 GB VPS given every AI role
+        // swapped and its network ads stalled (cpu1.japan, 2026-12-08).
+        let ram = c0mpute_core::diffusion::memory().total;
+        let ffmpeg = c0mpute_core::supervisor::which_ffmpeg().is_some();
+        for role in default_roles_for(ram, ffmpeg) {
             if !cfg.roles.contains(&role) {
                 cfg.roles.push(role);
             }
-        }
-        // Transcoding needs nothing but ffmpeg: a node that has it
-        // serves it, CPU encoders included, without `--gpu`.
-        if c0mpute_core::supervisor::which_ffmpeg().is_some() && !cfg.roles.contains(&Role::Transcode) {
-            cfg.roles.push(Role::Transcode);
         }
     }
     if gpu && !cfg.roles.contains(&Role::Transcode) {
@@ -7184,6 +7200,36 @@ fn effective_worker_roles(
 #[cfg(test)]
 mod live_default_tests {
     use super::*;
+
+    #[test]
+    fn default_roles_scale_with_ram() {
+        let gib = 1u64 << 30;
+        let small = default_roles_for(1722 * (gib / 1024), true); // cpu1.japan, 1.7 GB
+        assert!(small.contains(&Role::Storage) && small.contains(&Role::Hosting) && small.contains(&Role::Crawl));
+        for heavy in [Role::Tts, Role::Stt, Role::Inference, Role::Diffusion, Role::Music, Role::Video, Role::Transcode, Role::Embed] {
+            assert!(!small.contains(&heavy), "{heavy:?} on a 1.7 GB box");
+        }
+        let mid = default_roles_for(6 * gib, true);
+        assert!(mid.contains(&Role::Tts) && mid.contains(&Role::Embed));
+        assert!(!mid.contains(&Role::Inference) && !mid.contains(&Role::Transcode));
+        let big = default_roles_for(32 * gib, true);
+        assert!(big.contains(&Role::Inference) && big.contains(&Role::Diffusion) && big.contains(&Role::Transcode));
+        assert!(!default_roles_for(32 * gib, false).contains(&Role::Transcode), "no ffmpeg, no transcode");
+        // Unknown RAM: every default, as before.
+        assert!(default_roles_for(0, true).contains(&Role::Inference));
+    }
+
+    #[test]
+    fn a_role_in_config_runs_on_a_small_box_too() {
+        // default_roles_for only adds: an explicit config role is never removed.
+        let mut cfg: Config = toml::from_str("roles = [\"inference\"]\n").unwrap();
+        for r in default_roles_for(1 << 30, false) {
+            if !cfg.roles.contains(&r) {
+                cfg.roles.push(r);
+            }
+        }
+        assert!(cfg.roles.contains(&Role::Inference));
+    }
 
     fn roles_for(list: Option<&[&str]>, no_live: bool, file: &str) -> Vec<Role> {
         let mut cfg: Config = toml::from_str(file).unwrap();
