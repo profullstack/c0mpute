@@ -703,6 +703,11 @@ pub async fn revoke(store: &dyn BlobStore, owner: &StorageSecret, site_id: &str,
 
 /// What a deleted object is replaced with: 4 KiB of random bytes, which no
 /// key opens. Publishing it makes holders garbage-collect the ciphertext.
+/// Whether `blob` is a sealed object at all (a tombstone is random bytes).
+fn is_sealed(blob: &[u8]) -> bool {
+    blob.starts_with(&c0mpute_sealed::format::MAGIC)
+}
+
 fn tombstone() -> Vec<u8> {
     let mut b = vec![0u8; 4096];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
@@ -710,11 +715,19 @@ fn tombstone() -> Vec<u8> {
 }
 
 /// Delete an object (and its parts): publish a tombstone version.
+///
+/// Resumable: a part that is already a tombstone (a delete interrupted after
+/// some parts, e.g. a timeout on a 1 GiB object) is skipped, so running it
+/// again finishes the job instead of failing on the first deleted part with
+/// "not a sealed object" (seed.vienna, 2026-12-08).
 pub async fn delete(store: &dyn BlobStore, owner: &StorageSecret, site_id: &str) -> Result<Vec<String>> {
     let (_, opened, _, seed) = get_owned(store, owner, site_id).await?;
     let mut done = Vec::new();
     for p in &opened.meta.parts {
         let pblob = store.get(&p.site_id).await?;
+        if !is_sealed(&pblob) {
+            continue; // already tombstoned
+        }
         let pkey = DataKey::from_link_secret(&p.key)?;
         let part = c0mpute_sealed::open(&pblob, &pkey, Some(&p.site_id))?;
         let pseed = object_seed(owner, &part.meta)?;
@@ -1414,6 +1427,30 @@ mod tests {
         assert_eq!(gone.len(), 4, "3 parts + root");
         let pkey = DataKey::from_link_secret(&parts[0].key).unwrap();
         assert!(c0mpute_sealed::open(&s.get(&parts[0].site_id).await.unwrap(), &pkey, None).is_err());
+    }
+
+    /// A delete interrupted after some parts (a timeout) finishes on a retry
+    /// instead of failing on the part it already tombstoned.
+    #[tokio::test]
+    async fn an_interrupted_multipart_delete_finishes_on_retry() {
+        let (_d, s) = store();
+        let alice = StorageSecret::generate();
+        let data: Vec<u8> = (0..250_000u32).map(|i| (i % 241) as u8).collect();
+        let mut parts = Vec::new();
+        for piece in data.chunks(100_000) {
+            let (pid, pkey) = app_upload(&s, &alice.public(), Kind::Part, piece, vec![], &[]).await;
+            parts.push(PartRef { site_id: pid, key: pkey.to_link_secret().to_string(), len: piece.len() as u64 });
+        }
+        let (id, _) = app_upload(&s, &alice.public(), Kind::Multipart, &[], parts.clone(), &[alice.public()]).await;
+        // The first part was tombstoned, then the delete stopped.
+        let pkey = DataKey::from_link_secret(&parts[0].key).unwrap();
+        let part = c0mpute_sealed::open(&s.get(&parts[0].site_id).await.unwrap(), &pkey, Some(&parts[0].site_id)).unwrap();
+        s.put_signed(object_seed(&alice, &part.meta).unwrap(), &part.meta.name, tombstone()).await.unwrap();
+        // The retry finishes: the two remaining parts and the root.
+        let gone = delete(&s, &alice, &id).await.unwrap();
+        assert_eq!(gone.len(), 3, "2 parts left + root");
+        let r = ObjectRef { site_id: id.clone(), key: None, path: None };
+        assert!(get(&s, &r, Some(&alice)).await.is_err(), "the object is gone");
     }
 
     #[tokio::test]
