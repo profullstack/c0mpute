@@ -3648,7 +3648,11 @@ impl Apps {
         if self.record(app_id).await.is_none()
             && let Some(peer) = crate::rent_sandbox::resolve_preview(app_id).await
         {
-            return self.forward_preview(&peer, &env).await;
+            return match mode {
+                Some(stream::Mode::Upgrade(_)) if on_upgrade.is_none() => self.forward_preview(&peer, &env).await,
+                Some(m) => self.forward_preview_stream(&peer, env, m, on_upgrade).await,
+                None => self.forward_preview(&peer, &env).await,
+            };
         }
         match mode {
             Some(stream::Mode::Upgrade(_)) if on_upgrade.is_none() => self.forward(env).await,
@@ -3657,8 +3661,70 @@ impl Apps {
         }
     }
 
+    /// A streamed sandbox preview request (a WebSocket, SSE) to the rent
+    /// host that runs it, on [`crate::rent_sandbox::PREVIEW_STREAM`]. A host
+    /// that does not speak it (an older node) gets the request buffered.
+    async fn forward_preview_stream(
+        &self,
+        peer: &str,
+        req: proxy::HttpReq,
+        mode: stream::Mode,
+        on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+    ) -> Response {
+        let limits = crate::rent_sandbox::preview_limits(self.0.stream_limits.enabled);
+        if !limits.enabled {
+            return self.forward_preview(peer, &req).await;
+        }
+        let Some(slots) = self.0.gate.admit(&req.app_id, &limits) else {
+            return proxy::unavailable("too many open streams through this gateway");
+        };
+        let mut s: Box<dyn stream::Duplex> = if peer == self.0.me {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            tokio::spawn(async move {
+                if let Err(e) = crate::rent_sandbox::serve_preview_stream(stream::Compat(b)).await {
+                    debug!(err = %format!("{e:#}"), "apps: local preview stream refused");
+                }
+            });
+            Box::new(stream::Compat(a))
+        } else {
+            let Ok(pid) = peer.parse::<c0mpute_net::PeerId>() else {
+                return proxy::unavailable("bad preview host");
+            };
+            let timeout = Duration::from_secs(10);
+            if self.0.net.reach(pid, timeout).await.is_err() {
+                return proxy::unavailable("the sandbox process behind this preview did not answer");
+            }
+            match tokio::time::timeout(timeout, self.0.net.stream_control().open_stream(pid, crate::rent_sandbox::PREVIEW_STREAM)).await {
+                Ok(Ok(s)) => Box::new(s),
+                Ok(Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(_))) => {
+                    drop(slots);
+                    return self.forward_preview(peer, &req).await;
+                }
+                _ => return proxy::unavailable("the sandbox process behind this preview did not answer"),
+            }
+        };
+        let upgrade = match &mode {
+            stream::Mode::Upgrade(p) => Some(p.clone()),
+            stream::Mode::Stream => None,
+        };
+        let hello = stream::Hello { v: 1, req, upgrade: upgrade.clone() };
+        let head = match stream::open(&mut s, &hello, &limits).await {
+            Ok(h) if h.not_serving => return proxy::unavailable("this sandbox preview is not running on its host"),
+            Ok(h) => h,
+            Err(e) => {
+                debug!(app = %hello.req.app_id, %peer, err = %format!("{e:#}"), "apps: preview stream failed");
+                return proxy::unavailable("the sandbox process behind this preview did not answer");
+            }
+        };
+        let up = match (on_upgrade, upgrade) {
+            (Some(o), Some(p)) => Some((o, p)),
+            _ => None,
+        };
+        stream::respond(head, s, up, &limits, slots)
+    }
+
     /// Send a sandbox preview request to the rent host that runs it (buffered;
-    /// WebSockets and streams are not carried for previews).
+    /// WebSockets and SSE go [`Self::forward_preview_stream`]).
     async fn forward_preview(&self, peer: &str, req: &proxy::HttpReq) -> Response {
         if peer == self.0.me {
             return proxy::into_response(crate::rent_sandbox::serve_preview(req).await);

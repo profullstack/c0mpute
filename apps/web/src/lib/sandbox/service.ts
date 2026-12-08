@@ -655,9 +655,12 @@ export function createSandboxService(d: SandboxDeps) {
   /** Check a snapshot URL: the signature, the expiry, and that the transfer is still the sandbox's live one. */
   async function checkTransfer(sandboxId: string, q: URLSearchParams, op: "get" | "put"): Promise<Sandbox> {
     await ensure();
-    if (!store || !d.master) throw new SandboxError(404, "not_found", "snapshot transfers are not configured");
-    if (!SANDBOX_ID.test(sandboxId)) throw new SandboxError(404, "not_found", "no such sandbox");
     const x = q.get("x") ?? "";
+    // A read-only fetch (a process host loading /work) needs only the signing
+    // key: it serves whatever the sandbox has, a v1 inline snapshot included.
+    // Uploads need encrypted storage.
+    if (!d.master || (!store && !(op === "get" && x.startsWith(RO_PREFIX)))) throw new SandboxError(404, "not_found", "snapshot transfers are not configured");
+    if (!SANDBOX_ID.test(sandboxId)) throw new SandboxError(404, "not_found", "no such sandbox");
     const exp = Number(q.get("exp"));
     if (!/^[A-Za-z0-9_-]{8,64}$/.test(x) || !Number.isInteger(exp) || q.get("op") !== op) throw new SandboxError(403, "forbidden", "bad snapshot URL");
     const v = verifyUrl(d.master, sandboxId, x, op, exp, q.get("sig") ?? "", now());
@@ -886,9 +889,13 @@ export function createSandboxService(d: SandboxDeps) {
       return { part: idx, bytes: body.length };
     },
 
-    /** A read-only URL for /work (for a process host), or null when /work is empty or URLs are off. */
+    /**
+     * A read-only URL for /work (for a process host), or null when /work is
+     * empty or there is no key to sign it with. Works for every snapshot,
+     * stored or a v1 inline one (a server without encrypted storage too).
+     */
     readUrl(s: Sandbox, ttlSecs = 900): string | null {
-      if (!store || !d.master || s.snapshot_bytes === 0) return null;
+      if (!d.master || s.snapshot_bytes === 0) return null;
       return transferUrl(s.id, `${RO_PREFIX}${randomBytes(12).toString("base64url")}`, "get", ttlSecs);
     },
 

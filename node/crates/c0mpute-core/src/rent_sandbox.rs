@@ -28,6 +28,16 @@
 //! serves it ([`resolve_preview`]), checks that the id is that peer's key and
 //! the name, and forwards the request over the [`PREVIEW_RPC`] RPC. The host
 //! answers only for app ids of processes it runs ([`set_previews`]).
+//!
+//! WebSockets and server-sent events (a dev server's hot reload: Vite's HMR
+//! socket, webpack/Next.js HMR over SSE or a socket) go over
+//! [`PREVIEW_STREAM`] instead, with the apps stream machinery
+//! ([`crate::apps::stream`]): the gateway writes a hello, the host answers the
+//! head from the process's port and then pipes the upgraded connection both
+//! ways, or carries the response body as it is produced. Limits are
+//! [`preview_limits`]: no byte either way for 30 minutes ends a stream, and
+//! none lives past a day (the longest a process runs). A host from before
+//! streams refuses the protocol and the gateway falls back to the buffered RPC.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -38,11 +48,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::apps::proxy;
+use crate::apps::{proxy, stream};
 use crate::apps::record::app_id_for;
 
 /// The RPC a gateway sends a preview's HTTP requests on (an [`proxy::HttpReq`]).
 pub const PREVIEW_RPC: &str = "sandbox.preview.http";
+/// The libp2p protocol a preview's streamed requests (WebSockets, SSE) travel on.
+pub const PREVIEW_STREAM: c0mpute_net::libp2p::StreamProtocol = c0mpute_net::libp2p::StreamProtocol::new("/c0mpute/sandbox-preview-stream/1");
 /// The apps owner hex is a 32-byte ed25519 key.
 const KEY_HEX_LEN: usize = 64;
 pub const MEMORY_MB: u64 = 1024;
@@ -401,9 +413,71 @@ impl c0mpute_net::RpcHandler for PreviewHandler {
     }
 }
 
-/// Serve [`PREVIEW_RPC`] on this host (rent hosts, at worker start).
+/// Serve previews on this host (rent hosts, at worker start): buffered
+/// requests on [`PREVIEW_RPC`], WebSockets and SSE on [`PREVIEW_STREAM`].
 pub fn serve_previews(net: &c0mpute_net::Libp2pNetwork) {
+    serve_preview_rpc(net);
+    serve_preview_streams(net);
+}
+
+/// Serve only the buffered [`PREVIEW_RPC`] (what hosts from before streams do).
+pub fn serve_preview_rpc(net: &c0mpute_net::Libp2pNetwork) {
     net.register_rpc(PREVIEW_RPC, Arc::new(PreviewHandler));
+}
+
+/// Stream limits for previews. A dev server's hot-reload socket can sit
+/// silent for as long as nobody edits a file, and Vite reloads the page when
+/// it drops, so the idle cut-off is long; no stream outlives the longest
+/// process (a day). `enabled` follows the gateway's own `[apps]` streams switch.
+pub fn preview_limits(enabled: bool) -> stream::Limits {
+    stream::Limits { enabled, idle: Duration::from_secs(30 * 60), max: Duration::from_secs(24 * 3600), ..stream::Limits::default() }
+}
+
+static HELD: OnceLock<stream::Held> = OnceLock::new();
+
+/// Host side of one streamed preview request: read the hello, find the
+/// process's port, and carry the stream (refused when no process here has
+/// that preview, so the gateway answers 503 rather than hanging).
+pub async fn serve_preview_stream<S: stream::Duplex>(mut s: S) -> Result<()> {
+    let hello = stream::read_hello(&mut s).await?;
+    let app = hello.req.app_id.clone();
+    let Some(port) = preview_port(&app) else {
+        stream::refuse(s).await;
+        bail!("{app}: no sandbox process here has this preview");
+    };
+    let limits = preview_limits(true);
+    let (slot, drain) = match HELD.get_or_init(stream::Held::default).admit(&app, limits.per_app) {
+        Ok(x) => x,
+        Err(why) => {
+            stream::refuse(s).await;
+            bail!("{app}: {why}");
+        }
+    };
+    let end = stream::serve(s, port, &hello, &limits, drain).await;
+    drop(slot);
+    tracing::debug!(app = %app, upgrade = ?hello.upgrade, ?end, "sandbox preview: stream closed");
+    Ok(())
+}
+
+/// Accept [`PREVIEW_STREAM`] on this host.
+pub fn serve_preview_streams(net: &c0mpute_net::Libp2pNetwork) {
+    use futures::StreamExt;
+    let mut incoming = match net.stream_control().accept(PREVIEW_STREAM) {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!(err = %e, "sandbox previews: cannot accept streamed requests; WebSockets and SSE to previews go buffered");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        while let Some((peer, s)) = incoming.next().await {
+            tokio::spawn(async move {
+                if let Err(e) = serve_preview_stream(s).await {
+                    tracing::debug!(%peer, err = %format!("{e:#}"), "sandbox preview: stream refused");
+                }
+            });
+        }
+    });
 }
 
 // ── previews: the gateway side ──────────────────────────────────────────
@@ -577,6 +651,16 @@ mod tests {
         let other = c0mpute_net::libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_base58();
         assert!(!preview_matches(&id, &other, name), "another peer cannot claim this preview");
         assert!(!preview_matches(&app_id_for(&hex, "hits-demo"), &peer, "hits-demo"), "only sandbox preview names");
+    }
+
+    #[test]
+    fn preview_streams_outlast_a_quiet_dev_server() {
+        let l = preview_limits(true);
+        assert!(l.enabled && !preview_limits(false).enabled);
+        // An HMR socket is silent between edits: half an hour idle, a day at most.
+        assert!(l.idle >= Duration::from_secs(30 * 60));
+        assert!(l.max >= Duration::from_secs(MAX_AHEAD_SECS - 2 * 3600));
+        assert_ne!(PREVIEW_STREAM.as_ref(), crate::apps::stream::PROTOCOL.as_ref());
     }
 
     #[test]
