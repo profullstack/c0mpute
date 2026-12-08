@@ -1,0 +1,80 @@
+import type { Catalog, Row } from "@/lib/models/catalog";
+import { searchText } from "@/lib/models/catalog";
+
+const CHAT_CURL = `curl -s https://c0mpute.com/v1/chat/completions -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'`;
+
+function example(sectionId: string, first: Row | undefined): string | null {
+  if (!first) return null;
+  if (sectionId === "chat" || sectionId === "router" || sectionId === "experts") {
+    return CHAT_CURL.replace('"model":"auto"', `"model":"${first.id}"`);
+  }
+  return null;
+}
+
+/** The /models list: pure, server-rendered (the page and its test both use it). */
+export function CatalogView({ catalog, liveOk }: { catalog: Catalog; liveOk: boolean }) {
+  return (
+    <div className="space-y-10">
+      <nav aria-label="model sections" className="text-xs leading-6">
+        {catalog.sections.map((s) => (
+          <a key={s.id} href={`#${s.id}`} className="mr-4 whitespace-nowrap">
+            {s.title} ({s.rows.length})
+          </a>
+        ))}
+      </nav>
+      {!liveOk && <p className="text-xs text-[var(--color-dim)]">The live network list did not answer just now; network chat models will show again in a minute.</p>}
+      {catalog.sections.map((s) => {
+        const ex = example(s.id, s.rows[0]);
+        return (
+          <section key={s.id} id={s.id} data-model-section={s.id} className="space-y-3">
+            <h2 className="font-semibold text-[var(--color-fg)]">
+              <a href={`#${s.id}`}>[ {s.title} ]</a> <span className="text-xs text-[var(--color-dim)]">{s.rows.length}</span>
+            </h2>
+            <p className="text-xs text-[var(--color-dim)]">
+              {s.blurb} {s.rows[0]?.live ? <a href={s.docs}>API docs</a> : <span>API coming soon: {s.rows[0]?.endpoint}</span>}
+            </p>
+            {ex && <pre className="text-xs overflow-x-auto">{ex}</pre>}
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="text-left text-[var(--color-dim)]">
+                    <th className="pr-3 py-1">model</th>
+                    <th className="pr-3 py-1">task</th>
+                    <th className="pr-3 py-1">size</th>
+                    <th className="pr-3 py-1">license</th>
+                    <th className="pr-3 py-1">price</th>
+                    <th className="pr-3 py-1">runs on</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {s.rows.map((r) => (
+                    <tr key={r.id} data-q={searchText(r)} className="border-t border-[var(--color-rule)] align-top">
+                      <td className="pr-3 py-1">
+                        <code className="select-all break-all">{r.id}</code>
+                        {r.hf && (
+                          <>
+                            {" "}
+                            <a href={r.hf} rel="noopener noreferrer" target="_blank" className="text-[var(--color-dim)]">
+                              HF
+                            </a>
+                          </>
+                        )}
+                        <div className="text-[var(--color-dim)]">{r.vendor}</div>
+                      </td>
+                      <td className="pr-3 py-1">{r.task}</td>
+                      <td className="pr-3 py-1">{r.size ?? "-"}</td>
+                      <td className="pr-3 py-1">{r.license ?? "-"}</td>
+                      <td className="pr-3 py-1">{r.live ? r.price : <em>coming soon</em>}</td>
+                      <td className="pr-3 py-1">{r.runsOn}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        );
+      })}
+    </div>
+  );
+}

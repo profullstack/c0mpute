@@ -74,6 +74,7 @@ export default function RootLayout({
             apps: "/apps",
             plugins: "/plugins",
             pricing: "/pricing",
+            models: "/models",
             docs: "/docs",
             status: "/status",
           })}
@@ -103,6 +104,7 @@ export default function RootLayout({
               { label: "Contact", href: "/contact" },
               { label: "Market", href: "/market" },
               { label: "Pricing", href: "/pricing" },
+              { label: "Models", href: "/models" },
               { label: "Terms", href: "/terms" },
               { label: "Privacy", href: "/privacy" },
               { label: "GitHub", href: "https://github.com/profullstack/c0mpute", rel: "noopener noreferrer" },
