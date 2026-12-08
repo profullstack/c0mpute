@@ -1253,8 +1253,9 @@ Restart=always
 RestartSec=5
 # 90: replaced by a newer worker start of this identity; 91: a duplicate that
 # stood down. Restarting either would fight the worker that replaced it.
-# SIGTERM: \`c0mpute worker stop\` (and systemctl stop) mean stop.
-RestartPreventExitStatus=90 91 SIGTERM
+# Not SIGTERM: \`c0mpute worker stop\` stops through systemd, and a worker
+# killed any other way must come back.
+RestartPreventExitStatus=90 91
 
 [Install]
 WantedBy=$1
