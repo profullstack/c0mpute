@@ -4,8 +4,23 @@ import { searchText } from "@/lib/models/catalog";
 const CHAT_CURL = `curl -s https://c0mpute.com/v1/chat/completions -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
   -H 'content-type: application/json' -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'`;
 
+const SIE_CURL: Record<string, (id: string) => string> = {
+  "text-embeddings": (id) => `curl -s https://c0mpute.com/v1/embeddings -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","input":["hello world"]}'`,
+  rerankers: (id) => `curl -s https://c0mpute.com/v1/rerank -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","query":"what is a cat?","documents":["A cat is a feline.","Stocks rose."]}'`,
+  entities: (id) => `curl -s https://c0mpute.com/v1/sie/extract -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","items":[{"text":"Tim Cook is the CEO of Apple."}],"params":{"labels":["person","organization"]}}'`,
+  "zero-shot": (id) => `curl -s https://c0mpute.com/v1/sie/extract -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","items":[{"text":"The battery died after a day."}],"params":{"labels":["complaint","praise"]}}'`,
+};
+const SIE_NATIVE = (id: string) => `curl -s https://c0mpute.com/v1/sie/encode -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","items":[{"text":"hello world"}]}'`;
+
 function example(sectionId: string, first: Row | undefined): string | null {
   if (!first) return null;
+  if (first.live && SIE_CURL[sectionId]) return SIE_CURL[sectionId](first.id);
+  if (first.live && (sectionId === "sparse" || sectionId === "multi-vector")) return SIE_NATIVE(first.id);
   if (sectionId === "chat" || sectionId === "router" || sectionId === "experts") {
     return CHAT_CURL.replace('"model":"auto"', `"model":"${first.id}"`);
   }
