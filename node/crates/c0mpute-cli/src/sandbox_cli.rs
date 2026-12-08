@@ -6,6 +6,11 @@
 //! token (`c0sbt_...`, from `POST /api/v1/sandboxes/<id>/tokens`) in
 //! C0MPUTE_SANDBOX_TOKEN is used instead, for an agent handed one sandbox.
 //!
+//! Every HTTP call lives in [`Client`], the one sandbox client: the CLI
+//! subcommands print what it returns, and `c0mpute tui`'s Sandboxes tab runs
+//! the same subcommands with `--json` (`list --processes`, `process list`,
+//! `process start`, `process logs`, `process stop`) so there is one client.
+//!
 //! ```text
 //! c0mpute sandbox create --image node --network          # -> sbx_...
 //! c0mpute sandbox files put sbx_... server.js
@@ -52,6 +57,10 @@ pub enum SandboxCmd {
     List {
         #[arg(long)]
         json: bool,
+        /// Also fetch each sandbox's processes (as `processes`, with their
+        /// preview URLs); one extra request per sandbox.
+        #[arg(long)]
+        processes: bool,
         #[arg(long)]
         site: Option<String>,
     },
@@ -177,6 +186,9 @@ pub enum ProcessCmd {
         pid: String,
         #[arg(long, default_value_t = 200)]
         tail: u32,
+        /// The whole response ({process, state, tail, stdout, stderr}).
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         site: Option<String>,
     },
@@ -184,6 +196,8 @@ pub enum ProcessCmd {
     Stop {
         id: String,
         pid: String,
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         site: Option<String>,
     },
@@ -271,14 +285,25 @@ fn pct(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-struct Api {
+/// The items of a list response: `data` (the API's envelope) or a bare key.
+pub fn list_items(v: &Value, key: &str) -> Vec<Value> {
+    v.get("data").or_else(|| v.get(key)).and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+/// The sandbox client: every `/api/v1/sandboxes` call the CLI makes, and so
+/// every call `c0mpute tui` makes through it. Ids are checked here, before
+/// they reach a URL.
+#[derive(Clone)]
+pub struct Client {
     http: reqwest::Client,
     site: String,
     key: String,
 }
 
-impl Api {
-    fn new(site: Option<&str>) -> Result<Self> {
+impl Client {
+    /// Signed in like every account command; a `c0sbt_` token in
+    /// C0MPUTE_SANDBOX_TOKEN wins over the account key.
+    pub fn new(site: Option<&str>) -> Result<Self> {
         let key = std::env::var(TOKEN_ENV).ok().filter(|s| s.starts_with("c0sbt_")).map(Ok).unwrap_or_else(require_key)?;
         Ok(Self { http: client()?, site: base_url(site), key })
     }
@@ -305,6 +330,130 @@ impl Api {
     }
     async fn delete(&self, path: &str) -> Result<Value> {
         self.send(self.http.delete(self.url(path))).await
+    }
+
+    // ─── sandboxes ─────────────────────────────────────────────────────
+
+    /// GET /api/v1/sandboxes: `{object: "list", data: [...]}`.
+    pub async fn list(&self) -> Result<Value> {
+        self.get("").await
+    }
+
+    /// The list with each sandbox's processes attached as `processes` (at
+    /// most 8 requests at a time). A sandbox whose processes could not be
+    /// read gets `processes_error` instead, so one bad row never hides the list.
+    pub async fn list_with_processes(&self) -> Result<Value> {
+        let mut v = self.list().await?;
+        let ids: Vec<String> = list_items(&v, "sandboxes").iter().map(|x| s(x, "id").to_string()).collect();
+        let mut found: std::collections::HashMap<String, Result<Value, String>> = std::collections::HashMap::new();
+        for chunk in ids.chunks(8) {
+            let mut set = tokio::task::JoinSet::new();
+            for id in chunk {
+                let (me, id) = (self.clone(), id.clone());
+                set.spawn(async move {
+                    let r = me.processes(&id).await.map(|p| Value::Array(list_items(&p, "processes"))).map_err(|e| format!("{e:#}"));
+                    (id, r)
+                });
+            }
+            while let Some(done) = set.join_next().await {
+                if let Ok((id, r)) = done {
+                    found.insert(id, r);
+                }
+            }
+        }
+        if let Some(list) = v.get_mut("data").and_then(Value::as_array_mut) {
+            attach_processes(list, &mut found);
+        } else if let Some(list) = v.get_mut("sandboxes").and_then(Value::as_array_mut) {
+            attach_processes(list, &mut found);
+        }
+        Ok(v)
+    }
+
+    pub async fn create(&self, body: &Value) -> Result<Value> {
+        self.post("", body).await
+    }
+
+    pub async fn sandbox(&self, id: &str) -> Result<Value> {
+        check_id("sbx_", id)?;
+        self.get(&format!("/{id}")).await
+    }
+
+    pub async fn delete_sandbox(&self, id: &str) -> Result<Value> {
+        check_id("sbx_", id)?;
+        self.delete(&format!("/{id}")).await
+    }
+
+    /// Start a command; poll [`Client::run`] while its `status` is "running".
+    pub async fn exec(&self, id: &str, body: &Value) -> Result<Value> {
+        check_id("sbx_", id)?;
+        self.post(&format!("/{id}/exec"), body).await
+    }
+
+    pub async fn run(&self, id: &str, run: &str) -> Result<Value> {
+        check_id("sbx_", id)?;
+        self.get(&format!("/{id}/runs/{}", pct(run))).await
+    }
+
+    // ─── files ─────────────────────────────────────────────────────────
+
+    /// A directory listing, or one file (with its content) when `path` is a file.
+    pub async fn files(&self, id: &str, path: Option<&str>) -> Result<Value> {
+        check_id("sbx_", id)?;
+        let q = path.map(|p| format!("?path={}", pct(p))).unwrap_or_default();
+        self.get(&format!("/{id}/files{q}")).await
+    }
+
+    pub async fn put_files(&self, id: &str, body: &Value) -> Result<Value> {
+        check_id("sbx_", id)?;
+        self.put(&format!("/{id}/files"), body).await
+    }
+
+    pub async fn remove_file(&self, id: &str, path: &str) -> Result<Value> {
+        check_id("sbx_", id)?;
+        self.delete(&format!("/{id}/files?path={}", pct(path))).await
+    }
+
+    // ─── processes ─────────────────────────────────────────────────────
+
+    pub async fn processes(&self, id: &str) -> Result<Value> {
+        check_id("sbx_", id)?;
+        self.get(&format!("/{id}/processes")).await
+    }
+
+    pub async fn start_process(&self, id: &str, body: &Value) -> Result<Value> {
+        check_id("sbx_", id)?;
+        self.post(&format!("/{id}/processes"), body).await
+    }
+
+    pub async fn process(&self, id: &str, pid: &str) -> Result<Value> {
+        check_id("sbx_", id)?;
+        check_id("sbp_", pid)?;
+        self.get(&format!("/{id}/processes/{pid}")).await
+    }
+
+    /// `{process, state, tail, stdout, stderr}`.
+    pub async fn process_logs(&self, id: &str, pid: &str, tail: u32) -> Result<Value> {
+        check_id("sbx_", id)?;
+        check_id("sbp_", pid)?;
+        self.get(&format!("/{id}/processes/{pid}/logs?tail={tail}")).await
+    }
+
+    pub async fn stop_process(&self, id: &str, pid: &str) -> Result<Value> {
+        check_id("sbx_", id)?;
+        check_id("sbp_", pid)?;
+        self.delete(&format!("/{id}/processes/{pid}")).await
+    }
+}
+
+/// Put each sandbox's processes (or the error reading them) on its row.
+pub fn attach_processes(list: &mut [Value], found: &mut std::collections::HashMap<String, Result<Value, String>>) {
+    for x in list.iter_mut() {
+        let id = s(x, "id").to_string();
+        match found.remove(&id) {
+            Some(Ok(p)) => x["processes"] = p,
+            Some(Err(e)) => x["processes_error"] = json!(e),
+            None => {}
+        }
     }
 }
 
@@ -358,14 +507,13 @@ pub fn process_line(v: &Value) -> String {
 pub async fn run(cmd: SandboxCmd) -> Result<()> {
     match cmd {
         SandboxCmd::Create { image, name, network, env, json: as_json, site } => {
-            let api = Api::new(site.as_deref())?;
-            let v = api.post("", &create_body(&image, name.as_deref(), network, &env)?).await?;
+            let v = Client::new(site.as_deref())?.create(&create_body(&image, name.as_deref(), network, &env)?).await?;
             show(&v, as_json, sandbox_line);
         }
-        SandboxCmd::List { json: as_json, site } => {
-            let api = Api::new(site.as_deref())?;
-            let v = api.get("").await?;
-            let list = v.get("data").or_else(|| v.get("sandboxes")).and_then(Value::as_array).cloned().unwrap_or_default();
+        SandboxCmd::List { json: as_json, processes, site } => {
+            let api = Client::new(site.as_deref())?;
+            let v = if processes { api.list_with_processes().await? } else { api.list().await? };
+            let list = list_items(&v, "sandboxes");
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else if list.is_empty() {
@@ -373,27 +521,27 @@ pub async fn run(cmd: SandboxCmd) -> Result<()> {
             } else {
                 for x in &list {
                     println!("{}", sandbox_line(x));
+                    for p in x.get("processes").and_then(Value::as_array).into_iter().flatten() {
+                        println!("  {}", process_line(p));
+                    }
                 }
             }
         }
         SandboxCmd::Get { id, json: as_json, site } => {
-            check_id("sbx_", &id)?;
-            let v = Api::new(site.as_deref())?.get(&format!("/{id}")).await?;
+            let v = Client::new(site.as_deref())?.sandbox(&id).await?;
             show(&v, as_json, sandbox_line);
         }
         SandboxCmd::Delete { id, site } => {
-            check_id("sbx_", &id)?;
-            Api::new(site.as_deref())?.delete(&format!("/{id}")).await?;
+            Client::new(site.as_deref())?.delete_sandbox(&id).await?;
             println!("deleted {id}");
         }
         SandboxCmd::Exec { id, timeout, max_usd, json: as_json, site, cmd } => {
-            check_id("sbx_", &id)?;
-            let api = Api::new(site.as_deref())?;
-            let mut v = api.post(&format!("/{id}/exec"), &exec_body(&join_cmd(&cmd), timeout, max_usd)).await?;
+            let api = Client::new(site.as_deref())?;
+            let mut v = api.exec(&id, &exec_body(&join_cmd(&cmd), timeout, max_usd)).await?;
             while s(&v, "status") == "running" {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let run = s(&v, "id").to_string();
-                v = api.get(&format!("/{id}/runs/{}", pct(&run))).await?;
+                v = api.run(&id, &run).await?;
             }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
@@ -421,9 +569,7 @@ pub async fn run(cmd: SandboxCmd) -> Result<()> {
 async fn files(cmd: FilesCmd) -> Result<()> {
     match cmd {
         FilesCmd::Ls { id, path, site } => {
-            check_id("sbx_", &id)?;
-            let q = path.map(|p| format!("?path={}", pct(&p))).unwrap_or_default();
-            let v = Api::new(site.as_deref())?.get(&format!("/{id}/files{q}")).await?;
+            let v = Client::new(site.as_deref())?.files(&id, path.as_deref()).await?;
             if s(&v, "type") == "file" {
                 println!("- {} {}", v.get("size").map(|x| x.to_string()).unwrap_or_default(), s(&v, "path"));
                 return Ok(());
@@ -448,13 +594,12 @@ async fn files(cmd: FilesCmd) -> Result<()> {
                 Some(r) => r,
                 None => local.file_name().and_then(|n| n.to_str()).context("give the remote path")?.to_string(),
             };
-            let v = Api::new(site.as_deref())?.put(&format!("/{id}/files"), &put_body(&remote, &bytes, executable)).await?;
+            let v = Client::new(site.as_deref())?.put_files(&id, &put_body(&remote, &bytes, executable)).await?;
             let w = v.pointer("/written/0").cloned().unwrap_or(Value::Null);
             println!("wrote {} ({} bytes)", s(&w, "path"), w.get("size").and_then(Value::as_u64).unwrap_or(bytes.len() as u64));
         }
         FilesCmd::Get { id, remote, output, site } => {
-            check_id("sbx_", &id)?;
-            let v = Api::new(site.as_deref())?.get(&format!("/{id}/files?path={}", pct(&remote))).await?;
+            let v = Client::new(site.as_deref())?.files(&id, Some(&remote)).await?;
             let bytes = file_bytes(&v)?;
             match output {
                 Some(p) => {
@@ -468,8 +613,7 @@ async fn files(cmd: FilesCmd) -> Result<()> {
             }
         }
         FilesCmd::Rm { id, path, site } => {
-            check_id("sbx_", &id)?;
-            let v = Api::new(site.as_deref())?.delete(&format!("/{id}/files?path={}", pct(&path))).await?;
+            let v = Client::new(site.as_deref())?.remove_file(&id, &path).await?;
             println!("removed {} ({} entries)", s(&v, "path"), v.get("removed").and_then(Value::as_u64).unwrap_or(0));
         }
     }
@@ -479,14 +623,12 @@ async fn files(cmd: FilesCmd) -> Result<()> {
 async fn process(cmd: ProcessCmd) -> Result<()> {
     match cmd {
         ProcessCmd::Start { id, port, max_minutes, json: as_json, site, cmd } => {
-            check_id("sbx_", &id)?;
-            let v = Api::new(site.as_deref())?.post(&format!("/{id}/processes"), &process_body(&join_cmd(&cmd), port, max_minutes)).await?;
+            let v = Client::new(site.as_deref())?.start_process(&id, &process_body(&join_cmd(&cmd), port, max_minutes)).await?;
             show(&v, as_json, |v| format!("{}\n${}/min, up to {} min; logs: c0mpute sandbox process logs {id} {}", process_line(v), v.get("usd_per_minute").map(|x| x.to_string()).unwrap_or_default(), v.get("max_minutes").map(|x| x.to_string()).unwrap_or_default(), s(v, "id")));
         }
         ProcessCmd::List { id, json: as_json, site } => {
-            check_id("sbx_", &id)?;
-            let v = Api::new(site.as_deref())?.get(&format!("/{id}/processes")).await?;
-            let list = v.get("data").or_else(|| v.get("processes")).and_then(Value::as_array).cloned().unwrap_or_default();
+            let v = Client::new(site.as_deref())?.processes(&id).await?;
+            let list = list_items(&v, "processes");
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else if list.is_empty() {
@@ -498,24 +640,22 @@ async fn process(cmd: ProcessCmd) -> Result<()> {
             }
         }
         ProcessCmd::Get { id, pid, json: as_json, site } => {
-            check_id("sbx_", &id)?;
-            check_id("sbp_", &pid)?;
-            let v = Api::new(site.as_deref())?.get(&format!("/{id}/processes/{pid}")).await?;
+            let v = Client::new(site.as_deref())?.process(&id, &pid).await?;
             show(&v, as_json, process_line);
         }
-        ProcessCmd::Logs { id, pid, tail, site } => {
-            check_id("sbx_", &id)?;
-            check_id("sbp_", &pid)?;
-            let v = Api::new(site.as_deref())?.get(&format!("/{id}/processes/{pid}/logs?tail={tail}")).await?;
-            print!("{}", s(&v, "stdout"));
-            eprint!("{}", s(&v, "stderr"));
-            eprintln!("[{}]", s(&v, "state"));
+        ProcessCmd::Logs { id, pid, tail, json: as_json, site } => {
+            let v = Client::new(site.as_deref())?.process_logs(&id, &pid, tail).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print!("{}", s(&v, "stdout"));
+                eprint!("{}", s(&v, "stderr"));
+                eprintln!("[{}]", s(&v, "state"));
+            }
         }
-        ProcessCmd::Stop { id, pid, site } => {
-            check_id("sbx_", &id)?;
-            check_id("sbp_", &pid)?;
-            let v = Api::new(site.as_deref())?.delete(&format!("/{id}/processes/{pid}")).await?;
-            println!("{}", process_line(&v));
+        ProcessCmd::Stop { id, pid, json: as_json, site } => {
+            let v = Client::new(site.as_deref())?.stop_process(&id, &pid).await?;
+            show(&v, as_json, process_line);
         }
     }
     Ok(())
@@ -569,6 +709,31 @@ mod tests {
         assert_eq!((timeout, join_cmd(&cmd)), (Some(30), "ls -la".to_string()));
         let t = T::parse_from(["x", "files", "put", "sbx_abcdef12", "./server.js"]);
         assert!(matches!(t.cmd, SandboxCmd::Files { cmd: FilesCmd::Put { .. } }));
+    }
+
+    #[test]
+    fn the_tui_flags_parse() {
+        let t = T::parse_from(["x", "list", "--processes", "--json"]);
+        assert!(matches!(t.cmd, SandboxCmd::List { json: true, processes: true, .. }));
+        let t = T::parse_from(["x", "process", "logs", "sbx_abcdef12", "sbp_abcdef12", "--tail", "500", "--json"]);
+        assert!(matches!(t.cmd, SandboxCmd::Process { cmd: ProcessCmd::Logs { tail: 500, json: true, .. } }));
+        let t = T::parse_from(["x", "process", "stop", "sbx_abcdef12", "sbp_abcdef12", "--json"]);
+        assert!(matches!(t.cmd, SandboxCmd::Process { cmd: ProcessCmd::Stop { json: true, .. } }));
+    }
+
+    #[test]
+    fn processes_attach_to_their_sandbox() {
+        let v = json!({"object": "list", "data": [{"id": "sbx_aaaaaa"}, {"id": "sbx_bbbbbb"}, {"id": "sbx_cccccc"}]});
+        let mut list = list_items(&v, "sandboxes");
+        let mut found = std::collections::HashMap::new();
+        found.insert("sbx_aaaaaa".to_string(), Ok(json!([{"id": "sbp_111111", "state": "running"}])));
+        found.insert("sbx_bbbbbb".to_string(), Err("HTTP 500".to_string()));
+        attach_processes(&mut list, &mut found);
+        assert_eq!(list[0]["processes"][0]["id"], "sbp_111111");
+        assert_eq!(list[1]["processes_error"], "HTTP 500");
+        assert!(list[2].get("processes").is_none() && list[2].get("processes_error").is_none());
+        assert_eq!(list_items(&json!({"processes": [1, 2]}), "processes").len(), 2);
+        assert!(list_items(&json!({}), "processes").is_empty());
     }
 
     #[test]

@@ -11,6 +11,7 @@ import { fleetOverlay, renderFleet, type FleetHandlers } from "./fleet.ts";
 import { renderJobs, type JobsHandlers } from "./jobs.ts";
 import { renderNetwork, type NetworkHandlers } from "./network.ts";
 import { renderNode, type NodeHandlers } from "./node.ts";
+import { renderSandboxes, sandboxesOverlay, type SandboxesHandlers } from "./sandboxes.ts";
 import { renderSettings, type SettingsHandlers } from "./settings.ts";
 
 export interface Handlers {
@@ -24,6 +25,7 @@ export interface Handlers {
   network?: NetworkHandlers;
   settings?: SettingsHandlers;
   fleet?: FleetHandlers;
+  sandboxes?: SandboxesHandlers;
 }
 
 /** The keys each tab answers to, for the bottom bar (and the help). */
@@ -92,12 +94,39 @@ export function tabKeys(state: AppState): { key: string; label: string }[] {
         { key: "s", label: "storage" },
         { key: "r", label: "refresh" },
       ];
+    case "sandboxes": {
+      if (!state.creds.key) return [{ key: "L", label: "sign in" }];
+      const f = state.sandboxes.focus;
+      if (f === "sandboxes")
+        return [
+          { key: "↑↓", label: "move" },
+          { key: "Enter", label: "processes" },
+          { key: "s", label: "start process" },
+          { key: "r", label: "refresh" },
+        ];
+      if (f === "processes")
+        return [
+          { key: "↑↓", label: "move" },
+          { key: "Enter", label: "logs" },
+          { key: "s", label: "start" },
+          { key: "x", label: "stop" },
+          { key: "Esc", label: "back" },
+          { key: "r", label: "refresh" },
+        ];
+      return [
+        { key: "↑↓", label: "scroll" },
+        { key: "PgUp", label: "page" },
+        { key: "x", label: "stop" },
+        { key: "Esc", label: "back" },
+        { key: "r", label: "refresh" },
+      ];
+    }
   }
 }
 
 export const GLOBAL_KEYS: [string, string][] = [
   ["Tab / Shift+Tab", "next / previous tab"],
-  ["1-6 or Alt+1-6", "go to a tab (Alt in the chat input; 6 is Fleet)"],
+  ["1-7 or Alt+1-7", "go to a tab (Alt in the chat input; 6 Fleet, 7 Sandboxes)"],
   ["?  or  F1", "this help"],
   ["r", "refresh what this tab shows"],
   ["q / Ctrl+C", "quit (q when not typing)"],
@@ -238,11 +267,14 @@ export function renderApp(ui: Container, state: AppState, theme: Theme, h: Handl
           return renderSettings(body, state, theme, h.settings);
         case "fleet":
           return renderFleet(body, state, theme, h.fleet);
+        case "sandboxes":
+          return renderSandboxes(body, state, theme, h.sandboxes);
       }
     });
     footer(col, state, theme, h);
   });
   if (fleetOverlay(ui, state, theme, () => h.fleet?.onCancel?.())) return;
+  if (sandboxesOverlay(ui, state, theme, () => h.sandboxes?.onCancel?.())) return;
   if (state.picker) pickerOverlay(ui, state, theme, h);
   else if (state.preview) previewOverlay(ui, state, theme, h);
   else if (state.help) helpOverlay(ui, state, theme, h);

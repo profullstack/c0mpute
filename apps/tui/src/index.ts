@@ -11,6 +11,8 @@
  *   5 Settings  sign-in, default model, downloads dir, 18+ mode, previews
  *   6 Fleet     the account's nodes: pause/resume/update/restart, tags,
  *               models and toggles, each confirmed before it is sent
+ *   7 Sandboxes the account's sandboxes and their background processes:
+ *               start (command + port), logs, stop, each confirmed first
  *
  * The first frame draws from local files only; everything on the network or
  * in a subprocess arrives after. See dips/0008-ui-strategy.md.
@@ -33,7 +35,7 @@ const VERSION: string = pkg.version;
 function usage(): void {
   process.stdout.write(`c0mpute tui ${VERSION}: chat, jobs, your node and the network, in the terminal
 
-  c0mpute tui              start (Tab / 1-6 switch tabs, ? for keys)
+  c0mpute tui              start (Tab / 1-7 switch tabs, ? for keys)
   c0mpute tui --version
 
 Sign in once with \`c0mpute chat login\` (or L in Settings).
@@ -93,6 +95,7 @@ async function main(): Promise<void> {
   app.on("paste", (e) => {
     const s = ctl.state;
     if (s.fleet.prompt) ctl.setFleetInput(insertText(s.fleet.prompt.input, e.text));
+    else if (s.sandboxes.prompt) ctl.setSandboxInput(insertText(s.sandboxes.prompt.input, e.text));
     else if (s.editing) ctl.setEditing(insertText(s.editing, e.text));
     else if (s.tab === "chat") {
       ctl.setTyping(true);
@@ -127,6 +130,15 @@ async function main(): Promise<void> {
         onSelect: (i) => ctl.moveFleet(i - ctl.state.fleet.sel),
         onScroll: (d) => ctl.moveFleet(d),
         onCancel: () => ctl.cancelFleet(),
+      },
+      sandboxes: {
+        onSelect: (i) => {
+          if (ctl.state.sandboxes.focus !== "sandboxes") ctl.backSandbox();
+          ctl.moveSandbox(i - ctl.state.sandboxes.sel);
+        },
+        onSelectProcess: (i) => ctl.moveSandbox(i - ctl.state.sandboxes.procSel),
+        onScroll: (d) => ctl.moveSandbox(d),
+        onCancel: () => ctl.cancelSandbox(),
       },
     });
   });

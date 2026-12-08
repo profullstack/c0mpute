@@ -70,6 +70,23 @@ export function handleKey(ctl: Controller, e: KeyEvent): "quit" | void {
     return;
   }
 
+  // The sandboxes' confirmation and start prompt: nothing else while one is up.
+  if (s.sandboxes.confirm) {
+    if (e.char === "y" || e.char === "Y") void ctl.confirmSandbox();
+    else if (is(e, "escape", "enter") || e.char === "n" || e.char === "N") ctl.cancelSandbox();
+    return;
+  }
+  if (s.sandboxes.prompt) {
+    if (is(e, "enter")) ctl.submitSandboxPrompt();
+    else if (is(e, "escape")) ctl.cancelSandbox();
+    else {
+      const input = s.sandboxes.prompt.input;
+      const next = editText(input, e) ?? (e.char && !e.ctrl && !e.alt ? { value: input.value.slice(0, input.cursor) + e.char + input.value.slice(input.cursor), cursor: input.cursor + e.char.length } : null);
+      if (next) ctl.setSandboxInput(next);
+    }
+    return;
+  }
+
   // Global, even while typing.
   if (is(e, "tab")) return ctl.cycleTab(1);
   if (is(e, "shift+tab")) return ctl.cycleTab(-1);
@@ -127,7 +144,34 @@ export function handleKey(ctl: Controller, e: KeyEvent): "quit" | void {
       return;
     case "fleet":
       return fleetKeys(ctl, e);
+    case "sandboxes":
+      return sandboxKeys(ctl, e);
   }
+}
+
+function sandboxKeys(ctl: Controller, e: KeyEvent): void {
+  const s = ctl.state;
+  if (!s.creds.key) {
+    if (e.char === "L" || e.char === "l") {
+      ctl.setTab("settings");
+      void ctl.login();
+    }
+    return;
+  }
+  const page = Math.max(3, s.rows - 12);
+  if (is(e, "up", "k")) return ctl.moveSandbox(-1);
+  if (is(e, "down", "j")) return ctl.moveSandbox(1);
+  if (is(e, "pageup")) return ctl.moveSandbox(-page);
+  if (is(e, "pagedown")) return ctl.moveSandbox(page);
+  if (is(e, "home", "g")) return ctl.moveSandbox(-1e6);
+  if (is(e, "end", "G")) return ctl.moveSandbox(1e6);
+  if (is(e, "enter", "right")) return ctl.enterSandbox();
+  if (is(e, "escape", "left")) return ctl.backSandbox();
+  if (is(e, "r")) return ctl.refreshSandboxFocus();
+  if (!e.char || e.ctrl || e.alt) return;
+  if (e.char === "s") return ctl.startSandboxProcess();
+  if (e.char === "x") return ctl.stopSandboxProcess();
+  if (e.char === "l" && s.sandboxes.focus === "processes") return ctl.openSandboxLogs();
 }
 
 function fleetKeys(ctl: Controller, e: KeyEvent): void {
