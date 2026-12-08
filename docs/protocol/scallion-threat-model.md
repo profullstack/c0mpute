@@ -78,15 +78,15 @@ one link, can tell both who the client is and what they are talking to.
 | Adversary | Capability | Answer | State |
 |---|---|---|---|
 | Curious single relay | reads what it is given | layered encryption; telescoped build so each hop knows only its neighbours; per-link circuit ids | wired over libp2p streams; tested in process and across three hosts of one operator |
-| Network attacker on a link | read, drop, inject, replay | Noise NK per hop, AEAD, explicit sequence numbers with a sliding window | wired; not reviewed |
+| Network attacker on a link | read, drop, inject, replay | Noise NK per hop, AEAD, explicit sequence numbers accepted strictly in order (a drop or swap closes the circuit) | wired; not reviewed |
 | Impersonator | answers in a relay's place | descriptor signed by the relay's libp2p identity; handshake bound to the peer id and the link id | wired; not reviewed |
 | Later key theft | steals a relay static key | ephemeral-ephemeral key agreement in every handshake | wired; not reviewed |
 | Colluding guard and exit | compare timing and volume | guard pinning limits how often a client meets a hostile guard; path selection requires distinct peers and distinct declared operators | guard pinning wired into the SOCKS5 client; operator claims are unverified and ASN is not checked |
 | Sybil operator | runs many relays under different labels | not solved. Declared operator and ASN are claims. Needs measured diversity, stake or reputation | open |
 | Lying relay | advertises speed or roles it does not have, or claims to carry when it does not | routes ranked from the client's own passive measurements, never self-report; exit role only via signed descriptor | wired into the SOCKS5 client; earlier hops can still bias later ones (below) |
 | Malicious exit | reads or alters plaintext, attacks the destination | application TLS is the only defence for content; exit policy limits where an exit will connect | exit service enforces the policy (opt-in only) |
-| Malicious client | uses relays to attack third parties or the relay | exit policy (ports, public addresses only, no rebinding), per-circuit and per-peer quotas, abuse handling | policy enforced at the exit; circuit, link and stream caps; byte quotas and abuse handling open |
-| Resource exhaustion | opens circuits, never finishes | bounded message sizes; per-peer and total link and circuit caps, queued frames per link, idle, handshake and write timeouts (`scallion_link::LinkLimits`). Bandwidth and byte quotas are still needed | partly; wired |
+| Malicious client | uses relays to attack third parties or the relay | exit policy (ports, public addresses only, no rebinding), per-circuit and per-peer quotas, relay-enforced path length (early cells), abuse handling | policy enforced at the exit; circuit, link and stream caps; loops through honest relays refused; byte quotas and abuse handling open |
+| Resource exhaustion | opens circuits, never finishes; floods a shared link | bounded message sizes; per-peer and total link and circuit caps with outbound slots reserved, `Create` rate per peer, per-circuit shares of each link queue (the biggest holder is destroyed), undeliverable-cell counts, idle (refreshed only by authenticated cells), handshake and write timeouts (`scallion_link::LinkLimits`). Bandwidth and byte quotas are still needed | partly; wired |
 | Downgrade | forces an older or weaker protocol | one protocol version and one Noise pattern, named in the handshake prologue; no negotiation | implemented |
 | Local leak | DNS, IPv6 or an app bypassing the tunnel | SOCKS5 with remote DNS first; TUN with a kill switch later; leak tests gate release | SOCKS5 with remote DNS implemented; multi-host leak checks passed on hosts of one operator; apps that resolve locally or ignore the proxy still leak; no TUN |
 | Traffic analysis | cell sizes, counts and timing | not addressed yet. Cells are not padded to a fixed size and there is no cover traffic | open |
@@ -119,6 +119,20 @@ Stated here so a reviewer does not have to find them:
   still not designed.
 - **No revocation.** A stolen relay key is valid until its descriptor expires
   (at most 7 days).
+- **Handshake key material is not wiped from memory.** The Noise
+  implementation (`snow`) keeps the relay's static private key, ephemeral
+  keys and chaining keys in plain arrays and never zeroizes them. Checked in
+  the source of 0.9.6 (in use), 0.9.7 and 0.10.3 (latest at the time): none
+  of them depends on `zeroize` or implements `Drop` for key state, so
+  upgrading does not help. Our own copy of the relay key
+  (`RelayStaticKey::to_bytes`) is zeroized, but snow's copies stay in freed
+  memory until reused. Someone who can read the process's memory or a core
+  dump may recover keys of live or recent circuits. We do not hand-roll a
+  replacement; keep core dumps off on relays.
+- **The `early` flag is not authenticated.** It sits outside the AEAD, like
+  Tor's RELAY_EARLY cell type. A hop can strip it (the extend fails, a denial
+  it could cause anyway) or set it (the next relay's own count still caps the
+  path).
 
 ## Path measurement and guards
 

@@ -22,9 +22,16 @@
 //!   to extend to the exit. Every hop learns its previous and next peer and
 //!   nothing else. Each link carries its own random circuit id, so the id is
 //!   not a global tag that links the hops together.
-//! - **Sliding replay window.** Cells carry an explicit sequence number and a
-//!   64-wide window, so reordered delivery is accepted and replays are not.
-//!   A cell that fails authentication never advances the window.
+//! - **Strict ordering.** Cells carry an explicit sequence number and every
+//!   hop accepts exactly the next one per direction. Links are ordered
+//!   libp2p streams, so a gap or a swap means a hop dropped or reordered
+//!   cells: an authentic cell out of order closes the circuit. Replays and
+//!   cells that fail authentication are refused and change nothing.
+//! - **Bounded path length.** Cells carry an `early` flag (Tor's
+//!   RELAY_EARLY). Relays copy it when forwarding, allow at most
+//!   [`MAX_EARLY_CELLS`] early cells per circuit and accept `Extend` only
+//!   inside one, so a client cannot build a path longer than three hops
+//!   through honest relays.
 //!
 //! Spec: docs/protocol/scallion-handshake.md.
 //! Threat model: docs/protocol/scallion-threat-model.md.
@@ -41,7 +48,9 @@ const PROLOGUE_LABEL: &[u8] = b"c0mpute/scallion/handshake/v1";
 const DESCRIPTOR_DOMAIN: &[u8] = b"c0mpute/scallion/relay-descriptor/v1\0";
 const DESCRIPTOR_MAGIC: &[u8; 4] = b"SC1D";
 const SIGNED_MAGIC: &[u8; 4] = b"SC1S";
-const LINK_MAGIC: &[u8; 4] = b"SC1L";
+/// Link message magic. v2 added the `early` flag to cells; a v1 peer
+/// fails to decode a v2 message (and never negotiates `/c0mpute/scallion/link/2`).
+const LINK_MAGIC: &[u8; 4] = b"SC2L";
 const DESCRIPTOR_VERSION: u8 = 1;
 
 /// Both NK handshake messages are an ephemeral key plus one AEAD tag.
@@ -67,7 +76,9 @@ pub const HOPS: usize = 3;
 pub const MAX_DESCRIPTOR_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Tolerated clock difference for `issued_at`.
 pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
-const REPLAY_WINDOW: u64 = 64;
+/// Early cells one circuit may carry: one per `Extend` after the guard.
+pub const MAX_EARLY_CELLS: u32 = (HOPS - 1) as u32;
+const CELL_FLAG_EARLY: u8 = 0x01;
 
 const LINK_CREATE: u8 = 1;
 const LINK_CREATED: u8 = 2;
@@ -374,7 +385,10 @@ pub enum LinkMsg {
     /// Second handshake message, back toward the client.
     Created { link: LinkId, handshake: Vec<u8> },
     /// One encrypted layer. The direction is who sent it on this link.
-    Cell { link: LinkId, seq: u64, ciphertext: Vec<u8> },
+    /// `early` is set only on cells that carry an `Extend` (Tor's
+    /// RELAY_EARLY) and only toward the exit; relays copy it when they
+    /// forward and count it per circuit.
+    Cell { link: LinkId, seq: u64, early: bool, ciphertext: Vec<u8> },
     /// Tear the circuit down on this link.
     Destroy { link: LinkId },
 }
@@ -403,9 +417,10 @@ impl LinkMsg {
                 out.extend_from_slice(link);
                 out.extend_from_slice(handshake);
             }
-            Self::Cell { link, seq, ciphertext } => {
+            Self::Cell { link, seq, early, ciphertext } => {
                 out.push(LINK_CELL);
                 out.extend_from_slice(link);
+                out.push(if *early { CELL_FLAG_EARLY } else { 0 });
                 out.extend_from_slice(&seq.to_be_bytes());
                 out.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
                 out.extend_from_slice(ciphertext);
@@ -428,11 +443,14 @@ impl LinkMsg {
             LINK_CREATE => Self::Create { link, handshake: r.take(HS_MSG_LEN)?.to_vec() },
             LINK_CREATED => Self::Created { link, handshake: r.take(HS_MSG_LEN)?.to_vec() },
             LINK_CELL => {
+                let flags = r.u8()?;
+                ensure!(flags & !CELL_FLAG_EARLY == 0, "unknown Scallion cell flags");
+                let early = flags & CELL_FLAG_EARLY != 0;
                 let seq = r.u64()?;
                 let len = r.u32()? as usize;
                 ensure!(len <= MAX_CELL, "Scallion cell too large");
                 ensure!(len > TAG_LEN, "Scallion cell too short");
-                Self::Cell { link, seq, ciphertext: r.take(len)?.to_vec() }
+                Self::Cell { link, seq, early, ciphertext: r.take(len)?.to_vec() }
             }
             LINK_DESTROY => Self::Destroy { link },
             _ => bail!("unknown Scallion link message type"),
@@ -510,37 +528,36 @@ impl SendCounter {
     }
 }
 
-/// Sliding anti-replay window, as in IPsec and WireGuard: accepts each
-/// sequence number once, in any order, within `REPLAY_WINDOW` of the newest.
+/// Incoming sequence numbers for one direction of one hop. Links are
+/// ordered streams, so exactly the next number is accepted: anything lower
+/// is a replay, anything higher means a hop dropped or reordered cells.
 #[derive(Default)]
-struct ReplayWindow {
-    started: bool,
-    highest: u64,
-    bitmap: u64,
+struct RecvCounter {
+    next: u64,
 }
 
-impl ReplayWindow {
-    fn would_accept(&self, seq: u64) -> bool {
-        if !self.started || seq > self.highest {
-            return true;
+/// Where an incoming sequence number falls.
+#[derive(Debug, PartialEq, Eq)]
+enum SeqCheck {
+    /// Exactly the next one.
+    Next,
+    /// Already seen: a replay.
+    Old,
+    /// Ahead of the next one: a cell before it was dropped or reordered.
+    Gap,
+}
+
+impl RecvCounter {
+    fn check(&self, seq: u64) -> SeqCheck {
+        match seq.cmp(&self.next) {
+            std::cmp::Ordering::Equal => SeqCheck::Next,
+            std::cmp::Ordering::Less => SeqCheck::Old,
+            std::cmp::Ordering::Greater => SeqCheck::Gap,
         }
-        let age = self.highest - seq;
-        age < REPLAY_WINDOW && self.bitmap & (1u64 << age) == 0
     }
 
-    fn commit(&mut self, seq: u64) {
-        if !self.started {
-            self.started = true;
-            self.highest = seq;
-            self.bitmap = 1;
-        } else if seq > self.highest {
-            let shift = seq - self.highest;
-            self.bitmap = if shift >= REPLAY_WINDOW { 0 } else { self.bitmap << shift };
-            self.bitmap |= 1;
-            self.highest = seq;
-        } else {
-            self.bitmap |= 1u64 << (self.highest - seq);
-        }
+    fn advance(&mut self) {
+        self.next += 1;
     }
 }
 
@@ -625,7 +642,9 @@ pub struct RelayCircuit {
     prev_peer: String,
     prev_link: LinkId,
     transport: StatelessTransportState,
-    forward_replay: ReplayWindow,
+    forward_recv: RecvCounter,
+    /// Early cells accepted from the previous hop.
+    early_cells: u32,
     backward_seq: SendCounter,
     next: NextHop,
     closed: bool,
@@ -670,7 +689,8 @@ impl RelayCircuit {
             prev_peer: prev_peer.to_string(),
             prev_link: *link,
             transport,
-            forward_replay: ReplayWindow::default(),
+            forward_recv: RecvCounter::default(),
+            early_cells: 0,
             backward_seq: SendCounter::default(),
             next: NextHop::None,
             closed: false,
@@ -706,7 +726,7 @@ impl RelayCircuit {
         let seq = self.backward_seq.next;
         let ciphertext = seal(&self.transport, seq, &plain)?;
         self.backward_seq.take()?;
-        Ok(LinkMsg::Cell { link: self.prev_link, seq, ciphertext })
+        Ok(LinkMsg::Cell { link: self.prev_link, seq, early: false, ciphertext })
     }
 
     fn teardown(&mut self) -> Vec<RelayAction> {
@@ -721,16 +741,36 @@ impl RelayCircuit {
     }
 
     /// Handle a message that arrived from the client side of the circuit.
-    /// An error leaves the circuit state untouched.
+    ///
+    /// A replay or a cell that fails authentication is refused and changes
+    /// nothing. An authentic cell always uses up its sequence number, even
+    /// when its command is refused. An authentic cell out of order (a hop
+    /// before us dropped or reordered cells) or an early cell over the limit
+    /// closes the circuit: the error is returned and [`Self::is_closed`] is
+    /// true, so the caller must tear it down toward both sides.
     pub fn handle_prev(&mut self, msg: &LinkMsg) -> Result<Vec<RelayAction>> {
         ensure!(!self.closed, "Scallion circuit is closed");
         ensure!(msg.link() == self.prev_link, "Scallion message for a different circuit");
         match msg {
             LinkMsg::Destroy { .. } => Ok(self.teardown()),
-            LinkMsg::Cell { seq, ciphertext, .. } => {
-                ensure!(self.forward_replay.would_accept(*seq), "replayed or stale Scallion cell");
+            LinkMsg::Cell { seq, early, ciphertext, .. } => {
+                let order = self.forward_recv.check(*seq);
+                ensure!(order != SeqCheck::Old, "replayed or stale Scallion cell");
                 let plain = open(&self.transport, *seq, ciphertext)?;
-                // Authentic. Validate the command before changing any state.
+                if order == SeqCheck::Gap {
+                    self.closed = true;
+                    bail!("Scallion cell out of order (a hop dropped or reordered cells); circuit closed");
+                }
+                self.forward_recv.advance();
+                if *early {
+                    if self.early_cells >= MAX_EARLY_CELLS {
+                        self.closed = true;
+                        bail!("too many early Scallion cells (a path longer than {HOPS} hops); circuit closed");
+                    }
+                    self.early_cells += 1;
+                }
+                // Authentic and in order. Validate the command before
+                // changing any other state.
                 let mut r = Reader::new(&plain);
                 let actions = match r.u8()? {
                     CMD_FORWARD => {
@@ -742,10 +782,11 @@ impl RelayCircuit {
                         ensure!(inner.len() > TAG_LEN, "Scallion forwarded cell too short");
                         vec![RelayAction::ToNext {
                             peer_id: peer.clone(),
-                            msg: LinkMsg::Cell { link: *link, seq: inner_seq, ciphertext: inner.to_vec() },
+                            msg: LinkMsg::Cell { link: *link, seq: inner_seq, early: *early, ciphertext: inner.to_vec() },
                         }]
                     }
                     CMD_EXTEND => {
+                        ensure!(*early, "Scallion extend outside an early cell");
                         ensure!(matches!(self.next, NextHop::None), "Scallion circuit already extended");
                         let link = r.arr16()?;
                         let peer_len = r.u8()? as usize;
@@ -768,7 +809,6 @@ impl RelayCircuit {
                     }
                     _ => bail!("unknown Scallion forward command"),
                 };
-                self.forward_replay.commit(*seq);
                 Ok(actions)
             }
             _ => bail!("unexpected Scallion message from the previous hop"),
@@ -793,7 +833,8 @@ impl RelayCircuit {
                 self.next = NextHop::Open { peer, link };
                 Ok(vec![RelayAction::ToPrev(cell)])
             }
-            LinkMsg::Cell { seq, ciphertext, .. } => {
+            LinkMsg::Cell { seq, early, ciphertext, .. } => {
+                ensure!(!*early, "early Scallion cell from the next hop");
                 ensure!(matches!(self.next, NextHop::Open { .. }), "Scallion cell before the next hop is open");
                 ensure!(
                     ciphertext.len() > TAG_LEN && ciphertext.len() + 9 + TAG_LEN <= MAX_CELL,
@@ -841,7 +882,7 @@ struct ClientHop {
     noise_static: [u8; 32],
     transport: StatelessTransportState,
     forward_seq: SendCounter,
-    backward_replay: ReplayWindow,
+    backward_recv: RecvCounter,
 }
 
 struct PendingHop {
@@ -868,6 +909,9 @@ pub struct CircuitClient {
     guard_link: LinkId,
     hops: Vec<ClientHop>,
     pending: Option<PendingHop>,
+    /// Early cells sent so far. Relays allow [`MAX_EARLY_CELLS`], so a
+    /// failed extend uses one of them up.
+    early_sent: u32,
     closed: bool,
 }
 
@@ -877,7 +921,13 @@ impl CircuitClient {
         ensure!(guard.roles().guard, "the first Scallion hop must hold the guard role");
         let link = random_link();
         let (pending, handshake) = begin_handshake(guard, &link)?;
-        let client = Self { guard_link: link, hops: Vec::with_capacity(HOPS), pending: Some(pending), closed: false };
+        let client = Self {
+            guard_link: link,
+            hops: Vec::with_capacity(HOPS),
+            pending: Some(pending),
+            early_sent: 0,
+            closed: false,
+        };
         Ok((client, LinkMsg::Create { link, handshake }))
     }
 
@@ -909,6 +959,10 @@ impl CircuitClient {
         ensure!(self.pending.is_none(), "a Scallion handshake is already in progress");
         ensure!(!self.hops.is_empty(), "the Scallion guard handshake has not completed");
         ensure!(self.hops.len() < HOPS, "a Scallion circuit has exactly three hops");
+        ensure!(
+            self.early_sent < MAX_EARLY_CELLS,
+            "this Scallion circuit has no early cells left (an extend failed); build a fresh circuit"
+        );
         if self.hops.len() == 1 {
             ensure!(next.roles().middle, "the second Scallion hop must hold the middle role");
         } else {
@@ -928,15 +982,19 @@ impl CircuitClient {
         body.extend_from_slice(peer);
         body.extend_from_slice(&handshake);
         let target = self.hops.len() - 1;
-        let cell = self.seal_forward(target, CMD_EXTEND, &body)?;
+        let cell = self.seal_forward(target, CMD_EXTEND, &body, true)?;
         self.pending = Some(pending);
         Ok(cell)
     }
 
     /// Wrap `cmd` for hop `target`: its own layer innermost, then one
-    /// forwarding layer for every hop between it and the client.
-    fn seal_forward(&mut self, target: usize, cmd: u8, body: &[u8]) -> Result<LinkMsg> {
+    /// forwarding layer for every hop between it and the client. `early`
+    /// marks the cell as an early cell; only extends use it.
+    fn seal_forward(&mut self, target: usize, cmd: u8, body: &[u8], early: bool) -> Result<LinkMsg> {
         ensure!(target < self.hops.len(), "that Scallion hop is not established");
+        if early {
+            ensure!(self.early_sent < MAX_EARLY_CELLS, "no early Scallion cells left on this circuit");
+        }
         let mut plain = Vec::with_capacity(1 + body.len());
         plain.push(cmd);
         plain.extend_from_slice(body);
@@ -950,14 +1008,17 @@ impl CircuitClient {
             seq = self.hops[i].forward_seq.take()?;
             ciphertext = seal(&self.hops[i].transport, seq, &outer)?;
         }
-        Ok(LinkMsg::Cell { link: self.guard_link, seq, ciphertext })
+        if early {
+            self.early_sent += 1;
+        }
+        Ok(LinkMsg::Cell { link: self.guard_link, seq, early, ciphertext })
     }
 
     /// Send a payload to hop `hop` (0 = guard, 2 = exit).
     pub fn seal_data(&mut self, hop: usize, payload: &[u8]) -> Result<LinkMsg> {
         ensure!(!self.closed, "Scallion circuit is closed");
         ensure!(payload.len() <= MAX_DATA, "Scallion payload exceeds the cell limit");
-        self.seal_forward(hop, CMD_DATA, payload)
+        self.seal_forward(hop, CMD_DATA, payload, false)
     }
 
     /// Tear the circuit down. Send the returned message to the guard.
@@ -965,6 +1026,13 @@ impl CircuitClient {
         self.closed = true;
         self.pending = None;
         LinkMsg::Destroy { link: self.guard_link }
+    }
+
+    /// A relay misbehaved: the circuit cannot be trusted any more. The
+    /// caller should still send [`Self::destroy`] toward the guard.
+    fn fail(&mut self) {
+        self.closed = true;
+        self.pending = None;
     }
 
     fn finish_handshake(&mut self, reply: &[u8]) -> Result<ClientEvent> {
@@ -987,13 +1055,16 @@ impl CircuitClient {
             noise_static: pending.noise_static,
             transport,
             forward_seq: SendCounter::default(),
-            backward_replay: ReplayWindow::default(),
+            backward_recv: RecvCounter::default(),
         });
         Ok(ClientEvent::HopReady { hops: self.hops.len() })
     }
 
     /// Handle a message from the guard. An error means the message was
-    /// rejected; the circuit is still usable unless `is_closed`.
+    /// rejected; the circuit is still usable unless `is_closed`. A replay or
+    /// a guard layer that fails authentication changes nothing. A cell out
+    /// of order at any hop, or an inner layer that is stale or fails
+    /// authentication (a relay altered it), closes the circuit.
     pub fn handle(&mut self, msg: &LinkMsg) -> Result<ClientEvent> {
         ensure!(!self.closed, "Scallion circuit is closed");
         ensure!(msg.link() == self.guard_link, "Scallion message for a different circuit");
@@ -1007,18 +1078,34 @@ impl CircuitClient {
                 self.pending = None;
                 Ok(ClientEvent::Closed)
             }
-            LinkMsg::Cell { seq, ciphertext, .. } => {
+            LinkMsg::Cell { seq, early, ciphertext, .. } => {
+                ensure!(!*early, "early Scallion cell toward the client");
                 let mut seq = *seq;
                 let mut ciphertext = ciphertext.clone();
                 let mut hop = 0usize;
                 loop {
                     ensure!(hop < self.hops.len(), "Scallion cell from a hop that is not established");
-                    ensure!(
-                        self.hops[hop].backward_replay.would_accept(seq),
-                        "replayed or stale Scallion cell"
-                    );
-                    let plain = open(&self.hops[hop].transport, seq, &ciphertext)?;
-                    self.hops[hop].backward_replay.commit(seq);
+                    let order = self.hops[hop].backward_recv.check(seq);
+                    if order == SeqCheck::Old {
+                        if hop > 0 {
+                            self.fail();
+                        }
+                        bail!("replayed or stale Scallion cell from hop {hop}");
+                    }
+                    let plain = match open(&self.hops[hop].transport, seq, &ciphertext) {
+                        Ok(plain) => plain,
+                        Err(e) => {
+                            if hop > 0 {
+                                self.fail();
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if order == SeqCheck::Gap {
+                        self.fail();
+                        bail!("Scallion cell from hop {hop} out of order (a hop dropped or reordered cells); circuit closed");
+                    }
+                    self.hops[hop].backward_recv.advance();
                     let mut r = Reader::new(&plain);
                     match r.u8()? {
                         CMD_RELAYED => {
@@ -1132,11 +1219,20 @@ mod tests {
         queue: VecDeque<(String, String, LinkMsg)>,
         to_client: VecDeque<LinkMsg>,
         errors: Vec<String>,
+        /// Drop the next message from the first peer to the second: a
+        /// relay that silently discards a cell.
+        drop_once: Option<(String, String)>,
     }
 
     impl Net {
         fn new() -> Self {
-            Self { nodes: HashMap::new(), queue: VecDeque::new(), to_client: VecDeque::new(), errors: Vec::new() }
+            Self {
+                nodes: HashMap::new(),
+                queue: VecDeque::new(),
+                to_client: VecDeque::new(),
+                errors: Vec::new(),
+                drop_once: None,
+            }
         }
 
         /// Add a relay and return its verified descriptor.
@@ -1163,6 +1259,10 @@ mod tests {
 
         fn run(&mut self) {
             while let Some((from, to, msg)) = self.queue.pop_front() {
+                if self.drop_once.as_ref().is_some_and(|(f, t)| *f == from && *t == to) {
+                    self.drop_once = None;
+                    continue;
+                }
                 if to == CLIENT {
                     self.to_client.push_back(msg);
                     continue;
@@ -1435,50 +1535,188 @@ mod tests {
 
         // A flipped ciphertext bit is refused and does not burn the number.
         let good = client.seal_data(2, b"two").unwrap();
-        let LinkMsg::Cell { link, seq, mut ciphertext } = good.clone() else { unreachable!() };
+        let LinkMsg::Cell { link, seq, early, mut ciphertext } = good.clone() else { unreachable!() };
         ciphertext[3] ^= 0x40;
-        net.round(&mut client, guard.peer_id(), LinkMsg::Cell { link, seq, ciphertext });
+        net.round(&mut client, guard.peer_id(), LinkMsg::Cell { link, seq, early, ciphertext });
         assert_eq!(net.errors.len(), 2);
         net.round(&mut client, guard.peer_id(), good);
         assert_eq!(net.errors.len(), 2, "the genuine cell must still be accepted");
         assert_eq!(net.nodes[exit.peer_id()].delivered.len(), 2);
     }
 
-    #[test]
-    fn reordered_cells_are_accepted_once_each() {
-        let (mut net, mut client, [guard, _middle, exit]) = built();
-        let a = client.seal_data(2, b"a").unwrap();
-        let b = client.seal_data(2, b"b").unwrap();
-        let c = client.seal_data(2, b"c").unwrap();
-        for cell in [c.clone(), a.clone(), b.clone()] {
-            net.round(&mut client, guard.peer_id(), cell);
-        }
-        assert!(net.errors.is_empty(), "{:?}", net.errors);
-        assert_eq!(net.nodes[exit.peer_id()].delivered, vec![b"c".to_vec(), b"a".to_vec(), b"b".to_vec()]);
-        for cell in [a, b, c] {
-            net.round(&mut client, guard.peer_id(), cell);
-        }
-        assert_eq!(net.errors.len(), 3);
-        assert_eq!(net.nodes[exit.peer_id()].delivered.len(), 3);
+    /// The guard's circuit on this net (the guard holds exactly one).
+    fn guard_circuit<'a>(net: &'a Net, guard: &VerifiedRelay) -> &'a RelayCircuit {
+        net.nodes[guard.peer_id()].circuits.values().next().unwrap()
     }
 
     #[test]
-    fn replay_window_edges() {
-        let mut w = ReplayWindow::default();
-        assert!(w.would_accept(0));
-        w.commit(0);
-        assert!(!w.would_accept(0));
-        w.commit(100);
-        assert!(w.would_accept(99));
-        assert!(w.would_accept(100 - (REPLAY_WINDOW - 1)));
-        assert!(!w.would_accept(100 - REPLAY_WINDOW), "older than the window");
-        assert!(!w.would_accept(0));
-        w.commit(99);
-        assert!(!w.would_accept(99));
-        assert!(!w.would_accept(100));
-        w.commit(100 + REPLAY_WINDOW + 5);
-        assert!(!w.would_accept(100), "window moved past it");
-        assert!(w.would_accept(100 + REPLAY_WINDOW + 4));
+    fn swapped_forward_cells_close_the_circuit() {
+        let (mut net, mut client, [guard, _middle, exit]) = built();
+        let a = client.seal_data(2, b"a").unwrap();
+        let b = client.seal_data(2, b"b").unwrap();
+        // b arrives first: it is authentic but out of order.
+        net.round(&mut client, guard.peer_id(), b);
+        assert_eq!(net.errors.len(), 1, "{:?}", net.errors);
+        assert!(net.errors[0].contains("out of order"), "{:?}", net.errors);
+        assert!(guard_circuit(&net, &guard).is_closed());
+        net.round(&mut client, guard.peer_id(), a);
+        assert_eq!(net.errors.len(), 2);
+        assert!(net.nodes[exit.peer_id()].delivered.is_empty(), "nothing is delivered out of order");
+    }
+
+    #[test]
+    fn a_relay_dropping_a_forward_cell_is_detected() {
+        let (mut net, mut client, [guard, middle, exit]) = built();
+        let a = client.seal_data(2, b"a").unwrap();
+        let b = client.seal_data(2, b"b").unwrap();
+        // The guard accepts a but silently drops it instead of forwarding.
+        net.drop_once = Some((guard.peer_id().to_string(), middle.peer_id().to_string()));
+        net.round(&mut client, guard.peer_id(), a);
+        assert!(net.errors.is_empty(), "{:?}", net.errors);
+        net.round(&mut client, guard.peer_id(), b);
+        // The middle sees the gap and closes; b is never delivered.
+        assert_eq!(net.errors.len(), 1, "{:?}", net.errors);
+        assert!(net.errors[0].contains("out of order"), "{:?}", net.errors);
+        assert!(net.nodes[middle.peer_id()].circuits.values().next().unwrap().is_closed());
+        assert!(net.nodes[exit.peer_id()].delivered.is_empty());
+    }
+
+    /// The exit sends two cells back; returns them as the client receives
+    /// them (or fewer, if the net dropped one).
+    fn two_replies(net: &mut Net, exit: &VerifiedRelay) -> Vec<LinkMsg> {
+        for payload in [b"one".as_slice(), b"two".as_slice()] {
+            let exit_node = net.nodes.get_mut(exit.peer_id()).unwrap();
+            let (prev, circuit) = exit_node.circuits.iter_mut().next().unwrap();
+            let reply = circuit.send_data(payload).unwrap();
+            let prev_peer = prev.0.clone();
+            net.send(exit.peer_id(), &prev_peer, reply);
+            net.run();
+        }
+        net.to_client.drain(..).collect()
+    }
+
+    #[test]
+    fn a_relay_dropping_a_backward_cell_is_detected() {
+        let (mut net, mut client, [guard, middle, exit]) = built();
+        net.drop_once = Some((middle.peer_id().to_string(), guard.peer_id().to_string()));
+        let replies = two_replies(&mut net, &exit);
+        assert_eq!(replies.len(), 1);
+        // The guard layer is in order (the guard never saw the dropped
+        // cell), but the middle's layer has a gap.
+        let err = client.handle(&replies[0]).unwrap_err().to_string();
+        assert!(err.contains("out of order"), "{err}");
+        assert!(client.is_closed());
+    }
+
+    #[test]
+    fn swapped_backward_cells_close_the_circuit() {
+        let (mut net, mut client, [_guard, _middle, exit]) = built();
+        let replies = two_replies(&mut net, &exit);
+        assert_eq!(replies.len(), 2);
+        assert!(client.handle(&replies[1]).is_err());
+        assert!(client.is_closed());
+        assert!(client.handle(&replies[0]).is_err(), "nothing is delivered after the gap");
+        // In order, the same two cells are delivered.
+        let (mut net, mut client, [_guard, _middle, exit]) = built();
+        let replies = two_replies(&mut net, &exit);
+        assert_eq!(client.handle(&replies[0]).unwrap(), ClientEvent::Data { hop: 2, payload: b"one".to_vec() });
+        assert_eq!(client.handle(&replies[1]).unwrap(), ClientEvent::Data { hop: 2, payload: b"two".to_vec() });
+        assert!(client.handle(&replies[1]).is_err(), "a replay is refused");
+        assert!(!client.is_closed(), "a replay at the guard layer does not close the circuit");
+    }
+
+    #[test]
+    fn recv_counter_accepts_exactly_the_next_number() {
+        let mut c = RecvCounter::default();
+        assert_eq!(c.check(0), SeqCheck::Next);
+        assert_eq!(c.check(1), SeqCheck::Gap);
+        c.advance();
+        assert_eq!(c.check(0), SeqCheck::Old);
+        assert_eq!(c.check(1), SeqCheck::Next);
+        assert_eq!(c.check(u64::MAX), SeqCheck::Gap);
+    }
+
+    /// An `Extend` body toward `target`, with a dummy handshake.
+    fn extend_body(target: &str) -> Vec<u8> {
+        let mut body = random_link().to_vec();
+        body.push(target.len() as u8);
+        body.extend_from_slice(target.as_bytes());
+        body.extend_from_slice(&[0u8; HS_MSG_LEN]);
+        body
+    }
+
+    #[test]
+    fn honest_relays_refuse_a_fourth_hop_and_loops() {
+        // A full circuit has used both early cells at the guard. A hostile
+        // client tries to extend the exit back to the guard: the start of
+        // a loop G -> M -> E -> G -> M ...
+        let (mut net, mut client, [guard, middle, exit]) = built();
+        assert!(client.extend(&guard).is_err(), "the client API refuses a fourth hop");
+        // Hand-built, marked early: the guard counts a third early cell
+        // and closes the circuit before forwarding anything.
+        client.early_sent = 0;
+        let cell = client.seal_forward(2, CMD_EXTEND, &extend_body(guard.peer_id()), true).unwrap();
+        net.round(&mut client, guard.peer_id(), cell);
+        assert_eq!(net.errors.len(), 1, "{:?}", net.errors);
+        assert!(net.errors[0].contains("too many early"), "{:?}", net.errors);
+        assert!(guard_circuit(&net, &guard).is_closed());
+        assert_eq!(net.nodes[guard.peer_id()].circuits.len(), 1, "no second circuit at the guard");
+
+        // Hand-built, not early: the guard and middle forward it and the
+        // exit refuses an extend outside an early cell.
+        let (mut net, mut client, [guard, _middle, exit2]) = built();
+        let cell = client.seal_forward(2, CMD_EXTEND, &extend_body(guard.peer_id()), false).unwrap();
+        net.round(&mut client, guard.peer_id(), cell);
+        assert_eq!(net.errors.len(), 1, "{:?}", net.errors);
+        assert!(net.errors[0].contains("outside an early cell"), "{:?}", net.errors);
+        let ec = net.nodes[exit2.peer_id()].circuits.values().next().unwrap();
+        assert!(ec.next_hop().is_none());
+        assert_eq!(net.nodes[guard.peer_id()].circuits.len(), 1, "no second circuit at the guard");
+        let _ = (middle, exit);
+    }
+
+    #[test]
+    fn a_loop_through_three_relays_cannot_be_built() {
+        // Relays that hold every role, and a client that ignores its own
+        // path rules: extend A -> B -> C -> A -> B ... over and over. The
+        // first relay caps early cells, so the path stops at three hops.
+        let all = RelayRoles { guard: true, middle: true, exit: true };
+        let mut net = Net::new();
+        let relays = [net.add(all), net.add(all), net.add(all)];
+        let (mut client, create) = CircuitClient::start(&relays[0]).unwrap();
+        net.round(&mut client, relays[0].peer_id(), create);
+        let mut built_hops = 1;
+        for step in 1..30 {
+            let target = &relays[step % 3];
+            // A hostile client: a real handshake toward the target, and an
+            // early-cell budget it resets itself.
+            let link = random_link();
+            let (pending, handshake) = begin_handshake(target, &link).unwrap();
+            let mut body = link.to_vec();
+            body.push(target.peer_id().len() as u8);
+            body.extend_from_slice(target.peer_id().as_bytes());
+            body.extend_from_slice(&handshake);
+            client.pending = Some(pending);
+            client.early_sent = 0;
+            let real = client.seal_forward(client.hops.len() - 1, CMD_EXTEND, &body, true).unwrap();
+            let before = net.errors.len();
+            net.send(CLIENT, relays[0].peer_id(), real);
+            net.run();
+            let mut ready = false;
+            while let Some(reply) = net.to_client.pop_front() {
+                if let Ok(ClientEvent::HopReady { hops }) = client.handle(&reply) {
+                    built_hops = hops;
+                    ready = true;
+                }
+            }
+            if !ready || net.errors.len() > before {
+                break;
+            }
+        }
+        assert!(built_hops <= HOPS, "built {built_hops} hops");
+        // Every relay carries at most a few circuits: no amplification.
+        let total: usize = net.nodes.values().map(|n| n.circuits.len()).sum();
+        assert!(total <= HOPS, "{total} circuits across three relays");
     }
 
     #[test]
@@ -1517,27 +1755,37 @@ mod tests {
         assert!(client.seal_data(2, &vec![0u8; MAX_DATA + 1]).is_err());
     }
 
-    #[test]
-    fn relay_refuses_a_second_extend_and_loops() {
+    /// A client with one hop established at a lone guard circuit.
+    fn one_hop() -> (CircuitClient, RelayCircuit, String, String) {
         let (identity, key, signed) = relay(GUARD);
         let guard = signed.verify(NOW).unwrap();
         let local = identity.public().to_peer_id().to_string();
         let (mut client, create) = CircuitClient::start(&guard).unwrap();
         let prev = Keypair::generate_ed25519().public().to_peer_id().to_string();
-        let (mut circuit, created) = RelayCircuit::accept(&key, &local, &prev, &create).unwrap();
+        let (circuit, created) = RelayCircuit::accept(&key, &local, &prev, &create).unwrap();
         client.handle(&created).unwrap();
+        (client, circuit, local, prev)
+    }
 
+    #[test]
+    fn relay_refuses_a_second_extend_and_loops() {
         // Extending back to the previous hop or to itself is refused. Build
         // the cells by hand: the client API will not produce them.
-        for target in [prev.clone(), local.clone()] {
-            let mut body = random_link().to_vec();
-            body.push(target.len() as u8);
-            body.extend_from_slice(target.as_bytes());
-            body.extend_from_slice(&[0u8; HS_MSG_LEN]);
-            let cell = client.seal_forward(0, CMD_EXTEND, &body).unwrap();
+        for back in [true, false] {
+            let (mut client, mut circuit, local, prev) = one_hop();
+            let target = if back { prev } else { local };
+            let cell = client.seal_forward(0, CMD_EXTEND, &extend_body(&target), true).unwrap();
             assert!(circuit.handle_prev(&cell).is_err());
             assert!(circuit.next_hop().is_none());
+            assert!(!circuit.is_closed(), "a refused command does not close the circuit");
         }
+
+        // An extend outside an early cell is refused.
+        let (mut client, mut circuit, _, _) = one_hop();
+        let other = Keypair::generate_ed25519().public().to_peer_id().to_string();
+        let cell = client.seal_forward(0, CMD_EXTEND, &extend_body(&other), false).unwrap();
+        assert!(circuit.handle_prev(&cell).unwrap_err().to_string().contains("outside an early cell"));
+        assert!(circuit.next_hop().is_none());
 
         // One extend is allowed; a second one is not.
         let (_, _, signed_mid) = relay(MIDDLE);
@@ -1545,18 +1793,17 @@ mod tests {
         let cell = client.extend(&middle).unwrap();
         let actions = circuit.handle_prev(&cell).unwrap();
         assert!(matches!(&actions[0], RelayAction::ToNext { peer_id, msg: LinkMsg::Create { .. } } if peer_id == middle.peer_id()));
-        let mut body = random_link().to_vec();
-        let other = Keypair::generate_ed25519().public().to_peer_id().to_string();
-        body.push(other.len() as u8);
-        body.extend_from_slice(other.as_bytes());
-        body.extend_from_slice(&[0u8; HS_MSG_LEN]);
-        let cell = client.seal_forward(0, CMD_EXTEND, &body).unwrap();
+        client.pending = None;
+        let cell = client.seal_forward(0, CMD_EXTEND, &extend_body(&other), true).unwrap();
         assert!(circuit.handle_prev(&cell).is_err());
 
         // A message claiming to come from the next hop must come from it.
         let (_, link) = circuit.next_hop().map(|(p, l)| (p.to_string(), l)).unwrap();
         let fake = LinkMsg::Created { link, handshake: vec![0u8; HS_MSG_LEN] };
         assert!(circuit.handle_next(&other, &fake).is_err());
+        // Cells from the next hop may never be early.
+        let early_back = LinkMsg::Cell { link, seq: 0, early: true, ciphertext: vec![0u8; 32] };
+        assert!(circuit.handle_next(middle.peer_id(), &early_back).is_err());
     }
 
     #[test]
@@ -1624,7 +1871,7 @@ mod tests {
         // A cell sealed on one circuit, relabelled onto the other circuit's
         // link, fails authentication: the keys are per handshake.
         let LinkMsg::Cell { seq, ciphertext, .. } = first.seal_data(2, b"mine").unwrap() else { unreachable!() };
-        let relabelled = LinkMsg::Cell { link: second.guard_link, seq: seq + 1000, ciphertext };
+        let relabelled = LinkMsg::Cell { link: second.guard_link, seq: seq + 1000, early: false, ciphertext };
         let before = net.errors.len();
         net.round(&mut second, guard.peer_id(), relabelled);
         assert_eq!(net.errors.len(), before + 1);
@@ -1637,8 +1884,9 @@ mod tests {
         let msgs = [
             LinkMsg::Create { link, handshake: vec![7u8; HS_MSG_LEN] },
             LinkMsg::Created { link, handshake: vec![9u8; HS_MSG_LEN] },
-            LinkMsg::Cell { link, seq: 42, ciphertext: vec![1u8; 64] },
+            LinkMsg::Cell { link, seq: 42, early: false, ciphertext: vec![1u8; 64] },
             LinkMsg::Destroy { link },
+            LinkMsg::Cell { link, seq: 7, early: true, ciphertext: vec![2u8; 64] },
         ];
         for msg in &msgs {
             assert_eq!(&LinkMsg::decode(&msg.encode()).unwrap(), msg);
@@ -1654,9 +1902,16 @@ mod tests {
         // A cell whose declared length is over the limit is refused before
         // any allocation of that size.
         let mut huge = msgs[2].encode();
-        let at = 4 + 1 + 16 + 8;
+        let at = 4 + 1 + 16 + 1 + 8;
         huge[at..at + 4].copy_from_slice(&(u32::MAX).to_be_bytes());
         assert!(LinkMsg::decode(&huge).is_err());
         assert!(LinkMsg::decode(&vec![0u8; MAX_CELL + 65]).is_err());
+        // Unknown cell flags are refused, and so is a v1 message.
+        let mut flags = msgs[2].encode();
+        flags[4 + 1 + 16] = 0x02;
+        assert!(LinkMsg::decode(&flags).is_err());
+        let mut v1 = msgs[3].encode();
+        v1[..4].copy_from_slice(b"SC1L");
+        assert!(LinkMsg::decode(&v1).is_err());
     }
 }

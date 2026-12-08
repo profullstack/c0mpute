@@ -1,4 +1,4 @@
-# Scallion circuit handshake (experimental, v1)
+# Scallion circuit handshake (experimental, link v2)
 
 **Status:** a state machine with unit tests, now carried over libp2p streams
 by the experimental, off-by-default link layer
@@ -71,16 +71,21 @@ explicit 64-bit sequence number used as the nonce.
 Between two adjacent peers of a circuit:
 
 ```
-"SC1L" | type(1) | link_id(16) | body
+"SC2L" | type(1) | link_id(16) | body
 
-1 Create   handshake(48)            toward the relay being added
-2 Created  handshake(48)            back toward the client
-3 Cell     seq(8) | len(4) | ct     one encrypted layer
-4 Destroy                           tear down on this link
+1 Create   handshake(48)                        toward the relay being added
+2 Created  handshake(48)                        back toward the client
+3 Cell     flags(1) | seq(8) | len(4) | ct      one encrypted layer
+4 Destroy                                       tear down on this link
 ```
 
 `link_id` is random and chosen by the client for each link, so the three links
 of a circuit carry three unrelated ids.
+
+`flags` bit 0 is `early` (Tor's RELAY_EARLY); every other bit must be zero.
+v1 (`"SC1L"`, no flags byte) is not accepted: a v1 message fails to decode,
+and the link protocol id moved to `/c0mpute/scallion/link/2`, so v1 and v2
+peers refuse each other cleanly instead of misreading cells.
 
 ## Layers
 
@@ -127,12 +132,44 @@ A relay refuses a second `Extend`, an `Extend` to itself or back to the peer
 the circuit came from, and any message "from the next hop" that does not come
 from that peer on that link.
 
+## Path length (early cells)
+
+The client's three-hop rule alone does not bind a hostile client, which
+could otherwise extend A -> B -> C -> A -> ... through honest relays and
+multiply its traffic once per hop (an internal review showed a 30-hop loop
+over three relays and 16x amplification). Relays enforce the bound
+themselves, as Tor does with RELAY_EARLY:
+
+- the client marks a cell `early` only when it carries an `Extend`;
+- a relay forwarding a cell copies its `early` flag to the next hop;
+- a relay counts authentic early cells from the previous hop per circuit and
+  closes the circuit at the third (`MAX_EARLY_CELLS` = 2 = hops - 1);
+- a relay accepts `Extend` only inside an early cell;
+- cells toward the client are never early; one that is, is refused.
+
+The first honest relay on the path therefore passes at most two extends, so
+no path through it is longer than three hops. The flag is outside the AEAD:
+a hop can strip it (the extend then fails, which it could cause anyway) or
+add it (the next relay's count still caps it).
+
+A failed extend also uses an early cell. A client may retry an extend while
+it has early cells left; after that it must build a fresh circuit.
+
 ## Replay and ordering
 
-Receivers keep a 64-wide sliding window per hop and direction: each sequence
-number is accepted once, in any order, within 64 of the newest. A cell that
-fails authentication does not advance the window, so an attacker cannot burn
-numbers. Senders never reuse a number and refuse to continue at exhaustion.
+Links are ordered libp2p streams, so every receiver accepts exactly the next
+sequence number per hop and direction. A lower number is a replay and is
+refused. A cell that fails authentication is refused and changes nothing, so
+an attacker cannot burn numbers. An authentic cell with a higher number means
+a hop dropped or reordered cells: the circuit is closed (the relay tears it
+down both ways, the client fails it and sends `Destroy`). An authentic cell
+always uses its number, even when its command is refused. At the client, an
+inner layer that is stale or fails authentication also closes the circuit,
+because only a relay can have altered it. Senders never reuse a number and
+refuse to continue at exhaustion.
+
+(v1 used a 64-wide sliding window, which let a guard or middle silently drop
+or reorder stream data; the stream layer has no sequence numbers of its own.)
 
 ## Limits enforced
 
@@ -142,32 +179,32 @@ ports. Oversized or truncated input is rejected before allocation.
 
 ## Relay limits
 
-`c0mpute_net::scallion_relay::RelayTable` holds every circuit one relay
-carries and enforces what a relay needs before it can face the network. Like
-the handshake it is a state machine: the caller passes each message with the
-authenticated peer id it arrived from and the current time.
+The live relay is `c0mpute_net::scallion_link` and its limits are
+`LinkLimits` (an earlier, never-wired `scallion_relay::RelayTable` was
+removed). What it enforces, defaults shown:
 
 | Limit | Default | Effect |
 |---|---|---|
-| circuits in total | 1024 | further `Create`s are refused |
+| circuits in total | 512 | further `Create`s are refused |
 | circuits per previous peer | 16 | one peer cannot fill the table |
-| `Create`s per peer | 20 per 10 s | a refused `Create` costs no handshake |
-| idle timeout | 120 s | the circuit is destroyed toward both sides |
-| extend timeout | 15 s | the client gets `ExtendFailed`; the circuit stays |
+| `Create`s per peer | 20 per 10 s | checked first; a refused `Create` costs no handshake |
+| link streams total / inbound / per peer | 64 / 48 / 4 | inbound links never take the outbound slots extends need |
+| frames queued per link | 96 | when full, the circuit holding the most frames on that link is destroyed |
+| idle timeout | 300 s | the circuit is destroyed toward both sides |
+| handshake / extend timeout | 20 s | the client gets `ExtendFailed`; the circuit stays |
 
 The defaults are starting points, not measured values. A link id must be
-unique per peer in both directions; an `Extend` that would reuse one fails. A
-cell that fails authentication does not refresh the idle timer, so garbage
+unique per peer in both directions; an `Extend` that would reuse one fails.
+Only an authenticated message refreshes a circuit's idle timer, so garbage
 cannot keep a circuit open. When a peer disconnects, every circuit through it
-is torn down and the other side is told.
+is torn down and the other side is told. Full detail:
+[scallion-link.md](scallion-link.md).
 
 ## What this does not do
 
-- No transport. Nothing here sends a byte; the caller moves messages.
-- No streams, flow control, padding, rekeying or cover traffic.
-- No exit. `Data` is opaque; connecting it to
-  [`scallion_exit`](scallion-exit-policy.md) and a stream protocol is the next
-  slice.
+- No transport here. This module sends nothing; `scallion_link` moves the
+  messages and `scallion_stream` adds streams and flow control.
+- No padding, rekeying or cover traffic.
 - No revocation. Descriptor publication in the capability ad and relay key
   persistence are in [scallion-participation.md](scallion-participation.md);
   that slice only advertises and verifies, it relays nothing.
@@ -184,9 +221,12 @@ A simulated three-relay network checks: a full build and data both ways; that
 the guard never sees the exit's id or the payload and the exit never sees the
 guard's; distinct link ids; descriptor round-trip, tampering, expiry, wrong
 signer and bad content; a relay holding the wrong key; a handshake aimed at a
-different peer id; replayed, tampered and reordered cells; path rules; extend
-refusals; extend failure and retry; teardown from both ends; key separation
-between circuits; and malformed link messages.
+different peer id; replayed and tampered cells; dropped or swapped cells in
+both directions closing the circuit; path rules; extend refusals (including
+an extend outside an early cell); a fourth extend and a loop through three
+relays refused by honest relays; extend failure and retry; teardown from both
+ends; key separation between circuits; and malformed link messages (unknown
+flags, v1 magic).
 
 ## Next
 

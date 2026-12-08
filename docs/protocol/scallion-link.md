@@ -1,4 +1,4 @@
-# Scallion link, stream layers and SOCKS5 client (experimental, v1)
+# Scallion link, stream layers and SOCKS5 client (experimental, link v2)
 
 **Status:** implemented, tested in one process on loopback libp2p swarms,
 and run across three hosts on two networks with leak and chaos checks
@@ -38,9 +38,16 @@ says.
 
 ## Links
 
-Protocol id `/c0mpute/scallion/link/1`, one libp2p stream per link, inside a
+Protocol id `/c0mpute/scallion/link/2`, one libp2p stream per link, inside a
 connection libp2p Noise already authenticates: the peer id a message arrives
 from is the peer that sent it.
+
+v2 (this version) added the `early` flag on cells, which lets relays bound
+path length, and strict in-order sequence numbers
+([handshake](scallion-handshake.md)). v1 nodes do not negotiate `link/2` and
+cannot decode v2 messages, so mixed versions fail to build circuits instead
+of misreading each other; every carrying node must run v2. The multi-host
+results predate v2 and need a re-run.
 
 ```
 frame = len(4, big-endian) | LinkMsg            1 <= len <= MAX_FRAME
@@ -62,20 +69,39 @@ Every value a peer can make the relay hold or wait for is capped
 
 | Bound | Default |
 |---|---|
-| link streams, total / per peer | 64 / 4 |
+| link streams, total / inbound / per peer | 64 / 48 / 4 |
 | circuits, total / per previous hop | 512 / 16 |
-| frames queued per link | 128 |
+| `Create`s per peer | 20 per 10 s |
+| frames queued per link | 96 |
 | exit streams per circuit | 8 |
+| undeliverable stream cells per circuit | 256 |
 | handshake timeout (silent link, unopened next hop, unanswered extend) | 20 s |
 | idle timeout per circuit | 300 s |
 | write timeout per frame | 30 s |
 
-A frame that does not fit its link's queue destroys that circuit instead of
-buffering more. Worst-case queued bytes are `max_links * link_queue *
-MAX_FRAME`, about 137 MiB at the defaults; per-circuit state is a few hundred
-bytes plus, at an exit, at most 8 streams of 16 cells. An extend whose link id
-toward the next peer is already in use is refused, so one circuit cannot
-capture another's answers.
+Inbound links are capped below the total, so peers opening streams to a relay
+can never take the slots it needs to open outbound links and extend circuits.
+
+The `Create` rate is checked before anything else, so a refused `Create`
+costs no X25519 operation. Only a message that authenticated refreshes a
+circuit's idle timer.
+
+Many circuits share one link (a relay reuses its outbound link to a next
+hop). Each link counts how many queued frames belong to each circuit. When a
+frame does not fit, the circuit holding the most frames on that link is
+destroyed and its queued frames are discarded, not whichever circuit sent
+next; so one circuit flooding a shared link destroys itself, not its
+neighbours. Worst-case queued bytes are `max_links * 2 * link_queue *
+MAX_FRAME` (the factor 2 covers discarded frames still in the channel), about
+196 MiB at the defaults; per-circuit state is a few hundred bytes plus, at an
+exit, at most 8 streams of 16 cells.
+
+Stream cells a hop cannot act on (data or credit for a stream it does not
+hold, `Begin` at a relay that is not an exit, garbage) are counted per
+circuit; past 256 the circuit is destroyed. An extend whose link id toward
+the next peer is already in use is refused, so one circuit cannot capture
+another's answers. A circuit the handshake layer closed (cells dropped or
+reordered, too many early cells) is torn down toward both sides.
 
 ## Stream layer
 
@@ -127,7 +153,13 @@ in one process:
   carrying on does not serve the protocol as guard or middle;
 - per-peer circuit caps, idle timeout end to end, silent-link and silent-extend
   handshake timeouts, oversized frames, and flow control over three windows of
-  data.
+  data;
+- `Create`s over the per-peer rate are refused; garbage cells on the guard
+  link do not keep an idle circuit alive; two attacker identities holding
+  every inbound slot they can get do not stop an honest circuit from
+  extending (outbound slots are reserved); and on a full shared link queue
+  the circuit holding the most frames is the one destroyed, never an honest
+  circuit that sent next (unit test of the queue accounting).
 
 `scallion_socks` tests put the SOCKS5 client on the same kind of client and
 three relays, with a TCP echo server on loopback:
