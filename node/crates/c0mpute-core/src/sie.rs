@@ -49,10 +49,8 @@ pub const TASK_TAG_PREFIX: &str = "c0mpute:sie:task:";
 
 /// The SIE release the node runs. Images are pinned by digest, never a tag.
 pub const SIE_VERSION: &str = "v0.11.7";
-pub const CPU_IMAGE: &str =
-    "ghcr.io/superlinked/sie-server@sha256:547d8a6ec2fb393f4c5a15788ae0e5479092137353fae7b41cbc979e2f169ca6";
-pub const CUDA_IMAGE: &str =
-    "ghcr.io/superlinked/sie-server@sha256:d665e0dbaf7ddbdbd062fae0efbb4c8cf96ca9c19737471b2d9c2b5db2f5256c";
+pub const CPU_IMAGE: &str = "ghcr.io/superlinked/sie-server@sha256:547d8a6ec2fb393f4c5a15788ae0e5479092137353fae7b41cbc979e2f169ca6";
+pub const CUDA_IMAGE: &str = "ghcr.io/superlinked/sie-server@sha256:d665e0dbaf7ddbdbd062fae0efbb4c8cf96ca9c19737471b2d9c2b5db2f5256c";
 pub const CONTAINER: &str = "c0mpute-sie";
 pub const DEFAULT_PORT: u16 = 18080;
 
@@ -174,7 +172,14 @@ pub fn model(id: &str) -> Option<&'static Model> {
 
 /// Licenses c0mpute may sell inference on. Anything else stays out.
 pub fn license_is_commercial(license: &str) -> bool {
-    const OK: &[&str] = &["apache-2.0", "mit", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0", "cdla-permissive-2.0"];
+    const OK: &[&str] = &[
+        "apache-2.0",
+        "mit",
+        "bsd-2-clause",
+        "bsd-3-clause",
+        "cc-by-4.0",
+        "cdla-permissive-2.0",
+    ];
     let l = license.trim().to_ascii_lowercase();
     !l.is_empty() && l.split('+').all(|part| OK.contains(&part.trim()))
 }
@@ -195,30 +200,57 @@ pub struct Spec {
 pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String> {
     let obj = spec.as_object().ok_or("spec must be a JSON object")?;
     if obj.get("v").and_then(Value::as_u64) != Some(1) {
-        return Err(format!("unsupported {} spec version (want v: 1)", task.workload()));
+        return Err(format!(
+            "unsupported {} spec version (want v: 1)",
+            task.workload()
+        ));
     }
-    let id = obj.get("model").and_then(Value::as_str).ok_or("spec needs a model")?;
-    let model = model(id).ok_or_else(|| format!("model {id:?} is not served on c0mpute (see https://c0mpute.com/sie-models.json)"))?;
+    let id = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or("spec needs a model")?;
+    let model = model(id).ok_or_else(|| {
+        format!("model {id:?} is not served on c0mpute (see https://c0mpute.com/sie-models.json)")
+    })?;
     if !model.serves(task) {
         return Err(format!("model {id} does not do {}", task.name()));
     }
-    let request = obj.get("request").ok_or("spec needs a request (the SIE request body)")?;
+    let request = obj
+        .get("request")
+        .ok_or("spec needs a request (the SIE request body)")?;
     let req = request.as_object().ok_or("request must be a JSON object")?;
-    let items = req.get("items").and_then(Value::as_array).ok_or("request.items must be an array")?;
+    let items = req
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or("request.items must be an array")?;
     if items.is_empty() || items.len() > task.max_items() {
-        return Err(format!("request.items must hold 1 to {} items", task.max_items()));
+        return Err(format!(
+            "request.items must hold 1 to {} items",
+            task.max_items()
+        ));
     }
     if !items.iter().all(Value::is_object) {
-        return Err("each item must be an object ({\"text\": ...}, {\"images\": [...]}, ...)".into());
+        return Err(
+            "each item must be an object ({\"text\": ...}, {\"images\": [...]}, ...)".into(),
+        );
     }
     if task == Task::Score && !req.get("query").is_some_and(Value::is_object) {
         return Err("a score request needs a query item".into());
     }
-    let size = serde_json::to_vec(spec).map(|b| b.len()).unwrap_or(usize::MAX);
+    let size = serde_json::to_vec(spec)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
     if size > crate::workflow::MAX_SPEC_BYTES {
-        return Err(format!("spec is over the {}-byte limit", crate::workflow::MAX_SPEC_BYTES));
+        return Err(format!(
+            "spec is over the {}-byte limit",
+            crate::workflow::MAX_SPEC_BYTES
+        ));
     }
-    Ok(Spec { task, model, request: request.clone() })
+    Ok(Spec {
+        task,
+        model,
+        request: request.clone(),
+    })
 }
 
 /// The capability tags a job for `task` needs.
@@ -308,7 +340,9 @@ impl SieConfig {
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.cache_dir.clone().unwrap_or_else(|| sie_root().join("hf"))
+        self.cache_dir
+            .clone()
+            .unwrap_or_else(|| sie_root().join("hf"))
     }
 
     pub fn cache_max_bytes(&self) -> u64 {
@@ -422,17 +456,28 @@ pub fn gate_reason(
         return Some("turned off (C0MPUTE_SIE=0 or [sie] enabled = false)".into());
     }
     if os_arch != ("linux", "x86_64") {
-        return Some(format!("SIE images are linux/amd64 only (this box is {}/{})", os_arch.0, os_arch.1));
+        return Some(format!(
+            "SIE images are linux/amd64 only (this box is {}/{})",
+            os_arch.0, os_arch.1
+        ));
     }
     if !docker {
         return Some("docker is not reachable by this user".into());
     }
     if total_ram < config.min_ram_gb.saturating_mul(GIB) {
-        return Some(format!("{} GB RAM, needs {} GB", total_ram / GIB, config.min_ram_gb));
+        return Some(format!(
+            "{} GB RAM, needs {} GB",
+            total_ram / GIB,
+            config.min_ram_gb
+        ));
     }
     // A cache already on disk counts: it is the space SIE needs.
     if free_disk.saturating_add(cache_bytes) < config.min_free_disk_gb.saturating_mul(GIB) {
-        return Some(format!("{} GB free disk, needs {} GB", free_disk / GIB, config.min_free_disk_gb));
+        return Some(format!(
+            "{} GB free disk, needs {} GB",
+            free_disk / GIB,
+            config.min_free_disk_gb
+        ));
     }
     None
 }
@@ -440,7 +485,9 @@ pub fn gate_reason(
 /// The cap the cache is held to now: the configured cap, but never so much
 /// that the disk drops under [`DISK_HEADROOM`] free.
 pub fn effective_cache_cap(config: &SieConfig, free_disk: u64, cache_bytes: u64) -> u64 {
-    let room = free_disk.saturating_add(cache_bytes).saturating_sub(DISK_HEADROOM);
+    let room = free_disk
+        .saturating_add(cache_bytes)
+        .saturating_sub(DISK_HEADROOM);
     config.cache_max_bytes().min(room)
 }
 
@@ -473,7 +520,11 @@ async fn docker(args: &[&str], timeout: Duration) -> Result<String> {
         .with_context(|| "run docker".to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("docker {}: {}", args.first().unwrap_or(&""), err.trim().lines().last().unwrap_or("failed"));
+        bail!(
+            "docker {}: {}",
+            args.first().unwrap_or(&""),
+            err.trim().lines().last().unwrap_or("failed")
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -481,7 +532,12 @@ async fn docker(args: &[&str], timeout: Duration) -> Result<String> {
 /// The container's image reference and whether it runs, if it exists.
 async fn inspect_container() -> Option<(String, bool)> {
     let out = docker(
-        &["inspect", "--format", "{{.Config.Image}}|{{.State.Running}}", CONTAINER],
+        &[
+            "inspect",
+            "--format",
+            "{{.Config.Image}}|{{.State.Running}}",
+            CONTAINER,
+        ],
         Duration::from_secs(20),
     )
     .await
@@ -492,13 +548,16 @@ async fn inspect_container() -> Option<(String, bool)> {
 
 /// The host port the container publishes 8080 on.
 async fn container_port() -> Option<u16> {
-    let out = docker(&["port", CONTAINER, "8080/tcp"], Duration::from_secs(20)).await.ok()?;
+    let out = docker(&["port", CONTAINER, "8080/tcp"], Duration::from_secs(20))
+        .await
+        .ok()?;
     parse_published_port(&out)
 }
 
 /// `127.0.0.1:18080` (one line per binding) -> 18080.
 pub fn parse_published_port(out: &str) -> Option<u16> {
-    out.lines().find_map(|l| l.trim().rsplit_once(':').and_then(|(_, p)| p.parse().ok()))
+    out.lines()
+        .find_map(|l| l.trim().rsplit_once(':').and_then(|(_, p)| p.parse().ok()))
 }
 
 fn free_port(from: u16) -> Option<u16> {
@@ -516,7 +575,15 @@ fn user_spec() -> String {
 }
 
 /// The `docker run` arguments for the SIE container.
-pub fn run_args(image: &str, port: u16, cache: &Path, memory_mib: u64, cpus: usize, user: &str, gpu: bool) -> Vec<String> {
+pub fn run_args(
+    image: &str,
+    port: u16,
+    cache: &Path,
+    memory_mib: u64,
+    cpus: usize,
+    user: &str,
+    gpu: bool,
+) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "run".into(),
         "-d".into(),
@@ -578,9 +645,13 @@ fn dir_size_and_last_use(dir: &Path) -> (u64, std::time::SystemTime) {
     let mut last = std::time::UNIX_EPOCH;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
-            let Ok(md) = e.path().symlink_metadata() else { continue };
+            let Ok(md) = e.path().symlink_metadata() else {
+                continue;
+            };
             for t in [md.modified(), md.accessed()].into_iter().flatten() {
                 last = last.max(t);
             }
@@ -618,7 +689,10 @@ pub fn cache_bytes(cache: &Path) -> u64 {
 
 /// Which models to delete so the cache fits `cap`: the least recently used
 /// first. `models` is (dir, size, last use).
-pub fn prune_plan(mut models: Vec<(PathBuf, u64, std::time::SystemTime)>, cap: u64) -> Vec<PathBuf> {
+pub fn prune_plan(
+    mut models: Vec<(PathBuf, u64, std::time::SystemTime)>,
+    cap: u64,
+) -> Vec<PathBuf> {
     let mut total: u64 = models.iter().map(|m| m.1).sum();
     models.sort_by_key(|m| m.2);
     let mut out = Vec::new();
@@ -649,7 +723,12 @@ fn prune_cache(config: &SieConfig) {
 // ─── lifecycle ───────────────────────────────────────────────────────────
 
 async fn ready_once(timeout: Duration) -> bool {
-    match client().get(format!("{}/readyz", base_url())).timeout(timeout).send().await {
+    match client()
+        .get(format!("{}/readyz", base_url()))
+        .timeout(timeout)
+        .send()
+        .await
+    {
         Ok(r) => r.status().is_success(),
         Err(_) => false,
     }
@@ -704,7 +783,11 @@ async fn start(config: &SieConfig) -> Result<()> {
             .await
             .unwrap_or(false);
     let held = cache_bytes(&cache);
-    let free = crate::speech::free_bytes_for(if cache.exists() { &cache } else { cache.parent().unwrap_or(&cache) });
+    let free = crate::speech::free_bytes_for(if cache.exists() {
+        &cache
+    } else {
+        cache.parent().unwrap_or(&cache)
+    });
     if let Some(reason) = gate_reason(
         config,
         (std::env::consts::OS, std::env::consts::ARCH),
@@ -737,25 +820,47 @@ async fn start(config: &SieConfig) -> Result<()> {
         None => create(config, image, &cache, gpu).await?,
     }
     if !wait_ready(START_TIMEOUT).await {
-        bail!("the SIE container did not answer /readyz within {}s", START_TIMEOUT.as_secs());
+        bail!(
+            "the SIE container did not answer /readyz within {}s",
+            START_TIMEOUT.as_secs()
+        );
     }
-    info!(port = PORT.load(Ordering::Relaxed), image, "sie: runtime ready; serving sie.encode, sie.score, sie.extract");
+    info!(
+        port = PORT.load(Ordering::Relaxed),
+        image, "sie: runtime ready; serving sie.encode, sie.score, sie.extract"
+    );
     write_state(true, None, image);
     Ok(())
 }
 
 async fn create(config: &SieConfig, image: &str, cache: &Path, gpu: bool) -> Result<()> {
     // `docker image inspect` is cheap; pull only when the image is missing.
-    if docker(&["image", "inspect", "--format", "{{.Id}}", image], Duration::from_secs(20)).await.is_err() {
+    if docker(
+        &["image", "inspect", "--format", "{{.Id}}", image],
+        Duration::from_secs(20),
+    )
+    .await
+    .is_err()
+    {
         info!(image, "sie: pulling the SIE image (one time, a few GB)");
         write_state(false, Some("pulling the SIE image".into()), image);
         docker(&["pull", "--quiet", image], PULL_TIMEOUT).await?;
     }
     let port = free_port(config.port).context("no free loopback port for SIE")?;
     PORT.store(port, Ordering::Relaxed);
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
     let cpus = (cpus / 2).max(1).min(16);
-    let args = run_args(image, port, cache, config.memory_limit_mib(total_ram()), cpus, &user_spec(), gpu);
+    let args = run_args(
+        image,
+        port,
+        cache,
+        config.memory_limit_mib(total_ram()),
+        cpus,
+        &user_spec(),
+        gpu,
+    );
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     docker(&refs, Duration::from_secs(120)).await?;
     Ok(())
@@ -857,7 +962,8 @@ pub async fn call(spec: &Spec, budget: Duration) -> Result<Value> {
             bail!("SIE answered more than {MAX_RESULT_BYTES} bytes");
         }
         if status.is_success() {
-            let response: Value = serde_json::from_slice(&bytes).context("SIE answered invalid JSON")?;
+            let response: Value =
+                serde_json::from_slice(&bytes).context("SIE answered invalid JSON")?;
             return Ok(json!({
                 "v": 1,
                 "ok": true,
@@ -927,7 +1033,12 @@ pub fn spawn_runner(
                 let _slot = slot;
                 let started = Instant::now();
                 let job_id = job.accept.job_id.clone();
-                match crate::job_control::cancellable(&job.accept.job_id, run_job(task, &net, &store, &job)).await {
+                match crate::job_control::cancellable(
+                    &job.accept.job_id,
+                    run_job(task, &net, &store, &job),
+                )
+                .await
+                {
                     Ok(hash) => {
                         load.record_job(started.elapsed());
                         info!(%job_id, %hash, task = task.name(), "sie runner: job complete");
@@ -944,7 +1055,12 @@ pub fn spawn_runner(
     tx
 }
 
-async fn run_job(task: Task, net: &Libp2pNetwork, store: &ChunkStore, job: &AcceptedJob) -> Result<String> {
+async fn run_job(
+    task: Task,
+    net: &Libp2pNetwork,
+    store: &ChunkStore,
+    job: &AcceptedJob,
+) -> Result<String> {
     let spec = crate::workflow::resolve_spec(net, job).await?;
     let spec = parse_spec(task, &spec).map_err(anyhow::Error::msg)?;
     if !healthy() {
@@ -972,11 +1088,18 @@ mod tests {
         assert!(list.models.len() >= 100, "{} models", list.models.len());
         let mut ids = std::collections::HashSet::new();
         for m in &list.models {
-            assert!(license_is_commercial(&m.license), "{} has license {:?}", m.id, m.license);
+            assert!(
+                license_is_commercial(&m.license),
+                "{} has license {:?}",
+                m.id,
+                m.license
+            );
             assert!(!m.tasks.is_empty(), "{} has no tasks", m.id);
             assert!(ids.insert(m.id.as_str()), "{} is listed twice", m.id);
             assert!(
-                m.id.chars().all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c)) && !m.id.contains(".."),
+                m.id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c))
+                    && !m.id.contains(".."),
                 "{} is not URL-path safe",
                 m.id
             );
@@ -992,7 +1115,14 @@ mod tests {
             );
         }
         // Non-commercial licenses are never commercial.
-        for l in ["cc-by-nc-4.0", "cc-by-nc-sa-4.0", "gemma", "other:customized-nscl-v1", "", "?"] {
+        for l in [
+            "cc-by-nc-4.0",
+            "cc-by-nc-sa-4.0",
+            "gemma",
+            "other:customized-nscl-v1",
+            "",
+            "?",
+        ] {
             assert!(!license_is_commercial(l), "{l}");
         }
         assert!(license_is_commercial("Apache-2.0"));
@@ -1003,8 +1133,16 @@ mod tests {
     fn known_models() {
         let m = model("BAAI/bge-m3").unwrap();
         assert!(m.serves(Task::Encode) && m.serves(Task::Score) && !m.serves(Task::Extract));
-        assert!(model("BAAI/bge-reranker-v2-m3").unwrap().serves(Task::Score));
-        assert!(model("urchade/gliner_multi-v2.1").unwrap().serves(Task::Extract));
+        assert!(
+            model("BAAI/bge-reranker-v2-m3")
+                .unwrap()
+                .serves(Task::Score)
+        );
+        assert!(
+            model("urchade/gliner_multi-v2.1")
+                .unwrap()
+                .serves(Task::Extract)
+        );
         assert!(model("text-embedding-3-small").is_none());
         // An excluded, non-commercial model.
         assert!(model("jinaai/jina-reranker-v2-base-multilingual").is_none());
@@ -1015,41 +1153,90 @@ mod tests {
         let ok = json!({"v":1,"model":"BAAI/bge-m3","request":{"items":[{"text":"hi"}]}});
         let s = parse_spec(Task::Encode, &ok).unwrap();
         assert_eq!(s.model.id, "BAAI/bge-m3");
-        assert!(parse_spec(Task::Extract, &ok).unwrap_err().contains("does not do extract"));
-        assert!(parse_spec(Task::Encode, &json!({"v":2,"model":"BAAI/bge-m3","request":{"items":[{}]}})).is_err());
         assert!(
-            parse_spec(Task::Encode, &json!({"v":1,"model":"nope/nope","request":{"items":[{}]}}))
+            parse_spec(Task::Extract, &ok)
                 .unwrap_err()
-                .contains("not served")
+                .contains("does not do extract")
         );
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","request":{"items":[]}})).is_err());
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","request":{"items":["x"]}})).is_err());
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":2,"model":"BAAI/bge-m3","request":{"items":[{}]}})
+            )
+            .is_err()
+        );
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"nope/nope","request":{"items":[{}]}})
+            )
+            .unwrap_err()
+            .contains("not served")
+        );
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","request":{"items":[]}})
+            )
+            .is_err()
+        );
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","request":{"items":["x"]}})
+            )
+            .is_err()
+        );
         assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3"})).is_err());
-        let many: Vec<Value> = (0..=MAX_ENCODE_ITEMS).map(|_| json!({"text":"x"})).collect();
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","request":{"items":many}})).is_err());
+        let many: Vec<Value> = (0..=MAX_ENCODE_ITEMS)
+            .map(|_| json!({"text":"x"}))
+            .collect();
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","request":{"items":many}})
+            )
+            .is_err()
+        );
         // Score needs a query.
-        let score = json!({"v":1,"model":"BAAI/bge-reranker-v2-m3","request":{"items":[{"text":"a"}]}});
-        assert!(parse_spec(Task::Score, &score).unwrap_err().contains("query"));
+        let score =
+            json!({"v":1,"model":"BAAI/bge-reranker-v2-m3","request":{"items":[{"text":"a"}]}});
+        assert!(
+            parse_spec(Task::Score, &score)
+                .unwrap_err()
+                .contains("query")
+        );
         let score = json!({"v":1,"model":"BAAI/bge-reranker-v2-m3","request":{"query":{"text":"q"},"items":[{"text":"a"}]}});
         assert!(parse_spec(Task::Score, &score).is_ok());
         // Over the spec size limit.
         let big = "y".repeat(crate::workflow::MAX_SPEC_BYTES);
         assert!(
-            parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","request":{"items":[{"text":big}]}}))
-                .unwrap_err()
-                .contains("limit")
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","request":{"items":[{"text":big}]}})
+            )
+            .unwrap_err()
+            .contains("limit")
         );
     }
 
     #[test]
     fn results() {
-        assert!(valid_result(&json!({"v":1,"ok":true,"response":{"items":[]}})));
+        assert!(valid_result(
+            &json!({"v":1,"ok":true,"response":{"items":[]}})
+        ));
         assert!(valid_result(&json!({"v":1,"ok":false,"error":"bad"})));
         assert!(!valid_result(&json!({"v":1,"ok":true})));
         assert!(!valid_result(&json!({"v":1,"ok":false})));
         assert!(!valid_result(&json!({"v":2,"ok":true,"response":{}})));
-        assert_eq!(error_detail(br#"{"detail":"Model not found"}"#), "Model not found");
-        assert_eq!(error_detail(br#"{"error":{"message":"too long","type":"x"}}"#), "too long");
+        assert_eq!(
+            error_detail(br#"{"detail":"Model not found"}"#),
+            "Model not found"
+        );
+        assert_eq!(
+            error_detail(br#"{"error":{"message":"too long","type":"x"}}"#),
+            "too long"
+        );
         assert_eq!(error_detail(b"plain"), "plain");
     }
 
@@ -1057,7 +1244,10 @@ mod tests {
     fn tasks_and_tags() {
         for t in Task::ALL {
             assert_eq!(Task::from_workload(t.workload()), Some(t));
-            assert_eq!(required_capabilities(t), vec![ROLE_TAG.to_string(), t.tag()]);
+            assert_eq!(
+                required_capabilities(t),
+                vec![ROLE_TAG.to_string(), t.tag()]
+            );
         }
         assert_eq!(Task::Score.tag(), "c0mpute:sie:task:score");
         assert_eq!(Task::from_workload("embed.text"), None);
@@ -1069,16 +1259,42 @@ mod tests {
         let la = ("linux", "x86_64");
         if std::env::var_os("C0MPUTE_SIE").is_none() {
             assert_eq!(gate_reason(&c, la, true, 16 * GIB, 100 * GIB, 0), None);
-            assert!(gate_reason(&c, ("linux", "aarch64"), true, 16 * GIB, 100 * GIB, 0).unwrap().contains("amd64"));
+            assert!(
+                gate_reason(&c, ("linux", "aarch64"), true, 16 * GIB, 100 * GIB, 0)
+                    .unwrap()
+                    .contains("amd64")
+            );
             assert!(gate_reason(&c, ("macos", "x86_64"), true, 16 * GIB, 100 * GIB, 0).is_some());
-            assert!(gate_reason(&c, la, false, 16 * GIB, 100 * GIB, 0).unwrap().contains("docker"));
-            assert!(gate_reason(&c, la, true, 4 * GIB, 100 * GIB, 0).unwrap().contains("RAM"));
-            assert!(gate_reason(&c, la, true, 16 * GIB, 10 * GIB, 0).unwrap().contains("disk"));
+            assert!(
+                gate_reason(&c, la, false, 16 * GIB, 100 * GIB, 0)
+                    .unwrap()
+                    .contains("docker")
+            );
+            assert!(
+                gate_reason(&c, la, true, 4 * GIB, 100 * GIB, 0)
+                    .unwrap()
+                    .contains("RAM")
+            );
+            assert!(
+                gate_reason(&c, la, true, 16 * GIB, 10 * GIB, 0)
+                    .unwrap()
+                    .contains("disk")
+            );
             // A cache already held counts toward the disk it needs.
-            assert_eq!(gate_reason(&c, la, true, 16 * GIB, 10 * GIB, 15 * GIB), None);
+            assert_eq!(
+                gate_reason(&c, la, true, 16 * GIB, 10 * GIB, 15 * GIB),
+                None
+            );
         }
-        let off = SieConfig { enabled: false, ..SieConfig::default() };
-        assert!(gate_reason(&off, la, true, 16 * GIB, 100 * GIB, 0).unwrap().contains("turned off"));
+        let off = SieConfig {
+            enabled: false,
+            ..SieConfig::default()
+        };
+        assert!(
+            gate_reason(&off, la, true, 16 * GIB, 100 * GIB, 0)
+                .unwrap()
+                .contains("turned off")
+        );
     }
 
     #[test]
@@ -1087,7 +1303,10 @@ mod tests {
         assert_eq!(c.memory_limit_mib(64 * GIB), 16 * 1024);
         assert_eq!(c.memory_limit_mib(16 * GIB), 8 * 1024);
         assert_eq!(c.memory_limit_mib(2 * GIB), 2048);
-        let fixed = SieConfig { memory_limit_gb: Some(6), ..SieConfig::default() };
+        let fixed = SieConfig {
+            memory_limit_gb: Some(6),
+            ..SieConfig::default()
+        };
         assert_eq!(fixed.memory_limit_mib(64 * GIB), 6 * 1024);
         // Plenty of disk: the configured 30 GB cap.
         assert_eq!(effective_cache_cap(&c, 500 * GIB, 0), 30 * GIB);
@@ -1105,13 +1324,31 @@ mod tests {
             (PathBuf::from("mid"), 10 * GIB, t(200)),
         ];
         assert_eq!(prune_plan(models.clone(), 30 * GIB), Vec::<PathBuf>::new());
-        assert_eq!(prune_plan(models.clone(), 25 * GIB), vec![PathBuf::from("old")]);
-        assert_eq!(prune_plan(models, 5 * GIB), vec![PathBuf::from("old"), PathBuf::from("mid"), PathBuf::from("new")]);
+        assert_eq!(
+            prune_plan(models.clone(), 25 * GIB),
+            vec![PathBuf::from("old")]
+        );
+        assert_eq!(
+            prune_plan(models, 5 * GIB),
+            vec![
+                PathBuf::from("old"),
+                PathBuf::from("mid"),
+                PathBuf::from("new")
+            ]
+        );
     }
 
     #[test]
     fn docker_args() {
-        let a = run_args(CPU_IMAGE, 18080, Path::new("/data/sie/hf"), 8192, 4, "1000:1000", false);
+        let a = run_args(
+            CPU_IMAGE,
+            18080,
+            Path::new("/data/sie/hf"),
+            8192,
+            4,
+            "1000:1000",
+            false,
+        );
         let s = a.join(" ");
         assert!(s.contains("-p 127.0.0.1:18080:8080"), "{s}");
         assert!(!s.contains("0.0.0.0"));
@@ -1123,7 +1360,16 @@ mod tests {
         assert!(!s.contains("--gpus"));
         assert_eq!(a.last().map(String::as_str), Some(CPU_IMAGE));
         assert!(CPU_IMAGE.contains("@sha256:") && CUDA_IMAGE.contains("@sha256:"));
-        let g = run_args(CUDA_IMAGE, 18081, Path::new("/c"), 8192, 4, "1000:1000", true).join(" ");
+        let g = run_args(
+            CUDA_IMAGE,
+            18081,
+            Path::new("/c"),
+            8192,
+            4,
+            "1000:1000",
+            true,
+        )
+        .join(" ");
         assert!(g.contains("--gpus all"));
         assert_eq!(parse_published_port("127.0.0.1:18081\n"), Some(18081));
         assert_eq!(parse_published_port("[::1]:18082"), Some(18082));
@@ -1138,7 +1384,10 @@ mod tests {
             eprintln!("skipping: set C0MPUTE_TEST_SIE_RUNTIME=1 to run the SIE container");
             return;
         }
-        let config = SieConfig { min_free_disk_gb: 5, ..SieConfig::default() };
+        let config = SieConfig {
+            min_free_disk_gb: 5,
+            ..SieConfig::default()
+        };
         assert!(ensure(&config).await, "{:?}", read_state());
         let spec = parse_spec(
             Task::Encode,
