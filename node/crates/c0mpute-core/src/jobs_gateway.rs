@@ -7,7 +7,9 @@
 //! Accepts `workflow.step`, `crawl.fetch`, `crawl.screenshot` (the image
 //! comes back base64 in `result.output.image_base64`), `ocr.extract` (input by hash),
 //! `embed.text`, `captcha.solve` (images inline), `blender.render-frame` (input pieces by hash; the bridge
-//! fetches and checks the frames and returns them base64-encoded) and
+//! fetches and checks the frames and returns them base64-encoded),
+//! `sie.encode` / `sie.score` / `sie.extract` (SIE models, c0mpute.com's
+//! /v1/embeddings, /v1/rerank and /v1/sie/*) and
 //! `infernet.inference` (chat completions), and `container.run` (DIP 0033:
 //! upload the context with `POST /v1/blobs`, name it as `context_blob` /
 //! `input_blob`, download the image and outputs from `GET /v1/blobs/{id}`);
@@ -69,6 +71,8 @@ enum Workload {
     RenderFrame,
     Inference,
     CrackRun,
+    /// SIE (DIP: c0mpute.com /v1/embeddings, /v1/rerank, /v1/sie/*).
+    Sie(crate::sie::Task),
 }
 
 impl Workload {
@@ -82,6 +86,9 @@ impl Workload {
         Workload::RenderFrame,
         Workload::Inference,
         Workload::CrackRun,
+        Workload::Sie(crate::sie::Task::Encode),
+        Workload::Sie(crate::sie::Task::Score),
+        Workload::Sie(crate::sie::Task::Extract),
     ];
 
     fn parse(name: &str) -> Option<Self> {
@@ -98,6 +105,7 @@ impl Workload {
             Workload::RenderFrame => crate::render::WORKLOAD,
             Workload::Inference => crate::inference::WORKLOAD,
             Workload::CrackRun => crate::crack::WORKLOAD_RUN,
+            Workload::Sie(task) => task.workload(),
         }
     }
     /// Reject a spec no worker could run before auctioning it. `workflow.step`
@@ -113,6 +121,7 @@ impl Workload {
             Workload::RenderFrame => crate::render::parse_spec(spec).map(|_| ()),
             Workload::Inference => crate::inference::parse_spec(spec).map(|_| ()),
             Workload::CrackRun => crate::crack::parse_spec(spec).map(|_| ()),
+            Workload::Sie(task) => crate::sie::parse_spec(task, spec).map(|_| ()),
         }
     }
     fn required_capabilities(self, spec: &Value) -> Vec<String> {
@@ -134,6 +143,7 @@ impl Workload {
             Workload::RenderFrame => crate::render::required_capabilities_for(spec),
             Workload::Inference => crate::inference::required_capabilities(spec),
             Workload::CrackRun => crate::crack::required_capabilities_for(spec),
+            Workload::Sie(task) => crate::sie::required_capabilities(task),
         }
     }
     fn max_result_bytes(self) -> usize {
@@ -146,6 +156,7 @@ impl Workload {
             Workload::RenderFrame => crate::render::MAX_RESULT_BYTES,
             Workload::Inference => crate::inference::MAX_RESULT_BYTES,
             Workload::CrackRun => crate::crack::MAX_RESULT_BYTES as usize,
+            Workload::Sie(_) => crate::sie::MAX_RESULT_BYTES,
         }
     }
     fn valid_result(self, spec: &Value, value: &Value) -> bool {
@@ -166,6 +177,7 @@ impl Workload {
                 .is_ok_and(|parsed| crate::render::valid_result(&parsed, value)),
             Workload::Inference => crate::inference::valid_result(value),
             Workload::CrackRun => value.is_object(),
+            Workload::Sie(_) => crate::sie::valid_result(value),
         }
     }
 }
@@ -995,7 +1007,7 @@ async fn run_round(
     }
     // The worker's runtime was busy or timed out: that is capacity, not the
     // request. Back in line (unless the deadline is all but spent).
-    if workload == Workload::Inference
+    if matches!(workload, Workload::Inference | Workload::Sie(_))
         && runtime_busy_answer(&result)
         && deadline.saturating_duration_since(tokio::time::Instant::now()) > Duration::from_secs(5)
     {
@@ -1425,6 +1437,27 @@ mod tests {
                 crate::crawl::ADULT_TAG.to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn sie_workloads() {
+        use crate::sie::Task;
+        assert_eq!(Workload::parse("sie.encode"), Some(Workload::Sie(Task::Encode)));
+        assert_eq!(Workload::parse("sie.score"), Some(Workload::Sie(Task::Score)));
+        assert_eq!(Workload::parse("sie.extract"), Some(Workload::Sie(Task::Extract)));
+        let enc = json!({"v":1,"model":"BAAI/bge-m3","request":{"items":[{"text":"hi"}]}});
+        assert!(Workload::Sie(Task::Encode).check_spec(&enc).is_ok());
+        // Not allowlisted, or the wrong task for the model: refused before any auction.
+        assert!(Workload::Sie(Task::Encode).check_spec(&json!({"v":1,"model":"Salesforce/SFR-Embedding-2_R","request":{"items":[{"text":"hi"}]}})).is_err());
+        assert!(Workload::Sie(Task::Extract).check_spec(&enc).is_err());
+        assert_eq!(
+            Workload::Sie(Task::Score).required_capabilities(&enc),
+            vec!["c0mpute:role:sie", "c0mpute:sie:task:score"]
+        );
+        assert!(Workload::Sie(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":true,"response":{"items":[]}})));
+        assert!(Workload::Sie(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":false,"error":"bad input"})));
+        assert!(!Workload::Sie(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":true})));
+        assert_eq!(Workload::Sie(Task::Encode).max_result_bytes(), crate::sie::MAX_RESULT_BYTES);
     }
 
     #[test]

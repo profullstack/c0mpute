@@ -751,6 +751,11 @@ fn unix_ms() -> u64 {
 /// every inference offer was refused as missing capabilities.
 pub(crate) fn live_tags(workload_type: &str, advertised: &[String], inference_models: &[String]) -> Vec<String> {
     let mut tags = advertised.to_vec();
+    // SIE: bid only while the container answers its health check.
+    if crate::sie::Task::from_workload(workload_type).is_some() {
+        tags.retain(|t| t.as_str() != crate::sie::ROLE_TAG && !t.starts_with(crate::sie::TASK_TAG_PREFIX));
+        tags.extend(crate::sie::role_tags());
+    }
     if workload_type == crate::inference::WORKLOAD {
         let role = crate::inference::ROLE_TAG;
         let model_prefix = crate::inference::model_tag("");
@@ -985,6 +990,9 @@ pub fn workload_types_from_roles(roles: &[c0mpute_proto::Role]) -> Vec<String> {
     }
     if roles.contains(&c0mpute_proto::Role::Captcha) {
         types.push(crate::captcha::WORKLOAD.to_string());
+    }
+    if roles.contains(&c0mpute_proto::Role::Sie) {
+        types.extend(crate::sie::WORKLOADS.iter().map(|w| w.to_string()));
     }
     if roles.contains(&c0mpute_proto::Role::Inference) {
         types.push(crate::inference::WORKLOAD.to_string());
