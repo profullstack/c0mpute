@@ -224,6 +224,18 @@ async fn trains_peer_to_peer_with_pieces_and_conversations() {
     let second = book.infer(&buyer, &store, req(None, base), 1.0).await.expect("second chat by digest only");
     assert_eq!(second["adapter_sent"], false);
     assert_eq!(second["text"], first["text"]);
+    // Token streaming: the worker sends each piece of text to this buyer on
+    // /c0mpute/text-infer-stream/1 as it is written, before the answer.
+    c0mpute_core::text_stream::serve(buyer.clone()).expect("accept answer streams");
+    let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let streamed = book.infer_with(&buyer, &store, req(None, base), 1.0, Some(dtx)).await.expect("streamed chat answered");
+    let mut pieces = Vec::new();
+    while let Ok(Some(p)) = tokio::time::timeout(Duration::from_secs(5), drx.recv()).await {
+        pieces.push(p);
+    }
+    assert!(!pieces.is_empty(), "no streamed text reached the buyer");
+    assert_eq!(pieces.concat(), streamed["text"].as_str().unwrap(), "the deltas join up to the answer of record: {pieces:?}");
+    assert_eq!(streamed["text"], first["text"]);
     // No worker runs this base model: a clear 503-style error, not a hang.
     let none = book.infer(&buyer, &store, req(None, "someorg/not-served-here"), 1.0).await;
     assert!(matches!(none, Err(text::GatewayInferError::NoWorker(_))), "{none:?}");
