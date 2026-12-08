@@ -173,20 +173,34 @@ export const DEFAULT_NETWORK_PRICE = { input_per_m_usd: 0.03, output_per_m_usd: 
 
 export type Metered = { model: string; provider: string; prompt_tokens: number; completion_tokens: number; charged_usd: number | null };
 
+/**
+ * What an answer says it cost the person, when it says: our paid fallback's
+ * `x_c0mpute_billed` (by "fallback"), or a fine-tuned adapter's
+ * `x_c0mpute.cost_usd` (lib/train/serving.ts adapterReceipt: the amount the
+ * network charged). Null: estimate from tokens at the posted price.
+ */
+function chargedOf(o: Record<string, unknown>): { provider: string; charged: number } | null {
+  const billed = (o.x_c0mpute_billed ?? null) as { by?: string; charged_usd?: number; provider?: string } | null;
+  if (billed?.by === "fallback") return { provider: billed.provider || "fallback", charged: Number.isFinite(Number(billed.charged_usd)) ? Number(billed.charged_usd) : 0 };
+  const x = (o.x_c0mpute ?? null) as { adapter?: unknown; cost_usd?: unknown } | null;
+  if (x?.adapter === true && x.cost_usd != null && Number.isFinite(Number(x.cost_usd))) return { provider: "c0mpute", charged: Math.max(0, Number(x.cost_usd)) };
+  return null;
+}
+
 /** Usage from an OpenAI chat.completion body (or our fallback's), or null. */
 export function usageFromJson(body: unknown, fallbackModel: string): Metered | null {
   const b = (body && typeof body === "object" ? body : null) as Record<string, unknown> | null;
   if (!b || b.error) return null;
   const u = (b.usage ?? {}) as Record<string, unknown>;
-  const billed = (b.x_c0mpute_billed ?? null) as { by?: string; charged_usd?: number; provider?: string } | null;
+  const c = chargedOf(b);
   const choices = Array.isArray(b.choices) ? (b.choices as Array<{ message?: { content?: unknown } }>) : [];
-  const text = choices.map((c) => (typeof c.message?.content === "string" ? c.message.content : "")).join("");
+  const text = choices.map((ch) => (typeof ch.message?.content === "string" ? ch.message.content : "")).join("");
   return {
     model: typeof b.model === "string" && b.model ? b.model : fallbackModel,
-    provider: billed?.by === "fallback" && billed.provider ? billed.provider : "c0mpute",
+    provider: c?.provider ?? "c0mpute",
     prompt_tokens: Number(u.prompt_tokens) || 0,
     completion_tokens: Number(u.completion_tokens) || Math.ceil(text.length / 4),
-    charged_usd: billed?.by === "fallback" && Number.isFinite(Number(billed.charged_usd)) ? Number(billed.charged_usd) : null,
+    charged_usd: c ? c.charged : null,
   };
 }
 
@@ -215,10 +229,15 @@ export function sseMeter(fallbackModel: string) {
         prompt = Number(u.prompt_tokens) || prompt;
         completion = Number(u.completion_tokens) || completion;
       }
-      const billed = j.x_c0mpute_billed as { by?: string; charged_usd?: number; provider?: string } | undefined;
-      if (billed?.by === "fallback") {
-        provider = billed.provider || "fallback";
-        charged = Number(billed.charged_usd) || 0;
+      const c = chargedOf(j);
+      if (c) {
+        provider = c.provider;
+        charged = c.charged;
+      }
+      const x = j.x_c0mpute as { adapter?: unknown; prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
+      if (x?.adapter === true) {
+        prompt = Number(x.prompt_tokens) || prompt;
+        completion = Number(x.completion_tokens) || completion;
       }
       for (const c of (Array.isArray(j.choices) ? j.choices : []) as Array<{ delta?: { content?: unknown; tool_calls?: unknown } }>) {
         if (typeof c.delta?.content === "string") chars += c.delta.content.length;

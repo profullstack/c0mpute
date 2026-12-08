@@ -6,7 +6,9 @@ import { createAiFallback } from "../ai/fallback";
 import type { AiTextDeps } from "../ai/text";
 import { gate, modelAllowed, modelMatches, monthKey, parsePolicyPatch, resetsAt, sseMeter, usageFromJson, type KeyPolicy } from "./policy";
 import { createGridStore, GridError } from "./store";
-import { gridGate, gridMeter, keyIdOf, paidFallbackChat, plainMessages, wantsPaidFallback, type GridDeps } from "./gateway";
+import { gatedChat, gridGate, gridMeter, keyIdOf, paidFallbackChat, plainMessages, wantsPaidFallback, type GridDeps } from "./gateway";
+import { completionBody, completionSse, streamedSse } from "../train/serving";
+import { toChatCompletions } from "../chat/anthropic";
 import { createGridService } from "./service";
 import { DEFAULT_GRID_KEY_CAP_USD } from "./policy";
 import { GRID_TOOLS, gridTool } from "./mcp";
@@ -221,6 +223,104 @@ describe("gateway", () => {
     expect(wantsPaidFallback(ctx, { c0mpute_fallback: "off" })).toBe(false);
     expect(wantsPaidFallback(null, { c0mpute_fallback: "paid" })).toBe(true);
     expect(wantsPaidFallback(null, {})).toBe(false);
+  });
+});
+
+describe("fine-tuned (ft:) models through the Grid gate (DIP 0056)", () => {
+  const token = "c0k_fttokenfttokenfttoken";
+  const kid = keyIdOf(token);
+  const FT = "ft:Qwen/Qwen2.5-0.5B-Instruct:ft_abcdefghijklmnop";
+  const answer = { text: "Charge for value.", promptTokens: 12, completionTokens: 5, jobId: "job1", worker: "12D3KooWAbCdEf", costUsd: 0.25 };
+  const served = () => {
+    const calls: number[] = [];
+    const fn = async () => {
+      calls.push(1);
+      return new Response(JSON.stringify(completionBody(FT, answer)), { headers: { "content-type": "application/json" } });
+    };
+    return { calls, fn };
+  };
+  const ask = { model: FT, messages: [{ role: "user", content: "price it?" }] };
+
+  test("an allow-list without ft:* refuses it (403) before any worker is asked", async () => {
+    const d = deps();
+    await d.store.setPolicy("u1", kid, { allowed_models: ["auto:*", "qwen3*"] });
+    const s = served();
+    const r = await gatedChat(d, { token, tokenKind: "key", raw: ask }, s.fn);
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as { error: { code: string } }).error.code).toBe("model_not_allowed");
+    expect(s.calls).toHaveLength(0);
+  });
+
+  test('"ft:*" allows it, and the answer is metered at what it was charged', async () => {
+    const d = deps();
+    await d.store.setPolicy("u1", kid, { allowed_models: ["ft:*"], monthly_cap_usd: 1 });
+    const s = served();
+    const r = await gatedChat(d, { token, tokenKind: "key", raw: ask }, s.fn);
+    expect(r.status).toBe(200);
+    expect(r.headers.get("x-c0mpute-key-cap-usd")).toBe("1");
+    expect(((await r.json()) as { choices: Array<{ message: { content: string } }> }).choices[0]!.message.content).toBe("Charge for value.");
+    expect(s.calls).toHaveLength(1);
+    await tick();
+    const rows = await d.store.usage(`key:${kid}`, monthKey(NOW));
+    expect(rows).toHaveLength(1);
+    // x_c0mpute.cost_usd (what the network charged), not a token estimate at the posted price.
+    expect(rows[0]).toMatchObject({ model: FT, provider: "c0mpute", requests: 1, prompt_tokens: 12, completion_tokens: 5 });
+    expect(rows[0]!.cost_usd).toBeCloseTo(0.25, 9);
+  });
+
+  test("429 once the key's cap is spent; the team cap too", async () => {
+    const d = deps();
+    await d.store.setPolicy("u1", kid, { allowed_models: ["ft:*"], monthly_cap_usd: 0.25 });
+    const s = served();
+    expect((await gatedChat(d, { token, tokenKind: "key", raw: ask }, s.fn)).status).toBe(200);
+    await tick();
+    const r = await gatedChat(d, { token, tokenKind: "key", raw: ask }, s.fn);
+    expect(r.status).toBe(429);
+    expect(((await r.json()) as { error: { code: string } }).error.code).toBe("spend_cap_reached");
+    expect(s.calls).toHaveLength(1);
+  });
+
+  test("a session or a key with no policy goes straight through, unmetered", async () => {
+    const d = deps();
+    const s = served();
+    expect((await gatedChat(d, { token, tokenKind: "session", raw: ask }, s.fn)).status).toBe(200);
+    expect((await gatedChat(d, { token, tokenKind: "key", raw: ask }, s.fn)).status).toBe(200);
+    await tick();
+    expect(await d.store.usage(`key:${kid}`, monthKey(NOW))).toHaveLength(0);
+  });
+
+  test("streams are metered at the charged cost too: token stream, one-chunk fallback, and a failed stream costs 0", async () => {
+    const d = deps();
+    await d.store.setPolicy("u1", kid, { allowed_models: ["ft:*"] });
+    async function* events() {
+      yield { type: "delta", text: "Charge " };
+      yield { type: "delta", text: "for value." };
+      yield { type: "done", ok: true, text: "Charge for value.", tokens: 5, job_id: "job2", worker_peer_id: "12D3KooWAbCdEf" };
+    }
+    const tokens = streamedSse(FT, events(), async () => ({ ...answer, costUsd: 0.5 }), false);
+    const r = await gatedChat(d, { token, tokenKind: "key", raw: { ...ask, stream: true } }, async () => new Response(tokens, { headers: { "content-type": "text/event-stream" } }));
+    const text = await r.text();
+    expect(text.match(/"content":/g)).toHaveLength(2);
+    await tick();
+    expect(await d.store.spent(`key:${kid}`)).toBeCloseTo(0.5, 9);
+    const whole = completionSse(FT, { ...answer, costUsd: 0.125 }, false);
+    await (await gatedChat(d, { token, tokenKind: "key", raw: { ...ask, stream: true } }, async () => new Response(whole, { headers: { "content-type": "text/event-stream" } }))).text();
+    await tick();
+    expect(await d.store.spent(`key:${kid}`)).toBeCloseTo(0.625, 9);
+    async function* broken() {
+      yield { type: "delta", text: "Char" };
+      yield { type: "error", status: 502, error: "adapter_infer_failed", detail: "worker died" };
+    }
+    const failed = streamedSse(FT, broken(), async () => answer, false);
+    const out = await (await gatedChat(d, { token, tokenKind: "key", raw: { ...ask, stream: true } }, async () => new Response(failed, { headers: { "content-type": "text/event-stream" } }))).text();
+    expect(out).toContain("adapter_infer_failed");
+    await tick();
+    expect(await d.store.spent(`key:${kid}`)).toBeCloseTo(0.625, 9);
+  });
+
+  test("/v1/messages passes ft: ids through unmapped (claude-* still maps to auto:*), so the same gate applies", () => {
+    expect(toChatCompletions({ model: FT, max_tokens: 8, messages: [{ role: "user", content: "hi" }] }).model).toBe(FT);
+    expect(toChatCompletions({ model: "claude-haiku-4-5", max_tokens: 8, messages: [{ role: "user", content: "hi" }] }).model).toBe("auto:fast");
   });
 });
 

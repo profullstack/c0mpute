@@ -23,13 +23,20 @@ def flag(name):
 if args[:2] == ["model", "generate"]:
     if "--input" not in args:
         # What Infernet >= 0.1.80 prints for a bare call (c0mpute probes it).
-        print("usage: infernet model generate --adapter <dir> | --input <request.json>", file=sys.stderr)
+        # What Infernet >= 0.1.116 prints (it also streams with --stream).
+        print("usage: infernet model generate --adapter <dir> | --input <request.json> [--json] [--stream]", file=sys.stderr)
         sys.exit(2)
     req = json.load(open(flag("--input")))
     weights = open(os.path.join(req["adapter_dir"], "adapter_model.safetensors"), "rb").read()
     turns = " | ".join(f"{m['role']}={m['content']}" for m in req["messages"])
+    text = f"[{req['base_model']}] {turns}"
+    if "--stream" in args and req.get("stream"):
+        # One delta per word, as the real runner prints one per decoded piece.
+        words = text.split(" ")
+        for i, w in enumerate(words):
+            print(json.dumps({"v": 1, "type": "delta", "text": w + (" " if i + 1 < len(words) else "")}), flush=True)
     print(json.dumps({"v": 1, "type": "answer", "adapter": "sha256:" + hashlib.sha256(weights).hexdigest(),
-                      "text": f"[{req['base_model']}] {turns}", "tokens": 7, "seconds": 0.1}))
+                      "text": text, "tokens": 7, "seconds": 0.1}))
     sys.exit(0)
 
 def emit(**ev):

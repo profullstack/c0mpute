@@ -55,6 +55,19 @@ export async function gridGate(d: GridDeps, input: { token: string | null; token
   return { keyId, policy, org };
 }
 
+/**
+ * The whole Grid path for one call that is answered outside the normal chat
+ * handler (a fine-tuned `ft:` model, DIP 0056): the key's allowed models
+ * (403) and caps (429) first, then `answer`, metered by what it cost. A key
+ * with no policy (or a session) goes straight to `answer`.
+ */
+export async function gatedChat(d: GridDeps, input: { token: string | null; tokenKind: string; raw: unknown }, answer: () => Promise<Response>): Promise<Response> {
+  const grid = await gridGate(d, input);
+  if (grid instanceof Response) return grid;
+  const res = await answer();
+  return grid ? gridMeter(d, grid, input.raw, res) : res;
+}
+
 async function record(d: GridDeps, ctx: GridCtx, m: Metered) {
   try {
     const cost = m.charged_usd != null ? m.charged_usd : networkCostUsd((await d.price(m.model).catch(() => null)) ?? DEFAULT_NETWORK_PRICE, m.prompt_tokens, m.completion_tokens);

@@ -761,6 +761,8 @@ pub fn train_offer_filter(busy: Arc<AtomicBool>, policy: Arc<TextConfig>) -> cra
 // ── inference (infernet.text.infer) ─────────────────────────────────────
 
 pub const INFER_WORKLOAD: &str = "infernet.text.infer";
+/// Advertised by workers that token-stream answers ([`crate::text_stream`]).
+pub const INFER_STREAM_TAG: &str = "infernet:text:infer:stream";
 /// The adapter files a chat request carries (bundled, base64) and the worker caches.
 pub const ADAPTER_FILES: [&str; 3] = ["adapter_model.safetensors", "adapter_config.json", "manifest.json"];
 /// What the worker uploads back.
@@ -813,6 +815,12 @@ pub struct TextInferSpec {
     /// before it ignore the field and simply do not cache.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adapter_cache: bool,
+    /// Stream the answer's text to the buyer as it is written
+    /// ([`crate::text_stream`]): the worker opens one stream to the buyer
+    /// peer and says this token (64 hex) first. Rides only inside the sealed
+    /// spec. Workers before it ignore the field and answer in one piece.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_token: Option<String>,
 }
 
 impl TextInferSpec {
@@ -858,6 +866,9 @@ impl TextInferSpec {
         }
         if !self.answer_chunk && self.answer_upload_url.is_empty() {
             bail!("the spec names no way back for the answer: answer_chunk or an upload URL");
+        }
+        if self.stream_token.as_deref().is_some_and(|t| !crate::text_stream::valid_token(t)) {
+            bail!("stream_token must be 64 lowercase hex");
         }
         Ok(())
     }
@@ -1086,16 +1097,68 @@ pub async fn run_infer(infernet: &Path, cache_root: &Path, job_id: &str, spec: &
     // The request holds the prompt: removed on every exit, timeouts included.
     let _job_dir = RemoveDirOnDrop(dir.clone());
     let req = dir.join("request.json");
-    tokio::fs::write(&req, serde_json::to_vec(&json!({"adapter_dir": adapter, "base_model": spec.base_model, "messages": spec.messages, "max_new_tokens": spec.max_new_tokens}))?).await?;
+    // Token streaming: only when the buyer asked (a token in the sealed
+    // spec), we know who the buyer is, and this Infernet can stream.
+    let forward = match (&spec.stream_token, buyer) {
+        (Some(token), Some(buyer)) if generate_streams() => Some(crate::text_stream::Forwarder::start(net.clone(), buyer, token.clone())),
+        _ => None,
+    };
+    let mut request = json!({"adapter_dir": adapter, "base_model": spec.base_model, "messages": spec.messages, "max_new_tokens": spec.max_new_tokens});
+    if forward.is_some() {
+        request["stream"] = json!(true);
+    }
+    tokio::fs::write(&req, serde_json::to_vec(&request)?).await?;
     let mut command = tokio::process::Command::new(crate::live_bin(infernet));
-    command.args(["model", "generate", "--json", "--input"]).arg(&req).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    command.args(["model", "generate", "--json", "--input"]).arg(&req);
+    if forward.is_some() {
+        command.arg("--stream");
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     crate::resources::apply_job_limits(&mut command);
-    let out = tokio::time::timeout(Duration::from_secs(900), command.output()).await.map_err(|_| anyhow::anyhow!("E_TIMEOUT: generation exceeded 900s"))??;
+    let mut child = command.spawn().context("spawn infernet model generate")?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let stderr = child.stderr.take().context("no stderr")?;
+    let err_tail = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut last = String::new();
+        while let Ok(Some(l)) = lines.next_line().await {
+            if !l.trim().is_empty() {
+                last = l;
+            }
+        }
+        last
+    });
+    let read = async {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut last: Option<Value> = None;
+        while let Some(line) = lines.next_line().await? {
+            let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            if ev["type"] == json!("delta") {
+                if let (Some(f), Some(t)) = (&forward, ev["text"].as_str()) {
+                    f.send(t);
+                }
+                continue;
+            }
+            last = Some(ev);
+        }
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>((last, status))
+    };
+    let read = tokio::time::timeout(Duration::from_secs(900), read).await;
+    if let Some(f) = forward {
+        // Whatever text is still queued reaches the buyer before the receipt.
+        f.finish().await;
+    }
+    let (last, status) = read.map_err(|_| anyhow::anyhow!("E_TIMEOUT: generation exceeded 900s"))??;
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    let line = String::from_utf8_lossy(&out.stdout).lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("").to_string();
-    let ans: Value = serde_json::from_str(&line).unwrap_or(json!({}));
-    if !out.status.success() || ans["type"] != json!("answer") {
-        bail!("infernet model generate failed: {}", ans["message"].as_str().unwrap_or(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")));
+    let ans: Value = last.unwrap_or(json!({}));
+    if !status.success() || ans["type"] != json!("answer") {
+        let tail = err_tail.await.unwrap_or_default();
+        bail!("infernet model generate failed: {}", ans["message"].as_str().unwrap_or(tail.as_str()));
     }
     if ans["adapter"].as_str() != Some(spec.adapter_hash.as_str()) {
         bail!("generate used adapter {} instead of {}", ans["adapter"], spec.adapter_hash);
@@ -1161,10 +1224,27 @@ pub fn infer_offer_filter(busy: Arc<AtomicBool>, policy: Arc<TextConfig>) -> cra
 /// Does the local Infernet have `model generate` (>= 0.1.80)? It answers a
 /// bare call with a usage error naming `--adapter`; older ones do not know it.
 pub async fn supports_generate(infernet: &Path) -> bool {
+    generate_usage(infernet).await.contains("--adapter")
+}
+
+/// Does the local Infernet's `model generate` take `--stream` (token
+/// deltas as NDJSON)? Its usage error names the flag when it does.
+pub async fn supports_generate_stream(infernet: &Path) -> bool {
+    generate_usage(infernet).await.contains("--stream")
+}
+
+async fn generate_usage(infernet: &Path) -> String {
     let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(60), tokio::process::Command::new(crate::live_bin(infernet)).args(["model", "generate"]).stdin(std::process::Stdio::null()).output()).await else {
-        return false;
+        return String::new();
     };
-    String::from_utf8_lossy(&out.stderr).contains("--adapter")
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+static GENERATE_STREAMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once `text serve` has probed Infernet: may answers be token-streamed?
+pub fn generate_streams() -> bool {
+    GENERATE_STREAMS.load(Ordering::Relaxed)
 }
 
 pub struct Serving {
@@ -1224,10 +1304,16 @@ pub async fn shutdown_signal() {
 pub async fn serve(net_opts: &NetOptions, infernet: PathBuf, cache_root: PathBuf) -> Result<Serving> {
     let runtime = probe(&infernet).await?;
     let infer = supports_generate(&infernet).await;
+    let streams = infer && supports_generate_stream(&infernet).await;
+    GENERATE_STREAMS.store(streams, Ordering::Relaxed);
     let ram_mb = local_ram_mb();
     let mut tags = worker_tags(&runtime, ram_mb);
     if infer {
         tags.push(tag(INFER_WORKLOAD));
+    }
+    if streams {
+        // Informational: answers to a buyer that asks are token-streamed.
+        tags.push(INFER_STREAM_TAG.into());
     }
     // Adapter pieces live here until the buyer has fetched them.
     let store = ChunkStore::open(cache_root.join("text").join("store")).await?;
@@ -1987,6 +2073,7 @@ pub async fn chat(net: Arc<Libp2pNetwork>, store: &ChunkStore, req: &ChatRequest
         answer_chunk: true,
         adapter_key: Some(crate::job_e2e::key_to_hex(&adapter_key)),
         adapter_cache: false,
+        stream_token: None,
     };
     let server = if req.legacy_http {
         let s = TransferServer::start_with(req.bind, req.public_url.clone(), bundle, &ANSWER_ARTIFACTS, None).await?;
@@ -2189,6 +2276,13 @@ impl AdapterBook {
     /// then an auction of `infernet.text.infer` sealed to the winner.
     /// Returns the worker's answer with the job facts added.
     pub async fn infer(&self, net: &Arc<Libp2pNetwork>, store: &ChunkStore, req: GatewayInferRequest, max_price_usd: f64) -> Result<Value, GatewayInferError> {
+        self.infer_with(net, store, req, max_price_usd, None).await
+    }
+
+    /// [`Self::infer`], with the answer's text sent to `deltas` as the
+    /// worker writes it (when the worker can stream; else nothing is sent
+    /// and the answer comes whole). The returned answer is the record either way.
+    pub async fn infer_with(&self, net: &Arc<Libp2pNetwork>, store: &ChunkStore, req: GatewayInferRequest, max_price_usd: f64, deltas: Option<mpsc::UnboundedSender<String>>) -> Result<Value, GatewayInferError> {
         if req.adapter_digest.len() != 64 || !req.adapter_digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
             return Err(GatewayInferError::Bad("adapter_digest must be 64 lowercase hex".into()));
         }
@@ -2204,7 +2298,7 @@ impl AdapterBook {
         if entry.adapter_hash != req.adapter_hash {
             return Err(GatewayInferError::Bad("adapter_hash does not match the stored adapter".into()));
         }
-        let spec = TextInferSpec {
+        let mut spec = TextInferSpec {
             adapter_hash: req.adapter_hash.clone(),
             base_model: req.base_model.clone(),
             messages: req.messages.clone(),
@@ -2215,7 +2309,11 @@ impl AdapterBook {
             answer_chunk: true,
             adapter_key: Some(crate::job_e2e::key_to_hex(&entry.key)),
             adapter_cache: true,
+            stream_token: None,
         };
+        // Filed until this request ends; the token rides only in the sealed spec.
+        let registration = deltas.map(|tx| crate::text_stream::hub().register(tx));
+        spec.stream_token = registration.as_ref().map(|r| r.token.clone());
         spec.validate().map_err(|e| GatewayInferError::Bad(format!("{e:#}")))?;
         let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(300_000).clamp(10_000, 900_000));
         let opts = InferOpts { workers: Vec::new(), prefer: entry.last_worker.iter().cloned().collect(), max_price_usd, bid_window: Duration::from_secs(3), timeout };
@@ -2229,6 +2327,7 @@ impl AdapterBook {
             }
             Err(e) => return Err(GatewayInferError::Failed(format!("{e:#}"))),
         };
+        drop(registration);
         self.served_by(&req.adapter_digest, &o.accepted_bid.bidder_peer_id);
         Ok(json!({
             "ok": true,
@@ -2287,6 +2386,7 @@ mod tests {
             adapter_manifest: None,
             answer_chunk: false,
             adapter_cache: false,
+            stream_token: None,
         }
     }
 

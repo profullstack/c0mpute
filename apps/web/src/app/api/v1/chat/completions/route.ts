@@ -20,7 +20,7 @@ import { commandOnlyTurn, moshChatText, moshEnabled, moshStream } from "@/lib/mo
 import { chatMosh } from "@/lib/mosh/server";
 import { shellNodeOf } from "@/lib/chat/shell-connect";
 import { storeChatTurn } from "@/lib/store/server";
-import { gridGate, gridMeter, paidFallbackChat, wantsPaidFallback, type GridCtx } from "@/lib/grid/gateway";
+import { gatedChat, gridGate, gridMeter, paidFallbackChat, wantsPaidFallback, type GridCtx } from "@/lib/grid/gateway";
 import { gridDeps, gridToolFallbackDeps } from "@/lib/grid/server";
 import { toolChatWithPaidFallback } from "@/lib/grid/tool-fallback";
 import { aiTextDeps } from "@/lib/ai/server";
@@ -83,8 +83,14 @@ async function handle(req: Request): Promise<Response> {
   if (!rl.ok) return err(429, "rate limit: too many chats this hour", { "retry-after": String(rl.retryAfter) });
 
   let raw = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-  // A managed fine-tune (DIP 0056): only its owner may name it; answered from its adapter on a worker.
-  if (raw && typeof raw.model === "string" && raw.model.startsWith("ft:")) return fineTunedChatResponse(user, raw, req.signal);
+  // A managed fine-tune (DIP 0056): only its owner may name it; answered from
+  // its adapter on a worker, never a paid fallback. A Grid key's allowed
+  // models and caps apply as to any model, and the answer is metered at what
+  // it was charged (lib/grid/gateway.ts gatedChat).
+  if (raw && typeof raw.model === "string" && raw.model.startsWith("ft:")) {
+    const ft = raw;
+    return gatedChat(gridDeps(), { token: bearer(req), tokenKind: user.token_kind, raw: ft }, () => fineTunedChatResponse(user, ft, req.signal));
+  }
   // The plugin store (lib/store): a `/plugin …` store command is answered
   // here, and installed plugins' skills and commands join the conversation.
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
