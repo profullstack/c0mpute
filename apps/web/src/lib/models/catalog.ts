@@ -127,7 +127,7 @@ export function sizeOf(id: string): string | null {
   return m ? `${m[1]}${m[2].toUpperCase()}` : null;
 }
 
-const usd = (n: number) => `$${n < 0.01 ? n.toFixed(3) : n.toFixed(2)}`;
+const usd = (n: number) => `$${n.toFixed(n < 0.1 ? 3 : 2)}`;
 
 export function sieRows(list: SieAllowlist = SIE, live = SIE_LIVE): Row[] {
   return list.models.map((m) => {
