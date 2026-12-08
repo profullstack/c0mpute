@@ -14,7 +14,7 @@
 //!   /c0mpute/kad/1.0.0          — DHT (peer + content discovery)
 //!   /c0mpute/chunk-fetch/1.0.0  — request/response for chunk bytes
 //!   /c0mpute/rpc/1.0.0          — small named-service request/response
-//!   /c0mpute/scallion/link/1    — Scallion circuit links (only on nodes
+//!   /c0mpute/scallion/link/2    — Scallion circuit links (only on nodes
 //!                                 whose operator turned relay carrying on;
 //!                                 `scallion_socks` is the loopback SOCKS5
 //!                                 client that opens them)
@@ -30,7 +30,6 @@ pub mod scallion_link;
 pub mod scallion_openvpn;
 pub mod scallion_participation;
 pub mod scallion_paths;
-pub mod scallion_relay;
 pub mod scallion_socks;
 pub mod scallion_stream;
 pub mod reconnect;

@@ -474,3 +474,123 @@ async fn bulk_data_moves_under_flow_control() {
     assert!(received.chunks(chunk.len()).all(|c| c == chunk.as_slice()));
     assert_eq!(w.relays.iter().map(|r| r.handle.stats().circuits_dropped_full).sum::<u64>(), 0);
 }
+
+#[test]
+fn default_limits_keep_outbound_slots_and_rate_limit_creates() {
+    let l = LinkLimits::default();
+    assert!(l.max_inbound_links < l.max_links, "inbound links must leave outbound slots");
+    assert!(l.max_links_per_peer <= l.max_inbound_links);
+    assert_eq!((l.max_creates_per_peer, l.create_window), (20, Duration::from_secs(10)));
+}
+
+fn key(n: u8) -> CircuitKey {
+    (PeerId::random(), [n; 16])
+}
+
+/// One circuit floods a shared link: when the queue is full it is the
+/// flooder that is named for destruction, never the honest circuit that
+/// happened to send next, and purging it frees its slots at once.
+#[test]
+fn a_full_link_queue_destroys_the_flooder_not_the_next_sender() {
+    let (honest, flooder) = (key(1), key(2));
+    let mut q = QueueShare::default();
+    q.admit(honest, 8).unwrap();
+    for _ in 0..7 {
+        q.admit(flooder, 8).unwrap();
+    }
+    assert_eq!(q.admit(honest, 8), Err(flooder), "the honest sender must not be the victim");
+    assert_eq!(q.admit(flooder, 8), Err(flooder));
+    q.purge(&flooder);
+    assert_eq!(q.total, 1);
+    q.admit(honest, 8).unwrap();
+    // The writer discards frames of a purged circuit and sends the rest.
+    assert!(!q.take(&flooder));
+    assert!(q.take(&honest) && q.take(&honest));
+    assert_eq!(q.total, 0);
+    // On a tie, the sender itself is refused.
+    let (a, b) = (key(3), key(4));
+    let mut q = QueueShare::default();
+    q.admit(a, 2).unwrap();
+    q.admit(b, 2).unwrap();
+    assert_eq!(q.admit(a, 2), Err(a));
+}
+
+#[tokio::test]
+async fn creates_are_rate_limited_per_peer() {
+    let limits = LinkLimits { max_creates_per_peer: 2, create_window: Duration::from_secs(60), ..LinkLimits::default() };
+    let w = world("rate", limits).await;
+    let _a = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap();
+    let _b = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap();
+    let err = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.err().unwrap().to_string();
+    assert!(err.contains("refused or closed"), "{err}");
+    let s = w.relays[0].handle.stats();
+    assert_eq!((s.circuits_built, s.creates_rate_limited), (2, 1), "{s:?}");
+}
+
+/// Garbage on the guard link must not keep a circuit alive: only
+/// authenticated cells refresh the idle timer.
+#[tokio::test]
+async fn unauthenticated_cells_do_not_refresh_the_idle_timer() {
+    let limits = LinkLimits { idle_timeout: Duration::from_millis(1500), ..LinkLimits::default() };
+    let w = world("garbage", limits).await;
+    let mut circuit = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap();
+    for _ in 0..15 {
+        let LinkMsg::Cell { link, seq, early, mut ciphertext } = circuit.client.seal_data(0, b"x").unwrap() else {
+            unreachable!()
+        };
+        ciphertext[0] ^= 0x80;
+        circuit.write(&LinkMsg::Cell { link, seq, early, ciphertext }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let s = w.relays[0].handle.stats();
+    assert!(s.idle_timeouts >= 1, "{s:?}");
+    assert!(s.cells_rejected >= 1, "{s:?}");
+}
+
+/// Two attacker identities fill every inbound slot a guard has left after
+/// an honest client connected. The guard can still open its outbound link
+/// to the middle, so the honest circuit completes.
+#[tokio::test]
+async fn inbound_links_cannot_take_the_slots_needed_to_extend() {
+    let limits = LinkLimits { max_links: 4, max_inbound_links: 3, max_links_per_peer: 2, ..LinkLimits::default() };
+    let client = node("slots-client").await;
+    let guard = node("slots-guard").await;
+    let middle = node("slots-middle").await;
+    let exit = node("slots-exit").await;
+    let mallory = node("slots-mallory").await;
+    let trudy = node("slots-trudy").await;
+    mesh(&[&client, &guard, &middle, &exit, &mallory, &trudy]).await;
+    let relays = [
+        start(&guard, GUARD_MIDDLE, None, limits),
+        start(&middle, GUARD_MIDDLE, None, LinkLimits::default()),
+        start(&exit, ALL_ROLES, Some(echo_exit()), LinkLimits::default()),
+    ];
+    let path = [relays[0].verified.clone(), relays[1].verified.clone(), relays[2].verified.clone()];
+
+    // The honest client reaches the guard first.
+    let stream = open_link(&client, guard.peer_id(), TIMEOUT).await.unwrap();
+    let (reader, writer) = stream.split();
+    let (cc, create) = CircuitClient::start(&path[0]).unwrap();
+    let mut circuit = ClientCircuit { client: cc, reader, writer, timeout: TIMEOUT };
+    circuit.write(&create).await.unwrap();
+    circuit.expect_hop(1).await.unwrap();
+
+    // Attackers open every link they are allowed and hold them.
+    let mut held = Vec::new();
+    for attacker in [&mallory, &mallory, &trudy, &trudy] {
+        if let Ok(s) = open_link(attacker, guard.peer_id(), TIMEOUT).await {
+            held.push(s);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(relays[0].handle.stats().links_refused >= 1, "{:?}", relays[0].handle.stats());
+
+    // The extends still go out on the reserved outbound slot.
+    for (i, relay) in path[1..].iter().enumerate() {
+        let cell = circuit.client.extend(relay).unwrap();
+        circuit.write(&cell).await.unwrap();
+        circuit.expect_hop(i + 2).await.unwrap();
+    }
+    assert!(circuit.client.is_complete());
+    drop(held);
+}

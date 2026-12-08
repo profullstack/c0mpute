@@ -140,8 +140,8 @@ or when the peer sends an ad without a descriptor.
 
 ## What this does not do
 
-- It does not relay, forward or exit anything. `RelayTable` is not connected
-  to any socket.
+- It does not relay, forward or exit anything itself. Carrying circuits is
+  the link layer's job ([scallion-link.md](scallion-link.md)).
 - It does not use the directory to plan or build circuits.
 - It does not prove that two relays have different operators. The operator
   label is self-declared.

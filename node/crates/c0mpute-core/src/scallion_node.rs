@@ -11,7 +11,7 @@
 //!
 //! Carrying is separate and OFF by default: `[scallion] carry = true`,
 //! `c0mpute scallion carry on` or `C0MPUTE_SCALLION_CARRY=1` starts the link
-//! layer (`c0mpute_net::scallion_link`) on `/c0mpute/scallion/link/1`, which
+//! layer (`c0mpute_net::scallion_link`) on `/c0mpute/scallion/link/2`, which
 //! forwards circuit cells and, only with the exit opt-in as well, opens exit
 //! streams under the exit policy. Without it the protocol is not even
 //! advertised. The relay is experimental, unreviewed and tested only in one

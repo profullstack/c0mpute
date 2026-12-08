@@ -99,7 +99,7 @@ pub fn readiness(mode: ClientMode, components: VerifiedComponents) -> ModeReadin
 pub fn implemented_pieces() -> Vec<&'static str> {
     vec![
         "signed relay descriptors and a Noise-NK three-hop telescoped handshake (forward secret, per-hop authenticated)",
-        "link transport over authenticated libp2p streams (/c0mpute/scallion/link/1), served only by nodes that opted in with `c0mpute scallion carry on`",
+        "link transport over authenticated libp2p streams (/c0mpute/scallion/link/2), served only by nodes that opted in with `c0mpute scallion carry on`",
         "relay bounds: links and circuits per peer and in total, queued frames per link, max frame size, handshake and idle timeouts",
         "stream layer (begin, data, end, per-stream flow-control windows) with an exit that enforces the operator's exit policy (exit opt-in only; private, loopback, link-local and metadata addresses refused; no direct fallback)",
         "loopback-only SOCKS5 client (`c0mpute scallion start`, foreground): CONNECT by name or IPv4/IPv6, names resolved at the exit, UDP ASSOCIATE and BIND refused, fails closed with no direct fallback when no three-hop path exists",

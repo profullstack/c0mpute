@@ -15,11 +15,13 @@
 //! client opens its own stream to the guard for each circuit.
 //!
 //! The relay ([`start_relay`]) enforces bounds on everything a peer can make
-//! it hold: links in total and per peer, circuits in total and per peer,
+//! it hold: links in total, inbound (with slots kept for outbound links) and
+//! per peer, circuits in total and per peer, `Create`s per peer per window,
 //! queued frames per link, exit streams per circuit, plus a handshake
 //! timeout (a link that never creates a circuit, an extend that never
-//! answers) and an idle timeout per circuit. A queue that would overflow
-//! destroys the circuit rather than buffering without bound.
+//! answers) and an idle timeout per circuit. A link queue that would
+//! overflow destroys the circuit holding the most frames on it, rather than
+//! buffering without bound or punishing whichever circuit sent next.
 //!
 //! Nothing here runs unless the operator turned relay carrying on: without
 //! [`start_relay`] the protocol is not even advertised, and a relay without
@@ -57,7 +59,9 @@ use crate::scallion_stream::{
 };
 
 /// The libp2p protocol Scallion link messages travel on.
-pub const LINK_PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/scallion/link/1");
+/// v2 added the `early` flag on cells (bounded path length) and strict
+/// in-order sequence numbers; v1 peers do not negotiate it.
+pub const LINK_PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/scallion/link/2");
 
 /// Largest frame body: one encoded [`LinkMsg`].
 pub const MAX_FRAME: usize = MAX_LINK_MSG;
@@ -69,16 +73,26 @@ const TICK: Duration = Duration::from_millis(250);
 /// relay hold or wait for.
 #[derive(Clone, Debug)]
 pub struct LinkLimits {
-    /// Open link streams, all peers together.
+    /// Open link streams, all peers together, inbound and outbound.
     pub max_links: usize,
+    /// Link streams peers may open to us, all peers together. Kept below
+    /// `max_links` so inbound links can never take the slots this relay
+    /// needs to extend circuits to their next hop.
+    pub max_inbound_links: usize,
     /// Link streams one peer may open to us.
     pub max_links_per_peer: usize,
     /// Circuits through this relay, all peers together.
     pub max_circuits: usize,
     /// Circuits one previous hop may hold here.
     pub max_circuits_per_peer: usize,
-    /// Frames queued for sending on one link. A circuit whose next frame
-    /// does not fit is destroyed.
+    /// `Create`s one peer may send per `create_window`. Each costs an X25519
+    /// handshake; a refused one costs none.
+    pub max_creates_per_peer: u32,
+    pub create_window: Duration,
+    /// Frames queued for sending on one link, all its circuits together.
+    /// When a frame does not fit, the circuit holding the most frames on
+    /// that link is destroyed (frames of a destroyed circuit are discarded,
+    /// so up to twice this many can sit in the channel for a moment).
     pub link_queue: usize,
     /// Exit streams one circuit may hold open.
     pub max_streams_per_circuit: usize,
@@ -95,10 +109,13 @@ impl Default for LinkLimits {
     fn default() -> Self {
         Self {
             max_links: 64,
+            max_inbound_links: 48,
             max_links_per_peer: 4,
             max_circuits: 512,
             max_circuits_per_peer: 16,
-            link_queue: 128,
+            max_creates_per_peer: 20,
+            create_window: Duration::from_secs(10),
+            link_queue: 96,
             max_streams_per_circuit: 8,
             handshake_timeout: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(300),
@@ -113,9 +130,21 @@ impl LinkLimits {
     /// at an exit, at most `max_streams_per_circuit` streams of
     /// [`STREAM_WINDOW`] cells each.
     pub fn max_queued_bytes(&self) -> usize {
-        self.max_links * self.link_queue * (MAX_FRAME + 4)
+        self.max_links * channel_capacity(self.link_queue) * (MAX_FRAME + 4)
     }
 }
+
+/// Frames a link's channel can hold: its counted queue plus room for frames
+/// of circuits destroyed while their frames were still queued.
+fn channel_capacity(link_queue: usize) -> usize {
+    link_queue.max(1) * 2
+}
+
+/// Undeliverable cells (stream cells this hop cannot act on: data for a
+/// stream it does not hold, a `Begin` at a relay that is not an exit,
+/// garbage) one circuit may send before it is destroyed. Legitimate races
+/// (data in flight when a stream ends) stay far below this.
+const MAX_UNDELIVERABLE: u32 = 256;
 
 /// Counters a running relay keeps, for status output and tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -131,6 +160,8 @@ pub struct RelayStats {
     pub extend_failures: u64,
     pub cells_rejected: u64,
     pub circuits_dropped_full: u64,
+    pub creates_rate_limited: u64,
+    pub circuits_closed_misbehaving: u64,
     pub exit_streams_opened: u64,
     pub exit_streams_refused: u64,
 }
@@ -202,8 +233,73 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<LinkMs
     Ok(Some(LinkMsg::decode(&buf)?))
 }
 
-async fn write_loop(mut w: WriteHalf<Stream>, mut rx: mpsc::Receiver<LinkMsg>, write_timeout: Duration) {
-    while let Some(msg) = rx.recv().await {
+/// A queued frame and the circuit it belongs to (`None` for frames that
+/// are not counted against a circuit, such as `Destroy`).
+type Queued = (LinkMsg, Option<CircuitKey>);
+
+/// How many frames each circuit has queued on one link. When the link is
+/// full, the circuit holding the most frames there is destroyed, not
+/// whichever circuit happened to send next, so one circuit flooding a shared
+/// link cannot get the others destroyed.
+#[derive(Default)]
+struct QueueShare {
+    per_circuit: HashMap<CircuitKey, usize>,
+    total: usize,
+}
+
+impl QueueShare {
+    /// Count one more frame for `owner`. When `cap` frames are already
+    /// queued, nothing is counted and the circuit to destroy is returned:
+    /// the one holding the most frames (`owner` itself on a tie).
+    fn admit(&mut self, owner: CircuitKey, cap: usize) -> std::result::Result<(), CircuitKey> {
+        if self.total >= cap {
+            let mine = self.per_circuit.get(&owner).copied().unwrap_or(0);
+            let top = self.per_circuit.iter().max_by_key(|(_, n)| **n).map(|(k, n)| (*k, *n));
+            return Err(match top {
+                Some((k, n)) if n > mine => k,
+                _ => owner,
+            });
+        }
+        *self.per_circuit.entry(owner).or_insert(0) += 1;
+        self.total += 1;
+        Ok(())
+    }
+
+    /// A frame of `owner` leaves the queue. False when the circuit was
+    /// purged (destroyed): the frame must be discarded, not sent.
+    fn take(&mut self, owner: &CircuitKey) -> bool {
+        let Some(n) = self.per_circuit.get_mut(owner) else {
+            return false;
+        };
+        *n -= 1;
+        self.total -= 1;
+        if *n == 0 {
+            self.per_circuit.remove(owner);
+        }
+        true
+    }
+
+    /// Forget every frame of a destroyed circuit.
+    fn purge(&mut self, owner: &CircuitKey) {
+        if let Some(n) = self.per_circuit.remove(owner) {
+            self.total -= n;
+        }
+    }
+}
+
+type Share = Arc<Mutex<QueueShare>>;
+
+fn lock_share(share: &Share) -> std::sync::MutexGuard<'_, QueueShare> {
+    share.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn write_loop(mut w: WriteHalf<Stream>, mut rx: mpsc::Receiver<Queued>, share: Share, write_timeout: Duration) {
+    while let Some((msg, owner)) = rx.recv().await {
+        if let Some(owner) = owner
+            && !lock_share(&share).take(&owner)
+        {
+            continue;
+        }
         match tokio::time::timeout(write_timeout, write_frame(&mut w, &msg)).await {
             Ok(Ok(())) => {}
             _ => break,
@@ -230,9 +326,11 @@ struct Link {
     peer: PeerId,
     dir: Dir,
     /// `None` while an outbound stream is still opening.
-    tx: Option<mpsc::Sender<LinkMsg>>,
-    /// Frames queued while opening, at most `link_queue`.
-    pending: Vec<LinkMsg>,
+    tx: Option<mpsc::Sender<Queued>>,
+    /// Frames queued while opening, at most the channel capacity.
+    pending: Vec<Queued>,
+    /// Frames each circuit has queued here, shared with the writer.
+    share: Share,
     reader: Option<JoinHandle<()>>,
     /// When it opened, or last carried a circuit. A link with no circuit
     /// for a handshake timeout is closed, however much it sends.
@@ -258,6 +356,8 @@ struct Circ {
     last_active: Instant,
     /// Exit streams, only ever filled at an opted-in exit.
     streams: HashMap<StreamId, ExitStream>,
+    /// Stream cells this hop could not act on.
+    undeliverable: u32,
 }
 
 enum LinkEvent {
@@ -281,6 +381,8 @@ struct Relay {
     out_by_peer: HashMap<PeerId, ConnId>,
     circuits: HashMap<CircuitKey, Circ>,
     by_next: HashMap<(PeerId, LinkId), CircuitKey>,
+    /// Per peer: start of the current `Create` window and `Create`s in it.
+    create_rate: HashMap<PeerId, (Instant, u32)>,
     next_conn: ConnId,
     events_tx: mpsc::Sender<LinkEvent>,
     exit_tx: mpsc::Sender<ExitEvent>,
@@ -315,6 +417,7 @@ fn spawn_relay(net: Arc<Libp2pNetwork>, options: RelayOptions, tap: Option<Tap>)
         out_by_peer: HashMap::new(),
         circuits: HashMap::new(),
         by_next: HashMap::new(),
+        create_rate: HashMap::new(),
         next_conn: 1,
         events_tx,
         exit_tx,
@@ -369,45 +472,117 @@ impl Relay {
     }
 
     /// Split a stream and start its reader and writer tasks.
-    fn attach(&self, conn: ConnId, stream: Stream) -> (mpsc::Sender<LinkMsg>, JoinHandle<()>) {
+    fn attach(&self, conn: ConnId, stream: Stream, share: Share) -> (mpsc::Sender<Queued>, JoinHandle<()>) {
         let (r, w) = stream.split();
-        let (tx, rx) = mpsc::channel(self.limits.link_queue.max(1));
-        tokio::spawn(write_loop(w, rx, self.limits.write_timeout));
+        let (tx, rx) = mpsc::channel(channel_capacity(self.limits.link_queue));
+        tokio::spawn(write_loop(w, rx, share, self.limits.write_timeout));
         let events = self.events_tx.clone();
         let reader = tokio::spawn(read_loop(r, conn, events));
         (tx, reader)
     }
 
     fn on_inbound(&mut self, peer: PeerId, stream: Stream) {
+        let inbound = self.links.values().filter(|l| l.dir == Dir::Inbound).count();
         let from_peer = self.links.values().filter(|l| l.peer == peer && l.dir == Dir::Inbound).count();
-        if self.links.len() >= self.limits.max_links || from_peer >= self.limits.max_links_per_peer {
+        // The inbound cap is below the total, so slots for outbound links
+        // (extending circuits) stay free however many peers connect.
+        if self.links.len() >= self.limits.max_links
+            || inbound >= self.limits.max_inbound_links
+            || from_peer >= self.limits.max_links_per_peer
+        {
             debug!(%peer, "scallion: link refused (limit)");
             self.stat(|s| s.links_refused += 1);
             return; // dropping the stream resets it
         }
         let conn = self.new_conn();
-        let (tx, reader) = self.attach(conn, stream);
+        let share = Share::default();
+        let (tx, reader) = self.attach(conn, stream, share.clone());
         let now = Instant::now();
         self.links.insert(
             conn,
-            Link { peer, dir: Dir::Inbound, tx: Some(tx), pending: Vec::new(), reader: Some(reader), last_used: now },
+            Link {
+                peer,
+                dir: Dir::Inbound,
+                tx: Some(tx),
+                pending: Vec::new(),
+                share,
+                reader: Some(reader),
+                last_used: now,
+            },
         );
     }
 
-    /// Queue `msg` on a link. False when the link is gone or its queue is
-    /// full: the caller destroys the circuit rather than buffer more.
-    fn send(&mut self, conn: ConnId, msg: LinkMsg) -> bool {
+    /// Queue `msg` on a link, counted against circuit `owner` (if any).
+    /// False when the link is gone or `owner` must be destroyed because it
+    /// holds the most frames on a full link. When another circuit holds the
+    /// most, that one is destroyed instead and `msg` is queued.
+    fn send(&mut self, conn: ConnId, msg: LinkMsg, owner: Option<CircuitKey>) -> bool {
+        let cap = self.limits.link_queue.max(1);
+        // A Destroy is never counted against its circuit: the circuit is
+        // removed right after, and purging its frames must not discard the
+        // Destroy that tells the neighbour.
+        let owner = if matches!(msg, LinkMsg::Destroy { .. }) { None } else { owner };
+        if let Some(owner) = owner {
+            let Some(link) = self.links.get(&conn) else {
+                return false;
+            };
+            let verdict = lock_share(&link.share).admit(owner, cap);
+            if let Err(victim) = verdict {
+                if victim == owner {
+                    return false;
+                }
+                debug!("scallion: link queue full; destroying the circuit holding the most frames");
+                self.stat(|s| s.circuits_dropped_full += 1);
+                self.kill(victim, true);
+                let Some(link) = self.links.get(&conn) else {
+                    return false;
+                };
+                if lock_share(&link.share).admit(owner, cap).is_err() {
+                    return false;
+                }
+            }
+        }
         let Some(link) = self.links.get_mut(&conn) else {
             return false;
         };
-        match &link.tx {
-            Some(tx) => tx.try_send(msg).is_ok(),
-            None if link.pending.len() < self.limits.link_queue => {
-                link.pending.push(msg);
+        let queued = match &link.tx {
+            Some(tx) => tx.try_send((msg, owner)).is_ok(),
+            None if link.pending.len() < channel_capacity(cap) => {
+                link.pending.push((msg, owner));
                 true
             }
             None => false,
+        };
+        if !queued && let Some(owner) = owner {
+            lock_share(&link.share).take(&owner);
         }
+        queued
+    }
+
+    /// Forget a destroyed circuit's queued frames on both its links, so the
+    /// writers discard them and the slots are free at once.
+    fn purge_queued(&self, key: &CircuitKey, circ: &Circ) {
+        let next_conn = circ.next.map(|n| n.2);
+        for conn in std::iter::once(circ.prev_conn).chain(next_conn) {
+            if let Some(link) = self.links.get(&conn) {
+                lock_share(&link.share).purge(key);
+            }
+        }
+    }
+
+    /// Count a `Create` from `peer` against its window. False when over.
+    fn allow_create(&mut self, peer: PeerId) -> bool {
+        let now = Instant::now();
+        let window = self.limits.create_window;
+        let slot = self.create_rate.entry(peer).or_insert((now, 0));
+        if now.duration_since(slot.0) >= window {
+            *slot = (now, 0);
+        }
+        if slot.1 >= self.limits.max_creates_per_peer {
+            return false;
+        }
+        slot.1 += 1;
+        true
     }
 
     /// Our outbound link to `peer`, opening one if there is none.
@@ -422,7 +597,15 @@ impl Relay {
         let now = Instant::now();
         self.links.insert(
             conn,
-            Link { peer, dir: Dir::Outbound, tx: None, pending: Vec::new(), reader: None, last_used: now },
+            Link {
+                peer,
+                dir: Dir::Outbound,
+                tx: None,
+                pending: Vec::new(),
+                share: Share::default(),
+                reader: None,
+                last_used: now,
+            },
         );
         self.out_by_peer.insert(peer, conn);
         let net = self.net.clone();
@@ -457,11 +640,12 @@ impl Relay {
                 let attach_ok = matches!(self.links.get(&conn), Some(l) if l.tx.is_none());
                 match result {
                     Ok(stream) if attach_ok => {
-                        let (tx, reader) = self.attach(conn, stream);
+                        let share = self.links[&conn].share.clone();
+                        let (tx, reader) = self.attach(conn, stream, share);
                         let link = self.links.get_mut(&conn).expect("checked above");
-                        for msg in link.pending.drain(..) {
+                        for queued in link.pending.drain(..) {
                             // The channel is new and as large as the pending cap.
-                            let _ = tx.try_send(msg);
+                            let _ = tx.try_send(queued);
                         }
                         link.tx = Some(tx);
                         link.reader = Some(reader);
@@ -491,13 +675,23 @@ impl Relay {
     fn from_prev(&mut self, conn: ConnId, peer: PeerId, msg: LinkMsg) {
         let key = (peer, msg.link());
         if matches!(msg, LinkMsg::Create { .. }) {
+            // Rate first: a refused Create costs no handshake.
+            if !self.allow_create(peer) {
+                debug!(%peer, "scallion: create refused (rate)");
+                self.stat(|s| {
+                    s.circuits_refused += 1;
+                    s.creates_rate_limited += 1;
+                });
+                self.send(conn, LinkMsg::Destroy { link: key.1 }, None);
+                return;
+            }
             let per_peer = self.circuits.values().filter(|c| c.prev == peer).count();
             if self.circuits.contains_key(&key)
                 || self.circuits.len() >= self.limits.max_circuits
                 || per_peer >= self.limits.max_circuits_per_peer
             {
                 self.stat(|s| s.circuits_refused += 1);
-                self.send(conn, LinkMsg::Destroy { link: key.1 });
+                self.send(conn, LinkMsg::Destroy { link: key.1 }, None);
                 return;
             }
             match RelayCircuit::accept(&self.key, &self.local, &peer.to_string(), &msg) {
@@ -513,17 +707,18 @@ impl Relay {
                             extend_started: None,
                             last_active: now,
                             streams: HashMap::new(),
+                            undeliverable: 0,
                         },
                     );
                     self.stat(|s| s.circuits_built += 1);
-                    if !self.send(conn, created) {
+                    if !self.send(conn, created, Some(key)) {
                         self.kill(key, false);
                     }
                 }
                 Err(e) => {
                     debug!(%peer, err = %e, "scallion: create refused");
                     self.stat(|s| s.circuits_refused += 1);
-                    self.send(conn, LinkMsg::Destroy { link: key.1 });
+                    self.send(conn, LinkMsg::Destroy { link: key.1 }, None);
                 }
             }
             return;
@@ -534,13 +729,26 @@ impl Relay {
         if circ.prev_conn != conn {
             return;
         }
-        circ.last_active = Instant::now();
         match circ.circuit.handle_prev(&msg) {
-            Ok(actions) => self.apply(key, actions),
+            Ok(actions) => {
+                // Only an authenticated message keeps the circuit alive.
+                circ.last_active = Instant::now();
+                self.apply(key, actions);
+            }
             Err(e) => {
                 debug!(err = %e, "scallion: cell from the previous hop rejected");
                 self.stat(|s| s.cells_rejected += 1);
+                self.kill_if_closed(key);
             }
+        }
+    }
+
+    /// The handshake layer closed the circuit (a hop dropped or reordered
+    /// cells, or a path longer than three hops): tear it down both ways.
+    fn kill_if_closed(&mut self, key: CircuitKey) {
+        if self.circuits.get(&key).is_some_and(|c| c.circuit.is_closed()) {
+            self.stat(|s| s.circuits_closed_misbehaving += 1);
+            self.kill(key, true);
         }
     }
 
@@ -560,9 +768,9 @@ impl Relay {
         if circ.next.map(|n| n.2) != Some(conn) {
             return;
         }
-        circ.last_active = Instant::now();
         match circ.circuit.handle_next(&peer.to_string(), &msg) {
             Ok(actions) => {
+                circ.last_active = Instant::now();
                 if matches!(msg, LinkMsg::Created { .. }) {
                     circ.extend_started = None;
                 }
@@ -571,6 +779,7 @@ impl Relay {
             Err(e) => {
                 debug!(err = %e, "scallion: message from the next hop rejected");
                 self.stat(|s| s.cells_rejected += 1);
+                self.kill_if_closed(key);
             }
         }
     }
@@ -583,7 +792,7 @@ impl Relay {
             match action {
                 RelayAction::ToPrev(msg) => {
                     let conn = self.circuits[&key].prev_conn;
-                    if !self.send(conn, msg) {
+                    if !self.send(conn, msg, Some(key)) {
                         self.stat(|s| s.circuits_dropped_full += 1);
                         self.kill(key, true);
                         return;
@@ -612,14 +821,14 @@ impl Relay {
                         circ.next = Some((peer, link, conn));
                         circ.extend_started = Some(Instant::now());
                         self.by_next.insert((peer, link), key);
-                        if !self.send(conn, msg) {
+                        if !self.send(conn, msg, Some(key)) {
                             self.fail_extend(key);
                         }
                     } else {
                         let Some((_, _, conn)) = self.circuits[&key].next else {
                             continue;
                         };
-                        if !self.send(conn, msg) {
+                        if !self.send(conn, msg, Some(key)) {
                             self.stat(|s| s.circuits_dropped_full += 1);
                             self.kill(key, true);
                             return;
@@ -648,7 +857,7 @@ impl Relay {
         match circ.circuit.extend_failed() {
             Ok(cell) => {
                 let conn = circ.prev_conn;
-                if !self.send(conn, cell) {
+                if !self.send(conn, cell, Some(key)) {
                     self.kill(key, true);
                 }
             }
@@ -658,10 +867,11 @@ impl Relay {
 
     /// Drop a circuit's state without telling anyone.
     fn remove(&mut self, key: CircuitKey) {
-        if let Some(circ) = self.circuits.remove(&key)
-            && let Some((peer, link, _)) = circ.next
-        {
-            self.by_next.remove(&(peer, link));
+        if let Some(circ) = self.circuits.remove(&key) {
+            self.purge_queued(&key, &circ);
+            if let Some((peer, link, _)) = circ.next {
+                self.by_next.remove(&(peer, link));
+            }
         }
     }
 
@@ -670,12 +880,13 @@ impl Relay {
         let Some(circ) = self.circuits.remove(&key) else {
             return;
         };
+        self.purge_queued(&key, &circ);
         if let Some((peer, link, conn)) = circ.next {
             self.by_next.remove(&(peer, link));
-            self.send(conn, LinkMsg::Destroy { link });
+            self.send(conn, LinkMsg::Destroy { link }, None);
         }
         if notify_prev {
-            self.send(circ.prev_conn, LinkMsg::Destroy { link: key.1 });
+            self.send(circ.prev_conn, LinkMsg::Destroy { link: key.1 }, None);
         }
     }
 
@@ -736,7 +947,7 @@ impl Relay {
         for key in stalled {
             self.stat(|s| s.handshake_timeouts += 1);
             if let Some((_, link, conn)) = self.circuits.get(&key).and_then(|c| c.next) {
-                self.send(conn, LinkMsg::Destroy { link });
+                self.send(conn, LinkMsg::Destroy { link }, None);
             }
             self.fail_extend(key);
         }
@@ -744,6 +955,8 @@ impl Relay {
             self.stat(|s| s.idle_timeouts += 1);
             self.kill(key, true);
         }
+        let window = self.limits.create_window;
+        self.create_rate.retain(|_, (start, _)| now.duration_since(*start) < window);
         // Links: one that carries no circuit (never created one, never
         // opened, or its circuits are gone) is closed after the handshake
         // timeout.
@@ -783,13 +996,30 @@ impl Relay {
         match circ.circuit.send_data(&cell.encode()) {
             Ok(msg) => {
                 let conn = circ.prev_conn;
-                if !self.send(conn, msg) {
+                if !self.send(conn, msg, Some(key)) {
                     self.stat(|s| s.circuits_dropped_full += 1);
                     self.kill(key, true);
                 }
             }
             Err(_) => self.kill(key, true),
         }
+    }
+
+    /// A stream cell this hop cannot act on. Counted per circuit; a circuit
+    /// that sends too many is destroyed, so traffic addressed to a hop that
+    /// drops it is not free.
+    fn undeliverable(&mut self, key: CircuitKey) -> bool {
+        self.stat(|s| s.cells_rejected += 1);
+        let Some(circ) = self.circuits.get_mut(&key) else {
+            return false;
+        };
+        circ.undeliverable += 1;
+        if circ.undeliverable > MAX_UNDELIVERABLE {
+            self.stat(|s| s.circuits_closed_misbehaving += 1);
+            self.kill(key, true);
+            return false;
+        }
+        true
     }
 
     fn end_stream(&mut self, key: CircuitKey, stream: StreamId, reason: EndReason) {
@@ -802,7 +1032,7 @@ impl Relay {
     /// A payload the client addressed to this hop.
     fn deliver(&mut self, key: CircuitKey, payload: Vec<u8>) {
         let Ok(cell) = StreamCell::decode(&payload) else {
-            self.stat(|s| s.cells_rejected += 1);
+            self.undeliverable(key);
             return;
         };
         let limit = self.limits.max_streams_per_circuit;
@@ -810,7 +1040,9 @@ impl Relay {
             StreamCell::Begin { stream, host, port } => {
                 let Some(service) = self.exit.clone() else {
                     self.stat(|s| s.exit_streams_refused += 1);
-                    self.send_back(key, &StreamCell::End { stream, reason: EndReason::NotAnExit });
+                    if self.undeliverable(key) {
+                        self.send_back(key, &StreamCell::End { stream, reason: EndReason::NotAnExit });
+                    }
                     return;
                 };
                 let Some(circ) = self.circuits.get(&key) else {
@@ -828,6 +1060,7 @@ impl Relay {
             }
             StreamCell::Data { stream, data } => {
                 let Some(s) = self.circuits.get(&key).and_then(|c| c.streams.get(&stream)) else {
+                    self.undeliverable(key);
                     return;
                 };
                 if s.to_target.try_send(data).is_err() {
@@ -842,6 +1075,7 @@ impl Relay {
             }
             StreamCell::SendMe { stream, cells } => {
                 let Some(s) = self.circuits.get(&key).and_then(|c| c.streams.get(&stream)) else {
+                    self.undeliverable(key);
                     return;
                 };
                 if s.credits.available_permits() + usize::from(cells) > STREAM_WINDOW as usize {
@@ -851,7 +1085,7 @@ impl Relay {
                 }
             }
             StreamCell::Connected { .. } => {
-                self.stat(|s| s.cells_rejected += 1);
+                self.undeliverable(key);
             }
         }
     }
@@ -996,6 +1230,12 @@ impl ClientCircuit {
                 .ok_or_else(|| anyhow!("the Scallion guard closed the link"))?;
             match self.client.handle(&msg) {
                 Ok(ev) => return Ok(ev),
+                Err(e) if self.client.is_closed() => {
+                    // A relay dropped, reordered or altered cells.
+                    let destroy = self.client.destroy();
+                    let _ = self.write(&destroy).await;
+                    bail!("the Scallion circuit failed: {e:#}");
+                }
                 Err(e) => debug!(err = %e, "scallion: client skipped a message"),
             }
         }
@@ -1035,6 +1275,7 @@ impl ClientCircuit {
             streams: HashMap::new(),
             next_stream: 1,
             max_streams: LinkLimits::default().max_streams_per_circuit,
+            failed: false,
         };
         let task = tokio::spawn(driver.run(cmd_rx, frames_rx, reader_task));
         Session { cmds: cmd_tx, task }
@@ -1258,6 +1499,9 @@ struct Driver {
     streams: HashMap<StreamId, ClientStream>,
     next_stream: StreamId,
     max_streams: usize,
+    /// The circuit failed on our side (a relay dropped, reordered or altered
+    /// cells): the guard still needs a `Destroy`.
+    failed: bool,
 }
 
 impl Driver {
@@ -1292,7 +1536,7 @@ impl Driver {
                 let _ = reply.send(Err(anyhow!("the Scallion circuit closed")));
             }
         }
-        if !self.client.is_closed() {
+        if !self.client.is_closed() || self.failed {
             let destroy = self.client.destroy();
             let _ = tokio::time::timeout(self.timeout, write_frame(&mut self.writer, &destroy)).await;
         }
@@ -1364,6 +1608,10 @@ impl Driver {
             Ok(_) => return true,
             Err(e) => {
                 debug!(err = %e, "scallion: client skipped a message");
+                if self.client.is_closed() {
+                    self.failed = true;
+                    return false;
+                }
                 return true;
             }
         };
