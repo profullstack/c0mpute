@@ -2910,8 +2910,9 @@ fn install_worker_unit(system: bool, no_start: bool) -> Result<()> {
          # being told to stop must come back.\n\
          Restart=always\nRestartSec=5\n\
          # 90: replaced by a newer start of this identity; 91: a duplicate that stood down.\n\
-         # SIGTERM: `c0mpute worker stop` (and systemctl stop) mean stop.\n\
-         RestartPreventExitStatus={} SIGTERM\nTimeoutStopSec=30\n\n[Install]\nWantedBy={}\n",
+         # Not SIGTERM: `c0mpute worker stop` stops through systemd, and a worker\n\
+         # killed any other way must come back.\n\
+         RestartPreventExitStatus={}\nTimeoutStopSec=30\n\n[Install]\nWantedBy={}\n",
         instance::RESTART_PREVENT_EXIT_STATUS,
         if system { "multi-user.target" } else { "default.target" }
     );
@@ -4264,6 +4265,20 @@ fn stop_worker() -> Result<()> {
             Ok(())
         }
         Some(pid) if pid_alive(pid) => {
+            // Under systemd, stop the unit: a worker only signalled is
+            // restarted by `Restart=always`.
+            if let Some(unit) = c0mpute_core::instance::unit_of(pid as u32)
+                && let Some(res) = unit.stop()
+            {
+                return match res {
+                    Ok(s) if s.success() => {
+                        println!("stopped {} (pid {pid})", unit.describe());
+                        Ok(())
+                    }
+                    Ok(s) => Err(anyhow::anyhow!("systemctl stop {} failed ({s})", unit.name)),
+                    Err(e) => Err(anyhow::anyhow!("systemctl stop {}: {e}", unit.name)),
+                };
+            }
             if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
                 println!("sent SIGTERM to worker (pid {pid})");
                 Ok(())

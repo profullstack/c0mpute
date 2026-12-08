@@ -139,7 +139,7 @@ impl Unit {
             "sudo systemctl"
         };
         format!(
-            "{sudo}mkdir -p {dir} && printf '[Service]\\nRestartPreventExitStatus={RESTART_PREVENT_EXIT_STATUS}\\n' | {sudo}tee {dir}/{DROPIN_FILE} >/dev/null && {ctl} daemon-reload"
+            "{sudo}mkdir -p {dir} && printf '[Service]\\nRestartPreventExitStatus=\\nRestartPreventExitStatus={RESTART_PREVENT_EXIT_STATUS}\\n' | {sudo}tee {dir}/{DROPIN_FILE} >/dev/null && {ctl} daemon-reload"
         )
     }
 
@@ -150,6 +150,14 @@ impl Unit {
         } else {
             is_root()
         }
+    }
+
+    /// Stop the unit through systemd (`systemctl [--user] stop`), so it stays
+    /// stopped: a worker killed any other way is restarted. `None` when this
+    /// process may not manage the unit.
+    pub fn stop(&self) -> Option<std::io::Result<std::process::ExitStatus>> {
+        self.manageable()
+            .then(|| self.systemctl().args(["stop", &self.name]).status())
     }
 
     fn systemctl(&self) -> std::process::Command {
@@ -184,6 +192,27 @@ impl Unit {
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
+}
+
+/// Whether a `RestartPreventExitStatus` value also keeps the worker down
+/// after SIGTERM. Units up to 0.3.185 had it, so any stray SIGTERM (not
+/// `systemctl stop`, which never restarts) left a node dead for hours
+/// (cpu1.japan, 2026-12-07: 5 h). `c0mpute worker stop` stops through
+/// systemd now, so SIGTERM no longer needs to mean stop.
+pub fn prevents_after_term(value: &str) -> bool {
+    value
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .any(|t| t.eq_ignore_ascii_case("TERM") || t.eq_ignore_ascii_case("SIGTERM"))
+}
+
+/// The drop-in c0mpute writes into a worker's unit: reset the list (drops
+/// an inherited SIGTERM), then our two exit codes.
+pub fn dropin_text() -> String {
+    format!(
+        "# Written by c0mpute: a replaced or duplicate worker must not restart-loop,\n\
+         # and a worker killed by anything but `systemctl stop` must come back.\n\
+         [Service]\nRestartPreventExitStatus=\nRestartPreventExitStatus={RESTART_PREVENT_EXIT_STATUS}\n"
+    )
 }
 
 /// Whether a `RestartPreventExitStatus` value covers both our exit codes.
@@ -875,7 +904,7 @@ pub fn ensure_restart_prevention(unit: &Unit) -> bool {
 pub fn ensure_restart_prevention_in(unit: &Unit, dropin_dir: Option<PathBuf>) -> bool {
     if unit
         .restart_prevent()
-        .is_some_and(|v| prevents_our_restarts(&v))
+        .is_some_and(|v| prevents_our_restarts(&v) && !prevents_after_term(&v))
     {
         return true;
     }
@@ -884,7 +913,7 @@ pub fn ensure_restart_prevention_in(unit: &Unit, dropin_dir: Option<PathBuf>) ->
         && std::fs::create_dir_all(&dir).is_ok()
         && std::fs::write(
             dir.join(DROPIN_FILE),
-            format!("# Written by c0mpute: a replaced or duplicate worker must not restart-loop.\n[Service]\nRestartPreventExitStatus={RESTART_PREVENT_EXIT_STATUS}\n"),
+            dropin_text(),
         )
         .is_ok()
     {
@@ -1292,7 +1321,7 @@ fn restart_prevented_in(path: &Path, text: &str, dir: &Path) -> bool {
             }
         }
     }
-    value.is_some_and(|v| prevents_our_restarts(&v))
+    value.is_some_and(|v| prevents_our_restarts(&v) && !prevents_after_term(&v))
 }
 
 fn findings(r: &Report) -> Vec<Finding> {
@@ -1412,7 +1441,7 @@ fn findings(r: &Report) -> Vec<Finding> {
             out.push(Finding {
                 kind: FindingKind::NoRestartPrevention,
                 message: format!(
-                    "{} lacks RestartPreventExitStatus={RESTART_PREVENT_EXIT_STATUS}: a replaced worker would restart in a loop",
+                    "{} needs RestartPreventExitStatus={RESTART_PREVENT_EXIT_STATUS} (and no SIGTERM in it): without the codes a replaced worker restarts in a loop, with SIGTERM a stray signal leaves the node down",
                     u.unit.describe()
                 ),
                 fix: Some(u.unit.dropin_command()),
@@ -1610,6 +1639,29 @@ mod tests {
     fn restart_prevention_values() {
         assert!(prevents_our_restarts("90 91"));
         assert!(prevents_our_restarts("1 90 91 SIGTERM"));
+        // Units up to 0.3.185 also kept the worker down after SIGTERM.
+        assert!(prevents_after_term("90 91 SIGTERM"));
+        assert!(prevents_after_term("90 91 TERM"));
+        assert!(!prevents_after_term("90 91"));
+        assert!(!prevents_after_term(""));
+        // The drop-in resets the inherited list, then sets our codes only.
+        let d = dropin_text();
+        assert!(d.contains("RestartPreventExitStatus=\nRestartPreventExitStatus=90 91\n"), "{d}");
+        assert_eq!(unit_value(&d, "RestartPreventExitStatus").as_deref(), Some("90 91"));
+
+        // A 0.3.185 unit file is flagged; our drop-in beside it fixes it.
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("c0mpute-worker.service");
+        let text = "[Service]\nRestart=always\nRestartPreventExitStatus=90 91 SIGTERM\n";
+        std::fs::write(&unit, text).unwrap();
+        assert!(!restart_prevented_in(&unit, text, dir.path()));
+        let dropins = dir.path().join("c0mpute-worker.service.d");
+        std::fs::create_dir_all(&dropins).unwrap();
+        std::fs::write(dropins.join(DROPIN_FILE), dropin_text()).unwrap();
+        assert!(restart_prevented_in(&unit, text, dir.path()));
+        // A current unit is fine as it is.
+        let current = "[Service]\nRestartPreventExitStatus=90 91\n";
+        assert!(restart_prevented_in(&dir.path().join("x.service"), current, dir.path()));
         assert!(!prevents_our_restarts("90"));
         assert!(!prevents_our_restarts(""));
     }
