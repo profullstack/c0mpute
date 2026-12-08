@@ -41,8 +41,27 @@ import {
   probeWorker,
   readJobTimes,
 } from "./node.ts";
+import {
+  clampScroll,
+  cliError,
+  cliRunner,
+  confirmText as sandboxConfirmText,
+  isLive,
+  logLines,
+  parseLogs,
+  parsePort,
+  parseProcess,
+  parseProcesses,
+  parseSandboxes,
+  sandboxArgv,
+  sortProcesses,
+  type Sandbox,
+  type SandboxCli,
+  type SandboxProcess,
+  type SandboxRequest,
+} from "./sandboxes.ts";
 import { fetchMe, fetchModels, fetchNodes, fetchPricing, fetchStatus, load } from "./network.ts";
-import { activeModel, adultActive, jobById, newConvo, SETTINGS_ROWS, TABS, type AppState, type ChatMsg, type Convo, type FleetState, type Tab } from "./state.ts";
+import { activeModel, adultActive, jobById, newConvo, SETTINGS_ROWS, TABS, type AppState, type ChatMsg, type Convo, type FleetState, type SandboxesState, type Tab } from "./state.ts";
 import { textHistory } from "./web/images.ts";
 import { collectPushFiles, type PushCommand, type ConnectCommand, type PushMsg } from "./web/push-shared.ts";
 
@@ -60,6 +79,8 @@ export interface ControllerDeps {
   cwd?: string;
   /** Runs a line's `$(cmd)` substitutions (tests stub it). */
   expandLocal?: typeof expandLocal;
+  /** Runs `c0mpute sandbox ... --json` for the Sandboxes tab (tests stub it). */
+  sandboxCli?: SandboxCli;
 }
 
 const PREVIEW_ID = 211;
@@ -133,6 +154,9 @@ export class Controller {
     every(60_000, () => void this.refreshAccount());
     // The fleet only while its tab is open: one GET every 20 s.
     every(20_000, () => (this.state.tab === "fleet" ? void this.refreshFleet() : undefined));
+    // Sandboxes the same way; an open log of a live process every 5 s.
+    every(20_000, () => (this.state.tab === "sandboxes" && !this.state.sandboxes.confirm && !this.state.sandboxes.prompt ? void this.refreshSandboxes() : undefined));
+    every(5000, () => (this.state.tab === "sandboxes" && this.logsLive() ? void this.refreshSandboxLogs() : undefined));
     every(60_000, () => void this.syncConvo());
     setTimeout(() => void this.syncConvo(), 1500);
     every(30 * 60_000, () => void this.refreshVersion());
@@ -178,6 +202,7 @@ export class Controller {
     if (tab === "node") void this.refreshLogs();
     if (tab === "network" && !this.state.net.status.at) void this.refreshNetwork();
     if (tab === "fleet") void this.refreshFleet();
+    if (tab === "sandboxes") void this.refreshSandboxes();
   }
 
   cycleTab(delta: number): void {
@@ -1189,6 +1214,268 @@ export class Controller {
         this.toast(`${c.req.action}: ${e instanceof Error ? e.message : String(e)}`, "error");
       }
       await this.refreshFleet();
+    });
+  }
+
+  // ─── sandboxes ────────────────────────────────────────────────────────
+
+  private sbxCli(): SandboxCli {
+    return this.deps.sandboxCli ?? cliRunner(c0mputeBin(), () => this.deps.api.creds);
+  }
+
+  private setSandboxes(patch: Partial<SandboxesState>): void {
+    this.set({ sandboxes: { ...this.state.sandboxes, ...patch } });
+  }
+
+  /** `c0mpute <args>` → stdout, or an Error that says what to do. */
+  private async sbx(args: string[], timeoutMs?: number): Promise<string> {
+    const r = await this.sbxCli()(args, timeoutMs);
+    if (r.code !== 0) throw new Error(cliError(r));
+    return r.stdout;
+  }
+
+  sandboxList(): Sandbox[] {
+    return this.state.sandboxes.list.data ?? [];
+  }
+
+  selectedSandbox(): Sandbox | undefined {
+    return this.sandboxList()[this.state.sandboxes.sel];
+  }
+
+  selectedProcess(): SandboxProcess | undefined {
+    const x = this.state.sandboxes;
+    return x.procsFor === this.selectedSandbox()?.id ? x.procs.data?.[x.procSel] : undefined;
+  }
+
+  /** The highlighted sandbox's processes as the list brought them (no request). */
+  private procsFromList(sb: Sandbox | undefined, keepPid?: string): Partial<SandboxesState> {
+    if (!sb) return { procs: { data: null, error: null, at: null, loading: false }, procsFor: null, procSel: 0 };
+    const procs = sortProcesses(sb.processes ?? []);
+    const at = keepPid ? procs.findIndex((p) => p.id === keepPid) : -1;
+    return {
+      procs: { data: sb.processes ? procs : null, error: sb.processes_error ?? null, at: sb.processes ? this.now() : null, loading: false },
+      procsFor: sb.id,
+      procSel: at >= 0 ? at : 0,
+    };
+  }
+
+  /** `sandbox list --processes --json`, keeping the highlight on the same sandbox and process. */
+  refreshSandboxes(): Promise<void> {
+    return this.once("sandboxes", async () => {
+      if (!this.deps.api.signedIn) {
+        this.setSandboxes({ list: { data: null, error: LOGIN_HINT, at: this.now(), loading: false } });
+        return;
+      }
+      const before = this.state.sandboxes;
+      const wasSbx = this.selectedSandbox()?.id;
+      const wasPid = this.selectedProcess()?.id;
+      this.setSandboxes({ list: { ...before.list, loading: true } });
+      const list = await load(before.list, async () => parseSandboxes(await this.sbx(sandboxArgv.list(), 90_000)), () => this.now());
+      const rows = list.data ?? [];
+      const at = wasSbx ? rows.findIndex((r) => r.id === wasSbx) : -1;
+      const sel = at >= 0 ? at : Math.max(0, Math.min(this.state.sandboxes.sel, rows.length - 1));
+      const sb = rows[sel];
+      const moved = sb?.id !== wasSbx;
+      this.setSandboxes({
+        list,
+        sel,
+        // A failed refresh keeps what the processes pane showed.
+        ...(list.error && !moved ? {} : this.procsFromList(sb, wasPid)),
+        ...(moved ? { focus: "sandboxes" as const, logs: null } : {}),
+      });
+    });
+  }
+
+  /** `sandbox process list --json` for the highlighted sandbox. */
+  refreshSandboxProcesses(): Promise<void> {
+    const sb = this.selectedSandbox();
+    if (!sb) return Promise.resolve();
+    return this.once("sandbox-procs", async () => {
+      const x = this.state.sandboxes;
+      const wasPid = this.selectedProcess()?.id;
+      const prev = x.procsFor === sb.id ? x.procs : { data: null, error: null, at: null, loading: false };
+      this.setSandboxes({ procs: { ...prev, loading: true }, procsFor: sb.id });
+      const procs = await load(prev, async () => parseProcesses(await this.sbx(sandboxArgv.processes(sb.id), 30_000)), () => this.now());
+      if (this.selectedSandbox()?.id !== sb.id) return;
+      const list = procs.data && !procs.error ? this.sandboxList().map((r) => (r.id === sb.id ? { ...r, processes: procs.data!, processes_error: undefined } : r)) : null;
+      const at = wasPid ? (procs.data ?? []).findIndex((p) => p.id === wasPid) : -1;
+      this.setSandboxes({
+        procs,
+        procsFor: sb.id,
+        procSel: at >= 0 ? at : Math.max(0, Math.min(this.state.sandboxes.procSel, (procs.data?.length ?? 1) - 1)),
+        ...(list ? { list: { ...this.state.sandboxes.list, data: list } } : {}),
+      });
+    });
+  }
+
+  /** `sandbox process logs --tail 500 --json` for the open log. */
+  refreshSandboxLogs(): Promise<void> {
+    const lg = this.state.sandboxes.logs;
+    if (!lg) return Promise.resolve();
+    return this.once("sandbox-logs", async () => {
+      this.setSandboxes({ logs: { ...lg, data: { ...lg.data, loading: true } } });
+      const data = await load(lg.data, async () => parseLogs(await this.sbx(sandboxArgv.logs(lg.sandbox, lg.pid), 30_000)), () => this.now());
+      const cur = this.state.sandboxes.logs;
+      if (!cur || cur.pid !== lg.pid) return;
+      // The process's state rides along with its logs: keep the row in step.
+      const procs = this.state.sandboxes.procs;
+      const fresh = data.data && procs.data ? procs.data.map((p) => (p.id === lg.pid && p.state !== data.data!.state ? { ...p, state: data.data!.state } : p)) : null;
+      this.setSandboxes({ logs: { ...cur, data }, ...(fresh ? { procs: { ...procs, data: fresh } } : {}) });
+    });
+  }
+
+  /** A log is open on a process that may still write to it. */
+  private logsLive(): boolean {
+    const x = this.state.sandboxes;
+    if (!x.logs || x.focus !== "logs") return false;
+    const p = x.procs.data?.find((q) => q.id === x.logs!.pid);
+    return !p || isLive(p);
+  }
+
+  /** ↑/↓ and paging: the sandbox list, the process list or the log, whichever has focus. */
+  moveSandbox(delta: number): void {
+    const x = this.state.sandboxes;
+    if (x.focus === "logs" && x.logs) {
+      const total = x.logs.data.data ? logLines(x.logs.data.data).length : 0;
+      // ↑ (negative) scrolls back into older lines.
+      this.setSandboxes({ logs: { ...x.logs, scroll: clampScroll(x.logs.scroll - delta, total) } });
+      return;
+    }
+    if (x.focus === "processes") {
+      const n = x.procs.data?.length ?? 0;
+      this.setSandboxes({ procSel: Math.max(0, Math.min(n - 1, x.procSel + delta)) });
+      return;
+    }
+    const rows = this.sandboxList();
+    const sel = Math.max(0, Math.min(rows.length - 1, x.sel + delta));
+    if (sel === x.sel) return;
+    this.setSandboxes({ sel, logs: null, ...this.procsFromList(rows[sel]) });
+  }
+
+  /** Enter: sandbox → its processes → the highlighted process's logs. */
+  enterSandbox(): void {
+    const x = this.state.sandboxes;
+    if (x.focus === "sandboxes") {
+      if (!this.selectedSandbox()) return;
+      this.setSandboxes({ focus: "processes" });
+      void this.refreshSandboxProcesses();
+    } else if (x.focus === "processes") this.openSandboxLogs();
+  }
+
+  openSandboxLogs(): void {
+    const sb = this.selectedSandbox();
+    const p = this.selectedProcess();
+    if (!sb || !p) return this.toast("no process here: s starts one", "info");
+    const same = this.state.sandboxes.logs?.pid === p.id;
+    this.setSandboxes({
+      focus: "logs",
+      logs: same ? { ...this.state.sandboxes.logs!, scroll: 0 } : { sandbox: sb.id, pid: p.id, data: { data: null, error: null, at: null, loading: true }, scroll: 0 },
+    });
+    void this.refreshSandboxLogs();
+  }
+
+  /** Esc: logs → processes → sandboxes. */
+  backSandbox(): void {
+    const x = this.state.sandboxes;
+    if (x.focus === "logs") this.setSandboxes({ focus: "processes" });
+    else if (x.focus === "processes") this.setSandboxes({ focus: "sandboxes" });
+  }
+
+  /** r: what the focused pane shows. */
+  refreshSandboxFocus(): void {
+    const f = this.state.sandboxes.focus;
+    if (f === "logs") {
+      void this.refreshSandboxLogs();
+      return this.toast("refreshing the log…");
+    }
+    if (f === "processes") {
+      void this.refreshSandboxProcesses();
+      return this.toast("refreshing the processes…");
+    }
+    void this.refreshSandboxes();
+    this.toast("refreshing the sandboxes…");
+  }
+
+  /** s: start a process in the highlighted sandbox. Asks for the command, then a port. */
+  startSandboxProcess(): void {
+    const sb = this.selectedSandbox();
+    if (!sb) return this.toast("no sandbox: create one with c0mpute sandbox create --network", "info");
+    this.setSandboxes({ prompt: { step: "cmd", sandbox: sb.id, cmd: "", input: { value: "", cursor: 0 }, error: null } });
+  }
+
+  setSandboxInput(input: TextEditState): void {
+    const p = this.state.sandboxes.prompt;
+    if (p) this.setSandboxes({ prompt: { ...p, input, error: null } });
+  }
+
+  /** Enter on the prompt: command → port (only with network) → the confirmation. */
+  submitSandboxPrompt(): void {
+    const p = this.state.sandboxes.prompt;
+    if (!p) return;
+    const sb = this.sandboxList().find((r) => r.id === p.sandbox);
+    if (p.step === "cmd") {
+      const cmd = p.input.value.trim();
+      if (!cmd) {
+        this.setSandboxes({ prompt: null });
+        return this.toast("no command given: nothing started", "info");
+      }
+      if (sb && !sb.network) return this.toConfirm({ action: "start", sandbox: p.sandbox, cmd, port: null });
+      this.setSandboxes({ prompt: { step: "port", sandbox: p.sandbox, cmd, input: { value: "", cursor: 0 }, error: null } });
+      return;
+    }
+    const r = parsePort(p.input.value);
+    if ("error" in r) return this.setSandboxes({ prompt: { ...p, error: r.error } });
+    this.toConfirm({ action: "start", sandbox: p.sandbox, cmd: p.cmd, port: r.port });
+  }
+
+  private toConfirm(req: SandboxRequest): void {
+    const sb = this.sandboxList().find((r) => r.id === req.sandbox);
+    this.setSandboxes({ prompt: null, confirm: { req, text: sandboxConfirmText(req, sb?.name) } });
+  }
+
+  /** x: stop the highlighted process (asks first). */
+  stopSandboxProcess(): void {
+    const sb = this.selectedSandbox();
+    const x = this.state.sandboxes;
+    const p = x.focus === "logs" && x.logs ? x.procs.data?.find((q) => q.id === x.logs!.pid) : this.selectedProcess();
+    if (!sb || !p || x.focus === "sandboxes") return this.toast("highlight a process first (Enter on a sandbox)", "info");
+    if (!isLive(p)) return this.toast(`${p.id} has already ${p.state}`, "info");
+    this.toConfirm({ action: "stop", sandbox: sb.id, pid: p.id, cmd: p.cmd });
+  }
+
+  /** n, Esc or Enter (the default is No): drop the prompt or confirmation, run nothing. */
+  cancelSandbox(): void {
+    const x = this.state.sandboxes;
+    if (x.confirm || x.prompt) {
+      this.setSandboxes({ confirm: null, prompt: null });
+      this.toast("cancelled: nothing sent", "info");
+    }
+  }
+
+  /** y: the only path that starts or stops anything. */
+  confirmSandbox(): Promise<void> {
+    const c = this.state.sandboxes.confirm;
+    if (!c) return Promise.resolve();
+    const req = c.req;
+    this.setSandboxes({ confirm: null, sending: req.action === "stop" ? `stopping ${req.pid}` : "starting" });
+    return this.once("sandbox-action", async () => {
+      try {
+        const out = parseProcess(await this.sbx(req.action === "stop" ? sandboxArgv.stop(req.sandbox, req.pid) : sandboxArgv.start(req.sandbox, req.cmd, req.port), 60_000));
+        this.setSandboxes({ sending: null });
+        if (req.action === "stop") this.toast(`stopped ${out.id} (${out.state})`, "ok");
+        else this.toast(`started ${out.id}${out.preview_url ? ` · ${out.preview_url}` : ""}`, "ok");
+        if (this.selectedSandbox()?.id === req.sandbox) {
+          const x = this.state.sandboxes;
+          const rest = (x.procsFor === req.sandbox ? x.procs.data ?? [] : []).filter((p) => p.id !== out.id);
+          const procs = req.action === "start" ? [out, ...rest] : sortProcesses([out, ...rest]);
+          this.setSandboxes({ procs: { data: procs, error: null, at: this.now(), loading: false }, procsFor: req.sandbox, procSel: Math.max(0, procs.findIndex((p) => p.id === out.id)), focus: x.focus === "sandboxes" ? "processes" : x.focus });
+        }
+      } catch (e) {
+        this.setSandboxes({ sending: null });
+        this.toast(`${req.action}: ${e instanceof Error ? e.message : String(e)}`, "error");
+      }
+      await this.refreshSandboxProcesses();
+      if (this.state.sandboxes.logs) await this.refreshSandboxLogs();
     });
   }
 }

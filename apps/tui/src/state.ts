@@ -10,11 +10,12 @@ import type { FleetAction, FleetOutcome, FleetPayload, FleetRequest, TextAction 
 import type { TurnStats } from "./api.ts";
 import type { Job } from "./jobs.ts";
 import { emptyNode, type NodeSnapshot } from "./node.ts";
+import type { ProcessLogs, Sandbox, SandboxProcess, SandboxRequest } from "./sandboxes.ts";
 import { idle, type Loadable, type Me, type NodesPayload, type PricingPayload, type StatusPayload } from "./network.ts";
 
-export const TABS = ["chat", "jobs", "node", "network", "settings", "fleet"] as const;
+export const TABS = ["chat", "jobs", "node", "network", "settings", "fleet", "sandboxes"] as const;
 export type Tab = (typeof TABS)[number];
-export const TAB_LABELS: Record<Tab, string> = { chat: "Chat", jobs: "Jobs", node: "Node", network: "Network", settings: "Settings", fleet: "Fleet" };
+export const TAB_LABELS: Record<Tab, string> = { chat: "Chat", jobs: "Jobs", node: "Node", network: "Network", settings: "Settings", fleet: "Fleet", sandboxes: "Sandboxes" };
 
 export interface ChatMsg {
   role: "user" | "assistant" | "note";
@@ -83,6 +84,43 @@ export interface FleetState {
   sending: FleetAction | null;
 }
 
+/**
+ * The Sandboxes tab: the account's sandboxes, the highlighted one's
+ * processes, one process's logs, and at most one prompt or confirmation.
+ * Focus moves sandboxes → processes → logs (Enter) and back (Esc).
+ */
+export interface SandboxesState {
+  list: Loadable<Sandbox[]>;
+  /** Highlighted sandbox. */
+  sel: number;
+  focus: "sandboxes" | "processes" | "logs";
+  /** The highlighted sandbox's processes (from the list, or a `process list` refresh). */
+  procs: Loadable<SandboxProcess[]>;
+  /** Which sandbox `procs` belongs to. */
+  procsFor: string | null;
+  procSel: number;
+  /** One process's log tail; scroll = lines up from the bottom. */
+  logs: { sandbox: string; pid: string; data: Loadable<ProcessLogs>; scroll: number } | null;
+  /** Starting a process: the command, then an optional port. */
+  prompt: { step: "cmd" | "port"; sandbox: string; cmd: string; input: TextEditState; error: string | null } | null;
+  /** Nothing is sent until this is answered with y. */
+  confirm: { req: SandboxRequest; text: string } | null;
+  sending: string | null;
+}
+
+export const emptySandboxes = (): SandboxesState => ({
+  list: idle(),
+  sel: 0,
+  focus: "sandboxes",
+  procs: idle(),
+  procsFor: null,
+  procSel: 0,
+  logs: null,
+  prompt: null,
+  confirm: null,
+  sending: null,
+});
+
 export type SettingsRow = "account" | "model" | "downloads" | "adult" | "preview" | "pushNode";
 export const SETTINGS_ROWS: SettingsRow[] = ["account", "model", "downloads", "adult", "preview", "pushNode"];
 
@@ -110,6 +148,7 @@ export interface AppState {
   netScroll: number;
   settingsSel: number;
   fleet: FleetState;
+  sandboxes: SandboxesState;
   /** Editing the downloads dir in place. */
   editing: TextEditState | null;
   login: LoginFlow | null;
@@ -165,6 +204,7 @@ export function initialState(parts: {
     netScroll: 0,
     settingsSel: 0,
     fleet: { list: idle(), sel: 0, picked: [], prompt: null, confirm: null, menu: null, outcome: null, sending: null },
+    sandboxes: emptySandboxes(),
     editing: null,
     login: null,
     imagesInTerminal: parts.imagesInTerminal ?? false,

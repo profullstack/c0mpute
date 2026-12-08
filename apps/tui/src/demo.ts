@@ -5,6 +5,7 @@
  */
 import type { BenchReport } from "./bench.ts";
 import { sortFleet, type FleetNode } from "./fleet.ts";
+import type { Sandbox } from "./sandboxes.ts";
 import type { Job } from "./jobs.ts";
 import type { NodeStatusJson } from "./node.ts";
 import { initialState, type AppState } from "./state.ts";
@@ -221,6 +222,12 @@ export function demoState(): AppState {
       },
     },
     fleet: { ...s.fleet, list: { data: { nodes: sortFleet(demoFleet),fleet_key: null, payouts_ready: true }, error: null, at: NOW, loading: false } },
+    sandboxes: {
+      ...s.sandboxes,
+      list: { data: demoSandboxes, error: null, at: NOW, loading: false },
+      procs: { data: demoSandboxes[0]!.processes!, error: null, at: NOW, loading: false },
+      procsFor: demoSandboxes[0]!.id,
+    },
   };
 }
 
@@ -286,5 +293,39 @@ export const demoFleet: FleetNode[] = [
     earned_usd: { h24: 0, d30: 0, all: 2 },
     node_state: null,
     state_at: null,
+  },
+];
+
+/** Two sandboxes: a web app with a live dev server (and an old failed one), and an idle scratch box. */
+export const demoSandboxes: Sandbox[] = [
+  {
+    id: "sbx_web1a2b3c4d",
+    name: "web",
+    image: "node",
+    network: true,
+    files: 42,
+    bytes: 3 * 2 ** 20,
+    runs: 7,
+    cost_usd: 0.031,
+    busy: false,
+    preview_url: null,
+    expires_at: "2026-12-15T12:00:00Z",
+    processes: [
+      { id: "sbp_dev1a2b3c4d", sandbox: "sbx_web1a2b3c4d", cmd: "npm run dev -- --host", port: 3000, state: "running", preview_url: "https://gateway.c0mpute.com/a/0123456789abcdef0123/", max_minutes: 60, paid_minutes: 10, cost_usd: 0.02, exit_code: null, error: null, created_at: "2026-11-11T11:50:00Z" },
+      { id: "sbp_old9z8y7x6w", sandbox: "sbx_web1a2b3c4d", cmd: "node worker.js", port: null, state: "failed", preview_url: null, max_minutes: 60, paid_minutes: 5, cost_usd: 0.01, exit_code: 1, error: "exited before it started", created_at: "2026-11-11T10:00:00Z" },
+    ],
+  },
+  {
+    id: "sbx_scr5e6f7g8h",
+    name: null,
+    image: "alpine",
+    network: false,
+    files: 0,
+    bytes: 0,
+    runs: 1,
+    cost_usd: 0.001,
+    busy: false,
+    preview_url: null,
+    processes: [],
   },
 ];

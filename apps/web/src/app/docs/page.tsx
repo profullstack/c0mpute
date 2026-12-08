@@ -917,7 +917,8 @@ c0mpute dbml from-sql dump.sql --dialect mysql`}
 {`c0mpute job status <job-id>          # one-shot status
 c0mpute job logs <job-id> --follow   # tail logs
 c0mpute job cancel <job-id>          # cancel queued/running
-c0mpute tui                          # terminal app: chat, jobs, node, network`}
+c0mpute tui                          # terminal app: chat, jobs, node, network,
+                                     # settings, fleet, sandboxes (7: processes, logs)`}
         </Code>
       </Section>
 
