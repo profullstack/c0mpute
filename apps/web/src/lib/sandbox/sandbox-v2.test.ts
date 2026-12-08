@@ -16,7 +16,8 @@ import { masterKey, openFor, sealFor, signUrl } from "./crypto";
 import { sandboxTool } from "./mcp";
 import { appIdFor, createProcessService, PROCESS_BLOCK_MINUTES, previewAppName, previewUrl, unavailableBackend, type BackendStatus, type ProcessBackend } from "./processes";
 import { createSandboxService, INLINE_SNAPSHOT_BYTES, type ExecLike, type ExecViewLike } from "./service";
-import { writeTar } from "./tar";
+import { createHostBackend } from "./host";
+import { parseTar, writeTar } from "./tar";
 import { checkGrant, createTokenStore, TOKEN_PREFIX } from "./tokens";
 
 const TMP = process.env.SANDBOX_TEST_TMP || tmpdir();
@@ -283,6 +284,65 @@ describe("legacy inline snapshots", () => {
     const { svc } = stored(sql);
     await svc.putFiles(buyer, s.id, { files: [{ path: "b", content: "2" }] });
     expect(await svc.get(buyer, s.id)).toMatchObject({ snapshot_storage: "database", files: 2 });
+  });
+});
+
+describe("a process's first start restores /work (v1 inline snapshots too)", () => {
+  /** Start a process through the real rent-host backend and fetch /work the way the host does. */
+  async function firstStart(sql: ReturnType<typeof memSql>, svc: ReturnType<typeof createSandboxService>, sandboxId: string) {
+    const backend = createHostBackend({ sql, previewGateway: "https://gateway.c0mpute.com" });
+    const peer = "12D3KooWtesthost";
+    await backend.applyPoll(peer, { v: 1, ready: true, kinds: ["sandbox"], sandbox_free: 4, rentals: [] }, true);
+    const procs = createProcessService({
+      sql,
+      backend,
+      charge: async () => ({ charged: true, balance_usd: 1 }),
+      usdPerMinute: 0.002,
+      previewGateway: "https://gateway.c0mpute.com",
+      previewOwner: "ab".repeat(32),
+      snapshotUrl: async (x) => svc.readUrl(x, 3600),
+    });
+    await procs.start(buyer, await svc.load(buyer, sandboxId), { cmd: "node server.js" });
+    const [job] = await backend.desiredFor(peer);
+    const url = job!.sandbox.snapshot_url;
+    if (!url) return { url, files: [] as string[] };
+    const u = new URL(url);
+    const gz = await svc.transferGet(/\/sandboxes\/(sbx_[^/]+)\//.exec(u.pathname)![1]!, u.searchParams);
+    return { url, files: parseTar(gunzipSync(gz)).map((e) => `${e.path}=${e.data?.toString() ?? ""}`) };
+  }
+
+  test("a legacy inline row on a server with encrypted storage", async () => {
+    const sql = memSql();
+    const v1 = createSandboxService({ sql, exec: netExec(() => v1) });
+    const s = await v1.create(buyer, { network: true, files: [{ path: "server.js", content: "v1 app\n" }] });
+    const { svc } = stored(sql);
+    const r = await firstStart(sql, svc, s.id);
+    expect(r.url).toContain("op=get");
+    expect(r.files).toContain("server.js=v1 app\n");
+  });
+
+  test("a server without encrypted storage (v1 config): the inline snapshot still reaches the host", async () => {
+    const sql = memSql();
+    const svc: ReturnType<typeof createSandboxService> = createSandboxService({ sql, exec: netExec(() => svc), store: null, master, siteUrl: SITE });
+    const s = await svc.create(buyer, { network: true, files: [{ path: "src/main.js", content: "hmr\n" }] });
+    expect(sql.db.query(`SELECT snapshot_ref FROM sandboxes`).get()).toEqual({ snapshot_ref: null });
+    const r = await firstStart(sql, svc, s.id);
+    expect(r.files).toContain("src/main.js=hmr\n");
+    // Uploads still need storage: only the read-only fetch is open without it.
+    const exp = Math.floor(Date.now() / 1000) + 60;
+    await expect(svc.transferPut(s.id, new URLSearchParams({ x: "xfer_abcdefgh", op: "put", exp: String(exp), sig: signUrl(master, s.id, "xfer_abcdefgh", "put", exp), part: "0" }), Buffer.from("x"))).rejects.toMatchObject({ status: 404 });
+    // And exec restores the same files on its first run.
+    expect(await svc.exec(buyer, s.id, { cmd: "cat src/main.js" }, 1000)).toMatchObject({ stdout: "hmr\n" });
+  });
+
+  test("no signing key: refused with files (never an empty /work), fine without", async () => {
+    const sql = memSql();
+    const svc: ReturnType<typeof createSandboxService> = createSandboxService({ sql, exec: netExec(() => svc) });
+    const s = await svc.create(buyer, { network: true, files: [{ path: "a.txt", content: "A" }] });
+    await expect(firstStart(sql, svc, s.id)).rejects.toMatchObject({ status: 503, code: "storage_unavailable" });
+    expect(sql.db.query(`SELECT COUNT(*) AS n FROM sandbox_process_jobs`).get()).toEqual({ n: 0 });
+    const empty = await svc.create(buyer, { network: true });
+    expect((await firstStart(sql, svc, empty.id)).url).toBeNull();
   });
 });
 

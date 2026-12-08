@@ -196,7 +196,7 @@ export type ProcessDeps = {
   /** The apps gateway preview URLs point at, and the owner key preview apps are published under. */
   previewGateway: string;
   previewOwner: string;
-  /** A short-lived URL for the sandbox's current /work, or null when it is empty. */
+  /** A short-lived URL for the sandbox's current /work (stored or v1 inline), or null when it is empty or cannot be signed. */
   snapshotUrl: (sbx: Sandbox) => Promise<string | null>;
   now?: () => number;
 };
@@ -337,6 +337,10 @@ export function createProcessService(d: ProcessDeps) {
         const clash = await d.sql.all(`SELECT id FROM sandbox_processes WHERE sandbox_id = ? AND port = ? AND state IN ('starting', 'running')`, [sbx.id, port]);
         if (clash[0]) throw new SandboxError(409, "port_in_use", `process ${clash[0].id} already has port ${port}`);
       }
+      // /work goes to the host as a URL; a sandbox with files and no way to
+      // hand them over must not start with an empty /work.
+      const snapshotUrl = await d.snapshotUrl(sbx);
+      if (!snapshotUrl && sbx.snapshot_bytes > 0) throw new SandboxError(503, "storage_unavailable", "this server cannot hand the sandbox's files to a process host right now (no snapshot signing key is configured), so nothing was started or charged");
       const id = `sbp_${randomBytes(12).toString("base64url")}`;
       const appName = port === null ? null : previewAppName(sbx.id, port);
       const preview = port === null ? null : previewUrl(d.previewGateway, d.previewOwner, sbx.id, port);
@@ -349,7 +353,7 @@ export function createProcessService(d: ProcessDeps) {
         cmd,
         port,
         app_name: appName,
-        snapshot_url: await d.snapshotUrl(sbx),
+        snapshot_url: snapshotUrl,
         // Until the first block is paid the host may only run it to the start timeout.
         paid_until: iso(now() + START_TIMEOUT_MS),
       };

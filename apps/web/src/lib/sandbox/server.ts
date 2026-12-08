@@ -137,7 +137,8 @@ export const sandboxProcesses = () =>
     usdPerMinute: num("C0MPUTE_SANDBOX_PROCESS_USD_PER_MINUTE", PROCESS_USD_PER_MINUTE_DEFAULT),
     previewGateway: previewGateway(),
     previewOwner: env("C0MPUTE_SANDBOX_APPS_OWNER") || "0757886f2033d8037a8ff7d99641727c0f0bd9f4ef5da174f59039dbc4f4346c",
-    snapshotUrl: async (s) => sandboxService().readUrl(s),
+    // An hour: the host may pull the image before it fetches /work.
+    snapshotUrl: async (s) => sandboxService().readUrl(s, 3600),
   }));
 
 /** Same errors as exec (SandboxError extends ExecError). */

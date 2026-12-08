@@ -79,7 +79,12 @@ refuses a save, the snapshot goes to the database instead and the save
 succeeds; the reference says where each one lives.
 
 **Backward compatibility.** A v1 row (inline `snapshot`, no
-`snapshot_ref`) still loads, lists, runs and reads. Its next save (a command
+`snapshot_ref`) still loads, lists, runs and reads, and a process started
+on it gets its files: the read-only `x=ro_` snapshot URL a process host
+fetches needs only the signing key, not the store, and serves whatever the
+sandbox has (stored or inline). A server with no signing key at all refuses
+to start a process on a sandbox that has files (503 `storage_unavailable`)
+rather than start it on an empty `/work`. Its next save (a command
 that keeps state, a file write or delete) stores it off the row and clears
 the column. The new columns are added with `ALTER TABLE` on first use. Jobs
 started before the deploy report in the v1 frame, which still parses.
@@ -189,7 +194,7 @@ variables, a port only with network and the matching app name, an https
    Unlike exec the root is writable, so files can be copied in before start.
 2. `/work`: a one-entry tar makes the directory, then the host fetches
    `snapshot_url` (gzipped tar, at most 512 MiB; read-only `x=ro_` URL,
-   15 minutes), gunzips it (at most 2 GiB) and `docker cp`s it in.
+   an hour, so an image pull first does not outlive it), gunzips it (at most 2 GiB) and `docker cp`s it in.
 3. The expiry file, then `docker start`. The command runs under a wrapper
    whose watchdog TERMs (then KILLs) it when `/etc/c0mpute-expires` passes,
    so a process stops on time even if the node stops polling; the wrapper
@@ -239,9 +244,21 @@ key**. So:
   is a sandbox name, then sends the request to that peer over the RPC. The
   lookup can only point a preview at the host whose key it is bound to.
 
-Previews are buffered HTTP like `apps.http` (700 KiB requests, 5 MiB
-responses, 15 s upstream timeout). WebSockets and server-sent events (a dev
-server's hot reload) are not carried yet. `C0MPUTE_SANDBOX_APPS_OWNER`
+Plain preview requests are buffered HTTP like `apps.http` (700 KiB
+requests, 5 MiB responses, 15 s upstream timeout). WebSockets and
+server-sent events (a dev server's hot reload: Vite's HMR socket, webpack /
+Next.js HMR over SSE or a socket), and any request with
+`x-c0mpute-stream: 1`, go over the `/c0mpute/sandbox-preview-stream/1`
+libp2p protocol with the apps stream machinery (DIP 0051, `apps::stream`):
+the gateway writes the hello, the host answers the head from the process's
+loopback port, then pipes the upgraded connection both ways or carries the
+body unbuffered (`x-accel-buffering: no`). Preview streams end after 30
+minutes with no byte either way (a hot-reload socket is silent between
+edits, and Vite reloads the page when it drops) or after a day (the longest
+process); at most 256 per preview on a host and through a gateway. A host
+that runs no process for the id refuses the stream (503). A host from
+before streams refuses the protocol and the gateway sends the request
+buffered, as before. `C0MPUTE_SANDBOX_APPS_OWNER`
 (`previewOwner`) is only the fallback for a backend that returns no URL.
 
 ### Snapshot storage pricing
@@ -283,9 +300,6 @@ and `max_snapshot_bytes` per sandbox. MCP: `sandbox_process_start`,
 
 ## Not done
 
-- WebSockets and server-sent events through a preview (hot reload): the
-  preview RPC is buffered like `apps.http`; streaming would reuse the apps
-  stream protocol.
 - A TUI pane for sandboxes.
 - Live checks after deploy: alpine's busybox `wget` reaching
   `https://c0mpute.com` through the exec egress guard (needs `ssl_client` in
@@ -293,8 +307,5 @@ and `max_snapshot_bytes` per sandbox. MCP: `sandbox_process_start`,
   `debian` image has no HTTP client, so its big snapshots cannot load in
   exec (a clear `restore_failed`); process hosts fetch `/work` themselves,
   so this does not apply to processes.
-- A process sees `/work` only when the sandbox's snapshot is stored off the
-  row (`readUrl` needs the snapshot store); a v1 inline sandbox starts with
-  an empty `/work` until its next save moves it off the row.
 - Storage that cannot be charged is not acted on (no grace period, no
   deletion beyond the existing 30-day idle sweep).
