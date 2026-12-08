@@ -1,0 +1,1081 @@
+{
+ "_comment": "Models c0mpute nodes serve through SIE (Superlinked Inference Engine, Apache-2.0). Commercially licensed, not gated, served by SIE's default bundle. Read by the Rust node (sie.rs) and the web app (lib/sie). Excluded: non-commercial or gated licenses, CUDA-only bundles.",
+ "sie_version": "v0.11.7",
+ "bundle": "default",
+ "models": [
+  {
+   "id": "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
+   "hf": "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Alibaba-NLP/gte-Qwen2-7B-instruct",
+   "hf": "Alibaba-NLP/gte-Qwen2-7B-instruct",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Alibaba-NLP/gte-modernbert-base",
+   "hf": "Alibaba-NLP/gte-modernbert-base",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Alibaba-NLP/gte-multilingual-base",
+   "hf": "Alibaba-NLP/gte-multilingual-base",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Alibaba-NLP/gte-reranker-modernbert-base",
+   "hf": "Alibaba-NLP/gte-reranker-modernbert-base",
+   "license": "apache-2.0",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "BAAI/bge-m3",
+   "hf": "BAAI/bge-m3",
+   "license": "mit",
+   "tasks": [
+    "encode",
+    "score"
+   ]
+  },
+  {
+   "id": "BAAI/bge-reranker-base",
+   "hf": "BAAI/bge-reranker-base",
+   "license": "mit",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "BAAI/bge-reranker-large",
+   "hf": "BAAI/bge-reranker-large",
+   "license": "mit",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "BAAI/bge-reranker-v2-m3",
+   "hf": "BAAI/bge-reranker-v2-m3",
+   "license": "apache-2.0",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "EmergentMethods/gliner_large_news-v2.1",
+   "hf": "EmergentMethods/gliner_large_news-v2.1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "GritLM/GritLM-7B",
+   "hf": "GritLM/GritLM-7B",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "IDEA-Research/grounding-dino-base",
+   "hf": "IDEA-Research/grounding-dino-base",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "IDEA-Research/grounding-dino-tiny",
+   "hf": "IDEA-Research/grounding-dino-tiny",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "Ihor/gliner-biomed-large-v1.0",
+   "hf": "Ihor/gliner-biomed-large-v1.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "Marqo/marqo-ecommerce-embeddings-B",
+   "hf": "Marqo/marqo-ecommerce-embeddings-B",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Marqo/marqo-fashionSigLIP",
+   "hf": "Marqo/marqo-fashionSigLIP",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "MoritzLaurer/ModernBERT-base-zeroshot-v2.0",
+   "hf": "MoritzLaurer/ModernBERT-base-zeroshot-v2.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "MoritzLaurer/deberta-v3-base-zeroshot-v2.0",
+   "hf": "MoritzLaurer/deberta-v3-base-zeroshot-v2.0",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "MoritzLaurer/deberta-v3-large-zeroshot-v2.0",
+   "hf": "MoritzLaurer/deberta-v3-large-zeroshot-v2.0",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "NovaSearch/stella_en_1.5B_v5",
+   "hf": "NovaSearch/stella_en_1.5B_v5",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "NovaSearch/stella_en_400M_v5",
+   "hf": "NovaSearch/stella_en_400M_v5",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Qwen/Qwen3-Reranker-0.6B",
+   "hf": "Qwen/Qwen3-Reranker-0.6B",
+   "license": "apache-2.0",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "Qwen/Qwen3-Reranker-4B",
+   "hf": "Qwen/Qwen3-Reranker-4B",
+   "license": "apache-2.0",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "Qwen/Qwen3-VL-Embedding-2B",
+   "hf": "Qwen/Qwen3-VL-Embedding-2B",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Qwen/Qwen3-VL-Reranker-2B",
+   "hf": "Qwen/Qwen3-VL-Reranker-2B",
+   "license": "apache-2.0",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "Snowflake/snowflake-arctic-embed-l-v2.0",
+   "hf": "Snowflake/snowflake-arctic-embed-l-v2.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Snowflake/snowflake-arctic-embed-m-v2.0",
+   "hf": "Snowflake/snowflake-arctic-embed-m-v2.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "Snowflake/snowflake-arctic-embed-s",
+   "hf": "Snowflake/snowflake-arctic-embed-s",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "TomoroAI/tomoro-colqwen3-embed-4b",
+   "hf": "TomoroAI/tomoro-colqwen3-embed-4b",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "answerdotai/answerai-colbert-small-v1",
+   "hf": "answerdotai/answerai-colbert-small-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode",
+    "score"
+   ]
+  },
+  {
+   "id": "colbert-ir/colbertv2.0",
+   "hf": "colbert-ir/colbertv2.0",
+   "license": "mit",
+   "tasks": [
+    "encode",
+    "score"
+   ]
+  },
+  {
+   "id": "cross-encoder/nli-deberta-v3-base",
+   "hf": "cross-encoder/nli-deberta-v3-base",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "facebook/bart-large-mnli",
+   "hf": "facebook/bart-large-mnli",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "fastino/gliner2-base-v1",
+   "hf": "fastino/gliner2-base-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "fastino/gliner2-large-v1",
+   "hf": "fastino/gliner2-large-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "gliner-community/gliner_large-v2.5",
+   "hf": "gliner-community/gliner_large-v2.5",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "gliner-community/gliner_medium-v2.5",
+   "hf": "gliner-community/gliner_medium-v2.5",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "gliner-community/gliner_small-v2.5",
+   "hf": "gliner-community/gliner_small-v2.5",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "google/owlv2-base-patch16-ensemble",
+   "hf": "google/owlv2-base-patch16-ensemble",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "google/owlv2-large-patch14-ensemble",
+   "hf": "google/owlv2-large-patch14-ensemble",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "google/siglip-so400m-patch14-224",
+   "hf": "google/siglip-so400m-patch14-224",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "google/siglip-so400m-patch14-384",
+   "hf": "google/siglip-so400m-patch14-384",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "google/siglip2-base-patch16-224",
+   "hf": "google/siglip2-base-patch16-224",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "ibm-granite/granite-embedding-30m-sparse",
+   "hf": "ibm-granite/granite-embedding-30m-sparse",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "ibm-granite/granite-embedding-97m-multilingual-r2",
+   "hf": "ibm-granite/granite-embedding-97m-multilingual-r2",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "ibm-granite/granite-embedding-english-r2",
+   "hf": "ibm-granite/granite-embedding-english-r2",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "ibm-granite/granite-embedding-small-english-r2",
+   "hf": "ibm-granite/granite-embedding-small-english-r2",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "intfloat/e5-base-v2",
+   "hf": "intfloat/e5-base-v2",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "intfloat/e5-large-v2",
+   "hf": "intfloat/e5-large-v2",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "intfloat/e5-small-v2",
+   "hf": "intfloat/e5-small-v2",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "intfloat/multilingual-e5-large",
+   "hf": "intfloat/multilingual-e5-large",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "intfloat/multilingual-e5-large-instruct",
+   "hf": "intfloat/multilingual-e5-large-instruct",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "intfloat/multilingual-e5-small",
+   "hf": "intfloat/multilingual-e5-small",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "knowledgator/gliclass-base-v1.0",
+   "hf": "knowledgator/gliclass-base-v1.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "knowledgator/gliclass-instruct-large-v1.0",
+   "hf": "knowledgator/gliclass-instruct-large-v1.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "knowledgator/gliclass-large-v1.0",
+   "hf": "knowledgator/gliclass-large-v1.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "knowledgator/gliclass-large-v3.0",
+   "hf": "knowledgator/gliclass-large-v3.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "knowledgator/gliclass-small-v1.0",
+   "hf": "knowledgator/gliclass-small-v1.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "knowledgator/gliner-bi-base-v2.0",
+   "hf": "knowledgator/gliner-bi-base-v2.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "knowledgator/gliner-relex-large-v1.0",
+   "hf": "knowledgator/gliner-relex-large-v1.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "knowledgator/modern-gliner-bi-base-v1.0",
+   "hf": "knowledgator/modern-gliner-bi-base-v1.0",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
+   "hf": "laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "laion/CLIP-ViT-H-14-laion2B-s32B-b79K",
+   "hf": "laion/CLIP-ViT-H-14-laion2B-s32B-b79K",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "lightonai/GTE-ModernColBERT-v1",
+   "hf": "lightonai/GTE-ModernColBERT-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode",
+    "score"
+   ]
+  },
+  {
+   "id": "lightonai/mLateOn",
+   "hf": "lightonai/mLateOn",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode",
+    "score"
+   ]
+  },
+  {
+   "id": "microsoft/Florence-2-base",
+   "hf": "microsoft/Florence-2-base",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "microsoft/Florence-2-base-ft",
+   "hf": "microsoft/Florence-2-base-ft",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "microsoft/Florence-2-large",
+   "hf": "microsoft/Florence-2-large",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "mixedbread-ai/mxbai-colbert-large-v1",
+   "hf": "mixedbread-ai/mxbai-colbert-large-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode",
+    "score"
+   ]
+  },
+  {
+   "id": "mixedbread-ai/mxbai-edge-colbert-v0-32m",
+   "hf": "mixedbread-ai/mxbai-edge-colbert-v0-32m",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode",
+    "score"
+   ]
+  },
+  {
+   "id": "mixedbread-ai/mxbai-embed-large-v1",
+   "hf": "mixedbread-ai/mxbai-embed-large-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "mixedbread-ai/mxbai-rerank-base-v2",
+   "hf": "mixedbread-ai/mxbai-rerank-base-v2",
+   "license": "apache-2.0",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "mixedbread-ai/mxbai-rerank-large-v2",
+   "hf": "mixedbread-ai/mxbai-rerank-large-v2",
+   "license": "apache-2.0",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "mynkchaudhry/Florence-2-FT-DocVQA",
+   "hf": "mynkchaudhry/Florence-2-FT-DocVQA",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "naver-clova-ix/donut-base-finetuned-cord-v2",
+   "hf": "naver-clova-ix/donut-base-finetuned-cord-v2",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "naver-clova-ix/donut-base-finetuned-docvqa",
+   "hf": "naver-clova-ix/donut-base-finetuned-docvqa",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "nomic-ai/modernbert-embed-base",
+   "hf": "nomic-ai/modernbert-embed-base",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "nomic-ai/nomic-embed-text-v2-moe",
+   "hf": "nomic-ai/nomic-embed-text-v2-moe",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "numind/NuNER_Zero",
+   "hf": "numind/NuNER_Zero",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "numind/NuNER_Zero-span",
+   "hf": "numind/NuNER_Zero-span",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "openai/clip-vit-base-patch32",
+   "hf": "openai/clip-vit-base-patch32",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "openai/clip-vit-large-patch14",
+   "hf": "openai/clip-vit-large-patch14",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "openai/whisper-large-v3-turbo",
+   "hf": "openai/whisper-large-v3-turbo",
+   "license": "mit",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "opendatalab/MinerU2.5-Pro-2604-1.2B",
+   "hf": "opendatalab/MinerU2.5-Pro-2604-1.2B",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "opensearch-project/opensearch-neural-sparse-encoding-doc-v2-distill",
+   "hf": "opensearch-project/opensearch-neural-sparse-encoding-doc-v2-distill",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "opensearch-project/opensearch-neural-sparse-encoding-doc-v2-mini",
+   "hf": "opensearch-project/opensearch-neural-sparse-encoding-doc-v2-mini",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill",
+   "hf": "opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "opensearch-project/opensearch-neural-sparse-encoding-doc-v3-gte",
+   "hf": "opensearch-project/opensearch-neural-sparse-encoding-doc-v3-gte",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "opensearch-project/opensearch-neural-sparse-encoding-v1",
+   "hf": "opensearch-project/opensearch-neural-sparse-encoding-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "opensearch-project/opensearch-neural-sparse-encoding-v2-distill",
+   "hf": "opensearch-project/opensearch-neural-sparse-encoding-v2-distill",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "prithivida/Splade_PP_en_v2",
+   "hf": "prithivida/Splade_PP_en_v2",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "rasyosef/splade-mini",
+   "hf": "rasyosef/splade-mini",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "sentence-transformers/all-MiniLM-L6-v2",
+   "hf": "sentence-transformers/all-MiniLM-L6-v2",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "sugiv/stablebridge-pruner-highlighter",
+   "hf": "BAAI/bge-reranker-v2-m3",
+   "license": "apache-2.0",
+   "tasks": [
+    "score",
+    "extract"
+   ]
+  },
+  {
+   "id": "superlinked/pii-redact",
+   "hf": "urchade/gliner_multi_pii-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "tencent/R3-embedding-0.6b",
+   "hf": "tencent/R3-embedding-0.6b",
+   "license": "apache-2.0",
+   "tasks": [
+    "encode"
+   ]
+  },
+  {
+   "id": "tencent/R3-rerank-0.6b",
+   "hf": "tencent/R3-rerank-0.6b",
+   "license": "apache-2.0",
+   "tasks": [
+    "score"
+   ]
+  },
+  {
+   "id": "urchade/gliner_large-v2.1",
+   "hf": "urchade/gliner_large-v2.1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "urchade/gliner_medium-v2.1",
+   "hf": "urchade/gliner_medium-v2.1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "urchade/gliner_multi-v2.1",
+   "hf": "urchade/gliner_multi-v2.1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "urchade/gliner_multi_pii-v1",
+   "hf": "urchade/gliner_multi_pii-v1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "urchade/gliner_small-v2.1",
+   "hf": "urchade/gliner_small-v2.1",
+   "license": "apache-2.0",
+   "tasks": [
+    "extract"
+   ]
+  },
+  {
+   "id": "vidore/colqwen2.5-v0.2",
+   "hf": "vidore/colqwen2.5-v0.2",
+   "license": "mit",
+   "tasks": [
+    "encode"
+   ]
+  }
+ ],
+ "excluded": [
+  {
+   "hf": "Qwen/Qwen3.8-27B-FP8",
+   "license": "apache-2.0",
+   "reason": "needs sglang-cu130"
+  },
+  {
+   "hf": "zai-org/GLM-5.3-Flash",
+   "license": "mit",
+   "reason": "needs sglang-cu130"
+  },
+  {
+   "hf": "google/gemma-4-31B-it",
+   "license": "apache-2.0",
+   "reason": "needs sglang-cu130"
+  },
+  {
+   "hf": "Qwen/Qwen3.5-4B",
+   "license": "apache-2.0",
+   "reason": "needs sglang"
+  },
+  {
+   "hf": "Qwen/Qwen3-4B-Instruct-2507",
+   "license": "apache-2.0",
+   "reason": "needs sglang"
+  },
+  {
+   "hf": "Qwen/Qwen3-0.6B",
+   "license": "apache-2.0",
+   "reason": "needs sglang"
+  },
+  {
+   "hf": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+   "license": "mit",
+   "reason": "needs no SIE config"
+  },
+  {
+   "hf": "Qwen/Qwen3.6-27B",
+   "license": "apache-2.0",
+   "reason": "needs sglang"
+  },
+  {
+   "hf": "tencent/Hy-MT2-1.8B",
+   "license": "apache-2.0",
+   "reason": "needs sglang"
+  },
+  {
+   "hf": "google/madlad400-3b-mt",
+   "license": "apache-2.0",
+   "reason": "needs ctranslate2"
+  },
+  {
+   "hf": "fastino/GLiNER2.5-Decide",
+   "license": "apache-2.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "PelaAI/KnowLine-4B-Gen5.5",
+   "license": "apache-2.0",
+   "reason": "needs sglang-cu130"
+  },
+  {
+   "hf": "PelaAI/KnowLine-31B-Gen1",
+   "license": "apache-2.0",
+   "reason": "needs sglang-cu130"
+  },
+  {
+   "hf": "baselabs/mammoth-1",
+   "license": "other:mit-and-apache-2.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "perplexity-ai/pplx-decider-v1.2",
+   "license": "apache-2.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "vllm-sr/d3-ultra",
+   "license": "apache-2.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "baselabs/elephant-1",
+   "license": "other:mit-and-apache-2.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "perplexity-ai/pplx-decider-flash-v1.2",
+   "license": "apache-2.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "lightonai/LightOnOCR-3-4B",
+   "license": "apache-2.0",
+   "reason": "needs sglang-vision-extract"
+  },
+  {
+   "hf": "zai-org/GLM-OCR",
+   "license": "mit",
+   "reason": "needs sglang-vision-extract"
+  },
+  {
+   "hf": "lightonai/LightOnOCR-2-1B",
+   "license": "apache-2.0",
+   "reason": "needs sglang-vision-extract"
+  },
+  {
+   "hf": "PaddlePaddle/PaddleOCR-VL-1.5",
+   "license": "apache-2.0",
+   "reason": "needs sglang-vision-extract"
+  },
+  {
+   "hf": "ds4sd/docling-models",
+   "license": "cdla-permissive-2.0+apache-2.0",
+   "reason": "needs no SIE config"
+  },
+  {
+   "hf": "nvidia/parakeet-tdt-0.6b-v3",
+   "license": "cc-by-4.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "facebook/sam3",
+   "license": "other:?",
+   "reason": "needs review/gated"
+  },
+  {
+   "hf": "Qwen/Qwen3Guard-Gen-4B",
+   "license": "apache-2.0",
+   "reason": "needs sglang"
+  },
+  {
+   "hf": "fastino/gliguard-LLMGuardrails-300M",
+   "license": "apache-2.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "ibm-granite/granite-guardian-3.0-2b",
+   "license": "apache-2.0",
+   "reason": "needs sglang"
+  },
+  {
+   "hf": "jackboyla/glirel-large-v0",
+   "license": "?",
+   "reason": "needs review/gated"
+  },
+  {
+   "hf": "Qwen/Qwen3-Embedding-4B",
+   "license": "apache-2.0",
+   "reason": "needs sglang-embedding"
+  },
+  {
+   "hf": "Qwen/Qwen3-Embedding-8B",
+   "license": "apache-2.0",
+   "reason": "needs sglang-embedding"
+  },
+  {
+   "hf": "Salesforce/SFR-Embedding-2_R",
+   "license": "cc-by-nc-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "Linq-AI-Research/Linq-Embed-Mistral",
+   "license": "cc-by-nc-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "google/embeddinggemma-300m",
+   "license": "gemma",
+   "reason": "needs review/gated"
+  },
+  {
+   "hf": "intfloat/e5-mistral-7b-instruct",
+   "license": "mit",
+   "reason": "needs sglang-embedding"
+  },
+  {
+   "hf": "Qwen/Qwen3-Embedding-0.6B",
+   "license": "apache-2.0",
+   "reason": "needs sglang-embedding"
+  },
+  {
+   "hf": "Salesforce/SFR-Embedding-Mistral",
+   "license": "cc-by-nc-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "jinaai/jina-reranker-v2-base-multilingual",
+   "license": "cc-by-nc-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "cross-encoder/ms-marco-MiniLM-L12-v2",
+   "license": "apache-2.0",
+   "reason": "needs no SIE config"
+  },
+  {
+   "hf": "cross-encoder/ms-marco-MiniLM-L6-v2",
+   "license": "apache-2.0",
+   "reason": "needs no SIE config"
+  },
+  {
+   "hf": "jinaai/jina-colbert-v2",
+   "license": "cc-by-nc-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "lightonai/Reason-ModernColBERT",
+   "license": "cc-by-nc-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "naver/splade-v3",
+   "license": "cc-by-nc-sa-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "naver/splade-cocondenser-selfdistil",
+   "license": "cc-by-nc-sa-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "nvidia/nemotron-colembed-vl-4b-v2",
+   "license": "cc-by-nc-4.0",
+   "reason": "non-commercial"
+  },
+  {
+   "hf": "naver/v-splade-quality",
+   "license": "apache-2.0",
+   "reason": "needs transformers5"
+  },
+  {
+   "hf": "vidore/colpali-v1.3-hf",
+   "license": "gemma",
+   "reason": "needs review/gated"
+  },
+  {
+   "hf": "nvidia/llama-nemoretriever-colembed-3b-v1",
+   "license": "other:customized-nscl-v1",
+   "reason": "non-commercial"
+  }
+ ]
+}

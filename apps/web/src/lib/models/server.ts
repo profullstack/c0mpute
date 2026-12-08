@@ -1,0 +1,30 @@
+// Live inputs for the model catalog: the ids GET /v1/models returns and
+// Infernet's per-1M-token prices, cached for a minute. A failed upstream
+// leaves the router, the Experts and the SIE models on the page.
+import { listModels } from "@/lib/chat/completions";
+import { infernet } from "@/lib/chat/server";
+import { experts } from "@/lib/experts/catalog";
+import type { PriceTable } from "@/lib/router/registry";
+import { buildCatalog, type Catalog } from "./catalog";
+
+/** The router ids /v1/models lists first (app/api/v1/models/route.ts). */
+export const ROUTER_IDS = ["auto", "auto:fast", "auto:standard", "auto:high", "auto:max"];
+
+let cached: { at: number; catalog: Catalog; liveOk: boolean } | null = null;
+
+export async function loadCatalog(ttlMs = 60_000): Promise<{ catalog: Catalog; liveOk: boolean }> {
+  if (cached && Date.now() - cached.at < ttlMs) return cached;
+  const ex = experts();
+  const [network, prices] = await Promise.all([
+    listModels(infernet).catch(() => null),
+    infernet("/api/v1/pricing", { signal: AbortSignal.timeout(10_000) })
+      .then((r) => (r.ok ? (r.json() as Promise<PriceTable>) : undefined))
+      .catch(() => undefined),
+  ]);
+  const ids = [...ROUTER_IDS, ...ex.map((m) => `expert:${m.slug}`), ...(network ?? [])];
+  const catalog = buildCatalog({ ids, prices, experts: Object.fromEntries(ex.map((m) => [m.slug, m.name])) });
+  const out = { at: Date.now(), catalog, liveOk: network !== null };
+  // Keep a good answer; retry a failed one on the next request.
+  if (network !== null) cached = out;
+  return out;
+}
