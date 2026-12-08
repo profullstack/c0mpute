@@ -66,7 +66,7 @@ describe("catalog", () => {
   test("prices chat models from the rate card", () => {
     const rows = chatRows({ ids: ["qwen3:8b", "qwen3:4b", "auto", "expert:tax-info"], prices: PRICES, experts: { "tax-info": "Tax info" } });
     expect(rows[0].price).toBe("$0.015 in / $0.060 out per 1M tokens");
-    expect(rows[1].price).toBe("$0.03 in / $0.12 out per 1M tokens");
+    expect(rows[1].price).toBe("$0.030 in / $0.12 out per 1M tokens");
     expect(rows[2].section).toBe("router");
     expect(rows[3]).toMatchObject({ section: "experts", task: "Tax info" });
   });
