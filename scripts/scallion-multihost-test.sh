@@ -24,7 +24,7 @@
 #   SC_CLIENT_BIN      c0mpute binary for the client on this machine. Required.
 #   SC_RELAYS          space-separated name|ssh-host|listen-ip|port|remote-dir|exit
 #                      ("local" as ssh-host runs it here). Exactly one exit.
-#   SC_SOCKS_PORT      loopback SOCKS5 port for the client (default 47320)
+#   SC_SOCKS_PORT      loopback SOCKS5 port for the client (default 29320)
 #   SC_CAPTURE         command prefix that runs tcpdump as root here, read only
 #                      (default: ssh root@localhost)
 #   SC_DEST_IP / SC_DEST_IP6   a web server on port 80 nothing else here talks to
@@ -40,7 +40,10 @@ set -uo pipefail
 : "${SC_RELAY_BIN:?set SC_RELAY_BIN}"
 : "${SC_CLIENT_BIN:?set SC_CLIENT_BIN}"
 SC_RELAYS=${SC_RELAYS:-"exit|inference.vienna.profullstack.com|100.116.140.122|47312|/mnt/vdb/scallion-test|1 r1|devchovy|100.115.66.111|47311|/mnt/vdb/scallion-test|0 r2|local|100.79.224.95|47313|$SC_WORK|0"}
-SC_SOCKS_PORT=${SC_SOCKS_PORT:-47320}
+# Below Linux's ephemeral range (32768-60999): a port inside it can be taken
+# by any outbound connection's source port on a busy host (47320 was, on
+# 2026-12-08, and the client exited with "Address in use").
+SC_SOCKS_PORT=${SC_SOCKS_PORT:-29320}
 SC_CAPTURE=${SC_CAPTURE:-"ssh -o BatchMode=yes root@localhost"}
 SC_DEST_IP=${SC_DEST_IP:-152.53.47.37}
 SC_DEST_IP6=${SC_DEST_IP6:-2a0a:4cc0:0:232b:649d:e8ff:fe3e:5a73}
@@ -104,7 +107,7 @@ deploy() {
     on "$h" "mkdir -p $d/bin"
     copy "$h" "$SC_RELAY_BIN" "$d/bin/scallion_testnet_relay"
   done
-  ss -lnt | grep -q ":$SC_SOCKS_PORT " && { log "SOCKS port $SC_SOCKS_PORT in use"; exit 3; }
+  ss -tan | grep -q "127.0.0.1:$SC_SOCKS_PORT " && { log "SOCKS port $SC_SOCKS_PORT in use"; exit 3; }
   log "deployed relay binary to ${NAMES[*]}"
 }
 

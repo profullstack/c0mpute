@@ -14,6 +14,119 @@ and these builds only. It is not a security review
 Script: `scripts/scallion-multihost-test.sh` (configuration at the top).
 Procedure: [link spec, Leak check](scallion-link.md#leak-check-for-multi-host-testing).
 
+## Run 2026-12-08: v0.3.188, link protocol `/c0mpute/scallion/link/2`
+
+What changed since the 2026-12-07 runs: v0.3.188 carries the link wire
+change (#832: protocol `/c0mpute/scallion/link/2`, early-cell path cap,
+strict in-order sequence numbers, per-peer Create rate limit, a separate
+inbound link budget, per-circuit link-queue fairness), the OpenVPN gateway
+fixes (#833, not exercised by this test) and the path, exit and directory
+fixes (#831: hop separation by mutual family and IPv4 /16 or IPv6 /32 of
+the reached address, exit refuses its own addresses, guard tombstones, DNS
+resolve cap, directory LRU eviction).
+
+- Client: the v0.3.188 release binary (`c0mpute 0.3.188`).
+- Relays: `scallion_testnet_relay` built from tag `v0.3.188` (d3911df8) on
+  seed.vienna, copied to the other hosts by the script.
+- Same hosts, addresses, destination, isolated network (community
+  bootstrap with only the three relays, mDNS off, relay reservations off)
+  and capture method (tcpdump as root over `ssh root@localhost`, read only)
+  as the setup below. No port opened, no firewall rule added, no production
+  worker, config or data dir touched.
+- One harness change: the SOCKS port moved from 47320 to 29320 (below).
+
+| Run | Client | Relays | Result |
+|---|---|---|---|
+| `v0.3.188` | v0.3.188 release | v0.3.188 tag | did not start: the client exited with "Address in use" (harness, below) |
+| `v0.3.188-r2` | v0.3.188 release | v0.3.188 tag | 30 checks pass |
+
+Path at the start, as reported by the client's status: guard `r2` (dev2) >
+middle `r1` (seed.vienna) > exit (inference.vienna), three hops on three
+hosts. Egress seen by the destination: 152.53.113.127 (inference.vienna).
+
+### Results, `v0.3.188-r2`
+
+| Check | Result | Evidence |
+|---|---|---|
+| three-hop circuit, exit is the exit host, 3 hosts | pass | path `r2@dev2 > r1@seed.vienna > exit@inference.vienna` |
+| HTTP by name through the circuit | pass | 301 from the destination |
+| IPv4 literal, IPv6 literal, AAAA-only name (`ipv6.google.com`) | pass | 301, 301, 200, from a client host with no IPv6 |
+| no DNS for any destination on the client host | pass | 0 of 253,427 DNS packets named the run tag (control seen 6); 0 queries for `ipv6.google.com` |
+| no direct traffic to the destination, no global IPv6 | pass | 0 packets (control seen 10) |
+| client sockets only to relays | pass | remotes: the three relay addresses and loopback |
+| SOCKS listener loopback only | pass | `127.0.0.1:29320` (and the libp2p listener on `127.0.0.1`) |
+| no exit for the port (8080) | pass | SOCKS reply 3, at once |
+| exit policy: private address, `localhost` | pass | reply 2 each |
+| refusals leak nothing | pass | 0 tagged DNS of 204,651, 0 direct (controls seen) |
+| kill middle mid-transfer: stream fails, then refused, no leak, recovers | pass | curl rc 56 24 s after the kill (see below); next request reply 1; 0 tagged DNS, 0 direct; after restart a request works at once (first try) |
+| kill guard mid-transfer | pass | curl rc 56 after 23 s; reply 1 after (the client spent 20 s trying to reach the dead guard, then "timed out opening a Scallion link"); no leak; recovers in 2 s with a new guard: path `r1 > r2 > exit` |
+| kill exit mid-transfer | pass | curl rc 56 after 19 s; reply 1 after; no leak; recovers in 2 s, path `r1 > r2 > exit` |
+| netem: baseline in namespaces | pass | 301 in 1.1 s (the namespace has no route out: a direct curl there fails at once) |
+| netem: 150 ms ± 40 ms delay, 5% loss, both directions | pass | 5/5 fetches, 1.1 to 1.8 s |
+| netem: 100% loss | pass | reply 1 after 30 s; nothing else happens |
+| netem: heal | pass | next request works after 4 s |
+
+### What is different from the 2026-12-07 runs
+
+1. **The link/2 network works end to end across three hosts.** Every
+   relay-to-relay and client-to-guard link in this run spoke link/2 (all
+   four programs were v0.3.188); circuits built, carried traffic, refused
+   and recovered as before. This run does not test a link/1 peer meeting a
+   link/2 peer.
+2. **The "seconds from kill to curl failing" numbers are not comparable,
+   and they do not measure detection.** They were 19 to 24 s for all three
+   kills here (2026-12-07 with the fix: middle 5 and 12 s, guard 21 and
+   1 s, exit 1 and 1 s). The bytes curl received show why: curl reads at
+   its `--limit-rate 150k` and got 5.77 MB (middle), 5.23 MB (guard) and
+   4.66 MB (exit), which is about 150 kB/s for the whole 10 s before the
+   kill plus the whole 19 to 24 s after it. So curl kept reading data at
+   its own rate after the hop was dead. In the guard case the guard was a
+   local process on dev2 and was dead, so the roughly 3.5 MB curl read
+   after the kill was already on the client host (dev2's `tcp_rmem` allows
+   32 MB of socket buffer). The stream ended only after curl had read that
+   data. The number therefore measures how much data had arrived before
+   the kill, not how fast the client noticed. Why more data arrived ahead
+   of curl than on 2026-12-07 is not proven; the link budget changes in
+   #832 are a plausible cause. This is a harness weakness, not a fail:
+   every stream still failed closed and nothing leaked. The kill test should
+   time the last byte, or kill while no data is waiting, to measure
+   detection.
+3. **The /16 rule from #831 was not exercised.** Hop separation by address
+   uses only public addresses, and the hosts reach each other over
+   Tailscale (100.64.0.0/10, not public); the namespaced netem client
+   reaches every relay through one private forwarder address. So the
+   planner had no address blocks here and kept hops apart by peer id only.
+   Note for later: on public addresses seed.vienna (152.53.47.37) and
+   inference.vienna (152.53.113.127) share 152.53.0.0/16, so with public
+   dialing this three-relay testnet could not put `r1` and the exit on one
+   path, and so could not build any three-hop path. A public-address run
+   needs a relay outside 152.53.0.0/16 for each role.
+4. **After the guard kill the client moved to a new guard** (`r1`) and kept
+   it after `r2` came back, as the #831 guard tombstones intend: a guard
+   dropped for failing is not taken back. The guard file lived in the
+   client's scratch home and was removed with it.
+5. Netem times were lower than on 2026-12-07 (baseline 1.1 s against
+   3.3 s, heal 4 s against 11 s). One run each; no claim from that.
+
+### Harness fix in this run
+
+The first attempt (`v0.3.188`) stopped before any test: the client printed
+"Address in use (os error 98)" and exited, so it never heard the relays.
+Port 47320 on 127.0.0.1 was the source port of an outbound loopback
+connection to a local service on dev2 (`ss` showed `127.0.0.1:3100 <->
+127.0.0.1:47320`). 47320 is inside Linux's ephemeral port range
+(32768-60999), so on a busy host any outbound connection can hold it; the
+script's pre-check looked only at listening sockets. Fix: the default SOCKS
+port is now 29320 (below the range) and the pre-check looks at every TCP
+socket on that loopback port. Not a bug in the build. The script's `down`
+ran on both attempts and removed everything.
+
+Afterwards no `scallion_testnet_relay`, `c0mpute scallion` client or
+forwarder process was running on dev2, seed.vienna or inference.vienna, no
+test port was listening, no `sc386` namespace existed and the remote test
+dirs were empty. The relay build worktree and target on seed.vienna and the
+scratch dir on dev2 (logs, pcaps) were removed after this was written.
+
 ## Setup (2026-12-07)
 
 | Role | Host | Network | Address used by the test |
@@ -131,7 +244,10 @@ matches the remote shell running it.
   of the spread is not found yet: the in-process test of the same case (guard relay stopped,
   its swarm dropped) ends the app connection in seconds, so the difference
   is likely in how a killed process's libp2p connection closes on a real
-  host; needs connection-level logging on the client.
+  host; needs connection-level logging on the client. The 2026-12-08 run
+  showed that the harness number includes time curl spends reading data
+  that arrived before the kill (point 2 there), so part of this spread may
+  be buffering, not detection; the kill test needs a last-byte timestamp.
 - **A dead relay stays listed** for up to about five minutes, so requests
   in that window time out (reply 1) instead of being refused at once.
 - **The independent-operator bar**: relays run by unrelated operators, on
