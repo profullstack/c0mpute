@@ -12,6 +12,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, bail, ensure};
 
@@ -25,8 +26,10 @@ pub struct ExitPolicy {
     max_resolved_ips: usize,
     /// The exit host's own addresses ([`Self::refusing_self`]). A public
     /// address of the exit itself passes [`public_ip`], so without this a
-    /// client could reach services the exit host listens on.
-    self_addrs: BTreeSet<IpAddr>,
+    /// client could reach services the exit host listens on. Shared by
+    /// every clone of one policy, so addresses learned after start
+    /// ([`Self::add_self_addrs`]) apply to streams opened from then on.
+    self_addrs: Arc<RwLock<BTreeSet<IpAddr>>>,
 }
 
 impl Default for ExitPolicy {
@@ -41,7 +44,7 @@ impl ExitPolicy {
             enabled: false,
             allowed_ports: BTreeSet::new(),
             max_resolved_ips: 32,
-            self_addrs: BTreeSet::new(),
+            self_addrs: Default::default(),
         }
     }
 
@@ -49,18 +52,25 @@ impl ExitPolicy {
     /// addresses ([`local_interface_addrs`]) and any external address the
     /// node has been observed at. Checked on IP literals before DNS and on
     /// every resolved answer. Adds to any addresses already refused.
-    pub fn refusing_self(mut self, addrs: impl IntoIterator<Item = IpAddr>) -> Self {
-        self.self_addrs.extend(addrs.into_iter().map(canonical_ip));
+    pub fn refusing_self(self, addrs: impl IntoIterator<Item = IpAddr>) -> Self {
+        self.add_self_addrs(addrs);
         self
     }
 
+    /// [`Self::refusing_self`] on a running policy: every clone of it
+    /// refuses `addrs` from now on. Returns how many were new.
+    pub fn add_self_addrs(&self, addrs: impl IntoIterator<Item = IpAddr>) -> usize {
+        let mut set = self.self_addrs.write().unwrap_or_else(|e| e.into_inner());
+        addrs.into_iter().map(canonical_ip).filter(|ip| set.insert(*ip)).count()
+    }
+
     /// The addresses refused as the exit's own.
-    pub fn self_addrs(&self) -> &BTreeSet<IpAddr> {
-        &self.self_addrs
+    pub fn self_addrs(&self) -> BTreeSet<IpAddr> {
+        self.self_addrs.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn is_self(&self, ip: IpAddr) -> bool {
-        self.self_addrs.contains(&canonical_ip(ip))
+        self.self_addrs.read().unwrap_or_else(|e| e.into_inner()).contains(&canonical_ip(ip))
     }
 
     /// Explicit opt-in. Ports must still be supplied, and port zero cannot
@@ -74,7 +84,7 @@ impl ExitPolicy {
             enabled: true,
             allowed_ports: ports,
             max_resolved_ips: 32,
-            self_addrs: BTreeSet::new(),
+            self_addrs: Default::default(),
         })
     }
 
@@ -395,6 +405,11 @@ mod tests {
         // Other public addresses are still fine.
         assert!(policy.approve("api.example.com", 443, &[ip("203.0.114.6"), ip("8.8.8.8")]).is_ok());
         assert!(policy.precheck("203.0.114.6", 443).is_ok());
+        // An address learned later (the node's observed external address)
+        // applies to every clone of the running policy.
+        let running = policy.clone();
+        assert_eq!(policy.add_self_addrs([ip("198.100.7.7"), ip("203.0.114.5")]), 1);
+        assert!(running.approve("nat.example.com", 443, &[ip("198.100.7.7")]).is_err());
         // Without the set, the same public address passed: that was the gap.
         assert!(ExitPolicy::opt_in([443]).unwrap().approve("self.example.com", 443, &[ip("203.0.114.5")]).is_ok());
     }

@@ -618,6 +618,28 @@ pub fn net_block(ip: IpAddr) -> Option<NetBlock> {
     })
 }
 
+/// The IP addresses in `addrs` that reach the peer itself: `/ip4` or `/ip6`
+/// addresses, skipping relayed (`/p2p-circuit`) ones, whose IP is the
+/// relay's, and unspecified ones (`0.0.0.0` listeners).
+pub fn multiaddr_ips(addrs: &[libp2p::Multiaddr]) -> Vec<IpAddr> {
+    use libp2p::multiaddr::Protocol;
+    let mut out: Vec<IpAddr> = addrs
+        .iter()
+        .filter(|a| !a.iter().any(|p| matches!(p, Protocol::P2pCircuit)))
+        .filter_map(|a| {
+            a.iter().find_map(|p| match p {
+                Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+                Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+                _ => None,
+            })
+        })
+        .filter(|ip| !ip.is_unspecified())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// What the client knows about relays beyond their descriptors, for keeping
 /// the hops of one path apart: family declarations that verified
 /// ([`crate::scallion_participation::RelayFamily`]) and the addresses the

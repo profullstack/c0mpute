@@ -41,7 +41,8 @@ worker's descriptor, the ad field, the local listing),
 relay = true          # advertise guard + middle (default true)
 exit = false          # advertise exit too (default false, opt-in)
 exit_ports = [80, 443] # only read when exit is on
-# operator = "example operator"   # optional self-declared label
+# operator = "example operator"   # optional label, display only
+# family = ["12D3KooW...", "12D3KooW..."]  # other relays you run (mutual)
 ```
 
 The default exit ports are 80 and 443, chosen conservatively in this slice
@@ -77,11 +78,26 @@ count(1) | count x (len(1) peer id) | issued_at_ms(8) | expires_at_ms(8)`,
 members sorted and distinct, never the relay itself; envelope `SC1G |
 len(2) protobuf public key | len(2) body | len(2) signature`.
 
-Not wired yet: publishing a declaration in the capability ad, the
-`[scallion] family` setting, and handing the directory's families and dial
-addresses to the SOCKS5 client's path planner (`PathPlanner::set_relay_meta`)
-are follow-ups outside the files this change touched. Until then the client
-keeps hops apart by peer id only.
+**Configuring a family.** `[scallion] family = ["<peer id>", ...]` lists
+the other relays the operator runs (at most 8; default empty, no family).
+A malformed id or too long a list is ignored with a warning. Each relay
+must list the others in its own config: one side alone counts for nothing.
+The node signs the declaration with its identity key, refreshes it with
+the descriptor, and puts it in its capability ad next to the descriptor as
+`hardware.scallion.family` (base64). Older nodes ignore the field. An ad
+without it means the relay declares no family, and a directory forgets any
+declaration it held for that relay.
+
+**How the client uses it.** Before every path choice the SOCKS5 client
+hands the planner (`PathPlanner::set_relay_meta`) the verified families from
+its directory and the addresses where it has had a **direct libp2p
+connection** to a relay (`Libp2pNetwork::connected_addrs`). Addresses a
+relay merely lists (identify, DHT) are not used: a relay that could claim
+any address could claim the honest relays' networks and exclude them from
+paths behind it, the same funnel the label allowed. The client connects
+only to its guard and to DHT peers (connecting to every relay would show
+each one the client's address), so address separation mostly keeps the
+guard's network off the other hops.
 
 ## Environment
 

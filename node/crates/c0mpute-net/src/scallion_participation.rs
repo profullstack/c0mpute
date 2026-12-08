@@ -202,6 +202,19 @@ pub struct RelayFamily {
     pub expires_at_ms: u64,
 }
 
+/// A configured family list (`[scallion] family`): trimmed, deduplicated,
+/// sorted, without `own` peer id. Fails on a malformed peer id or more than
+/// [`MAX_FAMILY_MEMBERS`] entries.
+pub fn sanitize_family(raw: &[String], own: Option<&str>) -> Result<Vec<String>> {
+    let members: BTreeSet<String> =
+        raw.iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && Some(m.as_str()) != own).collect();
+    for m in &members {
+        check_family_peer(m)?;
+    }
+    ensure!(members.len() <= MAX_FAMILY_MEMBERS, "a Scallion family may list at most {MAX_FAMILY_MEMBERS} relays");
+    Ok(members.into_iter().collect())
+}
+
 fn check_family_peer(peer: &str) -> Result<()> {
     ensure!(!peer.is_empty() && peer.len() <= MAX_FAMILY_PEER_ID, "invalid Scallion family peer id length");
     ensure!(peer.bytes().all(|b| b.is_ascii_alphanumeric()), "invalid Scallion family peer id");
@@ -535,6 +548,12 @@ impl RelayDirectory {
         let changed = held.family_at(now_ms) != family.members.as_slice();
         held.family = Some(family);
         Ok(changed)
+    }
+
+    /// Forget `peer`'s family declaration: its latest ad carried none (the
+    /// operator removed the family). Returns whether it had one.
+    pub fn clear_family(&mut self, peer: &str) -> bool {
+        self.relays.get_mut(peer).is_some_and(|e| e.family.take().is_some())
     }
 
     /// Whether `a` and `b` each declare the other as family, both with a

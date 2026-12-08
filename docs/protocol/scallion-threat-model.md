@@ -214,8 +214,12 @@ ignored for this). The self-declared operator label is display only. It
 used to separate hops, and a guard that copied the honest majority's label
 excluded every honest middle and exit: in the reviewer's test, 200 of 200
 paths behind such a guard used the attacker's middle and exit. A one-sided
-family claim excludes nobody either. Families and addresses are not fed to
-the SOCKS5 client yet, so today it separates by peer id only.
+family claim excludes nobody either. The SOCKS5 client feeds the planner
+the families from its directory and only the addresses where it had a
+direct connection to a relay, never addresses a relay merely lists (those
+would let a relay claim honest networks and exclude them). Since the client
+connects only to its guard and DHT peers, address separation mostly keeps
+the guard's own network off the middle and exit.
 - The set is persisted (`<data dir>/scallion-client/guards.json`, mode
   0600, peer ids and two timestamps each) and outlives the client's
   per-start libp2p identity. Cost of this choice: the same guard sees the
@@ -233,8 +237,8 @@ does nothing about a single long stream, which stays on one exit for its
 whole life.
 
 **Not done.** Path-bias detection (counting extends that fail behind a
-guard), ASN diversity, wiring family declarations and dial addresses into
-the client, a cap per source network in the relay directory, stream isolation by
+guard), ASN diversity, address separation for middle and exit (the client
+never connects to them), a cap per source network in the relay directory, stream isolation by
 destination or by application, and any review of the parameters above.
 
 ## Release gates that follow from this

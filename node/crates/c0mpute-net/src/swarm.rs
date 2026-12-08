@@ -483,6 +483,9 @@ enum Cmd {
         peer: PeerId,
         reply: oneshot::Sender<Vec<Multiaddr>>,
     },
+    ConnectedAddrs {
+        reply: oneshot::Sender<HashMap<PeerId, Vec<Multiaddr>>>,
+    },
     /// Teach Kad an address for `peer` (learned from gossip), so a later
     /// dial or fetch by peer id can reach it.
     AddAddress {
@@ -822,6 +825,15 @@ impl Libp2pNetwork {
         descriptor.sign(&self.keypair)
     }
 
+    /// Sign a Scallion relay family declaration with this node's identity
+    /// key. Fails unless the declaration names this node's peer id.
+    pub fn sign_relay_family(
+        &self,
+        family: &crate::scallion_participation::RelayFamily,
+    ) -> Result<crate::scallion_participation::SignedRelayFamily> {
+        family.sign(&self.keypair)
+    }
+
     /// Serve `service` over `/c0mpute/rpc/1.0.0`. Replaces any handler
     /// already registered under the name.
     pub fn register_rpc(&self, service: &str, handler: Arc<dyn RpcHandler>) {
@@ -1102,6 +1114,19 @@ impl Libp2pNetwork {
         rx.await.unwrap_or_default()
     }
 
+    /// For every peer, the remote ends of direct (not relayed) connections
+    /// this swarm has had with it: addresses where the peer was actually
+    /// reached, its identity proven by the connection's Noise handshake.
+    /// Unlike [`Self::peer_addrs`] nothing the peer merely claims (identify
+    /// listen addresses) is in here.
+    pub async fn connected_addrs(&self) -> HashMap<PeerId, Vec<Multiaddr>> {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(Cmd::ConnectedAddrs { reply: tx }).await.is_err() {
+            return HashMap::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
     /// Whether a connection to `peer` is open now.
     pub async fn is_connected(&self, peer: PeerId) -> bool {
         let (tx, rx) = oneshot::channel();
@@ -1301,6 +1326,9 @@ struct SwarmTask {
     /// Addresses seen per peer (connection remote ends, identify listen
     /// addrs), for [`Libp2pNetwork::peer_addrs`]. Bounded per peer.
     peer_addrs: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Remote ends of direct connections only, for
+    /// [`Libp2pNetwork::connected_addrs`]. Same bounds as `peer_addrs`.
+    connected_addrs: HashMap<PeerId, Vec<Multiaddr>>,
     /// Track which chunk a fetch is for, so we can re-issue against another
     /// provider if the first one says NotFound.
     fetch_targets: HashMap<request_response::OutboundRequestId, Hash>,
@@ -1359,20 +1387,26 @@ const RELAY_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 /// the peer redial with an empty queue (mDNS/kad rediscover it).
 const SLOW_PEER_HEARTBEATS: u32 = 5;
 
+/// Remember `addrs` for `peer` in `map`: newest last, at most 16 per peer
+/// and at most 4096 peers.
+fn note_bounded(map: &mut HashMap<PeerId, Vec<Multiaddr>>, peer: PeerId, addrs: impl IntoIterator<Item = Multiaddr>) {
+    if !map.contains_key(&peer) && map.len() >= 4096 {
+        return;
+    }
+    let known = map.entry(peer).or_default();
+    for a in addrs {
+        known.retain(|k| *k != a);
+        known.push(a);
+    }
+    let over = known.len().saturating_sub(16);
+    known.drain(..over);
+}
+
 impl SwarmTask {
     /// Remember addresses seen for `peer` (newest last, at most 16, and at
     /// most 4096 peers so a busy node does not grow without bound).
     fn note_addrs(&mut self, peer: PeerId, addrs: impl IntoIterator<Item = Multiaddr>) {
-        if !self.peer_addrs.contains_key(&peer) && self.peer_addrs.len() >= 4096 {
-            return;
-        }
-        let known = self.peer_addrs.entry(peer).or_default();
-        for a in addrs {
-            known.retain(|k| *k != a);
-            known.push(a);
-        }
-        let over = known.len().saturating_sub(16);
-        known.drain(..over);
+        note_bounded(&mut self.peer_addrs, peer, addrs);
     }
 
     async fn new(
@@ -1487,6 +1521,7 @@ impl SwarmTask {
             pending_kad_lookups: HashMap::new(),
             pending_fetches: HashMap::new(),
             peer_addrs: HashMap::new(),
+            connected_addrs: HashMap::new(),
             fetch_targets: HashMap::new(),
             pending_fetches2: HashMap::new(),
             fetch_v1_only: std::collections::HashSet::new(),
@@ -1616,6 +1651,9 @@ impl SwarmTask {
             }
             Cmd::PeerAddrs { peer, reply } => {
                 let _ = reply.send(self.peer_addrs.get(&peer).cloned().unwrap_or_default());
+            }
+            Cmd::ConnectedAddrs { reply } => {
+                let _ = reply.send(self.connected_addrs.clone());
             }
             Cmd::Connect { peer, reply } => {
                 let mut swarm = self.swarm.lock().await;
@@ -1796,6 +1834,9 @@ impl SwarmTask {
                     }
                 }
                 self.note_addrs(peer_id, [endpoint.get_remote_address().clone()]);
+                if !endpoint.is_relayed() {
+                    note_bounded(&mut self.connected_addrs, peer_id, [endpoint.get_remote_address().clone()]);
+                }
                 // The network operator's connection gate: a banned or kicked
                 // peer is dropped as soon as it connects.
                 if self.is_banned(&peer_id) {

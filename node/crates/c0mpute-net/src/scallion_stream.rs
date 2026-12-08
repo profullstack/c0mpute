@@ -367,6 +367,14 @@ impl ExitService {
         self.policy = self.policy.refusing_self(addrs);
         self
     }
+
+    /// Refuse `addrs` from now on, on this service and every clone of it
+    /// (the running relay holds one): for addresses learned after start,
+    /// such as the node's observed external address. Returns how many were
+    /// new.
+    pub fn add_self_addrs(&self, addrs: impl IntoIterator<Item = IpAddr>) -> usize {
+        self.policy.add_self_addrs(addrs)
+    }
 }
 
 /// Check, resolve, approve, connect. The policy runs before the lookup and

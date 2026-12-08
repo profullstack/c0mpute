@@ -128,17 +128,15 @@ Design:
   outside that gossip fetches descriptors privately is not designed.
 - **Operator labels are display only.** Hops are kept apart by peer id,
   mutual signed family declarations and (where dial addresses are known)
-  IPv4 /16 or IPv6 /32; families and addresses are not fed to the SOCKS5
-  client yet. No ASN or measured diversity; a Sybil operator is not
-  answered.
+  IPv4 /16 or IPv6 /32 (addresses of direct connections only, so mostly the
+  guard). No ASN or measured diversity; a Sybil operator is not answered.
 - **Internal review fixes (#386):** a copied operator label no longer
   funnels paths to the attacker's middle and exit; dropped guards stay
   counted toward the 6-guard cap for 20 days; a full relay directory
   evicts the least recently seen relay instead of refusing new ones; the
   exit caps concurrent system DNS lookups at 64 (slots held by the
-  blocking thread); the exit refuses its own interface addresses.
-  Observed external addresses (behind NAT) are not passed to the exit
-  yet.
+  blocking thread); the exit refuses its own interface addresses and the
+  external addresses libp2p reports for it.
 - **Path bias**: an earlier hop can delay or fail extends to steer which
   later hops the client ranks well; no path-bias detection.
 - **Ranking leaks the guard's network neighbourhood** (measurements are

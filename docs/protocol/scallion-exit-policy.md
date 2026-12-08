@@ -28,9 +28,12 @@ c0mpute compute workers do not become exits by virtue of running a node.
   destination, found with a UDP `connect` that sends nothing) and
   `ExitPolicy::refusing_self` refuses them on IP literals before any
   lookup and on every resolved answer. Behind NAT the public address is
-  on no interface; the caller adds observed external addresses with
-  `ExitService::refusing_self` (the node does not pass them yet).
-  Addresses are collected once, at start.
+  on no interface: a carrying exit node also refuses every address
+  libp2p reports it reachable at (confirmed external addresses from
+  AutoNAT or `C0MPUTE_P2P_EXTERNAL`, and listen addresses), re-read
+  every 2 minutes (`ExitService::add_self_addrs`; all clones of the
+  policy share the set). Interface addresses are collected once, at
+  start.
 - Cap concurrent system lookups. The exit resolves with the system
   resolver (getaddrinfo), which blocks a thread of tokio's blocking pool
   until it returns; a timeout gives up on the answer but cannot stop the

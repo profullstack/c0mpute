@@ -95,7 +95,7 @@ async fn socks_with(net: &Arc<Libp2pNetwork>, limits: SocksLimits, relays: Relay
 }
 
 async fn socks_paths(net: &Arc<Libp2pNetwork>, limits: SocksLimits, relays: RelaySource, paths: PathPolicy) -> SocksHandle {
-    let options = SocksOptions { listen: "127.0.0.1:0".parse().unwrap(), limits, relays, paths, guard_file: None };
+    let options = SocksOptions { listen: "127.0.0.1:0".parse().unwrap(), limits, relays, meta: None, paths, guard_file: None };
     start_socks(net.clone(), options).await.unwrap()
 }
 
@@ -294,6 +294,7 @@ async fn non_loopback_binds_are_refused() {
             listen: "0.0.0.0:0".parse().unwrap(),
             limits: SocksLimits::default(),
             relays: Arc::new(Vec::<VerifiedRelay>::new),
+            meta: None,
             paths: PathPolicy::default(),
             guard_file: None,
         },
@@ -466,15 +467,15 @@ fn paths_are_three_distinct_peers_with_an_exit_for_the_port() {
     let exit = relay(ALL_ROLES, vec![443], "");
     let g1 = relay(GUARD_MIDDLE, vec![], "");
     let g2 = relay(GUARD_MIDDLE, vec![], "");
-    assert!(pick_path(&[], "me", 443).is_none());
-    assert!(pick_path(&[g1.clone(), g2.clone(), relay(GUARD_MIDDLE, vec![], "")], "me", 443).is_none(), "no exit");
+    assert!(pick_path(&[], "me", 443, &none()).is_none());
+    assert!(pick_path(&[g1.clone(), g2.clone(), relay(GUARD_MIDDLE, vec![], "")], "me", 443, &none()).is_none(), "no exit");
     let set = [exit.clone(), g1.clone(), g2.clone()];
-    assert!(pick_path(&set, "me", 80).is_none(), "no exit for the port");
-    assert!(pick_path(&set[..2], "me", 443).is_none(), "two peers");
+    assert!(pick_path(&set, "me", 80, &none()).is_none(), "no exit for the port");
+    assert!(pick_path(&set[..2], "me", 443, &none()).is_none(), "two peers");
     // This node is never a hop.
-    assert!(pick_path(&set, g1.peer_id(), 443).is_none());
+    assert!(pick_path(&set, g1.peer_id(), 443, &none()).is_none());
     for _ in 0..50 {
-        let path = pick_path(&set, "me", 443).unwrap();
+        let path = pick_path(&set, "me", 443, &none()).unwrap();
         assert_eq!(path[2].peer_id(), exit.peer_id());
         assert_ne!(path[0].peer_id(), path[1].peer_id());
         assert!(path.iter().all(|r| r.peer_id() != exit.peer_id() || r.roles().exit));
@@ -484,7 +485,7 @@ fn paths_are_three_distinct_peers_with_an_exit_for_the_port() {
     let bigger = [exit.clone(), exit2.clone(), g1.clone(), g2.clone()];
     let mut exits = std::collections::HashSet::new();
     for _ in 0..200 {
-        let p = pick_path(&bigger, "me", 443).unwrap();
+        let p = pick_path(&bigger, "me", 443, &none()).unwrap();
         let ids: std::collections::HashSet<&str> = p.iter().map(|r| r.peer_id()).collect();
         assert_eq!(ids.len(), 3);
         exits.insert(p[2].peer_id().to_string());
@@ -492,17 +493,107 @@ fn paths_are_three_distinct_peers_with_an_exit_for_the_port() {
     assert_eq!(exits.len(), 2);
 }
 
+fn none() -> RelayMeta {
+    RelayMeta::default()
+}
+
+/// The project's own seed.vienna and inference.vienna: one IPv4 /16.
+const SEED_VIENNA: &str = "152.53.47.37";
+const INFERENCE_VIENNA: &str = "152.53.113.127";
+
 #[test]
-fn hops_never_share_a_declared_operator() {
+fn a_shared_operator_label_no_longer_excludes_hops_but_a_mutual_family_does() {
     let exit = relay(ALL_ROLES, vec![443], "acme");
     let same = relay(GUARD_MIDDLE, vec![], "acme");
     let unlabeled = relay(GUARD_MIDDLE, vec![], "");
-    assert!(pick_path(&[exit.clone(), same.clone(), unlabeled.clone()], "me", 443).is_none());
+    // The label is display only: a copied label excludes nobody.
+    assert!(pick_path(&[exit.clone(), same.clone(), unlabeled.clone()], "me", 443, &none()).is_some());
+    // A one-sided family claim excludes nobody either.
+    let mut meta = RelayMeta::default();
+    meta.declare_family(exit.peer_id(), [same.peer_id().to_string()]);
+    assert!(pick_path(&[exit.clone(), same.clone(), unlabeled.clone()], "me", 443, &meta).is_some());
+    // Mutual: never two hops of one path.
+    meta.declare_family(same.peer_id(), [exit.peer_id().to_string()]);
+    assert!(pick_path(&[exit.clone(), same.clone(), unlabeled.clone()], "me", 443, &meta).is_none());
     let other = relay(GUARD_MIDDLE, vec![], "beta");
     for _ in 0..50 {
-        let p = pick_path(&[exit.clone(), same.clone(), unlabeled.clone(), other.clone()], "me", 443).unwrap();
-        assert!(p.iter().all(|r| r.peer_id() != same.peer_id()), "two hops declared one operator");
+        let p = pick_path(&[exit.clone(), same.clone(), unlabeled.clone(), other.clone()], "me", 443, &meta).unwrap();
+        assert!(p.iter().all(|r| r.peer_id() != same.peer_id()), "two hops of one mutual family");
     }
+}
+
+#[test]
+fn seed_and_inference_vienna_are_never_two_hops_of_one_path() {
+    // Both of the project's Vienna relays could be guard, middle or exit;
+    // a third relay elsewhere. With their dial addresses known they share
+    // 152.53.0.0/16, so a path takes at most one of them.
+    let seed = relay(ALL_ROLES, vec![443], "profullstack");
+    let inference = relay(ALL_ROLES, vec![443], "profullstack");
+    let elsewhere = relay(ALL_ROLES, vec![443], "");
+    let other = relay(GUARD_MIDDLE, vec![], "");
+    let mut meta = RelayMeta::default();
+    meta.set_addresses(seed.peer_id(), [SEED_VIENNA.parse().unwrap()]);
+    meta.set_addresses(inference.peer_id(), [INFERENCE_VIENNA.parse().unwrap()]);
+    meta.set_addresses(elsewhere.peer_id(), ["198.100.1.1".parse().unwrap()]);
+    assert!(meta.same_network(seed.peer_id(), inference.peer_id()));
+    let set = [seed.clone(), inference.clone(), elsewhere.clone(), other.clone()];
+    let vienna = [seed.peer_id(), inference.peer_id()];
+    for _ in 0..200 {
+        let p = pick_path(&set, "me", 443, &meta).unwrap();
+        let n = p.iter().filter(|r| vienna.contains(&r.peer_id())).count();
+        assert!(n <= 1, "both Vienna relays on one path");
+    }
+    // The planner the client actually uses applies the same rule.
+    let mut planner = PathPlanner::new(PathPolicy::default(), None);
+    planner.set_relay_meta(meta.clone());
+    for _ in 0..200 {
+        let p = planner.choose(&set, "me", 443, unix_now_ms()).unwrap();
+        let n = p.relays.iter().filter(|r| vienna.contains(&r.peer_id())).count();
+        assert!(n <= 1, "both Vienna relays on one planned path");
+    }
+    // Only the two Vienna relays and one more: no path, fail closed.
+    assert!(pick_path(&[seed.clone(), inference.clone(), other.clone()], "me", 443, &meta).is_none());
+}
+
+/// The live client: dial addresses from `SocksOptions::meta` reach the path
+/// planner, so two relays in one /16 are never both hops of a built
+/// circuit. The world has exactly three relays, so putting two of them in
+/// the Vienna /16 leaves no path at all.
+#[tokio::test]
+async fn the_client_applies_network_separation_to_built_circuits() {
+    let w = world("vienna", true).await;
+    let ids: Vec<String> = w.relays.iter().map(|r| r.verified.peer_id().to_string()).collect();
+    let meta_for = |second: &'static str| -> RelayMetaSource {
+        let ids = ids.clone();
+        Arc::new(move || {
+            let mut m = RelayMeta::default();
+            m.set_addresses(&ids[0], [SEED_VIENNA.parse().unwrap()]);
+            m.set_addresses(&ids[1], [second.parse().unwrap()]);
+            m.set_addresses(&ids[2], ["198.100.1.1".parse().unwrap()]);
+            m
+        })
+    };
+    let options = |meta| SocksOptions {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        limits: SocksLimits::default(),
+        relays: w.source(),
+        meta: Some(meta),
+        paths: PathPolicy::default(),
+        guard_file: None,
+    };
+    let same_block = start_socks(w.client.clone(), options(meta_for(INFERENCE_VIENNA))).await.unwrap();
+    let (_s, code) = connect(same_block.local_addr(), Dest::Name(ECHO_HOST), w.echo.port()).await;
+    assert_eq!(code, Reply::NetworkUnreachable.code(), "two relays in one /16 made a path");
+    assert_eq!(same_block.status().circuits_built, 0);
+    assert_eq!(w.echo_accepted.load(Ordering::SeqCst), 0);
+    // The same relays in three different networks: the circuit builds.
+    let apart = start_socks(w.client.clone(), options(meta_for("203.0.114.9"))).await.unwrap();
+    let (mut s, code) = connect(apart.local_addr(), Dest::Name(ECHO_HOST), w.echo.port()).await;
+    assert_eq!(code, Reply::Succeeded.code());
+    s.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(TIMEOUT, s.read_exact(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf, b"ping");
 }
 
 /// Circuit rotation: past its lifetime a circuit takes no new stream (the
@@ -557,6 +648,7 @@ async fn circuits_pin_one_guard_and_feed_their_timings_to_the_planner() {
         listen: "127.0.0.1:0".parse().unwrap(),
         limits: SocksLimits::default(),
         relays: w.source(),
+        meta: None,
         paths,
         guard_file: Some(guard_file.clone()),
     };
