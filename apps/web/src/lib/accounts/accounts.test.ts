@@ -436,6 +436,29 @@ describe("fleet commands", () => {
     expect(st.paused.get(n.peer.slice(-8))).toBe(true);
   });
 
+  test("a node missing from the board but polling is online, with the version it reports", async () => {
+    const env = await setup();
+    const u = await env.users.createLocalUser("op");
+    const n = node();
+    const ch = await env.link.challenge({ kind: "user", userId: u.id, via: "key" }, n.peer);
+    await env.link.complete({ kind: "user", userId: u.id, via: "key" }, { challenge_id: ch.challenge_id, peer_id: n.peer, signature: n.sign(ch.message) });
+    const id = n.peer.slice(-8);
+    const now = Date.parse("2026-12-08T22:00:00Z");
+    const fleetAt = async (at: string) =>
+      buildFleet({
+        claims: await env.earnings.claims(u.id), meta: await env.accounts.nodeMeta(u.id), board: [],
+        t24: new Map(), t30: new Map(), tAll: new Map(), now,
+        states: new Map([[id, { state: { version: "0.3.188" } as never, at }]]),
+      }).nodes.find((x) => x.node === id)!;
+    const fresh = await fleetAt("2026-12-08T21:59:20Z"); // polled 40 s ago
+    expect(fresh.online).toBe(true);
+    expect(fresh.last_seen_s).toBe(40);
+    expect(fresh.version).toBe("0.3.188");
+    const stale = await fleetAt("2026-12-08T21:50:00Z"); // 10 min ago
+    expect(stale.online).toBe(false);
+    expect(stale.last_seen_s).toBeNull();
+  });
+
   test("pause then resume before the node polled: only resume is sent", async () => {
     const env = await setup();
     const u = await env.users.createLocalUser("op");

@@ -300,9 +300,16 @@ export function buildFleet(o: {
   const nodes = o.claims.map((c): FleetNode => {
     const m = meta.get(c.node);
     const b = board.get(c.node);
-    const seen = b ? Number(b.last_seen_s) : null;
-    const online = !!b && (seen == null || seen <= ONLINE_S);
     const stateAt = o.states?.get(c.node)?.at ?? null;
+    // The node's own signed poll (every 60 s) is proof of life too: a node
+    // whose network ads are not reaching the board (a congested link, a tiny
+    // box) is still up when it polls (cpu1.japan, 2026-12-08).
+    const polledAgo = stateAt ? Math.max(0, Math.round((now - Date.parse(stateAt)) / 1000)) : null;
+    const boardSeen = b ? Number(b.last_seen_s) : null;
+    const boardOnline = !!b && (boardSeen == null || boardSeen <= ONLINE_S);
+    const pollOnline = polledAgo != null && Number.isFinite(polledAgo) && polledAgo <= ONLINE_S;
+    const online = boardOnline || pollOnline;
+    const seen = boardOnline || !pollOnline ? boardSeen : polledAgo;
     const linkedAt = m?.verified_at ?? c.created_at;
     const lastActive =
       seen != null && Number.isFinite(seen)
@@ -318,7 +325,7 @@ export function buildFleet(o: {
       via: m ? m.via : c.via,
       online,
       last_seen_s: seen,
-      version: b?.version ?? (m?.info?.version as string) ?? null,
+      version: b?.version ?? o.states?.get(c.node)?.state.version ?? (m?.info?.version as string) ?? null,
       class: b?.class ?? c.class ?? null,
       cores: b?.cores ?? (m?.info?.cores as number) ?? null,
       ram_bytes: b?.ram_bytes ?? (m?.info?.ram_bytes as number) ?? null,
