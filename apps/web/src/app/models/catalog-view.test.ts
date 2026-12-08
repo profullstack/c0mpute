@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { buildCatalog, chatRows, SIE, sieRows, sieSection, sizeOf } from "@/lib/models/catalog";
 import { CatalogView } from "./catalog-view";
@@ -15,7 +16,7 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 
 describe("/models page", () => {
   const catalog = buildCatalog({ ids: V1_MODELS, prices: PRICES, experts: { "tax-info": "Tax info" } }, new Date(0));
-  const html = renderToStaticMarkup(<CatalogView catalog={catalog} liveOk />);
+  const html = renderToStaticMarkup(createElement(CatalogView, { catalog, liveOk: true }));
 
   test("renders every SIE allowlist model id", () => {
     expect(SIE.models.length).toBeGreaterThanOrEqual(100);
