@@ -120,6 +120,9 @@ async fn transform_step_round_trips_through_the_bridge() {
             "blender.render-frame",
             "infernet.inference",
             "crack.run",
+            "models.encode",
+            "models.score",
+            "models.load",
             "container.run"
         ])
     );
