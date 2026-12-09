@@ -7,7 +7,7 @@
 [module]
 id          = "webhook"
 name        = "Webhooks — paid, end-to-end encrypted delivery"
-version     = "0.3.189"
+version     = "0.3.190"
 kind        = "workload"
 category    = "infrastructure"
 status      = "available"
