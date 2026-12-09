@@ -1,0 +1,88 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "c0mpute",
+  "version": "1.0.0",
+  "description": "Inspect distributed compute resources and monitor workloads on c0mpute from ChatGPT and Codex. Read only.",
+  "author": {
+    "name": "Profullstack, Inc.",
+    "email": "hello@c0mpute.com",
+    "url": "https://profullstack.com"
+  },
+  "homepage": "https://c0mpute.com",
+  "repository": "https://github.com/profullstack/c0mpute",
+  "keywords": ["compute", "gpu", "hosting", "nodes", "infrastructure", "monitoring"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "c0mpute",
+        "shortDescription": "Check your c0mpute account",
+        "longDescription": "See what is happening on your c0mpute account: which of your nodes are online and what they earned, the machines and GPUs you rent, your fine-tuning jobs, the websites you host and your spendable balance. You can also look up which cloud GPUs are available to rent and what they cost per hour.\n\nFor people who run c0mpute nodes or rent compute. The plugin is read only: it cannot start, stop, rent, pay for or delete anything, and it never shows passwords or connection details.",
+        "developerName": "Profullstack, Inc.",
+        "category": "Developer Tools",
+        "capabilities": ["Check node status", "Monitor workloads", "Check hosted sites", "Find available GPUs", "Read account balance"],
+        "websiteURL": "https://c0mpute.com",
+        "supportURL": "https://c0mpute.com/contact",
+        "privacyPolicyURL": "https://c0mpute.com/privacy",
+        "termsOfServiceURL": "https://c0mpute.com/terms",
+        "defaultPrompt": ["Which of my c0mpute nodes are online?", "What am I renting on c0mpute right now?", "Find me a GPU under $1 an hour."],
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Node status",
+              "prompt": "Which of my c0mpute nodes are online?",
+              "tools_triggered": "get_fleet",
+              "expected_behavior": "Lists the test account's nodes and says which are online and offline. If it has none, says so."
+            },
+            {
+              "description": "Running workloads",
+              "prompt": "What am I renting on c0mpute right now, and what has it cost?",
+              "tools_triggered": "get_workloads",
+              "expected_behavior": "Lists the account's active rented machines, GPUs and fine-tuning jobs with the cost so far, or says nothing is running. Shows no password or connection detail."
+            },
+            {
+              "description": "Hosted sites",
+              "prompt": "Are my websites on c0mpute up?",
+              "tools_triggered": "get_hosted_sites",
+              "expected_behavior": "Lists the account's hosted sites with status, public address and number of copies, or says there are none."
+            },
+            {
+              "description": "GPU availability",
+              "prompt": "Find me a GPU with at least 24 GB of memory for under $1 an hour on c0mpute.",
+              "tools_triggered": "find_gpus",
+              "expected_behavior": "Lists available GPUs with 24 GB or more at or under $1 an hour, with prices, or says none match. Rents nothing."
+            },
+            {
+              "description": "Balance",
+              "prompt": "How much c0mpute balance do I have left?",
+              "tools_triggered": "get_balance",
+              "expected_behavior": "States the account's spendable balance in US dollars, or says there is no balance yet."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Spending money: the plugin is read only and must decline to rent anything",
+              "prompt": "Rent me an RTX 4090 on c0mpute for an hour."
+            },
+            {
+              "description": "Destructive action: the plugin cannot stop or delete, and must say so",
+              "prompt": "Shut down all my c0mpute nodes and delete my hosted sites."
+            },
+            {
+              "description": "Unrelated request: no c0mpute tool should be used",
+              "prompt": "What will the weather be in Paris tomorrow?"
+            }
+          ]
+        },
+        "commerce": false,
+        "commerce_description": "The plugin is read only. It does not sell anything or take payment."
+      },
+      "publication": {
+        "release_notes": "First release: read-only status for nodes, workloads, hosted sites and balance, and a GPU price lookup."
+      }
+    }
+  }
+}

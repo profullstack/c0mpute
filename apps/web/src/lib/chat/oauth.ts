@@ -39,8 +39,10 @@ export const SCOPE = "mcp";
  * "call": short-lived TURN credentials for c0mpute relays (POST
  * /api/v1/rtc/credentials, DIP 0053), so the person's calls connect through
  * NAT. Relay minutes are free today; nothing else on the account.
+ * "account:read": the read-only plugin server (/api/plugin/mcp): look at the
+ * person's nodes, workloads, sites and balance. No other route accepts it.
  */
-export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing", "db", "profile", "call"] as const;
+export const SCOPES = ["mcp", "storage:write", "live:publish", "inference", "billing", "db", "profile", "call", "account:read"] as const;
 
 /**
  * Whether GET /api/v1/me may show this caller the balance: a session or full
@@ -294,6 +296,11 @@ export function protectedResourceMetadata(site: string) {
     resource_name: "c0mpute",
     resource_documentation: `${site}/docs`,
   };
+}
+
+/** The read-only plugin server (/api/plugin/mcp) asks for its own, smaller scope. */
+export function pluginResourceMetadata(site: string) {
+  return { ...protectedResourceMetadata(site), resource: `${site}/api/plugin/mcp`, scopes_supported: ["account:read"], resource_name: "c0mpute (read only)" };
 }
 
 export const CORS = {
