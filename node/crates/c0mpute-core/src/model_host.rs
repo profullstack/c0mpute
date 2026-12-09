@@ -98,8 +98,9 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 const RETRY_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 /// Free RAM a node keeps beside a model it loads.
 pub const RAM_MARGIN: u64 = 512 * MIB;
-/// Free disk a node keeps beside the weights it downloads.
-pub const DISK_MARGIN: u64 = 2 * GIB;
+/// Free disk a node keeps beside the weights it downloads: the 20 GiB every
+/// c0mpute node leaves free, the same reserve storage and hosting stop at.
+pub const DISK_MARGIN: u64 = c0mpute_store::DEFAULT_MIN_FREE_BYTES;
 const GIB: u64 = 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 /// How long a failed load is reported before the model shows cold again.
@@ -608,8 +609,9 @@ fn default_true() -> bool {
 fn default_cache_max_gb() -> u64 {
     30
 }
+/// The 20 GB every node keeps free, and room for the Python runtime.
 fn default_min_free_disk_gb() -> u64 {
-    10
+    24
 }
 fn default_min_ram_gb() -> u64 {
     8
@@ -837,7 +839,10 @@ pub async fn ensure(config: &ModelsConfig) -> bool {
         return false;
     }
     let result = async {
-        if let Some(reason) = gate_reason(config, total_ram(), free_disk()) {
+        // Once the runtime is here it takes no more disk, and each download
+        // keeps DISK_MARGIN free: a disk filled since must not stop it.
+        let disk = if python_path().exists() { u64::MAX } else { free_disk() };
+        if let Some(reason) = gate_reason(config, total_ram(), disk) {
             bail!(reason);
         }
         install_runtime().await?;
@@ -3059,6 +3064,9 @@ mod tests {
             select_node(big, &[("pTiny".into(), tiny)]).is_err(),
             "not enough free RAM on the box"
         );
+        // A download never takes a node under the 20 GiB it keeps free.
+        let reserve = node("reserve", 12 * GIB, 0, 20 * GIB, 21 * GIB, 0, vec![]);
+        assert!(select_node(big, &[("pReserve".into(), reserve)]).is_err());
     }
 
     #[test]
