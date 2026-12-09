@@ -1,4 +1,164 @@
 {
- "_comment": "Model weights on c0mpute storage (DIP 0058). Written by `c0mpute models mirror <id> --write`: each snapshot is a hosting site (/s/<site>/<path> on any gateway); nodes check every file against its blake3 here. hash = blake3 of the sorted file list (model_host::set_hash).",
- "models": {}
+  "_comment": "Model weights on c0mpute storage (DIP 0058). Written by `c0mpute models mirror <id> --write`: each snapshot is a hosting site (/s/<site>/<path> on any gateway); nodes check every file against its blake3 here. hash = blake3 of the sorted file list (model_host::set_hash).",
+  "models": {
+    "Alibaba-NLP/gte-reranker-modernbert-base": {
+      "revision": "f7481e6055501a30fb19d090657df9ec1f79ab2c",
+      "site": "0c7c862670c9f05d5e87",
+      "hash": "67c40d7c58b7990136d5d61d4b241b3b9f0f0b6cb0c3ea45913b3f92a292b269",
+      "files": [
+        {
+          "path": "config.json",
+          "size": 1333,
+          "blake3": "12f2573e9a3eae59905af8952283380edcc8cb91481cd61cb19bf8eb89c9e447"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 598436708,
+          "blake3": "3596012580695190c83ed92d8210c01cbb0842c7bd01658df9dff408da404922"
+        },
+        {
+          "path": "special_tokens_map.json",
+          "size": 694,
+          "blake3": "997d0297437f0413f6c41db0ff01ca3ed852d95fddd43ede33e4d576a1fe86d1"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 3583499,
+          "blake3": "c31dcc45bd01c080af5d2edb7e2192be76555c73dcf4549d7e123621345993d6"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 21031,
+          "blake3": "0c37b79055d06b436d084414e8a094c31fd42c1d0ed3b73375c7e87b7d3d30fe"
+        }
+      ],
+      "mirrored_at": "2026-12-09"
+    },
+    "rasyosef/splade-mini": {
+      "revision": "98cb9db1eb2af3399c0bee30a6edca3fe9c0c057",
+      "site": "860d09d624f66741a81c",
+      "hash": "5c153991c7bd6b041acabecc4734a6c1526f2159bf6413610229512a1f67caa3",
+      "files": [
+        {
+          "path": "1_SpladePooling/config.json",
+          "size": 107,
+          "blake3": "b62856ee6beb57ddb71714d191f8d43f08df47cb6a7f9347b21781559abb0c9d"
+        },
+        {
+          "path": "config.json",
+          "size": 587,
+          "blake3": "fe8516ef6fd2a5b09543f9e37eb67ec117292b53a40e657fde84f006ce98184a"
+        },
+        {
+          "path": "config_sentence_transformers.json",
+          "size": 274,
+          "blake3": "b8ee9c027e8ef279ed3f798ea206133650cb8edbc8653ac890879ab06589db6e"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 44814856,
+          "blake3": "b1eec6ca8259d4aa69fd4bc2698a92a5305e55b35c9cb0c6878db82ea847e6c3"
+        },
+        {
+          "path": "modules.json",
+          "size": 274,
+          "blake3": "8d95857ba1903c8a0114d62482cf690720966ed71aa0e6e9baf12a67b30005c5"
+        },
+        {
+          "path": "sentence_bert_config.json",
+          "size": 57,
+          "blake3": "d8bc4eb4202d55778dc2a11bb8676b396cfeeeccc5c537615c20fe08af5375cd"
+        },
+        {
+          "path": "special_tokens_map.json",
+          "size": 695,
+          "blake3": "eaff0d8331fbe475d3ba22934ad574aa0f23b5b7a9e547f0105a82d050ab31fc"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 711649,
+          "blake3": "9323872b7f8abfe19f9bf09eb789d33378be39c951627bdde0aad0e9baeb839d"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 1463,
+          "blake3": "9e40ead80d3dfd135cd1a5bfe4009997633dc5786cc1365f32d299922d193e04"
+        },
+        {
+          "path": "vocab.txt",
+          "size": 231508,
+          "blake3": "29a772c92cf4b7bc8f4c52d801f03d36ad8528ef964f856dadc4c4e7cb14e451"
+        }
+      ],
+      "mirrored_at": "2026-12-09"
+    },
+    "sentence-transformers/all-MiniLM-L6-v2": {
+      "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+      "site": "9e22b62511d62140693a",
+      "hash": "413f3774937ce663d59a8539125d03fbffbab5754b1015cd07f75c6c155f4bb9",
+      "files": [
+        {
+          "path": "1_Pooling/config.json",
+          "size": 190,
+          "blake3": "0d9e82f4655c407da9ffaef0fe5b236ae493ff8fbdc2b25a024df4aae86a7fe6"
+        },
+        {
+          "path": "config.json",
+          "size": 612,
+          "blake3": "02ba870d29dc00b373fe71bd273baca30586d6577def4130456e756c7b286890"
+        },
+        {
+          "path": "config_sentence_transformers.json",
+          "size": 116,
+          "blake3": "855cc4cdf5081101a261dea7a39437a283caf011a2b63505f8b2c65aadcb2dd0"
+        },
+        {
+          "path": "data_config.json",
+          "size": 39265,
+          "blake3": "bcaac66ac060d83bfa278e027eb6a3c8ef33953571da0e18ba97e57ca12e049c"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 90868376,
+          "blake3": "8087e9bf97c265f8435ed268733ecf3791825ad24850fd5d84d89e32ee3a589a"
+        },
+        {
+          "path": "modules.json",
+          "size": 349,
+          "blake3": "933f38e81f5f9f12cbed2d27fed9f02ff2d87e5f109af74cca20c57534664ef0"
+        },
+        {
+          "path": "sentence_bert_config.json",
+          "size": 53,
+          "blake3": "19f44906a2ce99ebb8909c5adc902b8373deafb04a6b5b8a57173a9f6292b6b3"
+        },
+        {
+          "path": "special_tokens_map.json",
+          "size": 112,
+          "blake3": "e8cc5b0ba54246b31dcf2f35af520dfe4b5c4665b5658901b3151984c80431a6"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 466247,
+          "blake3": "82483bb4f0bdb81779f295ecc5a93285d2156834e994a2169f9800e4c8f250c1"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 350,
+          "blake3": "4a6e42355923c327294bedf229025e9d1cb6265c2cc34ad0e6379d2d3b1d615f"
+        },
+        {
+          "path": "train_script.py",
+          "size": 13156,
+          "blake3": "9f11dcbab4da58d2833eeaa1a17d3e56887ad4e0621990700bd7c5c86554a8d4"
+        },
+        {
+          "path": "vocab.txt",
+          "size": 231508,
+          "blake3": "29a772c92cf4b7bc8f4c52d801f03d36ad8528ef964f856dadc4c4e7cb14e451"
+        }
+      ],
+      "mirrored_at": "2026-12-09"
+    }
+  }
 }

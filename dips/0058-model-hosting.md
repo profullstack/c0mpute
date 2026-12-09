@@ -54,7 +54,8 @@ A new role, `model-host` (workloads `models.encode`, `models.score`,
 
 - **Who runs it.** The >= 8 GiB RAM tier of default roles. Opt out with
   `C0MPUTE_MODELS=0` or `[models] enabled = false`. Gates at start: RAM, free
-  disk, a Python 3.10+ (or uv).
+  disk, a Python 3.10 to 3.13 (or uv, which fetches 3.12; torch 2.9 refuses
+  `torch.compile` on 3.14 and transformers' ModernBERT needs it at import).
 - **What it runs.** One per-user virtualenv under `<data_dir>/models/venv`
   with pinned packages (CPU torch 2.9.1 from the PyTorch CPU index,
   sentence-transformers 5.1.2, transformers 4.57.1, safetensors 0.6.2) and

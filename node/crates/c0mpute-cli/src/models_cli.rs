@@ -82,21 +82,40 @@ pub enum ModelsCmd {
 }
 
 pub async fn run(cmd: Option<ModelsCmd>) -> Result<()> {
-    match cmd.unwrap_or(ModelsCmd::List { task: None, json: false }) {
+    match cmd.unwrap_or(ModelsCmd::List {
+        task: None,
+        json: false,
+    }) {
         ModelsCmd::List { task, json } => list(task.as_deref(), json).await,
         ModelsCmd::Status { id, json } => status(&id, json).await,
-        ModelsCmd::Load { id, local: true, json, .. } => load_local(&id, json).await,
-        ModelsCmd::Load { id, no_wait, json, .. } => load(&id, no_wait, json).await,
+        ModelsCmd::Load {
+            id,
+            local: true,
+            json,
+            ..
+        } => load_local(&id, json).await,
+        ModelsCmd::Load {
+            id, no_wait, json, ..
+        } => load(&id, no_wait, json).await,
         ModelsCmd::Unload { id } => {
             println!("{}", model_host::unload(&id).await?);
             Ok(())
         }
         ModelsCmd::Setup => {
             model_host::install_runtime().await?;
-            println!("model host runtime ready in {}", model_host::root().display());
+            println!(
+                "model host runtime ready in {}",
+                model_host::root().display()
+            );
             Ok(())
         }
-        ModelsCmd::Mirror { id, dir, write, wait_secs, revision } => mirror(&id, &dir, write.as_deref(), wait_secs, &revision).await,
+        ModelsCmd::Mirror {
+            id,
+            dir,
+            write,
+            wait_secs,
+            revision,
+        } => mirror(&id, &dir, write.as_deref(), wait_secs, &revision).await,
     }
 }
 
@@ -143,9 +162,23 @@ async fn list(task: Option<&str>, as_json: bool) -> Result<()> {
     }
     println!("{} models", rows.len());
     for r in &rows {
-        let st = r["status"].as_str().unwrap_or(if r["live"] == true { "live" } else { "coming soon" });
-        let warm = r["warm_nodes"].as_u64().filter(|n| *n > 0).map(|n| format!(" ({n} warm)")).unwrap_or_default();
-        println!("{:<60} {:<28} {}{}", r["id"].as_str().unwrap_or(""), r["task"].as_str().unwrap_or(""), st, warm);
+        let st = r["status"].as_str().unwrap_or(if r["live"] == true {
+            "live"
+        } else {
+            "coming soon"
+        });
+        let warm = r["warm_nodes"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(|n| format!(" ({n} warm)"))
+            .unwrap_or_default();
+        println!(
+            "{:<60} {:<28} {}{}",
+            r["id"].as_str().unwrap_or(""),
+            r["task"].as_str().unwrap_or(""),
+            st,
+            warm
+        );
     }
     Ok(())
 }
@@ -172,7 +205,13 @@ async fn status(id: &str, as_json: bool) -> Result<()> {
                 v["warm_on"]
                     .as_array()
                     .filter(|a| !a.is_empty())
-                    .map(|a| format!(": {}", a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")))
+                    .map(|a| format!(
+                        ": {}",
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
                     .unwrap_or_default()
             );
         }
@@ -197,12 +236,18 @@ pub fn render(id: &str, v: &Value, width: usize) -> String {
     let node = v["node"].as_str().unwrap_or("a c0mpute node");
     match (v["status"].as_str(), v["phase"].as_str()) {
         (Some("warm"), _) => format!("Ready on {node}"),
-        (Some("error"), _) => format!("Failed: {}", v["error"].as_str().unwrap_or("the load failed")),
+        (Some("error"), _) => format!(
+            "Failed: {}",
+            v["error"].as_str().unwrap_or("the load failed")
+        ),
         (_, Some("loading")) => format!("Loading {id} into memory on {node}…"),
         (_, Some("starting")) => format!("Starting the install of {id} on {node}…"),
         (_, Some("downloading")) | (Some("loading"), _) => {
             let pct = v["percent"].as_f64();
-            let filled = pct.map(|p| ((p / 100.0) * width as f64).round() as usize).unwrap_or(0).min(width);
+            let filled = pct
+                .map(|p| ((p / 100.0) * width as f64).round() as usize)
+                .unwrap_or(0)
+                .min(width);
             let bar = format!("[{}{}]", "#".repeat(filled), ".".repeat(width - filled));
             let pct_s = pct.map(|p| format!(" {p:.0}%")).unwrap_or_default();
             let bytes = match (v["bytes_done"].as_u64(), v["bytes_total"].as_u64()) {
@@ -210,8 +255,14 @@ pub fn render(id: &str, v: &Value, width: usize) -> String {
                 (Some(d), None) => format!("  {}", mb(d)),
                 _ => String::new(),
             };
-            let eta = v["eta_s"].as_u64().map(|s| format!("  ~{s}s")).unwrap_or_default();
-            let from = v["source"].as_str().map(|s| format!("  from {s}")).unwrap_or_default();
+            let eta = v["eta_s"]
+                .as_u64()
+                .map(|s| format!("  ~{s}s"))
+                .unwrap_or_default();
+            let from = v["source"]
+                .as_str()
+                .map(|s| format!("  from {s}"))
+                .unwrap_or_default();
             format!("Installing {id} on {node}  {bar}{pct_s}{bytes}{eta}{from}")
         }
         _ => format!("Waiting for a node to start loading {id}…"),
@@ -247,7 +298,12 @@ impl Printer {
 async fn load(id: &str, no_wait: bool, as_json: bool) -> Result<()> {
     let base = base_url(None);
     let key = require_key()?;
-    let res = client()?.post(model_url(&base, id, "/load")).bearer_auth(&key).json(&json!({})).send().await?;
+    let res = client()?
+        .post(model_url(&base, id, "/load"))
+        .bearer_auth(&key)
+        .json(&json!({}))
+        .send()
+        .await?;
     let status = res.status();
     let text = res.text().await?;
     if !status.is_success() {
@@ -278,7 +334,10 @@ async fn follow(base: &str, key: &str, id: &str, as_json: bool) -> Result<()> {
         let s = res.status();
         return Err(api_error(s, &res.text().await.unwrap_or_default()));
     }
-    let mut p = Printer { tty: std::io::stdout().is_terminal() && !as_json, last: String::new() };
+    let mut p = Printer {
+        tty: std::io::stdout().is_terminal() && !as_json,
+        last: String::new(),
+    };
     let mut buf = String::new();
     loop {
         let chunk = tokio::select! {
@@ -294,7 +353,9 @@ async fn follow(base: &str, key: &str, id: &str, as_json: bool) -> Result<()> {
         while let Some(i) = buf.find("\n\n") {
             let event: String = buf.drain(..i + 2).collect();
             for data in event.lines().filter_map(|l| l.strip_prefix("data: ")) {
-                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
                 if as_json {
                     println!("{v}");
                 } else {
@@ -315,21 +376,35 @@ async fn follow(base: &str, key: &str, id: &str, as_json: bool) -> Result<()> {
         }
     }
     p.done();
-    Err(anyhow!("the progress stream ended before {id} was warm; check `c0mpute models status {id}`"))
+    Err(anyhow!(
+        "the progress stream ended before {id} was warm; check `c0mpute models status {id}`"
+    ))
 }
 
 /// `--local`: install the runtime if needed, download and load the model in
 /// this process, with the same bar. The weights stay in the node's cache, so
 /// the worker loads them from disk.
 async fn load_local(id: &str, as_json: bool) -> Result<()> {
-    let m = model_host::model(id).with_context(|| format!("{id} is not in the catalog (see c0mpute models list)"))?;
+    let m = model_host::model(id)
+        .with_context(|| format!("{id} is not in the catalog (see c0mpute models list)"))?;
     m.hostable().map_err(anyhow::Error::msg)?;
-    let cfg = c0mpute_core::config::Config::load_or_default(&c0mpute_core::config::default_config_path()).map(|c| c.models).unwrap_or_default();
+    let cfg =
+        c0mpute_core::config::Config::load_or_default(&c0mpute_core::config::default_config_path())
+            .map(|c| c.models)
+            .unwrap_or_default();
     if !model_host::ensure(&cfg).await {
-        bail!("the model host runtime is not available here: {}", model_host::read_state().and_then(|s| s.reason).unwrap_or_default());
+        bail!(
+            "the model host runtime is not available here: {}",
+            model_host::read_state()
+                .and_then(|s| s.reason)
+                .unwrap_or_default()
+        );
     }
     let node = c0mpute_core::capabilities::node_name().unwrap_or_else(|| "this node".into());
-    let mut p = Printer { tty: std::io::stdout().is_terminal() && !as_json, last: String::new() };
+    let mut p = Printer {
+        tty: std::io::stdout().is_terminal() && !as_json,
+        last: String::new(),
+    };
     let task = tokio::spawn(async move { model_host::ensure_warm(m).await });
     loop {
         let st = model_host::local_state(id);
@@ -349,9 +424,16 @@ async fn load_local(id: &str, as_json: bool) -> Result<()> {
     let loaded = task.await??;
     let line = render(id, &json!({"status": "warm", "node": node}), 30);
     if as_json {
-        println!("{}", json!({"status": "warm", "node": node, "source": loaded.source, "duration_ms": loaded.duration_ms}));
+        println!(
+            "{}",
+            json!({"status": "warm", "node": node, "source": loaded.source, "duration_ms": loaded.duration_ms})
+        );
     } else {
-        p.show(format!("{line} (from {}, {} ms)", loaded.source.unwrap_or_default(), loaded.duration_ms));
+        p.show(format!(
+            "{line} (from {}, {} ms)",
+            loaded.source.unwrap_or_default(),
+            loaded.duration_ms
+        ));
         p.done();
     }
     Ok(())
@@ -359,7 +441,10 @@ async fn load_local(id: &str, as_json: bool) -> Result<()> {
 
 /// Today as `YYYY-MM-DD` (UTC).
 fn httpdate_now() -> String {
-    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86_400).unwrap_or(0) as i64;
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0) as i64;
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -401,7 +486,13 @@ pub fn parse_site(out: &str) -> Option<String> {
         .filter(|s| s.len() == 20 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-async fn mirror(id: &str, root: &std::path::Path, write: Option<&std::path::Path>, wait_secs: u64, revision: &str) -> Result<()> {
+async fn mirror(
+    id: &str,
+    root: &std::path::Path,
+    write: Option<&std::path::Path>,
+    wait_secs: u64,
+    revision: &str,
+) -> Result<()> {
     let m = model_host::model(id).with_context(|| format!("{id} is not in the catalog"))?;
     m.hostable().map_err(anyhow::Error::msg)?;
     let dir = root.join(id.replace('/', "--"));
@@ -409,14 +500,22 @@ async fn mirror(id: &str, root: &std::path::Path, write: Option<&std::path::Path
         tokio::fs::remove_dir_all(&dir).await?;
     }
     tokio::fs::create_dir_all(&dir).await?;
-    eprintln!("downloading {} @ {revision} from Hugging Face into {}", m.hf, dir.display());
+    eprintln!(
+        "downloading {} @ {revision} from Hugging Face into {}",
+        m.hf,
+        dir.display()
+    );
     let done = Arc::new(AtomicU64::new(0));
     let total = Arc::new(AtomicU64::new(0));
     let (d2, t2) = (done.clone(), total.clone());
     let ticker = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            eprintln!("  {} / {}", mb(d2.load(Ordering::Relaxed)), mb(t2.load(Ordering::Relaxed)));
+            eprintln!(
+                "  {} / {}",
+                mb(d2.load(Ordering::Relaxed)),
+                mb(t2.load(Ordering::Relaxed))
+            );
         }
     });
     let fetched = model_host::fetch_hf(&m.hf, revision, &dir, &done, Some(&total)).await;
@@ -424,7 +523,11 @@ async fn mirror(id: &str, root: &std::path::Path, write: Option<&std::path::Path
     let (sha, files) = fetched?;
     let hash = model_host::set_hash(&files);
     let bytes: u64 = files.iter().map(|f| f.size).sum();
-    eprintln!("{} files, {}, set hash {hash}; publishing to c0mpute storage", files.len(), mb(bytes));
+    eprintln!(
+        "{} files, {}, set hash {hash}; publishing to c0mpute storage",
+        files.len(),
+        mb(bytes)
+    );
     let name = site_name(id);
     let out = tokio::process::Command::new(std::env::current_exe()?)
         .args(["hosting", "publish"])
@@ -436,10 +539,23 @@ async fn mirror(id: &str, root: &std::path::Path, write: Option<&std::path::Path
         .context("run c0mpute hosting publish")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     eprint!("{stdout}");
+    // The record is on the network once publish printed its site id; copies
+    // are durability, not existence. With fewer than three copies, keep this
+    // machine seeding until hosting nodes take theirs.
+    let site = parse_site(&stdout).with_context(|| {
+        format!(
+            "hosting publish failed ({}) before publishing a record",
+            out.status
+        )
+    })?;
     if !out.status.success() {
-        bail!("hosting publish failed ({})", out.status);
+        eprintln!(
+            "warning: fewer than 3 hosting nodes hold {id} yet; gateways serve it from this machine while it seeds. \
+             Keep it seeding until they do: HOME={} c0mpute hosting publish {} --name {name} --wait-secs 2592000",
+            std::env::var("HOME").unwrap_or_default(),
+            dir.display()
+        );
     }
-    let site = parse_site(&stdout).context("no site id in the hosting publish output")?;
     let entry = model_host::Mirror {
         revision: sha,
         site,
@@ -473,40 +589,112 @@ mod tests {
     #[test]
     fn parses() {
         let t = T::try_parse_from(["models", "load", "BAAI/bge-m3", "--no-wait"]).unwrap();
-        assert_eq!(t.cmd, ModelsCmd::Load { id: "BAAI/bge-m3".into(), no_wait: true, local: false, json: false });
+        assert_eq!(
+            t.cmd,
+            ModelsCmd::Load {
+                id: "BAAI/bge-m3".into(),
+                no_wait: true,
+                local: false,
+                json: false
+            }
+        );
         // The network picks the node: there is no --node.
         assert!(T::try_parse_from(["models", "load", "BAAI/bge-m3", "--node", "vienna"]).is_err());
         let t = T::try_parse_from(["models", "list", "--task", "score", "--json"]).unwrap();
-        assert_eq!(t.cmd, ModelsCmd::List { task: Some("score".into()), json: true });
-        assert!(matches!(T::try_parse_from(["models", "status", "x"]).unwrap().cmd, ModelsCmd::Status { .. }));
-        assert!(matches!(T::try_parse_from(["models", "unload", "x"]).unwrap().cmd, ModelsCmd::Unload { .. }));
-        assert!(matches!(T::try_parse_from(["models", "mirror", "x", "--write", "m.json"]).unwrap().cmd, ModelsCmd::Mirror { .. }));
+        assert_eq!(
+            t.cmd,
+            ModelsCmd::List {
+                task: Some("score".into()),
+                json: true
+            }
+        );
+        assert!(matches!(
+            T::try_parse_from(["models", "status", "x"]).unwrap().cmd,
+            ModelsCmd::Status { .. }
+        ));
+        assert!(matches!(
+            T::try_parse_from(["models", "unload", "x"]).unwrap().cmd,
+            ModelsCmd::Unload { .. }
+        ));
+        assert!(matches!(
+            T::try_parse_from(["models", "mirror", "x", "--write", "m.json"])
+                .unwrap()
+                .cmd,
+            ModelsCmd::Mirror { .. }
+        ));
         assert!(T::try_parse_from(["models", "load"]).is_err());
     }
 
     #[test]
     fn renders_progress() {
         let v = json!({"status":"loading","node":"vienna","phase":"downloading","bytes_done":398_458_880u64,"bytes_total":943_718_400u64,"percent":42.2,"eta_s":20,"source":"c0mpute storage"});
-        assert_eq!(render("BAAI/bge-m3", &v, 10), "Installing BAAI/bge-m3 on vienna  [####......] 42%  380 MB / 900 MB  ~20s  from c0mpute storage");
+        assert_eq!(
+            render("BAAI/bge-m3", &v, 10),
+            "Installing BAAI/bge-m3 on vienna  [####......] 42%  380 MB / 900 MB  ~20s  from c0mpute storage"
+        );
         let v = json!({"status":"loading","node":"vienna","phase":"loading"});
-        assert_eq!(render("BAAI/bge-m3", &v, 10), "Loading BAAI/bge-m3 into memory on vienna…");
-        assert_eq!(render("m", &json!({"status":"loading","node":"n","phase":"starting"}), 10), "Starting the install of m on n…");
-        assert_eq!(render("m", &json!({"status":"warm","node":"vienna"}), 10), "Ready on vienna");
-        assert_eq!(render("m", &json!({"status":"cold"}), 10), "Waiting for a node to start loading m…");
-        assert_eq!(render("m", &json!({"status":"error","error":"no node"}), 10), "Failed: no node");
-        assert_eq!(render("m", &json!({"status":"loading","node":"n","phase":"downloading","bytes_done":2_147_483_648u64}), 4), "Installing m on n  [....]  2.0 GB");
+        assert_eq!(
+            render("BAAI/bge-m3", &v, 10),
+            "Loading BAAI/bge-m3 into memory on vienna…"
+        );
+        assert_eq!(
+            render(
+                "m",
+                &json!({"status":"loading","node":"n","phase":"starting"}),
+                10
+            ),
+            "Starting the install of m on n…"
+        );
+        assert_eq!(
+            render("m", &json!({"status":"warm","node":"vienna"}), 10),
+            "Ready on vienna"
+        );
+        assert_eq!(
+            render("m", &json!({"status":"cold"}), 10),
+            "Waiting for a node to start loading m…"
+        );
+        assert_eq!(
+            render("m", &json!({"status":"error","error":"no node"}), 10),
+            "Failed: no node"
+        );
+        assert_eq!(
+            render(
+                "m",
+                &json!({"status":"loading","node":"n","phase":"downloading","bytes_done":2_147_483_648u64}),
+                4
+            ),
+            "Installing m on n  [....]  2.0 GB"
+        );
     }
 
     #[test]
     fn task_filter_and_names() {
-        assert!(row_matches_task(&json!({"endpoint":"POST /v1/embeddings"}), "encode"));
-        assert!(row_matches_task(&json!({"endpoint":"POST /v1/rerank"}), "score"));
-        assert!(row_matches_task(&json!({"endpoint":"POST /v1/chat/completions"}), "chat"));
-        assert!(!row_matches_task(&json!({"endpoint":"POST /v1/chat/completions"}), "encode"));
-        assert_eq!(site_name("sentence-transformers/all-MiniLM-L6-v2"), "m-sentence-transformers-all-minilm-l6-v2");
+        assert!(row_matches_task(
+            &json!({"endpoint":"POST /v1/embeddings"}),
+            "encode"
+        ));
+        assert!(row_matches_task(
+            &json!({"endpoint":"POST /v1/rerank"}),
+            "score"
+        ));
+        assert!(row_matches_task(
+            &json!({"endpoint":"POST /v1/chat/completions"}),
+            "chat"
+        ));
+        assert!(!row_matches_task(
+            &json!({"endpoint":"POST /v1/chat/completions"}),
+            "encode"
+        ));
+        assert_eq!(
+            site_name("sentence-transformers/all-MiniLM-L6-v2"),
+            "m-sentence-transformers-all-minilm-l6-v2"
+        );
         assert_eq!(site_name("BAAI/bge-m3"), "m-baai-bge-m3");
         assert!(site_name(&"x".repeat(100)).len() <= 63);
-        assert_eq!(parse_site("site:    ec601e419ec508ad0d9b\nversion: 1\n"), Some("ec601e419ec508ad0d9b".into()));
+        assert_eq!(
+            parse_site("site:    ec601e419ec508ad0d9b\nversion: 1\n"),
+            Some("ec601e419ec508ad0d9b".into())
+        );
         assert_eq!(parse_site("nothing"), None);
     }
 }

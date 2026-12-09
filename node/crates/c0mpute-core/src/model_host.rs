@@ -372,8 +372,10 @@ pub fn safe_rel_path(p: &str) -> bool {
     !p.is_empty()
         && !p.starts_with('/')
         && !p.contains('\\')
-        && p.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
-        && p.chars().all(|c| c.is_ascii_alphanumeric() || "-._/ ".contains(c))
+        && p.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._/ ".contains(c))
 }
 
 /// Which files of a Hugging Face repo a node downloads: one weight format
@@ -391,11 +393,25 @@ pub fn wanted_files(siblings: &[(String, u64)]) -> Vec<(String, u64)> {
                 || l.contains("/onnx/")
                 || l.contains("/openvino/")
                 || l.starts_with('.')
-                || [".onnx", ".onnx_data", ".h5", ".msgpack", ".ot", ".tflite", ".gguf", ".md", ".png", ".jpg", ".jpeg", ".gif"]
-                    .iter()
-                    .any(|e| l.ends_with(e))
+                || [
+                    ".onnx",
+                    ".onnx_data",
+                    ".h5",
+                    ".msgpack",
+                    ".ot",
+                    ".tflite",
+                    ".gguf",
+                    ".md",
+                    ".png",
+                    ".jpg",
+                    ".jpeg",
+                    ".gif",
+                ]
+                .iter()
+                .any(|e| l.ends_with(e))
                 || l.ends_with("training_args.bin")
-                || (has_safetensors && (l.ends_with(".bin") || l.ends_with(".pt") || l.ends_with(".pth")));
+                || (has_safetensors
+                    && (l.ends_with(".bin") || l.ends_with(".pt") || l.ends_with(".pth")));
             !skip && safe_rel_path(p)
         })
         .cloned()
@@ -434,9 +450,13 @@ fn strings(v: Option<&Value>, name: &str, max: usize) -> std::result::Result<Vec
     }
     arr.iter()
         .map(|t| {
-            let s = t.as_str().ok_or_else(|| format!("each of {name} must be a string"))?;
+            let s = t
+                .as_str()
+                .ok_or_else(|| format!("each of {name} must be a string"))?;
             if s.chars().count() > MAX_TEXT_CHARS {
-                return Err(format!("each of {name} must be at most {MAX_TEXT_CHARS} characters"));
+                return Err(format!(
+                    "each of {name} must be at most {MAX_TEXT_CHARS} characters"
+                ));
             }
             Ok(s.to_string())
         })
@@ -449,11 +469,18 @@ fn strings(v: Option<&Value>, name: &str, max: usize) -> std::result::Result<Vec
 pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String> {
     let obj = spec.as_object().ok_or("spec must be a JSON object")?;
     if obj.get("v").and_then(Value::as_u64) != Some(1) {
-        return Err(format!("unsupported {} spec version (want v: 1)", task.workload()));
+        return Err(format!(
+            "unsupported {} spec version (want v: 1)",
+            task.workload()
+        ));
     }
-    let id = obj.get("model").and_then(Value::as_str).ok_or("spec needs a model")?;
-    let model = model(id)
-        .ok_or_else(|| format!("model {id:?} is not served on c0mpute (see https://c0mpute.com/models)"))?;
+    let id = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or("spec needs a model")?;
+    let model = model(id).ok_or_else(|| {
+        format!("model {id:?} is not served on c0mpute (see https://c0mpute.com/models)")
+    })?;
     if !model.serves(task) {
         return Err(format!("model {id} does not do {}", task.name()));
     }
@@ -468,7 +495,10 @@ pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String>
                 Some(Value::String(s)) if s == "query" || s == "document" => Some(s.clone()),
                 Some(_) => return Err("input_type must be \"query\" or \"document\"".into()),
             };
-            Request::Encode { texts: strings(obj.get("texts"), "texts", task.max_items())?, input_type }
+            Request::Encode {
+                texts: strings(obj.get("texts"), "texts", task.max_items())?,
+                input_type,
+            }
         }
         Task::Score => {
             if model.family == Family::Sparse {
@@ -489,11 +519,20 @@ pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String>
         }
         Task::Extract => return Err("extraction is not served yet (DIP 0058 phase 2)".into()),
     };
-    let size = serde_json::to_vec(spec).map(|b| b.len()).unwrap_or(usize::MAX);
+    let size = serde_json::to_vec(spec)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX);
     if size > crate::workflow::MAX_SPEC_BYTES {
-        return Err(format!("spec is over the {}-byte limit", crate::workflow::MAX_SPEC_BYTES));
+        return Err(format!(
+            "spec is over the {}-byte limit",
+            crate::workflow::MAX_SPEC_BYTES
+        ));
     }
-    Ok(Spec { task, model, request })
+    Ok(Spec {
+        task,
+        model,
+        request,
+    })
 }
 
 /// The capability tags a call for `task` needs.
@@ -522,7 +561,10 @@ pub fn parse_load_spec(spec: &Value) -> std::result::Result<&'static Model, Stri
     if spec.get("v").and_then(Value::as_u64) != Some(1) {
         return Err("unsupported models.load spec version (want v: 1)".into());
     }
-    let id = spec.get("model").and_then(Value::as_str).ok_or("spec needs a model")?;
+    let id = spec
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or("spec needs a model")?;
     let m = model(id).ok_or_else(|| format!("model {id:?} is not served on c0mpute"))?;
     m.hostable()?;
     Ok(m)
@@ -603,7 +645,9 @@ impl ModelsConfig {
     /// The RAM cap in bytes for a box with `total_ram` bytes
     /// (`C0MPUTE_MODELS_RAM_CAP_GB` overrides the config).
     pub fn ram_cap(&self, total_ram: u64) -> u64 {
-        let env = std::env::var("C0MPUTE_MODELS_RAM_CAP_GB").ok().and_then(|v| v.trim().parse::<f64>().ok());
+        let env = std::env::var("C0MPUTE_MODELS_RAM_CAP_GB")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok());
         match env.or(self.ram_cap_gb) {
             Some(gb) if gb > 0.0 => (gb * GIB as f64) as u64,
             _ => (total_ram / 10 * 4).min(24 * GIB).max(GIB),
@@ -613,8 +657,16 @@ impl ModelsConfig {
     /// Gateways from `C0MPUTE_MODELS_GATEWAYS` (comma-separated) or the config.
     pub fn gateways_now(&self) -> Vec<String> {
         match std::env::var("C0MPUTE_MODELS_GATEWAYS") {
-            Ok(v) if !v.trim().is_empty() => v.split(',').map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty()).collect(),
-            _ => self.gateways.iter().map(|g| g.trim_end_matches('/').to_string()).collect(),
+            Ok(v) if !v.trim().is_empty() => v
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            _ => self
+                .gateways
+                .iter()
+                .map(|g| g.trim_end_matches('/').to_string())
+                .collect(),
         }
     }
 }
@@ -652,7 +704,10 @@ fn state_path() -> PathBuf {
 }
 /// The pinned package set; a venv built for another set is rebuilt.
 fn runtime_marker() -> PathBuf {
-    root().join(format!(".runtime-{}", &blake3::hash(format!("{TORCH} {}", PACKAGES.join(" ")).as_bytes()).to_hex()[..12]))
+    root().join(format!(
+        ".runtime-{}",
+        &blake3::hash(format!("{TORCH} {}", PACKAGES.join(" ")).as_bytes()).to_hex()[..12]
+    ))
 }
 
 // ─── node state (what `c0mpute node status` and the gossip show) ─────────
@@ -699,7 +754,10 @@ fn write_state(healthy: bool, reason: Option<String>) {
         healthy,
         reason,
         updated_unix: now_secs(),
-        warm: host().lock().map(|h| h.warm.keys().cloned().collect()).unwrap_or_default(),
+        warm: host()
+            .lock()
+            .map(|h| h.warm.keys().cloned().collect())
+            .unwrap_or_default(),
         ram_cap: config_now().ram_cap(total_ram()),
     };
     let _ = std::fs::create_dir_all(root());
@@ -730,7 +788,11 @@ fn available_ram() -> u64 {
 fn free_disk() -> u64 {
     let r = weights_root();
     let at = if r.exists() { r } else { root() };
-    let at = if at.exists() { at } else { at.parent().map(Path::to_path_buf).unwrap_or(at) };
+    let at = if at.exists() {
+        at
+    } else {
+        at.parent().map(Path::to_path_buf).unwrap_or(at)
+    };
     crate::speech::free_bytes_for(&at)
 }
 
@@ -742,10 +804,18 @@ pub fn gate_reason(config: &ModelsConfig, total_ram: u64, free_disk: u64) -> Opt
         return Some("turned off (C0MPUTE_MODELS=0 or [models] enabled = false)".into());
     }
     if total_ram > 0 && total_ram < config.min_ram_gb.saturating_mul(GIB) {
-        return Some(format!("{} GB RAM, the model host needs {} GB", total_ram / GIB, config.min_ram_gb));
+        return Some(format!(
+            "{} GB RAM, the model host needs {} GB",
+            total_ram / GIB,
+            config.min_ram_gb
+        ));
     }
     if free_disk < config.min_free_disk_gb.saturating_mul(GIB) {
-        return Some(format!("{} GB free disk, the model host needs {} GB", free_disk / GIB, config.min_free_disk_gb));
+        return Some(format!(
+            "{} GB free disk, the model host needs {} GB",
+            free_disk / GIB,
+            config.min_free_disk_gb
+        ));
     }
     None
 }
@@ -792,10 +862,18 @@ pub async fn ensure(config: &ModelsConfig) -> bool {
     }
 }
 
-const PYTHONS: &[&str] = &["python3.13", "python3.12", "python3.11", "python3.10", "python3.14"];
+const PYTHONS: &[&str] = &["python3.13", "python3.12", "python3.11", "python3.10"];
+
+/// Pythons the pinned runtime works on. Not 3.14: torch 2.9 refuses
+/// `torch.compile` there ("torch.compile is not supported on Python 3.14+")
+/// and transformers' ModernBERT applies it at import, so every ModernBERT
+/// model (gte-modernbert, granite r2, the default reranker) fails to load.
+pub fn python_supported(v: (u32, u32)) -> bool {
+    v >= (3, 10) && v <= (3, 13)
+}
 
 fn interpreter() -> Option<std::ffi::OsString> {
-    let fits = |p: &Path| crate::speech::python_version(p).is_some_and(|v| v >= (3, 10) && v <= (3, 14));
+    let fits = |p: &Path| crate::speech::python_version(p).is_some_and(python_supported);
     if let Some(python) = std::env::var_os("C0MPUTE_PYTHON")
         && fits(Path::new(&python))
     {
@@ -812,7 +890,10 @@ fn interpreter() -> Option<std::ffi::OsString> {
 
 async fn ensure_venv() -> Result<PathBuf> {
     let python = python_path();
-    if python.is_file() && crate::speech::python_has_pip_at(&python).await {
+    if python.is_file()
+        && crate::speech::python_version(&python).is_some_and(python_supported)
+        && crate::speech::python_has_pip_at(&python).await
+    {
         return Ok(python);
     }
     let dir = venv_dir();
@@ -823,7 +904,9 @@ async fn ensure_venv() -> Result<PathBuf> {
     if let Some(interp) = interpreter() {
         let mut command = Command::new(interp);
         command.args(["-m", "venv"]).arg(&dir);
-        if crate::speech::run_checked(command, "create the model host Python environment").await.is_ok()
+        if crate::speech::run_checked(command, "create the model host Python environment")
+            .await
+            .is_ok()
             && crate::speech::python_has_pip_at(&python).await
         {
             return Ok(python);
@@ -832,26 +915,43 @@ async fn ensure_venv() -> Result<PathBuf> {
     }
     if let Some(uv) = crate::speech::find_uv() {
         let mut command = Command::new(uv);
-        command.args(["venv", "--seed", "--python", "3.12"]).arg(&dir);
-        crate::speech::run_checked(command, "create the model host Python environment with uv").await?;
+        command
+            .args(["venv", "--seed", "--python", "3.12"])
+            .arg(&dir);
+        crate::speech::run_checked(command, "create the model host Python environment with uv")
+            .await?;
         return Ok(python);
     }
     bail!(
-        "the model host needs Python 3.10+ with venv support (Debian/Ubuntu: apt install python3-venv), \
-         or uv, or C0MPUTE_PYTHON pointing at one"
+        "the model host needs Python 3.10 to 3.13 with venv support (Debian/Ubuntu: apt install python3-venv), \
+         or uv (it fetches 3.12), or C0MPUTE_PYTHON pointing at one"
     )
 }
 
 /// Build the per-user venv with the pinned packages (`c0mpute models setup`).
 pub async fn install_runtime() -> Result<()> {
-    if runtime_marker().is_file() && python_path().is_file() {
-        return Ok(());
+    let python = python_path();
+    if runtime_marker().is_file() && python.is_file() {
+        if crate::speech::python_version(&python).is_some_and(python_supported) {
+            return Ok(());
+        }
+        // Built on a Python the runtime does not support: start over.
+        warn!("models: rebuilding the runtime venv on a supported Python (3.10 to 3.13)");
+        let _ = tokio::fs::remove_file(runtime_marker()).await;
+        let _ = tokio::fs::remove_dir_all(venv_dir()).await;
     }
     let python = ensure_venv().await?;
     tokio::fs::create_dir_all(tmp_dir()).await?;
     let pip = |args: &[&str]| {
         let mut c = Command::new(&python);
-        c.args(["-m", "pip", "install", "--disable-pip-version-check", "--no-input"]).args(args);
+        c.args([
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-input",
+        ])
+        .args(args);
         c.env("TMPDIR", tmp_dir()).env("PIP_NO_CACHE_DIR", "1");
         c
     };
@@ -860,13 +960,23 @@ pub async fn install_runtime() -> Result<()> {
     } else {
         pip(&[TORCH])
     };
-    tokio::time::timeout(INSTALL_TIMEOUT, crate::speech::run_checked(torch, "install CPU torch"))
-        .await
-        .context("installing torch timed out")??;
-    tokio::time::timeout(INSTALL_TIMEOUT, crate::speech::run_checked(pip(PACKAGES), "install sentence-transformers"))
-        .await
-        .context("installing sentence-transformers timed out")??;
-    tokio::fs::write(runtime_marker(), format!("{TORCH} {}\n", PACKAGES.join(" "))).await?;
+    tokio::time::timeout(
+        INSTALL_TIMEOUT,
+        crate::speech::run_checked(torch, "install CPU torch"),
+    )
+    .await
+    .context("installing torch timed out")??;
+    tokio::time::timeout(
+        INSTALL_TIMEOUT,
+        crate::speech::run_checked(pip(PACKAGES), "install sentence-transformers"),
+    )
+    .await
+    .context("installing sentence-transformers timed out")??;
+    tokio::fs::write(
+        runtime_marker(),
+        format!("{TORCH} {}\n", PACKAGES.join(" ")),
+    )
+    .await?;
     Ok(())
 }
 
@@ -905,17 +1015,26 @@ async fn spawn_worker() -> Result<Worker> {
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log))
         .kill_on_drop(true);
-    let mut child = command.spawn().context("start the model worker; run `c0mpute models setup`")?;
+    let mut child = command
+        .spawn()
+        .context("start the model worker; run `c0mpute models setup`")?;
     let stdin = child.stdin.take().context("worker stdin")?;
     let stdout = BufReader::new(child.stdout.take().context("worker stdout")?);
-    Ok(Worker { child, stdin, stdout })
+    Ok(Worker {
+        child,
+        stdin,
+        stdout,
+    })
 }
 
 /// One request to the worker, in order. A worker that dies or times out is
 /// killed; its models are gone, so every warm model is marked cold.
 async fn worker_call(req: Value, timeout: Duration) -> Result<Value> {
     let mut guard = worker_cell().lock().await;
-    if guard.as_mut().is_some_and(|w| w.child.try_wait().ok().flatten().is_some()) {
+    if guard
+        .as_mut()
+        .is_some_and(|w| w.child.try_wait().ok().flatten().is_some())
+    {
         *guard = None;
         forget_all_warm();
     }
@@ -931,9 +1050,14 @@ async fn worker_call(req: Value, timeout: Duration) -> Result<Value> {
         let mut out = String::new();
         let n = w.stdout.read_line(&mut out).await?;
         if n == 0 {
-            bail!("the model worker exited (see {})", root().join("worker.log").display());
+            bail!(
+                "the model worker exited (see {})",
+                root().join("worker.log").display()
+            );
         }
-        Ok::<Value, anyhow::Error>(serde_json::from_str(&out).context("the model worker answered invalid JSON")?)
+        Ok::<Value, anyhow::Error>(
+            serde_json::from_str(&out).context("the model worker answered invalid JSON")?,
+        )
     };
     match tokio::time::timeout(timeout, run).await {
         Ok(Ok(v)) => Ok(v),
@@ -956,7 +1080,13 @@ fn worker_ok(v: Value) -> std::result::Result<Value, (u16, String)> {
         Ok(v)
     } else {
         let status = v.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-        Err((status, v.get("error").and_then(Value::as_str).unwrap_or("model worker error").to_string()))
+        Err((
+            status,
+            v.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("model worker error")
+                .to_string(),
+        ))
     }
 }
 
@@ -1024,14 +1154,28 @@ pub struct ModelState {
 
 impl ModelState {
     fn plain(id: &str, state: ModelStatus) -> Self {
-        Self { id: id.to_string(), state, phase: None, source: None, bytes_done: None, bytes_total: None, percent: None, eta_s: None, error: None }
+        Self {
+            id: id.to_string(),
+            state,
+            phase: None,
+            source: None,
+            bytes_done: None,
+            bytes_total: None,
+            percent: None,
+            eta_s: None,
+            error: None,
+        }
     }
 }
 
 /// Percent done (0..=99 until the model is warm: it still has to load into
 /// memory) and seconds left at the recent rate. `samples` are (seconds since
 /// start, bytes done), oldest first.
-pub fn progress(done: u64, total: Option<u64>, samples: &[(f64, u64)]) -> (Option<f64>, Option<u64>) {
+pub fn progress(
+    done: u64,
+    total: Option<u64>,
+    samples: &[(f64, u64)],
+) -> (Option<f64>, Option<u64>) {
     let Some(total) = total.filter(|t| *t > 0) else {
         return (None, None);
     };
@@ -1080,7 +1224,8 @@ fn forget_all_warm() {
 }
 
 fn load_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static L: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    static L: OnceLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
     let map = L.get_or_init(Default::default);
     let mut m = map.lock().expect("load locks");
     m.entry(id.to_string()).or_default().clone()
@@ -1088,7 +1233,10 @@ fn load_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// RAM the warm models take now.
 pub fn ram_used() -> u64 {
-    host().lock().map(|h| h.warm.values().map(|w| w.ram).sum()).unwrap_or(0)
+    host()
+        .lock()
+        .map(|h| h.warm.values().map(|w| w.ram).sum())
+        .unwrap_or(0)
 }
 
 fn is_cached(id: &str) -> bool {
@@ -1107,12 +1255,17 @@ pub fn model_states() -> Vec<ModelState> {
             out.push(ModelState::plain(&m.id, ModelStatus::Warm));
         } else if let Some(t) = h.loading.get_mut(&m.id) {
             let done = t.done.load(Ordering::Relaxed);
-            t.samples.push_back((t.started.elapsed().as_secs_f64(), done));
+            t.samples
+                .push_back((t.started.elapsed().as_secs_f64(), done));
             while t.samples.len() > 8 {
                 t.samples.pop_front();
             }
             let samples: Vec<(f64, u64)> = t.samples.iter().copied().collect();
-            let (percent, eta) = if t.phase == "downloading" { progress(done, t.total, &samples) } else { (Some(99.0), None) };
+            let (percent, eta) = if t.phase == "downloading" {
+                progress(done, t.total, &samples)
+            } else {
+                (Some(99.0), None)
+            };
             out.push(ModelState {
                 id: m.id.clone(),
                 state: ModelStatus::Loading,
@@ -1128,7 +1281,14 @@ pub fn model_states() -> Vec<ModelState> {
             let cached = is_cached(&m.id);
             let error = h.errors.get(&m.id).map(|(e, _)| e.clone());
             if cached || error.is_some() {
-                let mut s = ModelState::plain(&m.id, if cached { ModelStatus::Cached } else { ModelStatus::Cold });
+                let mut s = ModelState::plain(
+                    &m.id,
+                    if cached {
+                        ModelStatus::Cached
+                    } else {
+                        ModelStatus::Cold
+                    },
+                );
                 s.error = error;
                 out.push(s);
             }
@@ -1139,7 +1299,10 @@ pub fn model_states() -> Vec<ModelState> {
 
 /// This node's view of one model (cold when absent).
 pub fn local_state(id: &str) -> ModelState {
-    model_states().into_iter().find(|s| s.id == id).unwrap_or_else(|| ModelState::plain(id, ModelStatus::Cold))
+    model_states()
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap_or_else(|| ModelState::plain(id, ModelStatus::Cold))
 }
 
 /// Tags this node adds for the model host role right now.
@@ -1173,39 +1336,89 @@ fn http() -> &'static reqwest::Client {
 }
 
 fn url_path(p: &str) -> String {
-    p.split('/').map(|s| s.replace(' ', "%20")).collect::<Vec<_>>().join("/")
+    p.split('/')
+        .map(|s| s.replace(' ', "%20"))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Stream `url` to `dest`, adding to `done`; checks the size and, when
 /// given, the blake3 or sha256 of the bytes.
-async fn download(url: &str, dest: &Path, size: Option<u64>, blake3_hex: Option<&str>, sha256_hex: Option<&str>, done: &AtomicU64) -> Result<u64> {
+async fn download(
+    url: &str,
+    dest: &Path,
+    size: Option<u64>,
+    blake3_hex: Option<&str>,
+    sha256_hex: Option<&str>,
+    done: &AtomicU64,
+) -> Result<u64> {
     use sha2::Digest;
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
-    }
-    let mut resp = http().get(url).send().await.with_context(|| format!("GET {url}"))?;
-    if !resp.status().is_success() {
-        bail!("GET {url}: HTTP {}", resp.status());
     }
     let mut file = tokio::fs::File::create(dest).await?;
     let mut b3 = blake3::Hasher::new();
     let mut s2 = sha2::Sha256::new();
     let mut n = 0u64;
+    // A stream that breaks part way (a gateway proxying a slow holder) is
+    // resumed with a Range request from the byte reached; the hashes carry on.
+    let mut attempt = 0u32;
     loop {
-        let chunk = tokio::time::timeout(Duration::from_secs(90), resp.chunk())
-            .await
-            .with_context(|| format!("{url} stalled"))??;
-        let Some(chunk) = chunk else { break };
-        n += chunk.len() as u64;
-        if size.is_some_and(|s| n > s) {
-            bail!("{url} sent more than its {} bytes", size.unwrap_or(0));
+        attempt += 1;
+        let mut req = http().get(url);
+        if n > 0 {
+            req = req.header("range", format!("bytes={n}-"));
         }
-        b3.update(&chunk);
-        if sha256_hex.is_some() {
-            s2.update(&chunk);
+        let streamed: Result<bool> = async {
+            let mut resp = req.send().await.with_context(|| format!("GET {url}"))?;
+            let status = resp.status();
+            if n > 0 && status == reqwest::StatusCode::OK {
+                // The server ignored the range: start the file over.
+                file.set_len(0).await?;
+                use tokio::io::AsyncSeekExt;
+                file.seek(std::io::SeekFrom::Start(0)).await?;
+                done.fetch_sub(n, Ordering::Relaxed);
+                b3 = blake3::Hasher::new();
+                s2 = sha2::Sha256::new();
+                n = 0;
+            } else if !status.is_success() {
+                bail!("GET {url}: HTTP {status}");
+            }
+            loop {
+                let chunk = tokio::time::timeout(Duration::from_secs(90), resp.chunk())
+                    .await
+                    .with_context(|| format!("{url} stalled"))??;
+                let Some(chunk) = chunk else { return Ok(true) };
+                n += chunk.len() as u64;
+                if size.is_some_and(|s| n > s) {
+                    bail!("{url} sent more than its {} bytes", size.unwrap_or(0));
+                }
+                b3.update(&chunk);
+                if sha256_hex.is_some() {
+                    s2.update(&chunk);
+                }
+                file.write_all(&chunk).await?;
+                done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
         }
-        file.write_all(&chunk).await?;
-        done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        .await;
+        match streamed {
+            Ok(_) if size.is_none_or(|s| n >= s) => break,
+            Ok(_) if attempt < 8 => {}
+            Err(e)
+                if attempt < 8
+                    && !format!("{e:#}").contains("sent more than")
+                    && !format!("{e:#}").contains("HTTP 4") =>
+            {
+                warn!(url, got = n, attempt, err = %format!("{e:#}"), "models: download interrupted; resuming");
+            }
+            Ok(_) => bail!(
+                "{url}: stream ended at {n} bytes, expected {}",
+                size.unwrap_or(0)
+            ),
+            Err(e) => return Err(e),
+        }
+        tokio::time::sleep(Duration::from_secs(u64::from(attempt.min(5)))).await;
     }
     file.flush().await?;
     if let Some(s) = size
@@ -1233,16 +1446,38 @@ async fn fetch_mirror(gateway: &str, m: &Mirror, dir: &Path, done: &AtomicU64) -
             bail!("unsafe path {:?} in the mirror manifest", f.path);
         }
         let url = format!("{gateway}/s/{}/{}", m.site, url_path(&f.path));
-        download(&url, &dir.join(&f.path), Some(f.size), Some(&f.blake3), None, done).await?;
+        download(
+            &url,
+            &dir.join(&f.path),
+            Some(f.size),
+            Some(&f.blake3),
+            None,
+            done,
+        )
+        .await?;
     }
     Ok(())
 }
 
 /// A Hugging Face repo's files at a revision: (sha, [(path, size, lfs sha256)]).
-pub async fn hf_listing(hf: &str, revision: &str) -> Result<(String, Vec<(String, u64, Option<String>)>)> {
+pub async fn hf_listing(
+    hf: &str,
+    revision: &str,
+) -> Result<(String, Vec<(String, u64, Option<String>)>)> {
     let url = format!("https://huggingface.co/api/models/{hf}/revision/{revision}?blobs=true");
-    let v: Value = http().get(&url).timeout(Duration::from_secs(30)).send().await?.error_for_status()?.json().await?;
-    let sha = v.get("sha").and_then(Value::as_str).context("no sha in the Hugging Face listing")?.to_string();
+    let v: Value = http()
+        .get(&url)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let sha = v
+        .get("sha")
+        .and_then(Value::as_str)
+        .context("no sha in the Hugging Face listing")?
+        .to_string();
     let files = v
         .get("siblings")
         .and_then(Value::as_array)
@@ -1251,7 +1486,10 @@ pub async fn hf_listing(hf: &str, revision: &str) -> Result<(String, Vec<(String
         .filter_map(|s| {
             let p = s.get("rfilename")?.as_str()?.to_string();
             let size = s.get("size").and_then(Value::as_u64).unwrap_or(0);
-            let sha = s.pointer("/lfs/sha256").and_then(Value::as_str).map(str::to_string);
+            let sha = s
+                .pointer("/lfs/sha256")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             Some((p, size, sha))
         })
         .collect();
@@ -1261,7 +1499,13 @@ pub async fn hf_listing(hf: &str, revision: &str) -> Result<(String, Vec<(String
 /// Download the snapshot of `hf` at `revision` into `dir` (the files
 /// [`wanted_files`] keeps; LFS files checked against their sha256). Returns
 /// the commit and the files with their blake3.
-pub async fn fetch_hf(hf: &str, revision: &str, dir: &Path, done: &AtomicU64, total: Option<&AtomicU64>) -> Result<(String, Vec<MirrorFile>)> {
+pub async fn fetch_hf(
+    hf: &str,
+    revision: &str,
+    dir: &Path,
+    done: &AtomicU64,
+    total: Option<&AtomicU64>,
+) -> Result<(String, Vec<MirrorFile>)> {
     let (sha, listing) = hf_listing(hf, revision).await?;
     let sizes: Vec<(String, u64)> = listing.iter().map(|(p, s, _)| (p.clone(), *s)).collect();
     let keep = wanted_files(&sizes);
@@ -1270,13 +1514,31 @@ pub async fn fetch_hf(hf: &str, revision: &str, dir: &Path, done: &AtomicU64, to
     }
     let mut files = Vec::new();
     for (path, size) in keep {
-        let lfs = listing.iter().find(|(p, _, _)| *p == path).and_then(|(_, _, s)| s.clone());
-        let url = format!("https://huggingface.co/{hf}/resolve/{sha}/{}", url_path(&path));
+        let lfs = listing
+            .iter()
+            .find(|(p, _, _)| *p == path)
+            .and_then(|(_, _, s)| s.clone());
+        let url = format!(
+            "https://huggingface.co/{hf}/resolve/{sha}/{}",
+            url_path(&path)
+        );
         let dest = dir.join(&path);
-        download(&url, &dest, if size > 0 { Some(size) } else { None }, None, lfs.as_deref(), done).await?;
+        download(
+            &url,
+            &dest,
+            if size > 0 { Some(size) } else { None },
+            None,
+            lfs.as_deref(),
+            done,
+        )
+        .await?;
         let hash = blake3_file(&dest).await?;
         let size = tokio::fs::metadata(&dest).await?.len();
-        files.push(MirrorFile { path, size, blake3: hash });
+        files.push(MirrorFile {
+            path,
+            size,
+            blake3: hash,
+        });
     }
     Ok((sha, files))
 }
@@ -1312,14 +1574,24 @@ fn cached_models() -> Vec<(String, PathBuf, u64, std::time::SystemTime)> {
             let md = std::fs::metadata(&marker).ok()?;
             let c: Complete = serde_json::from_slice(&std::fs::read(&marker).ok()?).ok()?;
             let id = e.file_name().to_string_lossy().replacen("--", "/", 1);
-            Some((id, dir, c.bytes, md.modified().unwrap_or(std::time::UNIX_EPOCH)))
+            Some((
+                id,
+                dir,
+                c.bytes,
+                md.modified().unwrap_or(std::time::UNIX_EPOCH),
+            ))
         })
         .collect()
 }
 
 /// Which cached models to delete so `need` more bytes fit under `cap`:
 /// least recently used first, never one in `keep`. (id, size, last use).
-pub fn prune_plan(mut cached: Vec<(String, u64, std::time::SystemTime)>, need: u64, cap: u64, keep: &[String]) -> Vec<String> {
+pub fn prune_plan(
+    mut cached: Vec<(String, u64, std::time::SystemTime)>,
+    need: u64,
+    cap: u64,
+    keep: &[String],
+) -> Vec<String> {
     let mut total: u64 = cached.iter().map(|c| c.1).sum::<u64>() + need;
     cached.sort_by_key(|c| c.2);
     let mut out = Vec::new();
@@ -1346,7 +1618,11 @@ fn touch(path: &Path) {
 /// into `tracker`. c0mpute storage first (every file checked against its
 /// committed blake3), Hugging Face only when there is no mirror or no
 /// gateway served it and `hf_fallback` is on.
-async fn ensure_weights(model: &'static Model, config: &ModelsConfig, done: Arc<AtomicU64>) -> Result<(PathBuf, Source)> {
+async fn ensure_weights(
+    model: &'static Model,
+    config: &ModelsConfig,
+    done: Arc<AtomicU64>,
+) -> Result<(PathBuf, Source)> {
     let dir = weights_dir(&model.id);
     if is_cached(&model.id) {
         touch(&complete_marker(&dir));
@@ -1356,8 +1632,14 @@ async fn ensure_weights(model: &'static Model, config: &ModelsConfig, done: Arc<
     let need = mirror.map(Mirror::bytes).unwrap_or(model.bytes);
     // Room on disk: prune least recently used weights under the cache cap,
     // then insist on the bytes plus a margin actually being free.
-    let keep: Vec<String> = host().lock().map(|h| h.warm.keys().chain(h.loading.keys()).cloned().collect()).unwrap_or_default();
-    let cached: Vec<(String, u64, std::time::SystemTime)> = cached_models().into_iter().map(|(id, _, b, t)| (id, b, t)).collect();
+    let keep: Vec<String> = host()
+        .lock()
+        .map(|h| h.warm.keys().chain(h.loading.keys()).cloned().collect())
+        .unwrap_or_default();
+    let cached: Vec<(String, u64, std::time::SystemTime)> = cached_models()
+        .into_iter()
+        .map(|(id, _, b, t)| (id, b, t))
+        .collect();
     for id in prune_plan(cached, need, config.cache_max_gb.saturating_mul(GIB), &keep) {
         info!(model = %id, "models: pruning least recently used weights");
         let _ = tokio::fs::remove_dir_all(weights_dir(&id)).await;
@@ -1404,13 +1686,26 @@ async fn ensure_weights(model: &'static Model, config: &ModelsConfig, done: Arc<
     }
     if source.is_none() {
         if !config.hf_fallback {
-            bail!("{} is not on c0mpute storage ({why_hf}) and the Hugging Face fallback is off", model.id);
+            bail!(
+                "{} is not on c0mpute storage ({why_hf}) and the Hugging Face fallback is off",
+                model.id
+            );
         }
-        let reason = if mirror.is_some() { "c0mpute storage unreachable".to_string() } else { "no c0mpute mirror yet".to_string() };
-        set_tracker(&model.id, |t| t.source = Some(Source::HuggingFace { reason: reason.clone() }));
+        let reason = if mirror.is_some() {
+            "c0mpute storage unreachable".to_string()
+        } else {
+            "no c0mpute mirror yet".to_string()
+        };
+        set_tracker(&model.id, |t| {
+            t.source = Some(Source::HuggingFace {
+                reason: reason.clone(),
+            })
+        });
         done.store(0, Ordering::Relaxed);
         let total = Arc::new(AtomicU64::new(0));
-        let rev = mirror.map(|m| m.revision.clone()).unwrap_or_else(|| "main".into());
+        let rev = mirror
+            .map(|m| m.revision.clone())
+            .unwrap_or_else(|| "main".into());
         // The total is known once the listing is read.
         let t2 = total.clone();
         let id = model.id.clone();
@@ -1438,11 +1733,22 @@ async fn ensure_weights(model: &'static Model, config: &ModelsConfig, done: Arc<
     }
     let source = source.expect("source");
     let bytes = done.load(Ordering::Relaxed);
-    let marker = Complete { source: source.clone(), revision, bytes, at: now_secs() };
-    tokio::fs::write(complete_marker(&staging), serde_json::to_vec_pretty(&marker)?).await?;
+    let marker = Complete {
+        source: source.clone(),
+        revision,
+        bytes,
+        at: now_secs(),
+    };
+    tokio::fs::write(
+        complete_marker(&staging),
+        serde_json::to_vec_pretty(&marker)?,
+    )
+    .await?;
     tokio::fs::create_dir_all(weights_root()).await?;
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    tokio::fs::rename(&staging, &dir).await.context("move the weights into place")?;
+    tokio::fs::rename(&staging, &dir)
+        .await
+        .context("move the weights into place")?;
     Ok((dir, source))
 }
 
@@ -1466,7 +1772,12 @@ pub struct Loaded {
 
 /// Warm models to unload (least recently used first) so `need` more bytes
 /// fit under `cap` given `used`. (id, ram, last use).
-pub fn evict_plan(mut warm: Vec<(String, u64, Instant)>, used: u64, need: u64, cap: u64) -> Vec<String> {
+pub fn evict_plan(
+    mut warm: Vec<(String, u64, Instant)>,
+    used: u64,
+    need: u64,
+    cap: u64,
+) -> Vec<String> {
     warm.sort_by_key(|w| w.2);
     let mut used = used;
     let mut out = Vec::new();
@@ -1500,12 +1811,20 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
         })
     };
     if touch_warm().is_some() {
-        return Ok(Loaded { status: ModelStatus::Warm, source: None, duration_ms: 0 });
+        return Ok(Loaded {
+            status: ModelStatus::Warm,
+            source: None,
+            duration_ms: 0,
+        });
     }
     let lock = load_lock(&model.id);
     let _g = lock.lock().await;
     if touch_warm().is_some() {
-        return Ok(Loaded { status: ModelStatus::Warm, source: None, duration_ms: started.elapsed().as_millis() as u64 });
+        return Ok(Loaded {
+            status: ModelStatus::Warm,
+            source: None,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
     }
     let config = config_now();
     let cap = config.ram_cap(total_ram());
@@ -1525,7 +1844,14 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
         h.errors.remove(&model.id);
         h.loading.insert(
             model.id.clone(),
-            Tracker { started: Instant::now(), phase: "downloading", source: None, done: done.clone(), total: None, samples: VecDeque::new() },
+            Tracker {
+                started: Instant::now(),
+                phase: "downloading",
+                source: None,
+                done: done.clone(),
+                total: None,
+                samples: VecDeque::new(),
+            },
         );
     }
     let result = async {
@@ -1534,7 +1860,15 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
         // Make room: unload least recently used warm models.
         let (warm, used) = host()
             .lock()
-            .map(|h| (h.warm.iter().map(|(k, w)| (k.clone(), w.ram, w.last_used)).collect::<Vec<_>>(), h.warm.values().map(|w| w.ram).sum::<u64>()))
+            .map(|h| {
+                (
+                    h.warm
+                        .iter()
+                        .map(|(k, w)| (k.clone(), w.ram, w.last_used))
+                        .collect::<Vec<_>>(),
+                    h.warm.values().map(|w| w.ram).sum::<u64>(),
+                )
+            })
             .unwrap_or_default();
         for id in evict_plan(warm, used, need, cap) {
             info!(model = %id, "models: unloading least recently used model to make room");
@@ -1542,7 +1876,10 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
         }
         if available_ram() < need.saturating_add(RAM_MARGIN) {
             // The box itself is short (other roles): unload everything else first.
-            let others: Vec<String> = host().lock().map(|h| h.warm.keys().cloned().collect()).unwrap_or_default();
+            let others: Vec<String> = host()
+                .lock()
+                .map(|h| h.warm.keys().cloned().collect())
+                .unwrap_or_default();
             for id in others {
                 unload_warm(&id).await;
             }
@@ -1569,14 +1906,24 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
     if let Ok(mut h) = host().lock() {
         h.loading.remove(&model.id);
         if result.is_ok() {
-            h.warm.insert(model.id.clone(), Warm { last_used: Instant::now(), ram: need });
+            h.warm.insert(
+                model.id.clone(),
+                Warm {
+                    last_used: Instant::now(),
+                    ram: need,
+                },
+            );
         }
     }
     match result {
         Ok(source) => {
             info!(model = %model.id, source = %source.label(), took_ms = started.elapsed().as_millis() as u64, "models: warm");
             write_state(true, None);
-            Ok(Loaded { status: ModelStatus::Warm, source: Some(source.label()), duration_ms: started.elapsed().as_millis() as u64 })
+            Ok(Loaded {
+                status: ModelStatus::Warm,
+                source: Some(source.label()),
+                duration_ms: started.elapsed().as_millis() as u64,
+            })
         }
         Err(e) => {
             record_error(&model.id, &format!("{e:#}"));
@@ -1587,7 +1934,10 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
 
 fn record_error(id: &str, e: &str) {
     if let Ok(mut h) = host().lock() {
-        h.errors.insert(id.to_string(), (e.chars().take(300).collect(), Instant::now()));
+        h.errors.insert(
+            id.to_string(),
+            (e.chars().take(300).collect(), Instant::now()),
+        );
     }
 }
 
@@ -1595,17 +1945,25 @@ fn record_error(id: &str, e: &str) {
 pub async fn call(spec: &Spec) -> Result<Value> {
     let started = Instant::now();
     if let Err(e) = ensure_warm(spec.model).await {
-        return Ok(json!({"v": 1, "ok": false, "status": 503, "error": format!("{e:#}"), "model": spec.model.id}));
+        return Ok(
+            json!({"v": 1, "ok": false, "status": 503, "error": format!("{e:#}"), "model": spec.model.id}),
+        );
     }
     let req = match &spec.request {
-        Request::Encode { texts, input_type } => json!({"op": "encode", "id": spec.model.id, "texts": texts, "input_type": input_type}),
-        Request::Score { query, documents } => json!({"op": "score", "id": spec.model.id, "query": query, "documents": documents}),
+        Request::Encode { texts, input_type } => {
+            json!({"op": "encode", "id": spec.model.id, "texts": texts, "input_type": input_type})
+        }
+        Request::Score { query, documents } => {
+            json!({"op": "score", "id": spec.model.id, "query": query, "documents": documents})
+        }
     };
     let out = worker_call(req, CALL_TIMEOUT).await?;
     let mut result = match worker_ok(out) {
         Ok(v) => v,
         Err((status, error)) if status < 500 => {
-            return Ok(json!({"v": 1, "ok": false, "status": status, "error": error, "model": spec.model.id}));
+            return Ok(
+                json!({"v": 1, "ok": false, "status": status, "error": error, "model": spec.model.id}),
+            );
         }
         Err((_, error)) => bail!("the model worker failed: {error}"),
     };
@@ -1616,14 +1974,20 @@ pub async fn call(spec: &Spec) -> Result<Value> {
     obj.insert("task".into(), json!(spec.task.name()));
     obj.insert("model".into(), json!(spec.model.id));
     obj.insert("usage".into(), json!({"input_tokens": tokens}));
-    obj.insert("duration_ms".into(), json!(started.elapsed().as_millis() as u64));
+    obj.insert(
+        "duration_ms".into(),
+        json!(started.elapsed().as_millis() as u64),
+    );
     Ok(result)
 }
 
 /// Free a model on this node: unload it and delete its weights.
 pub async fn unload(id: &str) -> Result<String> {
     model(id).with_context(|| format!("{id} is not in the catalog"))?;
-    let warm = host().lock().map(|h| h.warm.contains_key(id)).unwrap_or(false);
+    let warm = host()
+        .lock()
+        .map(|h| h.warm.contains_key(id))
+        .unwrap_or(false);
     let mut done = Vec::new();
     if warm {
         unload_warm(id).await;
@@ -1631,10 +1995,16 @@ pub async fn unload(id: &str) -> Result<String> {
     }
     let dir = weights_dir(id);
     if dir.is_dir() {
-        tokio::fs::remove_dir_all(&dir).await.with_context(|| format!("delete {}", dir.display()))?;
+        tokio::fs::remove_dir_all(&dir)
+            .await
+            .with_context(|| format!("delete {}", dir.display()))?;
         done.push("deleted its weights");
     }
-    Ok(if done.is_empty() { format!("{id} was not on this node") } else { format!("{id}: {}", done.join(", ")) })
+    Ok(if done.is_empty() {
+        format!("{id} was not on this node")
+    } else {
+        format!("{id}: {}", done.join(", "))
+    })
 }
 
 // ─── gossip: what each node holds and its room ───────────────────────────
@@ -1666,7 +2036,11 @@ pub struct NodeState {
 
 impl NodeState {
     fn status_of(&self, id: &str) -> ModelStatus {
-        self.models.iter().find(|m| m.id == id).map(|m| m.state).unwrap_or(ModelStatus::Cold)
+        self.models
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.state)
+            .unwrap_or(ModelStatus::Cold)
     }
 }
 
@@ -1676,7 +2050,11 @@ pub fn node_state() -> NodeState {
     NodeState {
         v: 1,
         name: crate::capabilities::node_name(),
-        models: if healthy() { model_states() } else { Vec::new() },
+        models: if healthy() {
+            model_states()
+        } else {
+            Vec::new()
+        },
         ram_cap: cap,
         ram_used: ram_used(),
         ram_free: available_ram(),
@@ -1697,12 +2075,15 @@ pub fn spawn_state_loop(net: Arc<Libp2pNetwork>) {
         let _ = net.subscribe(STATE_TOPIC).await;
         let mut last_publish = Instant::now() - Duration::from_secs(3600);
         let mut last_warm = Instant::now() - Duration::from_secs(3600);
+        let mut last_sig: Vec<(String, ModelStatus, bool)> = Vec::new();
         loop {
             if healthy() && last_warm.elapsed() >= Duration::from_secs(5 * 60) {
                 last_warm = Instant::now();
                 for id in config_now().warm {
                     let Some(m) = model(&id) else { continue };
-                    if local_state(&id).state == ModelStatus::Cold || local_state(&id).state == ModelStatus::Cached {
+                    if local_state(&id).state == ModelStatus::Cold
+                        || local_state(&id).state == ModelStatus::Cached
+                    {
                         tokio::spawn(async move {
                             if let Err(e) = ensure_warm(m).await {
                                 warn!(model = %m.id, err = %format!("{e:#}"), "models: could not warm the default set");
@@ -1711,14 +2092,36 @@ pub fn spawn_state_loop(net: Arc<Libp2pNetwork>) {
                     }
                 }
             }
-            let loading = host().lock().map(|h| !h.loading.is_empty()).unwrap_or(false);
-            if loading || last_publish.elapsed() >= Duration::from_secs(30) {
+            let loading = host()
+                .lock()
+                .map(|h| !h.loading.is_empty())
+                .unwrap_or(false);
+            // A model that changed state (warm, unloaded, failed) is told at
+            // once, so an install's progress bar turns "ready" without waiting
+            // for the 30 s heartbeat.
+            let changed = if loading {
+                false
+            } else {
+                let sig: Vec<(String, ModelStatus, bool)> = model_states()
+                    .into_iter()
+                    .map(|s| (s.id, s.state, s.error.is_some()))
+                    .collect();
+                let changed = sig != last_sig;
+                last_sig = sig;
+                changed
+            };
+            if loading || changed || last_publish.elapsed() >= Duration::from_secs(30) {
                 last_publish = Instant::now();
                 if let Ok(bytes) = serde_json::to_vec(&node_state()) {
                     let _ = net.publish(STATE_TOPIC, bytes).await;
                 }
             }
-            tokio::time::sleep(if loading { Duration::from_secs(1) } else { Duration::from_secs(5) }).await;
+            tokio::time::sleep(if loading {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(2)
+            })
+            .await;
         }
     });
 }
@@ -1760,15 +2163,25 @@ fn gb(b: u64) -> String {
 ///    busy, most free RAM.
 ///
 /// Errors say in plain words why nothing fits.
-pub fn select_node(model: &Model, nodes: &[(String, NodeState)]) -> std::result::Result<Pick, String> {
+pub fn select_node(
+    model: &Model,
+    nodes: &[(String, NodeState)],
+) -> std::result::Result<Pick, String> {
     if nodes.is_empty() {
         return Err("no model-host node is online right now; try again in a few minutes".into());
     }
     let id = model.id.as_str();
-    if let Some((p, _)) = nodes.iter().filter(|(_, s)| s.status_of(id) == ModelStatus::Warm).min_by_key(|(p, s)| (s.busy, p.clone())) {
+    if let Some((p, _)) = nodes
+        .iter()
+        .filter(|(_, s)| s.status_of(id) == ModelStatus::Warm)
+        .min_by_key(|(p, s)| (s.busy, p.clone()))
+    {
         return Ok(Pick::Warm(p.clone()));
     }
-    if let Some((p, _)) = nodes.iter().find(|(_, s)| s.status_of(id) == ModelStatus::Loading) {
+    if let Some((p, _)) = nodes
+        .iter()
+        .find(|(_, s)| s.status_of(id) == ModelStatus::Loading)
+    {
         return Ok(Pick::Loading(p.clone()));
     }
     let need = model.ram_estimate();
@@ -1787,7 +2200,8 @@ pub fn select_node(model: &Model, nodes: &[(String, NodeState)]) -> std::result:
             if !cached && s.disk_free < disk.saturating_add(DISK_MARGIN) {
                 return None;
             }
-            let no_evict = s.ram_cap.saturating_sub(s.ram_used) >= need && s.ram_free >= need.saturating_add(RAM_MARGIN);
+            let no_evict = s.ram_cap.saturating_sub(s.ram_used) >= need
+                && s.ram_free >= need.saturating_add(RAM_MARGIN);
             Some((!cached, !no_evict, s.busy, std::cmp::Reverse(s.ram_free), p))
         })
         .collect();
@@ -1795,7 +2209,11 @@ pub fn select_node(model: &Model, nodes: &[(String, NodeState)]) -> std::result:
     if let Some(best) = fits.first() {
         return Ok(Pick::Install(best.4.clone()));
     }
-    let most_ram = nodes.iter().map(|(_, s)| s.ram_free.saturating_add(s.ram_used).min(s.ram_cap)).max().unwrap_or(0);
+    let most_ram = nodes
+        .iter()
+        .map(|(_, s)| s.ram_free.saturating_add(s.ram_used).min(s.ram_cap))
+        .max()
+        .unwrap_or(0);
     let most_disk = nodes.iter().map(|(_, s)| s.disk_free).max().unwrap_or(0);
     Err(format!(
         "no node with {} free RAM and {} free disk is online right now for {id} (the roomiest has {} RAM and {} disk); try again later",
@@ -1847,7 +2265,9 @@ impl Board {
                 if msg.topic != STATE_TOPIC {
                     continue;
                 }
-                let (Some(source), Ok(state)) = (msg.source, serde_json::from_slice::<NodeState>(&msg.data)) else {
+                let (Some(source), Ok(state)) =
+                    (msg.source, serde_json::from_slice::<NodeState>(&msg.data))
+                else {
                     continue;
                 };
                 me.observe(&source.to_base58(), state, now_secs() * 1000);
@@ -1858,11 +2278,18 @@ impl Board {
     pub fn observe(&self, peer: &str, mut state: NodeState, now_ms: u64) {
         state.models.retain(|m| model(&m.id).is_some());
         state.models.truncate(catalog().models.len());
-        state.name = state.name.as_deref().and_then(crate::capabilities::sanitize_node_name);
+        state.name = state
+            .name
+            .as_deref()
+            .and_then(crate::capabilities::sanitize_node_name);
         // The node now reports a load this bridge started: its own word wins.
         if let Ok(mut p) = self.pending.write() {
             p.retain(|id, pend| {
-                !(pend.peer == peer && pend.error.is_none() && state.models.iter().any(|m| m.id == *id && matches!(m.state, ModelStatus::Warm | ModelStatus::Loading)))
+                !(pend.peer == peer
+                    && pend.error.is_none()
+                    && state.models.iter().any(|m| {
+                        m.id == *id && matches!(m.state, ModelStatus::Warm | ModelStatus::Loading)
+                    }))
             });
         }
         if let Ok(mut b) = self.nodes.write() {
@@ -1888,7 +2315,11 @@ impl Board {
 
     fn pending(&self, id: &str, now_ms: u64) -> Option<Pending> {
         let p = self.pending.read().ok()?.get(id).cloned()?;
-        let ttl = if p.error.is_some() { PENDING_ERROR_TTL_MS } else { PENDING_TTL_MS };
+        let ttl = if p.error.is_some() {
+            PENDING_ERROR_TTL_MS
+        } else {
+            PENDING_TTL_MS
+        };
         (now_ms.saturating_sub(p.at_ms) < ttl).then_some(p)
     }
 
@@ -1908,7 +2339,10 @@ impl Board {
             && p.error.is_none()
         {
             let nodes = self.fresh(now_ms);
-            if !nodes.iter().any(|(_, s)| s.status_of(model_id) == ModelStatus::Warm) {
+            if !nodes
+                .iter()
+                .any(|(_, s)| s.status_of(model_id) == ModelStatus::Warm)
+            {
                 return Ok(Pick::Loading(p.peer));
             }
         }
@@ -1918,7 +2352,14 @@ impl Board {
     /// The bridge started a load of `model_id` on `peer`.
     pub fn begin_load(&self, model_id: &str, peer: &str, now_ms: u64) {
         if let Ok(mut p) = self.pending.write() {
-            p.insert(model_id.to_string(), Pending { peer: peer.to_string(), at_ms: now_ms, error: None });
+            p.insert(
+                model_id.to_string(),
+                Pending {
+                    peer: peer.to_string(),
+                    at_ms: now_ms,
+                    error: None,
+                },
+            );
         }
     }
 
@@ -1927,11 +2368,28 @@ impl Board {
         if let Ok(mut p) = self.pending.write() {
             match outcome {
                 Ok(()) => {
-                    p.remove(model_id);
+                    // The node answered "warm": count it so until its next
+                    // gossip says so itself (no "cached" blip in between).
+                    if let Some(pend) = p.remove(model_id)
+                        && let Ok(mut nodes) = self.nodes.write()
+                        && let Some((state, _)) = nodes.get_mut(&pend.peer)
+                    {
+                        state.models.retain(|m| m.id != model_id);
+                        state
+                            .models
+                            .push(ModelState::plain(model_id, ModelStatus::Warm));
+                    }
                 }
                 Err(e) => {
                     let peer = p.get(model_id).map(|x| x.peer.clone()).unwrap_or_default();
-                    p.insert(model_id.to_string(), Pending { peer, at_ms: now_ms, error: Some(e) });
+                    p.insert(
+                        model_id.to_string(),
+                        Pending {
+                            peer,
+                            at_ms: now_ms,
+                            error: Some(e),
+                        },
+                    );
                 }
             }
         }
@@ -1968,8 +2426,13 @@ impl Board {
         let mut loading = Vec::new();
         let mut node_error = None;
         for (peer, s) in self.fresh(now_ms) {
-            let Some(m) = s.models.iter().find(|m| m.id == model_id) else { continue };
-            let node = s.name.clone().unwrap_or_else(|| format!("node {}", &peer[peer.len().saturating_sub(8)..]));
+            let Some(m) = s.models.iter().find(|m| m.id == model_id) else {
+                continue;
+            };
+            let node = s
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("node {}", &peer[peer.len().saturating_sub(8)..]));
             match m.state {
                 ModelStatus::Warm => warm.push(node),
                 ModelStatus::Cached => cached += 1,
@@ -2015,7 +2478,9 @@ impl Board {
     /// Every hosted model's status, and how many model-host nodes report.
     pub fn summary(&self, now_ms: u64) -> Value {
         let nodes = self.fresh(now_ms).len();
-        let models: serde_json::Map<String, Value> = hosted().map(|m| (m.id.clone(), self.model_view(&m.id, now_ms))).collect();
+        let models: serde_json::Map<String, Value> = hosted()
+            .map(|m| (m.id.clone(), self.model_view(&m.id, now_ms)))
+            .collect();
         json!({ "nodes": nodes, "models": models })
     }
 }
@@ -2035,7 +2500,12 @@ impl Drop for Busy {
     }
 }
 
-pub fn spawn_runner(task: Task, net: Arc<Libp2pNetwork>, store: ChunkStore, load: WorkerLoad) -> mpsc::Sender<AcceptedJob> {
+pub fn spawn_runner(
+    task: Task,
+    net: Arc<Libp2pNetwork>,
+    store: ChunkStore,
+    load: WorkerLoad,
+) -> mpsc::Sender<AcceptedJob> {
     let (tx, mut rx) = mpsc::channel::<AcceptedJob>(16);
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
@@ -2050,7 +2520,12 @@ pub fn spawn_runner(task: Task, net: Arc<Libp2pNetwork>, store: ChunkStore, load
                 let _busy = Busy::new();
                 let started = Instant::now();
                 let job_id = job.accept.job_id.clone();
-                match crate::job_control::cancellable(&job.accept.job_id, run_job(task, &net, &store, &job)).await {
+                match crate::job_control::cancellable(
+                    &job.accept.job_id,
+                    run_job(task, &net, &store, &job),
+                )
+                .await
+                {
                     Ok(hash) => {
                         load.record_job(started.elapsed());
                         info!(%job_id, %hash, task = task.name(), "models runner: job complete");
@@ -2067,21 +2542,34 @@ pub fn spawn_runner(task: Task, net: Arc<Libp2pNetwork>, store: ChunkStore, load
     tx
 }
 
-async fn run_job(task: Task, net: &Libp2pNetwork, store: &ChunkStore, job: &AcceptedJob) -> Result<String> {
+async fn run_job(
+    task: Task,
+    net: &Libp2pNetwork,
+    store: &ChunkStore,
+    job: &AcceptedJob,
+) -> Result<String> {
     let spec = crate::workflow::resolve_spec(net, job).await?;
     let spec = parse_spec(task, &spec).map_err(anyhow::Error::msg)?;
     if !healthy() {
         bail!("the model host runtime is not running on this node");
     }
-    let result = tokio::time::timeout(JOB_TIMEOUT, call(&spec)).await.context("the call timed out")??;
+    let result = tokio::time::timeout(JOB_TIMEOUT, call(&spec))
+        .await
+        .context("the call timed out")??;
     let bytes = serde_json::to_vec(&result)?;
     if bytes.len() > MAX_RESULT_BYTES {
         bail!("result is over the {MAX_RESULT_BYTES}-byte limit");
     }
-    crate::pieces::publish_result_bytes(net, store, &job.accept, &bytes).await.context("publish the model result")
+    crate::pieces::publish_result_bytes(net, store, &job.accept, &bytes)
+        .await
+        .context("publish the model result")
 }
 
-pub fn spawn_load_runner(net: Arc<Libp2pNetwork>, store: ChunkStore, load: WorkerLoad) -> mpsc::Sender<AcceptedJob> {
+pub fn spawn_load_runner(
+    net: Arc<Libp2pNetwork>,
+    store: ChunkStore,
+    load: WorkerLoad,
+) -> mpsc::Sender<AcceptedJob> {
     let (tx, mut rx) = mpsc::channel::<AcceptedJob>(16);
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
@@ -2103,15 +2591,26 @@ pub fn spawn_load_runner(net: Arc<Libp2pNetwork>, store: ChunkStore, load: Worke
                             "status": l.status, "model": m.id, "source": l.source, "duration_ms": l.duration_ms,
                             "node": crate::capabilities::node_name(),
                         }}),
-                        Ok(Err(e)) => json!({"v": 1, "ok": false, "status": 503, "model": m.id, "error": format!("{e:#}")}),
-                        Err(_) => json!({"v": 1, "ok": false, "status": 504, "model": m.id, "error": "the load did not finish in 14 minutes"}),
+                        Ok(Err(e)) => {
+                            json!({"v": 1, "ok": false, "status": 503, "model": m.id, "error": format!("{e:#}")})
+                        }
+                        Err(_) => {
+                            json!({"v": 1, "ok": false, "status": 504, "model": m.id, "error": "the load did not finish in 14 minutes"})
+                        }
                     };
-                    crate::pieces::publish_result_bytes(&net, &store, &job.accept, &serde_json::to_vec(&result)?)
-                        .await
-                        .context("publish models.load result")
+                    crate::pieces::publish_result_bytes(
+                        &net,
+                        &store,
+                        &job.accept,
+                        &serde_json::to_vec(&result)?,
+                    )
+                    .await
+                    .context("publish models.load result")
                 };
                 match crate::job_control::cancellable(&job.accept.job_id, run).await {
-                    Ok(hash) => publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await,
+                    Ok(hash) => {
+                        publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await
+                    }
                     Err(e) => {
                         warn!(job_id = %job.accept.job_id, err = %format!("{e:#}"), "models load: failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
@@ -2133,11 +2632,18 @@ mod tests {
         assert!(c.models.len() >= 100, "{} models", c.models.len());
         let mut ids = std::collections::HashSet::new();
         for m in &c.models {
-            assert!(license_is_commercial(&m.license), "{} has license {:?}", m.id, m.license);
+            assert!(
+                license_is_commercial(&m.license),
+                "{} has license {:?}",
+                m.id,
+                m.license
+            );
             assert!(!m.tasks.is_empty(), "{} has no tasks", m.id);
             assert!(ids.insert(m.id.as_str()), "{} is listed twice", m.id);
             assert!(
-                m.id.chars().all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c)) && !m.id.contains(".."),
+                m.id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-._/".contains(c))
+                    && !m.id.contains(".."),
                 "{} is not URL-path safe",
                 m.id
             );
@@ -2146,7 +2652,11 @@ mod tests {
             }
         }
         for e in &c.excluded {
-            assert!(!c.models.iter().any(|m| m.hf == e.hf || m.id == e.hf), "{} is excluded but listed", e.hf);
+            assert!(
+                !c.models.iter().any(|m| m.hf == e.hf || m.id == e.hf),
+                "{} is excluded but listed",
+                e.hf
+            );
         }
         for l in ["cc-by-nc-4.0", "gemma", "other:customized-nscl-v1", "", "?"] {
             assert!(!license_is_commercial(l), "{l}");
@@ -2154,8 +2664,19 @@ mod tests {
         assert!(license_is_commercial("Apache-2.0"));
         // Phase 1 hosts dense, rerank and sparse; later families say coming soon.
         let fams: std::collections::HashSet<Family> = hosted().map(|m| m.family).collect();
-        assert_eq!(fams, [Family::Dense, Family::Rerank, Family::Sparse].into_iter().collect());
-        assert!(model("urchade/gliner_multi-v2.1").unwrap().hostable().unwrap_err().contains("coming soon"));
+        assert_eq!(
+            fams,
+            [Family::Dense, Family::Rerank, Family::Sparse]
+                .into_iter()
+                .collect()
+        );
+        assert!(
+            model("urchade/gliner_multi-v2.1")
+                .unwrap()
+                .hostable()
+                .unwrap_err()
+                .contains("coming soon")
+        );
         for id in DEFAULT_WARM {
             assert!(model(id).is_some_and(|m| m.hostable().is_ok()), "{id}");
         }
@@ -2166,12 +2687,27 @@ mod tests {
         for (id, m) in &mirrors().models {
             let cm = model(id).unwrap_or_else(|| panic!("mirror for unknown model {id}"));
             assert!(cm.hostable().is_ok(), "{id} is mirrored but not hosted");
-            assert_eq!(set_hash(&m.files), m.hash, "{id}: the set hash does not match its files");
-            assert!(m.files.iter().all(|f| safe_rel_path(&f.path) && f.blake3.len() == 64), "{id}");
-            assert!(m.site.len() == 20 && m.site.bytes().all(|b| b.is_ascii_hexdigit()), "{id}: site id");
+            assert_eq!(
+                set_hash(&m.files),
+                m.hash,
+                "{id}: the set hash does not match its files"
+            );
+            assert!(
+                m.files
+                    .iter()
+                    .all(|f| safe_rel_path(&f.path) && f.blake3.len() == 64),
+                "{id}"
+            );
+            assert!(
+                m.site.len() == 20 && m.site.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{id}: site id"
+            );
         }
         for id in DEFAULT_WARM {
-            assert!(mirror(id).is_some(), "default warm model {id} must be mirrored");
+            assert!(
+                mirror(id).is_some(),
+                "default warm model {id} must be mirrored"
+            );
         }
     }
 
@@ -2179,27 +2715,112 @@ mod tests {
     fn spec_validation() {
         let ok = json!({"v":1,"model":"sentence-transformers/all-MiniLM-L6-v2","texts":["hi"]});
         let s = parse_spec(Task::Encode, &ok).unwrap();
-        assert_eq!(s.request, Request::Encode { texts: vec!["hi".into()], input_type: None });
-        assert!(parse_spec(Task::Score, &ok).unwrap_err().contains("does not do score"));
-        assert!(parse_spec(Task::Encode, &json!({"v":2,"model":"BAAI/bge-m3","texts":["x"]})).is_err());
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"nope/nope","texts":["x"]})).unwrap_err().contains("not served"));
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","texts":[]})).is_err());
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","texts":[1]})).is_err());
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","texts":["x"],"input_type":"x"})).is_err());
-        let q = parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","texts":["x"],"input_type":"query"})).unwrap();
-        assert_eq!(q.request, Request::Encode { texts: vec!["x".into()], input_type: Some("query".into()) });
+        assert_eq!(
+            s.request,
+            Request::Encode {
+                texts: vec!["hi".into()],
+                input_type: None
+            }
+        );
+        assert!(
+            parse_spec(Task::Score, &ok)
+                .unwrap_err()
+                .contains("does not do score")
+        );
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":2,"model":"BAAI/bge-m3","texts":["x"]})
+            )
+            .is_err()
+        );
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"nope/nope","texts":["x"]})
+            )
+            .unwrap_err()
+            .contains("not served")
+        );
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","texts":[]})
+            )
+            .is_err()
+        );
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","texts":[1]})
+            )
+            .is_err()
+        );
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","texts":["x"],"input_type":"x"})
+            )
+            .is_err()
+        );
+        let q = parse_spec(
+            Task::Encode,
+            &json!({"v":1,"model":"BAAI/bge-m3","texts":["x"],"input_type":"query"}),
+        )
+        .unwrap();
+        assert_eq!(
+            q.request,
+            Request::Encode {
+                texts: vec!["x".into()],
+                input_type: Some("query".into())
+            }
+        );
         let many: Vec<String> = (0..=MAX_ENCODE_ITEMS).map(|_| "x".into()).collect();
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","texts":many})).is_err());
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","texts":many})
+            )
+            .is_err()
+        );
         // A later-phase family is refused with "coming soon".
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"openai/clip-vit-base-patch32","texts":["x"]})).unwrap_err().contains("coming soon"));
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"openai/clip-vit-base-patch32","texts":["x"]})
+            )
+            .unwrap_err()
+            .contains("coming soon")
+        );
         // Score: a reranker, or a dense model by cosine; never a sparse encoder.
         let r = json!({"v":1,"model":"Alibaba-NLP/gte-reranker-modernbert-base","query":"q","documents":["a","b"]});
-        assert!(matches!(parse_spec(Task::Score, &r).unwrap().request, Request::Score { .. }));
-        assert!(parse_spec(Task::Score, &json!({"v":1,"model":"BAAI/bge-m3","query":"q","documents":["a"]})).is_ok());
+        assert!(matches!(
+            parse_spec(Task::Score, &r).unwrap().request,
+            Request::Score { .. }
+        ));
+        assert!(
+            parse_spec(
+                Task::Score,
+                &json!({"v":1,"model":"BAAI/bge-m3","query":"q","documents":["a"]})
+            )
+            .is_ok()
+        );
         assert!(parse_spec(Task::Score, &json!({"v":1,"model":"Alibaba-NLP/gte-reranker-modernbert-base","query":"","documents":["a"]})).is_err());
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"Alibaba-NLP/gte-reranker-modernbert-base","texts":["a"]})).is_err());
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"Alibaba-NLP/gte-reranker-modernbert-base","texts":["a"]})
+            )
+            .is_err()
+        );
         let big = "y".repeat(crate::workflow::MAX_SPEC_BYTES);
-        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":"BAAI/bge-m3","texts":[big]})).is_err());
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"BAAI/bge-m3","texts":[big]})
+            )
+            .is_err()
+        );
         assert!(parse_load_spec(&json!({"v":1,"model":"BAAI/bge-m3"})).is_ok());
         assert!(parse_load_spec(&json!({"v":1,"model":"nope"})).is_err());
     }
@@ -2208,13 +2829,18 @@ mod tests {
     fn results_and_tags() {
         assert!(valid_result(&json!({"v":1,"ok":true,"vectors":[]})));
         assert!(valid_result(&json!({"v":1,"ok":true,"scores":[0.5]})));
-        assert!(valid_result(&json!({"v":1,"ok":true,"response":{"status":"warm"}})));
+        assert!(valid_result(
+            &json!({"v":1,"ok":true,"response":{"status":"warm"}})
+        ));
         assert!(valid_result(&json!({"v":1,"ok":false,"error":"bad"})));
         assert!(!valid_result(&json!({"v":1,"ok":true})));
         assert!(!valid_result(&json!({"v":2,"ok":true,"vectors":[]})));
         for t in Task::SERVED {
             assert_eq!(Task::from_workload(t.workload()), Some(t));
-            assert_eq!(required_capabilities(t), vec![ROLE_TAG.to_string(), t.tag()]);
+            assert_eq!(
+                required_capabilities(t),
+                vec![ROLE_TAG.to_string(), t.tag()]
+            );
         }
         assert_eq!(Task::Score.tag(), "c0mpute:models:task:score");
         assert_eq!(Task::from_workload("models.extract"), None);
@@ -2238,12 +2864,32 @@ mod tests {
         .map(|(p, s)| (p.to_string(), *s))
         .collect();
         let keep: Vec<String> = wanted_files(&files).into_iter().map(|f| f.0).collect();
-        assert_eq!(keep, vec!["model.safetensors", "tokenizer.json", "1_Pooling/config.json"]);
+        assert_eq!(
+            keep,
+            vec![
+                "model.safetensors",
+                "tokenizer.json",
+                "1_Pooling/config.json"
+            ]
+        );
         // No safetensors: the .bin is the weights.
         assert_eq!(wanted_files(&[("pytorch_model.bin".into(), 7)]).len(), 1);
-        assert!(!safe_rel_path("/etc/passwd") && !safe_rel_path("a/../b") && !safe_rel_path("a\\b") && safe_rel_path("2_Dense/model.safetensors"));
-        let f = |p: &str| MirrorFile { path: p.into(), size: 1, blake3: "0".repeat(64) };
-        assert_eq!(set_hash(&[f("a"), f("b")]), set_hash(&[f("b"), f("a")]), "order does not matter");
+        assert!(
+            !safe_rel_path("/etc/passwd")
+                && !safe_rel_path("a/../b")
+                && !safe_rel_path("a\\b")
+                && safe_rel_path("2_Dense/model.safetensors")
+        );
+        let f = |p: &str| MirrorFile {
+            path: p.into(),
+            size: 1,
+            blake3: "0".repeat(64),
+        };
+        assert_eq!(
+            set_hash(&[f("a"), f("b")]),
+            set_hash(&[f("b"), f("a")]),
+            "order does not matter"
+        );
         assert_ne!(set_hash(&[f("a")]), set_hash(&[f("b")]));
     }
 
@@ -2251,35 +2897,90 @@ mod tests {
     fn progress_and_plans() {
         let (pct, eta) = progress(400, Some(1000), &[(1.0, 200), (3.0, 400)]);
         assert_eq!((pct, eta), (Some(40.0), Some(6)));
-        assert_eq!(progress(1000, Some(1000), &[(0.0, 1000)]), (Some(99.0), None));
+        assert_eq!(
+            progress(1000, Some(1000), &[(0.0, 1000)]),
+            (Some(99.0), None)
+        );
         assert_eq!(progress(5, None, &[]), (None, None));
         let t = |s| std::time::UNIX_EPOCH + Duration::from_secs(s);
-        let cached = vec![("new".to_string(), 10 * GIB, t(300)), ("old".to_string(), 10 * GIB, t(100)), ("mid".to_string(), 10 * GIB, t(200))];
+        let cached = vec![
+            ("new".to_string(), 10 * GIB, t(300)),
+            ("old".to_string(), 10 * GIB, t(100)),
+            ("mid".to_string(), 10 * GIB, t(200)),
+        ];
         assert!(prune_plan(cached.clone(), 0, 30 * GIB, &[]).is_empty());
-        assert_eq!(prune_plan(cached.clone(), 5 * GIB, 30 * GIB, &[]), vec!["old"]);
-        assert_eq!(prune_plan(cached, 5 * GIB, 30 * GIB, &["old".to_string()]), vec!["mid"], "a warm model is kept");
+        assert_eq!(
+            prune_plan(cached.clone(), 5 * GIB, 30 * GIB, &[]),
+            vec!["old"]
+        );
+        assert_eq!(
+            prune_plan(cached, 5 * GIB, 30 * GIB, &["old".to_string()]),
+            vec!["mid"],
+            "a warm model is kept"
+        );
         let now = Instant::now();
-        let warm = vec![("a".to_string(), 2 * GIB, now), ("b".to_string(), 2 * GIB, now - Duration::from_secs(60))];
+        let warm = vec![
+            ("a".to_string(), 2 * GIB, now),
+            ("b".to_string(), 2 * GIB, now - Duration::from_secs(60)),
+        ];
         assert!(evict_plan(warm.clone(), 4 * GIB, GIB, 6 * GIB).is_empty());
-        assert_eq!(evict_plan(warm.clone(), 4 * GIB, 3 * GIB, 6 * GIB), vec!["b"], "least recently used first");
+        assert_eq!(
+            evict_plan(warm.clone(), 4 * GIB, 3 * GIB, 6 * GIB),
+            vec!["b"],
+            "least recently used first"
+        );
         assert_eq!(evict_plan(warm, 4 * GIB, 6 * GIB, 6 * GIB), vec!["b", "a"]);
+        // 3.14 breaks ModernBERT (torch.compile is refused there).
+        assert!(
+            python_supported((3, 12)) && python_supported((3, 13)) && python_supported((3, 10))
+        );
+        assert!(!python_supported((3, 14)) && !python_supported((3, 9)));
         let c = ModelsConfig::default();
         assert_eq!(c.ram_cap(16 * GIB), 16 * GIB / 10 * 4);
         assert_eq!(c.ram_cap(128 * GIB), 24 * GIB);
-        assert_eq!(ModelsConfig { ram_cap_gb: Some(3.0), ..c.clone() }.ram_cap(64 * GIB), 3 * GIB);
+        assert_eq!(
+            ModelsConfig {
+                ram_cap_gb: Some(3.0),
+                ..c.clone()
+            }
+            .ram_cap(64 * GIB),
+            3 * GIB
+        );
         if std::env::var_os("C0MPUTE_MODELS").is_none() {
             assert_eq!(gate_reason(&c, 16 * GIB, 100 * GIB), None);
             assert!(gate_reason(&c, 4 * GIB, 100 * GIB).unwrap().contains("RAM"));
             assert!(gate_reason(&c, 16 * GIB, 5 * GIB).unwrap().contains("disk"));
         }
-        assert!(gate_reason(&ModelsConfig { enabled: false, ..c }, 16 * GIB, 100 * GIB).unwrap().contains("turned off"));
+        assert!(
+            gate_reason(
+                &ModelsConfig {
+                    enabled: false,
+                    ..c
+                },
+                16 * GIB,
+                100 * GIB
+            )
+            .unwrap()
+            .contains("turned off")
+        );
     }
 
-    fn node(name: &str, ram_cap: u64, ram_used: u64, ram_free: u64, disk_free: u64, busy: u32, models: Vec<(&str, ModelStatus)>) -> NodeState {
+    fn node(
+        name: &str,
+        ram_cap: u64,
+        ram_used: u64,
+        ram_free: u64,
+        disk_free: u64,
+        busy: u32,
+        models: Vec<(&str, ModelStatus)>,
+    ) -> NodeState {
         NodeState {
             v: 1,
             name: Some(name.into()),
-            models: models.into_iter().map(|(id, s)| ModelState::plain(id, s)).collect(),
+            models: models
+                .into_iter()
+                .map(|(id, s)| ModelState::plain(id, s))
+                .collect(),
             ram_cap,
             ram_used,
             ram_free,
@@ -2299,9 +3000,18 @@ mod tests {
         let full_disk = node("disk", 12 * GIB, 0, 20 * GIB, 3 * GIB, 0, vec![]);
         let busy = node("busy", 12 * GIB, 0, 20 * GIB, 200 * GIB, 5, vec![]);
         // Nothing online.
-        assert!(select_node(big, &[]).unwrap_err().contains("no model-host node is online"));
+        assert!(
+            select_node(big, &[])
+                .unwrap_err()
+                .contains("no model-host node is online")
+        );
         // Only the node that fits is chosen; the busy one ranks after the idle one.
-        let nodes = vec![("pSmall".to_string(), small.clone()), ("pBusy".to_string(), busy.clone()), ("pRoomy".to_string(), roomy.clone()), ("pDisk".to_string(), full_disk.clone())];
+        let nodes = vec![
+            ("pSmall".to_string(), small.clone()),
+            ("pBusy".to_string(), busy.clone()),
+            ("pRoomy".to_string(), roomy.clone()),
+            ("pDisk".to_string(), full_disk.clone()),
+        ];
         assert_eq!(select_node(big, &nodes), Ok(Pick::Install("pRoomy".into())));
         // Weights already cached on a node beat a roomier one, even with a full disk.
         let mut cached = full_disk.clone();
@@ -2326,13 +3036,29 @@ mod tests {
         // fits, but ranks after one that fits as it is.
         let tight = node("tight", 12 * GIB, 6 * GIB, need - GIB, 200 * GIB, 0, vec![]);
         let loose = node("loose", 12 * GIB, 0, need + GIB, 200 * GIB, 3, vec![]);
-        assert_eq!(select_node(big, &[("pTight".into(), tight.clone())]), Ok(Pick::Install("pTight".into())));
-        assert_eq!(select_node(big, &[("pTight".into(), tight), ("pLoose".into(), loose)]), Ok(Pick::Install("pLoose".into())));
+        assert_eq!(
+            select_node(big, &[("pTight".into(), tight.clone())]),
+            Ok(Pick::Install("pTight".into()))
+        );
+        assert_eq!(
+            select_node(big, &[("pTight".into(), tight), ("pLoose".into(), loose)]),
+            Ok(Pick::Install("pLoose".into()))
+        );
         // Nothing fits: say why, in plain words.
-        let e = select_node(big, &[("pSmall".into(), small), ("pDisk".into(), full_disk)]).unwrap_err();
-        assert!(e.starts_with("no node with ") && e.contains("free RAM") && e.contains("free disk"), "{e}");
+        let e = select_node(
+            big,
+            &[("pSmall".into(), small), ("pDisk".into(), full_disk)],
+        )
+        .unwrap_err();
+        assert!(
+            e.starts_with("no node with ") && e.contains("free RAM") && e.contains("free disk"),
+            "{e}"
+        );
         let tiny = node("tiny", 12 * GIB, 0, GIB, 200 * GIB, 0, vec![]);
-        assert!(select_node(big, &[("pTiny".into(), tiny)]).is_err(), "not enough free RAM on the box");
+        assert!(
+            select_node(big, &[("pTiny".into(), tiny)]).is_err(),
+            "not enough free RAM on the box"
+        );
     }
 
     #[test]
@@ -2340,8 +3066,16 @@ mod tests {
         let b = Board::default();
         let id = "sentence-transformers/all-MiniLM-L6-v2";
         assert!(b.select(id, 1_000).unwrap_err().contains("online"));
-        b.observe("peerA", node("a.example", 8 * GIB, 0, 10 * GIB, 100 * GIB, 0, vec![]), 1_000);
-        b.observe("peerB", node("b.example", 8 * GIB, 0, 12 * GIB, 100 * GIB, 0, vec![]), 1_000);
+        b.observe(
+            "peerA",
+            node("a.example", 8 * GIB, 0, 10 * GIB, 100 * GIB, 0, vec![]),
+            1_000,
+        );
+        b.observe(
+            "peerB",
+            node("b.example", 8 * GIB, 0, 12 * GIB, 100 * GIB, 0, vec![]),
+            1_000,
+        );
         let first = b.select(id, 1_000).unwrap();
         assert_eq!(first, Pick::Install("peerB".into()), "the most free RAM");
         b.begin_load(id, first.peer(), 1_000);
@@ -2368,13 +3102,26 @@ mod tests {
         assert_eq!(b.warm_peers(id, 4_000), vec!["peerB"]);
         assert_eq!(b.select(id, 4_000).unwrap(), Pick::Warm("peerB".into()));
         assert_eq!(b.summary(4_000)["nodes"], 2);
+        // A load that finished before the node's next gossip shows warm at
+        // once (no "cached" blip) and calls route there.
+        let quick = "BAAI/bge-reranker-base";
+        b.begin_load(quick, "peerA", 4_500);
+        b.end_load(quick, Ok(()), 4_600);
+        assert_eq!(b.model_view(quick, 4_700)["status"], "warm");
+        assert_eq!(b.warm_peers(quick, 4_700), vec!["peerA"]);
         // A failed load is shown as an error, then clears.
         let other = "intfloat/e5-small-v2";
         b.begin_load(other, "peerA", 5_000);
         b.end_load(other, Err("not enough disk".into()), 6_000);
         let v = b.model_view(other, 6_000);
-        assert_eq!((v["status"].as_str(), v["error"].as_str()), (Some("error"), Some("not enough disk")));
-        assert_eq!(b.model_view(other, 6_000 + PENDING_ERROR_TTL_MS + 1)["status"], "cold");
+        assert_eq!(
+            (v["status"].as_str(), v["error"].as_str()),
+            (Some("error"), Some("not enough disk"))
+        );
+        assert_eq!(
+            b.model_view(other, 6_000 + PENDING_ERROR_TTL_MS + 1)["status"],
+            "cold"
+        );
         // Stale nodes drop out.
         assert!(b.warm_peers(id, 4_000 + BOARD_TTL_MS + 1).is_empty());
     }
@@ -2386,35 +3133,83 @@ mod tests {
     #[tokio::test]
     async fn runtime_end_to_end() {
         if std::env::var("C0MPUTE_TEST_MODELS_RUNTIME").ok().as_deref() != Some("1") {
-            eprintln!("skipping: set C0MPUTE_TEST_MODELS_RUNTIME=1 to install and run the model host");
+            eprintln!(
+                "skipping: set C0MPUTE_TEST_MODELS_RUNTIME=1 to install and run the model host"
+            );
             return;
         }
-        let config = ModelsConfig { hf_fallback: false, min_free_disk_gb: 3, ..ModelsConfig::default() };
+        let config = ModelsConfig {
+            hf_fallback: false,
+            min_free_disk_gb: 3,
+            ..ModelsConfig::default()
+        };
         assert!(ensure(&config).await, "{:?}", read_state());
         let emb = model(DEFAULT_WARM[0]).unwrap();
         let rr = model(DEFAULT_WARM[1]).unwrap();
         for m in [emb, rr] {
             let l = ensure_warm(m).await.expect("load");
-            println!("loaded {} from {:?} in {} ms", m.id, l.source, l.duration_ms);
-            assert_eq!(l.source.as_deref(), Some("c0mpute storage"));
+            // Where the weights on disk came from, whether this run fetched them or not.
+            let marker: Complete = serde_json::from_slice(
+                &std::fs::read(complete_marker(&weights_dir(&m.id))).unwrap(),
+            )
+            .unwrap();
+            let files = mirror(&m.id).unwrap();
+            println!(
+                "loaded {} ({} files, {} bytes, set {}) via {:?}, weights from {:?} @ {:?}, in {} ms",
+                m.id,
+                files.files.len(),
+                files.bytes(),
+                &files.hash[..16],
+                l.source,
+                marker.source,
+                marker.revision,
+                l.duration_ms
+            );
+            assert_eq!(marker.source, Source::C0mputeStorage);
+            assert_eq!(marker.revision.as_deref(), Some(files.revision.as_str()));
         }
-        let texts = ["The cat sat on the mat.", "A cat is sitting on a rug.", "Quarterly revenue grew eleven percent."];
+        let texts = [
+            "The cat sat on the mat.",
+            "A cat is sitting on a rug.",
+            "Quarterly revenue grew eleven percent.",
+        ];
         let spec = parse_spec(Task::Encode, &json!({"v":1,"model":emb.id,"texts":texts})).unwrap();
         let out = call(&spec).await.unwrap();
         assert!(valid_result(&out), "{out}");
         let v: Vec<Vec<f64>> = serde_json::from_value(out["vectors"].clone()).unwrap();
         let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        println!("embeddings: {} vectors x {} dims; cos(0,1)={:.3} cos(0,2)={:.3}; usage {}", v.len(), out["dims"], dot(&v[0], &v[1]), dot(&v[0], &v[2]), out["usage"]);
+        println!(
+            "embeddings: {} vectors x {} dims; cos(0,1)={:.3} cos(0,2)={:.3}; usage {}",
+            v.len(),
+            out["dims"],
+            dot(&v[0], &v[1]),
+            dot(&v[0], &v[2]),
+            out["usage"]
+        );
         assert!(dot(&v[0], &v[1]) > dot(&v[0], &v[2]));
-        let docs = ["Stocks rose today.", "A cat is a small domesticated feline.", "Bonds fell on rate fears."];
-        let spec = parse_spec(Task::Score, &json!({"v":1,"model":rr.id,"query":"what is a cat?","documents":docs})).unwrap();
+        let docs = [
+            "Stocks rose today.",
+            "A cat is a small domesticated feline.",
+            "Bonds fell on rate fears.",
+        ];
+        let spec = parse_spec(
+            Task::Score,
+            &json!({"v":1,"model":rr.id,"query":"what is a cat?","documents":docs}),
+        )
+        .unwrap();
         let out = call(&spec).await.unwrap();
         assert!(valid_result(&out), "{out}");
         let scores: Vec<f64> = serde_json::from_value(out["scores"].clone()).unwrap();
         let mut order: Vec<usize> = (0..scores.len()).collect();
         order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
-        println!("rerank: scores {scores:?} -> order {order:?} (top: {:?}); usage {}", docs[order[0]], out["usage"]);
+        println!(
+            "rerank: scores {scores:?} -> order {order:?} (top: {:?}); usage {}",
+            docs[order[0]], out["usage"]
+        );
         assert_eq!(order[0], 1);
-        println!("node state: {}", serde_json::to_string(&node_state()).unwrap());
+        println!(
+            "node state: {}",
+            serde_json::to_string(&node_state()).unwrap()
+        );
     }
 }

@@ -218,7 +218,8 @@
     "score"
    ],
    "family": "rerank",
-   "bytes": 1207472032
+   "bytes": 1207472032,
+   "refused": "does not load in the phase-1 runtime (sentence-transformers 5.1.2) yet: Cannot handle batch sizes > 1 if no padding token is defined."
   },
   {
    "id": "Qwen/Qwen3-Reranker-4B",
@@ -228,7 +229,8 @@
     "score"
    ],
    "family": "rerank",
-   "bytes": 8059532144
+   "bytes": 8059532144,
+   "refused": "does not load in the phase-1 runtime (sentence-transformers 5.1.2) yet: Cannot handle batch sizes > 1 if no padding token is defined."
   },
   {
    "id": "Qwen/Qwen3-VL-Embedding-2B",
@@ -247,7 +249,8 @@
     "score"
    ],
    "family": "rerank",
-   "bytes": 4271041722
+   "bytes": 4271041722,
+   "refused": "does not load in the phase-1 runtime (sentence-transformers 5.1.2) yet: Unrecognized configuration class <class 'transformers.models.qwen3_vl.configuration_qwen3_vl.Qwen3VLConfig'> for this kind of AutoModel: Aut"
   },
   {
    "id": "Snowflake/snowflake-arctic-embed-l-v2.0",
@@ -692,7 +695,8 @@
     "score"
    ],
    "family": "rerank",
-   "bytes": 1003987212
+   "bytes": 1003987212,
+   "refused": "loads but its answers failed the sanity check in the phase-1 runtime"
   },
   {
    "id": "mixedbread-ai/mxbai-rerank-large-v2",
@@ -702,7 +706,8 @@
     "score"
    ],
    "family": "rerank",
-   "bytes": 3103356487
+   "bytes": 3103356487,
+   "refused": "loads but its answers failed the sanity check in the phase-1 runtime"
   },
   {
    "id": "mynkchaudhry/Florence-2-FT-DocVQA",
@@ -925,7 +930,8 @@
     "encode"
    ],
    "family": "dense",
-   "bytes": 2394575453
+   "bytes": 2394575453,
+   "refused": "does not load in the phase-1 runtime (sentence-transformers 5.1.2) yet: No module named 'sentence_transformers.base'"
   },
   {
    "id": "tencent/R3-rerank-0.6b",
@@ -935,7 +941,8 @@
     "score"
    ],
    "family": "rerank",
-   "bytes": 2399023061
+   "bytes": 2399023061,
+   "refused": "loads but its answers failed the sanity check in the phase-1 runtime"
   },
   {
    "id": "urchade/gliner_large-v2.1",
