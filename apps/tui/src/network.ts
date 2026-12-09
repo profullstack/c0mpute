@@ -122,8 +122,9 @@ export const fetchPricing = (api: Api) =>
 export const fetchMe = (api: Api) => ok(api.json<Me>("/api/v1/me?nodes=1", { timeoutMs: 15_000 }), "account");
 
 export async function fetchModels(api: Api): Promise<string[]> {
-  const body = await ok(api.json<{ data?: { id: string }[] }>("/api/v1/models", { auth: false, timeoutMs: 15_000 }), "models");
-  return (body.data ?? []).map((m) => m.id).filter((id) => typeof id === "string");
+  const body = await ok(api.json<{ data?: { id: string; kind?: string }[] }>("/api/v1/models", { auth: false, timeoutMs: 15_000 }), "models");
+  // Chat models only: SIE models (kind "sie") are embeddings, rerank and extraction.
+  return (body.data ?? []).filter((m) => m.kind !== "sie").map((m) => m.id).filter((id) => typeof id === "string");
 }
 
 /** Roles sorted by how many workers serve them, busiest first. */

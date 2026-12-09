@@ -168,6 +168,10 @@ pub fn role_key(workload: &str) -> &'static str {
         crate::ocr::WORKLOAD => "ocr",
         crate::gameserver::WORKLOAD_START | crate::gameserver::WORKLOAD_STOP => "gameserver",
         crate::embed::WORKLOAD => "embed",
+        crate::sie::WORKLOAD_ENCODE
+        | crate::sie::WORKLOAD_SCORE
+        | crate::sie::WORKLOAD_EXTRACT
+        | crate::sie::WORKLOAD_LOAD => "sie",
         crate::captcha::WORKLOAD => "captcha",
         crate::inference::WORKLOAD => "inference",
         crate::render::WORKLOAD => "render",
@@ -180,7 +184,7 @@ pub fn role_key(workload: &str) -> &'static str {
 /// Every role key, for docs and the startup log.
 pub const ROLE_KEYS: &[&str] = &[
     "transcode", "tts", "stt", "workflow", "crawl", "screenshot", "video", "diffusion", "music", "ocr", "gameserver",
-    "embed", "captcha", "inference", "render", "containers", "webhook",
+    "embed", "sie", "captcha", "inference", "render", "containers", "webhook",
 ];
 
 /// Estimated cost and ceiling per role. These are estimates, measured on
@@ -222,6 +226,9 @@ pub fn profile(workload: &str, facts: &Facts) -> Profile {
         "ocr" => p(Cost::cpu(1000, 512), 16),
         // fastembed (small ONNX model): ~1 core, ~1 GiB.
         "embed" => p(Cost::cpu(1000, GIB), 16),
+        // SIE: the container holds the models (its own memory cap); a job is
+        // a request into it that keeps ~2 cores busy. Two at a time per task.
+        "sie" => p(Cost::cpu(2000, 512), 2),
         // ddddocr: tiny model, short bursts.
         "captcha" => p(Cost::cpu(500, 256), 32),
         // The runtime holds the model; an answer adds a request's worth.

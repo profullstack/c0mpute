@@ -33,11 +33,15 @@ describe("/models page", () => {
     for (const s of catalog.sections) expect(html).toContain(`id="${s.id}"`);
   });
 
-  test("links each SIE model to Hugging Face and marks it coming soon", () => {
+  test("links each SIE model to Hugging Face and prices it from the SIE rate card", () => {
     expect(html).toContain("https://huggingface.co/BAAI/bge-m3");
     const rows = sieRows();
-    expect(rows.every((r) => !r.live && r.price === "coming soon")).toBe(true);
-    expect(html).toContain("coming soon");
+    expect(rows.every((r) => r.live)).toBe(true);
+    expect(rows.find((r) => r.id === "BAAI/bge-m3")?.price).toBe("$0.02 / 1M tokens");
+    expect(rows.find((r) => r.id === "BAAI/bge-reranker-v2-m3")?.price).toBe("$0.03 / 1M tokens");
+    expect(rows.find((r) => r.id === "urchade/gliner_multi-v2.1")?.price).toBe("$0.10 / 1M tokens + $0.50 / 1k images");
+    expect(sieRows(SIE, false).every((r) => r.price === "coming soon")).toBe(true);
+    expect(html).toContain("https://c0mpute.com/v1/embeddings");
   });
 
   test("never lists an excluded (non-commercial or gated) model", () => {

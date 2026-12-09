@@ -2,6 +2,7 @@ import { listModels } from "@/lib/chat/completions";
 import { infernet, json } from "@/lib/chat/server";
 import { supportsTools } from "@/lib/chat/tools";
 import { experts } from "@/lib/experts/catalog";
+import { MODELS as SIE_MODELS } from "@/lib/sie/api";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +10,9 @@ export const dynamic = "force-dynamic";
  * OpenAI-shaped model list: what Infernet nodes on the network serve right now. Public.
  * `capabilities.tool_call`: the model takes `tools` on /v1/chat/completions (lib/chat/tools.ts).
  * `expert:<slug>`: the c0mpute Experts (free asks a day, then ask packs; GET /api/v1/experts).
+ * `kind: "sie"`: embedding, rerank and extraction models served by SIE on c0mpute nodes,
+ * with their `tasks` (encode | score | extract). They are not chat models: call them through
+ * /v1/embeddings, /v1/rerank or /v1/sie/<task> (https://c0mpute.com/models).
  */
 export async function GET() {
   try {
@@ -25,9 +29,24 @@ export async function GET() {
     }));
     return json({
       object: "list",
-      data: [...auto, ...experts().map((m) => ({ id: `expert:${m.slug}`, object: "model", created, owned_by: "c0mpute-experts", name: m.name, capabilities: { tool_call: false } })), ...ids.map((id) => ({ id, object: "model", created, owned_by: "c0mpute", capabilities: { tool_call: supportsTools(id) } }))],
+      data: [...auto, ...experts().map((m) => ({ id: `expert:${m.slug}`, object: "model", created, owned_by: "c0mpute-experts", name: m.name, capabilities: { tool_call: false } })), ...ids.map((id) => ({ id, object: "model", created, owned_by: "c0mpute", kind: "chat", capabilities: { tool_call: supportsTools(id) } })), ...sieModels(created)],
     });
   } catch (e) {
     return json({ error: { message: e instanceof Error ? e.message : "models unavailable", code: 502 } }, 502);
   }
+}
+
+/** The SIE models, kept apart from chat by `kind` and their endpoints. */
+function sieModels(created: number) {
+  return SIE_MODELS.map((m) => ({
+    id: m.id,
+    object: "model",
+    created,
+    owned_by: "c0mpute-sie",
+    kind: "sie",
+    tasks: m.tasks,
+    license: m.license,
+    endpoints: m.tasks.map((t) => (t === "encode" ? "/v1/embeddings" : t === "score" ? "/v1/rerank" : "/v1/sie/extract")),
+    capabilities: { tool_call: false, chat: false },
+  }));
 }

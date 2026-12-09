@@ -27,6 +27,7 @@ mod autoscale;
 mod container_cli;
 mod disk_cli;
 mod ai_chat;
+mod models_cli;
 mod debug;
 mod account_cli;
 mod fleet_agent;
@@ -532,6 +533,15 @@ enum Cmd {
         #[arg(long, default_value_t = 24)]
         fps: u32,
     },
+    /// The models c0mpute sells (c0mpute.com/models) and their status;
+    /// `c0mpute models load <id>` downloads and loads an SIE model on a node
+    /// with a live progress bar (`--local` on a node with the SIE role,
+    /// `--no-wait` to return at once); `status <id>`; `unload <id>` on a node.
+    Models {
+        #[command(subcommand)]
+        cmd: Option<models_cli::ModelsCmd>,
+    },
+
     /// Embeddings plugin: embed texts on a c0mpute worker (`embed.text`,
     /// fastembed on CPU) and print `{model, dims, vectors}`.
     /// `c0mpute embed setup` provisions the runtime on this machine.
@@ -2646,6 +2656,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             })
             .await
         }
+        Cmd::Models { cmd } => models_cli::run(cmd).await,
         Cmd::Embed {
             cmd,
             texts,
@@ -7122,7 +7133,14 @@ fn default_roles_for(ram_total: u64, ffmpeg: bool) -> Vec<Role> {
         out.extend([Role::Tts, Role::Stt, Role::Ocr, Role::Embed, Role::Captcha]);
     }
     if !known || ram_total >= DEFAULT_ROLES_FULL_RAM {
-        out.extend([Role::Diffusion, Role::Music, Role::Video, Role::Render, Role::Inference]);
+        out.extend([
+            Role::Diffusion,
+            Role::Music,
+            Role::Video,
+            Role::Render,
+            Role::Inference,
+            Role::Sie,
+        ]);
         // Transcoding needs nothing but ffmpeg: a node that has it serves
         // it, CPU encoders included, without `--gpu`.
         if ffmpeg {
@@ -7211,9 +7229,10 @@ mod live_default_tests {
         }
         let mid = default_roles_for(6 * gib, true);
         assert!(mid.contains(&Role::Tts) && mid.contains(&Role::Embed));
-        assert!(!mid.contains(&Role::Inference) && !mid.contains(&Role::Transcode));
+        assert!(!mid.contains(&Role::Inference) && !mid.contains(&Role::Transcode) && !mid.contains(&Role::Sie));
         let big = default_roles_for(32 * gib, true);
         assert!(big.contains(&Role::Inference) && big.contains(&Role::Diffusion) && big.contains(&Role::Transcode));
+        assert!(big.contains(&Role::Sie), "SIE joins the >= 8 GiB tier");
         assert!(!default_roles_for(32 * gib, false).contains(&Role::Transcode), "no ffmpeg, no transcode");
         // Unknown RAM: every default, as before.
         assert!(default_roles_for(0, true).contains(&Role::Inference));
@@ -7307,6 +7326,7 @@ fn parse_role(s: &str) -> Option<Role> {
         "rent" | "rentals" | "rent-a-shell" | "rent-a-desktop" => Some(Role::Rent),
         "exec" => Some(Role::Exec),
         "dbml" | "schema" | "schemas" => Some(Role::Dbml),
+        "sie" | "superlinked" | "rerank" => Some(Role::Sie),
         "rtc-relay" | "rtc_relay" | "rtcrelay" | "turn" | "stun" => Some(Role::RtcRelay),
         other => {
             eprintln!("warning: unknown role '{other}' ignored");

@@ -13,6 +13,7 @@
 
 import allowlist from "../../../../../node/crates/c0mpute-core/src/sie_models.json";
 import { parseModel, type PriceTable } from "@/lib/router/registry";
+import { DEFAULT_RATES, type Rates } from "@/lib/sie/api";
 
 export type SieTask = "encode" | "score" | "extract";
 export type SieModel = { id: string; hf: string; license: string; tasks: SieTask[] };
@@ -20,8 +21,8 @@ export type SieAllowlist = { sie_version: string; bundle: string; models: SieMod
 
 export const SIE: SieAllowlist = allowlist as SieAllowlist;
 
-/** Whether the SIE API endpoints are live yet. Rows say "coming soon" until they are. */
-export const SIE_LIVE = false;
+/** Whether the SIE API endpoints are live (POST /v1/embeddings, /v1/rerank, /v1/sie/*). */
+export const SIE_LIVE = true;
 
 export type SectionId =
   | "chat"
@@ -43,17 +44,17 @@ export const SECTIONS: { id: SectionId; title: string; blurb: string; docs: stri
   { id: "chat", title: "Chat / LLM", blurb: "Open LLMs served by Infernet providers on the network, OpenAI-compatible.", docs: "/docs#api" },
   { id: "router", title: "Model router", blurb: "Let c0mpute pick the model per request by effort, cost and latency.", docs: "/docs#api" },
   { id: "experts", title: "Experts", blurb: "Signed, task-tuned assistants on top of the network's models.", docs: "/experts" },
-  { id: "text-embeddings", title: "Text embeddings", blurb: "Dense vectors for search, RAG and clustering.", docs: "/docs#api" },
-  { id: "rerankers", title: "Rerankers", blurb: "Cross-encoders that score documents against a query.", docs: "/docs#api" },
-  { id: "sparse", title: "Sparse embeddings", blurb: "SPLADE-style learned sparse vectors for hybrid search.", docs: "/docs#api" },
-  { id: "multi-vector", title: "Multi-vector (ColBERT)", blurb: "Late-interaction token vectors; encode and score.", docs: "/docs#api" },
-  { id: "visual-documents", title: "Visual document retrieval", blurb: "Embed page images directly (ColQwen, ColPali-style).", docs: "/docs#api" },
-  { id: "image-embeddings", title: "Image embeddings", blurb: "CLIP / SigLIP and multimodal encoders: text and images in one space.", docs: "/docs#api" },
-  { id: "zero-shot", title: "Zero-shot classification", blurb: "Label text with any classes you name, no training.", docs: "/docs#api" },
-  { id: "entities", title: "Named entities, PII and relations", blurb: "GLiNER-family extraction of any entity type, PII and relations.", docs: "/docs#api" },
-  { id: "ocr", title: "OCR and doc-to-markdown", blurb: "Read scans, receipts and documents; captions and VQA.", docs: "/docs#api" },
-  { id: "speech", title: "Speech to text", blurb: "Transcribe audio.", docs: "/docs#api" },
-  { id: "detection", title: "Object detection", blurb: "Open-vocabulary boxes for any object you name.", docs: "/docs#api" },
+  { id: "text-embeddings", title: "Text embeddings", blurb: "Dense vectors for search, RAG and clustering.", docs: "/docs#embeddings" },
+  { id: "rerankers", title: "Rerankers", blurb: "Cross-encoders that score documents against a query.", docs: "/docs#embeddings" },
+  { id: "sparse", title: "Sparse embeddings", blurb: "SPLADE-style learned sparse vectors for hybrid search.", docs: "/docs#embeddings" },
+  { id: "multi-vector", title: "Multi-vector (ColBERT)", blurb: "Late-interaction token vectors; encode and score.", docs: "/docs#embeddings" },
+  { id: "visual-documents", title: "Visual document retrieval", blurb: "Embed page images directly (ColQwen, ColPali-style).", docs: "/docs#embeddings" },
+  { id: "image-embeddings", title: "Image embeddings", blurb: "CLIP / SigLIP and multimodal encoders: text and images in one space.", docs: "/docs#embeddings" },
+  { id: "zero-shot", title: "Zero-shot classification", blurb: "Label text with any classes you name, no training.", docs: "/docs#embeddings" },
+  { id: "entities", title: "Named entities, PII and relations", blurb: "GLiNER-family extraction of any entity type, PII and relations.", docs: "/docs#embeddings" },
+  { id: "ocr", title: "OCR and doc-to-markdown", blurb: "Read scans, receipts and documents; captions and VQA.", docs: "/docs#embeddings" },
+  { id: "speech", title: "Speech to text", blurb: "Transcribe audio.", docs: "/docs#embeddings" },
+  { id: "detection", title: "Object detection", blurb: "Open-vocabulary boxes for any object you name.", docs: "/docs#embeddings" },
 ];
 
 export type Row = {
@@ -71,7 +72,13 @@ export type Row = {
   runsOn: string;
   /** The endpoint it is called through. */
   endpoint: string;
+  /** SIE models: where it stands on the network right now (null: unknown). */
+  status?: "cold" | "cached" | "loading" | "warm" | null;
+  warm_nodes?: number | null;
 };
+
+/** Live SIE status per model id (the bridge board), when known. */
+export type SieStatusMap = Record<string, { status: "cold" | "cached" | "loading" | "warm"; warm_nodes?: number }>;
 
 export type Catalog = { generated_at: string; count: number; sections: { id: SectionId; title: string; blurb: string; docs: string; rows: Row[] }[]; excluded_note: string; excluded: SieAllowlist["excluded"]; sie_version: string };
 
@@ -129,7 +136,15 @@ export function sizeOf(id: string): string | null {
 
 const usd = (n: number) => `$${n.toFixed(n < 0.1 ? 3 : 2)}`;
 
-export function sieRows(list: SieAllowlist = SIE, live = SIE_LIVE): Row[] {
+/** The price line for an SIE model, from the task it is called for. */
+export function siePrice(m: SieModel, r: Rates = DEFAULT_RATES): string {
+  const f = (n: number) => `$${n.toFixed(2)}`;
+  if (m.tasks.includes("encode")) return `${f(r.encodePerM)} / 1M tokens`;
+  if (m.tasks.includes("score")) return `${f(r.scorePerM)} / 1M tokens`;
+  return `${f(r.extractPerM)} / 1M tokens + ${f(r.mediaPer1k)} / 1k images`;
+}
+
+export function sieRows(list: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates = DEFAULT_RATES, status: SieStatusMap | null = null): Row[] {
   return list.models.map((m) => {
     const section = sieSection(m);
     const big = /(^|[^0-9.])(7|8|27|31)b\b|7b-|4b\b/i.test(m.id);
@@ -141,10 +156,12 @@ export function sieRows(list: SieAllowlist = SIE, live = SIE_LIVE): Row[] {
       license: m.license,
       size: sizeOf(m.id) ?? sizeOf(m.hf),
       hf: `https://huggingface.co/${m.hf}`,
-      price: live ? "see rate card" : "coming soon",
+      price: live ? siePrice(m, rates) : "coming soon",
       live,
       runsOn: big ? "CPU nodes (GPU faster)" : "CPU nodes",
       endpoint: sieEndpoint(section, m),
+      status: status ? (status[m.id]?.status ?? "cold") : null,
+      warm_nodes: status ? (status[m.id]?.warm_nodes ?? 0) : null,
     };
   });
 }
@@ -193,10 +210,19 @@ export function chatRows(input: ChatInput): Row[] {
 export const EXCLUDED_NOTE =
   "Models under non-commercial licenses (CC-BY-NC, NSCL and similar), gated weights and models that need CUDA-only serving bundles are not offered: c0mpute sells inference, so only commercially licensed models are on this list.";
 
-export function buildCatalog(chat: ChatInput, now = new Date(), sie: SieAllowlist = SIE, live = SIE_LIVE): Catalog {
-  const rows = [...chatRows(chat), ...sieRows(sie, live)];
+export function buildCatalog(chat: ChatInput, now = new Date(), sie: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates = DEFAULT_RATES, status: SieStatusMap | null = null): Catalog {
+  const rows = [...chatRows(chat), ...sieRows(sie, live, rates, status)];
   const sections = SECTIONS.map((s) => ({ ...s, rows: rows.filter((r) => r.section === s.id) })).filter((s) => s.rows.length > 0);
   return { generated_at: now.toISOString(), count: rows.length, sections, excluded_note: EXCLUDED_NOTE, excluded: sie.excluded, sie_version: sie.sie_version };
+}
+
+/** The badge an SIE row shows. */
+export function badgeOf(status: Row["status"]): { label: string; tone: "warm" | "cached" | "loading" | "cold" } | null {
+  if (status === undefined || status === null) return null;
+  if (status === "warm") return { label: "Warm", tone: "warm" };
+  if (status === "loading") return { label: "Loading", tone: "loading" };
+  if (status === "cached") return { label: "Cached", tone: "cached" };
+  return { label: "Load on demand", tone: "cold" };
 }
 
 /** The search text for a row (the client-side filter matches against it). */

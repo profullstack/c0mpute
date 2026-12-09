@@ -532,6 +532,7 @@ fn public_keys(workload: &str) -> &'static [&'static str] {
             "guidance_scale",
         ],
         "embed.text" => &["v", "model"],
+        "sie.encode" | "sie.score" | "sie.extract" | "sie.load" => &["v", "model"],
         "ocr.extract" => &["v", "format", "lang"],
         "crawl.fetch" => &["v", "timeout_ms", "adult"],
         "crawl.screenshot" => &["v", "width", "height", "full_page", "format", "timeout_ms", "adult"],

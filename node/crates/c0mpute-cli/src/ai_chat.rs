@@ -1500,7 +1500,14 @@ async fn models(url: &str) -> Result<()> {
         println!("(no models online right now)");
     }
     for m in list {
-        println!("{}", m["id"].as_str().unwrap_or_default());
+        let id = m["id"].as_str().unwrap_or_default();
+        // SIE models (embeddings, rerank, extraction) are listed, but are not chat models.
+        if m["kind"].as_str() == Some("sie") {
+            let tasks: Vec<&str> = m["tasks"].as_array().map(|t| t.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            println!("{id}  (sie: {}; not a chat model)", tasks.join(", "));
+        } else {
+            println!("{id}");
+        }
     }
     Ok(())
 }

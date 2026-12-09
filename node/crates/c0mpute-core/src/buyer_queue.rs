@@ -74,6 +74,9 @@ const KNOWN_WORKLOADS: &[&str] = &[
     "video.img2vid",
     "ocr.extract",
     "embed.text",
+    "sie.encode",
+    "sie.score",
+    "sie.extract",
 ];
 
 impl QueueConfig {

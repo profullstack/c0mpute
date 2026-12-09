@@ -160,6 +160,8 @@ pub fn role_tags(config: &Config) -> Vec<String> {
                     tags.extend(models.into_iter().map(crate::embed::model_tag));
                 }
             }
+            // Only while the SIE container answers its health check.
+            Role::Sie => tags.extend(crate::sie::role_tags()),
             Role::LiveStream => tags.push(crate::live::ROLE_TAG.to_string()),
             Role::Inference => {
                 // Only while the local runtime lists chat models (refreshed

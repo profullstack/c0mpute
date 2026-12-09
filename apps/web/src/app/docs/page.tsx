@@ -460,6 +460,53 @@ curl -sS https://c0mpute.com/v1/chat/completions \\
         </Code>
       </Section>
 
+      <Section h="embeddings" title="[ embeddings, rerank &amp; extraction API (SIE) ]">
+        <P>
+          100+ open models served by SIE (the Superlinked Inference Engine) on
+          c0mpute nodes: dense, sparse and ColBERT embeddings, rerankers,
+          GLiNER entity and PII extraction, zero-shot classification, OCR,
+          object detection and speech. Every model and its license is on{" "}
+          <a href="/models">/models</a> (as data: <a href="/sie-models.json">/sie-models.json</a>);
+          only commercially licensed models are offered. A model&apos;s first
+          call on a node downloads its weights, so it can take a minute.
+          Billed to your compute balance per call: embeddings and sparse
+          $0.02 / 1M input tokens, rerank $0.03 / 1M tokens, extraction
+          $0.10 / 1M tokens plus $0.50 per 1,000 images, audio clips or pages.
+          Every answer carries <code>x_c0mpute</code> (cost, serving node, job).
+        </P>
+        <Code>
+{`# OpenAI-compatible embeddings (any OpenAI SDK with base_url=https://c0mpute.com/v1)
+curl -sS https://c0mpute.com/v1/embeddings \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"model": "BAAI/bge-m3", "input": ["The cat sat on the mat.", "Quarterly revenue grew."]}'
+# -> {"object":"list","data":[{"object":"embedding","index":0,"embedding":[...1024 floats]}, ...],"usage":{...}}
+
+# Rerank (Cohere / Jina shape)
+curl -sS https://c0mpute.com/v1/rerank \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"model": "BAAI/bge-reranker-v2-m3", "query": "what is a cat?",
+       "documents": ["A cat is a small feline.", "Stocks rose today."], "top_n": 1}'
+# -> {"results":[{"index":0,"relevance_score":0.99}], ...}
+
+# SIE native: sparse / multivector encode, score, extract
+curl -sS https://c0mpute.com/v1/sie/encode \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"model": "prithivida/Splade_PP_en_v2", "items": [{"text": "hybrid search"}],
+       "params": {"output_types": ["sparse"]}}'
+
+curl -sS https://c0mpute.com/v1/sie/score \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"model": "colbert-ir/colbertv2.0", "query": {"text": "cats"},
+       "items": [{"text": "A cat is a feline."}, {"text": "Bonds fell."}]}'
+
+curl -sS https://c0mpute.com/v1/sie/extract \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"model": "urchade/gliner_multi-v2.1", "items": [{"text": "Tim Cook is the CEO of Apple."}],
+       "params": {"labels": ["person", "organization"]}}'
+# -> {"items":[{"entities":[{"text":"Tim Cook","label":"person","score":0.99,...}]}], "x_c0mpute": {...}}`}
+        </Code>
+      </Section>
+
       <Section h="tools" title="[ c0mpute tools: server-run tools ]">
         <P>
           Add <code>&quot;c0mpute_tools&quot;: [&quot;github.*&quot;, &quot;nichedb.search&quot;]</code> (or <code>true</code>) to a chat

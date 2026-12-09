@@ -231,6 +231,12 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
                 gated(role, "no game image pulled (`c0mpute gameserver setup`)")
             }
         }
+        Role::Sie => match c0mpute_core::sie::read_state() {
+            Some(s) if s.healthy => serving(role, Some(format!("SIE {} on 127.0.0.1:{}", c0mpute_core::sie::SIE_VERSION, s.port))),
+            Some(s) => gated(role, s.reason.unwrap_or_else(|| "not healthy".into())),
+            None if !cfg.sie.enabled_now() => gated(role, "turned off (C0MPUTE_SIE=0 or [sie] enabled = false)"),
+            None => gated(role, "starting: the worker checks docker, RAM and disk, pulls the SIE image and starts c0mpute-sie"),
+        },
         Role::RtcRelay => match c0mpute_core::rtc_relay::read_state_file() {
             Some(s) if s.healthy => serving(role, Some(format!("{}:{} ({} allocations)", s.host.unwrap_or_default(), s.port, s.allocations))),
             Some(s) => gated(role, s.reason.unwrap_or_else(|| "not healthy".into())),
