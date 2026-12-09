@@ -272,12 +272,13 @@ pub enum Role {
     /// public address and open UDP ports. Config/CLI spelling: `rtc-relay`.
     #[serde(rename = "rtc-relay", alias = "rtcrelay", alias = "turn")]
     RtcRelay,
-    /// `sie.encode` / `sie.score` / `sie.extract`: ~100 open embedding,
-    /// reranking, extraction, OCR, detection and speech models served by one
-    /// long-lived SIE (Superlinked Inference Engine) container. On by
-    /// default; started only on Linux x86_64 boxes with docker, 8 GB RAM and
-    /// 20 GB free disk, and advertised only while it answers.
-    Sie,
+    /// `models.encode` / `models.score` / `models.load` (DIP 0058): c0mpute
+    /// hosts the open models of its catalog itself (embeddings, rerankers,
+    /// sparse encoders in phase 1) with its own runtime, weights from c0mpute
+    /// storage. Default on boxes with 8 GB RAM; advertised only while the
+    /// runtime answers. Config/CLI spelling: `model-host`.
+    #[serde(rename = "model-host", alias = "models", alias = "modelhost")]
+    ModelHost,
 }
 
 #[cfg(test)]

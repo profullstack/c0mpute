@@ -123,8 +123,8 @@ export const fetchMe = (api: Api) => ok(api.json<Me>("/api/v1/me?nodes=1", { tim
 
 export async function fetchModels(api: Api): Promise<string[]> {
   const body = await ok(api.json<{ data?: { id: string; kind?: string }[] }>("/api/v1/models", { auth: false, timeoutMs: 15_000 }), "models");
-  // Chat models only: SIE models (kind "sie") are embeddings, rerank and extraction.
-  return (body.data ?? []).filter((m) => m.kind !== "sie").map((m) => m.id).filter((id) => typeof id === "string");
+  // Chat models only: hosted models (kind "hosted") are embeddings and rerank.
+  return (body.data ?? []).filter((m) => m.kind !== "hosted").map((m) => m.id).filter((id) => typeof id === "string");
 }
 
 /** Roles sorted by how many workers serve them, busiest first. */

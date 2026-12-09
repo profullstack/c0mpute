@@ -8,8 +8,9 @@
 //! comes back base64 in `result.output.image_base64`), `ocr.extract` (input by hash),
 //! `embed.text`, `captcha.solve` (images inline), `blender.render-frame` (input pieces by hash; the bridge
 //! fetches and checks the frames and returns them base64-encoded),
-//! `sie.encode` / `sie.score` / `sie.extract` (SIE models, c0mpute.com's
-//! /v1/embeddings, /v1/rerank and /v1/sie/*) and
+//! `models.encode` / `models.score` / `models.load` (models c0mpute hosts
+//! itself, DIP 0058: c0mpute.com's /v1/embeddings, /v1/rerank and model
+//! loads; see `POST /v1/models/load`) and
 //! `infernet.inference` (chat completions), and `container.run` (DIP 0033:
 //! upload the context with `POST /v1/blobs`, name it as `context_blob` /
 //! `input_blob`, download the image and outputs from `GET /v1/blobs/{id}`);
@@ -71,10 +72,10 @@ enum Workload {
     RenderFrame,
     Inference,
     CrackRun,
-    /// SIE (DIP: c0mpute.com /v1/embeddings, /v1/rerank, /v1/sie/*).
-    Sie(crate::sie::Task),
-    /// `sie.load`: download and load a model without running it.
-    SieLoad,
+    /// Hosted models (DIP 0058: c0mpute.com /v1/embeddings, /v1/rerank).
+    Model(crate::model_host::Task),
+    /// `models.load`: download and load a model on a chosen node.
+    ModelLoad,
 }
 
 impl Workload {
@@ -88,10 +89,9 @@ impl Workload {
         Workload::RenderFrame,
         Workload::Inference,
         Workload::CrackRun,
-        Workload::Sie(crate::sie::Task::Encode),
-        Workload::Sie(crate::sie::Task::Score),
-        Workload::Sie(crate::sie::Task::Extract),
-        Workload::SieLoad,
+        Workload::Model(crate::model_host::Task::Encode),
+        Workload::Model(crate::model_host::Task::Score),
+        Workload::ModelLoad,
     ];
 
     fn parse(name: &str) -> Option<Self> {
@@ -108,8 +108,8 @@ impl Workload {
             Workload::RenderFrame => crate::render::WORKLOAD,
             Workload::Inference => crate::inference::WORKLOAD,
             Workload::CrackRun => crate::crack::WORKLOAD_RUN,
-            Workload::Sie(task) => task.workload(),
-            Workload::SieLoad => crate::sie::WORKLOAD_LOAD,
+            Workload::Model(task) => task.workload(),
+            Workload::ModelLoad => crate::model_host::WORKLOAD_LOAD,
         }
     }
     /// Reject a spec no worker could run before auctioning it. `workflow.step`
@@ -125,8 +125,8 @@ impl Workload {
             Workload::RenderFrame => crate::render::parse_spec(spec).map(|_| ()),
             Workload::Inference => crate::inference::parse_spec(spec).map(|_| ()),
             Workload::CrackRun => crate::crack::parse_spec(spec).map(|_| ()),
-            Workload::Sie(task) => crate::sie::parse_spec(task, spec).map(|_| ()),
-            Workload::SieLoad => crate::sie::parse_load_spec(spec).map(|_| ()),
+            Workload::Model(task) => crate::model_host::parse_spec(task, spec).map(|_| ()),
+            Workload::ModelLoad => crate::model_host::parse_load_spec(spec).map(|_| ()),
         }
     }
     fn required_capabilities(self, spec: &Value) -> Vec<String> {
@@ -148,8 +148,8 @@ impl Workload {
             Workload::RenderFrame => crate::render::required_capabilities_for(spec),
             Workload::Inference => crate::inference::required_capabilities(spec),
             Workload::CrackRun => crate::crack::required_capabilities_for(spec),
-            Workload::Sie(task) => crate::sie::required_capabilities(task),
-            Workload::SieLoad => vec![crate::sie::ROLE_TAG.to_string()],
+            Workload::Model(task) => crate::model_host::required_capabilities(task),
+            Workload::ModelLoad => vec![crate::model_host::ROLE_TAG.to_string()],
         }
     }
     fn max_result_bytes(self) -> usize {
@@ -162,7 +162,7 @@ impl Workload {
             Workload::RenderFrame => crate::render::MAX_RESULT_BYTES,
             Workload::Inference => crate::inference::MAX_RESULT_BYTES,
             Workload::CrackRun => crate::crack::MAX_RESULT_BYTES as usize,
-            Workload::Sie(_) | Workload::SieLoad => crate::sie::MAX_RESULT_BYTES,
+            Workload::Model(_) | Workload::ModelLoad => crate::model_host::MAX_RESULT_BYTES,
         }
     }
     fn valid_result(self, spec: &Value, value: &Value) -> bool {
@@ -183,7 +183,7 @@ impl Workload {
                 .is_ok_and(|parsed| crate::render::valid_result(&parsed, value)),
             Workload::Inference => crate::inference::valid_result(value),
             Workload::CrackRun => value.is_object(),
-            Workload::Sie(_) | Workload::SieLoad => crate::sie::valid_result(value),
+            Workload::Model(_) | Workload::ModelLoad => crate::model_host::valid_result(value),
         }
     }
 }
@@ -219,10 +219,12 @@ pub struct JobsBridge {
     /// Requeues before a job ends with [`NETWORK_BUSY`]
     /// (`C0MPUTE_JOBS_MAX_REQUEUES`, default [`DEFAULT_MAX_REQUEUES`]).
     max_requeues: u32,
-    /// Which SIE nodes hold which models warm, cached or loading (gossiped
-    /// by the nodes): sie.* jobs prefer warm nodes, and c0mpute.com reads
-    /// model status and load progress from `GET /v1/sie/models`.
-    sie_board: crate::sie::Board,
+    /// Which model-host nodes hold which models warm, cached or loading,
+    /// and their free RAM / disk (gossiped by the nodes): picks the node a
+    /// model is installed on, routes calls to warm nodes, and is where
+    /// c0mpute.com reads model status and load progress
+    /// (`GET /v1/models/status`).
+    model_board: crate::model_host::Board,
 }
 
 impl JobsBridge {
@@ -270,10 +272,10 @@ impl JobsBridge {
             bail!("maximum job price must be a non-negative number");
         }
         let registry = crate::capabilities::Registry::new();
-        let sie_board = crate::sie::Board::default();
+        let model_board = crate::model_host::Board::default();
         if tokio::runtime::Handle::try_current().is_ok() {
             registry.run(net.clone());
-            sie_board.run(net.clone());
+            model_board.run(net.clone());
         }
         Ok(Self {
             net,
@@ -297,7 +299,7 @@ impl JobsBridge {
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(DEFAULT_MAX_REQUEUES),
-            sie_board,
+            model_board,
         })
     }
 
@@ -397,8 +399,9 @@ pub fn router(state: JobsBridge) -> Router {
             post(upload_blob).layer(DefaultBodyLimit::max(crate::container_run::MAX_INPUT_BYTES as usize)),
         )
         .route("/v1/blobs/{id}", get(download_blob))
-        .route("/v1/sie/models", get(sie_models))
-        .route("/v1/sie/models/{*id}", get(sie_model))
+        .route("/v1/models/status", get(models_status))
+        .route("/v1/models/status/{*id}", get(model_status))
+        .route("/v1/models/load", post(model_load))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -467,17 +470,17 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// `GET /v1/sie/models`: every allowlisted model's status across the SIE
-/// nodes this bridge hears (warm / loading / cached / cold).
-async fn sie_models(State(state): State<JobsBridge>, headers: HeaderMap) -> Response {
+/// `GET /v1/models/status`: every hosted model's status across the
+/// model-host nodes this bridge hears (warm / loading / cached / cold).
+async fn models_status(State(state): State<JobsBridge>, headers: HeaderMap) -> Response {
     if !matches!(check_bearer(&headers, &state.token), BearerCheck::Ok) {
         return ApiError(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })).into_response();
     }
-    Json(state.sie_board.summary(now_ms())).into_response()
+    Json(state.model_board.summary(now_ms())).into_response()
 }
 
-/// `GET /v1/sie/models/{id}`: one model's status, warm nodes and load progress.
-async fn sie_model(
+/// `GET /v1/models/status/{id}`: one model's status, warm nodes, load progress or error.
+async fn model_status(
     State(state): State<JobsBridge>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -486,10 +489,82 @@ async fn sie_model(
         return ApiError(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })).into_response();
     }
     let id = id.trim_start_matches('/');
-    if crate::sie::model(id).is_none() {
+    if crate::model_host::model(id).is_none() {
         return ApiError(StatusCode::NOT_FOUND, json!({ "error": "unknown_model" })).into_response();
     }
-    Json(state.sie_board.model_view(id, now_ms())).into_response()
+    Json(state.model_board.model_view(id, now_ms())).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LoadRequest {
+    model: String,
+}
+
+/// `POST /v1/models/load {"model"}`: install a model on the node the
+/// network picks ([`crate::model_host::select_node`]: warm, then a load
+/// already running, then the roomiest node it fits on). Answers at once:
+///   200 `{"status": "warm", "peer"}`        already warm there
+///   202 `{"status": "loading", "peer"}`     started, or following a load in progress
+///   503 `{"error": "no_capacity", "detail"}` nothing fits (said in plain words)
+/// The `models.load` job runs in the background, pinned to that node;
+/// progress is on `GET /v1/models/status/{id}`.
+async fn model_load(State(state): State<JobsBridge>, headers: HeaderMap, body: Bytes) -> Response {
+    if !matches!(check_bearer(&headers, &state.token), BearerCheck::Ok) {
+        return ApiError(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })).into_response();
+    }
+    let Ok(req) = serde_json::from_slice::<LoadRequest>(&body) else {
+        return bad_request("body must be {\"model\": \"<id>\"}").into_response();
+    };
+    let Some(m) = crate::model_host::model(&req.model) else {
+        return ApiError(StatusCode::NOT_FOUND, json!({ "error": "unknown_model" })).into_response();
+    };
+    if let Err(e) = m.hostable() {
+        return ApiError(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": "not_hosted", "detail": e })).into_response();
+    }
+    let now = now_ms();
+    let pick = match state.model_board.select(&m.id, now) {
+        Ok(p) => p,
+        Err(e) => {
+            return ApiError(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "no_capacity", "detail": e })).into_response();
+        }
+    };
+    let (status, code) = match &pick {
+        crate::model_host::Pick::Warm(_) => ("warm", StatusCode::OK),
+        crate::model_host::Pick::Loading(_) => ("loading", StatusCode::ACCEPTED),
+        crate::model_host::Pick::Install(peer) => {
+            state.model_board.begin_load(&m.id, peer, now);
+            let job = json!({
+                "workload": crate::model_host::WORKLOAD_LOAD,
+                "spec": {"v": 1, "model": m.id},
+                "allow_peers": [peer],
+                "timeout_ms": 15 * 60_000,
+            });
+            let (st, hd, id) = (state.clone(), headers.clone(), m.id.clone());
+            tokio::spawn(async move {
+                let bytes = serde_json::to_vec(&job).unwrap_or_default();
+                let outcome = match submit_inner(&st, &hd, &bytes, None).await {
+                    Ok(v) => match v.pointer("/result/ok").and_then(Value::as_bool) {
+                        Some(true) => Ok(()),
+                        _ => Err(v
+                            .pointer("/result/error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("the node could not load the model")
+                            .to_string()),
+                    },
+                    Err(ApiError(code, body)) => Err(format!(
+                        "the load job failed ({code}): {}",
+                        body.get("detail").or_else(|| body.get("error")).and_then(Value::as_str).unwrap_or("no detail")
+                    )),
+                };
+                if let Err(e) = &outcome {
+                    tracing::warn!(model = %id, err = %e, "models: load failed");
+                }
+                st.model_board.end_load(&id, outcome, now_ms());
+            });
+            ("loading", StatusCode::ACCEPTED)
+        }
+    };
+    (code, Json(json!({ "model": m.id, "status": status, "peer": pick.peer() }))).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -603,30 +678,28 @@ async fn submit_inner(
         Some(_) => return Err(bad_request("max_price must be a non-negative number")),
     };
     let mut allowed = effective_allow_peers(&state.allow_peers, req.allow_peers.as_deref())?;
-    // `sie.load` on a named node (`c0mpute models load <id> --node <name>`).
-    if workload == Workload::SieLoad
-        && let Some(name) = req.spec.get("node").and_then(Value::as_str).filter(|n| !n.is_empty())
+    // A call for a hosted model goes to the nodes that hold it warm, when
+    // any do (and the caller did not narrow the peers itself).
+    if let Workload::Model(_) = workload
+        && req.allow_peers.is_none()
+        && let Some(id) = req.spec.get("model").and_then(Value::as_str)
     {
-        let peers: Vec<String> = state
-            .sie_board
-            .peers_named(name, now_ms())
+        let warm: Vec<String> = state
+            .model_board
+            .warm_peers(id, now_ms())
             .into_iter()
             .filter(|p| allowed.is_empty() || allowed.contains(p))
             .collect();
-        if peers.is_empty() {
-            return Err(ApiError(
-                StatusCode::NOT_FOUND,
-                json!({ "error": "unknown_node", "detail": format!("no SIE node named {name:?} is reporting") }),
-            ));
+        if !warm.is_empty() {
+            allowed = warm;
         }
-        allowed = peers;
     }
     let mut preferred = preferred_peers(req.prefer_peers.as_deref());
-    // SIE: nodes with the model warm first, then loading, then cached.
-    if matches!(workload, Workload::Sie(_) | Workload::SieLoad)
+    // Hosted models: nodes with the model warm first, then loading, then cached.
+    if matches!(workload, Workload::Model(_) | Workload::ModelLoad)
         && let Some(id) = req.spec.get("model").and_then(Value::as_str)
     {
-        for p in state.sie_board.preferred(id, now_ms()) {
+        for p in state.model_board.preferred(id, now_ms()) {
             if preferred.len() >= MAX_PREFER_PEERS {
                 break;
             }
@@ -1085,7 +1158,7 @@ async fn run_round(
     }
     // The worker's runtime was busy or timed out: that is capacity, not the
     // request. Back in line (unless the deadline is all but spent).
-    if matches!(workload, Workload::Inference | Workload::Sie(_))
+    if matches!(workload, Workload::Inference | Workload::Model(_))
         && runtime_busy_answer(&result)
         && deadline.saturating_duration_since(tokio::time::Instant::now()) > Duration::from_secs(5)
     {
@@ -1518,28 +1591,30 @@ mod tests {
     }
 
     #[test]
-    fn sie_workloads() {
-        use crate::sie::Task;
-        assert_eq!(Workload::parse("sie.encode"), Some(Workload::Sie(Task::Encode)));
-        assert_eq!(Workload::parse("sie.score"), Some(Workload::Sie(Task::Score)));
-        assert_eq!(Workload::parse("sie.extract"), Some(Workload::Sie(Task::Extract)));
-        let enc = json!({"v":1,"model":"BAAI/bge-m3","request":{"items":[{"text":"hi"}]}});
-        assert!(Workload::Sie(Task::Encode).check_spec(&enc).is_ok());
-        // Not allowlisted, or the wrong task for the model: refused before any auction.
-        assert!(Workload::Sie(Task::Encode).check_spec(&json!({"v":1,"model":"Salesforce/SFR-Embedding-2_R","request":{"items":[{"text":"hi"}]}})).is_err());
-        assert!(Workload::Sie(Task::Extract).check_spec(&enc).is_err());
+    fn model_workloads() {
+        use crate::model_host::Task;
+        assert_eq!(Workload::parse("models.encode"), Some(Workload::Model(Task::Encode)));
+        assert_eq!(Workload::parse("models.score"), Some(Workload::Model(Task::Score)));
+        assert_eq!(Workload::parse("models.extract"), None);
+        assert_eq!(Workload::parse("sie.encode"), None);
+        let enc = json!({"v":1,"model":"sentence-transformers/all-MiniLM-L6-v2","texts":["hi"]});
+        assert!(Workload::Model(Task::Encode).check_spec(&enc).is_ok());
+        // Not in the catalog, refused, or the wrong task: refused before any auction.
+        assert!(Workload::Model(Task::Encode).check_spec(&json!({"v":1,"model":"Salesforce/SFR-Embedding-2_R","texts":["hi"]})).is_err());
+        assert!(Workload::Model(Task::Encode).check_spec(&json!({"v":1,"model":"NovaSearch/stella_en_400M_v5","texts":["hi"]})).is_err());
+        assert!(Workload::Model(Task::Score).check_spec(&enc).is_err());
         assert_eq!(
-            Workload::Sie(Task::Score).required_capabilities(&enc),
-            vec!["c0mpute:role:sie", "c0mpute:sie:task:score"]
+            Workload::Model(Task::Score).required_capabilities(&enc),
+            vec!["c0mpute:role:model-host", "c0mpute:models:task:score"]
         );
-        assert!(Workload::Sie(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":true,"response":{"items":[]}})));
-        assert!(Workload::Sie(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":false,"error":"bad input"})));
-        assert!(!Workload::Sie(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":true})));
-        assert_eq!(Workload::Sie(Task::Encode).max_result_bytes(), crate::sie::MAX_RESULT_BYTES);
-        assert_eq!(Workload::parse("sie.load"), Some(Workload::SieLoad));
-        assert!(Workload::SieLoad.check_spec(&json!({"v":1,"model":"BAAI/bge-m3"})).is_ok());
-        assert!(Workload::SieLoad.check_spec(&json!({"v":1,"model":"nope"})).is_err());
-        assert_eq!(Workload::SieLoad.required_capabilities(&json!({})), vec!["c0mpute:role:sie"]);
+        assert!(Workload::Model(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":true,"vectors":[]})));
+        assert!(Workload::Model(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":false,"error":"bad input"})));
+        assert!(!Workload::Model(Task::Encode).valid_result(&enc, &json!({"v":1,"ok":true})));
+        assert_eq!(Workload::Model(Task::Encode).max_result_bytes(), crate::model_host::MAX_RESULT_BYTES);
+        assert_eq!(Workload::parse("models.load"), Some(Workload::ModelLoad));
+        assert!(Workload::ModelLoad.check_spec(&json!({"v":1,"model":"BAAI/bge-m3"})).is_ok());
+        assert!(Workload::ModelLoad.check_spec(&json!({"v":1,"model":"nope"})).is_err());
+        assert_eq!(Workload::ModelLoad.required_capabilities(&json!({})), vec!["c0mpute:role:model-host"]);
     }
 
     #[test]

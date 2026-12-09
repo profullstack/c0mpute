@@ -1,31 +1,38 @@
-// Model status for on-demand loads (pure): the bridge's per-model view
-// (GET /v1/sie/models/{id} on `c0mpute jobs serve`) turned into what the
+// Model status for installs (pure): the bridge's per-model view
+// (GET /v1/models/status/{id} on `c0mpute jobs serve`) turned into what the
 // public API, the SSE stream, the CLI and the /models page show:
 //
-//   { id, status: cold|cached|loading|warm, warm_nodes, warm_on,
-//     node, phase: downloading|loading, bytes_done, bytes_total, percent, eta_s }
+//   { id, status: cold|cached|loading|warm|error, warm_nodes, warm_on,
+//     node, phase: starting|downloading|loading, source, bytes_done,
+//     bytes_total, percent, eta_s, error }
+
+export type Status = "cold" | "cached" | "loading" | "warm" | "error";
 
 export type BridgeView = {
   id: string;
-  status: "cold" | "cached" | "loading" | "warm";
+  status: Status;
   warm_nodes?: number;
   warm_on?: string[];
   cached_nodes?: number;
-  loading?: { node: string; peer?: string; phase?: string | null; bytes_done?: number | null; bytes_total?: number | null; percent?: number | null; eta_s?: number | null }[];
+  error?: string | null;
+  loading?: { node: string; peer?: string; phase?: string | null; source?: string | null; bytes_done?: number | null; bytes_total?: number | null; percent?: number | null; eta_s?: number | null }[];
 };
 
 export type ModelStatus = {
   id: string;
-  status: "cold" | "cached" | "loading" | "warm";
+  status: Status;
   warm_nodes: number;
   warm_on: string[];
   cached_nodes: number;
   node: string | null;
   phase: string | null;
+  /** Where the weights come from while downloading: "c0mpute storage" or "Hugging Face (...)". */
+  source: string | null;
   bytes_done: number | null;
   bytes_total: number | null;
   percent: number | null;
   eta_s: number | null;
+  error?: string;
 };
 
 /** The public status object; while loading, the furthest-along node's progress. */
@@ -41,10 +48,12 @@ export function statusOf(view: BridgeView): ModelStatus {
     cached_nodes: view.cached_nodes ?? 0,
     node: view.status === "warm" ? (warmOn[0] ?? null) : (l?.node ?? null),
     phase: view.status === "loading" ? (l?.phase ?? null) : null,
+    source: view.status === "loading" ? (l?.source ?? null) : null,
     bytes_done: l?.bytes_done ?? null,
     bytes_total: l?.bytes_total ?? null,
     percent: view.status === "warm" ? 100 : (l?.percent ?? null),
     eta_s: l?.eta_s ?? null,
+    ...(view.status === "error" ? { error: view.error ?? "the install failed" } : {}),
   };
 }
 
@@ -64,7 +73,7 @@ export function wantsAsync(req: Request): boolean {
 /** One SSE event line for a status object. */
 export const sseEvent = (s: unknown, event?: string) => `${event ? `event: ${event}\n` : ""}data: ${JSON.stringify(s)}\n\n`;
 
-/** Wait for a model to be warm: poll `view` every `everyMs` until warm or `budgetMs`. Calls `onUpdate` with each status. */
+/** Wait for a model to be warm: poll `view` every `everyMs` until warm, error or `budgetMs`. Calls `onUpdate` with each status. */
 export async function waitWarm(view: () => Promise<ModelStatus | null>, budgetMs: number, opts: { everyMs?: number; onUpdate?: (s: ModelStatus) => void; sleep?: (ms: number) => Promise<void>; now?: () => number } = {}): Promise<ModelStatus | null> {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? Date.now;
@@ -73,7 +82,7 @@ export async function waitWarm(view: () => Promise<ModelStatus | null>, budgetMs
   for (;;) {
     last = await view().catch(() => last);
     if (last) opts.onUpdate?.(last);
-    if (last?.status === "warm" || now() >= end) return last;
+    if (last?.status === "warm" || last?.status === "error" || now() >= end) return last;
     await sleep(opts.everyMs ?? 2000);
   }
 }
