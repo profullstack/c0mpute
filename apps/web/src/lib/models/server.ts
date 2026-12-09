@@ -1,14 +1,14 @@
-// Live inputs for the model catalog: the ids GET /v1/models returns and
-// Infernet's per-1M-token prices, cached for a minute. A failed upstream
-// leaves the router, the Experts and the SIE models on the page.
+// Live inputs for the model catalog: the ids GET /v1/models returns,
+// Infernet's per-1M-token prices and the hosted models' status on the
+// network (the jobs bridge's model board), cached briefly. A failed upstream
+// leaves the router, the Experts and the hosted models on the page.
 import { listModels } from "@/lib/chat/completions";
-import { infernet } from "@/lib/chat/server";
+import { env, infernet } from "@/lib/chat/server";
 import { experts } from "@/lib/experts/catalog";
 import type { PriceTable } from "@/lib/router/registry";
-import { ratesFrom } from "@/lib/sie/api";
-import { modelSummary } from "@/lib/sie/server";
-import { env } from "@/lib/chat/server";
-import { buildCatalog, SIE, SIE_LIVE, type Catalog, type SieStatusMap } from "./catalog";
+import { CATALOG, ratesFrom } from "./api";
+import { buildCatalog, HOSTING_LIVE, type Catalog, type StatusMap } from "./catalog";
+import { modelSummary } from "./hosting";
 
 /** The router ids /v1/models lists first (app/api/v1/models/route.ts). */
 export const ROUTER_IDS = ["auto", "auto:fast", "auto:standard", "auto:high", "auto:max"];
@@ -25,9 +25,9 @@ export async function loadCatalog(ttlMs = 15_000): Promise<{ catalog: Catalog; l
       .catch(() => undefined),
     modelSummary(),
   ]);
-  const status: SieStatusMap | null = board && board.nodes > 0 ? Object.fromEntries(Object.entries(board.models).map(([id, v]) => [id, { status: v.status, warm_nodes: v.warm_nodes ?? 0 }])) : null;
+  const status: StatusMap | null = board && board.nodes > 0 ? Object.fromEntries(Object.entries(board.models).map(([id, v]) => [id, { status: v.status, warm_nodes: v.warm_nodes ?? 0 }])) : null;
   const ids = [...ROUTER_IDS, ...ex.map((m) => `expert:${m.slug}`), ...(network ?? [])];
-  const catalog = buildCatalog({ ids, prices, experts: Object.fromEntries(ex.map((m) => [m.slug, m.name])) }, new Date(), SIE, SIE_LIVE, ratesFrom(env), status);
+  const catalog = buildCatalog({ ids, prices, experts: Object.fromEntries(ex.map((m) => [m.slug, m.name])) }, new Date(), CATALOG, HOSTING_LIVE, ratesFrom(env), status);
   const out = { at: Date.now(), catalog, liveOk: network !== null };
   // Keep a good answer; retry a failed one on the next request.
   if (network !== null) cached = out;

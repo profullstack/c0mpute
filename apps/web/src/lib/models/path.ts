@@ -1,4 +1,4 @@
-// /v1/models/{id}[/load[/events]] where an SIE id holds a slash (BAAI/bge-m3).
+// /v1/models/{id}[/load[/events]] where a model id holds a slash (BAAI/bge-m3).
 
 export type ModelPath = { id: string; action: null | "load" | "events" };
 
