@@ -32,7 +32,7 @@
 [module]
 id          = "git"
 name        = "Git — p2p repo hosting"
-version     = "0.3.189"
+version     = "0.3.190"
 kind        = "service"
 category    = "data"
 status      = "partial"
