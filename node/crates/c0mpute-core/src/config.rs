@@ -64,10 +64,10 @@ pub struct Config {
     /// CPU text embeddings (`embed.text`) provisioning.
     #[serde(default)]
     pub embed: EmbedConfig,
-    /// SIE (`sie.encode` / `sie.score` / `sie.extract`): the container,
-    /// its model cache and the gates.
+    /// The model host (`models.encode` / `models.score` / `models.load`, DIP 0058):
+    /// its RAM cap, weights cache, gateways and gates.
     #[serde(default)]
-    pub sie: crate::sie::SieConfig,
+    pub models: crate::model_host::ModelsConfig,
     /// Captcha solving (`captcha.solve`, ddddocr) provisioning.
     #[serde(default)]
     pub captcha: CaptchaConfig,
@@ -516,9 +516,9 @@ pub fn default_roles() -> Vec<Role> {
         Role::Inference,
         Role::Mailbox,
         Role::Dbml,
-        // Starts the SIE container only where the box can hold it (docker,
-        // RAM, disk); `[sie] enabled = false` / C0MPUTE_SIE=0 opts out.
-        Role::Sie,
+        // Model host (DIP 0058): starts only where the box can hold it (8 GB
+        // RAM, disk, Python); `[models] enabled = false` / C0MPUTE_MODELS=0 opts out.
+        Role::ModelHost,
     ]
 }
 
@@ -1016,7 +1016,7 @@ impl Default for Config {
             live: LiveConfig::default(),
             ads: AdsConfig::default(),
             embed: EmbedConfig::default(),
-            sie: Default::default(),
+            models: Default::default(),
             captcha: CaptchaConfig::default(),
             inference: InferenceConfig::default(),
             gameserver: GameserverConfig::default(),

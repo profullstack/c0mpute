@@ -1,18 +1,19 @@
-import { parseEmbeddings, toOpenAIEmbeddings } from "@/lib/sie/api";
-import { billingBlock, handleSie, preflight } from "@/lib/sie/server";
+import { parseEmbeddings, toOpenAIEmbeddings } from "@/lib/models/api";
+import { billingBlock, handleModelCall, preflight } from "@/lib/models/hosting";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
 /**
- * POST /v1/embeddings: OpenAI-compatible embeddings on c0mpute nodes (SIE).
+ * POST /v1/embeddings: OpenAI-compatible embeddings from models c0mpute hosts.
  *   Authorization: Bearer c0k_...
- *   { model: "BAAI/bge-m3", input: string | string[], encoding_format?: "float" | "base64" }
- * Any allowlisted encode model (https://c0mpute.com/models#text-embeddings);
- * billed per input token to the compute balance.
+ *   { model: "sentence-transformers/all-MiniLM-L6-v2", input: string | string[], encoding_format?: "float" | "base64", input_type?: "query" | "document" }
+ * Dense models answer float vectors; sparse (SPLADE) models answer
+ * `{indices, values}` per input. Billed per input token to the compute
+ * balance (https://c0mpute.com/models#text-embeddings).
  */
 export function POST(req: Request) {
-  return handleSie(req, parseEmbeddings, (call, ok) => ({ ...toOpenAIEmbeddings(call, ok.response, call.encoding, ok.usage.tokens), x_c0mpute: billingBlock(ok) }));
+  return handleModelCall(req, parseEmbeddings, (call, ok) => ({ ...toOpenAIEmbeddings(call, ok.result, ok.tokens), x_c0mpute: billingBlock(ok) }));
 }
 
 export function OPTIONS() {

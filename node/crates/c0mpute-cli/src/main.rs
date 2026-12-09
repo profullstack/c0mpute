@@ -534,9 +534,11 @@ enum Cmd {
         fps: u32,
     },
     /// The models c0mpute sells (c0mpute.com/models) and their status;
-    /// `c0mpute models load <id>` downloads and loads an SIE model on a node
-    /// with a live progress bar (`--local` on a node with the SIE role,
-    /// `--no-wait` to return at once); `status <id>`; `unload <id>` on a node.
+    /// `c0mpute models load <id>` installs a model on the node the network
+    /// picks (enough free RAM and disk) with a live progress bar (`--no-wait`
+    /// returns at once; `--local` loads it on this node); `status <id>`;
+    /// `unload <id>` on a node; `mirror <id>` (maintainers) publishes a
+    /// model's weights to c0mpute storage.
     Models {
         #[command(subcommand)]
         cmd: Option<models_cli::ModelsCmd>,
@@ -7139,7 +7141,7 @@ fn default_roles_for(ram_total: u64, ffmpeg: bool) -> Vec<Role> {
             Role::Video,
             Role::Render,
             Role::Inference,
-            Role::Sie,
+            Role::ModelHost,
         ]);
         // Transcoding needs nothing but ffmpeg: a node that has it serves
         // it, CPU encoders included, without `--gpu`.
@@ -7229,10 +7231,10 @@ mod live_default_tests {
         }
         let mid = default_roles_for(6 * gib, true);
         assert!(mid.contains(&Role::Tts) && mid.contains(&Role::Embed));
-        assert!(!mid.contains(&Role::Inference) && !mid.contains(&Role::Transcode) && !mid.contains(&Role::Sie));
+        assert!(!mid.contains(&Role::Inference) && !mid.contains(&Role::Transcode) && !mid.contains(&Role::ModelHost));
         let big = default_roles_for(32 * gib, true);
         assert!(big.contains(&Role::Inference) && big.contains(&Role::Diffusion) && big.contains(&Role::Transcode));
-        assert!(big.contains(&Role::Sie), "SIE joins the >= 8 GiB tier");
+        assert!(big.contains(&Role::ModelHost), "the model host joins the >= 8 GiB tier");
         assert!(!default_roles_for(32 * gib, false).contains(&Role::Transcode), "no ffmpeg, no transcode");
         // Unknown RAM: every default, as before.
         assert!(default_roles_for(0, true).contains(&Role::Inference));
@@ -7326,7 +7328,7 @@ fn parse_role(s: &str) -> Option<Role> {
         "rent" | "rentals" | "rent-a-shell" | "rent-a-desktop" => Some(Role::Rent),
         "exec" => Some(Role::Exec),
         "dbml" | "schema" | "schemas" => Some(Role::Dbml),
-        "sie" | "superlinked" | "rerank" => Some(Role::Sie),
+        "model-host" | "models" | "modelhost" | "model_host" => Some(Role::ModelHost),
         "rtc-relay" | "rtc_relay" | "rtcrelay" | "turn" | "stun" => Some(Role::RtcRelay),
         other => {
             eprintln!("warning: unknown role '{other}' ignored");

@@ -144,4 +144,5 @@ superseded-by: <DIP-NNNN if this gets replaced>
 | 0037 | Signed app manifests (`c0mpute.manifest/v1`), Experts first      | Accepted   |
 | 0056 | Managed fine-tuning: a dataset in, a LoRA adapter trained on a rented GPU | Review |
 | 0057 | BitTorrent for c0mpute storage: shared folders, encrypted copies, three seeds | Draft |
+| 0058 | Model hosting: c0mpute runs the catalog's open models itself, weights on c0mpute storage | Draft |
 | 0055 | Sandboxes v2: encrypted snapshots off the row, bigger /work, scoped tokens, processes | Review |
