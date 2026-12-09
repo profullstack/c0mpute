@@ -1,7 +1,6 @@
 {
- "_comment": "Models c0mpute nodes serve through SIE (Superlinked Inference Engine, Apache-2.0). Commercially licensed, not gated, served by SIE's default bundle. Read by the Rust node (sie.rs) and the web app (lib/sie). Excluded: non-commercial or gated licenses, CUDA-only bundles.",
- "sie_version": "v0.11.7",
- "bundle": "default",
+ "_comment": "Every open model c0mpute sells, hosted by c0mpute nodes themselves (DIP 0058). family decides the runtime and phase: dense, rerank, sparse (phase 1); colbert, image, gliner, zero-shot (phase 2); visual-document, detection, ocr, speech (phase 3). bytes: what a node downloads. refused: why a model in a built family is not hosted. Weights come from c0mpute storage (models_mirrors.json). Read by the Rust node (model_host.rs) and the web app (lib/models). Commercial licenses only; excluded lists what is left out and why.",
+ "version": 1,
  "models": [
   {
    "id": "Alibaba-NLP/gte-Qwen2-1.5B-instruct",
@@ -9,7 +8,10 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 7116447597,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "Alibaba-NLP/gte-Qwen2-7B-instruct",
@@ -17,7 +19,10 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 30462140179,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "Alibaba-NLP/gte-modernbert-base",
@@ -25,7 +30,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 301648272
   },
   {
    "id": "Alibaba-NLP/gte-multilingual-base",
@@ -33,7 +40,10 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 627846028,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "Alibaba-NLP/gte-reranker-modernbert-base",
@@ -41,7 +51,9 @@
    "license": "apache-2.0",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 602043265
   },
   {
    "id": "BAAI/bge-m3",
@@ -50,7 +62,9 @@
    "tasks": [
     "encode",
     "score"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 2295447123
   },
   {
    "id": "BAAI/bge-reranker-base",
@@ -58,7 +72,9 @@
    "license": "mit",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 1134374819
   },
   {
    "id": "BAAI/bge-reranker-large",
@@ -66,7 +82,9 @@
    "license": "mit",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 2261787453
   },
   {
    "id": "BAAI/bge-reranker-v2-m3",
@@ -74,7 +92,9 @@
    "license": "apache-2.0",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 2293242108
   },
   {
    "id": "EmergentMethods/gliner_large_news-v2.1",
@@ -82,7 +102,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "GritLM/GritLM-7B",
@@ -90,7 +111,10 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 14485903929,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "IDEA-Research/grounding-dino-base",
@@ -98,7 +122,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "detection"
   },
   {
    "id": "IDEA-Research/grounding-dino-tiny",
@@ -106,7 +131,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "detection"
   },
   {
    "id": "Ihor/gliner-biomed-large-v1.0",
@@ -114,7 +140,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "Marqo/marqo-ecommerce-embeddings-B",
@@ -122,7 +149,8 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "Marqo/marqo-fashionSigLIP",
@@ -130,7 +158,8 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "MoritzLaurer/ModernBERT-base-zeroshot-v2.0",
@@ -138,7 +167,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "MoritzLaurer/deberta-v3-base-zeroshot-v2.0",
@@ -146,7 +176,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "MoritzLaurer/deberta-v3-large-zeroshot-v2.0",
@@ -154,7 +185,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "NovaSearch/stella_en_1.5B_v5",
@@ -162,7 +194,10 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 6373540156,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "NovaSearch/stella_en_400M_v5",
@@ -170,7 +205,10 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 1867751603,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "Qwen/Qwen3-Reranker-0.6B",
@@ -178,7 +216,9 @@
    "license": "apache-2.0",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 1207472032
   },
   {
    "id": "Qwen/Qwen3-Reranker-4B",
@@ -186,7 +226,9 @@
    "license": "apache-2.0",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 8059532144
   },
   {
    "id": "Qwen/Qwen3-VL-Embedding-2B",
@@ -194,7 +236,8 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "Qwen/Qwen3-VL-Reranker-2B",
@@ -202,7 +245,9 @@
    "license": "apache-2.0",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 4271041722
   },
   {
    "id": "Snowflake/snowflake-arctic-embed-l-v2.0",
@@ -210,7 +255,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 2293220551
   },
   {
    "id": "Snowflake/snowflake-arctic-embed-m-v2.0",
@@ -218,7 +265,10 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 1238622618,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "Snowflake/snowflake-arctic-embed-s",
@@ -226,7 +276,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 133817576
   },
   {
    "id": "TomoroAI/tomoro-colqwen3-embed-4b",
@@ -234,7 +286,8 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "visual-document"
   },
   {
    "id": "answerdotai/answerai-colbert-small-v1",
@@ -243,7 +296,8 @@
    "tasks": [
     "encode",
     "score"
-   ]
+   ],
+   "family": "colbert"
   },
   {
    "id": "colbert-ir/colbertv2.0",
@@ -252,7 +306,8 @@
    "tasks": [
     "encode",
     "score"
-   ]
+   ],
+   "family": "colbert"
   },
   {
    "id": "cross-encoder/nli-deberta-v3-base",
@@ -260,7 +315,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "facebook/bart-large-mnli",
@@ -268,7 +324,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "fastino/gliner2-base-v1",
@@ -276,7 +333,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "fastino/gliner2-large-v1",
@@ -284,7 +342,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "gliner-community/gliner_large-v2.5",
@@ -292,7 +351,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "gliner-community/gliner_medium-v2.5",
@@ -300,7 +360,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "gliner-community/gliner_small-v2.5",
@@ -308,7 +369,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "google/owlv2-base-patch16-ensemble",
@@ -316,7 +378,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "detection"
   },
   {
    "id": "google/owlv2-large-patch14-ensemble",
@@ -324,7 +387,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "detection"
   },
   {
    "id": "google/siglip-so400m-patch14-224",
@@ -332,7 +396,8 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "google/siglip-so400m-patch14-384",
@@ -340,7 +405,8 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "google/siglip2-base-patch16-224",
@@ -348,7 +414,8 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "ibm-granite/granite-embedding-30m-sparse",
@@ -356,7 +423,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 63342113
   },
   {
    "id": "ibm-granite/granite-embedding-97m-multilingual-r2",
@@ -364,7 +433,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 220680741
   },
   {
    "id": "ibm-granite/granite-embedding-english-r2",
@@ -372,7 +443,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 301648237
   },
   {
    "id": "ibm-granite/granite-embedding-small-english-r2",
@@ -380,7 +453,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 98938597
   },
   {
    "id": "intfloat/e5-base-v2",
@@ -388,7 +463,9 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 438900149
   },
   {
    "id": "intfloat/e5-large-v2",
@@ -396,7 +473,9 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 1341562345
   },
   {
    "id": "intfloat/e5-small-v2",
@@ -404,7 +483,9 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 134410906
   },
   {
    "id": "intfloat/multilingual-e5-large",
@@ -412,7 +493,9 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 2261765112
   },
   {
    "id": "intfloat/multilingual-e5-large-instruct",
@@ -420,7 +503,9 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 1141981124
   },
   {
    "id": "intfloat/multilingual-e5-small",
@@ -428,7 +513,9 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 492795290
   },
   {
    "id": "knowledgator/gliclass-base-v1.0",
@@ -436,7 +523,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "knowledgator/gliclass-instruct-large-v1.0",
@@ -444,7 +532,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "knowledgator/gliclass-large-v1.0",
@@ -452,7 +541,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "knowledgator/gliclass-large-v3.0",
@@ -460,7 +550,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "knowledgator/gliclass-small-v1.0",
@@ -468,7 +559,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "zero-shot"
   },
   {
    "id": "knowledgator/gliner-bi-base-v2.0",
@@ -476,7 +568,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "knowledgator/gliner-relex-large-v1.0",
@@ -484,7 +577,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "knowledgator/modern-gliner-bi-base-v1.0",
@@ -492,7 +586,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
@@ -500,7 +595,8 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "laion/CLIP-ViT-H-14-laion2B-s32B-b79K",
@@ -508,7 +604,8 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "lightonai/GTE-ModernColBERT-v1",
@@ -517,7 +614,8 @@
    "tasks": [
     "encode",
     "score"
-   ]
+   ],
+   "family": "colbert"
   },
   {
    "id": "lightonai/mLateOn",
@@ -526,7 +624,8 @@
    "tasks": [
     "encode",
     "score"
-   ]
+   ],
+   "family": "colbert"
   },
   {
    "id": "microsoft/Florence-2-base",
@@ -534,7 +633,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "ocr"
   },
   {
    "id": "microsoft/Florence-2-base-ft",
@@ -542,7 +642,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "ocr"
   },
   {
    "id": "microsoft/Florence-2-large",
@@ -550,7 +651,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "ocr"
   },
   {
    "id": "mixedbread-ai/mxbai-colbert-large-v1",
@@ -559,7 +661,8 @@
    "tasks": [
     "encode",
     "score"
-   ]
+   ],
+   "family": "colbert"
   },
   {
    "id": "mixedbread-ai/mxbai-edge-colbert-v0-32m",
@@ -568,7 +671,8 @@
    "tasks": [
     "encode",
     "score"
-   ]
+   ],
+   "family": "colbert"
   },
   {
    "id": "mixedbread-ai/mxbai-embed-large-v1",
@@ -576,7 +680,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 671285517
   },
   {
    "id": "mixedbread-ai/mxbai-rerank-base-v2",
@@ -584,7 +690,9 @@
    "license": "apache-2.0",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 1003987212
   },
   {
    "id": "mixedbread-ai/mxbai-rerank-large-v2",
@@ -592,7 +700,9 @@
    "license": "apache-2.0",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 3103356487
   },
   {
    "id": "mynkchaudhry/Florence-2-FT-DocVQA",
@@ -600,7 +710,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "ocr"
   },
   {
    "id": "naver-clova-ix/donut-base-finetuned-cord-v2",
@@ -608,7 +719,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "ocr"
   },
   {
    "id": "naver-clova-ix/donut-base-finetuned-docvqa",
@@ -616,7 +728,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "ocr"
   },
   {
    "id": "nomic-ai/modernbert-embed-base",
@@ -624,7 +737,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 599677068
   },
   {
    "id": "nomic-ai/nomic-embed-text-v2-moe",
@@ -632,7 +747,10 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 1923344862,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "numind/NuNER_Zero",
@@ -640,7 +758,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "numind/NuNER_Zero-span",
@@ -648,7 +767,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "openai/clip-vit-base-patch32",
@@ -656,7 +776,8 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "openai/clip-vit-large-patch14",
@@ -664,7 +785,8 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "image"
   },
   {
    "id": "openai/whisper-large-v3-turbo",
@@ -672,7 +794,8 @@
    "license": "mit",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "speech"
   },
   {
    "id": "opendatalab/MinerU2.5-Pro-2604-1.2B",
@@ -680,7 +803,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "ocr"
   },
   {
    "id": "opensearch-project/opensearch-neural-sparse-encoding-doc-v2-distill",
@@ -688,7 +812,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 271596481
   },
   {
    "id": "opensearch-project/opensearch-neural-sparse-encoding-doc-v2-mini",
@@ -696,7 +822,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 94632065
   },
   {
    "id": "opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill",
@@ -704,7 +832,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 271597931
   },
   {
    "id": "opensearch-project/opensearch-neural-sparse-encoding-doc-v3-gte",
@@ -712,7 +842,10 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 553236314,
+   "refused": "needs trust_remote_code (custom model code in its repository); c0mpute never runs repository code"
   },
   {
    "id": "opensearch-project/opensearch-neural-sparse-encoding-v1",
@@ -720,7 +853,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 532794479
   },
   {
    "id": "opensearch-project/opensearch-neural-sparse-encoding-v2-distill",
@@ -728,7 +863,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 268899492
   },
   {
    "id": "prithivida/Splade_PP_en_v2",
@@ -736,7 +873,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 439076490
   },
   {
    "id": "rasyosef/splade-mini",
@@ -744,7 +883,9 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "sparse",
+   "bytes": 45761470
   },
   {
    "id": "sentence-transformers/all-MiniLM-L6-v2",
@@ -752,7 +893,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 91620334
   },
   {
    "id": "sugiv/stablebridge-pruner-highlighter",
@@ -761,7 +904,9 @@
    "tasks": [
     "score",
     "extract"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 2293242108
   },
   {
    "id": "superlinked/pii-redact",
@@ -769,7 +914,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "tencent/R3-embedding-0.6b",
@@ -777,7 +923,9 @@
    "license": "apache-2.0",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "dense",
+   "bytes": 2394575453
   },
   {
    "id": "tencent/R3-rerank-0.6b",
@@ -785,7 +933,9 @@
    "license": "apache-2.0",
    "tasks": [
     "score"
-   ]
+   ],
+   "family": "rerank",
+   "bytes": 2399023061
   },
   {
    "id": "urchade/gliner_large-v2.1",
@@ -793,7 +943,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "urchade/gliner_medium-v2.1",
@@ -801,7 +952,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "urchade/gliner_multi-v2.1",
@@ -809,7 +961,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "urchade/gliner_multi_pii-v1",
@@ -817,7 +970,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "urchade/gliner_small-v2.1",
@@ -825,7 +979,8 @@
    "license": "apache-2.0",
    "tasks": [
     "extract"
-   ]
+   ],
+   "family": "gliner"
   },
   {
    "id": "vidore/colqwen2.5-v0.2",
@@ -833,7 +988,8 @@
    "license": "mit",
    "tasks": [
     "encode"
-   ]
+   ],
+   "family": "visual-document"
   }
  ],
  "excluded": [

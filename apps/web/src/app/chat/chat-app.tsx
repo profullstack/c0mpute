@@ -635,8 +635,8 @@ export function ChatApp({ error }: { error: string | null }) {
     fetch("/api/v1/models")
       .then((r) => (r.ok ? r.json() : { data: [] }))
       // Router entries ("auto", "auto:high", ...) have their own options above.
-      // SIE models (kind "sie": embeddings, rerank, extraction) are not chat models.
-      .then((j) => setModels((j.data ?? []).filter((m: { kind?: string }) => m.kind !== "sie").map((m: { id: string }) => m.id).filter((id: string) => !/^auto(:|$)/.test(id))))
+      // Hosted models (kind "hosted": embeddings, rerank) are not chat models.
+      .then((j) => setModels((j.data ?? []).filter((m: { kind?: string }) => m.kind !== "hosted").map((m: { id: string }) => m.id).filter((id: string) => !/^auto(:|$)/.test(id))))
       .catch(() => {});
     const c = load();
     setConvos(c);

@@ -42,7 +42,7 @@ pub mod dispatch;
 pub mod fleet_pause;
 pub mod fleet_settings;
 pub mod embed;
-pub mod sie;
+pub mod model_host;
 pub mod browse;
 pub mod desktop;
 pub mod gameserver;

@@ -4,25 +4,19 @@
 //   chat      what GET /v1/models returns: the router (auto, auto:*), the
 //             Experts (expert:*) and the models Infernet nodes serve now,
 //             with their per-1M-token prices from Infernet's /api/v1/pricing.
-//   SIE       the open models c0mpute nodes serve through SIE (Superlinked
-//             Inference Engine): the allowlist the Rust node compiles in
-//             (node/crates/c0mpute-core/src/sie_models.json). Commercial
-//             licenses only; non-commercial and gated models are left out.
+//   hosted    the open models c0mpute nodes host themselves (DIP 0058): the
+//             catalog the Rust node compiles in
+//             (node/crates/c0mpute-core/src/models_catalog.json). Phase 1
+//             hosts dense embeddings, rerankers and sparse encoders; later
+//             families say "coming soon". Commercial licenses only.
 //
-// Pure: the page and the JSON route pass in the live ids and prices.
+// Pure: the page and the JSON route pass in the live ids, prices and status.
 
-import allowlist from "../../../../../node/crates/c0mpute-core/src/sie_models.json";
 import { parseModel, type PriceTable } from "@/lib/router/registry";
-import { DEFAULT_RATES, type Rates } from "@/lib/sie/api";
+import { BUILT, CATALOG, DEFAULT_RATES, isHosted, PHASE, type CatalogModel, type Family, type ModelCatalog, type Rates } from "./api";
 
-export type SieTask = "encode" | "score" | "extract";
-export type SieModel = { id: string; hf: string; license: string; tasks: SieTask[] };
-export type SieAllowlist = { sie_version: string; bundle: string; models: SieModel[]; excluded: { hf: string; license: string | null; reason: string | null }[] };
-
-export const SIE: SieAllowlist = allowlist as SieAllowlist;
-
-/** Whether the SIE API endpoints are live (POST /v1/embeddings, /v1/rerank, /v1/sie/*). */
-export const SIE_LIVE = true;
+/** Whether the hosted-model endpoints are live (POST /v1/embeddings, /v1/rerank, /v1/models/{id}/load). */
+export const HOSTING_LIVE = true;
 
 export type SectionId =
   | "chat"
@@ -57,6 +51,8 @@ export const SECTIONS: { id: SectionId; title: string; blurb: string; docs: stri
   { id: "detection", title: "Object detection", blurb: "Open-vocabulary boxes for any object you name.", docs: "/docs#embeddings" },
 ];
 
+export type ModelStatusName = "cold" | "cached" | "loading" | "warm" | "error";
+
 export type Row = {
   id: string;
   section: SectionId;
@@ -72,37 +68,38 @@ export type Row = {
   runsOn: string;
   /** The endpoint it is called through. */
   endpoint: string;
-  /** SIE models: where it stands on the network right now (null: unknown). */
-  status?: "cold" | "cached" | "loading" | "warm" | null;
+  /** Hosted models: one click installs it on a node (the Install button). */
+  installable?: boolean;
+  /** Why a catalog model is not offered yet. */
+  note?: string | null;
+  /** Hosted models: where it stands on the network right now (null: unknown). */
+  status?: ModelStatusName | null;
   warm_nodes?: number | null;
 };
 
-/** Live SIE status per model id (the bridge board), when known. */
-export type SieStatusMap = Record<string, { status: "cold" | "cached" | "loading" | "warm"; warm_nodes?: number }>;
+/** Live status per model id (the bridge's model board), when known. */
+export type StatusMap = Record<string, { status: ModelStatusName; warm_nodes?: number }>;
 
-export type Catalog = { generated_at: string; count: number; sections: { id: SectionId; title: string; blurb: string; docs: string; rows: Row[] }[]; excluded_note: string; excluded: SieAllowlist["excluded"]; sie_version: string };
+export type Catalog = { generated_at: string; count: number; sections: { id: SectionId; title: string; blurb: string; docs: string; rows: Row[] }[]; excluded_note: string; excluded: ModelCatalog["excluded"]; hosted: number };
 
-const has = (re: RegExp, s: string) => re.test(s);
+const SECTION_OF: Record<Family, SectionId> = {
+  dense: "text-embeddings",
+  rerank: "rerankers",
+  sparse: "sparse",
+  colbert: "multi-vector",
+  "visual-document": "visual-documents",
+  image: "image-embeddings",
+  "zero-shot": "zero-shot",
+  gliner: "entities",
+  ocr: "ocr",
+  speech: "speech",
+  detection: "detection",
+};
 
-/** Which section an SIE model belongs to (one each; the first match wins). */
-export function sieSection(m: SieModel): SectionId {
-  const s = `${m.id} ${m.hf}`.toLowerCase();
-  if (m.tasks.includes("encode")) {
-    if (has(/splade|sparse/, s)) return "sparse";
-    if (has(/colqwen|vidore|tomoro/, s)) return "visual-documents";
-    if (has(/colbert|lateon/, s)) return "multi-vector";
-    if (has(/clip|siglip|marqo|vl-embedding/, s)) return "image-embeddings";
-    return "text-embeddings";
-  }
-  if (m.tasks.includes("score")) return "rerankers";
-  if (has(/whisper/, s)) return "speech";
-  if (has(/grounding-dino|owlv2/, s)) return "detection";
-  if (has(/florence|donut|mineru|paddleocr|docvqa/, s)) return "ocr";
-  if (has(/gliclass|zeroshot|nli|mnli/, s)) return "zero-shot";
-  return "entities";
-}
+/** Which section a catalog model belongs to. */
+export const sectionOf = (m: CatalogModel): SectionId => SECTION_OF[m.family];
 
-const SIE_TASK_LABEL: Record<SectionId, string> = {
+const TASK_LABEL: Record<SectionId, string> = {
   chat: "chat",
   router: "routing",
   experts: "expert",
@@ -119,13 +116,11 @@ const SIE_TASK_LABEL: Record<SectionId, string> = {
   detection: "detection",
 };
 
-/** Endpoint per SIE section (live once the API ships). */
-function sieEndpoint(section: SectionId, m: SieModel): string {
-  if (section === "text-embeddings") return "POST /v1/embeddings";
-  if (section === "rerankers") return "POST /v1/rerank";
-  if (m.tasks.includes("encode")) return "POST /v1/sie/encode";
-  if (m.tasks.includes("score")) return "POST /v1/sie/score";
-  return "POST /v1/sie/extract";
+/** The endpoint a hosted model is called through. */
+function endpointOf(m: CatalogModel): string {
+  if (m.family === "rerank") return "POST /v1/rerank";
+  if (m.family === "dense" || m.family === "sparse") return m.tasks.includes("score") && m.family === "dense" ? "POST /v1/embeddings, /v1/rerank" : "POST /v1/embeddings";
+  return "coming soon";
 }
 
 /** "0.6B", "30M", ... from a model id, when it says. */
@@ -134,34 +129,42 @@ export function sizeOf(id: string): string | null {
   return m ? `${m[1]}${m[2].toUpperCase()}` : null;
 }
 
-const usd = (n: number) => `$${n.toFixed(n < 0.1 ? 3 : 2)}`;
-
-/** The price line for an SIE model, from the task it is called for. */
-export function siePrice(m: SieModel, r: Rates = DEFAULT_RATES): string {
-  const f = (n: number) => `$${n.toFixed(2)}`;
-  if (m.tasks.includes("encode")) return `${f(r.encodePerM)} / 1M tokens`;
-  if (m.tasks.includes("score")) return `${f(r.scorePerM)} / 1M tokens`;
-  return `${f(r.extractPerM)} / 1M tokens + ${f(r.mediaPer1k)} / 1k images`;
+/** Download size of a hosted model, "86 MB" / "2.1 GB". */
+export function bytesLabel(b: number | undefined): string | null {
+  if (!b) return null;
+  return b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1024 ** 2))} MB`;
 }
 
-export function sieRows(list: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates = DEFAULT_RATES, status: SieStatusMap | null = null): Row[] {
+const usd = (n: number) => `$${n.toFixed(n < 0.1 ? 3 : 2)}`;
+
+/** The price line for a hosted model. */
+export function hostedPrice(m: CatalogModel, r: Rates = DEFAULT_RATES): string {
+  const f = (n: number) => `$${n.toFixed(2)}`;
+  return m.family === "rerank" ? `${f(r.scorePerM)} / 1M tokens` : `${f(r.encodePerM)} / 1M tokens`;
+}
+
+export function hostedRows(list: ModelCatalog = CATALOG, live = HOSTING_LIVE, rates: Rates = DEFAULT_RATES, status: StatusMap | null = null): Row[] {
   return list.models.map((m) => {
-    const section = sieSection(m);
-    const big = /(^|[^0-9.])(7|8|27|31)b\b|7b-|4b\b/i.test(m.id);
+    const section = sectionOf(m);
+    const hosted = isHosted(m) && live;
+    const built = BUILT.includes(m.family);
+    const note = m.refused ? `not hosted: ${m.refused}` : built ? null : `coming in phase ${PHASE[m.family]}`;
     return {
       id: m.id,
       section,
-      task: SIE_TASK_LABEL[section] + (m.tasks.length > 1 ? ` (${m.tasks.join(", ")})` : ""),
+      task: TASK_LABEL[section] + (m.tasks.length > 1 && built ? ` (${m.tasks.filter((t) => t !== "extract").join(", ")})` : ""),
       vendor: m.hf.split("/")[0],
       license: m.license,
-      size: sizeOf(m.id) ?? sizeOf(m.hf),
+      size: sizeOf(m.id) ?? sizeOf(m.hf) ?? bytesLabel(m.bytes),
       hf: `https://huggingface.co/${m.hf}`,
-      price: live ? siePrice(m, rates) : "coming soon",
-      live,
-      runsOn: big ? "CPU nodes (GPU faster)" : "CPU nodes",
-      endpoint: sieEndpoint(section, m),
-      status: status ? (status[m.id]?.status ?? "cold") : null,
-      warm_nodes: status ? (status[m.id]?.warm_nodes ?? 0) : null,
+      price: hosted ? hostedPrice(m, rates) : m.refused ? "not offered" : "coming soon",
+      live: hosted,
+      runsOn: hosted ? `CPU nodes (${bytesLabel(m.bytes) ?? "?"} download)` : "CPU nodes",
+      endpoint: hosted ? endpointOf(m) : "coming soon",
+      installable: hosted,
+      note,
+      status: hosted && status ? (status[m.id]?.status ?? "cold") : null,
+      warm_nodes: hosted && status ? (status[m.id]?.warm_nodes ?? 0) : null,
     };
   });
 }
@@ -208,21 +211,22 @@ export function chatRows(input: ChatInput): Row[] {
 }
 
 export const EXCLUDED_NOTE =
-  "Models under non-commercial licenses (CC-BY-NC, NSCL and similar), gated weights and models that need CUDA-only serving bundles are not offered: c0mpute sells inference, so only commercially licensed models are on this list.";
+  "Models under non-commercial licenses (CC-BY-NC, NSCL and similar) and gated weights are not offered: c0mpute sells inference, so only commercially licensed models are on this list. c0mpute hosts every model itself, with weights on c0mpute storage; models whose repositories need custom code are not run.";
 
-export function buildCatalog(chat: ChatInput, now = new Date(), sie: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates = DEFAULT_RATES, status: SieStatusMap | null = null): Catalog {
-  const rows = [...chatRows(chat), ...sieRows(sie, live, rates, status)];
+export function buildCatalog(chat: ChatInput, now = new Date(), list: ModelCatalog = CATALOG, live = HOSTING_LIVE, rates: Rates = DEFAULT_RATES, status: StatusMap | null = null): Catalog {
+  const rows = [...chatRows(chat), ...hostedRows(list, live, rates, status)];
   const sections = SECTIONS.map((s) => ({ ...s, rows: rows.filter((r) => r.section === s.id) })).filter((s) => s.rows.length > 0);
-  return { generated_at: now.toISOString(), count: rows.length, sections, excluded_note: EXCLUDED_NOTE, excluded: sie.excluded, sie_version: sie.sie_version };
+  return { generated_at: now.toISOString(), count: rows.length, sections, excluded_note: EXCLUDED_NOTE, excluded: list.excluded, hosted: rows.filter((r) => r.installable).length };
 }
 
-/** The badge an SIE row shows. */
-export function badgeOf(status: Row["status"]): { label: string; tone: "warm" | "cached" | "loading" | "cold" } | null {
+/** The badge a hosted row shows. */
+export function badgeOf(status: Row["status"]): { label: string; tone: "warm" | "cached" | "loading" | "cold" | "error" } | null {
   if (status === undefined || status === null) return null;
   if (status === "warm") return { label: "Warm", tone: "warm" };
-  if (status === "loading") return { label: "Loading", tone: "loading" };
+  if (status === "loading") return { label: "Installing", tone: "loading" };
   if (status === "cached") return { label: "Cached", tone: "cached" };
-  return { label: "Load on demand", tone: "cold" };
+  if (status === "error") return { label: "Install failed", tone: "error" };
+  return { label: "Install on demand", tone: "cold" };
 }
 
 /** The search text for a row (the client-side filter matches against it). */

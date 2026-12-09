@@ -1,0 +1,4 @@
+{
+ "_comment": "Model weights on c0mpute storage (DIP 0058). Written by `c0mpute models mirror <id> --write`: each snapshot is a hosting site (/s/<site>/<path> on any gateway); nodes check every file against its blake3 here. hash = blake3 of the sorted file list (model_host::set_hash).",
+ "models": {}
+}

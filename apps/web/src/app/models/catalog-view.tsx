@@ -5,23 +5,20 @@ import { LoadButton } from "./load-button";
 const CHAT_CURL = `curl -s https://c0mpute.com/v1/chat/completions -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
   -H 'content-type: application/json' -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'`;
 
-const SIE_CURL: Record<string, (id: string) => string> = {
+const HOSTED_CURL: Partial<Record<string, (id: string) => string>> = {
   "text-embeddings": (id) => `curl -s https://c0mpute.com/v1/embeddings -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
   -H 'content-type: application/json' -d '{"model":"${id}","input":["hello world"]}'`,
+  sparse: (id) => `curl -s https://c0mpute.com/v1/embeddings -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","input":["hybrid search"]}'   # -> {indices, values} per input`,
   rerankers: (id) => `curl -s https://c0mpute.com/v1/rerank -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
   -H 'content-type: application/json' -d '{"model":"${id}","query":"what is a cat?","documents":["A cat is a feline.","Stocks rose."]}'`,
-  entities: (id) => `curl -s https://c0mpute.com/v1/sie/extract -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
-  -H 'content-type: application/json' -d '{"model":"${id}","items":[{"text":"Tim Cook is the CEO of Apple."}],"params":{"labels":["person","organization"]}}'`,
-  "zero-shot": (id) => `curl -s https://c0mpute.com/v1/sie/extract -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
-  -H 'content-type: application/json' -d '{"model":"${id}","items":[{"text":"The battery died after a day."}],"params":{"labels":["complaint","praise"]}}'`,
 };
-const SIE_NATIVE = (id: string) => `curl -s https://c0mpute.com/v1/sie/encode -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
-  -H 'content-type: application/json' -d '{"model":"${id}","items":[{"text":"hello world"}]}'`;
 
-function example(sectionId: string, first: Row | undefined): string | null {
+function example(sectionId: string, rows: Row[]): string | null {
+  const first = rows.find((r) => r.live) ?? rows[0];
   if (!first) return null;
-  if (first.live && SIE_CURL[sectionId]) return SIE_CURL[sectionId](first.id);
-  if (first.live && (sectionId === "sparse" || sectionId === "multi-vector")) return SIE_NATIVE(first.id);
+  const hosted = HOSTED_CURL[sectionId];
+  if (first.live && hosted) return hosted(first.id);
   if (sectionId === "chat" || sectionId === "router" || sectionId === "experts") {
     return CHAT_CURL.replace('"model":"auto"', `"model":"${first.id}"`);
   }
@@ -41,14 +38,15 @@ export function CatalogView({ catalog, liveOk }: { catalog: Catalog; liveOk: boo
       </nav>
       {!liveOk && <p className="text-xs text-[var(--color-dim)]">The live network list did not answer just now; network chat models will show again in a minute.</p>}
       {catalog.sections.map((s) => {
-        const ex = example(s.id, s.rows[0]);
+        const ex = example(s.id, s.rows);
+        const anyLive = s.rows.some((r) => r.live);
         return (
           <section key={s.id} id={s.id} data-model-section={s.id} className="space-y-3">
             <h2 className="font-semibold text-[var(--color-fg)]">
               <a href={`#${s.id}`}>[ {s.title} ]</a> <span className="text-xs text-[var(--color-dim)]">{s.rows.length}</span>
             </h2>
             <p className="text-xs text-[var(--color-dim)]">
-              {s.blurb} {s.rows[0]?.live ? <a href={s.docs}>API docs</a> : <span>API coming soon: {s.rows[0]?.endpoint}</span>}
+              {s.blurb} {anyLive ? <a href={s.docs}>API docs</a> : <span>Coming soon: c0mpute hosts this family in a later phase.</span>}
             </p>
             {ex && <pre className="text-xs overflow-x-auto">{ex}</pre>}
             <div className="overflow-x-auto">
@@ -78,19 +76,18 @@ export function CatalogView({ catalog, liveOk }: { catalog: Catalog; liveOk: boo
                         )}
                         <div className="text-[var(--color-dim)]">{r.vendor}</div>
                         {badgeOf(r.status) && (
-                          <>
-                            <span data-status={r.status} className={`inline-block mt-1 px-1 border ${r.status === "warm" ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-rule)] text-[var(--color-dim)]"}`}>
-                              {badgeOf(r.status)!.label}
-                              {r.status === "warm" && r.warm_nodes ? ` · ${r.warm_nodes} node${r.warm_nodes > 1 ? "s" : ""}` : ""}
-                            </span>
-                            <LoadButton id={r.id} initial={r.status ?? "cold"} />
-                          </>
+                          <span data-status={r.status} className={`inline-block mt-1 px-1 border ${r.status === "warm" ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-rule)] text-[var(--color-dim)]"}`}>
+                            {badgeOf(r.status)!.label}
+                            {r.status === "warm" && r.warm_nodes ? ` · ${r.warm_nodes} node${r.warm_nodes > 1 ? "s" : ""}` : ""}
+                          </span>
                         )}
+                        {r.installable && <LoadButton id={r.id} initial={r.status ?? "cold"} />}
+                        {r.note && <div className="text-[var(--color-dim)] mt-1">{r.note}</div>}
                       </td>
                       <td className="pr-3 py-1">{r.task}</td>
                       <td className="pr-3 py-1">{r.size ?? "-"}</td>
                       <td className="pr-3 py-1">{r.license ?? "-"}</td>
-                      <td className="pr-3 py-1">{r.live ? r.price : <em>coming soon</em>}</td>
+                      <td className="pr-3 py-1">{r.live ? r.price : <em>{r.price}</em>}</td>
                       <td className="pr-3 py-1">{r.runsOn}</td>
                     </tr>
                   ))}

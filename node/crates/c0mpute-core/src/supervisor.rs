@@ -242,11 +242,6 @@ impl Supervisor {
         // it earns the operator (house pool + ledger, 5% fee). Off unless the
         // operator turned it on; preempted the moment paid work arrives.
         crate::mine::spawn_governor(config::default_config_path(), self.config.mine.clone(), None);
-        // SIE: a node whose operator dropped the role or turned it off removes
-        // the long-lived container it may have started before.
-        if !self.config.roles.contains(&c0mpute_proto::Role::Sie) || !self.config.sie.enabled_now() {
-            tokio::spawn(crate::sie::stop());
-        }
         for workload_type in dispatch::workload_types_from_roles(&self.config.roles) {
             // Game servers: pull the pinned images, then subscribe to both
             // start and stop offers and run the expiry reaper.
@@ -652,29 +647,29 @@ impl Supervisor {
                 });
                 continue;
             }
-            // SIE (sie.encode / sie.score / sie.extract): start or adopt the
-            // one c0mpute-sie container in the background (pull, health check),
-            // subscribe once it answers. The three workloads share it; ensure()
-            // is serialized and retries after a back-off when the box could
-            // not start it.
-            let sie_task = crate::sie::Task::from_workload(&workload_type);
-            if sie_task.is_some() || workload_type == crate::sie::WORKLOAD_LOAD {
+            // Model host (models.encode / models.score / models.load, DIP
+            // 0058): install the runtime in the background (pinned venv) and
+            // start the worker process; subscribe once it answers. The three
+            // workloads share it; ensure() is serialized and backs off after
+            // a failure.
+            let model_task = crate::model_host::Task::from_workload(&workload_type);
+            if model_task.is_some() || workload_type == crate::model_host::WORKLOAD_LOAD {
                 let net = net.clone();
                 let store = self.store.clone();
                 let config = self.config.clone();
                 tokio::spawn(async move {
-                    if !config.sie.enabled_now() {
-                        info!(%workload_type, "not subscribing: SIE is turned off");
+                    if !config.models.enabled_now() {
+                        info!(%workload_type, "not subscribing: the model host is turned off");
                         return;
                     }
-                    while !crate::sie::ensure(&config.sie).await {
+                    while !crate::model_host::ensure(&config.models).await {
                         tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
                     }
-                    // Model states + load progress on the gossip topic, and the preload set.
-                    crate::sie::spawn_state_loop(net.clone(), config.sie.clone());
-                    let runner_tx = match sie_task {
-                        Some(task) => crate::sie::spawn_runner(task, net.clone(), store, load.clone()),
-                        None => crate::sie::spawn_load_runner(net.clone(), store, load.clone()),
+                    // Model states, free RAM / disk on the gossip topic, and the default warm set.
+                    crate::model_host::spawn_state_loop(net.clone());
+                    let runner_tx = match model_task {
+                        Some(task) => crate::model_host::spawn_runner(task, net.clone(), store, load.clone()),
+                        None => crate::model_host::spawn_load_runner(net.clone(), store, load.clone()),
                     };
                     info!(%workload_type, "subscribing to job topic");
                     dispatch::run_worker_subscriber_with_load(

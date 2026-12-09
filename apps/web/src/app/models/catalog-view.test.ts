@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { buildCatalog, chatRows, SIE, sieRows, sieSection, sizeOf } from "@/lib/models/catalog";
+import { CATALOG, MODELS } from "@/lib/models/api";
+import { badgeOf, buildCatalog, chatRows, hostedRows, sectionOf, sizeOf } from "@/lib/models/catalog";
 import { CatalogView } from "./catalog-view";
 
 /** What GET https://c0mpute.com/v1/models returned on 2026-12-08. */
@@ -18,9 +19,9 @@ describe("/models page", () => {
   const catalog = buildCatalog({ ids: V1_MODELS, prices: PRICES, experts: { "tax-info": "Tax info" } }, new Date(0));
   const html = renderToStaticMarkup(createElement(CatalogView, { catalog, liveOk: true }));
 
-  test("renders every SIE allowlist model id", () => {
-    expect(SIE.models.length).toBeGreaterThanOrEqual(100);
-    for (const m of SIE.models) expect(html).toContain(esc(m.id));
+  test("renders every catalog model id", () => {
+    expect(CATALOG.models.length).toBeGreaterThanOrEqual(100);
+    for (const m of CATALOG.models) expect(html).toContain(esc(m.id));
   });
 
   test("renders every /v1/models id", () => {
@@ -28,33 +29,52 @@ describe("/models page", () => {
   });
 
   test("counts every row once and anchors every section", () => {
-    expect(catalog.count).toBe(V1_MODELS.length + SIE.models.length);
+    expect(catalog.count).toBe(V1_MODELS.length + CATALOG.models.length);
     expect(catalog.sections.reduce((n, s) => n + s.rows.length, 0)).toBe(catalog.count);
     for (const s of catalog.sections) expect(html).toContain(`id="${s.id}"`);
   });
 
-  test("links each SIE model to Hugging Face and prices it from the SIE rate card", () => {
+  test("hosted models are live, priced and installable; later families say coming soon", () => {
     expect(html).toContain("https://huggingface.co/BAAI/bge-m3");
-    const rows = sieRows();
-    expect(rows.every((r) => r.live)).toBe(true);
-    expect(rows.find((r) => r.id === "BAAI/bge-m3")?.price).toBe("$0.02 / 1M tokens");
-    expect(rows.find((r) => r.id === "BAAI/bge-reranker-v2-m3")?.price).toBe("$0.03 / 1M tokens");
-    expect(rows.find((r) => r.id === "urchade/gliner_multi-v2.1")?.price).toBe("$0.10 / 1M tokens + $0.50 / 1k images");
-    expect(sieRows(SIE, false).every((r) => r.price === "coming soon")).toBe(true);
+    const rows = hostedRows();
+    const by = (id: string) => rows.find((r) => r.id === id)!;
+    expect(by("BAAI/bge-m3")).toMatchObject({ live: true, installable: true, price: "$0.02 / 1M tokens" });
+    expect(by("BAAI/bge-reranker-v2-m3")).toMatchObject({ live: true, installable: true, price: "$0.03 / 1M tokens", endpoint: "POST /v1/rerank" });
+    expect(by("rasyosef/splade-mini")).toMatchObject({ live: true, endpoint: "POST /v1/embeddings" });
+    expect(by("urchade/gliner_multi-v2.1")).toMatchObject({ live: false, installable: false, price: "coming soon", note: "coming in phase 2" });
+    expect(by("openai/whisper-large-v3-turbo")).toMatchObject({ live: false, note: "coming in phase 3" });
+    const stella = by("NovaSearch/stella_en_400M_v5");
+    expect(stella).toMatchObject({ live: false, installable: false, price: "not offered" });
+    expect(stella.note).toContain("trust_remote_code");
+    // Every phase-1 family row that is hosted is installable; nothing else is.
+    expect(rows.filter((r) => r.installable).length).toBe(MODELS.length);
+    expect(catalog.hosted).toBe(MODELS.length);
+    expect(hostedRows(CATALOG, false).every((r) => !r.live)).toBe(true);
     expect(html).toContain("https://c0mpute.com/v1/embeddings");
+    expect(html).toContain("https://c0mpute.com/v1/rerank");
+    expect(html).not.toContain("/v1/sie");
+  });
+
+  test("shows live status from the network when the board reports", () => {
+    const rows = hostedRows(CATALOG, true, undefined, { "sentence-transformers/all-MiniLM-L6-v2": { status: "warm", warm_nodes: 2 } });
+    expect(rows.find((r) => r.id === "sentence-transformers/all-MiniLM-L6-v2")).toMatchObject({ status: "warm", warm_nodes: 2 });
+    expect(rows.find((r) => r.id === "BAAI/bge-m3")).toMatchObject({ status: "cold" });
+    expect(badgeOf("loading")?.label).toBe("Installing");
+    expect(badgeOf("error")?.label).toBe("Install failed");
+    expect(badgeOf(null)).toBeNull();
   });
 
   test("never lists an excluded (non-commercial or gated) model", () => {
-    for (const e of SIE.excluded) {
-      expect(SIE.models.some((m) => m.hf === e.hf || m.id === e.hf)).toBe(false);
+    for (const e of CATALOG.excluded) {
+      expect(CATALOG.models.some((m) => m.hf === e.hf || m.id === e.hf)).toBe(false);
     }
-    for (const m of SIE.models) expect(["apache-2.0", "mit"]).toContain(m.license);
+    for (const m of CATALOG.models) expect(["apache-2.0", "mit"]).toContain(m.license);
   });
 });
 
 describe("catalog", () => {
-  test("groups SIE models by task", () => {
-    const by = (id: string) => sieSection(SIE.models.find((m) => m.id === id)!);
+  test("groups catalog models by family", () => {
+    const by = (id: string) => sectionOf(CATALOG.models.find((m) => m.id === id)!);
     expect(by("BAAI/bge-m3")).toBe("text-embeddings");
     expect(by("BAAI/bge-reranker-v2-m3")).toBe("rerankers");
     expect(by("prithivida/Splade_PP_en_v2")).toBe("sparse");
