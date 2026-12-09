@@ -23,7 +23,7 @@
 [module]
 id          = "torlink"
 name        = "torlink — a seedbox on your node, managed from BitTorrented"
-version     = "0.3.188"
+version     = "0.3.189"
 kind        = "service"
 category    = "media"
 status      = "available"
