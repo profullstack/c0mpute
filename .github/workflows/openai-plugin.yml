@@ -1,0 +1,33 @@
+name: openai-plugin
+
+# Checks and packages the ChatGPT / Codex plugin (integrations/openai-plugin).
+# The ZIP is what gets uploaded at platform.openai.com. See docs/openai-plugin.md.
+
+on:
+  pull_request:
+    paths: ["integrations/openai-plugin/**", "scripts/openai-plugin.mjs", ".github/workflows/openai-plugin.yml"]
+  push:
+    branches: [master]
+    paths: ["integrations/openai-plugin/**", "scripts/openai-plugin.mjs", ".github/workflows/openai-plugin.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: node scripts/openai-plugin.mjs integrations/openai-plugin dist
+      - run: unzip -t dist/*.zip
+      - uses: actions/upload-artifact@v5
+        with:
+          name: openai-plugin
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 1

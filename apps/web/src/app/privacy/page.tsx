@@ -57,6 +57,17 @@ export default function PrivacyPage() {
         </p>
       </Block>
 
+      <Block title="ChatGPT and Codex plugin">
+        <p>
+          If you connect the c0mpute plugin, it can read your nodes, rented
+          machines, fine-tuning jobs, hosted sites and spendable balance when
+          you ask about them, and the answer goes to OpenAI so it can reply to
+          you. It never sends passwords, keys or connection details, and it
+          cannot change anything or spend money. Disconnect it any time by
+          revoking its key on <a href="/account">your account page</a>.
+        </p>
+      </Block>
+
       <Block title="cookies">
         <p>
           c0mpute.com uses session cookies only when you sign in to the
