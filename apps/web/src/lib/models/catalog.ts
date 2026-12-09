@@ -72,7 +72,13 @@ export type Row = {
   runsOn: string;
   /** The endpoint it is called through. */
   endpoint: string;
+  /** SIE models: where it stands on the network right now (null: unknown). */
+  status?: "cold" | "cached" | "loading" | "warm" | null;
+  warm_nodes?: number | null;
 };
+
+/** Live SIE status per model id (the bridge board), when known. */
+export type SieStatusMap = Record<string, { status: "cold" | "cached" | "loading" | "warm"; warm_nodes?: number }>;
 
 export type Catalog = { generated_at: string; count: number; sections: { id: SectionId; title: string; blurb: string; docs: string; rows: Row[] }[]; excluded_note: string; excluded: SieAllowlist["excluded"]; sie_version: string };
 
@@ -138,7 +144,7 @@ export function siePrice(m: SieModel, r: Rates = DEFAULT_RATES): string {
   return `${f(r.extractPerM)} / 1M tokens + ${f(r.mediaPer1k)} / 1k images`;
 }
 
-export function sieRows(list: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates = DEFAULT_RATES): Row[] {
+export function sieRows(list: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates = DEFAULT_RATES, status: SieStatusMap | null = null): Row[] {
   return list.models.map((m) => {
     const section = sieSection(m);
     const big = /(^|[^0-9.])(7|8|27|31)b\b|7b-|4b\b/i.test(m.id);
@@ -154,6 +160,8 @@ export function sieRows(list: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates 
       live,
       runsOn: big ? "CPU nodes (GPU faster)" : "CPU nodes",
       endpoint: sieEndpoint(section, m),
+      status: status ? (status[m.id]?.status ?? "cold") : null,
+      warm_nodes: status ? (status[m.id]?.warm_nodes ?? 0) : null,
     };
   });
 }
@@ -202,10 +210,19 @@ export function chatRows(input: ChatInput): Row[] {
 export const EXCLUDED_NOTE =
   "Models under non-commercial licenses (CC-BY-NC, NSCL and similar), gated weights and models that need CUDA-only serving bundles are not offered: c0mpute sells inference, so only commercially licensed models are on this list.";
 
-export function buildCatalog(chat: ChatInput, now = new Date(), sie: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates = DEFAULT_RATES): Catalog {
-  const rows = [...chatRows(chat), ...sieRows(sie, live, rates)];
+export function buildCatalog(chat: ChatInput, now = new Date(), sie: SieAllowlist = SIE, live = SIE_LIVE, rates: Rates = DEFAULT_RATES, status: SieStatusMap | null = null): Catalog {
+  const rows = [...chatRows(chat), ...sieRows(sie, live, rates, status)];
   const sections = SECTIONS.map((s) => ({ ...s, rows: rows.filter((r) => r.section === s.id) })).filter((s) => s.rows.length > 0);
   return { generated_at: now.toISOString(), count: rows.length, sections, excluded_note: EXCLUDED_NOTE, excluded: sie.excluded, sie_version: sie.sie_version };
+}
+
+/** The badge an SIE row shows. */
+export function badgeOf(status: Row["status"]): { label: string; tone: "warm" | "cached" | "loading" | "cold" } | null {
+  if (status === undefined || status === null) return null;
+  if (status === "warm") return { label: "Warm", tone: "warm" };
+  if (status === "loading") return { label: "Loading", tone: "loading" };
+  if (status === "cached") return { label: "Cached", tone: "cached" };
+  return { label: "Load on demand", tone: "cold" };
 }
 
 /** The search text for a row (the client-side filter matches against it). */

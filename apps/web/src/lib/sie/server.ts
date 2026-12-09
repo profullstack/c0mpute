@@ -5,9 +5,41 @@
 import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
 import { billingSubject } from "@/lib/chat/billed-subject";
 import { balanceFor, currentUser, env, infernet, json, rateLimit, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
-import { ratesFrom, runSie, type BridgeAnswer, type Call, type SieDeps, type SieResult } from "./api";
+import { modelById, ratesFrom, runSie, type BridgeAnswer, type Call, type SieDeps, type SieResult } from "./api";
+import { statusHeader, statusOf, waitWarm, wantsAsync, type BridgeView, type ModelStatus } from "./status";
 
 const jobsUrl = () => (env("C0MPUTE_SIE_JOBS_URL") || "http://c0mpute-jobs-web:8788").replace(/\/$/, "");
+
+/** GET a path on the jobs bridge (its SIE model board). */
+async function bridgeGet(path: string): Promise<unknown> {
+  const token = env("C0MPUTE_SIE_JOBS_TOKEN");
+  if (!token) throw new Error("the SIE jobs bridge is not configured");
+  const r = await fetch(`${jobsUrl()}${path}`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000), cache: "no-store" });
+  if (!r.ok) throw new Error(`bridge answered ${r.status}`);
+  return r.json();
+}
+
+/** One model's status across the SIE nodes, or null when the bridge does not know. */
+export async function modelStatus(id: string): Promise<ModelStatus | null> {
+  if (!modelById(id)) return null;
+  return statusOf((await bridgeGet(`/v1/sie/models/${id}`)) as BridgeView);
+}
+
+/** Every SIE model's status (id -> view) and how many SIE nodes report; null when unavailable. */
+export async function modelSummary(): Promise<{ nodes: number; models: Record<string, BridgeView> } | null> {
+  try {
+    return (await bridgeGet("/v1/sie/models")) as { nodes: number; models: Record<string, BridgeView> };
+  } catch {
+    return null;
+  }
+}
+
+/** Start a `sie.load` job (not awaited: it answers when the model is warm, up to ~14 min). */
+export function startLoad(id: string, node: string | null): Promise<BridgeAnswer> {
+  const p = sieDeps().submit("sie.load", { v: 1, model: id, ...(node ? { node } : {}) }, 840_000);
+  p.catch(() => {});
+  return p;
+}
 
 export const sieDeps = (): SieDeps => ({
   submit: async (workload, spec, timeoutMs): Promise<BridgeAnswer> => {
@@ -72,6 +104,12 @@ export async function handleSie<P extends Call>(req: Request, parse: (body: unkn
   }
   const parsed = parse(raw);
   if (!parsed.ok) return err(parsed.status, "bad_request", parsed.error);
+  // Cold start: a model no node holds warm is loaded first. By default the
+  // call waits up to 120 s for it; `Prefer: respond-async` or `?wait=false`
+  // get a 503 + Retry-After at once. Without a status board (no SIE node
+  // reports one), the call just runs: the node loads the model itself.
+  const cold = await coldStart(req, parsed.value.model.id);
+  if (cold) return cold;
   const out = await runSie(sieDeps(), billingSubject(user), parsed.value);
   if (out.status !== 200 || !("response" in out)) {
     const e = (out as { error: { code: string; message: string; top_up_url?: string } }).error;
@@ -90,3 +128,27 @@ export async function handleSie<P extends Call>(req: Request, parse: (body: unkn
 export const billingBlock = (ok: Extract<SieResult, { status: 200 }>) => ({ cost_usd: ok.cost_usd, worker: ok.worker, job_id: ok.job_id, balance_usd: ok.balance_usd, usage: ok.usage });
 
 export const preflight = () => apiPreflight();
+
+/** Seconds an inference call waits for a cold model by default. */
+export const COLD_WAIT_MS = 120_000;
+
+/** null: go ahead (warm, or status unknown). A Response: the 503 to send. */
+async function coldStart(req: Request, id: string): Promise<Response | null> {
+  const summary = await modelSummary();
+  if (!summary || summary.nodes === 0) return null;
+  let s = await modelStatus(id).catch(() => null);
+  if (!s || s.status === "warm") return null;
+  if (s.status !== "loading") startLoad(id, null);
+  if (!wantsAsync(req)) {
+    s = await waitWarm(() => modelStatus(id), COLD_WAIT_MS, { everyMs: 2000 });
+    if (!s || s.status === "warm") return null;
+  }
+  const loading = { ...s, status: s.status === "cold" || s.status === "cached" ? ("loading" as const) : s.status };
+  return withApiCors(
+    json(
+      { error: { message: `${id} is loading on a c0mpute node; retry shortly, or follow /v1/models/${id}/load/events`, type: "c0mpute_error", code: "model_loading" }, ...loading },
+      503,
+      { "retry-after": "10", "x-c0mpute-model-status": statusHeader(loading) },
+    ),
+  );
+}

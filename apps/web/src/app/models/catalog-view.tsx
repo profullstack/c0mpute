@@ -1,5 +1,6 @@
 import type { Catalog, Row } from "@/lib/models/catalog";
-import { searchText } from "@/lib/models/catalog";
+import { badgeOf, searchText } from "@/lib/models/catalog";
+import { LoadButton } from "./load-button";
 
 const CHAT_CURL = `curl -s https://c0mpute.com/v1/chat/completions -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
   -H 'content-type: application/json' -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'`;
@@ -76,6 +77,15 @@ export function CatalogView({ catalog, liveOk }: { catalog: Catalog; liveOk: boo
                           </>
                         )}
                         <div className="text-[var(--color-dim)]">{r.vendor}</div>
+                        {badgeOf(r.status) && (
+                          <>
+                            <span data-status={r.status} className={`inline-block mt-1 px-1 border ${r.status === "warm" ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-rule)] text-[var(--color-dim)]"}`}>
+                              {badgeOf(r.status)!.label}
+                              {r.status === "warm" && r.warm_nodes ? ` · ${r.warm_nodes} node${r.warm_nodes > 1 ? "s" : ""}` : ""}
+                            </span>
+                            <LoadButton id={r.id} initial={r.status ?? "cold"} />
+                          </>
+                        )}
                       </td>
                       <td className="pr-3 py-1">{r.task}</td>
                       <td className="pr-3 py-1">{r.size ?? "-"}</td>
