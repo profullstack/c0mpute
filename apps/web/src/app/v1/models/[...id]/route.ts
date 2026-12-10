@@ -6,7 +6,7 @@ import { parseModelPath } from "@/lib/models/path";
 import { sseEvent, type ModelStatus } from "@/lib/models/status";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 900;
+export const maxDuration = 3600;
 
 const err = (status: number, code: string, message: string, headers: Record<string, string> = {}) =>
   withApiCors(json({ error: { message, type: "c0mpute_error", code } }, status, headers));
@@ -45,7 +45,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string[] }>
       let last = "";
       const send = (chunk: string) => controller.enqueue(enc.encode(chunk));
       try {
-        while (!req.signal.aborted && Date.now() - started < 15 * 60_000) {
+        while (!req.signal.aborted && Date.now() - started < 60 * 60_000) {
           const s = await modelStatus(id).catch(() => null);
           if (s) {
             const line = JSON.stringify(s);
@@ -63,7 +63,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string[] }>
           } else send(": status unavailable\n\n");
           await new Promise((r) => setTimeout(r, 1000));
         }
-        if (Date.now() - started >= 15 * 60_000) send(sseEvent({ id, status: "error", error: "the install did not finish in 15 minutes" }, "error"));
+        if (Date.now() - started >= 60 * 60_000) send(sseEvent({ id, status: "error", error: "the install did not finish in an hour" }, "error"));
       } finally {
         controller.close();
       }

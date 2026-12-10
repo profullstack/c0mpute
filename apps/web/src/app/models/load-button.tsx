@@ -16,6 +16,9 @@ export type LoadState = {
 
 const mb = (b: number) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`);
 
+/** "40 s", "12 min", "3.5 h". */
+export const duration = (s: number) => (s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
+
 /** The line under a row while a model installs (pure, tested). */
 export function progressText(id: string, s: LoadState): string {
   const node = s.node ?? "a c0mpute node";
@@ -27,7 +30,7 @@ export function progressText(id: string, s: LoadState): string {
     const parts = [`Installing ${id} on ${node}…`];
     if (s.percent != null) parts.push(`${Math.round(s.percent)}%`);
     if (s.bytes_done != null && s.bytes_total != null) parts.push(`${mb(s.bytes_done)} / ${mb(s.bytes_total)}`);
-    if (s.eta_s != null) parts.push(`~${s.eta_s} s left`);
+    if (s.eta_s != null) parts.push(`~${duration(s.eta_s)} left`);
     if (s.source) parts.push(`from ${s.source}`);
     return parts.join(" · ");
   }

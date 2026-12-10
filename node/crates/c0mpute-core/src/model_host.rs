@@ -91,13 +91,23 @@ pub const MAX_TEXT_CHARS: usize = 32_768;
 /// 256 x 1024 dims as JSON is ~5 MB; sparse rows are smaller.
 pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 /// A job's budget on the worker: a cold model downloads first.
+/// Files at least this big are fetched over several connections at once.
+const RANGED_MIN: u64 = 32 * MIB;
+const RANGE_BYTES: u64 = 8 * MIB;
+const RANGE_CONNECTIONS: usize = 6;
+/// A download slower than this, measured over [`SLOW_WINDOW_MS`], moves to another node.
+const SLOW_BYTES_PER_S: u64 = 150 * 1024;
+const SLOW_WINDOW_MS: u64 = 60_000;
+/// How long a node that was too slow, or failed, is passed over for that model.
+const AVOID_TTL_MS: u64 = 30 * 60_000;
+
 const JOB_TIMEOUT: Duration = Duration::from_secs(14 * 60);
 /// One call into the Python worker (a load reads up to a few GB).
 const CALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 const RETRY_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 /// Free RAM a node keeps beside a model it loads.
-pub const RAM_MARGIN: u64 = 512 * MIB;
+pub const RAM_MARGIN: u64 = 2 * GIB;
 /// Free disk a node keeps beside the weights it downloads: the 20 GiB every
 /// c0mpute node leaves free, the same reserve storage and hosting stop at.
 pub const DISK_MARGIN: u64 = c0mpute_store::DEFAULT_MIN_FREE_BYTES;
@@ -1347,6 +1357,124 @@ fn url_path(p: &str) -> String {
         .join("/")
 }
 
+/// One byte range of `url` into the same range of `dest`. `false`: the server
+/// does not do ranges.
+async fn fetch_range(
+    url: &str,
+    dest: &Path,
+    start: u64,
+    end: u64,
+    done: &AtomicU64,
+    mine: &AtomicU64,
+) -> Result<bool> {
+    use tokio::io::AsyncSeekExt;
+    if free_disk() < DISK_MARGIN {
+        bail!("the disk is down to the space this node keeps free");
+    }
+    let mut pos = start;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let streamed: Result<Option<bool>> = async {
+            let mut resp = tokio::time::timeout(
+                Duration::from_secs(30),
+                http()
+                    .get(url)
+                    .header("range", format!("bytes={pos}-{}", end - 1))
+                    .send(),
+            )
+            .await
+            .with_context(|| format!("{url} stalled"))?
+            .with_context(|| format!("GET {url}"))?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::OK {
+                return Ok(Some(false));
+            }
+            if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                bail!("GET {url}: HTTP {status}");
+            }
+            let mut file = tokio::fs::OpenOptions::new().write(true).open(dest).await?;
+            file.seek(std::io::SeekFrom::Start(pos)).await?;
+            while pos < end {
+                let chunk = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
+                    .await
+                    .with_context(|| format!("{url} stalled"))??;
+                let Some(chunk) = chunk else { break };
+                let n = (chunk.len() as u64).min(end - pos);
+                file.write_all(&chunk[..n as usize]).await?;
+                // Tokio buffers: the bytes count once they are in the file.
+                file.flush().await?;
+                pos += n;
+                done.fetch_add(n, Ordering::Relaxed);
+                mine.fetch_add(n, Ordering::Relaxed);
+            }
+            Ok((pos >= end).then_some(true))
+        }
+        .await;
+        match streamed {
+            Ok(Some(ranged)) => return Ok(ranged),
+            Err(e) => {
+                let m = format!("{e:#}");
+                if attempt >= 8 || (m.contains("HTTP 4") && !m.contains("HTTP 429")) {
+                    return Err(e);
+                }
+            }
+            Ok(None) if attempt >= 8 => bail!("{url}: the stream kept ending early"),
+            Ok(None) => {}
+        }
+        tokio::time::sleep(Duration::from_secs(u64::from(attempt.min(5)))).await;
+    }
+}
+
+/// `url` into `dest` over [`RANGE_CONNECTIONS`] connections (many hosts cap
+/// each connection). `false`: the server does not do ranges; nothing counted.
+async fn download_ranged(url: &str, dest: &Path, size: u64, done: &AtomicU64) -> Result<bool> {
+    use futures::StreamExt;
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::File::create(dest).await?.set_len(size).await?;
+    let mine = AtomicU64::new(0);
+    let counted = &mine;
+    let out: Result<bool> = async {
+        // The first range alone, to learn whether the server does ranges.
+        let first = RANGE_BYTES.min(size);
+        if !fetch_range(url, dest, 0, first, done, counted).await? {
+            return Ok(false);
+        }
+        let starts: Vec<u64> = (first..size).step_by(RANGE_BYTES as usize).collect();
+        let mut parts = futures::stream::iter(
+            starts
+                .into_iter()
+                .map(|a| fetch_range(url, dest, a, (a + RANGE_BYTES).min(size), done, counted)),
+        )
+        .buffer_unordered(RANGE_CONNECTIONS);
+        while let Some(r) = parts.next().await {
+            if !r? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    .await;
+    if !matches!(out, Ok(true)) {
+        done.fetch_sub(mine.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+    out
+}
+
+async fn sha256_file(path: &Path) -> Result<String> {
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        let mut f = std::fs::File::open(&p)?;
+        std::io::copy(&mut f, &mut h)?;
+        Ok(hex::encode(h.finalize()))
+    })
+    .await?
+}
+
 /// Stream `url` to `dest`, adding to `done`; checks the size and, when
 /// given, the blake3 or sha256 of the bytes.
 async fn download(
@@ -1358,6 +1486,21 @@ async fn download(
     done: &AtomicU64,
 ) -> Result<u64> {
     use sha2::Digest;
+    if let Some(size) = size.filter(|s| *s >= RANGED_MIN)
+        && download_ranged(url, dest, size, done).await?
+    {
+        if let Some(want) = blake3_hex
+            && blake3_file(dest).await? != want
+        {
+            bail!("{url}: blake3 does not match the committed hash");
+        }
+        if let Some(want) = sha256_hex
+            && sha256_file(dest).await? != want
+        {
+            bail!("{url}: sha256 does not match Hugging Face's");
+        }
+        return Ok(size);
+    }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -1649,7 +1792,23 @@ async fn ensure_weights(
         info!(model = %id, "models: pruning least recently used weights");
         let _ = tokio::fs::remove_dir_all(weights_dir(&id)).await;
     }
-    let free = free_disk();
+    // What the other installs running here have yet to write is already spoken for.
+    let promised: u64 = host()
+        .lock()
+        .map(|h| {
+            h.loading
+                .iter()
+                .filter(|(id, t)| **id != model.id && t.phase == "downloading")
+                .map(|(id, t)| {
+                    t.total
+                        .or_else(|| self::model(id).map(|m| m.bytes))
+                        .unwrap_or(0)
+                        .saturating_sub(t.done.load(Ordering::Relaxed))
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+    let free = free_disk().saturating_sub(promised);
     if free < need.saturating_add(DISK_MARGIN) {
         bail!(
             "not enough disk for {}: it needs {:.1} GB and this node has {:.1} GB free",
@@ -1803,6 +1962,17 @@ async fn unload_warm(id: &str) {
     }
 }
 
+/// Takes a model off the loading list however its load ends, even when the
+/// load is dropped part way: otherwise it would read "installing" for ever.
+struct LoadingGuard(&'static str);
+impl Drop for LoadingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut h) = host().lock() {
+            h.loading.remove(self.0);
+        }
+    }
+}
+
 /// Load `model` into the worker (downloading it first if needed). Single
 /// flight: a second call for the same model waits for the first.
 pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
@@ -1859,6 +2029,7 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
             },
         );
     }
+    let _loading = LoadingGuard(&model.id);
     let result = async {
         let (dir, source) = ensure_weights(model, &config, done.clone()).await?;
         set_tracker(&model.id, |t| t.phase = "loading");
@@ -2049,6 +2220,26 @@ impl NodeState {
     }
 }
 
+impl NodeState {
+    /// (RAM, disk) the installs running on it have yet to take.
+    fn promised(&self) -> (u64, u64) {
+        self.models
+            .iter()
+            .filter(|m| m.state == ModelStatus::Loading)
+            .filter_map(|s| model(&s.id).map(|m| (s, m)))
+            .fold((0, 0), |(ram, disk), (s, m)| {
+                let left = if s.phase.as_deref() == Some("loading") {
+                    0
+                } else {
+                    s.bytes_total
+                        .unwrap_or(m.bytes)
+                        .saturating_sub(s.bytes_done.unwrap_or(0))
+                };
+                (ram + m.ram_estimate(), disk + left)
+            })
+    }
+}
+
 /// This node's state now.
 pub fn node_state() -> NodeState {
     let cap = config_now().ram_cap(total_ram());
@@ -2164,7 +2355,8 @@ fn gb(b: u64) -> String {
 /// 3. Otherwise a node it fits on: the RAM cap holds the model and the box
 ///    has the model's RAM plus a margin free (counting warm models it may
 ///    unload), and the disk holds the weights (unless they are cached there).
-///    Ranked: weights already cached, fits without unloading anything, least
+///    Room other installs there will take counts as taken.
+///    Ranked: weights already cached, disk room to spare, fits without unloading anything, least
 ///    busy, most free RAM.
 ///
 /// Errors say in plain words why nothing fits.
@@ -2191,28 +2383,42 @@ pub fn select_node(
     }
     let need = model.ram_estimate();
     let disk = mirror(id).map(Mirror::bytes).unwrap_or(model.bytes);
-    let mut fits: Vec<(bool, bool, u32, std::cmp::Reverse<u64>, &String)> = nodes
+    let mut fits: Vec<(bool, bool, bool, u32, std::cmp::Reverse<u64>, &String)> = nodes
         .iter()
         .filter_map(|(p, s)| {
+            // Room the installs already running there will take.
+            let (ram_taken, disk_taken) = s.promised();
+            let ram_free = s.ram_free.saturating_sub(ram_taken);
+            let disk_free = s.disk_free.saturating_sub(disk_taken);
+            let ram_used = s.ram_used.saturating_add(ram_taken);
             let cached = s.status_of(id) == ModelStatus::Cached;
             if s.ram_cap < need {
                 return None;
             }
             // Unloading every warm model hands its RAM back.
-            if s.ram_free.saturating_add(s.ram_used) < need.saturating_add(RAM_MARGIN) {
+            if ram_free.saturating_add(s.ram_used) < need.saturating_add(RAM_MARGIN) {
                 return None;
             }
-            if !cached && s.disk_free < disk.saturating_add(DISK_MARGIN) {
+            if !cached && disk_free < disk.saturating_add(DISK_MARGIN) {
                 return None;
             }
-            let no_evict = s.ram_cap.saturating_sub(s.ram_used) >= need
-                && s.ram_free >= need.saturating_add(RAM_MARGIN);
-            Some((!cached, !no_evict, s.busy, std::cmp::Reverse(s.ram_free), p))
+            let no_evict = s.ram_cap.saturating_sub(ram_used) >= need
+                && ram_free >= need.saturating_add(RAM_MARGIN);
+            // A disk close to the space it keeps free is the last choice.
+            let disk_tight = !cached && disk_free < disk.saturating_add(2 * DISK_MARGIN);
+            Some((
+                !cached,
+                disk_tight,
+                !no_evict,
+                s.busy,
+                std::cmp::Reverse(ram_free),
+                p,
+            ))
         })
         .collect();
     fits.sort();
     if let Some(best) = fits.first() {
-        return Ok(Pick::Install(best.4.clone()));
+        return Ok(Pick::Install(best.5.clone()));
     }
     let most_ram = nodes
         .iter()
@@ -2243,7 +2449,15 @@ struct Pending {
 pub struct Board {
     nodes: Arc<std::sync::RwLock<HashMap<String, (NodeState, u64)>>>,
     pending: Arc<std::sync::RwLock<HashMap<String, Pending>>>,
+    /// model -> the node this bridge's own running load is on.
+    active: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    /// (node, model) -> when its download-speed window opened, the bytes then.
+    speed: Arc<std::sync::RwLock<SpeedWindows>>,
+    /// (node, model) -> when it was found too slow or failed.
+    avoid: Arc<std::sync::RwLock<HashMap<(String, String), u64>>>,
 }
+
+type SpeedWindows = HashMap<(String, String), (u64, u64)>;
 
 /// A node's state is dropped this long after its last message.
 pub const BOARD_TTL_MS: u64 = 90_000;
@@ -2287,6 +2501,7 @@ impl Board {
             .name
             .as_deref()
             .and_then(crate::capabilities::sanitize_node_name);
+        self.watch_speed(peer, &state, now_ms);
         // The node now reports a load this bridge started: its own word wins.
         if let Ok(mut p) = self.pending.write() {
             p.retain(|id, pend| {
@@ -2301,6 +2516,92 @@ impl Board {
             b.insert(peer.to_string(), (state, now_ms));
             b.retain(|_, (_, at)| now_ms.saturating_sub(*at) < BOARD_TTL_MS);
         }
+    }
+
+    /// Mark a node too slow for a model when its download crawls for a whole window.
+    fn watch_speed(&self, peer: &str, state: &NodeState, now_ms: u64) {
+        let mut slow = Vec::new();
+        if let Ok(mut sp) = self.speed.write() {
+            sp.retain(|(p, id), _| {
+                p != peer
+                    || state
+                        .models
+                        .iter()
+                        .any(|m| m.id == *id && m.phase.as_deref() == Some("downloading"))
+            });
+            for m in &state.models {
+                let (Some("downloading"), Some(done)) = (m.phase.as_deref(), m.bytes_done) else {
+                    continue;
+                };
+                let win = sp
+                    .entry((peer.to_string(), m.id.clone()))
+                    .or_insert((now_ms, done));
+                if done < win.1 {
+                    *win = (now_ms, done); // started over from another source
+                }
+                let ms = now_ms.saturating_sub(win.0);
+                if ms >= SLOW_WINDOW_MS {
+                    let left = m.bytes_total.unwrap_or(u64::MAX).saturating_sub(done);
+                    // One that is nearly there is left to finish.
+                    if (done - win.1) * 1000 / ms < SLOW_BYTES_PER_S && left > SLOW_BYTES_PER_S * 60
+                    {
+                        slow.push(m.id.clone());
+                    }
+                    *win = (now_ms, done);
+                }
+            }
+        }
+        for id in slow {
+            warn!(model = %id, peer, "models board: the download there is too slow");
+            self.avoid(&id, peer, now_ms);
+        }
+    }
+
+    /// Pass `peer` over for `model_id` for a while.
+    pub fn avoid(&self, model_id: &str, peer: &str, now_ms: u64) {
+        if let Ok(mut a) = self.avoid.write() {
+            a.retain(|_, at| now_ms.saturating_sub(*at) < AVOID_TTL_MS);
+            a.insert((peer.to_string(), model_id.to_string()), now_ms);
+        }
+    }
+
+    pub fn avoided(&self, model_id: &str, peer: &str, now_ms: u64) -> bool {
+        self.avoid.read().is_ok_and(|a| {
+            a.get(&(peer.to_string(), model_id.to_string()))
+                .is_some_and(|at| now_ms.saturating_sub(*at) < AVOID_TTL_MS)
+        })
+    }
+
+    /// Another node to move `model_id` to, when one fits that was not slow and did not fail.
+    pub fn alternative(&self, model_id: &str, now_ms: u64) -> Option<Pick> {
+        let nodes: Vec<_> = self
+            .nodes_for(model_id, now_ms)
+            .into_iter()
+            .filter(|(p, s)| {
+                s.status_of(model_id) == ModelStatus::Warm || !self.avoided(model_id, p, now_ms)
+            })
+            .collect();
+        select_node(model(model_id)?, &nodes).ok()
+    }
+
+    /// The fresh nodes, with the loads started here that they do not report yet.
+    fn nodes_for(&self, model_id: &str, now_ms: u64) -> Vec<(String, NodeState)> {
+        let mut nodes = self.fresh(now_ms);
+        let ids: Vec<String> = self
+            .pending
+            .read()
+            .map(|p| p.keys().filter(|id| *id != model_id).cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            if let Some(p) = self.pending(&id, now_ms)
+                && p.error.is_none()
+                && let Some((_, s)) = nodes.iter_mut().find(|(n, _)| *n == p.peer)
+                && s.status_of(&id) == ModelStatus::Cold
+            {
+                s.models.push(ModelState::plain(&id, ModelStatus::Loading));
+            }
+        }
+        nodes
     }
 
     fn fresh(&self, now_ms: u64) -> Vec<(String, NodeState)> {
@@ -2342,6 +2643,7 @@ impl Board {
         m.hostable()?;
         if let Some(p) = self.pending(model_id, now_ms)
             && p.error.is_none()
+            && !self.avoided(model_id, &p.peer, now_ms)
         {
             let nodes = self.fresh(now_ms);
             if !nodes
@@ -2351,11 +2653,18 @@ impl Board {
                 return Ok(Pick::Loading(p.peer));
             }
         }
-        select_node(m, &self.fresh(now_ms))
+        // Nodes that were slow or failed only when nothing else fits.
+        match self.alternative(model_id, now_ms) {
+            Some(p) => Ok(p),
+            None => select_node(m, &self.nodes_for(model_id, now_ms)),
+        }
     }
 
     /// The bridge started a load of `model_id` on `peer`.
     pub fn begin_load(&self, model_id: &str, peer: &str, now_ms: u64) {
+        if let Ok(mut a) = self.active.write() {
+            a.insert(model_id.to_string(), peer.to_string());
+        }
         if let Ok(mut p) = self.pending.write() {
             p.insert(
                 model_id.to_string(),
@@ -2370,6 +2679,25 @@ impl Board {
 
     /// The load job ended: `Err` keeps the reason to show for a while.
     pub fn end_load(&self, model_id: &str, outcome: std::result::Result<(), String>, now_ms: u64) {
+        let on = self
+            .active
+            .write()
+            .ok()
+            .and_then(|mut a| a.remove(model_id));
+        // The job ended but the node says it is still installing: its own word wins.
+        if outcome.is_err()
+            && let Some(peer) = on
+            && !self.avoided(model_id, &peer, now_ms)
+            && self
+                .fresh(now_ms)
+                .iter()
+                .any(|(p, s)| *p == peer && s.status_of(model_id) == ModelStatus::Loading)
+        {
+            if let Ok(mut p) = self.pending.write() {
+                p.remove(model_id);
+            }
+            return;
+        }
         if let Ok(mut p) = self.pending.write() {
             match outcome {
                 Ok(()) => {
@@ -2430,6 +2758,12 @@ impl Board {
         let mut cached = 0usize;
         let mut loading = Vec::new();
         let mut node_error = None;
+        let mut slow_on = None;
+        let active = self
+            .active
+            .read()
+            .ok()
+            .and_then(|a| a.get(model_id).cloned());
         for (peer, s) in self.fresh(now_ms) {
             let Some(m) = s.models.iter().find(|m| m.id == model_id) else {
                 continue;
@@ -2441,6 +2775,15 @@ impl Board {
             match m.state {
                 ModelStatus::Warm => warm.push(node),
                 ModelStatus::Cached => cached += 1,
+                // Too slow and nobody is waiting on it: not an install to follow.
+                ModelStatus::Loading
+                    if self.avoided(model_id, &peer, now_ms)
+                        && active.as_deref() != Some(peer.as_str()) =>
+                {
+                    slow_on = Some(format!(
+                        "the download on {node} is too slow; try again to use another node"
+                    ));
+                }
                 ModelStatus::Loading => loading.push(json!({
                     "node": node, "peer": peer, "phase": m.phase, "source": m.source,
                     "bytes_done": m.bytes_done, "bytes_total": m.bytes_total,
@@ -2461,7 +2804,7 @@ impl Board {
             // Started here; the node has not reported it yet.
             loading.push(json!({"node": self.node_label(&p.peer, now_ms), "peer": p.peer, "phase": "starting"}));
         }
-        let error = pending.and_then(|p| p.error).or(node_error);
+        let error = pending.and_then(|p| p.error).or(node_error).or(slow_on);
         let status = if !warm.is_empty() {
             "warm"
         } else if !loading.is_empty() {
@@ -2591,7 +2934,15 @@ pub fn spawn_load_runner(
                     if !healthy() {
                         bail!("the model host runtime is not running on this node");
                     }
-                    let result = match tokio::time::timeout(JOB_TIMEOUT, ensure_warm(m)).await {
+                    let result = match tokio::time::timeout(
+                        JOB_TIMEOUT,
+                        // Its own task: a job that times out or is cancelled
+                        // does not throw the download away.
+                        tokio::spawn(ensure_warm(m)),
+                    )
+                    .await
+                    .map(|r| r.unwrap_or_else(|e| Err(anyhow!("the load crashed: {e}"))))
+                    {
                         Ok(Ok(l)) => json!({"v": 1, "ok": true, "model": m.id, "response": {
                             "status": l.status, "model": m.id, "source": l.source, "duration_ms": l.duration_ms,
                             "node": crate::capabilities::node_name(),
@@ -3040,7 +3391,7 @@ mod tests {
         // A node whose free RAM only fits once it unloads its warm models still
         // fits, but ranks after one that fits as it is.
         let tight = node("tight", 12 * GIB, 6 * GIB, need - GIB, 200 * GIB, 0, vec![]);
-        let loose = node("loose", 12 * GIB, 0, need + GIB, 200 * GIB, 3, vec![]);
+        let loose = node("loose", 12 * GIB, 0, need + 3 * GIB, 200 * GIB, 3, vec![]);
         assert_eq!(
             select_node(big, &[("pTight".into(), tight.clone())]),
             Ok(Pick::Install("pTight".into()))
@@ -3132,6 +3483,120 @@ mod tests {
         );
         // Stale nodes drop out.
         assert!(b.warm_peers(id, 4_000 + BOARD_TTL_MS + 1).is_empty());
+    }
+
+    #[test]
+    fn a_crawling_download_moves_to_another_node() {
+        let b = Board::default();
+        let id = "opensearch-project/opensearch-neural-sparse-encoding-v1";
+        let mk = |n: &str, ram: u64| node(n, 8 * GIB, 0, ram * GIB, 100 * GIB, 0, vec![]);
+        let crawl = |done: u64| {
+            let mut st = ModelState::plain(id, ModelStatus::Loading);
+            st.phase = Some("downloading".into());
+            st.bytes_done = Some(done);
+            st.bytes_total = Some(500 * MIB);
+            let mut n = mk("slow.example", 20);
+            n.models = vec![st];
+            n
+        };
+        for t in [0, 30_000, 61_000] {
+            b.observe("slow", crawl(MIB + t * 22), t); // 22 KB/s
+            b.observe("other", mk("other.example", 10), t);
+        }
+        assert!(b.avoided(id, "slow", 61_000));
+        assert_eq!(
+            b.alternative(id, 61_000),
+            Some(Pick::Install("other".into()))
+        );
+        assert_eq!(b.select(id, 61_000), Ok(Pick::Install("other".into())));
+        // Nobody waits on the slow one: it reads as failed, so a person can retry.
+        let v = b.model_view(id, 61_000);
+        assert_eq!(v["status"], "error");
+        assert!(v["error"].as_str().unwrap().contains("too slow"));
+        // The retry shows the new node, not the old one's progress.
+        b.begin_load(id, "other", 62_000);
+        let v = b.model_view(id, 62_000);
+        assert_eq!(v["loading"].as_array().unwrap().len(), 1);
+        assert_eq!(v["loading"][0]["node"], "other.example");
+        // A healthy download is left alone.
+        let f = Board::default();
+        for t in [0, 30_000, 61_000] {
+            f.observe("slow", crawl(t * 1024), t); // 1 MB/s
+        }
+        assert!(!f.avoided(id, "slow", 61_000));
+        // With no other node, the slow one is still better than none.
+        let only = Board::default();
+        only.observe("slow", crawl(0), 0);
+        only.avoid(id, "slow", 0);
+        assert_eq!(only.alternative(id, 1), None);
+        assert_eq!(only.select(id, 1), Ok(Pick::Loading("slow".into())));
+    }
+
+    #[test]
+    fn installs_already_running_count_as_room_taken() {
+        let m = model("BAAI/bge-reranker-v2-m3").unwrap();
+        let mut a = node("a", 12 * GIB, 0, 20 * GIB, 100 * GIB, 0, vec![]);
+        // Room for one such download above the 20 GB kept free, not for two.
+        a.disk_free = DISK_MARGIN + m.bytes + MIB;
+        assert!(select_node(m, &[("a".into(), a.clone())]).is_ok());
+        a.models = vec![ModelState::plain("BAAI/bge-m3", ModelStatus::Loading)];
+        assert!(select_node(m, &[("a".into(), a)]).is_err());
+        // A nearly full disk is the last choice, even with more RAM.
+        let tight = node("t", 12 * GIB, 0, 30 * GIB, 25 * GIB, 0, vec![]);
+        let spare = node("s", 12 * GIB, 0, 10 * GIB, 200 * GIB, 0, vec![]);
+        assert_eq!(
+            select_node(m, &[("t".into(), tight), ("s".into(), spare)]),
+            Ok(Pick::Install("s".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn ranged_download_is_byte_exact_and_falls_back() {
+        use axum::http::{HeaderMap, StatusCode};
+        if free_disk() < DISK_MARGIN {
+            return; // the download rightly refuses on a full disk
+        }
+        let data: Arc<Vec<u8>> = Arc::new(
+            (0..40 * MIB as usize)
+                .map(|i| ((i * 31) >> 3) as u8)
+                .collect(),
+        );
+        let (d1, d2) = (data.clone(), data.clone());
+        let app = axum::Router::new()
+            .route(
+                "/r",
+                axum::routing::get(move |h: HeaderMap| async move {
+                    let r = h["range"].to_str().unwrap().to_string();
+                    let (a, b) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                    let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                    (StatusCode::PARTIAL_CONTENT, d1[a..=b].to_vec())
+                }),
+            )
+            .route(
+                "/plain",
+                axum::routing::get(move || async move { d2.to_vec() }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let dir = tempfile::tempdir().unwrap();
+        let want = blake3::hash(&data).to_hex().to_string();
+        let size = data.len() as u64;
+        for p in ["r", "plain"] {
+            let done = AtomicU64::new(0);
+            let url = format!("http://{at}/{p}");
+            let n = download(
+                &url,
+                &dir.path().join(p),
+                Some(size),
+                Some(&want),
+                None,
+                &done,
+            )
+            .await
+            .unwrap();
+            assert_eq!((n, done.load(Ordering::Relaxed)), (size, size), "{p}");
+        }
     }
 
     /// The real runtime: installs the pinned venv, loads the default warm set
