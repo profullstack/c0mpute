@@ -71,7 +71,7 @@ describe("/models page", () => {
     expect(html).not.toContain("Install on demand");
     const warm = buildCatalog({ ids: [] }, new Date(0), CATALOG, true, undefined, { "sentence-transformers/all-MiniLM-L6-v2": { status: "warm", warm_nodes: 2 } });
     expect(n(renderToStaticMarkup(createElement(CatalogView, { catalog: warm, liveOk: true })))).toBe(MODELS.length - 1);
-    expect(signInUrl("sparse")).toBe("/api/auth/coinpay/login?next=%2Fmodels%23sparse");
+    expect(signInUrl("sparse")).toBe("/signin?next=%2Fmodels%23sparse");
   });
 
   test("never lists an excluded (non-commercial or gated) model", () => {

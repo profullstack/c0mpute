@@ -58,7 +58,7 @@ const pending = {
 };
 
 /** Where a signed-out click goes: sign in, then back to the model's section. */
-export const signInUrl = (section: string) => `/api/auth/coinpay/login?next=${encodeURIComponent(`/models#${section}`)}`;
+export const signInUrl = (section: string) => `/signin?next=${encodeURIComponent(`/models#${section}`)}`;
 
 /** What the button says for a model's status. */
 export const buttonLabel = (status: string) => (status === "loading" ? "Show install progress" : status === "error" ? "Try install again" : "Install");
