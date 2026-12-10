@@ -205,6 +205,15 @@ enum Sub {
         #[arg(long, conflicts_with = "gateway")]
         direct: bool,
     },
+    /// Drive a running browser session, one command per argument:
+    /// `c0mpute rent drive <id> "goto example.com" "snapshot -i"`, then act on
+    /// the refs it lists: `c0mpute rent drive <id> "click @e3"`. Stops at the
+    /// first that fails. All commands: https://c0mpute.com/browser.md
+    Drive {
+        id: String,
+        #[arg(required = true, value_name = "COMMAND")]
+        commands: Vec<String>,
+    },
     /// Serve a running browser session as a local Chrome DevTools endpoint:
     /// point Puppeteer (browserURL), Playwright (connectOverCDP) or any CDP
     /// client at http://<listen>. End to end over the c0mpute network.
@@ -617,6 +626,21 @@ pub async fn run(args: &[String]) -> Result<()> {
                 }
             }
             println!("your sessions start with: {}", if enabled.is_empty() { "no plugins".to_string() } else { enabled.join(", ") });
+            Ok(())
+        }
+        Sub::Drive { id, commands } => {
+            let v = call(&url, &key, reqwest::Method::POST, &format!("/api/v1/rentals/{}/browser", enc(&id)), Some(json!({"commands": commands}))).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+            for s in v["steps"].as_array().into_iter().flatten() {
+                if s["ok"].as_bool() != Some(true) {
+                    bail!("{}", s["error"].as_str().unwrap_or("failed"));
+                }
+                if !cli.json {
+                    println!("{}", s["text"].as_str().unwrap_or(""));
+                }
+            }
             Ok(())
         }
         Sub::Cdp { id, listen, view } => {

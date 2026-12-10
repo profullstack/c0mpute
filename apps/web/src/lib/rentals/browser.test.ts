@@ -173,6 +173,16 @@ describe("browser sessions (DIP 0041)", () => {
     const nav = await rentalTool("browser_navigate", { id: yes.id, url: "https://example.com" }, buyer, svc);
     expect(nav.isError).toBe(true);
     expect(nav.text).toContain("not_running");
+    for (const [tool, args] of [["browser_snapshot", {}], ["browser_run", { commands: ["snapshot -i"] }], ["browser_click", { target: "@e1" }]] as const) {
+      const r = await rentalTool(tool, { id: yes.id, ...args }, buyer, svc);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("not_running");
+    }
+    const other = await rentalTool("browser_run", { id: yes.id, commands: ["get url"] }, { ...buyer, id: "someone-else" }, svc);
+    expect(other.isError).toBe(true);
+    expect(other.text).not.toContain("not_running");
+    expect((await rentalTool("browser_run", { id: yes.id, commands: ["rm -rf /"] }, buyer, svc)).text).toContain("unknown command");
+    expect((await rentalTool("browser_run", { id: yes.id, commands: ["help"] }, buyer, svc)).text).toContain("snapshot");
     expect((await rentalTool("browser_navigate", { id: yes.id, url: "javascript:alert(1)" }, buyer, svc)).isError).toBe(true);
   });
 });

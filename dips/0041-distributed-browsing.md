@@ -10,7 +10,7 @@ c0mpute.com starts a headless TronBrowser (Chromium) on a c0mpute node for a buy
   back and forward, mouse, touch, keyboard),
 - shares a **watch-only link** that cannot click, type or navigate,
 - drives it **from code** over the Chrome DevTools Protocol: `c0mpute rent cdp <id>` serves a local CDP endpoint
-  (Puppeteer `browserURL`, Playwright `connectOverCDP`), or the MCP tools `start_browser`, `browser_navigate`,
+  (Puppeteer `browserURL`, Playwright `connectOverCDP`), or the MCP tools `start_browser`, `browser_navigate`, `browser_snapshot`, `browser_run`,
   `browser_screenshot`, `browser_click`, `browser_type`, `browser_text` (plus `rental_status`, `stop_rental`).
 
 Surfaces: web `/rent/browser`, `/browse`; API `POST /api/v1/rentals {kind: "browser", minutes}` (the DIP 0038
