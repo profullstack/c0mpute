@@ -91,6 +91,7 @@ impl Workload {
         Workload::CrackRun,
         Workload::Model(crate::model_host::Task::Encode),
         Workload::Model(crate::model_host::Task::Score),
+        Workload::Model(crate::model_host::Task::Extract),
         Workload::ModelLoad,
     ];
 

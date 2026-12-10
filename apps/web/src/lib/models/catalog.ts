@@ -118,7 +118,8 @@ const TASK_LABEL: Record<SectionId, string> = {
 
 /** The endpoint a hosted model is called through. */
 function endpointOf(m: CatalogModel): string {
-  if (m.family === "rerank") return "POST /v1/rerank";
+  if (m.family === "rerank" || m.family === "colbert") return "POST /v1/rerank";
+  if (m.tasks.includes("extract")) return "POST /v1/extract";
   if (m.family === "dense" || m.family === "sparse") return m.tasks.includes("score") && m.family === "dense" ? "POST /v1/embeddings, /v1/rerank" : "POST /v1/embeddings";
   return "coming soon";
 }
@@ -140,7 +141,8 @@ const usd = (n: number) => `$${n.toFixed(n < 0.1 ? 3 : 2)}`;
 /** The price line for a hosted model. */
 export function hostedPrice(m: CatalogModel, r: Rates = DEFAULT_RATES): string {
   const f = (n: number) => `$${n.toFixed(2)}`;
-  return m.family === "rerank" ? `${f(r.scorePerM)} / 1M tokens` : `${f(r.encodePerM)} / 1M tokens`;
+  const rate = m.family === "rerank" || m.family === "colbert" ? r.scorePerM : m.tasks.includes("extract") ? r.extractPerM : r.encodePerM;
+  return `${f(rate)} / 1M tokens`;
 }
 
 export function hostedRows(list: ModelCatalog = CATALOG, live = HOSTING_LIVE, rates: Rates = DEFAULT_RATES, status: StatusMap | null = null): Row[] {

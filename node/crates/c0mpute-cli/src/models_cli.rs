@@ -131,6 +131,7 @@ pub fn row_matches_task(row: &Value, task: &str) -> bool {
         "chat" => endpoint.contains("/chat/completions"),
         "encode" => endpoint.contains("/embeddings"),
         "score" => endpoint.contains("/rerank"),
+        "extract" => endpoint.contains("/extract"),
         _ => false,
     }
 }

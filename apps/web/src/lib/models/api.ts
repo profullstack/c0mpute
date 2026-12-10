@@ -4,7 +4,8 @@
 // jobs bridge, the balance read and the charge (lib/models/hosting.ts).
 //
 //   POST /v1/embeddings   OpenAI-compatible -> models.encode (dense or sparse)
-//   POST /v1/rerank       Cohere/Jina-style -> models.score
+//   POST /v1/rerank       Cohere/Jina-style -> models.score (rerankers, dense, ColBERT)
+//   POST /v1/extract      texts + labels -> models.extract (GLiNER spans, zero-shot labels)
 //
 // Billing: one Infernet usage charge per successful call (kind "models.call"),
 // provider c0mpute:<the worker's peer id>, so the node that served it earns.
@@ -22,8 +23,8 @@ export type ModelCatalog = { version: number; models: CatalogModel[]; excluded: 
 
 export const CATALOG = catalog as ModelCatalog;
 
-/** Families this release hosts (DIP 0058 phase 1). */
-export const BUILT: Family[] = ["dense", "rerank", "sparse"];
+/** Families this release hosts (DIP 0058). */
+export const BUILT: Family[] = ["dense", "rerank", "sparse", "colbert", "gliner", "zero-shot"];
 export const PHASE: Record<Family, 1 | 2 | 3> = { dense: 1, rerank: 1, sparse: 1, colbert: 2, image: 2, gliner: 2, "zero-shot": 2, "visual-document": 3, detection: 3, ocr: 3, speech: 3 };
 
 /** Hosted now: a built family and not refused. */
@@ -40,14 +41,17 @@ export const MAX_SCORE_ITEMS = 1000;
 export const MAX_REQUEST_BYTES = 1024 * 1024 - 4096;
 const MIN_CHARGE_USD = 0.000001;
 
-export type Rates = { encodePerM: number; scorePerM: number };
+export const MAX_EXTRACT_ITEMS = 32;
+export const MAX_LABELS = 50;
+
+export type Rates = { encodePerM: number; scorePerM: number; extractPerM: number };
 
 /**
  * Default prices (USD): embeddings (dense and sparse) $0.02 / 1M input
- * tokens, rerank $0.03 / 1M. Env overrides: C0MPUTE_MODELS_ENCODE_PER_M,
- * C0MPUTE_MODELS_SCORE_PER_M.
+ * tokens, rerank $0.03 / 1M, extraction $0.05 / 1M. Env overrides:
+ * C0MPUTE_MODELS_{ENCODE,SCORE,EXTRACT}_PER_M.
  */
-export const DEFAULT_RATES: Rates = { encodePerM: 0.02, scorePerM: 0.03 };
+export const DEFAULT_RATES: Rates = { encodePerM: 0.02, scorePerM: 0.03, extractPerM: 0.05 };
 
 export function ratesFrom(env: (k: string) => string): Rates {
   const n = (k: string, d: number) => {
@@ -57,23 +61,26 @@ export function ratesFrom(env: (k: string) => string): Rates {
   return {
     encodePerM: n("C0MPUTE_MODELS_ENCODE_PER_M", DEFAULT_RATES.encodePerM),
     scorePerM: n("C0MPUTE_MODELS_SCORE_PER_M", DEFAULT_RATES.scorePerM),
+    extractPerM: n("C0MPUTE_MODELS_EXTRACT_PER_M", DEFAULT_RATES.extractPerM),
   };
 }
 
 /** What one call costs: tokens at the task rate, at least one micro-dollar. */
-export function costUsd(task: "encode" | "score", tokens: number, r: Rates): number {
-  const c = (tokens * (task === "encode" ? r.encodePerM : r.scorePerM)) / 1e6;
+export function costUsd(task: Task, tokens: number, r: Rates): number {
+  const c = (tokens * { encode: r.encodePerM, score: r.scorePerM, extract: r.extractPerM }[task]) / 1e6;
   return Math.max(MIN_CHARGE_USD, Math.round(c * 1e6) / 1e6);
 }
 
 export type EncodeCall = { task: "encode"; model: CatalogModel; spec: { v: 1; model: string; texts: string[]; input_type?: "query" | "document" }; encoding: "float" | "base64" };
 export type ScoreCall = { task: "score"; model: CatalogModel; spec: { v: 1; model: string; query: string; documents: string[] }; topN: number; returnDocuments: boolean };
-export type Call = EncodeCall | ScoreCall;
+export type ExtractCall = { task: "extract"; model: CatalogModel; spec: { v: 1; model: string; texts: string[]; labels: string[]; threshold?: number; multi_label?: boolean } };
+export type Call = EncodeCall | ScoreCall | ExtractCall;
 
 /** Rough tokens (chars / 4): the balance check before the job; the node reports the real count. */
 export function estimateTokens(call: Call): number {
   const t = (s: string) => Math.ceil(s.length / 4);
   if (call.task === "encode") return call.spec.texts.reduce((n, s) => n + t(s), 0);
+  if (call.task === "extract") return call.spec.texts.reduce((n, s) => n + t(s) + call.spec.labels.reduce((k, l) => k + t(l), 0), 0);
   return call.spec.documents.reduce((n, d) => n + t(d) + t(call.spec.query), 0);
 }
 
@@ -86,14 +93,16 @@ export function billedTokens(call: Call, result: Record<string, unknown>): numbe
 type Parsed<T> = { ok: true; value: T } | { ok: false; status: number; error: string };
 const bad = (error: string, status = 400): { ok: false; status: number; error: string } => ({ ok: false, status, error });
 
-function pickModel(raw: unknown, task: "encode" | "score"): Parsed<CatalogModel> {
+function pickModel(raw: unknown, task: Task): Parsed<CatalogModel> {
   if (typeof raw !== "string" || !raw) return bad("model is required (see https://c0mpute.com/models)");
   const any = catalogModel(raw);
   if (!any) return bad(`model ${JSON.stringify(raw)} is not served on c0mpute; see https://c0mpute.com/models`, 404);
   if (any.refused) return bad(`${raw} is not hosted: ${any.refused}`, 422);
   if (!BUILT.includes(any.family)) return bad(`${raw} is a ${any.family} model; c0mpute hosts that family from phase ${PHASE[any.family]} (coming soon)`, 422);
+  if (any.tasks.includes("extract") && task !== "extract") return bad(`${raw} extracts; call it with /v1/extract`);
   if (!any.tasks.includes(task)) return bad(`model ${raw} does not do ${task} (it does ${any.tasks.join(", ")})`);
   if (task === "encode" && any.family === "rerank") return bad(`${raw} is a reranker; call it with /v1/rerank`);
+  if (task === "encode" && any.family === "colbert") return bad(`${raw} is a multi-vector model; call it with /v1/rerank`);
   if (task === "score" && any.family === "sparse") return bad(`${raw} is a sparse encoder; call it with /v1/embeddings`);
   return { ok: true, value: any };
 }
@@ -139,7 +148,36 @@ export function parseRerank(body: unknown): Parsed<ScoreCall> {
   };
 }
 
-export const workloadFor = (call: Call) => (call.task === "encode" ? "models.encode" : "models.score");
+/** /v1/extract: { model, input: string | string[], labels: string[], threshold?, multi_label? }. */
+export function parseExtract(body: unknown): Parsed<ExtractCall> {
+  const b = (body && typeof body === "object" && !Array.isArray(body) ? body : null) as Record<string, unknown> | null;
+  if (!b) return bad("a JSON object is required");
+  const model = pickModel(b.model, "extract");
+  if (!model.ok) return model;
+  const strings = (v: unknown) => (Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === "string" && s.trim()) ? (v as string[]) : null);
+  const texts = strings(typeof b.input === "string" ? [b.input] : b.input);
+  if (!texts || texts.length > MAX_EXTRACT_ITEMS) return bad(`input must be a string or 1 to ${MAX_EXTRACT_ITEMS} strings`);
+  const labels = strings(b.labels);
+  if (!labels || labels.length > MAX_LABELS || labels.some((l) => l.length > 200)) return bad(`labels must hold 1 to ${MAX_LABELS} strings of at most 200 characters`);
+  const spec: ExtractCall["spec"] = { v: 1, model: model.value.id, texts, labels };
+  if (b.threshold != null) {
+    if (typeof b.threshold !== "number" || !(b.threshold >= 0 && b.threshold <= 1)) return bad("threshold must be a number from 0 to 1");
+    spec.threshold = b.threshold;
+  }
+  if (b.multi_label != null) {
+    if (typeof b.multi_label !== "boolean") return bad("multi_label must be true or false");
+    spec.multi_label = b.multi_label;
+  }
+  return { ok: true, value: { task: "extract", model: model.value, spec } };
+}
+
+export const workloadFor = (call: Call) => `models.${call.task}`;
+
+/** A node's extract result -> the /v1/extract response: `entities` or `labels` per input. */
+export function toExtract(call: ExtractCall, result: Record<string, unknown>, tokens: number) {
+  const rows = (Array.isArray(result.results) ? result.results : []) as Record<string, unknown>[];
+  return { object: "list", model: call.model.id, data: rows.map((r, index) => ({ index, ...r })), usage: { total_tokens: tokens } };
+}
 
 /** Little-endian float32 base64, what OpenAI's encoding_format "base64" returns. */
 export function floatsToBase64(values: number[]): string {

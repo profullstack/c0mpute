@@ -58,7 +58,14 @@ pub const WORKLOAD_SCORE: &str = "models.score";
 /// `POST /v1/models/{id}/load`; the bridge picks the node). Answers once the
 /// model is warm.
 pub const WORKLOAD_LOAD: &str = "models.load";
-pub const WORKLOADS: &[&str] = &[WORKLOAD_ENCODE, WORKLOAD_SCORE, WORKLOAD_LOAD];
+/// Spans (GLiNER) or labels (zero-shot) found in texts.
+pub const WORKLOAD_EXTRACT: &str = "models.extract";
+pub const WORKLOADS: &[&str] = &[
+    WORKLOAD_ENCODE,
+    WORKLOAD_SCORE,
+    WORKLOAD_EXTRACT,
+    WORKLOAD_LOAD,
+];
 /// Gossip topic: each model-host node's model states, free RAM and disk.
 pub const STATE_TOPIC: &str = "c0mpute/models/state/1";
 /// Capability tag: this node runs the model host runtime.
@@ -83,10 +90,19 @@ pub const PACKAGES: &[&str] = &[
     "sentence-transformers==5.1.2",
     "transformers==4.57.1",
     "safetensors==0.6.2",
+    "gliner==0.2.30",
+    "gliclass==0.1.16",
+    "gliner2==2.2.0",
+    "peft==0.22.0",
+    "sentencepiece==0.2.3",
+    "protobuf==7.37.0",
 ];
 
 pub const MAX_ENCODE_ITEMS: usize = 256;
 pub const MAX_SCORE_ITEMS: usize = 1000;
+pub const MAX_EXTRACT_ITEMS: usize = 32;
+pub const MAX_LABELS: usize = 50;
+pub const MAX_LABEL_CHARS: usize = 200;
 pub const MAX_TEXT_CHARS: usize = 32_768;
 /// 256 x 1024 dims as JSON is ~5 MB; sparse rows are smaller.
 pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
@@ -128,13 +144,13 @@ const WORKER: &str = include_str!("model_worker.py");
 pub enum Task {
     Encode,
     Score,
-    /// Extraction (GLiNER, zero-shot, OCR, detection, speech): later phases.
+    /// Extraction: GLiNER spans, zero-shot labels (OCR, detection, speech later).
     Extract,
 }
 
 impl Task {
     /// The tasks this release serves.
-    pub const SERVED: [Task; 2] = [Task::Encode, Task::Score];
+    pub const SERVED: [Task; 3] = [Task::Encode, Task::Score, Task::Extract];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -148,7 +164,7 @@ impl Task {
         match self {
             Task::Encode => WORKLOAD_ENCODE,
             Task::Score => WORKLOAD_SCORE,
-            Task::Extract => "models.extract",
+            Task::Extract => WORKLOAD_EXTRACT,
         }
     }
 
@@ -163,6 +179,7 @@ impl Task {
     fn max_items(self) -> usize {
         match self {
             Task::Score => MAX_SCORE_ITEMS,
+            Task::Extract => MAX_EXTRACT_ITEMS,
             _ => MAX_ENCODE_ITEMS,
         }
     }
@@ -213,7 +230,7 @@ impl Family {
 
     /// Served by this release's runtime.
     pub fn built(self) -> bool {
-        self.phase() == 1
+        self.phase() == 1 || matches!(self, Family::Colbert | Family::Gliner | Family::ZeroShot)
     }
 }
 
@@ -389,12 +406,40 @@ pub fn safe_rel_path(p: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-._/ ".contains(c))
 }
 
+/// A second copy of the weights in half precision, next to the full ones.
+fn half_precision(p: &str) -> bool {
+    p.ends_with(".fp16.safetensors") || p.ends_with(".bf16.safetensors")
+}
+
+/// The public encoders GLiNER models name in their config: the node fetches
+/// their config and tokenizer (no weights) so the model loads offline.
+const BACKBONES: &[&str] = &[
+    "microsoft/deberta-v3-small",
+    "microsoft/deberta-v3-base",
+    "microsoft/deberta-v3-large",
+    "microsoft/mdeberta-v3-base",
+    "jhu-clsp/ettin-encoder-150m",
+    "answerdotai/ModernBERT-base",
+    "BAAI/bge-small-en-v1.5",
+];
+
+/// The allowed encoders a `gliner_config.json` names.
+fn backbones(config: &Value) -> Vec<&'static str> {
+    ["model_name", "labels_encoder"]
+        .iter()
+        .filter_map(|k| config.get(*k)?.as_str())
+        .filter_map(|n| BACKBONES.iter().copied().find(|b| *b == n))
+        .collect()
+}
+
 /// Which files of a Hugging Face repo a node downloads: one weight format
 /// (safetensors when there are any), configs, tokenizer and
 /// sentence-transformers module folders; no ONNX/OpenVINO exports, no
 /// TF/Flax/GGUF weights, no docs or images. `siblings` is (path, size).
 pub fn wanted_files(siblings: &[(String, u64)]) -> Vec<(String, u64)> {
-    let has_safetensors = siblings.iter().any(|(p, _)| p.ends_with(".safetensors"));
+    let has_safetensors = siblings
+        .iter()
+        .any(|(p, _)| p.ends_with(".safetensors") && !half_precision(p));
     siblings
         .iter()
         .filter(|(p, _)| {
@@ -420,7 +465,16 @@ pub fn wanted_files(siblings: &[(String, u64)]) -> Vec<(String, u64)> {
                 ]
                 .iter()
                 .any(|e| l.ends_with(e))
-                || l.ends_with("training_args.bin")
+                || half_precision(&l)
+                || [
+                    "training_args.bin",
+                    "rng_state.pth",
+                    "scheduler.pt",
+                    "optimizer.pt",
+                    "trainer_state.json",
+                ]
+                .iter()
+                .any(|e| l.ends_with(e))
                 || (has_safetensors
                     && (l.ends_with(".bin") || l.ends_with(".pt") || l.ends_with(".pth")));
             !skip && safe_rel_path(p)
@@ -442,6 +496,14 @@ pub enum Request {
     Score {
         query: String,
         documents: Vec<String>,
+    },
+    Extract {
+        texts: Vec<String>,
+        labels: Vec<String>,
+        /// Leave out anything scored under this (0 to 1).
+        threshold: Option<f64>,
+        /// Zero-shot: labels are independent instead of one answer.
+        multi_label: bool,
     },
 }
 
@@ -477,6 +539,7 @@ fn strings(v: Option<&Value>, name: &str, max: usize) -> std::result::Result<Vec
 /// Check a buyer's spec:
 ///   models.encode  `{"v":1, "model", "texts":[...], "input_type"?: "query"|"document"}`
 ///   models.score   `{"v":1, "model", "query", "documents":[...]}`
+///   models.extract `{"v":1, "model", "texts":[...], "labels":[...], "threshold"?, "multi_label"?}`
 pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String> {
     let obj = spec.as_object().ok_or("spec must be a JSON object")?;
     if obj.get("v").and_then(Value::as_u64) != Some(1) {
@@ -500,6 +563,11 @@ pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String>
         Task::Encode => {
             if model.family == Family::Rerank {
                 return Err(format!("{id} is a reranker; call it with models.score"));
+            }
+            if model.family == Family::Colbert {
+                return Err(format!(
+                    "{id} is a multi-vector model; call it with models.score"
+                ));
             }
             let input_type = match obj.get("input_type") {
                 None | Some(Value::Null) => None,
@@ -528,7 +596,34 @@ pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String>
                 documents: strings(obj.get("documents"), "documents", task.max_items())?,
             }
         }
-        Task::Extract => return Err("extraction is not served yet (DIP 0058 phase 2)".into()),
+        Task::Extract => {
+            let labels = strings(obj.get("labels"), "labels", MAX_LABELS)?;
+            if labels
+                .iter()
+                .any(|l| l.trim().is_empty() || l.chars().count() > MAX_LABEL_CHARS)
+            {
+                return Err(format!(
+                    "each of labels must be 1 to {MAX_LABEL_CHARS} characters"
+                ));
+            }
+            let threshold = match obj.get("threshold") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .filter(|t| (0.0..=1.0).contains(t))
+                        .ok_or("threshold must be a number from 0 to 1")?,
+                ),
+            };
+            Request::Extract {
+                texts: strings(obj.get("texts"), "texts", task.max_items())?,
+                labels,
+                threshold,
+                multi_label: obj
+                    .get("multi_label")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }
+        }
     };
     let size = serde_json::to_vec(spec)
         .map(|b| b.len())
@@ -560,6 +655,7 @@ pub fn valid_result(value: &Value) -> bool {
         Some(true) => {
             value.get("vectors").is_some_and(Value::is_array)
                 || value.get("scores").is_some_and(Value::is_array)
+                || value.get("results").is_some_and(Value::is_array)
                 || value.get("response").is_some_and(Value::is_object)
         }
         Some(false) => value.get("error").is_some_and(Value::is_string),
@@ -1660,6 +1756,43 @@ pub async fn fetch_hf(
     if let Some(t) = total {
         t.store(keep.iter().map(|(_, s)| s).sum(), Ordering::Relaxed);
     }
+    let mut files = fetch_listed(hf, &sha, &listing, keep, dir, "", done).await?;
+    if let Ok(bytes) = tokio::fs::read(dir.join("gliner_config.json")).await {
+        let config: Value = serde_json::from_slice(&bytes).context("gliner_config.json")?;
+        for b in backbones(&config) {
+            let (bsha, blist) = hf_listing(b, "main").await?;
+            let keep = blist
+                .iter()
+                .filter(|(p, _, _)| {
+                    [
+                        "config.json",
+                        "tokenizer.json",
+                        "tokenizer_config.json",
+                        "special_tokens_map.json",
+                        "spm.model",
+                        "vocab.txt",
+                    ]
+                    .contains(&p.as_str())
+                })
+                .map(|(p, s, _)| (p.clone(), *s))
+                .collect();
+            let at = format!("backbone/{b}/");
+            files.extend(fetch_listed(b, &bsha, &blist, keep, dir, &at, done).await?);
+        }
+    }
+    Ok((sha, files))
+}
+
+/// Download `keep` from `hf` at commit `sha` into `dir/at`.
+async fn fetch_listed(
+    hf: &str,
+    sha: &str,
+    listing: &[(String, u64, Option<String>)],
+    keep: Vec<(String, u64)>,
+    dir: &Path,
+    at: &str,
+    done: &AtomicU64,
+) -> Result<Vec<MirrorFile>> {
     let mut files = Vec::new();
     for (path, size) in keep {
         let lfs = listing
@@ -1670,6 +1803,7 @@ pub async fn fetch_hf(
             "https://huggingface.co/{hf}/resolve/{sha}/{}",
             url_path(&path)
         );
+        let path = format!("{at}{path}");
         let dest = dir.join(&path);
         download(
             &url,
@@ -1688,7 +1822,7 @@ pub async fn fetch_hf(
             blake3: hash,
         });
     }
-    Ok((sha, files))
+    Ok(files)
 }
 
 pub async fn blake3_file(path: &Path) -> Result<String> {
@@ -2131,6 +2265,14 @@ pub async fn call(spec: &Spec) -> Result<Value> {
         }
         Request::Score { query, documents } => {
             json!({"op": "score", "id": spec.model.id, "query": query, "documents": documents})
+        }
+        Request::Extract {
+            texts,
+            labels,
+            threshold,
+            multi_label,
+        } => {
+            json!({"op": "extract", "id": spec.model.id, "texts": texts, "labels": labels, "threshold": threshold, "multi_label": multi_label})
         }
     };
     let out = worker_call(req, CALL_TIMEOUT).await?;
@@ -3018,16 +3160,23 @@ mod tests {
             assert!(!license_is_commercial(l), "{l}");
         }
         assert!(license_is_commercial("Apache-2.0"));
-        // Phase 1 hosts dense, rerank and sparse; later families say coming soon.
+        // Later families say coming soon.
         let fams: std::collections::HashSet<Family> = hosted().map(|m| m.family).collect();
         assert_eq!(
             fams,
-            [Family::Dense, Family::Rerank, Family::Sparse]
-                .into_iter()
-                .collect()
+            [
+                Family::Dense,
+                Family::Rerank,
+                Family::Sparse,
+                Family::Colbert,
+                Family::Gliner,
+                Family::ZeroShot
+            ]
+            .into_iter()
+            .collect()
         );
         assert!(
-            model("urchade/gliner_multi-v2.1")
+            model("openai/whisper-large-v3-turbo")
                 .unwrap()
                 .hostable()
                 .unwrap_err()
@@ -3139,6 +3288,41 @@ mod tests {
             )
             .is_err()
         );
+        // Extraction: GLiNER and zero-shot models, with labels.
+        let x = json!({"v":1,"model":"urchade/gliner_small-v2.1","texts":["Marie Curie"],"labels":["person"],"threshold":0.3});
+        assert_eq!(
+            parse_spec(Task::Extract, &x).unwrap().request,
+            Request::Extract {
+                texts: vec!["Marie Curie".into()],
+                labels: vec!["person".into()],
+                threshold: Some(0.3),
+                multi_label: false
+            }
+        );
+        for bad in [
+            json!({"v":1,"model":"urchade/gliner_small-v2.1","texts":["x"]}),
+            json!({"v":1,"model":"urchade/gliner_small-v2.1","texts":["x"],"labels":[" "]}),
+            json!({"v":1,"model":"urchade/gliner_small-v2.1","texts":["x"],"labels":["a"],"threshold":2}),
+            json!({"v":1,"model":"BAAI/bge-m3","texts":["x"],"labels":["a"]}),
+        ] {
+            assert!(parse_spec(Task::Extract, &bad).is_err(), "{bad}");
+        }
+        // Multi-vector models score; they do not embed.
+        assert!(
+            parse_spec(
+                Task::Encode,
+                &json!({"v":1,"model":"colbert-ir/colbertv2.0","texts":["x"]})
+            )
+            .unwrap_err()
+            .contains("models.score")
+        );
+        assert!(
+            parse_spec(
+                Task::Score,
+                &json!({"v":1,"model":"colbert-ir/colbertv2.0","query":"q","documents":["d"]})
+            )
+            .is_ok()
+        );
         // A later-phase family is refused with "coming soon".
         assert!(
             parse_spec(
@@ -3179,6 +3363,31 @@ mod tests {
         );
         assert!(parse_load_spec(&json!({"v":1,"model":"BAAI/bge-m3"})).is_ok());
         assert!(parse_load_spec(&json!({"v":1,"model":"nope"})).is_err());
+    }
+
+    #[test]
+    fn gliner_files() {
+        // Half-precision copies are not the weights: the .bin is.
+        let s = |v: &[&str]| v.iter().map(|p| (p.to_string(), 1)).collect::<Vec<_>>();
+        let got: Vec<String> = wanted_files(&s(&[
+            "gliner_config.json",
+            "model.bf16.safetensors",
+            "model.fp16.safetensors",
+            "pytorch_model.bin",
+            "rng_state.pth",
+            "trainer_state.json",
+        ]))
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+        assert_eq!(got, ["gliner_config.json", "pytorch_model.bin"]);
+        // Only known encoders are fetched, whatever the config says.
+        let c = json!({"model_name": "microsoft/deberta-v3-large", "labels_encoder": "BAAI/bge-small-en-v1.5"});
+        assert_eq!(
+            backbones(&c),
+            ["microsoft/deberta-v3-large", "BAAI/bge-small-en-v1.5"]
+        );
+        assert!(backbones(&json!({"model_name": "evil/../x", "labels_encoder": null})).is_empty());
     }
 
     #[test]

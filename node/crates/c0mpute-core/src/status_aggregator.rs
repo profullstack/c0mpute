@@ -94,6 +94,7 @@ const KNOWN_WORKLOADS: &[&str] = &[
     // DIP 0058: models c0mpute hosts itself (c0mpute.com /v1/embeddings, /v1/rerank).
     "models.encode",
     "models.score",
+    "models.extract",
     "models.load",
     // DIP 0033: builds and container jobs for trusted buyers.
     "container.run",

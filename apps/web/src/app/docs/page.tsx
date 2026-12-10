@@ -474,9 +474,9 @@ curl -sS https://c0mpute.com/v1/chat/completions \\
           model no node holds installs it first (up to a couple of minutes).
           Billed to your compute balance per call by the tokens the model
           read: embeddings (dense and sparse) $0.02 / 1M input tokens, rerank
-          $0.03 / 1M tokens. Every answer carries <code>x_c0mpute</code> (cost,
-          serving node, job). ColBERT, CLIP/SigLIP, GLiNER, OCR, detection and
-          speech models follow in later phases.
+          $0.03 / 1M tokens, extraction $0.05 / 1M tokens. Every answer carries <code>x_c0mpute</code> (cost,
+          serving node, job). CLIP/SigLIP, OCR, detection and speech models
+          follow in later phases.
         </P>
         <Code>
 {`# OpenAI-compatible embeddings (any OpenAI SDK with base_url=https://c0mpute.com/v1)
@@ -497,6 +497,12 @@ curl -sS https://c0mpute.com/v1/rerank \\
   -d '{"model": "Alibaba-NLP/gte-reranker-modernbert-base", "query": "what is a cat?",
        "documents": ["A cat is a small feline.", "Stocks rose today."], "top_n": 1}'
 # -> {"results":[{"index":0,"relevance_score":0.97}], ...}
+
+# Find entities (GLiNER), or score labels (zero-shot models), with labels you name
+curl -sS https://c0mpute.com/v1/extract \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"model": "urchade/gliner_small-v2.1", "input": "Marie Curie was born in Warsaw.", "labels": ["person", "location"]}'
+# -> {"data":[{"index":0,"entities":[{"text":"Marie Curie","label":"person","start":0,"end":11,"score":0.98}, ...]}], ...}
 
 # Install a model ahead of time; follow its progress as server-sent events
 curl -sS -X POST https://c0mpute.com/v1/models/BAAI/bge-reranker-v2-m3/load -H "Authorization: Bearer $C0MPUTE_KEY"
