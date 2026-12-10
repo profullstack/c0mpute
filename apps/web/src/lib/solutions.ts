@@ -686,7 +686,8 @@ builder_status { "id": "<id>" }`,
         example: `# MCP at https://c0mpute.com/api/mcp
 start_browser { "minutes": 30, "confirm_charge": true }
 browser_navigate { "id": "<id>", "url": "https://example.com" }
-browser_screenshot { "id": "<id>" }`,
+browser_snapshot { "id": "<id>" }                 # @e3 button "Check out"
+browser_click { "id": "<id>", "target": "@e3" }`,
       },
       {
         title: "Share a live view",

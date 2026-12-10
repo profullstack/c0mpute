@@ -34,6 +34,17 @@ export default function RentBrowserPage() {
       </header>
       <RentPanel kind="browser" price={PRICE_USD_PER_DAY} next="/rent/browser" />
       <section className="text-sm leading-7 space-y-2">
+        <h2 className="font-bold">give it to your AI agent</h2>
+        <p>Paste this into Claude Code, Codex, or any agent with a shell:</p>
+        <pre className="text-xs whitespace-pre-wrap p-3 border border-[var(--color-rule)]">Set up a c0mpute remote browser for yourself by reading https://c0mpute.com/browser.md</pre>
+        <p>
+          It sees a page as a short list with refs (<code>@e3 button &quot;Check out&quot;</code>), acts on them, and is told what changed. You can watch on your phone and take over.
+        </p>
+        <pre className="text-xs overflow-x-auto p-3 border border-[var(--color-rule)]">{`c0mpute rent drive <id> "goto example.com" "snapshot -i"
+c0mpute rent drive <id> "click @e3" "wait --load load" "snapshot -i"
+tron agent c0mpute start --yes     # rent one and drive it as if it were local`}</pre>
+      </section>
+      <section className="text-sm leading-7 space-y-2">
         <h2 className="font-bold">from the terminal, code or an agent</h2>
         <pre className="text-xs overflow-x-auto p-3 border border-[var(--color-rule)]">{`c0mpute login                       # CoinPay sign-in
 c0mpute rent browser --minutes 30   # prints the viewer link and a watch-only link
@@ -47,8 +58,8 @@ c0mpute rent stop <id>`}</pre>
           <code>GET</code> lists the store and your choice), or once per session with <code>extensions</code> on the create call.
         </p>
         <p>
-          API: <code>POST /api/v1/rentals {`{kind: "browser", minutes}`}</code>. MCP (<code>https://c0mpute.com/api/mcp</code>): <code>start_browser</code>, <code>browser_navigate</code>,{" "}
-          <code>browser_screenshot</code>, <code>browser_click</code>, <code>browser_type</code>, <code>browser_text</code>, <code>stop_rental</code>.
+          API: <code>POST /api/v1/rentals {`{kind: "browser", minutes}`}</code>, then <code>POST /api/v1/rentals/&lt;id&gt;/browser {`{commands: ["goto example.com", "snapshot -i"]}`}</code>. MCP (<code>https://c0mpute.com/api/mcp</code>): <code>start_browser</code>, <code>browser_navigate</code>,{" "}
+          <code>browser_snapshot</code>, <code>browser_run</code>, <code>browser_screenshot</code>, <code>browser_click</code>, <code>browser_type</code>, <code>browser_text</code>, <code>stop_rental</code>.
         </p>
       </section>
       <Aup />

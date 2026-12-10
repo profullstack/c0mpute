@@ -443,6 +443,10 @@ function Plugins({ signedIn }: { signedIn: boolean | undefined }) {
 
   return (
     <section className="bw-section" aria-labelledby="bw-plugins">
+      <h2 id="bw-agent">for your AI agent</h2>
+      <p className="bw-dim">
+        Let an agent drive a session while you watch here. Tell it: <code>Set up a c0mpute remote browser for yourself by reading https://c0mpute.com/browser.md</code>
+      </p>
       <h2 id="bw-plugins">plugins</h2>
       <p className="bw-dim">
         Extensions from the <a href="https://tronbrowser.dev/store/">TronBrowser store</a> your sessions start with. MarkSyncr (bookmark sync) and CoinPay Wallet are built in. Changes apply to your next session

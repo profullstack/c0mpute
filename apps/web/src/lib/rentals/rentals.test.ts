@@ -298,7 +298,7 @@ describe("rentals", () => {
 
   test("MCP tools need confirm_charge before spending", async () => {
     const { svc } = setup();
-    expect(RENTAL_TOOLS.map((t) => t.name)).toEqual(["rent_box", "list_rentals", "rental_status", "extend_rental", "stop_rental", "start_browser", "browser_plugins", "browser_navigate", "browser_screenshot", "browser_click", "browser_type", "browser_text"]);
+    expect(RENTAL_TOOLS.map((t) => t.name)).toEqual(["rent_box", "list_rentals", "rental_status", "extend_rental", "stop_rental", "start_browser", "browser_plugins", "browser_navigate", "browser_snapshot", "browser_run", "browser_screenshot", "browser_click", "browser_type", "browser_text"]);
     const no = await rentalTool("rent_box", { kind: "shell", ssh_key: KEY }, buyer, svc);
     expect(no.isError).toBe(true);
     expect((await svc.list(buyer)).length).toBe(0);
