@@ -42,7 +42,8 @@ describe("/models page", () => {
     expect(by("BAAI/bge-m3")).toMatchObject({ live: true, installable: true, price: "$0.02 / 1M tokens" });
     expect(by("BAAI/bge-reranker-v2-m3")).toMatchObject({ live: true, installable: true, price: "$0.03 / 1M tokens", endpoint: "POST /v1/rerank" });
     expect(by("rasyosef/splade-mini")).toMatchObject({ live: true, endpoint: "POST /v1/embeddings" });
-    expect(by("urchade/gliner_multi-v2.1")).toMatchObject({ live: false, installable: false, price: "coming soon", note: "coming in phase 2" });
+    expect(by("urchade/gliner_multi-v2.1")).toMatchObject({ live: true, installable: true, endpoint: "POST /v1/extract", price: "$0.05 / 1M tokens" });
+    expect(by("colbert-ir/colbertv2.0")).toMatchObject({ live: true, installable: true, endpoint: "POST /v1/rerank" });
     expect(by("openai/whisper-large-v3-turbo")).toMatchObject({ live: false, note: "coming in phase 3" });
     const stella = by("NovaSearch/stella_en_400M_v5");
     expect(stella).toMatchObject({ live: false, installable: false, price: "not offered" });

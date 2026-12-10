@@ -45,9 +45,9 @@ function hostedModels(created: number) {
     owned_by: "c0mpute",
     kind: "hosted",
     family: m.family,
-    tasks: m.tasks.filter((t) => t !== "extract"),
+    tasks: m.tasks,
     license: m.license,
-    endpoints: m.family === "rerank" ? ["/v1/rerank"] : m.tasks.includes("score") ? ["/v1/embeddings", "/v1/rerank"] : ["/v1/embeddings"],
+    endpoints: m.tasks.includes("extract") ? ["/v1/extract"] : m.family === "rerank" || m.family === "colbert" ? ["/v1/rerank"] : m.tasks.includes("score") ? ["/v1/embeddings", "/v1/rerank"] : ["/v1/embeddings"],
     capabilities: { tool_call: false, chat: false },
   }));
 }

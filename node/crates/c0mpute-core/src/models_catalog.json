@@ -103,7 +103,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1784514667
   },
   {
    "id": "GritLM/GritLM-7B",
@@ -141,7 +142,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1925664602
   },
   {
    "id": "Marqo/marqo-ecommerce-embeddings-B",
@@ -168,7 +170,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 302833322
   },
   {
    "id": "MoritzLaurer/deberta-v3-base-zeroshot-v2.0",
@@ -177,7 +180,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 379995751
   },
   {
    "id": "MoritzLaurer/deberta-v3-large-zeroshot-v2.0",
@@ -186,7 +190,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 881300886
   },
   {
    "id": "NovaSearch/stella_en_1.5B_v5",
@@ -300,7 +305,8 @@
     "encode",
     "score"
    ],
-   "family": "colbert"
+   "family": "colbert",
+   "bytes": 134559193
   },
   {
    "id": "colbert-ir/colbertv2.0",
@@ -310,7 +316,8 @@
     "encode",
     "score"
    ],
-   "family": "colbert"
+   "family": "colbert",
+   "bytes": 439050298
   },
   {
    "id": "cross-encoder/nli-deberta-v3-base",
@@ -319,7 +326,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 748851199
   },
   {
    "id": "facebook/bart-large-mnli",
@@ -328,7 +336,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 1632149330
   },
   {
    "id": "fastino/gliner2-base-v1",
@@ -337,7 +346,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 845060368
   },
   {
    "id": "fastino/gliner2-large-v1",
@@ -346,7 +356,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1956950388
   },
   {
    "id": "gliner-community/gliner_large-v2.5",
@@ -355,7 +366,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1851711829
   },
   {
    "id": "gliner-community/gliner_medium-v2.5",
@@ -364,7 +376,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 847867531
   },
   {
    "id": "gliner-community/gliner_small-v2.5",
@@ -373,7 +386,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 677722763
   },
   {
    "id": "google/owlv2-base-patch16-ensemble",
@@ -527,7 +541,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 755624989
   },
   {
    "id": "knowledgator/gliclass-instruct-large-v1.0",
@@ -536,7 +551,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 1765868143
   },
   {
    "id": "knowledgator/gliclass-large-v1.0",
@@ -545,7 +561,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 1763619203
   },
   {
    "id": "knowledgator/gliclass-large-v3.0",
@@ -554,7 +571,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 1765850382
   },
   {
    "id": "knowledgator/gliclass-small-v1.0",
@@ -563,7 +581,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "zero-shot"
+   "family": "zero-shot",
+   "bytes": 585503111
   },
   {
    "id": "knowledgator/gliner-bi-base-v2.0",
@@ -572,7 +591,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 782796013
   },
   {
    "id": "knowledgator/gliner-relex-large-v1.0",
@@ -581,7 +601,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1879955186
   },
   {
    "id": "knowledgator/modern-gliner-bi-base-v1.0",
@@ -590,7 +611,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 836696862
   },
   {
    "id": "laion/CLIP-ViT-B-32-laion2B-s34B-b79K",
@@ -618,7 +640,8 @@
     "encode",
     "score"
    ],
-   "family": "colbert"
+   "family": "colbert",
+   "bytes": 600078630
   },
   {
    "id": "lightonai/mLateOn",
@@ -628,7 +651,8 @@
     "encode",
     "score"
    ],
-   "family": "colbert"
+   "family": "colbert",
+   "bytes": 1281430928
   },
   {
    "id": "microsoft/Florence-2-base",
@@ -665,7 +689,8 @@
     "encode",
     "score"
    ],
-   "family": "colbert"
+   "family": "colbert",
+   "bytes": 671550388
   },
   {
    "id": "mixedbread-ai/mxbai-edge-colbert-v0-32m",
@@ -675,7 +700,8 @@
     "encode",
     "score"
    ],
-   "family": "colbert"
+   "family": "colbert",
+   "bytes": 134886506
   },
   {
    "id": "mixedbread-ai/mxbai-embed-large-v1",
@@ -764,7 +790,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1798016819
   },
   {
    "id": "numind/NuNER_Zero-span",
@@ -773,7 +800,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1798151537
   },
   {
    "id": "openai/clip-vit-base-patch32",
@@ -920,7 +948,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1160206496
   },
   {
    "id": "tencent/R3-embedding-0.6b",
@@ -951,7 +980,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1784510279
   },
   {
    "id": "urchade/gliner_medium-v2.1",
@@ -960,7 +990,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 783201419
   },
   {
    "id": "urchade/gliner_multi-v2.1",
@@ -969,7 +1000,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1160136245
   },
   {
    "id": "urchade/gliner_multi_pii-v1",
@@ -978,7 +1010,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 1160206496
   },
   {
    "id": "urchade/gliner_small-v2.1",
@@ -987,7 +1020,8 @@
    "tasks": [
     "extract"
    ],
-   "family": "gliner"
+   "family": "gliner",
+   "bytes": 613117957
   },
   {
    "id": "vidore/colqwen2.5-v0.2",

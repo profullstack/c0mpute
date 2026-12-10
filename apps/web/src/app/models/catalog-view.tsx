@@ -12,6 +12,12 @@ const HOSTED_CURL: Partial<Record<string, (id: string) => string>> = {
   -H 'content-type: application/json' -d '{"model":"${id}","input":["hybrid search"]}'   # -> {indices, values} per input`,
   rerankers: (id) => `curl -s https://c0mpute.com/v1/rerank -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
   -H 'content-type: application/json' -d '{"model":"${id}","query":"what is a cat?","documents":["A cat is a feline.","Stocks rose."]}'`,
+  "multi-vector": (id) => `curl -s https://c0mpute.com/v1/rerank -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","query":"what is a cat?","documents":["A cat is a feline.","Stocks rose."]}'`,
+  entities: (id) => `curl -s https://c0mpute.com/v1/extract -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","input":"Marie Curie was born in Warsaw.","labels":["person","location"]}'`,
+  "zero-shot": (id) => `curl -s https://c0mpute.com/v1/extract -H "Authorization: Bearer $C0MPUTE_API_KEY" \\
+  -H 'content-type: application/json' -d '{"model":"${id}","input":"The team won the cup.","labels":["sports","technology"]}'`,
 };
 
 function example(sectionId: string, rows: Row[]): string | null {

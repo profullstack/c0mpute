@@ -91,6 +91,7 @@ impl Workload {
         Workload::CrackRun,
         Workload::Model(crate::model_host::Task::Encode),
         Workload::Model(crate::model_host::Task::Score),
+        Workload::Model(crate::model_host::Task::Extract),
         Workload::ModelLoad,
     ];
 
@@ -1647,7 +1648,7 @@ mod tests {
         use crate::model_host::Task;
         assert_eq!(Workload::parse("models.encode"), Some(Workload::Model(Task::Encode)));
         assert_eq!(Workload::parse("models.score"), Some(Workload::Model(Task::Score)));
-        assert_eq!(Workload::parse("models.extract"), None);
+        assert_eq!(Workload::parse("models.extract"), Some(Workload::Model(Task::Extract)));
         assert_eq!(Workload::parse("sie.encode"), None);
         let enc = json!({"v":1,"model":"sentence-transformers/all-MiniLM-L6-v2","texts":["hi"]});
         assert!(Workload::Model(Task::Encode).check_spec(&enc).is_ok());

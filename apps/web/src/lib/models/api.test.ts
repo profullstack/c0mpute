@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { progressText } from "@/app/models/load-button";
-import { CATALOG, costUsd, DEFAULT_RATES, estimateTokens, floatsToBase64, isHosted, MODELS, parseEmbeddings, parseRerank, ratesFrom, runModel, toOpenAIEmbeddings, toRerank, type Deps } from "./api";
+import { CATALOG, costUsd, DEFAULT_RATES, estimateTokens, floatsToBase64, isHosted, MODELS, parseEmbeddings, parseExtract, parseRerank, ratesFrom, runModel, toExtract, toOpenAIEmbeddings, toRerank, type Deps } from "./api";
 import { parseModelPath } from "./path";
 import { statusOf, waitWarm, type ModelStatus } from "./status";
 
@@ -29,10 +29,10 @@ const deps = (over: Partial<Deps> = {}): Deps & { charges: unknown[]; submits: u
 };
 
 describe("catalog", () => {
-  test("commercial licenses only; phase 1 hosts dense, rerank and sparse", () => {
+  test("commercial licenses only; hosted families", () => {
     expect(CATALOG.models.length).toBeGreaterThanOrEqual(100);
     for (const m of CATALOG.models) expect(["apache-2.0", "mit"]).toContain(m.license);
-    expect(new Set(MODELS.map((m) => m.family))).toEqual(new Set(["dense", "rerank", "sparse"]));
+    expect(new Set(MODELS.map((m) => m.family))).toEqual(new Set(["dense", "rerank", "sparse", "colbert", "gliner", "zero-shot"]));
     expect(MODELS.every((m) => !m.refused && (m.bytes ?? 0) > 0)).toBe(true);
     // Repositories that need custom code are refused, with the reason.
     const stella = CATALOG.models.find((m) => m.id === "NovaSearch/stella_en_400M_v5")!;
@@ -121,6 +121,27 @@ describe("shaping", () => {
       { index: 2, relevance_score: 0.9, document: { text: "c" } },
       { index: 0, relevance_score: 0.5, document: { text: "a" } },
     ]);
+  });
+});
+
+describe("extract", () => {
+  const GL = "urchade/gliner_small-v2.1";
+  test("parses, refuses bad input, shapes and bills", async () => {
+    const p = parseExtract({ model: GL, input: "Marie Curie", labels: ["person"], threshold: 0.3 });
+    if (!p.ok) throw new Error(p.error);
+    expect(p.value.spec).toEqual({ v: 1, model: GL, texts: ["Marie Curie"], labels: ["person"], threshold: 0.3 });
+    for (const b of [{ input: "x" }, { input: "", labels: ["a"] }, { input: "x", labels: [] }, { input: "x", labels: ["a"], threshold: 2 }, { input: "x", labels: ["a"], multi_label: "yes" }]) {
+      expect(parseExtract({ model: GL, ...b }).ok).toBe(false);
+    }
+    expect(parseExtract({ model: EMB, input: "x", labels: ["a"] }).ok).toBe(false);
+    // The right endpoint is named when the wrong one is used.
+    expect(parseEmbeddings({ model: GL, input: "x" })).toMatchObject({ error: expect.stringContaining("/v1/extract") });
+    expect(parseEmbeddings({ model: "colbert-ir/colbertv2.0", input: "x" })).toMatchObject({ error: expect.stringContaining("/v1/rerank") });
+    const entities = [{ text: "Marie Curie", label: "person", start: 0, end: 11, score: 0.98 }];
+    const d = deps({ submit: async (workload) => ({ status: 200, body: { job_id: "j2", worker: "w", result: { v: 1, ok: workload === "models.extract", results: [{ entities }], usage: { input_tokens: 100 } } } }) });
+    const out = await runModel(d, "sub", p.value);
+    expect(out).toMatchObject({ status: 200, cost_usd: 0.000005 });
+    expect(toExtract(p.value, { results: [{ entities }] }, 100).data).toEqual([{ index: 0, entities }]);
   });
 });
 
