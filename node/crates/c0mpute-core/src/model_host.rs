@@ -279,7 +279,13 @@ impl Model {
     /// the runtime's working set for a batch (measured on CPU: 1.3x the
     /// weight bytes plus 200 MiB covers every phase-1 model trialled).
     pub fn ram_estimate(&self) -> u64 {
-        ram_estimate(self.bytes)
+        match self.family {
+            // Measured on CPU: these load a full-precision copy next to the
+            // file's, and some files are half precision.
+            Family::Gliner | Family::ZeroShot => self.bytes.saturating_mul(22) / 10 + 500 * MIB,
+            Family::Colbert => self.bytes.saturating_mul(3) + 500 * MIB,
+            _ => ram_estimate(self.bytes),
+        }
     }
 }
 
