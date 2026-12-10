@@ -34,25 +34,73 @@ export function progressText(id: string, s: LoadState): string {
   return `Picking a node with room for ${id}…`;
 }
 
+const PENDING = "c0mpute-install";
+
+// Storage can be blocked; then the click just has to be repeated after sign-in.
+const pending = {
+  get: () => {
+    try {
+      return sessionStorage.getItem(PENDING);
+    } catch {
+      return null;
+    }
+  },
+  set: (id: string) => {
+    try {
+      sessionStorage.setItem(PENDING, id);
+    } catch {}
+  },
+  clear: () => {
+    try {
+      sessionStorage.removeItem(PENDING);
+    } catch {}
+  },
+};
+
+/** Where a signed-out click goes: sign in, then back to the model's section. */
+export const signInUrl = (section: string) => `/api/auth/coinpay/login?next=${encodeURIComponent(`/models#${section}`)}`;
+
+/** What the button says for a model's status. */
+export const buttonLabel = (status: string) => (status === "loading" ? "Show install progress" : status === "error" ? "Try install again" : "Install");
+
+const BTN = "inline-block text-sm font-bold px-4 py-2 min-w-28 cursor-pointer bg-[var(--color-accent)] text-[var(--color-bg)] hover:opacity-80 disabled:opacity-50";
+
 /**
  * "Install" for one hosted model on /models: POST /v1/models/{id}/load with
  * the session (the network picks the node), then follow
- * /v1/models/{id}/load/events into a <progress> bar. Rendered only with JS;
- * without it the row shows its status badge.
+ * /v1/models/{id}/load/events into a <progress> bar. Always rendered, signed
+ * in or not: signed out, the click goes through sign-in and comes back to
+ * finish the install it started.
  */
-export function LoadButton({ id, initial }: { id: string; initial: string }) {
-  const [ready, setReady] = useState(false);
+export function LoadButton({ id, initial, section }: { id: string; initial: string; section: string }) {
   const [s, setS] = useState<LoadState | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => setReady(true), []);
-  if (!ready || initial === "warm") return null;
+  // Back from sign-in: carry on with the install the click asked for.
+  useEffect(() => {
+    if (pending.get() !== id) return;
+    pending.clear();
+    void load(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+  if (initial === "warm") return null;
 
-  async function load() {
+  async function load(resumed = false) {
     setBusy(true);
     setS({ status: "loading" });
     const r = await fetch(`/v1/models/${id}/load`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).catch(() => null);
-    if (!r || r.status === 401) {
-      setS({ status: "error", error: r ? "sign in to install models" : "could not reach c0mpute.com" });
+    if (r?.status === 401) {
+      if (resumed) {
+        // Back from sign-in and still signed out: say so rather than loop.
+        setS({ status: "error", error: "sign in to install models" });
+        setBusy(false);
+        return;
+      }
+      pending.set(id);
+      window.location.assign(signInUrl(section));
+      return;
+    }
+    if (!r) {
+      setS({ status: "error", error: "could not reach c0mpute.com" });
       setBusy(false);
       return;
     }
@@ -77,17 +125,20 @@ export function LoadButton({ id, initial }: { id: string; initial: string }) {
     es.onmessage = on;
     es.addEventListener("done", on as EventListener);
     es.addEventListener("error", (e) => {
+      // Only a message from the server ends it; a dropped connection reconnects by itself.
       if ((e as MessageEvent).data) on(e as MessageEvent);
-      es.close();
-      setBusy(false);
+      else if (es.readyState === EventSource.CLOSED) {
+        setS({ status: "error", error: "lost the connection; the install may still be running" });
+        setBusy(false);
+      }
     });
   }
 
   return (
-    <div className="mt-1 space-y-1">
+    <div className="mt-2 mb-1 space-y-1">
       {!s && (
-        <button type="button" onClick={load} disabled={busy} className="text-xs border border-[var(--color-rule)] px-2" aria-label={`install ${id}`}>
-          Install
+        <button type="button" onClick={() => load()} disabled={busy} className={BTN} aria-label={`${buttonLabel(initial)}: ${id}`}>
+          {buttonLabel(initial)}
         </button>
       )}
       {s && (
@@ -98,7 +149,7 @@ export function LoadButton({ id, initial }: { id: string; initial: string }) {
             {progressText(id, s)}
           </p>
           {s.status === "error" && (
-            <button type="button" onClick={() => setS(null)} className="text-xs border border-[var(--color-rule)] px-2">
+            <button type="button" onClick={() => setS(null)} className={BTN}>
               Try again
             </button>
           )}

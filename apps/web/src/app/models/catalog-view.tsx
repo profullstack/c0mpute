@@ -27,8 +27,17 @@ function example(sectionId: string, rows: Row[]): string | null {
 
 /** The /models list: pure, server-rendered (the page and its test both use it). */
 export function CatalogView({ catalog, liveOk }: { catalog: Catalog; liveOk: boolean }) {
+  const firstInstall = catalog.sections.find((s) => s.rows.some((r) => r.installable))?.id;
   return (
     <div className="space-y-10">
+      {firstInstall && (
+        <p>
+          <a href={`#${firstInstall}`} className="inline-block font-bold px-4 py-2 !border border-[var(--color-accent)]">
+            Install a model ({catalog.hosted} ready)
+          </a>
+          <span className="block mt-2 text-xs text-[var(--color-dim)]">One click. c0mpute picks a node with room and shows the progress. Installing is free.</span>
+        </p>
+      )}
       <nav aria-label="model sections" className="text-xs leading-6">
         {catalog.sections.map((s) => (
           <a key={s.id} href={`#${s.id}`} className="mr-4 whitespace-nowrap">
@@ -46,7 +55,9 @@ export function CatalogView({ catalog, liveOk }: { catalog: Catalog; liveOk: boo
               <a href={`#${s.id}`}>[ {s.title} ]</a> <span className="text-xs text-[var(--color-dim)]">{s.rows.length}</span>
             </h2>
             <p className="text-xs text-[var(--color-dim)]">
-              {s.blurb} {anyLive ? <a href={s.docs}>API docs</a> : <span>Coming soon: c0mpute hosts this family in a later phase.</span>}
+              {s.blurb} {anyLive ? <a href={s.docs}>API docs</a> : <span>
+                  Not ready to install yet. {firstInstall && <a href={`#${firstInstall}`}>See the {catalog.hosted} models you can install now</a>}
+                </span>}
             </p>
             {ex && <pre className="text-xs overflow-x-auto">{ex}</pre>}
             <div className="overflow-x-auto">
@@ -75,13 +86,13 @@ export function CatalogView({ catalog, liveOk }: { catalog: Catalog; liveOk: boo
                           </>
                         )}
                         <div className="text-[var(--color-dim)]">{r.vendor}</div>
-                        {badgeOf(r.status) && (
+                        {badgeOf(r.status) && r.status !== "cold" && (
                           <span data-status={r.status} className={`inline-block mt-1 px-1 border ${r.status === "warm" ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-rule)] text-[var(--color-dim)]"}`}>
                             {badgeOf(r.status)!.label}
                             {r.status === "warm" && r.warm_nodes ? ` · ${r.warm_nodes} node${r.warm_nodes > 1 ? "s" : ""}` : ""}
                           </span>
                         )}
-                        {r.installable && <LoadButton id={r.id} initial={r.status ?? "cold"} />}
+                        {r.installable && <LoadButton id={r.id} initial={r.status ?? "cold"} section={s.id} />}
                         {r.note && <div className="text-[var(--color-dim)] mt-1">{r.note}</div>}
                       </td>
                       <td className="pr-3 py-1">{r.task}</td>
