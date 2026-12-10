@@ -69,6 +69,17 @@ def count_tokens(model, texts):
         return sum(max(1, len(t) // 4) for t in texts)
 
 
+def tokenizer_of(path):
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    try:
+        return AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+    except ValueError:  # a tokenizer class only transformers 5 knows
+        cfg = json.load(open(os.path.join(path, "tokenizer_config.json")))
+        special = {k: v for k, v in cfg.items() if k.endswith("_token") and isinstance(v, str)}
+        return PreTrainedTokenizerFast(tokenizer_file=os.path.join(path, "tokenizer.json"), **special)
+
+
 class Colbert:
     """A late-interaction model: one vector per token, scored by MaxSim.
 
@@ -77,17 +88,26 @@ class Colbert:
     folder whose modules are the encoder and one or more Dense layers.
     """
 
-    MAX_DOC = 512
+    MAX_DOC = 512  # read at least this much of a document, when the model can
+    CAP = 2048
 
     def __init__(self, path):
         import string
 
         import torch
-        from transformers import AutoModel, AutoTokenizer
+        from transformers import AutoConfig, AutoModel
 
         self.torch = torch
-        self.tokenizer = tok = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
-        self.encoder = AutoModel.from_pretrained(path, local_files_only=True, trust_remote_code=False).float().eval()
+        self.tokenizer = tok = tokenizer_of(path)
+        config = AutoConfig.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+        # Saved by transformers 5: the sliding layers' rope is named another way.
+        rope = getattr(config, "rope_parameters", None) or {}
+        for key, attr in (("full_attention", "global_rope_theta"), ("sliding_attention", "local_rope_theta")):
+            theta = (rope.get(key) or {}).get("rope_theta") if isinstance(rope.get(key), dict) else None
+            if theta:
+                setattr(config, attr, float(theta))
+        kw = {"config": config, "local_files_only": True, "trust_remote_code": False}
+        self.encoder = AutoModel.from_pretrained(path, **kw).float().eval()
         read = lambda name: json.load(open(os.path.join(path, name)))  # noqa: E731
         punct = list(string.punctuation)
         if os.path.exists(os.path.join(path, "artifact.metadata")):
@@ -114,8 +134,8 @@ class Colbert:
                 self.layers.append((t["linear.weight"], t.get("linear.bias"), self.residual(t, c)))
             self.q_mark = tok.convert_tokens_to_ids(cfg.get("query_prefix") or "[Q] ")
             self.d_mark = tok.convert_tokens_to_ids(cfg.get("document_prefix") or "[D] ")
-            self.q_len = int(cfg.get("query_length") or 32)
-            self.d_len = max(int(cfg.get("document_length") or 180), self.MAX_DOC)
+            self.q_len = min(int(cfg.get("query_length") or 32), self.CAP)
+            self.d_len = min(max(int(cfg.get("document_length") or 180), self.MAX_DOC), self.CAP)
             self.expand, self.attend = cfg.get("do_query_expansion", True), bool(cfg.get("attend_to_expansion_tokens"))
             words = cfg.get("skiplist_words") or []
         if None in (self.q_mark, self.d_mark) or tok.unk_token_id in (self.q_mark, self.d_mark):
@@ -153,8 +173,9 @@ class Colbert:
         ids = [[r[0], mark, *r[1:]] for r in ids]
         self.seen = sum(len(r) for r in ids)
         out = []
-        for a in range(0, len(ids), 16):
-            rows = ids[a : a + 16]
+        step = 4 if max(len(r) for r in ids) > self.MAX_DOC else 16
+        for a in range(0, len(ids), step):
+            rows = ids[a : a + step]
             expand = query and self.expand
             width = limit if expand else max(len(r) for r in rows)
             fill = tok.mask_token_id if expand else (tok.pad_token_id or 0)
@@ -204,8 +225,7 @@ def load_gliner(path):
             cfg[key] = local
     with open(cfg_path, "w") as f:
         json.dump(cfg, f)
-    has_tok = os.path.exists(os.path.join(path, "tokenizer_config.json"))
-    model = GLiNER.from_pretrained(path, local_files_only=True, load_tokenizer=has_tok, map_location="cpu")
+    model = GLiNER.from_pretrained(path, local_files_only=True, load_tokenizer=True, map_location="cpu")
     return model.eval(), "gliner"
 
 
@@ -220,7 +240,7 @@ def load_zero_shot(path):
         return GLiClassModel.from_pretrained(path, local_files_only=True).float().eval(), tok, "gliclass"
     from transformers import pipeline
 
-    return pipeline("zero-shot-classification", model=path, tokenizer=tok, device=-1, trust_remote_code=False), tok, "nli"
+    return pipeline("zero-shot-classification", model=path, tokenizer=tok, device=-1, torch_dtype="float32", trust_remote_code=False), tok, "nli"
 
 
 def load(req):

@@ -3408,7 +3408,8 @@ mod tests {
             );
         }
         assert_eq!(Task::Score.tag(), "c0mpute:models:task:score");
-        assert_eq!(Task::from_workload("models.extract"), None);
+        assert!(valid_result(&json!({"v":1,"ok":true,"results":[]})));
+        assert_eq!(Task::from_workload("models.load"), None);
     }
 
     #[test]
