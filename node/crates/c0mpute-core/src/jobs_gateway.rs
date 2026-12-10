@@ -533,29 +533,9 @@ async fn model_load(State(state): State<JobsBridge>, headers: HeaderMap, body: B
         crate::model_host::Pick::Loading(_) => ("loading", StatusCode::ACCEPTED),
         crate::model_host::Pick::Install(peer) => {
             state.model_board.begin_load(&m.id, peer, now);
-            let job = json!({
-                "workload": crate::model_host::WORKLOAD_LOAD,
-                "spec": {"v": 1, "model": m.id},
-                "allow_peers": [peer],
-                "timeout_ms": 15 * 60_000,
-            });
-            let (st, hd, id) = (state.clone(), headers.clone(), m.id.clone());
+            let (st, hd, id, peer) = (state.clone(), headers.clone(), m.id.clone(), peer.clone());
             tokio::spawn(async move {
-                let bytes = serde_json::to_vec(&job).unwrap_or_default();
-                let outcome = match submit_inner(&st, &hd, &bytes, None).await {
-                    Ok(v) => match v.pointer("/result/ok").and_then(Value::as_bool) {
-                        Some(true) => Ok(()),
-                        _ => Err(v
-                            .pointer("/result/error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("the node could not load the model")
-                            .to_string()),
-                    },
-                    Err(ApiError(code, body)) => Err(format!(
-                        "the load job failed ({code}): {}",
-                        body.get("detail").or_else(|| body.get("error")).and_then(Value::as_str).unwrap_or("no detail")
-                    )),
-                };
+                let outcome = install_with_failover(&st, &hd, &id, peer).await;
                 if let Err(e) = &outcome {
                     tracing::warn!(model = %id, err = %e, "models: load failed");
                 }
@@ -565,6 +545,78 @@ async fn model_load(State(state): State<JobsBridge>, headers: HeaderMap, body: B
         }
     };
     (code, Json(json!({ "model": m.id, "status": status, "peer": pick.peer() }))).into_response()
+}
+
+/// Nodes one install tries before it gives up.
+const INSTALL_TRIES: usize = 3;
+
+/// Install `id` on `peer`; when that fails, or its download crawls, move to
+/// the next node the model fits on.
+async fn install_with_failover(
+    st: &JobsBridge,
+    hd: &HeaderMap,
+    id: &str,
+    mut peer: String,
+) -> std::result::Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        let job = json!({
+            "workload": crate::model_host::WORKLOAD_LOAD,
+            "spec": {"v": 1, "model": id},
+            "allow_peers": [peer],
+            "timeout_ms": 15 * 60_000,
+        });
+        let bytes = serde_json::to_vec(&job).unwrap_or_default();
+        // Only leaves the running install when there is somewhere better to go.
+        let crawling = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let now = now_ms();
+                if attempt < INSTALL_TRIES
+                    && st.model_board.avoided(id, &peer, now)
+                    && st.model_board.alternative(id, now).is_some()
+                {
+                    return;
+                }
+            }
+        };
+        let error = tokio::select! {
+            r = submit_inner(st, hd, &bytes, None) => match r {
+                Ok(v) => match v.pointer("/result/ok").and_then(Value::as_bool) {
+                    Some(true) => return Ok(()),
+                    _ => v
+                        .pointer("/result/error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the node could not load the model")
+                        .to_string(),
+                },
+                Err(ApiError(code, body)) => {
+                    let detail = body.get("detail").or_else(|| body.get("error")).and_then(Value::as_str).unwrap_or("no detail");
+                    let e = format!("the load job failed ({code}): {detail}");
+                    if code == StatusCode::GATEWAY_TIMEOUT {
+                        // Long, not broken: the node carries on by itself.
+                        return Err(e);
+                    }
+                    e
+                }
+            },
+            () = crawling => "the download was too slow".to_string(),
+        };
+        st.model_board.avoid(id, &peer, now_ms());
+        if attempt >= INSTALL_TRIES {
+            return Err(error);
+        }
+        attempt += 1;
+        let Some(next) = st.model_board.alternative(id, now_ms()) else {
+            return Err(error);
+        };
+        tracing::warn!(model = %id, from = %peer, to = %next.peer(), err = %error, "models: moving the install to another node");
+        peer = next.peer().to_string();
+        st.model_board.begin_load(id, &peer, now_ms());
+        if matches!(next, crate::model_host::Pick::Warm(_)) {
+            return Ok(());
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
