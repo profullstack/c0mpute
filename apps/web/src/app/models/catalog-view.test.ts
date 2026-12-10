@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { CATALOG, MODELS } from "@/lib/models/api";
 import { badgeOf, buildCatalog, chatRows, hostedRows, sectionOf, sizeOf } from "@/lib/models/catalog";
 import { CatalogView } from "./catalog-view";
+import { signInUrl } from "./load-button";
 
 /** What GET https://c0mpute.com/v1/models returned on 2026-12-08. */
 const V1_MODELS: string[] = ["auto", "auto:fast", "auto:standard", "auto:high", "auto:max", "expert:security-analyst", "expert:sales-coach", "expert:automation-engineer", "expert:legal-info", "expert:tax-info", "deepseek-coder-v2:16b", "devstral:24b", "devstral:latest", "embeddinggemma-2:270m", "embeddinggemma-2:latest", "eriktonon/qwen3.8-uncensored:9b", "hf.co/JetBrains/Mellum-4b-sft-all-gguf:Q8_0", "hf.co/LiquidAI/LFM3-1.7B-GGUF:F16", "hf.co/LiquidAI/LFM3-1.7B-GGUF:Q4_K_M", "hf.co/mradermacher/LFM3-1.7B-Uncensored-GGUF:Q4_K_M", "hf.co/mradermacher/LFM3-1.7B-Uncensored-GGUF:Q8_0", "hf.co/profullstack/not-a-lawyer-agent-GGUF:latest", "hf.co/profullstack/saas-business-strategist-agent-GGUF:latest", "hf.co/profullstack/tax-guy-agent-GGUF:latest", "hf.co/unsloth/gemma-4-E2B-it-qat-GGUF:UD-Q4_K_XL", "hf.co/unsloth/gemma-4-E4B-it-qat-GGUF:UD-Q4_K_XL", "huihui_ai/qwen3.5-abliterated:0.8b", "huihui_ai/qwen3.5-abliterated:2b", "huihui_ai/qwen3.5-abliterated:4b", "huihui_ai/qwen3.5-abliterated:9b", "huihui_ai/qwen3.8-abliterated:27b", "jaahas/qwen3.5-uncensored:2b", "nemotron-3-nano:30b", "nemotron-3-nano:4b", "openbmb/minicpm-v4.7:1b", "openbmb/minicpm-v4.7:35b-a3b", "qwen2.5-coder:1.5b", "qwen2.5-coder:14b", "qwen2.5-coder:7b", "qwen2.5:0.5b", "qwen2.5:1.5b", "qwen3-coder:30b", "qwen3.8:27b", "qwen3:4b", "qwen3:4b-instruct-2507-q4_K_M", "qwen3:8b"];
@@ -62,6 +63,15 @@ describe("/models page", () => {
     expect(badgeOf("loading")?.label).toBe("Installing");
     expect(badgeOf("error")?.label).toBe("Install failed");
     expect(badgeOf(null)).toBeNull();
+  });
+
+  test("every hosted model shows an Install button without JS or a session", () => {
+    const n = (h: string) => (h.match(/<button[^>]*>Install<\/button>/g) ?? []).length;
+    expect(n(html)).toBe(MODELS.length);
+    expect(html).not.toContain("Install on demand");
+    const warm = buildCatalog({ ids: [] }, new Date(0), CATALOG, true, undefined, { "sentence-transformers/all-MiniLM-L6-v2": { status: "warm", warm_nodes: 2 } });
+    expect(n(renderToStaticMarkup(createElement(CatalogView, { catalog: warm, liveOk: true })))).toBe(MODELS.length - 1);
+    expect(signInUrl("sparse")).toBe("/signin?next=%2Fmodels%23sparse");
   });
 
   test("never lists an excluded (non-commercial or gated) model", () => {
