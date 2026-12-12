@@ -57,6 +57,7 @@ use tracing::{debug, info};
 use crate::Libp2pNetwork;
 use crate::scallion_handshake::{HOPS, VerifiedRelay};
 use crate::scallion_link::{ClientCircuit, LinkLimits, ScallionStream, Session, StreamRefused};
+use crate::scallion_meter::Meter;
 use crate::scallion_paths::{Choice, PathPlanner, PathPolicy, PathStatus, RelayMeta, unix_now_ms};
 use crate::scallion_stream::{EndReason, MAX_STREAM_DATA, STREAM_WINDOW};
 
@@ -185,6 +186,10 @@ pub struct SocksOptions {
     /// Where the pinned guard set is kept. `None`: in memory only, a new
     /// guard set every start.
     pub guard_file: Option<PathBuf>,
+    /// Bandwidth billing: every byte is counted to its circuit path, and no
+    /// stream opens (or keeps moving) once the account's grant is spent.
+    /// `None`: unmetered (tests).
+    pub meter: Option<Arc<Meter>>,
 }
 
 /// One circuit in [`SocksStatus`]. Peer ids are public; no key material.
@@ -226,6 +231,8 @@ pub struct SocksStatus {
     pub circuits_ranked: u64,
     /// Circuits closed after their lifetime, once their streams ended.
     pub circuits_rotated: u64,
+    /// Requests refused because the account's bandwidth allowance is spent.
+    pub over_allowance: u64,
     /// Guards, measurement summary, rotation period.
     pub paths: PathStatus,
 }
@@ -240,6 +247,7 @@ struct Counters {
     commands_refused: AtomicU64,
     circuits_ranked: AtomicU64,
     circuits_rotated: AtomicU64,
+    over_allowance: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -299,6 +307,7 @@ struct Shared {
     counters: Counters,
     paths: Mutex<PathPlanner>,
     lifetime: Duration,
+    meter: Option<Arc<Meter>>,
 }
 
 /// A running client. Dropping it closes the listener, every proxied
@@ -356,6 +365,7 @@ impl SocksHandle {
             commands_refused: load(&s.counters.commands_refused),
             circuits_ranked: load(&s.counters.circuits_ranked),
             circuits_rotated: load(&s.counters.circuits_rotated),
+            over_allowance: load(&s.counters.over_allowance),
             paths: s.lock_paths().status(unix_now_ms()),
         }
     }
@@ -392,6 +402,7 @@ pub async fn start_socks(net: Arc<Libp2pNetwork>, options: SocksOptions) -> Resu
         building: tokio::sync::Mutex::new(()),
         next_circuit: AtomicU64::new(1),
         counters: Counters::default(),
+        meter: options.meter,
     });
     info!(%listen, "scallion: SOCKS5 client listening (EXPERIMENTAL: unreviewed, not a VPN, no anonymity claim)");
     let task = tokio::spawn(accept_loop(listener, shared.clone()));
@@ -699,6 +710,13 @@ async fn serve(shared: Arc<Shared>, mut tcp: TcpStream, pending: tokio::sync::Ow
         return;
     };
     drop(pending);
+    if shared.meter.as_ref().is_some_and(|m| !m.allowed()) {
+        // The bandwidth allowance is spent: refused before any circuit is
+        // used, never sent direct instead.
+        bump(&shared.counters.over_allowance);
+        refuse(&mut tcp, Reply::GeneralFailure).await;
+        return;
+    }
     let slot = match shared.circuit_for(target.port).await {
         Ok(slot) => slot,
         Err(why) => {
@@ -734,7 +752,7 @@ async fn serve(shared: Arc<Shared>, mut tcp: TcpStream, pending: tokio::sync::Ow
     }
     bump(&shared.counters.streams_opened);
     let started = Instant::now();
-    let bytes = pump(tcp, stream).await;
+    let bytes = pump(tcp, stream, shared.meter.clone(), slot.path.clone()).await;
     shared.lock_paths().record_throughput(&slot.path, bytes, started.elapsed(), unix_now_ms());
     drop(slot);
 }
@@ -742,14 +760,21 @@ async fn serve(shared: Arc<Shared>, mut tcp: TcpStream, pending: tokio::sync::Ow
 /// Move bytes both ways until either side closes or fails, then end the
 /// stream. The stream layer has no half-close, so an app that shuts down its
 /// sending side ends the stream. Returns the bytes moved, both ways.
-async fn pump(tcp: TcpStream, stream: ScallionStream) -> u64 {
+async fn pump(tcp: TcpStream, stream: ScallionStream, meter: Option<Arc<Meter>>, path: Arc<Vec<String>>) -> u64 {
     let (mut reader, mut writer) = stream.split();
     let (mut rd, mut wr) = tcp.into_split();
     let moved = Arc::new(AtomicU64::new(0));
     let (up_count, down_count) = (moved.clone(), moved.clone());
+    // Billed bytes are counted as they move, so a long stream is metered
+    // while it runs and ends once the allowance is spent.
+    let (up_meter, down_meter) = (meter.clone(), meter);
+    let (up_path, down_path) = (path.clone(), path);
     let up = async move {
         let mut buf = vec![0u8; MAX_STREAM_DATA];
         loop {
+            if up_meter.as_ref().is_some_and(|m| !m.allowed()) {
+                return;
+            }
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => return,
                 Ok(n) => {
@@ -757,6 +782,9 @@ async fn pump(tcp: TcpStream, stream: ScallionStream) -> u64 {
                         return;
                     }
                     up_count.fetch_add(n as u64, Ordering::Relaxed);
+                    if let Some(m) = &up_meter {
+                        m.add(&up_path, n as u64);
+                    }
                 }
             }
         }
@@ -767,6 +795,12 @@ async fn pump(tcp: TcpStream, stream: ScallionStream) -> u64 {
                 return;
             }
             down_count.fetch_add(data.len() as u64, Ordering::Relaxed);
+            if let Some(m) = &down_meter {
+                m.add(&down_path, data.len() as u64);
+                if !m.allowed() {
+                    break;
+                }
+            }
         }
         let _ = wr.shutdown().await;
     };

@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::capabilities::Registry;
+use crate::scallion_billing::{Account, Biller, NOT_SIGNED_IN, UsageSource};
 
 /// Said wherever the client's state is shown.
 pub const CLIENT_NOTE: &str = "The Scallion SOCKS5 client is EXPERIMENTAL and NOT production-ready: three-hop circuits over libp2p with DNS resolved at the exit and no direct fallback, but no independent security review, multi-host leak and chaos tests only on the project's own hosts (one operator), and no traffic-analysis defence. This is not a VPN and makes no anonymity claim.";
@@ -60,7 +61,7 @@ fn stop_path(dir: &Path) -> PathBuf {
     dir.join(STOP_FILE)
 }
 
-fn unix_now_ms() -> u64 {
+pub(crate) fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -149,6 +150,8 @@ pub struct ClientRun {
     registry: Registry,
     socks: SocksHandle,
     started_ms: u64,
+    /// Bandwidth billing: the account, its allowance and the usage reports.
+    biller: Arc<Biller>,
 }
 
 impl ClientRun {
@@ -156,6 +159,16 @@ impl ClientRun {
     /// bind the SOCKS5 listener on `listen` (loopback only, checked before
     /// anything else). Refuses when another client is running from `dir`.
     pub async fn start(dir: &Path, listen: SocketAddr, paths: PathPolicy) -> Result<Self> {
+        Self::start_billed(dir, listen, paths, UsageSource::Socks).await
+    }
+
+    /// [`ClientRun::start`], naming where the usage comes from (an OpenVPN
+    /// gateway bills its devices' traffic to the gateway owner's account).
+    ///
+    /// Needs a signed-in c0mpute account: the traffic is billed by bandwidth
+    /// (a free allowance a month, then per GB from the balance). Nothing is
+    /// carried until c0mpute.com grants an allowance.
+    pub async fn start_billed(dir: &Path, listen: SocketAddr, paths: PathPolicy, source: UsageSource) -> Result<Self> {
         c0mpute_net::scallion_socks::require_loopback(&listen)?;
         if let Some(running) = read_status(dir) {
             bail!(
@@ -163,6 +176,17 @@ impl ClientRun {
                 running["listen"].as_str().unwrap_or("?"),
                 running["pid"]
             );
+        }
+        let account = Account::from_env().ok_or_else(|| anyhow::anyhow!(NOT_SIGNED_IN))?;
+        let started_ms = unix_now_ms();
+        let biller = Arc::new(Biller::new(account, source, format!("{started_ms:x}{:x}", std::process::id()))?);
+        if let Err(e) = biller.refresh().await {
+            let msg = format!("{e:#}");
+            if msg.contains("refused the account key") {
+                bail!("{msg}");
+            }
+            // c0mpute.com away: start anyway; nothing is carried until it answers.
+            warn!(err = %msg, "scallion client: could not read the bandwidth allowance yet; retrying");
         }
         let node_dir = dir.join("node");
         std::fs::create_dir_all(&node_dir).with_context(|| format!("create {}", node_dir.display()))?;
@@ -202,9 +226,11 @@ impl ClientRun {
             meta: Some(meta),
             paths,
             guard_file: Some(dir.join(GUARD_FILE)),
+            meter: Some(biller.meter.clone()),
         };
         let socks = start_socks(net.clone(), options).await?;
-        let run = Self { dir: dir.to_path_buf(), net, registry, socks, started_ms: unix_now_ms() };
+        biller.clone().spawn();
+        let run = Self { dir: dir.to_path_buf(), net, registry, socks, started_ms, biller };
         run.write_status()?;
         Ok(run)
     }
@@ -230,6 +256,7 @@ impl ClientRun {
             "relays_carrying": carrying,
             "exits_known": exits,
             "socks": self.socks.status(),
+            "billing": self.biller.status_json(),
             "experimental": true,
             "production_ready": false,
             "note": CLIENT_NOTE,
@@ -269,6 +296,8 @@ impl ClientRun {
         };
         let _ = std::fs::remove_file(status_path(&self.dir));
         let _ = std::fs::remove_file(stop_path(&self.dir));
+        // Bill what was carried since the last report before going.
+        self.biller.flush().await;
         drop(self);
         result
     }

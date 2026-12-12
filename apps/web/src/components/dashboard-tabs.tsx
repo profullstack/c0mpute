@@ -4,6 +4,7 @@ const TABS = [
   { href: "/dashboard/disk", label: "hosting: sites, apps, disk" },
   { href: "/dashboard/nodes", label: "nodes: compute" },
   { href: "/dashboard/live", label: "live streams" },
+  { href: "/dashboard/scallion", label: "scallion" },
   { href: "/dashboard/refer", label: "refer" },
 ] as const;
 
