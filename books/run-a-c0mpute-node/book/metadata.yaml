@@ -9,6 +9,6 @@ publisher: "Profullstack, Inc."
 description: "An operator handbook in two parts: install, run and get paid for a c0mpute node; then rent GPUs and servers and resell the capacity on c0mpute only when the payback math works."
 identifier:
   - scheme: URI
-    text: https://c0mpute.com/books/run-a-c0mpute-node
+    text: https://c0mpute.com/book
 cover-image: assets/cover.jpg
 ---

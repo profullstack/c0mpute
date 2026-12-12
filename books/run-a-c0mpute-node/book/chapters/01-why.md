@@ -19,11 +19,12 @@ None of that is a promise that bad actors cannot exist on the network. It is a s
 When a buyer pays for a job your node serves on the network, **you keep 95% of the price they pay; the house fee is 5%.** Precisely:
 
 - **Paid inference** (the main paid workload today) is billed through Infernet, which runs on c0mpute nodes. The operator keeps 95% of what the buyer paid for the job; the 5% house fee comes out of the same payment. The c0mpute market fee is never added on top of an Infernet job.
-- **Market jobs** bought through c0mpute.com/market will use the same split (95% operator, 5% fee) once market settlement launches. It is not live yet, and no market fee is collected today.
+- **Live-stream relays** have been paid since 2026-11-22: $0.01 per GB carried, metered every minute, 95% to the relay.
+- **Market jobs** bought through c0mpute.com/market use the same split (95% operator, 5% fee) under market settlement (DIP-0050). It was built in December 2026 and is switched on by the network, not by you, so check `/status` before you count on it. A market job whose buyer is a Profullstack house account closes unpaid.
 - **Direct protocol deals** between two peers, with no market in the middle, pay no protocol fee at all.
 - **Referral commissions** are paid out of the house's 5%, never out of the operator's 95%.
 
-The 95% applies to network and marketplace jobs your node actually serves. Some things sold on c0mpute.com are **house sales** run on Profullstack's own hosts, not on community nodes: rent-a-shell, rent-a-desktop and rent-a-marketer. Their revenue is house revenue; a community operator does not earn from them today. (When community nodes host a product, the page for that product says so, along with the split.)
+The 95% applies to network and marketplace jobs your node actually serves. Some things sold on c0mpute.com are **house sales** run on Profullstack's own hosts, not on community nodes: rent-a-shell, rent-a-desktop and VM desktops, browser sessions, sandboxes and exec, rent-a-builder, rent-a-marketer, rent-a-dbadmin, rent-a-GPU, managed fine-tuning and the confidential house lane. Their revenue is house revenue; a community operator does not earn from them today. The one planned exception is peer Macs (Chapter 3), which is still waitlist-only. (When community nodes host a product, the page for that product says so, along with the split.)
 
 Keeping 95% of a job is only worth something when there are paid jobs to keep it from. The next chapter is about how many there are.
 

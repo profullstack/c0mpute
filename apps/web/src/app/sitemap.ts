@@ -55,7 +55,7 @@ const staticPages: MetadataRoute.Sitemap = [
   { url: `${BASE}/models`,             priority: 0.9,  changeFrequency: "daily"   },
   { url: `${BASE}/estimates`,          priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/books`,              priority: 0.7,  changeFrequency: "monthly" },
-  { url: `${BASE}/books/run-a-c0mpute-node`, priority: 0.9, changeFrequency: "monthly" },
+  { url: `${BASE}/book`,              priority: 0.9, changeFrequency: "monthly" },
   { url: `${BASE}/contact`,            priority: 0.5,  changeFrequency: "monthly" },
   { url: `${BASE}/terms`,              priority: 0.3,  changeFrequency: "yearly"  },
   { url: `${BASE}/privacy`,            priority: 0.3,  changeFrequency: "yearly"  },

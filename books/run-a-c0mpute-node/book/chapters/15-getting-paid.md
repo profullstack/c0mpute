@@ -4,11 +4,13 @@
 
 1. A buyer tops up a prepaid **compute balance** on c0mpute.com or Infernet with CoinPay (crypto, or PayPal through CoinPay).
 2. Each finished paid job is charged once against that balance, at the posted per-token price for the model.
-3. Your node is credited **95%** of the charge. The **5% house fee** comes out of the same charge. If you were referred, your referrer's commission is paid from the house's 5%, not from your 95%.
+3. Your node is credited **95%** of the charge. The **5% house fee** comes out of the same charge. If you were referred, your referrer's commission (5% of the house fee for a node referral) is paid from the house's 5%, not from your 95%.
 4. Credits accrue to your node whether or not you have a payout address. You need an address only to withdraw.
 5. A withdrawal is sent through CoinPay to the coin and address you chose. Small withdrawals, up to the network's auto-approve amount, go out as soon as you ask; larger ones wait for approval.
 
 Free jobs credit nothing (Chapter 2).
+
+Inference is the biggest paid kind, not the only one. Your credits are labelled by kind: `live.relay` for relayed streams, `dbml.call`, model-host calls, `chat.adapter` for fine-tuned adapter answers, `apps.usage` for account databases, `market.<type>` for market jobs once settlement is on, and `rent.mac.peer` for the peer-Mac waitlist. The 95/5 split is the same on each marketplace lane; on peer-Mac rental charges the recorded house fee defaults to 0.05%.
 
 ## Set a payout address
 

@@ -173,6 +173,6 @@ export const C0MPUTE_EXECUTORS: Record<string, (a: Args, ctx: ExecCtx) => Promis
     const st = await net(ctx).status().catch((e) => {
       throw new ToolError(`network status is unavailable: ${e instanceof Error ? e.message : e}`, 502, "upstream");
     });
-    return { ...(st as Record<string, unknown>), links: { status: link("/status"), nodes: link("/nodes"), run_a_node: link("/books/run-a-c0mpute-node") } };
+    return { ...(st as Record<string, unknown>), links: { status: link("/status"), nodes: link("/nodes"), run_a_node: link("/book") } };
   },
 };

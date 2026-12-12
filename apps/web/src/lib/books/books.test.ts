@@ -143,7 +143,7 @@ describe("mail", () => {
   test("an invite names the inviter and links the landing page and the suppression link", () => {
     const m = inviteMail({ to: "bob@acme.com", inviter: "jane@acme.com", book, site: "https://c0mpute.com", suppressToken: "c0s_z" });
     expect(m.subject).toContain("jane at acme.com");
-    expect(m.text).toContain("https://c0mpute.com/books/run-a-c0mpute-node?ref=team");
+    expect(m.text).toContain("https://c0mpute.com/book?ref=team");
     expect(m.text).toContain("/api/v1/books/suppress?t=c0s_z");
     expect(m.text).toContain("not on any list");
   });

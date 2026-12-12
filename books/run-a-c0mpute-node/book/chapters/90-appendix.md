@@ -3,6 +3,11 @@
 | Task | Command |
 |---|---|
 | Install | `curl -fsSL https://c0mpute.com/install.sh \| sh` |
+| Whole box, one command | `curl -fsSL https://c0mpute.com/operator.sh \| bash -s -- --enroll c0e_... --services ai,storage,hosting` |
+| Disk share | `c0mpute disk`, `c0mpute disk share 500GiB`, `c0mpute storage status` |
+| Hosting | `c0mpute hosting money`, `c0mpute hosting release --keep-gib N` |
+| Opt-ins | `c0mpute rtc-relay on`, `c0mpute crawl adult on`, `c0mpute crack on`, `c0mpute mine on` (no earnings yet) |
+| Scallion relay | `c0mpute scallion relay off` |
 | Status, roles, gates | `c0mpute status` / `c0mpute worker status` |
 | Health check | `c0mpute doctor` (`--fix` for duplicate units) |
 | Benchmark | `c0mpute bench` |
@@ -10,7 +15,7 @@
 | Start with chosen roles | `c0mpute worker start --roles tts,stt,storage` |
 | Service | `c0mpute worker install`; `systemctl --user enable --now c0mpute-worker` |
 | Sign in, link | `c0mpute login`, `c0mpute node link` |
-| Fleet | `c0mpute fleet ls`, `fleet earnings`, `fleet pause/resume/update`, `fleet tag` |
+| Fleet | `c0mpute fleet ls [--archived]`, `fleet earnings`, `fleet pause/resume/update/restart`, `fleet tag`, `fleet disk`, `fleet name` |
 | Alerts | `c0mpute fleet alerts set --email you@example.com` |
 | Job bid price | `c0mpute pricing set --dynamic --min 0.002` |
 | Inference price | `infernet price list`, `infernet price set <model> --out <usd>` |
@@ -57,7 +62,11 @@ If the observed line is below the 1x line, the node is losing money. If it is be
 
 **House model.** A model the network publishes for nodes to serve; some carry a fixed house price.
 
-**House sale.** A product sold on c0mpute.com that runs on Profullstack's own hosts (rent-a-shell, rent-a-desktop, rent-a-marketer). Not paid to community operators.
+**House sale.** A product sold on c0mpute.com that runs on Profullstack's own hosts (shells, desktops, sandboxes, builder, marketer, dbadmin, rent-a-GPU and the other rentals in Chapter 3). Not paid to community operators.
+
+**Disk share.** How much of a node's disk it offers for storage and hosting; by default all of it but 20 GiB.
+
+**Operator script.** `operator.sh`: install, enroll, services and root guard for a whole machine in one command.
 
 **Outside buyer.** Anyone paying for jobs who is not you. Only their money is revenue.
 
@@ -75,4 +84,4 @@ If the observed line is below the 1x line, the node is losing money. If it is be
 
 Written and published by Profullstack, Inc., the company behind c0mpute. Disclosure: Anthony Ettinger (anthony@profullstack.com) is the operator, founder and developer of c0mpute, and the pricing rule in Part Two is his. Not financial advice.
 
-The source is Markdown in the c0mpute repository (`books/run-a-c0mpute-node`), built with pandoc and WeasyPrint. Found a stale command or a wrong number? Open an issue or a pull request at github.com/profullstack/c0mpute. Get the latest edition at c0mpute.com/books/run-a-c0mpute-node.
+The source is Markdown in the c0mpute repository (`books/run-a-c0mpute-node`), built with pandoc and WeasyPrint. Found a stale command or a wrong number? Open an issue or a pull request at github.com/profullstack/c0mpute. Get the latest edition at c0mpute.com/book.

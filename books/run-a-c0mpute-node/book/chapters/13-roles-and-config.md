@@ -2,7 +2,7 @@
 
 ## Choosing roles
 
-With no `--roles`, the worker serves the roles in your config plus tts, stt, workflow-step, diffusion and music, and every node is also a disk provider (storage and hosting) and a live-stream relay unless you turn those off. Inference is automatic on any capable machine.
+With no `--roles`, the worker serves the roles in your config plus a default set sized to the machine's RAM (Chapter 3): storage, hosting, live-stream, workflow-step, crawl, mailbox and dbml everywhere; speech, ocr, embed and captcha from 4 GiB; inference, model-host and the media roles from 8 GiB. Disk provider work and the live relay stay on unless you turn them off.
 
 Pick roles explicitly when you want a machine to do one thing well:
 
@@ -47,6 +47,31 @@ egress_guard = true
 require_egress_guard = true
 ```
 
+## Disk share
+
+Every node shares disk for storage and hosting. By default that is the whole disk minus 20 GiB kept free; pick a fixed amount instead:
+
+```sh
+c0mpute disk                       # what is shared and what uses it
+c0mpute disk share 500GiB          # or: auto
+c0mpute storage status             # copies held, and whether you are over the cap
+c0mpute hosting release --keep-gib 200   # hand hosted copies back down to this size
+c0mpute hosting money              # what hosting earned and spent
+```
+
+The setting lives in `[disk] share_bytes`. Seeding gets at most a quarter of the share. `c0mpute fleet disk --share 500GiB` sets it across your fleet.
+
+## Opt-in roles and settings
+
+```sh
+c0mpute rtc-relay on --public-host relay.example.com   # TURN relay; needs a public IP
+c0mpute crawl adult on                # adult crawl and screenshot jobs (off by default)
+c0mpute crack on                      # authorised password audits only, no network
+c0mpute scallion relay off            # stop relaying Scallion traffic (on by default)
+```
+
+Apps run each owner's container in a Kata VM where the host supports it: `[apps] isolation = "auto"`, `"vm"` or `"container"`, and `sudo sh scripts/install-kata.sh` to add Kata. `[moderation]` can point at labelers so your node refuses labelled sites (off by default).
+
 ## Models
 
 **House models** are on by default: the node pulls the models Infernet publishes at `infernetprotocol.com/house-models.json` that fit its RAM and leave 10% of the disk free. Uncensored house models are served only if you opt in.
@@ -75,7 +100,7 @@ c0mpute pricing set --dynamic --min 0.002
 c0mpute pricing set --fixed 0.01   # always ask this per job
 ```
 
-Dynamic (the default) undercuts the buyer's cap when your node is idle and rises as its queue fills; it never goes under `--min`. New nodes default to a $0.001 minimum per job.
+Dynamic (the default) learns the price that has been winning, undercuts it while your node is idle, and asks more as its queue fills; it never goes under `--min`. New nodes default to a $0.001 minimum per job. Because the auction now weighs price among near-best bids (Chapter 3), a lower ask raises your odds; it does not rescue a slow node.
 
 Paid inference has its own per-model price, set through Infernet, in USD per million output tokens:
 
