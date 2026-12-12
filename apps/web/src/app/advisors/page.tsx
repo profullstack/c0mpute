@@ -9,7 +9,7 @@ import { COMMANDS, commandUsage } from "@/lib/chat/command-registry";
 
 const TITLE = "Agentic Advisors";
 const DESC =
-  "AI advisors for finance and marketing on the c0mpute network: slash commands in c0mpute chat, the CLI, the API and MCP that work from your own data and show their work.";
+  "AI advisors for finance, marketing and content creation on the c0mpute network: slash commands in c0mpute chat, the CLI, the API and MCP that work from your own data and show their work.";
 
 export const metadata: Metadata = {
   title: `${TITLE} — c0mpute`,
@@ -77,7 +77,7 @@ export default function AdvisorsPage() {
 
       <p className="text-xs text-[var(--color-dim)] border-t border-[var(--color-rule)] pt-4">
         Answers are written by AI models on peer nodes and can be wrong. Finance answers are analysis, not financial,
-        tax or legal advice; marketing answers are drafts to check before you publish.
+        tax or legal advice; marketing and creator answers are drafts to check before you publish or post.
       </p>
     </div>
   );

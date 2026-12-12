@@ -20,6 +20,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/experts", label: "experts", desc: "security, sales, automation, legal, tax" },
       { href: "/advisor/finance", label: "finance advisor", desc: "cash flow, runway, P&L from your accounts" },
       { href: "/advisor/marketing", label: "marketing advisor", desc: "positioning, campaigns, posts, emails, funnel" },
+      { href: "/advisor/creator", label: "creator advisor", desc: "shorts, carousels, articles, site audits, replies" },
       { href: "/gallery", label: "gallery", desc: "what people built on c0mpute" },
       { href: "/gallery/submit", label: "get listed", desc: "add your build to the gallery" },
       { href: "/store", label: "plugin store", desc: "scanned skills and plugins for your agent" },

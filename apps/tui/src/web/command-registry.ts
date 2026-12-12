@@ -157,5 +157,12 @@ export const FINANCE_DISCLAIMER = "Analysis, not financial, tax or legal advice.
 /** The line every marketing answer must end with. */
 export const MARKETING_NOTE = "Draft by AI: check facts, figures and claims before you publish.";
 
+/** The line every creator answer must end with. */
+export const CREATOR_NOTE = "Draft by AI: check facts, quotes and claims before you post.";
+
 /** Pack id → the closing line its answers always carry (shown by the UI when a small model drops it). */
-export const PACK_NOTES: Readonly<Record<string, string>> = { finance: FINANCE_DISCLAIMER, marketing: MARKETING_NOTE };
+export const PACK_NOTES: Readonly<Record<string, string>> = {
+  finance: FINANCE_DISCLAIMER,
+  marketing: MARKETING_NOTE,
+  creator: CREATOR_NOTE,
+};
