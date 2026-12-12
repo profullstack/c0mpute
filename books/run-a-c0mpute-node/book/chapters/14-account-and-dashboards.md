@@ -32,6 +32,7 @@ Your account is bound to your CoinPay identity, not an email address.
 | c0mpute.com/market | GPU and CPU nodes online now with their bid prices |
 | infernetprotocol.com/api/v1/pricing | Every model's live price and the market signal behind it |
 | c0mpute.com/dashboard/disk | What your disk share earned from hosting, and what you spent |
+| c0mpute.com/dashboard/scallion | Scallion traffic you used, and what your own relays carried and earned (`c0mpute scallion usage` on the CLI) |
 | c0mpute.com/dashboard/refer | Your referral links and commissions |
 | c0mpute.com/operator | The operator script and what it sets up |
 | c0mpute.com/models | The model-host catalogue and prices (`/models.json` for scripts) |

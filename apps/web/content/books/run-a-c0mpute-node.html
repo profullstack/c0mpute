@@ -260,13 +260,13 @@ to lose.</p>
 <h2 id="dates-and-versions">Dates and versions</h2>
 <p>First written in November 2026 against c0mpute 0.3.132 and the
 <code>infernet</code> CLI 0.1.115. This edition (December 2026) was
-brought up to date against c0mpute 0.3.192: the one-command operator
-script, RAM-tiered default roles, the disk share, paid live relays and
-databases, price-weighted auctions, and which rentals stay house-only.
-Commands were checked against the source on that release. If a command
-here disagrees with <code>--help</code> on your machine, trust
-<code>--help</code>, and tell us: the source of this book lives in the
-c0mpute repository and pull requests are welcome.</p>
+brought up to date against c0mpute 0.3.193: the one-command operator
+script, RAM-tiered default roles, the disk share, paid live relays,
+Scallion relays and databases, price-weighted auctions, and which
+rentals stay house-only. Commands were checked against the source on
+that release. If a command here disagrees with <code>--help</code> on
+your machine, trust <code>--help</code>, and tell us: the source of this
+book lives in the c0mpute repository and pull requests are welcome.</p>
 <h2 id="license">License</h2>
 <p>Text and cover © 2026 Profullstack, Inc., licensed CC BY-SA 4.0.
 Share it, translate it, remix it. Keep the attribution, the license and
@@ -664,17 +664,22 @@ since 2026-11-05 a free job credits the node $0.</li>
 pay 95% when the network has it switched on, capped at $25 a job and $50
 per buyer-hour; the buyer must be a linked node with a balance, and
 house-account buyers close unpaid.</li>
+<li><strong>Scallion relays pay</strong> since release 0.3.193. Scallion
+users get 10 GB a month free, then pay $0.05 per GB. Each paid GB is
+split over the circuit’s hops by share (guard 1, middle 1, exit 2), so
+on a three-hop circuit the guard and the middle each earn $0.0125 per
+paid GB and the exit $0.025, less the 5% house fee. Free gigabytes pay
+nobody.</li>
 <li><strong>Not paying yet:</strong> storage payouts, hosting
-settlement, other apps, rtc-relay minutes, mining, and Scallion
-relaying.</li>
+settlement, other apps, rtc-relay minutes and mining.</li>
 <li><strong>Rentals are house sales</strong> on Profullstack’s own
 hosts. They do not pay community operators.</li>
 </ul>
 <p>So for Part Two, the lanes where a rented machine can earn outside
 money in December 2026 are <strong>paid inference</strong> and, much
-smaller, live relays and the per-call lanes. Their size is whatever
-outside buyers spend. Everything else your node does is useful work for
-the network, not income.</p>
+smaller, live relays, Scallion relays and the per-call lanes. Their size
+is whatever outside buyers spend. Everything else your node does is
+useful work for the network, not income.</p>
 <h2 id="every-lane-and-who-gets-paid-december-2026">Every lane, and who
 gets paid (December 2026)</h2>
 <table>
@@ -744,9 +749,9 @@ GiB</td>
 </tr>
 <tr>
 <td>Scallion relaying</td>
-<td></td>
-<td></td>
-<td>unpaid, experimental</td>
+<td>$0.05 per paid GB, split guard 1 : middle 1 : exit 2</td>
+<td>each relay hop, 95% of its share</td>
+<td>live since 0.3.193, experimental</td>
 </tr>
 <tr>
 <td>Shell, desktop, VM desktop, browser, W3BS box, exec, sandboxes,
@@ -1218,6 +1223,11 @@ what a rented GPU must sell to pay back 1x or 5x</td>
 <td>What your disk share earned from hosting, and what you spent</td>
 </tr>
 <tr>
+<td>c0mpute.com/dashboard/scallion</td>
+<td>Scallion traffic you used, and what your own relays carried and
+earned (<code>c0mpute scallion usage</code> on the CLI)</td>
+</tr>
+<tr>
 <td>c0mpute.com/dashboard/refer</td>
 <td>Your referral links and commissions</td>
 </tr>
@@ -1557,8 +1567,10 @@ network than the job roles:</p>
 <ul>
 <li><strong>Scallion relaying is on by default.</strong> Every worker
 offers itself as a guard and middle relay for Scallion, the experimental
-private-routing layer. It pays nothing and has had no external security
-review. Turn it off with <code>c0mpute scallion relay off</code> (or
+private-routing layer. Since release 0.3.193 relays earn on paid traffic
+(Chapter 3), exits double, but the layer is still experimental and has
+had no external security review. Turn it off with
+<code>c0mpute scallion relay off</code> (or
 <code>C0MPUTE_SCALLION=0</code>). Exit relaying, the part that sends
 traffic to the internet from your IP, is opt-in
 (<code>c0mpute scallion exit on</code>).</li>
