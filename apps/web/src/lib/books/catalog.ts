@@ -57,23 +57,23 @@ export const BOOKS: Book[] = [
     subtitle: "Hardware rental arbitrage, with the math left in",
     pitch: "Free book: run a c0mpute node + hardware rental arbitrage",
     description:
-      "An operator handbook in two parts. Part One: install, configure, get paid for and secure a c0mpute node. Part Two: rent GPUs and servers and resell the capacity on c0mpute only when the payback math works, with formulas, worked examples and a chapter on when not to.",
-    pages: 96,
-    words: 12800,
-    edition: "November 2026",
+      "An operator handbook in two parts. Part One: install (one command with the operator script), configure, get paid for and secure a c0mpute node, with every paid lane and who gets paid. Part Two: rent GPUs and servers and resell the capacity on c0mpute only when the payback math works, with formulas, worked examples and a chapter on when not to.",
+    pages: 110,
+    words: 15500,
+    edition: "December 2026",
     source: "https://github.com/profullstack/c0mpute/tree/master/books/run-a-c0mpute-node",
     disclaimer: "Not financial advice.",
     toc: [
       {
         title: "Part One: run a c0mpute node",
         chapters: [
-          "What a node sells, and which roles actually pay today",
-          "Install: the one-liner, flags, signatures, the service",
-          "Roles, models, concurrency and pricing your bids",
+          "What a node sells: RAM-tiered roles, every lane and who gets paid",
+          "Install: the one-liner, the one-command operator script, Docker and app stores",
+          "Roles, disk share, models, concurrency and pricing your bids",
           "Your account, the dashboards and the fleet CLI",
           "Getting paid: payouts in crypto through CoinPay, the 5% house fee",
           "Keeping it healthy: updates, alerts, disk, one identity per machine",
-          "Security and the egress guard",
+          "Security, the egress guard, Scallion relaying and open ports",
           "Common failures and fixes",
         ],
       },
@@ -139,5 +139,7 @@ export const BOOKS: Book[] = [
 
 export const DEFAULT_BOOK = BOOKS[0];
 export const bookBySlug = (slug: string) => BOOKS.find((b) => b.slug === slug);
-export const bookPath = (b: Book) => `/books/${b.slug}`;
+/** The node handbook is the c0mpute.com book: it lives at /book. Others stay at /books/<slug>. */
+export const BOOK_HOME_SLUG = "run-a-c0mpute-node";
+export const bookPath = (b: Pick<Book, "slug">) => (b.slug === BOOK_HOME_SLUG ? "/book" : `/books/${b.slug}`);
 export const bookCover = (b: Book) => `/books/${b.slug}-cover.jpg`;

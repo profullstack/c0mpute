@@ -1,22 +1,25 @@
 # 2. The honest numbers
 
-Before you spend a cent on hardware, look at what the network paid its operators. These figures were read from public endpoints on 2026-11-30. They will be different when you read this; the URLs are there so you can read them again.
+Before you spend a cent on hardware, look at what the network paid its operators. These figures were read from public endpoints on 2026-12-12 for this edition (the first edition read them on 2026-11-30). They will be different when you read this; the URLs are there so you can read them again.
 
 ## What operators were paid
 
 From `infernetprotocol.com/api/v1/network/earnings` (the ledger for paid inference, which is most paid work on c0mpute):
 
-| Measure | Value (read 2026-11-30) |
+| Measure | Value (read 2026-12-12) |
 |---|---|
-| Operator earnings, all time | about $20.08 across 19 nodes |
-| Best single node, all time | about $15.24 |
-| Median node, all time | about $0.006 |
-| House fee collected, all time | about $1.09 (5.1% of $21.16 billed) |
-| Paid out to operators so far | about $0.77 |
-| Operator earnings, last 7 days | $0.00 |
-| Jobs completed, last 24 hours | 967 (most of them unpaid or our own) |
+| Operator earnings, all time | about $1.94 across 19 nodes, 1,224 paid jobs |
+| Best single node, all time | about $1.21 |
+| Median node, all time | about $0.009 |
+| House fee collected, all time | about $0.03 of $2.04 billed |
+| Paid out to operators so far | about $0.95 |
+| Operator earnings, last 7 days | about $1.35 across 12 nodes |
+| Operator earnings, last 24 hours | $0.00 |
+| Jobs completed, last 30 days | 39,111 (3,162 free tier; most of the rest unpaid or our own) |
 
-From `c0mpute.com/api/leaderboard` the same day: about $25 paid to operators over 30 days across every paid lane, 11 nodes online, and 4 active paying accounts in 30 days.
+The all-time figure is lower than the first edition's $20.08 because the published ledger has been restated since. Compare windows on the live endpoint, not one edition with another.
+
+From `c0mpute.com/api/leaderboard` the same day: 17 nodes online, 5 active paying accounts in 30 days, and about $231 "paid to operators" over 30 days across every lane. Do not read that last number as demand: almost all of it is Profullstack's own house lane, where Profullstack's own accounts pay Profullstack's own nodes. Over the last 7 days the same board shows about $1.54.
 
 ## Who the buyers were
 
@@ -26,6 +29,7 @@ Two earlier lessons make the same point:
 
 - A house **subsidy** once paid nodes for free (anonymous) jobs. It paid $19.22 over 5,311 free jobs, and 98% of that went to Profullstack's own nodes. It was switched off on 2026-11-05. Free jobs now credit nothing.
 - In late November every rented GPU Profullstack ran on the network was stopped for about 40 hours because the prepaid provider balance went negative. The rented boxes were not paying for themselves.
+- Since December 2026 the rules enforce the difference. Under market settlement (DIP-0050) a job whose buyer is a house account closes unpaid, because no customer payment stands behind it, and house spend on the network is capped at $5 a day against cleared customer revenue.
 
 ## What that means for you
 

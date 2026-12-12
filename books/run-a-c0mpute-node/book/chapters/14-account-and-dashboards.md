@@ -5,7 +5,7 @@ A node works without an account. You want one anyway: it is where earnings add u
 ## Sign in and link the node
 
 ```sh
-c0mpute login          # device flow: approve the code on c0mpute.com (CoinPay, passkey or password)
+c0mpute login          # device flow: approve the code on c0mpute.com (CoinPay or passkey; password sign-in is deprecated)
 c0mpute whoami         # your CoinPay DID, balance, linked nodes
 c0mpute node link      # the node signs a one-shot challenge with its identity key
 c0mpute node status
@@ -31,6 +31,11 @@ Your account is bound to your CoinPay identity, not an email address.
 | c0mpute.com/leaderboard | Top nodes, earners and referrers, anonymous |
 | c0mpute.com/market | GPU and CPU nodes online now with their bid prices |
 | infernetprotocol.com/api/v1/pricing | Every model's live price and the market signal behind it |
+| c0mpute.com/dashboard/disk | What your disk share earned from hosting, and what you spent |
+| c0mpute.com/dashboard/refer | Your referral links and commissions |
+| c0mpute.com/operator | The operator script and what it sets up |
+| c0mpute.com/models | The model-host catalogue and prices (`/models.json` for scripts) |
+| c0mpute.com/rent/gpu | What c0mpute itself charges to rent a GPU, the price your rented card competes with (Chapter 11) |
 
 ## The fleet CLI
 
@@ -46,6 +51,14 @@ c0mpute fleet resume --tag vast
 c0mpute fleet update --all             # install the latest release and restart
 c0mpute fleet models --all --set qwen3:4b
 c0mpute fleet audit                    # who did what to which node
+c0mpute fleet restart <node...>
+c0mpute fleet disk --share 500GiB      # or: all, default
+c0mpute fleet name --all '{host}'      # name every node after its hostname
+c0mpute fleet hosting off --tag vast   # also: storage on|off, house-models, uncensored
 ```
+
+Nodes offline for 48 hours drop out of `fleet ls` into an archive (`fleet ls --archived`). They come back when they reconnect.
+
+The same controls are MCP tools for an AI assistant on your account: `fleet_list`, `fleet_action` (pause, resume, update, restart, models, disk, name, hosting, storage, tag, house-models, uncensored), `fleet_earnings`, `my_earnings`, `fleet_alerts_get` and `fleet_alerts_set`, `list_my_nodes`, `link_node`, `referral_link` and `referral_stats`. The browser extension has an operator mode with the same view.
 
 Tag your nodes by how you pay for them (`home`, `vast`, `salad`, `vps`). In Part Two you will want earnings per tag, because owned and rented hardware have completely different economics.

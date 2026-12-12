@@ -17,5 +17,12 @@
 | Rented box stopped by itself | Provider prepaid balance ran out | Check the provider balance first (Chapter 16); autoscale's `[billing]` guard warns before this |
 | Rented box will not start again | The host's GPU went to another renter while yours was stopped | Use `[node.replace]` so autoscale rents a matching replacement (Chapter 15) |
 | Disk full | Models, shards, caches | `infernet house-models cap <gb>`; `c0mpute worker status` shows what uses what |
+| Over the disk cap, copies piling up | Share larger than the box can spare | `c0mpute storage status`; `c0mpute disk share <size>`; `c0mpute hosting release --keep-gib N` |
+| Small box has no inference or speech roles | Default roles are tiered by RAM (4 and 8 GiB) | Expected; force a role with an explicit `--roles` list only if the box really keeps up |
+| Rentals or apps stop after an upgrade | Root guard is an older version than the worker | Re-run the operator script, or check `c0mpute-guard-sync.path` is enabled |
+| Node missing from `fleet ls` | Archived after 48 hours offline | `c0mpute fleet ls --archived`; it returns when it reconnects |
+| Worker gone after an unexplained SIGTERM | An older unit that does not restart | `c0mpute doctor --fix` writes the restart drop-in |
+| "banned by network operator" in the log | An admin banned the node | Contact the network through c0mpute.com/contact |
+| Status warns about open files | File-descriptor leak or a low limit | `c0mpute update`; check `c0mpute doctor` |
 
 When none of these fit, run the failing command with `--debug`, and open an issue on the c0mpute repository with the output (secrets are redacted).

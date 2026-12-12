@@ -10,7 +10,7 @@
 
 import { createMailTemplates, type Mail } from "@profullstack/gated-digital-assets";
 import { promoBlock } from "@profullstack/cross-promo";
-import { BOOK_FORMATS, type Book } from "./catalog";
+import { BOOK_FORMATS, bookPath, type Book } from "./catalog";
 
 export type BookMail = Mail;
 export type BookMailer = (m: BookMail) => Promise<void>;
@@ -20,6 +20,8 @@ const t = createMailTemplates({
   senderHost: "c0mpute.com",
   formats: BOOK_FORMATS,
   linkDays: 7,
+  // The landing page is /book for the node handbook (downloads stay at /books/<slug>/download).
+  paths: { landing: (a) => bookPath(a) },
   defaultStart: (site) => [
     `Install a node on a machine you already own: curl -fsSL https://c0mpute.com/install.sh | sh`,
     `See what operators actually earned, and what a rented GPU must sell to pay back: ${site}/estimates`,

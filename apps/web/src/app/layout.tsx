@@ -6,6 +6,7 @@ import { Footer } from "@profullstack/footer/react";
 import { WebMcpProvider } from "@/components/webmcp-provider";
 import { SiteNav } from "@/components/site-nav";
 import { BookStrip } from "@/components/book-strip";
+import { BookToast } from "@/components/book-toast";
 
 const SITE = "https://c0mpute.com";
 const DESCRIPTION =
@@ -91,6 +92,8 @@ export default function RootLayout({
 
         {/* Our own free-book signup, just above the footer (not in it, and not an ad unit). */}
         <BookStrip />
+        {/* Once per edition: announces the updated book (c0mpute.com/book). */}
+        <BookToast />
 
         {/* The shared template carries the site links, webring, and copyright. */}
         <div className="text-xs text-[var(--color-dim)] [&_a]:!border-0">

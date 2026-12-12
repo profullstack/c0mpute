@@ -167,7 +167,7 @@ export const BOOKS: Book[] = [
   {
     title: "Run a c0mpute Node",
     subtitle: "Hardware rental arbitrage, with the math left in",
-    url: "https://c0mpute.com/books/run-a-c0mpute-node",
+    url: "https://c0mpute.com/book",
     formats: "free online",
     about: "An operator handbook: install, run and get paid for a c0mpute node, then rent GPUs and servers and resell the capacity only when the payback math works.",
     topics: ["compute", "gpu", "hosting", "business"],

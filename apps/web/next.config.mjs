@@ -31,6 +31,9 @@ const nextConfig = {
         destination: "https://c0mpute.com/:path*",
         permanent: true,
       },
+      // The node handbook lives at /book; the old landing path 301s there.
+      // Only the exact path: /books/run-a-c0mpute-node/download (emailed links) stays.
+      { source: "/books/run-a-c0mpute-node", destination: "/book", permanent: true },
       // /vpn and /openvpn → the Scallion Network page (the only VPN docs).
       // Temporary: a working VPN may get its own page later.
       { source: "/vpn", destination: "/scallion", permanent: false },

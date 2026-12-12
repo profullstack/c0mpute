@@ -1,5 +1,5 @@
 import { clientIp, rateLimit, siteUrl } from "@/lib/chat/server";
-import { BOOK_FORMATS, bookBySlug, bookHasFormat } from "@/lib/books/catalog";
+import { BOOK_FORMATS, bookBySlug, bookHasFormat, bookPath } from "@/lib/books/catalog";
 import { bookStore, readBookFile } from "@/lib/books/server";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +14,7 @@ export async function GET(req: Request, { params }: Ctx) {
   if (!rateLimit(`book-file:${clientIp(req)}`, 60).ok) return new Response("slow down", { status: 429 });
   const t = new URL(req.url).searchParams.get("t") ?? "";
   const lead = await bookStore().download(book.slug, t).catch(() => null);
-  if (!lead) return Response.redirect(`${siteUrl()}/books/${book.slug}?link=expired`, 303);
+  if (!lead) return Response.redirect(`${siteUrl()}${bookPath(book)}?link=expired`, 303);
   const body = await readBookFile(book, format);
   return new Response(new Uint8Array(body), {
     headers: {

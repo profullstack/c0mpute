@@ -8,7 +8,7 @@
 install, run and get paid for a c0mpute node; then rent GPUs and servers
 and resell the capacity on c0mpute only when the payback math works.">
 <meta name="author" content="Profullstack, Inc.">
-<link rel="canonical" href="https://c0mpute.com/books/run-a-c0mpute-node">
+<link rel="canonical" href="https://c0mpute.com/book">
 <style type="text/css">
 @font-face {
 font-family: 'JetBrains Mono';
@@ -148,7 +148,7 @@ font: 700 .78rem 'JetBrains Mono', monospace; letter-spacing: .18em; text-transf
 in</p>
   <p class="book-author">Profullstack, Inc.</p>
   <p class="book-links">
-    <a href="https://c0mpute.com/books/run-a-c0mpute-node">c0mpute.com/books/run-a-c0mpute-node</a><br>
+    <a href="https://c0mpute.com/book">c0mpute.com/book</a><br>
     <a href="https://github.com/profullstack/c0mpute/tree/master/books/run-a-c0mpute-node">github.com/profullstack/c0mpute</a>
   </p>
   <p class="book-rights">© 2026 Profullstack, Inc. Licensed CC BY-SA
@@ -232,20 +232,22 @@ Replace them with your own numbers before you decide anything.</li>
 </ol>
 <p>There are no “typical earnings” in this book, no ROI promise and no
 passive income claim, because we cannot show you one. Chapter 2 tells
-you what the network actually paid its operators in November 2026. It is
-small.</p>
+you what the network actually paid its operators, read again for this
+edition in December 2026. It is small.</p>
 <h2 id="disclosure">Disclosure</h2>
 <p>This book is published by Profullstack, Inc., the company that builds
 and operates c0mpute.com. <strong>Anthony Ettinger
 (anthony@profullstack.com) is the operator, founder and developer of
 c0mpute.</strong> The pricing rule quoted in Part Two is his own
 approach. Profullstack earns a house fee on some paid jobs on the
-network (5% on paid inference today, see Chapter 7), runs its own nodes
-on the network, and sells some products described here (rent-a-shell,
-rent-a-desktop, rent-a-marketer). We benefit when more people run nodes
-and when more people buy compute. Read everything here with that in
-mind, and check our claims against the public pages and APIs we cite.
-They are there so you can.</p>
+network (5% on paid inference and the other marketplace lanes, see
+Chapter 7), runs its own nodes on the network, and sells some products
+described here from its own hosts (rent-a-shell, rent-a-desktop,
+rent-a-builder, rent-a-marketer, rent-a-dbadmin, rent-a-GPU and others,
+listed in Chapter 3). We benefit when more people run nodes and when
+more people buy compute. Read everything here with that in mind, and
+check our claims against the public pages and APIs we cite. They are
+there so you can.</p>
 <h2 id="not-financial-advice">Not financial advice</h2>
 <p>Nothing in this book is financial, investment, tax or legal advice.
 It describes software and a way of reasoning about costs. Renting
@@ -256,12 +258,15 @@ on every provider named here change often. Do your own arithmetic with
 your own numbers, start small, and never spend money you cannot afford
 to lose.</p>
 <h2 id="dates-and-versions">Dates and versions</h2>
-<p>Written in November 2026 against c0mpute 0.3.132 and the
-<code>infernet</code> CLI 0.1.115. Commands were checked against
-<code>c0mpute --help</code> on that release. If a command here disagrees
-with <code>--help</code> on your machine, trust <code>--help</code>, and
-tell us: the source of this book lives in the c0mpute repository and
-pull requests are welcome.</p>
+<p>First written in November 2026 against c0mpute 0.3.132 and the
+<code>infernet</code> CLI 0.1.115. This edition (December 2026) was
+brought up to date against c0mpute 0.3.192: the one-command operator
+script, RAM-tiered default roles, the disk share, paid live relays and
+databases, price-weighted auctions, and which rentals stay house-only.
+Commands were checked against the source on that release. If a command
+here disagrees with <code>--help</code> on your machine, trust
+<code>--help</code>, and tell us: the source of this book lives in the
+c0mpute repository and pull requests are welcome.</p>
 <h2 id="license">License</h2>
 <p>Text and cover © 2026 Profullstack, Inc., licensed CC BY-SA 4.0.
 Share it, translate it, remix it. Keep the attribution, the license and
@@ -316,9 +321,14 @@ billed through Infernet, which runs on c0mpute nodes. The operator keeps
 95% of what the buyer paid for the job; the 5% house fee comes out of
 the same payment. The c0mpute market fee is never added on top of an
 Infernet job.</li>
-<li><strong>Market jobs</strong> bought through c0mpute.com/market will
-use the same split (95% operator, 5% fee) once market settlement
-launches. It is not live yet, and no market fee is collected today.</li>
+<li><strong>Live-stream relays</strong> have been paid since 2026-11-22:
+$0.01 per GB carried, metered every minute, 95% to the relay.</li>
+<li><strong>Market jobs</strong> bought through c0mpute.com/market use
+the same split (95% operator, 5% fee) under market settlement
+(DIP-0050). It was built in December 2026 and is switched on by the
+network, not by you, so check <code>/status</code> before you count on
+it. A market job whose buyer is a Profullstack house account closes
+unpaid.</li>
 <li><strong>Direct protocol deals</strong> between two peers, with no
 market in the middle, pay no protocol fee at all.</li>
 <li><strong>Referral commissions</strong> are paid out of the house’s
@@ -327,10 +337,13 @@ market in the middle, pay no protocol fee at all.</li>
 <p>The 95% applies to network and marketplace jobs your node actually
 serves. Some things sold on c0mpute.com are <strong>house sales</strong>
 run on Profullstack’s own hosts, not on community nodes: rent-a-shell,
-rent-a-desktop and rent-a-marketer. Their revenue is house revenue; a
-community operator does not earn from them today. (When community nodes
-host a product, the page for that product says so, along with the
-split.)</p>
+rent-a-desktop and VM desktops, browser sessions, sandboxes and exec,
+rent-a-builder, rent-a-marketer, rent-a-dbadmin, rent-a-GPU, managed
+fine-tuning and the confidential house lane. Their revenue is house
+revenue; a community operator does not earn from them today. The one
+planned exception is peer Macs (Chapter 3), which is still
+waitlist-only. (When community nodes host a product, the page for that
+product says so, along with the split.)</p>
 <p>Keeping 95% of a job is only worth something when there are paid jobs
 to keep it from. The next chapter is about how many there are.</p>
 <h2 id="earn-by-default-donate-when-idle">Earn by default, donate when
@@ -343,52 +356,67 @@ to exist. That is a fine reason, and it costs nothing but power.</p>
 <h1 id="the-honest-numbers">2. The honest numbers</h1>
 <p>Before you spend a cent on hardware, look at what the network paid
 its operators. These figures were read from public endpoints on
-2026-11-30. They will be different when you read this; the URLs are
-there so you can read them again.</p>
+2026-12-12 for this edition (the first edition read them on 2026-11-30).
+They will be different when you read this; the URLs are there so you can
+read them again.</p>
 <h2 id="what-operators-were-paid">What operators were paid</h2>
 <p>From <code>infernetprotocol.com/api/v1/network/earnings</code> (the
 ledger for paid inference, which is most paid work on c0mpute):</p>
 <table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
 <thead>
 <tr>
 <th>Measure</th>
-<th>Value (read 2026-11-30)</th>
+<th>Value (read 2026-12-12)</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>Operator earnings, all time</td>
-<td>about $20.08 across 19 nodes</td>
+<td>about $1.94 across 19 nodes, 1,224 paid jobs</td>
 </tr>
 <tr>
 <td>Best single node, all time</td>
-<td>about $15.24</td>
+<td>about $1.21</td>
 </tr>
 <tr>
 <td>Median node, all time</td>
-<td>about $0.006</td>
+<td>about $0.009</td>
 </tr>
 <tr>
 <td>House fee collected, all time</td>
-<td>about $1.09 (5.1% of $21.16 billed)</td>
+<td>about $0.03 of $2.04 billed</td>
 </tr>
 <tr>
 <td>Paid out to operators so far</td>
-<td>about $0.77</td>
+<td>about $0.95</td>
 </tr>
 <tr>
 <td>Operator earnings, last 7 days</td>
+<td>about $1.35 across 12 nodes</td>
+</tr>
+<tr>
+<td>Operator earnings, last 24 hours</td>
 <td>$0.00</td>
 </tr>
 <tr>
-<td>Jobs completed, last 24 hours</td>
-<td>967 (most of them unpaid or our own)</td>
+<td>Jobs completed, last 30 days</td>
+<td>39,111 (3,162 free tier; most of the rest unpaid or our own)</td>
 </tr>
 </tbody>
 </table>
-<p>From <code>c0mpute.com/api/leaderboard</code> the same day: about $25
-paid to operators over 30 days across every paid lane, 11 nodes online,
-and 4 active paying accounts in 30 days.</p>
+<p>The all-time figure is lower than the first edition’s $20.08 because
+the published ledger has been restated since. Compare windows on the
+live endpoint, not one edition with another.</p>
+<p>From <code>c0mpute.com/api/leaderboard</code> the same day: 17 nodes
+online, 5 active paying accounts in 30 days, and about $231 “paid to
+operators” over 30 days across every lane. Do not read that last number
+as demand: almost all of it is Profullstack’s own house lane, where
+Profullstack’s own accounts pay Profullstack’s own nodes. Over the last
+7 days the same board shows about $1.54.</p>
 <h2 id="who-the-buyers-were">Who the buyers were</h2>
 <p>This is the part that matters for Part Two. Most of the paid demand
 on the network in November 2026 came from Profullstack’s own
@@ -406,6 +434,10 @@ Free jobs now credit nothing.</li>
 <li>In late November every rented GPU Profullstack ran on the network
 was stopped for about 40 hours because the prepaid provider balance went
 negative. The rented boxes were not paying for themselves.</li>
+<li>Since December 2026 the rules enforce the difference. Under market
+settlement (DIP-0050) a job whose buyer is a house account closes
+unpaid, because no customer payment stands behind it, and house spend on
+the network is capped at $5 a day against cleared customer revenue.</li>
 </ul>
 <h2 id="what-that-means-for-you">What that means for you</h2>
 <ul>
@@ -456,6 +488,20 @@ jobs are auctioned to nodes that advertise the right role. Knowing which
 roles exist, which are on by default, and which actually pay today is
 the difference between a node that earns and a node that only runs.</p>
 <h2 id="the-roles">The roles</h2>
+<p>Since December 2026 the default role set depends on the machine’s
+total RAM, so a small box no longer tries to run work it cannot
+finish:</p>
+<ul>
+<li><strong>Every machine:</strong> storage, hosting, live-stream relay,
+workflow-step, crawl, mailbox and dbml.</li>
+<li><strong>4 GiB of RAM and up:</strong> adds tts, stt, ocr, embed and
+captcha.</li>
+<li><strong>8 GiB and up:</strong> adds inference, model-host,
+diffusion, music, video and render, plus transcode when
+<code>ffmpeg</code> is installed.</li>
+</ul>
+<p>A machine whose RAM cannot be read gets everything. An explicit
+<code>--roles</code> list always wins.</p>
 <table>
 <colgroup>
 <col style="width: 33%" />
@@ -474,13 +520,24 @@ the difference between a node that earns and a node that only runs.</p>
 <td>inference (<code>infernet.inference</code>)</td>
 <td>Chat completions from a local Ollama or llama.cpp runtime it
 installs and sizes to your RAM or GPU</td>
-<td>yes, on capable machines</td>
+<td>8 GiB and up</td>
+</tr>
+<tr>
+<td>model-host</td>
+<td>Embeddings, reranking and extraction models for the
+<code>/models</code> API</td>
+<td>8 GiB and up</td>
 </tr>
 <tr>
 <td>tts, stt</td>
 <td>Speech synthesis (Kokoro, Piper, Pocket) and transcription
 (faster-whisper), on CPU</td>
-<td>yes</td>
+<td>4 GiB and up</td>
+</tr>
+<tr>
+<td>ocr, embed, captcha</td>
+<td>Text from images, embeddings, captcha work</td>
+<td>4 GiB and up</td>
 </tr>
 <tr>
 <td>workflow-step</td>
@@ -495,19 +552,24 @@ GET, robots.txt honoured, private addresses refused)</td>
 <td>yes</td>
 </tr>
 <tr>
+<td>mailbox, dbml</td>
+<td>Mailbox relay work; DBML schema validation and conversion calls</td>
+<td>yes</td>
+</tr>
+<tr>
 <td>diffusion</td>
 <td>Image generation</td>
-<td>yes, where it fits</td>
+<td>8 GiB and up, where it fits</td>
 </tr>
 <tr>
 <td>music</td>
 <td>Song generation (ACE-Step)</td>
-<td>yes, where it fits</td>
+<td>8 GiB and up, where it fits</td>
 </tr>
 <tr>
 <td>video</td>
 <td>Video generation (Wan 2.2) in a runner container</td>
-<td>on NVIDIA nodes that can run it</td>
+<td>8 GiB and up, on NVIDIA nodes that can run it</td>
 </tr>
 <tr>
 <td>storage, hosting</td>
@@ -524,12 +586,12 @@ self-healing)</td>
 <tr>
 <td>transcode</td>
 <td>FFmpeg video and audio transcodes</td>
-<td>when configured</td>
+<td>8 GiB and up, with <code>ffmpeg</code></td>
 </tr>
 <tr>
 <td>render</td>
 <td>Blender frames on CPU or GPU</td>
-<td>when <code>blender</code> is installed</td>
+<td>8 GiB and up, when <code>blender</code> is installed</td>
 </tr>
 <tr>
 <td>gateway, verifier</td>
@@ -538,8 +600,8 @@ self-healing)</td>
 </tr>
 <tr>
 <td>apps</td>
-<td>Run other people’s backend containers (three copies, one
-primary)</td>
+<td>Run other people’s backend containers and account databases (three
+copies, one primary)</td>
 <td><strong>opt-in</strong>, needs Docker and the egress guard</td>
 </tr>
 <tr>
@@ -551,6 +613,21 @@ primary)</td>
 <td>text train</td>
 <td>LoRA fine-tunes for buyers</td>
 <td><strong>opt-in</strong></td>
+</tr>
+<tr>
+<td>rtc-relay</td>
+<td>TURN relay for calls and screen shares</td>
+<td><strong>opt-in</strong>, needs a public IP</td>
+</tr>
+<tr>
+<td>crack</td>
+<td>Authorised password-audit jobs, no network</td>
+<td><strong>opt-in</strong>, needs a signed authorisation</td>
+</tr>
+<tr>
+<td>exec, rent</td>
+<td>Shells, sandboxes and desktops</td>
+<td>house hosts only (see below)</td>
 </tr>
 <tr>
 <td>gameserver</td>
@@ -568,36 +645,153 @@ can ever make sense:</p>
 <ul>
 <li><strong>Paid inference pays.</strong> Buyers on c0mpute.com and
 Infernet pay per token from a prepaid balance. The operator keeps 95%
-and the payout goes through CoinPay to the address you set (Chapter
-7).</li>
+and the payout goes through CoinPay to the address you set (Chapter 7).
+Answers from a buyer’s fine-tuned adapter
+(<code>ft:&lt;base&gt;:&lt;job&gt;</code>) are billed the same way, at
+the base model’s price.</li>
+<li><strong>Live relays pay.</strong> $0.01 per GB carried, metered
+every 60 seconds, 95% to the relay. Free-tier streams pay nothing.</li>
+<li><strong>A few small lanes pay.</strong> dbml calls ($0.001 per
+successful call after the buyer’s first 10 a day), model-host calls
+(embeddings $0.02, rerank $0.03, extraction $0.05 per million input
+tokens) and account databases on <code>apps</code> holders (billed
+hourly from 2026-12-04; only holders listed on a gateway are paid). Each
+pays the serving node 95%.</li>
 <li><strong>Free and anonymous inference pays nothing.</strong> The free
 tier is still open to users, and your node may serve those jobs, but
 since 2026-11-05 a free job credits the node $0.</li>
-<li><strong>Storage payouts are not paying yet.</strong> Hosting and ads
-settlement is built but off by default while it is tested.</li>
-<li><strong>Market settlement for other job types is not live
-yet.</strong> When it is, market jobs pay the operator 95%.</li>
-<li><strong>Rent-a-shell, rent-a-desktop and rent-a-marketer are house
-sales</strong> on Profullstack’s own hosts. They do not pay community
-operators.</li>
+<li><strong>Market settlement is built but gated.</strong> Market jobs
+pay 95% when the network has it switched on, capped at $25 a job and $50
+per buyer-hour; the buyer must be a linked node with a balance, and
+house-account buyers close unpaid.</li>
+<li><strong>Not paying yet:</strong> storage payouts, hosting
+settlement, other apps, rtc-relay minutes, mining, and Scallion
+relaying.</li>
+<li><strong>Rentals are house sales</strong> on Profullstack’s own
+hosts. They do not pay community operators.</li>
 </ul>
-<p>So for Part Two, the only lane where a rented machine can earn
-outside money in November 2026 is <strong>paid inference</strong>, and
-its size is whatever outside buyers spend. Everything else your node
-does is useful work for the network, not income.</p>
+<p>So for Part Two, the lanes where a rented machine can earn outside
+money in December 2026 are <strong>paid inference</strong> and, much
+smaller, live relays and the per-call lanes. Their size is whatever
+outside buyers spend. Everything else your node does is useful work for
+the network, not income.</p>
+<h2 id="every-lane-and-who-gets-paid-december-2026">Every lane, and who
+gets paid (December 2026)</h2>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr>
+<th>Lane</th>
+<th>Price</th>
+<th>Who is paid</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Chat inference, adapter answers</td>
+<td>posted per-token price</td>
+<td>serving node 95%</td>
+<td>live</td>
+</tr>
+<tr>
+<td>Live-stream relay</td>
+<td>$0.01 per GB</td>
+<td>relay 95%</td>
+<td>live</td>
+</tr>
+<tr>
+<td>dbml calls</td>
+<td>$0.001 per call (10 a day free)</td>
+<td>serving node 95%</td>
+<td>live</td>
+</tr>
+<tr>
+<td>Model hosting (embed, rerank, extract)</td>
+<td>$0.02 / $0.03 / $0.05 per 1M input tokens</td>
+<td>serving node 95%</td>
+<td>live</td>
+</tr>
+<tr>
+<td>Account databases on <code>apps</code></td>
+<td>$0.01 CPU-h, $0.002 RAM GiB-h, $0.004 disk GiB-month, $0.01 egress
+GiB</td>
+<td>holder 95%</td>
+<td>live</td>
+</tr>
+<tr>
+<td>Market jobs, LoRA training</td>
+<td>the job’s price</td>
+<td>node 95%</td>
+<td>built, switched on by the network</td>
+</tr>
+<tr>
+<td>Other apps, storage, hosting settlement, rtc-relay</td>
+<td></td>
+<td></td>
+<td>not paid yet</td>
+</tr>
+<tr>
+<td>Mining (<code>c0mpute mine on</code>)</td>
+<td></td>
+<td></td>
+<td>no earnings credited yet</td>
+</tr>
+<tr>
+<td>Scallion relaying</td>
+<td></td>
+<td></td>
+<td>unpaid, experimental</td>
+</tr>
+<tr>
+<td>Shell, desktop, VM desktop, browser, W3BS box, exec, sandboxes,
+builder, marketer, dbadmin, rent-a-GPU, managed fine-tuning, house
+lane</td>
+<td></td>
+<td>Profullstack</td>
+<td>house hosts only</td>
+</tr>
+<tr>
+<td>Rent-a-mac on a peer Mac</td>
+<td>2x host cost a day (default $12)</td>
+<td>Mac owner, minus the house fee</td>
+<td>waitlist only, nothing sold yet</td>
+</tr>
+<tr>
+<td>x402 fees from AI and SEO crawlers on sites you host</td>
+<td><code>price_cents</code>, default $2 day pass</td>
+<td>your own CoinPay wallet</td>
+<td>opt-in, <code>[x402] enabled = true</code></td>
+</tr>
+</tbody>
+</table>
+<p>Linux rentals and exec go only to hosts on the network’s allowlist or
+nodes linked to Profullstack admin accounts. If you are a community
+operator, the operator script’s rent, vm and exec services will not
+bring you orders; install it with
+<code>--services ai,storage,hosting</code> (Chapter 4).</p>
 <h2 id="the-sealed-bid-auction">The sealed-bid auction</h2>
 <p>When a buyer submits a job, nodes that serve it send bids (price,
 estimated time, load, benchmark, GPU, model). The buyer’s client ranks
 them: not overloaded first, the requested model before smaller
 alternatives, GPU before CPU, then by expected time, then the least
 recent winner, then benchmark. The award is a weighted draw among the
-near-best bids, those within 1.5x of the top bid’s time, so comparable
-nodes share the work and a clearly faster node still wins every
-time.</p>
+near-best bids. For chat, near-best means within 1.5x of the top bid’s
+time. For patient work (everything that is not chat) it means within 6x.
+Since December 2026 the draw also weighs price: each bid’s weight is the
+cheapest bid’s price divided by its own, floored at 0.25, so a bid at
+twice the cheapest price has half the odds and nobody drops below a
+quarter.</p>
 <p>Three consequences for an operator:</p>
 <ol type="1">
-<li><strong>Speed wins more than price.</strong> A cheap slow bid loses
-to a fast one inside the buyer’s cap.</li>
+<li><strong>Speed gets you into the draw; price sets your odds inside
+it.</strong> A slow chat bid never reaches the draw, however cheap.
+Among near-best bids, the cheaper one wins more often.</li>
 <li><strong>Capacity matters.</strong> A node bids only while it has a
 free slot. More concurrent slots (Chapter 5) means more bids.</li>
 <li><strong>Being a “recent winner” costs you a little weight</strong>,
@@ -619,8 +813,12 @@ its card: 8 GiB of VRAM or more gets the house 9B model, 6 GiB gets a
 sized to RAM (the 4B on 8 GiB and up).</li>
 <li><strong>Network:</strong> outbound internet. No account, no port
 forwarding.</li>
-<li><strong>Disk:</strong> room for models and storage. Models are kept
-so that at least 10% of the disk stays free.</li>
+<li><strong>Disk:</strong> room for models and storage. A node shares
+its whole disk except 20 GiB it always keeps free
+(<code>C0MPUTE_STORAGE_MIN_FREE_GB</code>), and gives copies back when
+something else eats into that margin. Model downloads keep 20 GB free
+too. Set a smaller share with <code>C0MPUTE_DISK_GIB=N</code> at install
+or <code>c0mpute disk share</code> later (Chapter 5).</li>
 <li><strong>A user account that is not root.</strong> The worker runs as
 you.</li>
 </ul>
@@ -696,17 +894,107 @@ still runs as you)</td>
 <td><code>--minimal</code></td>
 <td>Only the <code>c0mpute</code> binary</td>
 </tr>
+<tr>
+<td><code>--threatcrush</code> / <code>--no-threatcrush</code></td>
+<td>Install (or skip) the ThreatCrush security daemon. With neither
+flag, the first install asks once; Enter means yes, and it needs
+sudo</td>
+</tr>
+<tr>
+<td><code>--no-devvm</code></td>
+<td>Skip the dev VM tooling, installed by default where VMs work</td>
+</tr>
+<tr>
+<td><code>--no-tui</code>, <code>--desktop</code></td>
+<td>Skip the terminal app; add the desktop app</td>
+</tr>
 </tbody>
 </table>
 <p>To check a download by hand:</p>
 <div class="sourceCode" id="cb2"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="ex">minisign</span> <span class="at">-Vm</span> c0mpute-linux-x86_64.tar.gz <span class="dt">\</span></span>
 <span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">-P</span> RWQqOew3QbWhAWH36TA5roreh18RgRqgozSwhE3yZtdza7eeLKmbDbJM</span></code></pre></div>
+<h2 id="the-operator-script-one-command-for-a-whole-box">The operator
+script: one command for a whole box</h2>
+<p>For a machine you are handing to the network,
+<code>operator.sh</code> does the install, the enrollment, the services
+and the root pieces in one go:</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">curl</span> <span class="at">-fsSL</span> https://c0mpute.com/operator.sh <span class="kw">|</span> <span class="fu">bash</span> <span class="at">-s</span> <span class="at">--</span> <span class="at">--enroll</span> c0e_...</span></code></pre></div>
+<p>It asks for <code>sudo</code> once on Linux (none on a Mac), installs
+the worker, links it to your account with the token, keeps the machine
+awake (it masks sleep targets unless you pass
+<code>--allow-sleep</code>) and, where needed, installs the root guard
+under <code>/usr/local/libexec/c0mpute-guard/</code> with a
+<code>c0mpute-guard-sync.path</code> unit that keeps the guard in step
+with each upgrade.</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr>
+<th>Flag</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--services ai,storage,hosting,...</code></td>
+<td>Which services to set up: <code>ai</code>, <code>storage</code>,
+<code>hosting</code>, <code>rent</code>, <code>vm</code>,
+<code>apps</code>, <code>exec</code></td>
+</tr>
+<tr>
+<td><code>--no-rent</code></td>
+<td>Skip the rental services (and Docker and the guard they need)</td>
+</tr>
+<tr>
+<td><code>--disk-gib N</code>, <code>--hosting-gib N</code></td>
+<td>How much disk to share, and how much of it for hosting</td>
+</tr>
+<tr>
+<td><code>--rate</code>, <code>--max-rentals</code>,
+<code>--kinds</code>, <code>--desktops</code></td>
+<td>Rental settings, for house hosts</td>
+</tr>
+<tr>
+<td><code>--allow-sleep</code></td>
+<td>Leave sleep alone</td>
+</tr>
+<tr>
+<td><code>--authorize-key</code>, <code>--tailscale-authkey</code></td>
+<td>Remote access for your own administration</td>
+</tr>
+<tr>
+<td><code>--yes</code></td>
+<td>No prompts</td>
+</tr>
+</tbody>
+</table>
+<p>The <code>vm</code> service needs <code>/dev/kvm</code>, 40 GiB free
+and 12 GB of RAM.</p>
+<div class="rule">
+<p><strong>Rule: community operators, install with
+<code>--services ai,storage,hosting</code>.</strong> Rentals and exec
+are routed only to Profullstack’s own hosts (Chapter 3). The rent, vm
+and exec services bring a community node no orders, and skipping them
+skips Docker and the root guard.</p>
+</div>
+<p>Make a single-use token for one box:
+<code>c0mpute fleet token create --name mybox --expires 30m --max-uses 1</code>.</p>
+<h2 id="other-ways-in">Other ways in</h2>
+<ul>
+<li><strong>Docker:</strong>
+<code>docker run -d --restart unless-stopped -v c0mpute-data:/data -p 8080:8080 -e C0MPUTE_NAME=mybox ghcr.io/profullstack/c0mpute-worker:latest</code></li>
+<li><strong>Home-server app stores:</strong> Umbrel, CasaOS and Unraid
+list c0mpute as an app.</li>
+</ul>
 <h2 id="first-five-minutes">First five minutes</h2>
-<div class="sourceCode" id="cb3"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker status     <span class="co"># is it running, which roles, which models, why not others</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> bench             <span class="co"># measure this machine; the worker advertises the score</span></span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> name mybox        <span class="co"># public nickname on c0mpute.com/nodes</span></span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> contact you@example.com   <span class="co"># optional, public</span></span>
-<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> doctor            <span class="co"># full-stack health check</span></span></code></pre></div>
+<div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker status     <span class="co"># is it running, which roles, which models, why not others</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> bench             <span class="co"># measure this machine; the worker advertises the score</span></span>
+<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> name mybox        <span class="co"># public nickname on c0mpute.com/nodes (DNS-style names like gpu.home.example.com work too)</span></span>
+<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> contact you@example.com   <span class="co"># optional, public</span></span>
+<span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> doctor            <span class="co"># full-stack health check</span></span></code></pre></div>
 <p>Run <code>c0mpute bench</code> once. The score appears on the node
 board and feeds into how buyers rank your bids.</p>
 <p>Then find your node on <strong>c0mpute.com/nodes</strong>. If it is
@@ -714,80 +1002,107 @@ there and online, you are on the network.</p>
 <div class="tip">
 <p><strong>Invite people.</strong> <code>c0mpute referral link</code>
 gives you a link (<code>c0mpute.com/r/&lt;handle&gt;</code>) and install
-commands that carry your code. When a node you referred serves paid
-jobs, you get a share of the house fee on those jobs. It comes out of
-the house’s 5%, never the other operator’s 95%.</p>
+commands that carry your code. Two kinds of referral pay. A <strong>node
+referral</strong> pays you 5% of the house fee on paid jobs the referred
+node serves, fixed when that node registers. A <strong>spend
+referral</strong> pays 50% of the house fee (2.5% of what they spend) on
+what people you referred spend, with a 30-day first-touch cookie. Both
+come out of the house’s 5%, never the other operator’s 95%.</p>
 </div>
 <h2 id="running-it-as-a-service">Running it as a service</h2>
 <p>The installer already sets up a systemd user unit. If you installed
 another way:</p>
-<div class="sourceCode" id="cb4"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker install                <span class="co"># writes the user unit (--system for a root-managed one)</span></span>
-<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a><span class="ex">systemctl</span> <span class="at">--user</span> enable <span class="at">--now</span> c0mpute-worker</span>
-<span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a><span class="ex">loginctl</span> enable-linger <span class="st">&quot;</span><span class="va">$USER</span><span class="st">&quot;</span>        <span class="co"># survive logout and reboot</span></span>
-<span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a><span class="ex">journalctl</span> <span class="at">--user</span> <span class="at">-u</span> c0mpute-worker <span class="at">-f</span></span></code></pre></div>
+<div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker install                <span class="co"># writes the user unit (--system for a root-managed one)</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="ex">systemctl</span> <span class="at">--user</span> enable <span class="at">--now</span> c0mpute-worker</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="ex">loginctl</span> enable-linger <span class="st">&quot;</span><span class="va">$USER</span><span class="st">&quot;</span>        <span class="co"># survive logout and reboot</span></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a><span class="ex">journalctl</span> <span class="at">--user</span> <span class="at">-u</span> c0mpute-worker <span class="at">-f</span></span></code></pre></div>
 <p>Without systemd: <code>c0mpute worker start -d</code> runs a
 background daemon (<code>worker status</code>,
 <code>worker stop</code>), and <code>c0mpute worker start -a</code>
 starts it and streams the log until you press Ctrl-D.</p>
 <h2 id="removing-it">Removing it</h2>
-<div class="sourceCode" id="cb5"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">systemctl</span> <span class="at">--user</span> disable <span class="at">--now</span> c0mpute-worker   <span class="co"># or: c0mpute worker stop</span></span>
-<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="fu">rm</span> <span class="at">-rf</span> ~/.c0mpute ~/.local/share/c0mpute ~/.config/systemd/user/c0mpute-worker.service</span>
-<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="ex">loginctl</span> disable-linger <span class="st">&quot;</span><span class="va">$USER</span><span class="st">&quot;</span>                 <span class="co"># if nothing else of yours needs it</span></span>
-<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> uninstall</span></code></pre></div>
+<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">systemctl</span> <span class="at">--user</span> disable <span class="at">--now</span> c0mpute-worker   <span class="co"># or: c0mpute worker stop</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="fu">rm</span> <span class="at">-rf</span> ~/.c0mpute ~/.local/share/c0mpute ~/.config/systemd/user/c0mpute-worker.service</span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">loginctl</span> disable-linger <span class="st">&quot;</span><span class="va">$USER</span><span class="st">&quot;</span>                 <span class="co"># if nothing else of yours needs it</span></span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> uninstall</span></code></pre></div>
 <h1 id="roles-and-configuration">5. Roles and configuration</h1>
 <h2 id="choosing-roles">Choosing roles</h2>
 <p>With no <code>--roles</code>, the worker serves the roles in your
-config plus tts, stt, workflow-step, diffusion and music, and every node
-is also a disk provider (storage and hosting) and a live-stream relay
-unless you turn those off. Inference is automatic on any capable
-machine.</p>
+config plus a default set sized to the machine’s RAM (Chapter 3):
+storage, hosting, live-stream, workflow-step, crawl, mailbox and dbml
+everywhere; speech, ocr, embed and captcha from 4 GiB; inference,
+model-host and the media roles from 8 GiB. Disk provider work and the
+live relay stay on unless you turn them off.</p>
 <p>Pick roles explicitly when you want a machine to do one thing
 well:</p>
-<div class="sourceCode" id="cb6"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--roles</span> tts,stt                 <span class="co"># speech only</span></span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--roles</span> storage <span class="at">--no-live</span>       <span class="co"># a disk box</span></span>
-<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--roles</span> storage,tts,stt,apps    <span class="co"># add opt-in app hosting</span></span>
-<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--gpu</span>                           <span class="co"># advertise the GPU</span></span>
-<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--no-storage</span> <span class="at">--no-hosting</span>       <span class="co"># no disk provider work</span></span></code></pre></div>
+<div class="sourceCode" id="cb7"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--roles</span> tts,stt                 <span class="co"># speech only</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--roles</span> storage <span class="at">--no-live</span>       <span class="co"># a disk box</span></span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--roles</span> storage,tts,stt,apps    <span class="co"># add opt-in app hosting</span></span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--gpu</span>                           <span class="co"># advertise the GPU</span></span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> worker start <span class="at">--no-storage</span> <span class="at">--no-hosting</span>       <span class="co"># no disk provider work</span></span></code></pre></div>
 <p>A running worker picks up config changes on restart:
 <code>systemctl --user restart c0mpute-worker</code>.</p>
 <h2 id="the-config-file">The config file</h2>
 <p><code>~/.config/c0mpute/config.toml</code> holds everything. A few
 sections you will touch:</p>
-<div class="sourceCode" id="cb7"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="dt">roles</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;storage&quot;</span><span class="op">,</span> <span class="st">&quot;gateway&quot;</span><span class="op">,</span> <span class="st">&quot;verifier&quot;</span><span class="op">,</span> <span class="st">&quot;tts&quot;</span><span class="op">,</span> <span class="st">&quot;stt&quot;</span><span class="op">,</span> <span class="st">&quot;live-stream&quot;</span><span class="op">]</span></span>
-<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="dt">update_auto</span> <span class="op">=</span> <span class="cn">true</span>                 <span class="co"># self-update (signature-checked)</span></span>
-<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a><span class="kw">[pricing]</span></span>
-<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a><span class="dt">mode</span> <span class="op">=</span> <span class="st">&quot;dynamic&quot;</span>                   <span class="co"># or &quot;fixed&quot;</span></span>
-<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a><span class="dt">min_usd</span> <span class="op">=</span> <span class="fl">0.001</span>                    <span class="co"># never bid under this per job</span></span>
-<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a><span class="kw">[storage]</span></span>
-<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a><span class="dt">enabled</span> <span class="op">=</span> <span class="cn">true</span></span>
-<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a><span class="dt">price_usd_per_gib_month</span> <span class="op">=</span> <span class="fl">0.004</span></span>
-<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a><span class="kw">[inference]</span></span>
-<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a><span class="dt">auto_install</span> <span class="op">=</span> <span class="cn">true</span>                <span class="co"># provision Ollama / llama.cpp by itself</span></span>
-<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a><span class="dt">min_ram_gb</span> <span class="op">=</span> <span class="dv">8</span></span>
-<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a><span class="dt">min_free_disk_gb</span> <span class="op">=</span> <span class="dv">5</span></span>
-<span id="cb7-16"><a href="#cb7-16" aria-hidden="true" tabindex="-1"></a><span class="co"># max_concurrent = 2               # override the detected parallel slots</span></span>
-<span id="cb7-17"><a href="#cb7-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-18"><a href="#cb7-18" aria-hidden="true" tabindex="-1"></a><span class="kw">[private]</span></span>
-<span id="cb7-19"><a href="#cb7-19" aria-hidden="true" tabindex="-1"></a><span class="dt">enabled</span> <span class="op">=</span> <span class="cn">false</span></span>
-<span id="cb7-20"><a href="#cb7-20" aria-hidden="true" tabindex="-1"></a><span class="dt">buyers</span> <span class="op">=</span> <span class="op">[]</span></span>
-<span id="cb7-21"><a href="#cb7-21" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-22"><a href="#cb7-22" aria-hidden="true" tabindex="-1"></a><span class="kw">[apps]</span></span>
-<span id="cb7-23"><a href="#cb7-23" aria-hidden="true" tabindex="-1"></a><span class="dt">egress_guard</span> <span class="op">=</span> <span class="cn">true</span></span>
-<span id="cb7-24"><a href="#cb7-24" aria-hidden="true" tabindex="-1"></a><span class="dt">require_egress_guard</span> <span class="op">=</span> <span class="cn">true</span></span></code></pre></div>
+<div class="sourceCode" id="cb8"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="dt">roles</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;storage&quot;</span><span class="op">,</span> <span class="st">&quot;gateway&quot;</span><span class="op">,</span> <span class="st">&quot;verifier&quot;</span><span class="op">,</span> <span class="st">&quot;tts&quot;</span><span class="op">,</span> <span class="st">&quot;stt&quot;</span><span class="op">,</span> <span class="st">&quot;live-stream&quot;</span><span class="op">]</span></span>
+<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a><span class="dt">update_auto</span> <span class="op">=</span> <span class="cn">true</span>                 <span class="co"># self-update (signature-checked)</span></span>
+<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a><span class="kw">[pricing]</span></span>
+<span id="cb8-5"><a href="#cb8-5" aria-hidden="true" tabindex="-1"></a><span class="dt">mode</span> <span class="op">=</span> <span class="st">&quot;dynamic&quot;</span>                   <span class="co"># or &quot;fixed&quot;</span></span>
+<span id="cb8-6"><a href="#cb8-6" aria-hidden="true" tabindex="-1"></a><span class="dt">min_usd</span> <span class="op">=</span> <span class="fl">0.001</span>                    <span class="co"># never bid under this per job</span></span>
+<span id="cb8-7"><a href="#cb8-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-8"><a href="#cb8-8" aria-hidden="true" tabindex="-1"></a><span class="kw">[storage]</span></span>
+<span id="cb8-9"><a href="#cb8-9" aria-hidden="true" tabindex="-1"></a><span class="dt">enabled</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb8-10"><a href="#cb8-10" aria-hidden="true" tabindex="-1"></a><span class="dt">price_usd_per_gib_month</span> <span class="op">=</span> <span class="fl">0.004</span></span>
+<span id="cb8-11"><a href="#cb8-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-12"><a href="#cb8-12" aria-hidden="true" tabindex="-1"></a><span class="kw">[inference]</span></span>
+<span id="cb8-13"><a href="#cb8-13" aria-hidden="true" tabindex="-1"></a><span class="dt">auto_install</span> <span class="op">=</span> <span class="cn">true</span>                <span class="co"># provision Ollama / llama.cpp by itself</span></span>
+<span id="cb8-14"><a href="#cb8-14" aria-hidden="true" tabindex="-1"></a><span class="dt">min_ram_gb</span> <span class="op">=</span> <span class="dv">8</span></span>
+<span id="cb8-15"><a href="#cb8-15" aria-hidden="true" tabindex="-1"></a><span class="dt">min_free_disk_gb</span> <span class="op">=</span> <span class="dv">5</span></span>
+<span id="cb8-16"><a href="#cb8-16" aria-hidden="true" tabindex="-1"></a><span class="co"># max_concurrent = 2               # override the detected parallel slots</span></span>
+<span id="cb8-17"><a href="#cb8-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-18"><a href="#cb8-18" aria-hidden="true" tabindex="-1"></a><span class="kw">[private]</span></span>
+<span id="cb8-19"><a href="#cb8-19" aria-hidden="true" tabindex="-1"></a><span class="dt">enabled</span> <span class="op">=</span> <span class="cn">false</span></span>
+<span id="cb8-20"><a href="#cb8-20" aria-hidden="true" tabindex="-1"></a><span class="dt">buyers</span> <span class="op">=</span> <span class="op">[]</span></span>
+<span id="cb8-21"><a href="#cb8-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb8-22"><a href="#cb8-22" aria-hidden="true" tabindex="-1"></a><span class="kw">[apps]</span></span>
+<span id="cb8-23"><a href="#cb8-23" aria-hidden="true" tabindex="-1"></a><span class="dt">egress_guard</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb8-24"><a href="#cb8-24" aria-hidden="true" tabindex="-1"></a><span class="dt">require_egress_guard</span> <span class="op">=</span> <span class="cn">true</span></span></code></pre></div>
+<h2 id="disk-share">Disk share</h2>
+<p>Every node shares disk for storage and hosting. By default that is
+the whole disk minus 20 GiB kept free; pick a fixed amount instead:</p>
+<div class="sourceCode" id="cb9"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> disk                       <span class="co"># what is shared and what uses it</span></span>
+<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> disk share 500GiB          <span class="co"># or: auto</span></span>
+<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> storage status             <span class="co"># copies held, and whether you are over the cap</span></span>
+<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> hosting release <span class="at">--keep-gib</span> 200   <span class="co"># hand hosted copies back down to this size</span></span>
+<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> hosting money              <span class="co"># what hosting earned and spent</span></span></code></pre></div>
+<p>The setting lives in <code>[disk] share_bytes</code>. Seeding gets at
+most a quarter of the share.
+<code>c0mpute fleet disk --share 500GiB</code> sets it across your
+fleet.</p>
+<h2 id="opt-in-roles-and-settings">Opt-in roles and settings</h2>
+<div class="sourceCode" id="cb10"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb10-1"><a href="#cb10-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> rtc-relay on <span class="at">--public-host</span> relay.example.com   <span class="co"># TURN relay; needs a public IP</span></span>
+<span id="cb10-2"><a href="#cb10-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> crawl adult on                <span class="co"># adult crawl and screenshot jobs (off by default)</span></span>
+<span id="cb10-3"><a href="#cb10-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> crack on                      <span class="co"># authorised password audits only, no network</span></span>
+<span id="cb10-4"><a href="#cb10-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> scallion relay off            <span class="co"># stop relaying Scallion traffic (on by default)</span></span></code></pre></div>
+<p>Apps run each owner’s container in a Kata VM where the host supports
+it: <code>[apps] isolation = &quot;auto&quot;</code>, <code>&quot;vm&quot;</code> or
+<code>&quot;container&quot;</code>, and
+<code>sudo sh scripts/install-kata.sh</code> to add Kata.
+<code>[moderation]</code> can point at labelers so your node refuses
+labelled sites (off by default).</p>
 <h2 id="models">Models</h2>
 <p><strong>House models</strong> are on by default: the node pulls the
 models Infernet publishes at
 <code>infernetprotocol.com/house-models.json</code> that fit its RAM and
 leave 10% of the disk free. Uncensored house models are served only if
 you opt in.</p>
-<div class="sourceCode" id="cb8"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> house-models off             <span class="co"># stop serving house models</span></span>
-<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> house-models cap 40          <span class="co"># cap their disk use in GB</span></span>
-<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> house-models uncensored on   <span class="co"># opt in to the uncensored ones</span></span>
-<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pool                          <span class="co"># live nodes per model</span></span>
-<span id="cb8-5"><a href="#cb8-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pool qwen                     <span class="co"># just the qwen models</span></span></code></pre></div>
+<div class="sourceCode" id="cb11"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> house-models off             <span class="co"># stop serving house models</span></span>
+<span id="cb11-2"><a href="#cb11-2" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> house-models cap 40          <span class="co"># cap their disk use in GB</span></span>
+<span id="cb11-3"><a href="#cb11-3" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> house-models uncensored on   <span class="co"># opt in to the uncensored ones</span></span>
+<span id="cb11-4"><a href="#cb11-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pool                          <span class="co"># live nodes per model</span></span>
+<span id="cb11-5"><a href="#cb11-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pool qwen                     <span class="co"># just the qwen models</span></span></code></pre></div>
 <p>Models you pulled yourself are never removed. If an Ollama or another
 OpenAI-compatible runtime already answers on
 <code>127.0.0.1:11434</code>, or <code>C0MPUTE_INFERENCE_URL</code>
@@ -809,26 +1124,29 @@ time. Override with <code>C0MPUTE_INFERENCE_CONCURRENCY=N</code> or
 <code>[inference] max_concurrent = N</code>, but only if the hardware
 really keeps up: a slow answer loses the next auction.</p>
 <h2 id="pricing-your-bids">Pricing your bids</h2>
-<div class="sourceCode" id="cb9"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pricing                    <span class="co"># your listing on c0mpute.com/market</span></span>
-<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pricing set <span class="at">--dynamic</span> <span class="at">--min</span> 0.002</span>
-<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pricing set <span class="at">--fixed</span> 0.01   <span class="co"># always ask this per job</span></span></code></pre></div>
-<p>Dynamic (the default) undercuts the buyer’s cap when your node is
-idle and rises as its queue fills; it never goes under
-<code>--min</code>. New nodes default to a $0.001 minimum per job.</p>
+<div class="sourceCode" id="cb12"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb12-1"><a href="#cb12-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pricing                    <span class="co"># your listing on c0mpute.com/market</span></span>
+<span id="cb12-2"><a href="#cb12-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pricing set <span class="at">--dynamic</span> <span class="at">--min</span> 0.002</span>
+<span id="cb12-3"><a href="#cb12-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> pricing set <span class="at">--fixed</span> 0.01   <span class="co"># always ask this per job</span></span></code></pre></div>
+<p>Dynamic (the default) learns the price that has been winning,
+undercuts it while your node is idle, and asks more as its queue fills;
+it never goes under <code>--min</code>. New nodes default to a $0.001
+minimum per job. Because the auction now weighs price among near-best
+bids (Chapter 3), a lower ask raises your odds; it does not rescue a
+slow node.</p>
 <p>Paid inference has its own per-model price, set through Infernet, in
 USD per million output tokens:</p>
-<div class="sourceCode" id="cb10"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb10-1"><a href="#cb10-1" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> price list                          <span class="co"># every model you serve, its price, and the allowed band</span></span>
-<span id="cb10-2"><a href="#cb10-2" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> price set qwen3:4b <span class="at">--out</span> 0.20       <span class="co"># input defaults to a quarter of output</span></span>
-<span id="cb10-3"><a href="#cb10-3" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> price unset qwen3:4b                <span class="co"># back to the network price</span></span></code></pre></div>
+<div class="sourceCode" id="cb13"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> price list                          <span class="co"># every model you serve, its price, and the allowed band</span></span>
+<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> price set qwen3:4b <span class="at">--out</span> 0.20       <span class="co"># input defaults to a quarter of output</span></span>
+<span id="cb13-3"><a href="#cb13-3" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> price unset qwen3:4b                <span class="co"># back to the network price</span></span></code></pre></div>
 <p>Your price wins over the network’s as long as it sits inside the
 allowed band (in November 2026, $0.005 to $2 per million tokens for
 operator prices). Part Two (Chapter 13) is about what number to put
 there.</p>
 <h2 id="private-mode">Private mode</h2>
 <p>If you want your machines to work only for you:</p>
-<div class="sourceCode" id="cb11"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> private on</span>
-<span id="cb11-2"><a href="#cb11-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> private allow 12D3KooW...    <span class="co"># let another of your machines hire this one</span></span>
-<span id="cb11-3"><a href="#cb11-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> private off</span></code></pre></div>
+<div class="sourceCode" id="cb14"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb14-1"><a href="#cb14-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> private on</span>
+<span id="cb14-2"><a href="#cb14-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> private allow 12D3KooW...    <span class="co"># let another of your machines hire this one</span></span>
+<span id="cb14-3"><a href="#cb14-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> private off</span></code></pre></div>
 <p>A private node bids only on jobs signed by an identity on the same
 machine or a peer you allowed, stops advertising on the public board,
 and does not register with Infernet as a public provider. Job offers
@@ -839,14 +1157,14 @@ dashboards and the board</h1>
 earnings add up across machines, where you send fleet commands, and
 where alerts come from.</p>
 <h2 id="sign-in-and-link-the-node">Sign in and link the node</h2>
-<div class="sourceCode" id="cb12"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb12-1"><a href="#cb12-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> login          <span class="co"># device flow: approve the code on c0mpute.com (CoinPay, passkey or password)</span></span>
-<span id="cb12-2"><a href="#cb12-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> whoami         <span class="co"># your CoinPay DID, balance, linked nodes</span></span>
-<span id="cb12-3"><a href="#cb12-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> node link      <span class="co"># the node signs a one-shot challenge with its identity key</span></span>
-<span id="cb12-4"><a href="#cb12-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> node status</span></code></pre></div>
+<div class="sourceCode" id="cb15"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb15-1"><a href="#cb15-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> login          <span class="co"># device flow: approve the code on c0mpute.com (CoinPay or passkey; password sign-in is deprecated)</span></span>
+<span id="cb15-2"><a href="#cb15-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> whoami         <span class="co"># your CoinPay DID, balance, linked nodes</span></span>
+<span id="cb15-3"><a href="#cb15-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> node link      <span class="co"># the node signs a one-shot challenge with its identity key</span></span>
+<span id="cb15-4"><a href="#cb15-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> node status</span></code></pre></div>
 <p>For many headless boxes, create an enrollment token once and pass it
 at install:</p>
-<div class="sourceCode" id="cb13"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet token create</span>
-<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a><span class="ex">curl</span> <span class="at">-fsSL</span> https://c0mpute.com/install.sh <span class="kw">|</span> <span class="fu">sh</span> <span class="at">-s</span> <span class="at">--</span> <span class="at">--enroll</span> c0e_...</span></code></pre></div>
+<div class="sourceCode" id="cb16"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb16-1"><a href="#cb16-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet token create</span>
+<span id="cb16-2"><a href="#cb16-2" aria-hidden="true" tabindex="-1"></a><span class="ex">curl</span> <span class="at">-fsSL</span> https://c0mpute.com/install.sh <span class="kw">|</span> <span class="fu">sh</span> <span class="at">-s</span> <span class="at">--</span> <span class="at">--enroll</span> c0e_...</span></code></pre></div>
 <p>Your account is bound to your CoinPay identity, not an email
 address.</p>
 <h2 id="the-pages-that-matter">The pages that matter</h2>
@@ -895,19 +1213,57 @@ what a rented GPU must sell to pay back 1x or 5x</td>
 <td>infernetprotocol.com/api/v1/pricing</td>
 <td>Every model’s live price and the market signal behind it</td>
 </tr>
+<tr>
+<td>c0mpute.com/dashboard/disk</td>
+<td>What your disk share earned from hosting, and what you spent</td>
+</tr>
+<tr>
+<td>c0mpute.com/dashboard/refer</td>
+<td>Your referral links and commissions</td>
+</tr>
+<tr>
+<td>c0mpute.com/operator</td>
+<td>The operator script and what it sets up</td>
+</tr>
+<tr>
+<td>c0mpute.com/models</td>
+<td>The model-host catalogue and prices (<code>/models.json</code> for
+scripts)</td>
+</tr>
+<tr>
+<td>c0mpute.com/rent/gpu</td>
+<td>What c0mpute itself charges to rent a GPU, the price your rented
+card competes with (Chapter 11)</td>
+</tr>
 </tbody>
 </table>
 <h2 id="the-fleet-cli">The fleet CLI</h2>
 <p>Everything on the dashboard is also on the command line:</p>
-<div class="sourceCode" id="cb14"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb14-1"><a href="#cb14-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet ls                       <span class="co"># every node: status, version, hardware, jobs, earnings, tags</span></span>
-<span id="cb14-2"><a href="#cb14-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet show <span class="op">&lt;</span>node<span class="op">&gt;</span></span>
-<span id="cb14-3"><a href="#cb14-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet earnings                 <span class="co"># per node and total, 24h / 30d / all</span></span>
-<span id="cb14-4"><a href="#cb14-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet tag <span class="op">&lt;</span>node...<span class="op">&gt;</span> --set vast,home</span>
-<span id="cb14-5"><a href="#cb14-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet pause <span class="at">--tag</span> vast         <span class="co"># stop bidding (running jobs finish)</span></span>
-<span id="cb14-6"><a href="#cb14-6" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet resume <span class="at">--tag</span> vast</span>
-<span id="cb14-7"><a href="#cb14-7" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet update <span class="at">--all</span>             <span class="co"># install the latest release and restart</span></span>
-<span id="cb14-8"><a href="#cb14-8" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet models <span class="at">--all</span> <span class="at">--set</span> qwen3:4b</span>
-<span id="cb14-9"><a href="#cb14-9" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet audit                    <span class="co"># who did what to which node</span></span></code></pre></div>
+<div class="sourceCode" id="cb17"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb17-1"><a href="#cb17-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet ls                       <span class="co"># every node: status, version, hardware, jobs, earnings, tags</span></span>
+<span id="cb17-2"><a href="#cb17-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet show <span class="op">&lt;</span>node<span class="op">&gt;</span></span>
+<span id="cb17-3"><a href="#cb17-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet earnings                 <span class="co"># per node and total, 24h / 30d / all</span></span>
+<span id="cb17-4"><a href="#cb17-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet tag <span class="op">&lt;</span>node...<span class="op">&gt;</span> --set vast,home</span>
+<span id="cb17-5"><a href="#cb17-5" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet pause <span class="at">--tag</span> vast         <span class="co"># stop bidding (running jobs finish)</span></span>
+<span id="cb17-6"><a href="#cb17-6" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet resume <span class="at">--tag</span> vast</span>
+<span id="cb17-7"><a href="#cb17-7" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet update <span class="at">--all</span>             <span class="co"># install the latest release and restart</span></span>
+<span id="cb17-8"><a href="#cb17-8" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet models <span class="at">--all</span> <span class="at">--set</span> qwen3:4b</span>
+<span id="cb17-9"><a href="#cb17-9" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet audit                    <span class="co"># who did what to which node</span></span>
+<span id="cb17-10"><a href="#cb17-10" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet restart <span class="op">&lt;</span>node...<span class="op">&gt;</span></span>
+<span id="cb17-11"><a href="#cb17-11" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet disk <span class="at">--share</span> 500GiB      <span class="co"># or: all, default</span></span>
+<span id="cb17-12"><a href="#cb17-12" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet name <span class="at">--all</span> <span class="st">&#39;{host}&#39;</span>      <span class="co"># name every node after its hostname</span></span>
+<span id="cb17-13"><a href="#cb17-13" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet hosting off <span class="at">--tag</span> vast   <span class="co"># also: storage on|off, house-models, uncensored</span></span></code></pre></div>
+<p>Nodes offline for 48 hours drop out of <code>fleet ls</code> into an
+archive (<code>fleet ls --archived</code>). They come back when they
+reconnect.</p>
+<p>The same controls are MCP tools for an AI assistant on your account:
+<code>fleet_list</code>, <code>fleet_action</code> (pause, resume,
+update, restart, models, disk, name, hosting, storage, tag,
+house-models, uncensored), <code>fleet_earnings</code>,
+<code>my_earnings</code>, <code>fleet_alerts_get</code> and
+<code>fleet_alerts_set</code>, <code>list_my_nodes</code>,
+<code>link_node</code>, <code>referral_link</code> and
+<code>referral_stats</code>. The browser extension has an operator mode
+with the same view.</p>
 <p>Tag your nodes by how you pay for them (<code>home</code>,
 <code>vast</code>, <code>salad</code>, <code>vps</code>). In Part Two
 you will want earnings per tag, because owned and rented hardware have
@@ -922,8 +1278,8 @@ CoinPay).</li>
 posted per-token price for the model.</li>
 <li>Your node is credited <strong>95%</strong> of the charge. The
 <strong>5% house fee</strong> comes out of the same charge. If you were
-referred, your referrer’s commission is paid from the house’s 5%, not
-from your 95%.</li>
+referred, your referrer’s commission (5% of the house fee for a node
+referral) is paid from the house’s 5%, not from your 95%.</li>
 <li>Credits accrue to your node whether or not you have a payout
 address. You need an address only to withdraw.</li>
 <li>A withdrawal is sent through CoinPay to the coin and address you
@@ -931,11 +1287,19 @@ chose. Small withdrawals, up to the network’s auto-approve amount, go
 out as soon as you ask; larger ones wait for approval.</li>
 </ol>
 <p>Free jobs credit nothing (Chapter 2).</p>
+<p>Inference is the biggest paid kind, not the only one. Your credits
+are labelled by kind: <code>live.relay</code> for relayed streams,
+<code>dbml.call</code>, model-host calls, <code>chat.adapter</code> for
+fine-tuned adapter answers, <code>apps.usage</code> for account
+databases, <code>market.&lt;type&gt;</code> for market jobs once
+settlement is on, and <code>rent.mac.peer</code> for the peer-Mac
+waitlist. The 95/5 split is the same on each marketplace lane; on
+peer-Mac rental charges the recorded house fee defaults to 0.05%.</p>
 <h2 id="set-a-payout-address">Set a payout address</h2>
-<div class="sourceCode" id="cb15"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb15-1"><a href="#cb15-1" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> payout set USDC 0xYourAddress <span class="at">--network</span> polygon</span>
-<span id="cb15-2"><a href="#cb15-2" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> payout list           <span class="co"># balance, recent credits, withdrawals, addresses</span></span>
-<span id="cb15-3"><a href="#cb15-3" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> payout request        <span class="co"># withdraw everything available</span></span>
-<span id="cb15-4"><a href="#cb15-4" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> payout request <span class="at">--amount</span> 5</span></code></pre></div>
+<div class="sourceCode" id="cb18"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb18-1"><a href="#cb18-1" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> payout set USDC 0xYourAddress <span class="at">--network</span> polygon</span>
+<span id="cb18-2"><a href="#cb18-2" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> payout list           <span class="co"># balance, recent credits, withdrawals, addresses</span></span>
+<span id="cb18-3"><a href="#cb18-3" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> payout request        <span class="co"># withdraw everything available</span></span>
+<span id="cb18-4"><a href="#cb18-4" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> payout request <span class="at">--amount</span> 5</span></code></pre></div>
 <p>Supported coins (November 2026): BTC, BCH, ETH, SOL, POL, BNB, XRP,
 ADA, DOGE, USDT, USDC.</p>
 <div class="rule">
@@ -983,35 +1347,45 @@ file; a local accountant can.</p>
 auction in that afternoon, and buyers’ clients remember slow and failed
 nodes. Uptime and answer speed are most of what you can control.</p>
 <h2 id="daily-habits">Daily habits</h2>
-<div class="sourceCode" id="cb16"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb16-1"><a href="#cb16-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> status             <span class="co"># roles, models, auto-update, bench, why anything is gated</span></span>
-<span id="cb16-2"><a href="#cb16-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> doctor             <span class="co"># every worker process, unit and identity lock on this machine</span></span>
-<span id="cb16-3"><a href="#cb16-3" aria-hidden="true" tabindex="-1"></a><span class="ex">journalctl</span> <span class="at">--user</span> <span class="at">-u</span> c0mpute-worker <span class="at">-f</span></span>
-<span id="cb16-4"><a href="#cb16-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> tui                <span class="co"># the terminal app: jobs, this node&#39;s roles and gates, the network</span></span></code></pre></div>
+<div class="sourceCode" id="cb19"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb19-1"><a href="#cb19-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> status             <span class="co"># roles, models, auto-update, bench, why anything is gated</span></span>
+<span id="cb19-2"><a href="#cb19-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> doctor             <span class="co"># every worker process, unit and identity lock on this machine</span></span>
+<span id="cb19-3"><a href="#cb19-3" aria-hidden="true" tabindex="-1"></a><span class="ex">journalctl</span> <span class="at">--user</span> <span class="at">-u</span> c0mpute-worker <span class="at">-f</span></span>
+<span id="cb19-4"><a href="#cb19-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> tui                <span class="co"># the terminal app: jobs, this node&#39;s roles and gates, the network</span></span></code></pre></div>
 <h2 id="updates">Updates</h2>
 <p>The node updates itself by default (<code>update_auto = true</code>),
 checks every minute, and verifies each new binary against the release
 signing key before swapping it in. Leave it on: buyers’ clients and the
 network move fast, and an old node can quietly stop matching new job
-types. If you must hold a version,
-<code>C0MPUTE_NO_AUTO_UPDATE=1</code>, and update by hand with
-<code>c0mpute update</code> or <code>c0mpute fleet update</code>.</p>
+types. Since December 2026 a process whose binary was replaced on disk
+restarts itself, so nothing keeps running an old version in memory. If
+you must hold a version, <code>C0MPUTE_NO_AUTO_UPDATE=1</code>, and
+update by hand with <code>c0mpute update</code> or
+<code>c0mpute fleet update</code>.</p>
 <h2 id="alerts">Alerts</h2>
 <p>Set alerts once and stop watching dashboards:</p>
-<div class="sourceCode" id="cb17"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb17-1"><a href="#cb17-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet alerts set <span class="at">--email</span> you@example.com <span class="at">--offline-minutes</span> 15</span>
-<span id="cb17-2"><a href="#cb17-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet alerts test</span>
-<span id="cb17-3"><a href="#cb17-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet alerts get</span></code></pre></div>
+<div class="sourceCode" id="cb20"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb20-1"><a href="#cb20-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet alerts set <span class="at">--email</span> you@example.com <span class="at">--offline-minutes</span> 15</span>
+<span id="cb20-2"><a href="#cb20-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet alerts test</span>
+<span id="cb20-3"><a href="#cb20-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet alerts get</span></code></pre></div>
 <p>Alerts cover a node offline for N minutes, the fleet’s earnings
 dropping (last 24 hours against the trailing 7-day average), a failed
 update, and a disk running low. The address must be confirmed by a link
-first. A flapping node does not flood your inbox: a new incident within
-the cooldown after a recovery is held back.</p>
+first. (Text-message alerts are limited to Profullstack’s own admin
+accounts.) A flapping node does not flood your inbox: a new incident
+within the cooldown after a recovery is held back.</p>
 <h2 id="disk">Disk</h2>
 <p>Models, storage shards, hosted sites and caches all live under the
-data directory. Keep at least 10 to 20% of the disk free. Cap what can
+data directory. The node keeps 20 GiB free on its own and hands copies
+back when the margin shrinks; if the box does other work, set a fixed
+share with <code>c0mpute disk share</code> (Chapter 5). Cap what can
 grow:</p>
-<div class="sourceCode" id="cb18"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb18-1"><a href="#cb18-1" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> house-models cap 40</span>
-<span id="cb18-2"><a href="#cb18-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> seeding off                    <span class="co"># seeding is opt-in; make sure it is off unless you want it</span></span></code></pre></div>
+<div class="sourceCode" id="cb21"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb21-1"><a href="#cb21-1" aria-hidden="true" tabindex="-1"></a><span class="ex">infernet</span> house-models cap 40</span>
+<span id="cb21-2"><a href="#cb21-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> seeding off                    <span class="co"># seeding is opt-in; make sure it is off unless you want it</span></span></code></pre></div>
 <p><code>c0mpute worker status</code> shows what each feature uses.</p>
+<h2 id="open-files">Open files</h2>
+<p>The worker warns once it passes 70% of its file-descriptor limit, and
+<code>c0mpute status</code> and <code>c0mpute doctor</code> show open
+files. A climbing count usually means a leak; update first, since a
+connection-leak fix in December 2026 also raised the limit.</p>
 <h2 id="memory">Memory</h2>
 <p>On small boxes, the heavier roles (music, video, image generation)
 can push the machine into the kernel’s out-of-memory killer. If you see
@@ -1025,7 +1399,10 @@ machine, or one key copied to two machines, cause trouble:</p>
 <li>A second <code>c0mpute worker start</code> on the same machine
 replaces the running one: the old worker stops bidding, finishes its
 jobs and exits with code 90 (91 for a duplicate that stood down). Units
-c0mpute installs do not restart on those codes.</li>
+c0mpute installs do not restart on those codes, and do restart after any
+other exit, a stray SIGTERM included. Older units did not;
+<code>c0mpute doctor --fix</code> writes the drop-in that fixes
+them.</li>
 <li>A key copied to another machine runs as two “twins” under one peer
 id. The board marks the node <em>duplicate identity</em>. When you clone
 a disk image, delete <code>identity.key</code> in the copy before
@@ -1039,7 +1416,7 @@ job</h2>
 command. You get timing lines for connect, first byte, first token and
 total, which node served the request and why, every bid in the auction,
 and the error bodies. Secrets are redacted.</p>
-<div class="sourceCode" id="cb19"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb19-1"><a href="#cb19-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> chat <span class="at">--debug</span> <span class="at">-m</span> qwen2.5:0.5b <span class="st">&quot;say hi&quot;</span></span></code></pre></div>
+<div class="sourceCode" id="cb22"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb22-1"><a href="#cb22-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> chat <span class="at">--debug</span> <span class="at">-m</span> qwen2.5:0.5b <span class="st">&quot;say hi&quot;</span></span></code></pre></div>
 <p>Use it from a second machine against your own node to see what buyers
 see.</p>
 <h1 id="security-and-the-egress-guard">9. Security and the egress
@@ -1051,9 +1428,11 @@ exactly what you are trusting.</p>
 <li>Jobs are the workload types your node advertises, run by the
 installed, signed binaries. A buyer sends data and parameters, not code
 to execute.</li>
-<li>Container workloads (video, game servers, apps) start only pinned,
-well-known images, and only when Docker or Podman already works on the
-box.</li>
+<li>Video and game-server workloads start only pinned, well-known
+images, and only when Docker or Podman already works on the box. Apps
+are different: they run their owners’ own images, which is why they are
+opt-in, fenced by the egress guard and, where the host supports it, each
+run in its own Kata VM.</li>
 <li>Jobs run as child processes of the worker with CPU-thread and GPU
 limits. <strong>This is not a sandbox.</strong> A job runs with your
 user’s permissions, so a bug in a workload runtime could read files your
@@ -1081,25 +1460,29 @@ c0mpute’s own apps bridge (<code>c0apps0</code>): containers reach the
 public internet, but not private, loopback, link-local or CGNAT
 addresses, not the host, and not outbound mail ports 25, 465 and 587. It
 is on and required by default:</p>
-<div class="sourceCode" id="cb20"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb20-1"><a href="#cb20-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[apps]</span></span>
-<span id="cb20-2"><a href="#cb20-2" aria-hidden="true" tabindex="-1"></a><span class="dt">egress_guard</span> <span class="op">=</span> <span class="cn">true</span></span>
-<span id="cb20-3"><a href="#cb20-3" aria-hidden="true" tabindex="-1"></a><span class="dt">require_egress_guard</span> <span class="op">=</span> <span class="cn">true</span>    <span class="co"># run no apps unless the guard is in place</span></span>
-<span id="cb20-4"><a href="#cb20-4" aria-hidden="true" tabindex="-1"></a><span class="dt">owners</span> <span class="op">=</span> <span class="op">[]</span>                    <span class="co"># empty = anyone&#39;s apps; list owner keys to restrict</span></span></code></pre></div>
+<div class="sourceCode" id="cb23"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb23-1"><a href="#cb23-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[apps]</span></span>
+<span id="cb23-2"><a href="#cb23-2" aria-hidden="true" tabindex="-1"></a><span class="dt">egress_guard</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb23-3"><a href="#cb23-3" aria-hidden="true" tabindex="-1"></a><span class="dt">require_egress_guard</span> <span class="op">=</span> <span class="cn">true</span>    <span class="co"># run no apps unless the guard is in place</span></span>
+<span id="cb23-4"><a href="#cb23-4" aria-hidden="true" tabindex="-1"></a><span class="dt">owners</span> <span class="op">=</span> <span class="op">[]</span>                    <span class="co"># empty = anyone&#39;s apps; list owner keys to restrict</span></span></code></pre></div>
 <p>Only root can add iptables rules. A root worker does it itself. A
 worker running as your user (the recommended setup) relies on a small
 root service that applies the rules every minute and writes a root-owned
 attestation the worker checks every 30 seconds:</p>
-<div class="sourceCode" id="cb21"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb21-1"><a href="#cb21-1" aria-hidden="true" tabindex="-1"></a><span class="co"># as root, once per host (and after each c0mpute upgrade)</span></span>
-<span id="cb21-2"><a href="#cb21-2" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> install <span class="at">-m</span> 0755 <span class="at">-o</span> root <span class="at">-g</span> root ~/.c0mpute/bin/c0mpute /usr/local/bin/c0mpute</span>
-<span id="cb21-3"><a href="#cb21-3" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> cp scripts/systemd/c0mpute-apps-guard.service scripts/systemd/c0mpute-apps-guard.timer /etc/systemd/system/</span>
-<span id="cb21-4"><a href="#cb21-4" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> systemctl daemon-reload</span>
-<span id="cb21-5"><a href="#cb21-5" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> systemctl enable c0mpute-apps-guard.service</span>
-<span id="cb21-6"><a href="#cb21-6" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> systemctl enable <span class="at">--now</span> c0mpute-apps-guard.timer</span>
-<span id="cb21-7"><a href="#cb21-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb21-8"><a href="#cb21-8" aria-hidden="true" tabindex="-1"></a><span class="co"># as the worker&#39;s user</span></span>
-<span id="cb21-9"><a href="#cb21-9" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> apps guard status      <span class="co"># must print &quot;ok&quot;</span></span></code></pre></div>
-<p>If the attestation goes stale, the worker stops taking new apps and
-hands the ones it runs to another holder. Honest limits: being in the
+<div class="sourceCode" id="cb24"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb24-1"><a href="#cb24-1" aria-hidden="true" tabindex="-1"></a><span class="co"># as root, once per host (and after each c0mpute upgrade)</span></span>
+<span id="cb24-2"><a href="#cb24-2" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> install <span class="at">-m</span> 0755 <span class="at">-o</span> root <span class="at">-g</span> root ~/.c0mpute/bin/c0mpute /usr/local/bin/c0mpute</span>
+<span id="cb24-3"><a href="#cb24-3" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> cp scripts/systemd/c0mpute-apps-guard.service scripts/systemd/c0mpute-apps-guard.timer /etc/systemd/system/</span>
+<span id="cb24-4"><a href="#cb24-4" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> systemctl daemon-reload</span>
+<span id="cb24-5"><a href="#cb24-5" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> systemctl enable c0mpute-apps-guard.service</span>
+<span id="cb24-6"><a href="#cb24-6" aria-hidden="true" tabindex="-1"></a><span class="fu">sudo</span> systemctl enable <span class="at">--now</span> c0mpute-apps-guard.timer</span>
+<span id="cb24-7"><a href="#cb24-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb24-8"><a href="#cb24-8" aria-hidden="true" tabindex="-1"></a><span class="co"># as the worker&#39;s user</span></span>
+<span id="cb24-9"><a href="#cb24-9" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> apps guard status      <span class="co"># must print &quot;ok&quot;</span></span></code></pre></div>
+<p>The operator script (Chapter 4) installs a root copy of the guard
+under <code>/usr/local/libexec/c0mpute-guard/</code> and a
+<code>c0mpute-guard-sync.path</code> unit that refreshes it after each
+upgrade; the worker trusts only a guard of its own version. If the
+attestation goes stale, the worker stops taking new apps and hands the
+ones it runs to another holder. Honest limits: being in the
 <code>docker</code> group is root-equivalent on the host, so the guard
 protects your network from other people’s containers, not your host from
 your own user; and the guard is IPv4 only, so treat IPv6 exposure as
@@ -1118,9 +1501,18 @@ directory as the only writable place.
 it.</p>
 <h2 id="content-policy">Content policy</h2>
 <p>Every image and video job passes a child-safety guard on the gateway
-and again on your worker, with no setting to turn it off. Adult jobs are
-text-only, end-to-end encrypted, and refused when they point at a real,
-identifiable person.</p>
+and again on your worker, with no setting to turn it off. Since release
+0.3.38 every worker can take adult image and video jobs: they are
+end-to-end encrypted, prompted by text only, refused when they point at
+a real, identifiable person, and there is no per-node switch for them.
+Adult crawl and screenshot jobs are a separate opt-in
+(<code>c0mpute crawl adult on</code>). Screenshot jobs run Chromium with
+its own sandbox behind a per-job proxy that refuses private
+addresses.</p>
+<p>The network can remove a node that misbehaves: admin accounts can
+kick or ban a node, and every node polls the public ban list every 30
+seconds (<code>C0MPUTE_NETWORK_BANS=0</code> opts out). A banned node
+logs “banned by network operator”.</p>
 <h2 id="keys-you-hold">Keys you hold</h2>
 <table>
 <colgroup>
@@ -1160,13 +1552,28 @@ box</td>
 </tbody>
 </table>
 <h2 id="network-exposure">Network exposure</h2>
-<p>A node needs outbound connections only. Some roles make outbound
-requests from your IP on a buyer’s behalf (<code>crawl.fetch</code>,
-<code>workflow-step</code> HTTP calls); both are limited to public
-addresses and capped in size and time. If your connection’s terms or
-your ISP forbid that, drop those roles with an explicit
-<code>--roles</code> list. Seeding is the one feature that listens on a
-port of its own (TCP 4241), and it is off unless you turn it on.</p>
+<p>A plain node needs outbound connections only, but it does more on the
+network than the job roles:</p>
+<ul>
+<li><strong>Scallion relaying is on by default.</strong> Every worker
+offers itself as a guard and middle relay for Scallion, the experimental
+private-routing layer. It pays nothing and has had no external security
+review. Turn it off with <code>c0mpute scallion relay off</code> (or
+<code>C0MPUTE_SCALLION=0</code>). Exit relaying, the part that sends
+traffic to the internet from your IP, is opt-in
+(<code>c0mpute scallion exit on</code>).</li>
+<li><strong>Some roles make outbound requests from your IP</strong> on a
+buyer’s behalf (<code>crawl.fetch</code>, <code>workflow-step</code>
+HTTP calls); both are limited to public addresses and capped in size and
+time. If your connection’s terms or your ISP forbid that, drop those
+roles with an explicit <code>--roles</code> list.</li>
+<li><strong>Some features listen on ports</strong>, all off unless you
+turn them on: seeding (TCP 4241), rtc-relay (UDP/TCP 3478, TLS 5349, UDP
+49160 to 49359), rent shells (28000 to 28199), and game servers. A
+reachable node with the <code>gateway</code> role announces its public
+<code>:7777</code>; set <code>[gateway] auto_announce = false</code> or
+<code>C0MPUTE_GATEWAY_AUTO=0</code> to stop that.</li>
+</ul>
 <h1 id="common-failures-and-fixes">10. Common failures and fixes</h1>
 <table>
 <colgroup>
@@ -1271,6 +1678,46 @@ replacement (Chapter 15)</td>
 <td><code>infernet house-models cap &lt;gb&gt;</code>;
 <code>c0mpute worker status</code> shows what uses what</td>
 </tr>
+<tr>
+<td>Over the disk cap, copies piling up</td>
+<td>Share larger than the box can spare</td>
+<td><code>c0mpute storage status</code>;
+<code>c0mpute disk share &lt;size&gt;</code>;
+<code>c0mpute hosting release --keep-gib N</code></td>
+</tr>
+<tr>
+<td>Small box has no inference or speech roles</td>
+<td>Default roles are tiered by RAM (4 and 8 GiB)</td>
+<td>Expected; force a role with an explicit <code>--roles</code> list
+only if the box really keeps up</td>
+</tr>
+<tr>
+<td>Rentals or apps stop after an upgrade</td>
+<td>Root guard is an older version than the worker</td>
+<td>Re-run the operator script, or check
+<code>c0mpute-guard-sync.path</code> is enabled</td>
+</tr>
+<tr>
+<td>Node missing from <code>fleet ls</code></td>
+<td>Archived after 48 hours offline</td>
+<td><code>c0mpute fleet ls --archived</code>; it returns when it
+reconnects</td>
+</tr>
+<tr>
+<td>Worker gone after an unexplained SIGTERM</td>
+<td>An older unit that does not restart</td>
+<td><code>c0mpute doctor --fix</code> writes the restart drop-in</td>
+</tr>
+<tr>
+<td>“banned by network operator” in the log</td>
+<td>An admin banned the node</td>
+<td>Contact the network through c0mpute.com/contact</td>
+</tr>
+<tr>
+<td>Status warns about open files</td>
+<td>File-descriptor leak or a low limit</td>
+<td><code>c0mpute update</code>; check <code>c0mpute doctor</code></td>
+</tr>
 </tbody>
 </table>
 <p>When none of these fit, run the failing command with
@@ -1366,7 +1813,10 @@ hardware on the network</h2>
 own.</strong> Rent only when your owned nodes are busy with paying work
 and jobs are waiting. Buy only when rented capacity has been profitable
 long enough that owning is cheaper than renting the same hours (Chapter
-14 has the formula).</p>
+14 has the formula). If you buy, price the box honestly: Doofbox sells
+built boxes at 2x parts, shipping and build kit, and hosts them with
+power at $0.16 per kWh and 95% of earnings to the owner, which gives you
+a published comparison for both the purchase and the running cost.</p>
 <h2 id="where-the-spread-comes-from">Where the spread comes from</h2>
 <p>The spread is not magic. It comes from one or more of these:</p>
 <ol type="1">
@@ -1394,6 +1844,11 @@ multiplier drops toward 0.5x when many idle providers serve one
 model.</li>
 <li><strong>You count only busy hours.</strong> The rent runs all day.
 So must your cost.</li>
+<li><strong>The buyer can rent the card themselves.</strong> Since
+December 2026 c0mpute resells Vast and Thunder GPUs by the hour at cost
+x 1.25 (c0mpute.com/rent/gpu). Someone who wants a whole card can rent
+it there for less than a 2x arbitrage price, so your rented card earns
+from per-token buyers, not from people who want the box.</li>
 </ul>
 <h2 id="the-one-test">The one test</h2>
 <p>Every decision in this part reduces to one comparison over a trailing
@@ -1873,8 +2328,8 @@ manage those; you stop them yourself.</p>
 <p>On the rented box, install the node exactly as in Part One, with your
 enrollment token so it joins your fleet, a name that says it is rented,
 and a tag:</p>
-<div class="sourceCode" id="cb29"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb29-1"><a href="#cb29-1" aria-hidden="true" tabindex="-1"></a><span class="ex">curl</span> <span class="at">-fsSL</span> https://c0mpute.com/install.sh <span class="kw">|</span> <span class="fu">sh</span> <span class="at">-s</span> <span class="at">--</span> <span class="at">--enroll</span> c0e_... <span class="at">--name</span> vast-3090-a</span>
-<span id="cb29-2"><a href="#cb29-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet tag <span class="op">&lt;</span>node<span class="op">&gt;</span> --set vast,rented</span></code></pre></div>
+<div class="sourceCode" id="cb32"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb32-1"><a href="#cb32-1" aria-hidden="true" tabindex="-1"></a><span class="ex">curl</span> <span class="at">-fsSL</span> https://c0mpute.com/install.sh <span class="kw">|</span> <span class="fu">sh</span> <span class="at">-s</span> <span class="at">--</span> <span class="at">--enroll</span> c0e_... <span class="at">--name</span> vast-3090-a</span>
+<span id="cb32-2"><a href="#cb32-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> fleet tag <span class="op">&lt;</span>node<span class="op">&gt;</span> --set vast,rented</span></code></pre></div>
 <p>Keep the node’s <code>identity.key</code> somewhere safe off the box.
 If the box is replaced, the new one can carry the same identity (and
 reputation) instead of starting over.</p>
@@ -1886,32 +2341,32 @@ waiting. Run it on an always-on machine <strong>you own</strong>, never
 on the rented box (something awake has to start it). Your provider API
 key stays on that machine in a 0600 file and is never sent to
 c0mpute.com.</p>
-<div class="sourceCode" id="cb30"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb30-1"><a href="#cb30-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> autoscale init      <span class="co"># writes ~/.config/c0mpute/autoscale.toml (0600)</span></span>
-<span id="cb30-2"><a href="#cb30-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> autoscale once      <span class="co"># one decision per node, then exit</span></span>
-<span id="cb30-3"><a href="#cb30-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> autoscale status    <span class="co"># each node: state, idle time, demand, what stopping saved</span></span>
-<span id="cb30-4"><a href="#cb30-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> autoscale run       <span class="co"># keep deciding, every minute</span></span></code></pre></div>
+<div class="sourceCode" id="cb33"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb33-1"><a href="#cb33-1" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> autoscale init      <span class="co"># writes ~/.config/c0mpute/autoscale.toml (0600)</span></span>
+<span id="cb33-2"><a href="#cb33-2" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> autoscale once      <span class="co"># one decision per node, then exit</span></span>
+<span id="cb33-3"><a href="#cb33-3" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> autoscale status    <span class="co"># each node: state, idle time, demand, what stopping saved</span></span>
+<span id="cb33-4"><a href="#cb33-4" aria-hidden="true" tabindex="-1"></a><span class="ex">c0mpute</span> autoscale run       <span class="co"># keep deciding, every minute</span></span></code></pre></div>
 <p>A node entry:</p>
-<div class="sourceCode" id="cb31"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb31-1"><a href="#cb31-1" aria-hidden="true" tabindex="-1"></a><span class="dt">report</span> <span class="op">=</span> <span class="cn">true</span>                <span class="co"># show state on c0mpute.com/dashboard/nodes (needs C0MPUTE_API_KEY)</span></span>
-<span id="cb31-2"><a href="#cb31-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb31-3"><a href="#cb31-3" aria-hidden="true" tabindex="-1"></a><span class="kw">[[node]]</span></span>
-<span id="cb31-4"><a href="#cb31-4" aria-hidden="true" tabindex="-1"></a><span class="dt">name</span> <span class="op">=</span> <span class="st">&quot;vast-3090-a&quot;</span></span>
-<span id="cb31-5"><a href="#cb31-5" aria-hidden="true" tabindex="-1"></a><span class="dt">provider</span> <span class="op">=</span> <span class="st">&quot;vast&quot;</span></span>
-<span id="cb31-6"><a href="#cb31-6" aria-hidden="true" tabindex="-1"></a><span class="dt">instance</span> <span class="op">=</span> <span class="st">&quot;12345678&quot;</span></span>
-<span id="cb31-7"><a href="#cb31-7" aria-hidden="true" tabindex="-1"></a><span class="dt">node</span> <span class="op">=</span> <span class="st">&quot;abcd1234&quot;</span>            <span class="co"># board id or peer id</span></span>
-<span id="cb31-8"><a href="#cb31-8" aria-hidden="true" tabindex="-1"></a><span class="dt">models</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;eriktonon/qwen3.8-uncensored:9b&quot;</span><span class="op">]</span></span>
-<span id="cb31-9"><a href="#cb31-9" aria-hidden="true" tabindex="-1"></a><span class="dt">api_key_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast.key&quot;</span></span>
-<span id="cb31-10"><a href="#cb31-10" aria-hidden="true" tabindex="-1"></a><span class="dt">idle_minutes</span> <span class="op">=</span> <span class="dv">20</span></span>
-<span id="cb31-11"><a href="#cb31-11" aria-hidden="true" tabindex="-1"></a><span class="dt">min_run_minutes</span> <span class="op">=</span> <span class="dv">15</span></span>
-<span id="cb31-12"><a href="#cb31-12" aria-hidden="true" tabindex="-1"></a><span class="dt">boot_timeout_minutes</span> <span class="op">=</span> <span class="dv">8</span></span>
-<span id="cb31-13"><a href="#cb31-13" aria-hidden="true" tabindex="-1"></a><span class="dt">dry_run</span> <span class="op">=</span> <span class="cn">true</span>               <span class="co"># watch first: log what it would do, never act</span></span>
-<span id="cb31-14"><a href="#cb31-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb31-15"><a href="#cb31-15" aria-hidden="true" tabindex="-1"></a><span class="kw">[node.replace]</span>               <span class="co"># Vast: rent a replacement if a start never comes up</span></span>
-<span id="cb31-16"><a href="#cb31-16" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_hour</span> <span class="op">=</span> <span class="fl">0.12</span></span>
-<span id="cb31-17"><a href="#cb31-17" aria-hidden="true" tabindex="-1"></a><span class="dt">gpus</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;RTX 3060&quot;</span><span class="op">,</span> <span class="st">&quot;RTX 3070&quot;</span><span class="op">,</span> <span class="st">&quot;RTX 4060 Ti&quot;</span><span class="op">]</span></span>
-<span id="cb31-18"><a href="#cb31-18" aria-hidden="true" tabindex="-1"></a><span class="dt">min_gpu_ram_gb</span> <span class="op">=</span> <span class="dv">12</span></span>
-<span id="cb31-19"><a href="#cb31-19" aria-hidden="true" tabindex="-1"></a><span class="dt">min_reliability</span> <span class="op">=</span> <span class="fl">0.98</span></span>
-<span id="cb31-20"><a href="#cb31-20" aria-hidden="true" tabindex="-1"></a><span class="dt">identity_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/node-identity.key&quot;</span>   <span class="co"># keep the node id across replacements</span></span>
-<span id="cb31-21"><a href="#cb31-21" aria-hidden="true" tabindex="-1"></a><span class="dt">onstart_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast-onstart.sh&quot;</span></span></code></pre></div>
+<div class="sourceCode" id="cb34"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb34-1"><a href="#cb34-1" aria-hidden="true" tabindex="-1"></a><span class="dt">report</span> <span class="op">=</span> <span class="cn">true</span>                <span class="co"># show state on c0mpute.com/dashboard/nodes (needs C0MPUTE_API_KEY)</span></span>
+<span id="cb34-2"><a href="#cb34-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb34-3"><a href="#cb34-3" aria-hidden="true" tabindex="-1"></a><span class="kw">[[node]]</span></span>
+<span id="cb34-4"><a href="#cb34-4" aria-hidden="true" tabindex="-1"></a><span class="dt">name</span> <span class="op">=</span> <span class="st">&quot;vast-3090-a&quot;</span></span>
+<span id="cb34-5"><a href="#cb34-5" aria-hidden="true" tabindex="-1"></a><span class="dt">provider</span> <span class="op">=</span> <span class="st">&quot;vast&quot;</span></span>
+<span id="cb34-6"><a href="#cb34-6" aria-hidden="true" tabindex="-1"></a><span class="dt">instance</span> <span class="op">=</span> <span class="st">&quot;12345678&quot;</span></span>
+<span id="cb34-7"><a href="#cb34-7" aria-hidden="true" tabindex="-1"></a><span class="dt">node</span> <span class="op">=</span> <span class="st">&quot;abcd1234&quot;</span>            <span class="co"># board id or peer id</span></span>
+<span id="cb34-8"><a href="#cb34-8" aria-hidden="true" tabindex="-1"></a><span class="dt">models</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;eriktonon/qwen3.8-uncensored:9b&quot;</span><span class="op">]</span></span>
+<span id="cb34-9"><a href="#cb34-9" aria-hidden="true" tabindex="-1"></a><span class="dt">api_key_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast.key&quot;</span></span>
+<span id="cb34-10"><a href="#cb34-10" aria-hidden="true" tabindex="-1"></a><span class="dt">idle_minutes</span> <span class="op">=</span> <span class="dv">20</span></span>
+<span id="cb34-11"><a href="#cb34-11" aria-hidden="true" tabindex="-1"></a><span class="dt">min_run_minutes</span> <span class="op">=</span> <span class="dv">15</span></span>
+<span id="cb34-12"><a href="#cb34-12" aria-hidden="true" tabindex="-1"></a><span class="dt">boot_timeout_minutes</span> <span class="op">=</span> <span class="dv">8</span></span>
+<span id="cb34-13"><a href="#cb34-13" aria-hidden="true" tabindex="-1"></a><span class="dt">dry_run</span> <span class="op">=</span> <span class="cn">true</span>               <span class="co"># watch first: log what it would do, never act</span></span>
+<span id="cb34-14"><a href="#cb34-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb34-15"><a href="#cb34-15" aria-hidden="true" tabindex="-1"></a><span class="kw">[node.replace]</span>               <span class="co"># Vast: rent a replacement if a start never comes up</span></span>
+<span id="cb34-16"><a href="#cb34-16" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_hour</span> <span class="op">=</span> <span class="fl">0.12</span></span>
+<span id="cb34-17"><a href="#cb34-17" aria-hidden="true" tabindex="-1"></a><span class="dt">gpus</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;RTX 3060&quot;</span><span class="op">,</span> <span class="st">&quot;RTX 3070&quot;</span><span class="op">,</span> <span class="st">&quot;RTX 4060 Ti&quot;</span><span class="op">]</span></span>
+<span id="cb34-18"><a href="#cb34-18" aria-hidden="true" tabindex="-1"></a><span class="dt">min_gpu_ram_gb</span> <span class="op">=</span> <span class="dv">12</span></span>
+<span id="cb34-19"><a href="#cb34-19" aria-hidden="true" tabindex="-1"></a><span class="dt">min_reliability</span> <span class="op">=</span> <span class="fl">0.98</span></span>
+<span id="cb34-20"><a href="#cb34-20" aria-hidden="true" tabindex="-1"></a><span class="dt">identity_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/node-identity.key&quot;</span>   <span class="co"># keep the node id across replacements</span></span>
+<span id="cb34-21"><a href="#cb34-21" aria-hidden="true" tabindex="-1"></a><span class="dt">onstart_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast-onstart.sh&quot;</span></span></code></pre></div>
 <p>It <strong>stops</strong> a node only when it has had no job for
 <code>idle_minutes</code>, nothing is in flight, the network has no
 waiting or recent demand for its models, and it has run at least
@@ -1939,26 +2394,26 @@ boxes only while jobs wait</h2>
 models only while jobs keep waiting, and <strong>destroys</strong> them
 when they go idle (a stopped Vast box still bills disk, a destroyed one
 does not):</p>
-<div class="sourceCode" id="cb32"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb32-1"><a href="#cb32-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[[pool]]</span></span>
-<span id="cb32-2"><a href="#cb32-2" aria-hidden="true" tabindex="-1"></a><span class="dt">name</span> <span class="op">=</span> <span class="st">&quot;9b-burst&quot;</span></span>
-<span id="cb32-3"><a href="#cb32-3" aria-hidden="true" tabindex="-1"></a><span class="dt">models</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;eriktonon/qwen3.8-uncensored:9b&quot;</span><span class="op">]</span></span>
-<span id="cb32-4"><a href="#cb32-4" aria-hidden="true" tabindex="-1"></a><span class="dt">api_key_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast.key&quot;</span></span>
-<span id="cb32-5"><a href="#cb32-5" aria-hidden="true" tabindex="-1"></a><span class="dt">max_nodes</span> <span class="op">=</span> <span class="dv">2</span>              <span class="co"># never more than this many pool boxes at once</span></span>
-<span id="cb32-6"><a href="#cb32-6" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_day</span> <span class="op">=</span> <span class="dv">3</span>        <span class="co"># hard cap per UTC day for the whole pool</span></span>
-<span id="cb32-7"><a href="#cb32-7" aria-hidden="true" tabindex="-1"></a><span class="dt">scale_out_waiting</span> <span class="op">=</span> <span class="dv">2</span>      <span class="co"># jobs waiting with no taker...</span></span>
-<span id="cb32-8"><a href="#cb32-8" aria-hidden="true" tabindex="-1"></a><span class="dt">scale_out_minutes</span> <span class="op">=</span> <span class="dv">3</span>      <span class="co"># ...for this long, then rent one</span></span>
-<span id="cb32-9"><a href="#cb32-9" aria-hidden="true" tabindex="-1"></a><span class="dt">idle_minutes</span> <span class="op">=</span> <span class="dv">15</span></span>
-<span id="cb32-10"><a href="#cb32-10" aria-hidden="true" tabindex="-1"></a><span class="dt">min_run_minutes</span> <span class="op">=</span> <span class="dv">15</span></span>
-<span id="cb32-11"><a href="#cb32-11" aria-hidden="true" tabindex="-1"></a><span class="dt">boot_timeout_minutes</span> <span class="op">=</span> <span class="dv">15</span></span>
-<span id="cb32-12"><a href="#cb32-12" aria-hidden="true" tabindex="-1"></a><span class="dt">payback_multiple</span> <span class="op">=</span> <span class="dv">5</span>       <span class="co"># rent only while 7d outside earnings &gt;= 5x (7d rent + a week of the new box)</span></span>
-<span id="cb32-13"><a href="#cb32-13" aria-hidden="true" tabindex="-1"></a><span class="dt">dry_run</span> <span class="op">=</span> <span class="cn">true</span></span>
-<span id="cb32-14"><a href="#cb32-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb32-15"><a href="#cb32-15" aria-hidden="true" tabindex="-1"></a><span class="kw">[pool.rent]</span></span>
-<span id="cb32-16"><a href="#cb32-16" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_hour</span> <span class="op">=</span> <span class="fl">0.12</span></span>
-<span id="cb32-17"><a href="#cb32-17" aria-hidden="true" tabindex="-1"></a><span class="dt">gpus</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;RTX 3060&quot;</span><span class="op">,</span> <span class="st">&quot;RTX 3070&quot;</span><span class="op">,</span> <span class="st">&quot;RTX 4060 Ti&quot;</span><span class="op">]</span></span>
-<span id="cb32-18"><a href="#cb32-18" aria-hidden="true" tabindex="-1"></a><span class="dt">min_gpu_ram_gb</span> <span class="op">=</span> <span class="dv">12</span></span>
-<span id="cb32-19"><a href="#cb32-19" aria-hidden="true" tabindex="-1"></a><span class="dt">image</span> <span class="op">=</span> <span class="st">&quot;nvidia/cuda:12.4.1-runtime-ubuntu22.04&quot;</span></span>
-<span id="cb32-20"><a href="#cb32-20" aria-hidden="true" tabindex="-1"></a><span class="dt">onstart_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast-onstart.sh&quot;</span></span></code></pre></div>
+<div class="sourceCode" id="cb35"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb35-1"><a href="#cb35-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[[pool]]</span></span>
+<span id="cb35-2"><a href="#cb35-2" aria-hidden="true" tabindex="-1"></a><span class="dt">name</span> <span class="op">=</span> <span class="st">&quot;9b-burst&quot;</span></span>
+<span id="cb35-3"><a href="#cb35-3" aria-hidden="true" tabindex="-1"></a><span class="dt">models</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;eriktonon/qwen3.8-uncensored:9b&quot;</span><span class="op">]</span></span>
+<span id="cb35-4"><a href="#cb35-4" aria-hidden="true" tabindex="-1"></a><span class="dt">api_key_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast.key&quot;</span></span>
+<span id="cb35-5"><a href="#cb35-5" aria-hidden="true" tabindex="-1"></a><span class="dt">max_nodes</span> <span class="op">=</span> <span class="dv">2</span>              <span class="co"># never more than this many pool boxes at once</span></span>
+<span id="cb35-6"><a href="#cb35-6" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_day</span> <span class="op">=</span> <span class="dv">3</span>        <span class="co"># hard cap per UTC day for the whole pool</span></span>
+<span id="cb35-7"><a href="#cb35-7" aria-hidden="true" tabindex="-1"></a><span class="dt">scale_out_waiting</span> <span class="op">=</span> <span class="dv">2</span>      <span class="co"># jobs waiting with no taker...</span></span>
+<span id="cb35-8"><a href="#cb35-8" aria-hidden="true" tabindex="-1"></a><span class="dt">scale_out_minutes</span> <span class="op">=</span> <span class="dv">3</span>      <span class="co"># ...for this long, then rent one</span></span>
+<span id="cb35-9"><a href="#cb35-9" aria-hidden="true" tabindex="-1"></a><span class="dt">idle_minutes</span> <span class="op">=</span> <span class="dv">15</span></span>
+<span id="cb35-10"><a href="#cb35-10" aria-hidden="true" tabindex="-1"></a><span class="dt">min_run_minutes</span> <span class="op">=</span> <span class="dv">15</span></span>
+<span id="cb35-11"><a href="#cb35-11" aria-hidden="true" tabindex="-1"></a><span class="dt">boot_timeout_minutes</span> <span class="op">=</span> <span class="dv">15</span></span>
+<span id="cb35-12"><a href="#cb35-12" aria-hidden="true" tabindex="-1"></a><span class="dt">payback_multiple</span> <span class="op">=</span> <span class="dv">5</span>       <span class="co"># rent only while 7d outside earnings &gt;= 5x (7d rent + a week of the new box)</span></span>
+<span id="cb35-13"><a href="#cb35-13" aria-hidden="true" tabindex="-1"></a><span class="dt">dry_run</span> <span class="op">=</span> <span class="cn">true</span></span>
+<span id="cb35-14"><a href="#cb35-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb35-15"><a href="#cb35-15" aria-hidden="true" tabindex="-1"></a><span class="kw">[pool.rent]</span></span>
+<span id="cb35-16"><a href="#cb35-16" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_hour</span> <span class="op">=</span> <span class="fl">0.12</span></span>
+<span id="cb35-17"><a href="#cb35-17" aria-hidden="true" tabindex="-1"></a><span class="dt">gpus</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;RTX 3060&quot;</span><span class="op">,</span> <span class="st">&quot;RTX 3070&quot;</span><span class="op">,</span> <span class="st">&quot;RTX 4060 Ti&quot;</span><span class="op">]</span></span>
+<span id="cb35-18"><a href="#cb35-18" aria-hidden="true" tabindex="-1"></a><span class="dt">min_gpu_ram_gb</span> <span class="op">=</span> <span class="dv">12</span></span>
+<span id="cb35-19"><a href="#cb35-19" aria-hidden="true" tabindex="-1"></a><span class="dt">image</span> <span class="op">=</span> <span class="st">&quot;nvidia/cuda:12.4.1-runtime-ubuntu22.04&quot;</span></span>
+<span id="cb35-20"><a href="#cb35-20" aria-hidden="true" tabindex="-1"></a><span class="dt">onstart_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast-onstart.sh&quot;</span></span></code></pre></div>
 <p>One box boots at a time, the next only after it serves. Each pool
 slot keeps its own node identity across rentals. When the day’s spend
 reaches the cap, every pool box is destroyed until the next UTC day.</p>
@@ -1967,22 +2422,22 @@ It ties renting to <strong>earnings from other buyers</strong> (not your
 own traffic) over the trailing 7 days. Set it, and the pool simply does
 not rent while outside demand is not there.</p>
 <h2 id="run-it-as-a-service">Run it as a service</h2>
-<div class="sourceCode" id="cb33"><pre class="sourceCode ini"><code class="sourceCode ini"><span id="cb33-1"><a href="#cb33-1" aria-hidden="true" tabindex="-1"></a><span class="co"># ~/.config/systemd/user/c0mpute-autoscale.service</span></span>
-<span id="cb33-2"><a href="#cb33-2" aria-hidden="true" tabindex="-1"></a><span class="kw">[Unit]</span></span>
-<span id="cb33-3"><a href="#cb33-3" aria-hidden="true" tabindex="-1"></a><span class="dt">Description</span><span class="ot">=</span><span class="st">c0mpute autoscale</span></span>
-<span id="cb33-4"><a href="#cb33-4" aria-hidden="true" tabindex="-1"></a><span class="dt">After</span><span class="ot">=</span><span class="st">network-online.target</span></span>
-<span id="cb33-5"><a href="#cb33-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb33-6"><a href="#cb33-6" aria-hidden="true" tabindex="-1"></a><span class="kw">[Service]</span></span>
-<span id="cb33-7"><a href="#cb33-7" aria-hidden="true" tabindex="-1"></a><span class="dt">EnvironmentFile</span><span class="ot">=</span><span class="st">-%h/.config/c0mpute/autoscale.env   # C0MPUTE_API_KEY=... (0600)</span></span>
-<span id="cb33-8"><a href="#cb33-8" aria-hidden="true" tabindex="-1"></a><span class="dt">ExecStart</span><span class="ot">=</span><span class="st">%h/.c0mpute/bin/c0mpute autoscale run</span></span>
-<span id="cb33-9"><a href="#cb33-9" aria-hidden="true" tabindex="-1"></a><span class="dt">Restart</span><span class="ot">=</span><span class="st">always</span></span>
-<span id="cb33-10"><a href="#cb33-10" aria-hidden="true" tabindex="-1"></a><span class="dt">RestartSec</span><span class="ot">=</span><span class="dv">30</span></span>
-<span id="cb33-11"><a href="#cb33-11" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb33-12"><a href="#cb33-12" aria-hidden="true" tabindex="-1"></a><span class="kw">[Install]</span></span>
-<span id="cb33-13"><a href="#cb33-13" aria-hidden="true" tabindex="-1"></a><span class="dt">WantedBy</span><span class="ot">=</span><span class="st">default.target</span></span></code></pre></div>
-<div class="sourceCode" id="cb34"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb34-1"><a href="#cb34-1" aria-hidden="true" tabindex="-1"></a><span class="ex">systemctl</span> <span class="at">--user</span> enable <span class="at">--now</span> c0mpute-autoscale</span>
-<span id="cb34-2"><a href="#cb34-2" aria-hidden="true" tabindex="-1"></a><span class="ex">loginctl</span> enable-linger <span class="va">$USER</span></span>
-<span id="cb34-3"><a href="#cb34-3" aria-hidden="true" tabindex="-1"></a><span class="ex">journalctl</span> <span class="at">--user</span> <span class="at">-u</span> c0mpute-autoscale <span class="at">-f</span></span></code></pre></div>
+<div class="sourceCode" id="cb36"><pre class="sourceCode ini"><code class="sourceCode ini"><span id="cb36-1"><a href="#cb36-1" aria-hidden="true" tabindex="-1"></a><span class="co"># ~/.config/systemd/user/c0mpute-autoscale.service</span></span>
+<span id="cb36-2"><a href="#cb36-2" aria-hidden="true" tabindex="-1"></a><span class="kw">[Unit]</span></span>
+<span id="cb36-3"><a href="#cb36-3" aria-hidden="true" tabindex="-1"></a><span class="dt">Description</span><span class="ot">=</span><span class="st">c0mpute autoscale</span></span>
+<span id="cb36-4"><a href="#cb36-4" aria-hidden="true" tabindex="-1"></a><span class="dt">After</span><span class="ot">=</span><span class="st">network-online.target</span></span>
+<span id="cb36-5"><a href="#cb36-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb36-6"><a href="#cb36-6" aria-hidden="true" tabindex="-1"></a><span class="kw">[Service]</span></span>
+<span id="cb36-7"><a href="#cb36-7" aria-hidden="true" tabindex="-1"></a><span class="dt">EnvironmentFile</span><span class="ot">=</span><span class="st">-%h/.config/c0mpute/autoscale.env   # C0MPUTE_API_KEY=... (0600)</span></span>
+<span id="cb36-8"><a href="#cb36-8" aria-hidden="true" tabindex="-1"></a><span class="dt">ExecStart</span><span class="ot">=</span><span class="st">%h/.c0mpute/bin/c0mpute autoscale run</span></span>
+<span id="cb36-9"><a href="#cb36-9" aria-hidden="true" tabindex="-1"></a><span class="dt">Restart</span><span class="ot">=</span><span class="st">always</span></span>
+<span id="cb36-10"><a href="#cb36-10" aria-hidden="true" tabindex="-1"></a><span class="dt">RestartSec</span><span class="ot">=</span><span class="dv">30</span></span>
+<span id="cb36-11"><a href="#cb36-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb36-12"><a href="#cb36-12" aria-hidden="true" tabindex="-1"></a><span class="kw">[Install]</span></span>
+<span id="cb36-13"><a href="#cb36-13" aria-hidden="true" tabindex="-1"></a><span class="dt">WantedBy</span><span class="ot">=</span><span class="st">default.target</span></span></code></pre></div>
+<div class="sourceCode" id="cb37"><pre class="sourceCode sh"><code class="sourceCode bash"><span id="cb37-1"><a href="#cb37-1" aria-hidden="true" tabindex="-1"></a><span class="ex">systemctl</span> <span class="at">--user</span> enable <span class="at">--now</span> c0mpute-autoscale</span>
+<span id="cb37-2"><a href="#cb37-2" aria-hidden="true" tabindex="-1"></a><span class="ex">loginctl</span> enable-linger <span class="va">$USER</span></span>
+<span id="cb37-3"><a href="#cb37-3" aria-hidden="true" tabindex="-1"></a><span class="ex">journalctl</span> <span class="at">--user</span> <span class="at">-u</span> c0mpute-autoscale <span class="at">-f</span></span></code></pre></div>
 <h1 id="prepaid-balances-and-growing-only-from-profit">16. Prepaid
 balances and growing only from profit</h1>
 <h2 id="the-prepaid-trap">The prepaid trap</h2>
@@ -1998,13 +2453,13 @@ prepaid balance went negative.</p>
 <p>Autoscale’s <code>[billing]</code> section reads your Vast credit on
 every pass and <strong>holds every new rental</strong> (pool scale-outs
 and replacements) while credit is low:</p>
-<div class="sourceCode" id="cb35"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb35-1"><a href="#cb35-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[billing]</span></span>
-<span id="cb35-2"><a href="#cb35-2" aria-hidden="true" tabindex="-1"></a><span class="dt">api_key_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast.key&quot;</span></span>
-<span id="cb35-3"><a href="#cb35-3" aria-hidden="true" tabindex="-1"></a><span class="dt">floor_usd</span> <span class="op">=</span> <span class="dv">2</span>              <span class="co"># never rent at or under this credit</span></span>
-<span id="cb35-4"><a href="#cb35-4" aria-hidden="true" tabindex="-1"></a><span class="dt">min_runway_hours</span> <span class="op">=</span> <span class="dv">24</span>      <span class="co"># never rent while credit covers fewer hours at the current burn</span></span>
-<span id="cb35-5"><a href="#cb35-5" aria-hidden="true" tabindex="-1"></a><span class="dt">topup_usd</span> <span class="op">=</span> <span class="dv">25</span>             <span class="co"># minimum top-up the alert asks for</span></span>
-<span id="cb35-6"><a href="#cb35-6" aria-hidden="true" tabindex="-1"></a><span class="dt">alert_every_hours</span> <span class="op">=</span> <span class="dv">6</span></span>
-<span id="cb35-7"><a href="#cb35-7" aria-hidden="true" tabindex="-1"></a><span class="dt">low_balance_cmd</span> <span class="op">=</span> <span class="st">&quot;~/bin/vast-topup-alert.sh&quot;</span></span></code></pre></div>
+<div class="sourceCode" id="cb38"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb38-1"><a href="#cb38-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[billing]</span></span>
+<span id="cb38-2"><a href="#cb38-2" aria-hidden="true" tabindex="-1"></a><span class="dt">api_key_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast.key&quot;</span></span>
+<span id="cb38-3"><a href="#cb38-3" aria-hidden="true" tabindex="-1"></a><span class="dt">floor_usd</span> <span class="op">=</span> <span class="dv">2</span>              <span class="co"># never rent at or under this credit</span></span>
+<span id="cb38-4"><a href="#cb38-4" aria-hidden="true" tabindex="-1"></a><span class="dt">min_runway_hours</span> <span class="op">=</span> <span class="dv">24</span>      <span class="co"># never rent while credit covers fewer hours at the current burn</span></span>
+<span id="cb38-5"><a href="#cb38-5" aria-hidden="true" tabindex="-1"></a><span class="dt">topup_usd</span> <span class="op">=</span> <span class="dv">25</span>             <span class="co"># minimum top-up the alert asks for</span></span>
+<span id="cb38-6"><a href="#cb38-6" aria-hidden="true" tabindex="-1"></a><span class="dt">alert_every_hours</span> <span class="op">=</span> <span class="dv">6</span></span>
+<span id="cb38-7"><a href="#cb38-7" aria-hidden="true" tabindex="-1"></a><span class="dt">low_balance_cmd</span> <span class="op">=</span> <span class="st">&quot;~/bin/vast-topup-alert.sh&quot;</span></span></code></pre></div>
 <p>Burn counts every running node at its rate, every stopped Vast node
 at its disk rate, and every pool box. While renting is held, your
 <code>low_balance_cmd</code> runs every few hours with the credit, burn,
@@ -2021,15 +2476,15 @@ miss.</p>
 never from principal</h2>
 <p>The healthiest way to grow a rented fleet is to let it pay for itself
 first. Pools support this directly with <code>reinvest_share</code>:</p>
-<div class="sourceCode" id="cb36"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb36-1"><a href="#cb36-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[[pool]]</span></span>
-<span id="cb36-2"><a href="#cb36-2" aria-hidden="true" tabindex="-1"></a><span class="dt">name</span> <span class="op">=</span> <span class="st">&quot;9b-growth&quot;</span></span>
-<span id="cb36-3"><a href="#cb36-3" aria-hidden="true" tabindex="-1"></a><span class="dt">models</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;eriktonon/qwen3.8-uncensored:9b&quot;</span><span class="op">]</span></span>
-<span id="cb36-4"><a href="#cb36-4" aria-hidden="true" tabindex="-1"></a><span class="dt">api_key_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast.key&quot;</span></span>
-<span id="cb36-5"><a href="#cb36-5" aria-hidden="true" tabindex="-1"></a><span class="dt">reinvest_share</span> <span class="op">=</span> <span class="fl">0.8</span>          <span class="co"># spend 80% of real surplus on more boxes</span></span>
-<span id="cb36-6"><a href="#cb36-6" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_day</span> <span class="op">=</span> <span class="dv">0</span>           <span class="co"># seed: nothing until there is profit</span></span>
-<span id="cb36-7"><a href="#cb36-7" aria-hidden="true" tabindex="-1"></a><span class="dt">max_nodes</span> <span class="op">=</span> <span class="dv">1</span></span>
-<span id="cb36-8"><a href="#cb36-8" aria-hidden="true" tabindex="-1"></a><span class="dt">max_nodes_ceiling</span> <span class="op">=</span> <span class="dv">8</span></span>
-<span id="cb36-9"><a href="#cb36-9" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_day_ceiling</span> <span class="op">=</span> <span class="dv">50</span></span></code></pre></div>
+<div class="sourceCode" id="cb39"><pre class="sourceCode toml"><code class="sourceCode toml"><span id="cb39-1"><a href="#cb39-1" aria-hidden="true" tabindex="-1"></a><span class="kw">[[pool]]</span></span>
+<span id="cb39-2"><a href="#cb39-2" aria-hidden="true" tabindex="-1"></a><span class="dt">name</span> <span class="op">=</span> <span class="st">&quot;9b-growth&quot;</span></span>
+<span id="cb39-3"><a href="#cb39-3" aria-hidden="true" tabindex="-1"></a><span class="dt">models</span> <span class="op">=</span> <span class="op">[</span><span class="st">&quot;eriktonon/qwen3.8-uncensored:9b&quot;</span><span class="op">]</span></span>
+<span id="cb39-4"><a href="#cb39-4" aria-hidden="true" tabindex="-1"></a><span class="dt">api_key_file</span> <span class="op">=</span> <span class="st">&quot;~/.config/c0mpute/vast.key&quot;</span></span>
+<span id="cb39-5"><a href="#cb39-5" aria-hidden="true" tabindex="-1"></a><span class="dt">reinvest_share</span> <span class="op">=</span> <span class="fl">0.8</span>          <span class="co"># spend 80% of real surplus on more boxes</span></span>
+<span id="cb39-6"><a href="#cb39-6" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_day</span> <span class="op">=</span> <span class="dv">0</span>           <span class="co"># seed: nothing until there is profit</span></span>
+<span id="cb39-7"><a href="#cb39-7" aria-hidden="true" tabindex="-1"></a><span class="dt">max_nodes</span> <span class="op">=</span> <span class="dv">1</span></span>
+<span id="cb39-8"><a href="#cb39-8" aria-hidden="true" tabindex="-1"></a><span class="dt">max_nodes_ceiling</span> <span class="op">=</span> <span class="dv">8</span></span>
+<span id="cb39-9"><a href="#cb39-9" aria-hidden="true" tabindex="-1"></a><span class="dt">max_usd_per_day_ceiling</span> <span class="op">=</span> <span class="dv">50</span></span></code></pre></div>
 <p>Every hour the pool reads your trailing 7-day <strong>earnings from
 other buyers</strong> and your fixed GPU spend from your c0mpute.com
 account. Its daily budget becomes:</p>
@@ -2236,6 +2691,30 @@ Command reference</h1>
 <td><code>curl -fsSL https://c0mpute.com/install.sh \| sh</code></td>
 </tr>
 <tr>
+<td>Whole box, one command</td>
+<td><code>curl -fsSL https://c0mpute.com/operator.sh \| bash -s -- --enroll c0e_... --services ai,storage,hosting</code></td>
+</tr>
+<tr>
+<td>Disk share</td>
+<td><code>c0mpute disk</code>, <code>c0mpute disk share 500GiB</code>,
+<code>c0mpute storage status</code></td>
+</tr>
+<tr>
+<td>Hosting</td>
+<td><code>c0mpute hosting money</code>,
+<code>c0mpute hosting release --keep-gib N</code></td>
+</tr>
+<tr>
+<td>Opt-ins</td>
+<td><code>c0mpute rtc-relay on</code>,
+<code>c0mpute crawl adult on</code>, <code>c0mpute crack on</code>,
+<code>c0mpute mine on</code> (no earnings yet)</td>
+</tr>
+<tr>
+<td>Scallion relay</td>
+<td><code>c0mpute scallion relay off</code></td>
+</tr>
+<tr>
 <td>Status, roles, gates</td>
 <td><code>c0mpute status</code> /
 <code>c0mpute worker status</code></td>
@@ -2269,8 +2748,10 @@ units)</td>
 </tr>
 <tr>
 <td>Fleet</td>
-<td><code>c0mpute fleet ls</code>, <code>fleet earnings</code>,
-<code>fleet pause/resume/update</code>, <code>fleet tag</code></td>
+<td><code>c0mpute fleet ls [--archived]</code>,
+<code>fleet earnings</code>,
+<code>fleet pause/resume/update/restart</code>, <code>fleet tag</code>,
+<code>fleet disk</code>, <code>fleet name</code></td>
 </tr>
 <tr>
 <td>Alerts</td>
@@ -2409,8 +2890,13 @@ the house fee.</p>
 <p><strong>House model.</strong> A model the network publishes for nodes
 to serve; some carry a fixed house price.</p>
 <p><strong>House sale.</strong> A product sold on c0mpute.com that runs
-on Profullstack’s own hosts (rent-a-shell, rent-a-desktop,
-rent-a-marketer). Not paid to community operators.</p>
+on Profullstack’s own hosts (shells, desktops, sandboxes, builder,
+marketer, dbadmin, rent-a-GPU and the other rentals in Chapter 3). Not
+paid to community operators.</p>
+<p><strong>Disk share.</strong> How much of a node’s disk it offers for
+storage and hosting; by default all of it but 20 GiB.</p>
+<p><strong>Operator script.</strong> <code>operator.sh</code>: install,
+enroll, services and root guard for a whole machine in one command.</p>
 <p><strong>Outside buyer.</strong> Anyone paying for jobs who is not
 you. Only their money is revenue.</p>
 <p><strong>Payback multiple.</strong> The pool setting that rents only
@@ -2432,7 +2918,7 @@ Two is his. Not financial advice.</p>
 (<code>books/run-a-c0mpute-node</code>), built with pandoc and
 WeasyPrint. Found a stale command or a wrong number? Open an issue or a
 pull request at github.com/profullstack/c0mpute. Get the latest edition
-at c0mpute.com/books/run-a-c0mpute-node.</p>
+at c0mpute.com/book.</p>
 </main>
 
 <footer class="colophon">
