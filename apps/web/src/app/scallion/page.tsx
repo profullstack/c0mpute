@@ -43,8 +43,28 @@ export default function ScallionPage() {
           c0mpute network: traffic for browsing, APIs, terminals and compute
           jobs is meant to travel through three independently operated nodes
           (an entry guard, a middle and an opt-in exit), each of which can
-          open only its own layer of encryption. Joining needs nothing but
-          the keypair your node already generates; there is no registration.
+          open only its own layer of encryption. Running a relay needs nothing
+          but the keypair your node already generates. Using the client needs
+          a c0mpute account (<code>c0mpute login</code>), because bandwidth is
+          billed to it (below). The relays never learn which account a circuit
+          belongs to: only c0mpute.com sees how many bytes an account carried
+          and over which relays, never what was in them.
+        </p>
+      </section>
+
+      <section className="space-y-3 text-sm leading-7">
+        <h2 className="font-semibold text-[var(--color-fg)]">[ pricing: free for normal use, pay for heavy use ]</h2>
+        <table className="w-full text-left border-collapse text-xs">
+          <tbody className="divide-y divide-[var(--color-rule)]">
+            <Row k="free" v="10 GB a month per account, through the SOCKS5 client or an OpenVPN gateway. No card, no balance needed." />
+            <Row k="heavy use" v="$0.05 per GB past that, from your compute balance (top-ups or what your own nodes earned). When the allowance is used and the balance is empty, new connections are refused until you top up; nothing ever goes out directly instead." />
+            <Row k="relays earn" v="every paid GB goes to the three relays that carried it: guard 1 share, middle 1 share, exit 2 shares (exits earn double). c0mpute keeps its usual 5%. A guard or middle keeps $0.0119 a GB, an exit $0.0238. Free gigabytes pay nobody." />
+            <Row k="openvpn gateway" v="devices on a gateway count against the gateway owner's account, as source openvpn." />
+          </tbody>
+        </table>
+        <p className="text-xs text-[var(--color-dim)]">
+          See it on <Link href="/dashboard/scallion">your dashboard</Link> or with <code>c0mpute scallion usage</code>. The client
+          meters itself and reports about every 30 seconds; it is open source, so this is honest metering, not a proof.
         </p>
         <p>
           It is not Tor and does not claim to be. The libp2p relays every node

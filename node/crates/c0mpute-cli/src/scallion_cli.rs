@@ -249,6 +249,15 @@ pub enum ScallionCmd {
     },
     /// Stop a running `c0mpute scallion start`.
     Stop,
+    /// Your Scallion bandwidth this month: used, free left, paid and what it
+    /// cost, and what the relays on your own nodes earned. Normal use is
+    /// free (a monthly allowance); heavy use is paid per GB from your
+    /// balance. Same numbers as c0mpute.com/dashboard/scallion.
+    Usage {
+        /// Print machine-readable stats.
+        #[arg(long)]
+        json: bool,
+    },
     /// The EXPERIMENTAL opt-in OpenVPN entry gateway: lets stock OpenVPN
     /// clients (OpenVPN Connect) send TCP through Scallion circuits. Off by
     /// default; Linux only; the gateway sees its clients' IP addresses. Not a
@@ -307,6 +316,94 @@ fn socks_listen(bind: IpAddr, port: u16) -> Result<SocketAddr> {
 }
 
 /// The client section of `scallion status`, as text.
+fn gb(b: u64) -> String {
+    let g = b as f64 / (1u64 << 30) as f64;
+    if g >= 1.0 { format!("{g:.2} GB") } else { format!("{:.1} MB", b as f64 / (1u64 << 20) as f64) }
+}
+
+/// One line about the allowance, from a running client's billing status.
+fn print_billing(b: &serde_json::Value) {
+    if b.is_null() {
+        return;
+    }
+    let srv = &b["server"];
+    let allowed = b["allowed"].as_bool().unwrap_or(false);
+    let left = match b["budget_left_bytes"].as_u64() {
+        Some(n) => gb(n),
+        None => "unlimited".into(),
+    };
+    println!(
+        "  bandwidth: {} this month ({} free left, {} paid, ${:.4} spent); may carry {left} before the next report",
+        gb(srv["used_bytes_month"].as_u64().unwrap_or(0)),
+        gb(srv["free_left_bytes"].as_u64().unwrap_or(0)),
+        gb(srv["paid_bytes_month"].as_u64().unwrap_or(0)),
+        srv["spent_usd_month"].as_f64().unwrap_or(0.0),
+    );
+    if !allowed {
+        println!(
+            "  PAUSED: {} Top up: {}",
+            srv["reason"].as_str().unwrap_or("the allowance is spent."),
+            srv["top_up"].as_str().unwrap_or("https://c0mpute.com/checkout")
+        );
+    }
+    if let Some(e) = srv["last_error"].as_str() {
+        println!("  billing: last report not delivered ({e}); resent automatically");
+    }
+}
+
+async fn run_usage(json: bool) -> Result<()> {
+    let account = c0mpute_core::scallion_billing::Account::from_env()
+        .ok_or_else(|| anyhow::anyhow!(c0mpute_core::scallion_billing::NOT_SIGNED_IN))?;
+    let res = reqwest::Client::new()
+        .get(format!("{}/api/v1/scallion/stats", account.base_url))
+        .bearer_auth(&account.key)
+        .send()
+        .await
+        .context("reach c0mpute.com")?;
+    let status = res.status();
+    let v: serde_json::Value = res.json().await.unwrap_or_default();
+    ensure!(status.is_success(), "c0mpute.com answered {status}: {}", v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("no detail"));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    let a = &v["allowance"];
+    println!("Scallion bandwidth, {}", a["month"].as_str().unwrap_or("this month"));
+    if a["unlimited"].as_bool() == Some(true) {
+        println!("  unmetered account: {} used", gb(a["used_bytes_month"].as_u64().unwrap_or(0)));
+    } else {
+        println!(
+            "  used {} of {} free; {} free left",
+            gb(a["used_bytes_month"].as_u64().unwrap_or(0)),
+            gb(a["free_bytes_month"].as_u64().unwrap_or(0)),
+            gb(a["free_left_bytes"].as_u64().unwrap_or(0))
+        );
+        println!(
+            "  paid {} at ${}/GB: ${:.4}; balance {}",
+            gb(a["paid_bytes_month"].as_u64().unwrap_or(0)),
+            a["usd_per_gb"].as_f64().unwrap_or(0.0),
+            a["spent_usd_month"].as_f64().unwrap_or(0.0),
+            a["balance_usd"].as_f64().map(|b| format!("${b:.4}")).unwrap_or_else(|| "none".into())
+        );
+        if a["allowed"].as_bool() != Some(true) {
+            println!("  PAUSED: {} Top up: {}", a["reason"].as_str().unwrap_or(""), a["top_up"].as_str().unwrap_or(""));
+        }
+    }
+    let r = &v["relays"];
+    let nodes = r["node_count"].as_u64().unwrap_or(0);
+    if nodes > 0 {
+        println!(
+            "  your relays ({nodes} nodes): carried {} this month, earned ${:.4} this month, ${:.4} all time (after the {}% fee)",
+            gb(r["carried_bytes_month"].as_u64().unwrap_or(0)),
+            r["earned_usd_month"].as_f64().unwrap_or(0.0),
+            r["earned_usd_total"].as_f64().unwrap_or(0.0),
+            a["house_fee_pct"].as_u64().unwrap_or(5)
+        );
+    }
+    println!("  relays earn from paid GB: guard 1 share, middle 1, exit 2 (exits earn double). Dashboard: {}/dashboard/scallion", account.base_url);
+    Ok(())
+}
+
 fn print_client_status(status: Option<&serde_json::Value>) {
     println!("Scallion SOCKS5 client (experimental, not production-ready)");
     let Some(s) = status else {
@@ -339,6 +436,7 @@ fn print_client_status(status: Option<&serde_json::Value>) {
         paths["edges_measured"].as_u64().unwrap_or(0),
         paths["circuit_lifetime_secs"].as_u64().unwrap_or(0)
     );
+    print_billing(&s["billing"]);
     let guards = paths["guards"].as_array().cloned().unwrap_or_default();
     println!("  pinned guards: {}", guards.len());
     for g in &guards {
@@ -696,6 +794,8 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
             let run = ClientRun::start(&client::client_dir(), listen, paths).await?;
             let addr = run.local_addr();
             println!("Scallion SOCKS5 client listening on {addr} (loopback only).");
+            print_billing(&run.status_json()["billing"]);
+            println!("  Normal use is free (a monthly allowance); heavy use is paid per GB from your balance. `c0mpute scallion usage` shows it.");
             println!("  Use remote DNS: socks5h://{addr}, e.g. `curl --socks5-hostname {addr} https://example.com/`.");
             println!("  (`curl --socks5`, without -hostname, resolves names locally before using the proxy.)");
             println!("  Relay descriptors arrive in capability ads about once a minute. Until a guard, a middle and an");
@@ -705,6 +805,7 @@ pub async fn run(cmd: ScallionCmd, config_path: &Path) -> Result<()> {
             println!("Scallion SOCKS5 client stopped.");
         }
         ScallionCmd::Openvpn { cmd } => run_openvpn(cmd, config_path).await?,
+        ScallionCmd::Usage { json } => run_usage(json).await?,
         ScallionCmd::Stop => {
             let dir = client::client_dir();
             if client::request_stop(&dir)? {

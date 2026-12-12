@@ -1815,10 +1815,11 @@ mod linux {
             }
             None => {
                 let listen: SocketAddr = "127.0.0.1:0".parse()?;
-                let run = crate::scallion_client::ClientRun::start(
+                let run = crate::scallion_client::ClientRun::start_billed(
                     &client_dir(&opts.dir),
                     listen,
                     opts.paths.clone(),
+                    crate::scallion_billing::UsageSource::Openvpn,
                 )
                 .await?;
                 let addr = run.local_addr();

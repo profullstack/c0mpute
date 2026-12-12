@@ -86,6 +86,7 @@ pub mod register;
 pub mod resources;
 pub mod routing;
 pub mod runner;
+pub mod scallion_billing;
 pub mod scallion_client;
 pub mod scallion_node;
 pub mod scallion_openvpn;

@@ -95,7 +95,7 @@ async fn socks_with(net: &Arc<Libp2pNetwork>, limits: SocksLimits, relays: Relay
 }
 
 async fn socks_paths(net: &Arc<Libp2pNetwork>, limits: SocksLimits, relays: RelaySource, paths: PathPolicy) -> SocksHandle {
-    let options = SocksOptions { listen: "127.0.0.1:0".parse().unwrap(), limits, relays, meta: None, paths, guard_file: None };
+    let options = SocksOptions { listen: "127.0.0.1:0".parse().unwrap(), limits, relays, meta: None, paths, guard_file: None, meter: None };
     start_socks(net.clone(), options).await.unwrap()
 }
 
@@ -297,6 +297,7 @@ async fn non_loopback_binds_are_refused() {
             meta: None,
             paths: PathPolicy::default(),
             guard_file: None,
+            meter: None,
         },
     )
     .await;
@@ -580,6 +581,7 @@ async fn the_client_applies_network_separation_to_built_circuits() {
         meta: Some(meta),
         paths: PathPolicy::default(),
         guard_file: None,
+        meter: None,
     };
     let same_block = start_socks(w.client.clone(), options(meta_for(INFERENCE_VIENNA))).await.unwrap();
     let (_s, code) = connect(same_block.local_addr(), Dest::Name(ECHO_HOST), w.echo.port()).await;
@@ -651,6 +653,7 @@ async fn circuits_pin_one_guard_and_feed_their_timings_to_the_planner() {
         meta: None,
         paths,
         guard_file: Some(guard_file.clone()),
+        meter: None,
     };
     let socks = start_socks(w.client.clone(), options).await.unwrap();
     let proxy = socks.local_addr();
@@ -728,4 +731,47 @@ async fn a_relay_dying_mid_stream_ends_the_app_connection_promptly() {
         assert!(ended.is_ok(), "{role} died: the app connection stayed open");
         assert_eq!(w.connects.load(Ordering::SeqCst), connects, "{role} died: something reconnected");
     }
+}
+
+/// Bandwidth billing: with no grant nothing is connected (and nothing goes
+/// direct); with one, every byte is counted to the circuit's path, and once
+/// the grant is spent new streams are refused.
+#[tokio::test]
+async fn the_meter_gates_streams_and_counts_bytes_to_their_path() {
+    use crate::scallion_meter::Meter;
+    let w = world("meter", true).await;
+    let meter = Arc::new(Meter::new("test"));
+    let options = SocksOptions {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        limits: SocksLimits::default(),
+        relays: w.source(),
+        meta: None,
+        paths: PathPolicy::default(),
+        guard_file: None,
+        meter: Some(meter.clone()),
+    };
+    let socks = start_socks(w.client.clone(), options).await.unwrap();
+    let proxy = socks.local_addr();
+
+    let (_s, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
+    assert_eq!(code, Reply::GeneralFailure.code(), "no grant yet");
+    assert_eq!(socks.status().over_allowance, 1);
+    assert_eq!(w.connects.load(Ordering::SeqCst), 0, "nothing reached the exit, nothing went direct");
+
+    meter.set_grant(Some(1 << 20));
+    let (mut s, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
+    assert_eq!(code, Reply::Succeeded.code());
+    echoes(&mut s, &[7u8; 4096]).await;
+    eventually("both directions metered", || meter.unacknowledged() >= 8192).await;
+    let path = socks.status().circuits[0].path.clone();
+    let report = meter.take_report().unwrap();
+    assert_eq!(report.circuits.len(), 1);
+    assert_eq!(report.circuits[0].path, path, "billed to the circuit's own relays, guard first");
+    assert_eq!(report.bytes(), 8192);
+
+    meter.acknowledge(&report.id, Some(0));
+    assert!(!meter.allowed());
+    let (_t, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
+    assert_eq!(code, Reply::GeneralFailure.code(), "the grant is spent");
+    assert_eq!(socks.status().over_allowance, 2);
 }
