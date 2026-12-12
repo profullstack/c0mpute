@@ -48,10 +48,11 @@ Be precise about this, because it decides whether renting hardware can ever make
 - **A few small lanes pay.** dbml calls ($0.001 per successful call after the buyer's first 10 a day), model-host calls (embeddings $0.02, rerank $0.03, extraction $0.05 per million input tokens) and account databases on `apps` holders (billed hourly from 2026-12-04; only holders listed on a gateway are paid). Each pays the serving node 95%.
 - **Free and anonymous inference pays nothing.** The free tier is still open to users, and your node may serve those jobs, but since 2026-11-05 a free job credits the node $0.
 - **Market settlement is built but gated.** Market jobs pay 95% when the network has it switched on, capped at $25 a job and $50 per buyer-hour; the buyer must be a linked node with a balance, and house-account buyers close unpaid.
-- **Not paying yet:** storage payouts, hosting settlement, other apps, rtc-relay minutes, mining, and Scallion relaying.
+- **Scallion relays pay** since release 0.3.193. Scallion users get 10 GB a month free, then pay $0.05 per GB. Each paid GB is split over the circuit's hops by share (guard 1, middle 1, exit 2), so on a three-hop circuit the guard and the middle each earn $0.0125 per paid GB and the exit $0.025, less the 5% house fee. Free gigabytes pay nobody.
+- **Not paying yet:** storage payouts, hosting settlement, other apps, rtc-relay minutes and mining.
 - **Rentals are house sales** on Profullstack's own hosts. They do not pay community operators.
 
-So for Part Two, the lanes where a rented machine can earn outside money in December 2026 are **paid inference** and, much smaller, live relays and the per-call lanes. Their size is whatever outside buyers spend. Everything else your node does is useful work for the network, not income.
+So for Part Two, the lanes where a rented machine can earn outside money in December 2026 are **paid inference** and, much smaller, live relays, Scallion relays and the per-call lanes. Their size is whatever outside buyers spend. Everything else your node does is useful work for the network, not income.
 
 ## Every lane, and who gets paid (December 2026)
 
@@ -65,7 +66,7 @@ So for Part Two, the lanes where a rented machine can earn outside money in Dece
 | Market jobs, LoRA training | the job's price | node 95% | built, switched on by the network |
 | Other apps, storage, hosting settlement, rtc-relay | | | not paid yet |
 | Mining (`c0mpute mine on`) | | | no earnings credited yet |
-| Scallion relaying | | | unpaid, experimental |
+| Scallion relaying | $0.05 per paid GB, split guard 1 : middle 1 : exit 2 | each relay hop, 95% of its share | live since 0.3.193, experimental |
 | Shell, desktop, VM desktop, browser, W3BS box, exec, sandboxes, builder, marketer, dbadmin, rent-a-GPU, managed fine-tuning, house lane | | Profullstack | house hosts only |
 | Rent-a-mac on a peer Mac | 2x host cost a day (default $12) | Mac owner, minus the house fee | waitlist only, nothing sold yet |
 | x402 fees from AI and SEO crawlers on sites you host | `price_cents`, default $2 day pass | your own CoinPay wallet | opt-in, `[x402] enabled = true` |

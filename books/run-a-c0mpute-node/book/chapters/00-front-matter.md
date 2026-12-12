@@ -22,7 +22,7 @@ Nothing in this book is financial, investment, tax or legal advice. It describes
 
 ## Dates and versions
 
-First written in November 2026 against c0mpute 0.3.132 and the `infernet` CLI 0.1.115. This edition (December 2026) was brought up to date against c0mpute 0.3.192: the one-command operator script, RAM-tiered default roles, the disk share, paid live relays and databases, price-weighted auctions, and which rentals stay house-only. Commands were checked against the source on that release. If a command here disagrees with `--help` on your machine, trust `--help`, and tell us: the source of this book lives in the c0mpute repository and pull requests are welcome.
+First written in November 2026 against c0mpute 0.3.132 and the `infernet` CLI 0.1.115. This edition (December 2026) was brought up to date against c0mpute 0.3.193: the one-command operator script, RAM-tiered default roles, the disk share, paid live relays, Scallion relays and databases, price-weighted auctions, and which rentals stay house-only. Commands were checked against the source on that release. If a command here disagrees with `--help` on your machine, trust `--help`, and tell us: the source of this book lives in the c0mpute repository and pull requests are welcome.
 
 ## License
 
