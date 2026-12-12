@@ -8,6 +8,7 @@ import {
   FINANCE_DISCLAIMER,
   findCommand,
   MARKETING_NOTE,
+  CREATOR_NOTE,
   needsArgument,
   PACK_NOTES,
   parseCommandFile,
@@ -69,6 +70,25 @@ describe("command files", () => {
       expect(advisorLink("abc", a.pack)).toBe(`https://c0mpute.com${a.path}?ref=abc`);
     }
     expect(advisorLink()).toBe("https://c0mpute.com/advisor/finance?ref=profullstack");
+  });
+
+  test("ships the creator pack", () => {
+    const names = ["shorts", "carousel", "article", "siteaudit", "aicheck", "replies"];
+    for (const n of names) {
+      const c = findCommand(n);
+      expect(c, n).toBeDefined();
+      expect(c!.pack).toBe("creator");
+      expect(c!.packTitle).toBe("Agentic Advisor: Creator");
+      expect(c!.prompt).toContain(CREATOR_NOTE);
+      expect(c!.prompt).toMatch(/Never invent/);
+      expect(needsArgument(c!), n).toBe(true);
+      expect(c!.prompt.length, n).toBeLessThan(3000);
+    }
+    expect(COMMANDS.filter((c) => c.pack === "creator").map((c) => c.name).sort()).toEqual([...names].sort());
+    // Nothing in the pack posts or publishes on its own.
+    for (const n of ["article", "replies"]) expect(findCommand(n)!.prompt).toMatch(/Never (publish|post)/);
+    expect(findCommand("shorts")!.prompt).toMatch(/Never guess timestamps/);
+    expect(advisorLink("abc", "creator")).toBe("https://c0mpute.com/advisor/creator?ref=abc");
   });
 
   test("/analyze keeps the Apache-2.0 attribution and no Claude-only references", () => {

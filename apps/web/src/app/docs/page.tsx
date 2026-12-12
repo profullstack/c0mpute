@@ -575,7 +575,7 @@ c0mpute connections add github --token github_pat_...   # c0mpute tools run gith
         <Code>{commandList()}</Code>
       </Section>
 
-      <Section h="prompt-commands" title="[ prompt commands: /analyze, the finance and marketing packs ]">
+      <Section h="prompt-commands" title="[ prompt commands: /analyze, the finance, marketing and creator packs ]">
         <P>
           Some commands are prompts, defined as markdown files in the repo&apos;s{" "}
           <code>commands/</code> directory (frontmatter <code>name</code>,{" "}
@@ -599,7 +599,14 @@ c0mpute connections add github --token github_pat_...   # c0mpute tools run gith
           <Link href="/advisor/marketing">Agentic Advisor: Marketing</Link> pack:
           they work from the product, page text and numbers you give them and
           end with &quot;Draft by AI: check facts, figures and claims before
-          you publish.&quot; Both are listed at{" "}
+          you publish.&quot; <code>/shorts</code>, <code>/carousel</code>,{" "}
+          <code>/article</code>, <code>/siteaudit</code>, <code>/aicheck</code>{" "}
+          and <code>/replies</code> are the{" "}
+          <Link href="/advisor/creator">Agentic Advisor: Creator</Link> pack:
+          clips from a timestamped transcript, photo carousels, scored SEO
+          articles, site audits, AI-tell checks and replies in your voice; they
+          never post and end with &quot;Draft by AI: check facts, quotes and
+          claims before you post.&quot; All are listed at{" "}
           <Link href="/advisors">/advisors</Link>. To add a command, add one file to{" "}
           <code>commands/</code> and run{" "}
           <code>bun scripts/gen-chat-commands.ts</code>.

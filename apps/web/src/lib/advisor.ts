@@ -1,4 +1,4 @@
-// Agentic Advisors (commands/*.md with `pack: finance` or `pack: marketing`):
+// Agentic Advisors (commands/*.md with `pack: finance`, `marketing` or `creator`):
 // links and copy shared by the landing pages (/advisor/<pack>), the /advisors
 // index, shared chats and docs.
 // Referral handles ride the EXISTING c0mpute referral program (/r/<code>,
@@ -26,6 +26,13 @@ export const ADVISORS = [
     title: "Agentic Advisor: Marketing",
     path: "/advisor/marketing",
     desc: "Positioning, campaign plans, social posts, search advice, email sequences, funnel numbers and competitor comparisons for your product.",
+    verb: "Drafted",
+  },
+  {
+    pack: "creator",
+    title: "Agentic Advisor: Creator",
+    path: "/advisor/creator",
+    desc: "Vertical shorts from a long video's transcript, photo carousels, SEO articles, site audits, AI-tell checks and replies in your own voice.",
     verb: "Drafted",
   },
 ] as const;
