@@ -65,6 +65,26 @@ export default async function HomePage() {
           </p>
         </div>
 
+        <div id="mcp" className="border border-[var(--color-rule)] bg-[var(--color-card)] rounded-md p-4 space-y-3">
+          <h2 className="font-bold accent">Use c0mpute in ChatGPT, Codex and Claude</h2>
+          <p className="text-sm leading-6">
+            Ask which nodes are online, check your balance or compare GPU prices.
+            For read-only access, add the ChatGPT plugin’s MCP URL in a client
+            that supports custom connectors and sign in with c0mpute.
+          </p>
+          <CodeBlock>{`https://c0mpute.com/api/plugin/mcp`}</CodeBlock>
+          <details className="text-sm space-y-2">
+            <summary className="cursor-pointer accent">Connect from Codex or Claude Code</summary>
+            <CodeBlock>{`codex mcp add c0mpute --url https://c0mpute.com/api/plugin/mcp
+codex mcp login c0mpute`}</CodeBlock>
+            <CodeBlock>{`claude mcp add --transport http c0mpute https://c0mpute.com/api/plugin/mcp`}</CodeBlock>
+            <p>For jobs and rentals, use the <Link href="/docs">full MCP server</Link> at{" "}
+              <code className="break-all">https://c0mpute.com/api/mcp</code>. It can spend your balance and run commands.
+              To deploy from a machine with the CLI and your signing identity, use the local Apps server.</p>
+            <CodeBlock>{`codex mcp add c0mpute-apps -- c0mpute apps mcp`}</CodeBlock>
+          </details>
+        </div>
+
         <Link
           href="/estimates"
           className="!border !border-[var(--color-accent-dim)] bg-[var(--color-card)] rounded-md px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:!border-[var(--color-accent)]"
