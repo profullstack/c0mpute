@@ -37,6 +37,8 @@ export const MAX_TOOLS = 128;
  */
 const TOOL_FAMILIES: RegExp[] = [
   /^qwen4:/,
+  // House Qwen4 fine-tunes served from hf.co/profullstack (same template and tool format).
+  /^hf\.co\/profullstack\/qwen4-/,
   /^qwen3(\.\d+)?(-coder)?:/,
   /^qwen2\.5(-coder)?:(3b|7b|14b|32b|72b)/,
   /^huihui_ai\/qwen3(\.\d+)?-abliterated:(2b|4b|9b|27b)/,
