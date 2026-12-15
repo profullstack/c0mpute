@@ -43,6 +43,13 @@ use tracing::{debug, info, warn};
 use crate::{ChunkSource, Network, identity as id_mod};
 
 const KAD_PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/kad/1.0.0");
+/// How many chunks this node announces as their provider. libp2p's default
+/// is 1024 and nothing ever stops providing, so a node that hosts apps and
+/// sites filled it within a day and every later `announce` failed, which
+/// failed every chat answer after it was generated ("the store cannot contain
+/// any more provider records") and put inference into its failure backoff
+/// (inference.vienna 2026-12-14/15: zero chat bids network-wide).
+const KAD_MAX_PROVIDED_KEYS: usize = 65_536;
 const FETCH_PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/chunk-fetch/1.0.0");
 /// Same request, but the chunk travels as a CBOR byte string. Version 1 sends
 /// it as an array of integers: about 1.9x the bytes on the wire and slow to
@@ -1428,7 +1435,13 @@ impl SwarmTask {
             .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)?
             .with_behaviour(|key, relay_client| {
                 let local_peer_id = key.public().to_peer_id();
-                let store = kad::store::MemoryStore::new(local_peer_id);
+                let store = kad::store::MemoryStore::with_config(
+                    local_peer_id,
+                    kad::store::MemoryStoreConfig {
+                        max_provided_keys: KAD_MAX_PROVIDED_KEYS,
+                        ..Default::default()
+                    },
+                );
                 let mut kad_cfg = kad::Config::new(KAD_PROTOCOL);
                 kad_cfg.set_query_timeout(Duration::from_secs(60));
                 let mut kad = kad::Behaviour::with_config(local_peer_id, store, kad_cfg);
@@ -1671,15 +1684,18 @@ impl SwarmTask {
             Cmd::Announce { hash, reply } => {
                 // Tell the DHT we provide this chunk.
                 let key = kad::RecordKey::new(&hash.0);
-                let r = self
-                    .swarm
-                    .lock()
-                    .await
-                    .behaviour_mut()
-                    .kad
-                    .start_providing(key)
-                    .map(|_| ())
-                    .map_err(|e| anyhow!("start_providing: {e}"));
+                let r = match self.swarm.lock().await.behaviour_mut().kad.start_providing(key) {
+                    Ok(_) => Ok(()),
+                    // The chunk is stored and served; only the DHT pointer to
+                    // it is missing. Results reach buyers by push or by a
+                    // direct fetch from this peer, so a full provider table
+                    // must not fail a finished job.
+                    Err(kad::store::Error::MaxProvidedKeys) => {
+                        warn!(chunk = %hash, cap = KAD_MAX_PROVIDED_KEYS, "provider table full; chunk stored but not announced in the DHT");
+                        Ok(())
+                    }
+                    Err(e) => Err(anyhow!("start_providing: {e}")),
+                };
                 let _ = reply.send(r);
             }
             Cmd::Fetch { req, reply } => {
