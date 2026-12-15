@@ -24,6 +24,11 @@ pub struct Config {
     /// verifier.
     #[serde(default = "default_roles")]
     pub roles: Vec<Role>,
+    /// Run `roles` (or `--roles`) and nothing else: no default role joins,
+    /// not GPU speech on an NVIDIA card nor storage, hosting or live relay.
+    /// For a machine whose GPU already holds a model that must stay loaded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub roles_only: bool,
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
     #[serde(default = "default_auto_update")]
@@ -618,6 +623,16 @@ pub struct InferenceConfig {
     /// `C0MPUTE_INFERENCE_CONCURRENCY` overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<usize>,
+    /// Your own OpenAI-compatible server (vLLM, llama-server, Ollama), e.g.
+    /// `http://127.0.0.1:8000`, or `off`. The worker sends it requests and
+    /// never loads, swaps or stops its model. `C0MPUTE_INFERENCE_URL` wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// File holding that server's API key (vLLM `--api-key`), sent as a
+    /// bearer token. A path, so the key is never in config.toml or a status
+    /// dump. `C0MPUTE_INFERENCE_API_KEY` wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<PathBuf>,
 }
 
 impl Default for InferenceConfig {
@@ -629,6 +644,8 @@ impl Default for InferenceConfig {
             min_free_disk_gb: default_inference_min_free_disk_gb(),
             max_load_per_cpu: default_diffusion_max_load_per_cpu(),
             max_concurrent: None,
+            url: None,
+            api_key_file: None,
         }
     }
 }
@@ -1002,6 +1019,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             gateway: GatewayConfig::default(),
             roles: default_roles(),
+            roles_only: false,
             update_channel: default_update_channel(),
             update_auto: default_auto_update(),
             update_interval_secs: default_update_interval_secs(),
@@ -1327,7 +1345,7 @@ impl Config {
 
     /// [`Config::apply_disk_provider_defaults`] with each switch given.
     pub fn apply_default_roles(&mut self, storage: bool, hosting: bool, live: bool) {
-        if self.dedicated_mac_host() {
+        if self.roles_only || self.dedicated_mac_host() {
             return;
         }
         let wanted = [

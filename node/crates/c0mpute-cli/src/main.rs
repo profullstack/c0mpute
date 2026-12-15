@@ -2518,10 +2518,12 @@ async fn run_app(cli: Cli) -> Result<()> {
     // Private mode is process-wide: every worker loop (transcode, speech,
     // text, temporal, webhook) checks it before bidding. An unreadable
     // config still honours C0MPUTE_PRIVATE.
-    let private_cfg = Config::load_or_default(&config_path)
-        .map(|c| c.private)
+    let (private_cfg, inference_cfg) = Config::load_or_default(&config_path)
+        .map(|c| (c.private, c.inference))
         .unwrap_or_default();
     c0mpute_core::private::install_from(&private_cfg);
+    // The operator's own model server (`[inference] url`, `api_key_file`).
+    c0mpute_core::inference::install_from(&inference_cfg);
 
     // No subcommand: open the interactive menu in a terminal, else print help
     // (keeps piped/non-TTY and CI usage unchanged).
@@ -3318,7 +3320,7 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // at install, or installed before this existed): claim it now, in
             // the background, so it never delays the worker.
             tokio::spawn(referral_cli::claim_if_pending(false, false));
-            let default_speech_roles = roles.is_none();
+            let default_speech_roles = roles.is_none() && !cfg.roles_only;
             effective_worker_roles(&mut cfg, roles.as_deref(), gpu, no_storage, no_hosting, no_live);
             // The operator's disk allotment (`c0mpute disk share`, or the
             // fleet's `disk` setting): fit storage, hosting and seeding inside
@@ -7164,6 +7166,8 @@ fn effective_worker_roles(
 ) {
     if let Some(rs) = roles {
         cfg.roles = rs.iter().filter_map(|s| parse_role(s)).collect();
+    } else if cfg.roles_only {
+        // `roles` exactly as written.
     } else if cfg.dedicated_mac_host() {
         // A rent-a-mac host runs nothing else (Apple SLA 3A(iii), DIP 0044):
         // no default, GPU or disk-provider role joins it.
@@ -7185,7 +7189,8 @@ fn effective_worker_roles(
     // Every NVIDIA node serves the expressive GPU voices, even with an explicit
     // --roles list (Anthony 2026-11-11: "install on all gpus by default").
     // `worker start` then provisions Chatterbox and Qwen3-TTS; C0MPUTE_TTS_GPU=0 opts out.
-    if c0mpute_core::speech::has_cuda_gpu() && !cfg.roles.contains(&Role::Tts) {
+    // `roles_only = true` does too: that GPU is already spoken for.
+    if !cfg.roles_only && c0mpute_core::speech::has_cuda_gpu() && !cfg.roles.contains(&Role::Tts) {
         cfg.roles.push(Role::Tts);
     }
     // The operator's fleet settings (c0mpute.com fleet: storage / hosting
@@ -7220,6 +7225,18 @@ fn effective_worker_roles(
 #[cfg(test)]
 mod live_default_tests {
     use super::*;
+
+    #[test]
+    fn roles_only_adds_nothing() {
+        let mut cfg: Config = toml::from_str(
+            "roles = [\"inference\"]\nroles_only = true\n[inference]\nurl = \"http://127.0.0.1:8000/v1\"\nmax_concurrent = 1\n",
+        )
+        .unwrap();
+        cfg.apply_disk_provider_defaults();
+        effective_worker_roles(&mut cfg, None, false, false, false, false);
+        assert_eq!(cfg.roles, vec![Role::Inference]);
+        assert_eq!(cfg.inference.max_concurrent, Some(1));
+    }
 
     #[test]
     fn default_roles_scale_with_ram() {

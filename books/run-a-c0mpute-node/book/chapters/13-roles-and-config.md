@@ -84,7 +84,7 @@ c0mpute pool                          # live nodes per model
 c0mpute pool qwen                     # just the qwen models
 ```
 
-Models you pulled yourself are never removed. If an Ollama or another OpenAI-compatible runtime already answers on `127.0.0.1:11434`, or `C0MPUTE_INFERENCE_URL` points at one, the worker serves its models instead of installing its own.
+Models you pulled yourself are never removed. If an Ollama or another OpenAI-compatible runtime already answers on `127.0.0.1:11434`, or `[inference] url` in config.toml (or `C0MPUTE_INFERENCE_URL`) points at one, the worker serves its models instead of installing its own. Add `roles_only = true` with `roles = ["inference"]` so no other role uses that GPU.
 
 **Which model to serve is a business decision.** A node earns only on models buyers ask for and pay for. Look at `/api/v1/pricing` on infernetprotocol.com: every model's current price, how many providers serve it, how busy they are, and why the price is what it is. A model with many idle providers is priced down; a scarce one gets a boost.
 

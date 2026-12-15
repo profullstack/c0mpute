@@ -206,6 +206,9 @@ answer one at a time. The worker logs `inference: concurrent answers` with the
 count and where it came from, and re-reads it every minute. Override with
 `C0MPUTE_INFERENCE_CONCURRENCY=N` or `[inference] max_concurrent = N`.
 
+Already running vLLM? Point the worker at it and keep its model loaded:
+[docs/bring-your-own-vllm.md](docs/bring-your-own-vllm.md).
+
 ### CPU speech inference
 
 TTS (`tts.synthesize`) supports Kokoro, Piper, and Pocket on CPU. Pocket uses

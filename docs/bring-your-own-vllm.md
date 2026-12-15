@@ -1,0 +1,80 @@
+# Serve a model you already run (vLLM, llama-server)
+
+A c0mpute worker can answer chat jobs from a model server you already run. It
+sends that server ordinary `/v1/chat/completions` requests. It never loads,
+swaps, restarts or stops your model, so other marketplaces can keep using the
+same server.
+
+Needs c0mpute v0.3.195 or later.
+
+## Configure
+
+`~/.config/c0mpute/config.toml`:
+
+```toml
+roles = ["inference"]
+roles_only = true                     # no other role may use this GPU
+
+[inference]
+url = "http://127.0.0.1:8000"         # your server; a trailing /v1 is fine
+max_concurrent = 1                    # at most one c0mpute request at a time
+# api_key_file = "/home/you/.config/c0mpute/vllm.key"   # only with vLLM --api-key
+```
+
+Top-level keys go above the first `[section]`. Then restart the worker:
+
+```sh
+systemctl --user restart c0mpute-worker   # or: c0mpute worker stop; c0mpute worker start -d
+c0mpute status
+```
+
+`c0mpute status` should show `inference` serving your model's id. If it does
+not, it says why (nothing at that address, or the API key was refused).
+
+## What each setting does
+
+- **`roles_only`**: without it a worker on an NVIDIA card also takes speech,
+  image, music and video jobs, which load their own models into VRAM. It also
+  turns off storage, hosting and live relay on this node.
+- **`max_concurrent = 1`**: the worker bids only while it has no c0mpute
+  request running. The limit covers c0mpute only; requests your other
+  marketplaces send to the same server are not counted.
+- **`api_key_file`**: the key is sent only to `url`.
+
+The environment variables `C0MPUTE_INFERENCE_URL`,
+`C0MPUTE_INFERENCE_CONCURRENCY` and `C0MPUTE_INFERENCE_API_KEY` override the
+file, but the installed service does not see variables set in your shell.
+
+## Model name
+
+Buyers ask for the id your server lists at `/v1/models`, exactly. With vLLM
+that is `--served-model-name`. Check it with:
+
+```sh
+curl -s http://127.0.0.1:8000/v1/models
+```
+
+Qwen3-family models on vLLM are asked to answer without thinking first
+(`enable_thinking: false`), because a thinking model can use up the whole
+token limit before it writes an answer.
+
+## Do not also run the Infernet daemon here
+
+`c0mpute worker start` with `roles_only` does not start it. If an earlier
+install did, it takes jobs separately and pulls Infernet's house models:
+
+```sh
+infernet house-models off
+infernet stop
+```
+
+## Test it
+
+From any machine signed in with `c0mpute chat login`:
+
+```sh
+c0mpute chat --debug -m Qwen3.6-35B-A3B "Say hi"
+```
+
+The `served_by` line names the worker that answered. The last 8 characters of
+its id are the node's id on [c0mpute.com/nodes](https://c0mpute.com/nodes).

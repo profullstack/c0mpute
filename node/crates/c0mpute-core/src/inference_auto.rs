@@ -592,9 +592,9 @@ pub fn can_take_job() -> bool {
         && crate::diffusion::idle_enough_with(crate::diffusion::load_avg_1m(), crate::diffusion::logical_cpus(), max)
 }
 
-/// The operator set `C0MPUTE_INFERENCE_URL` (to anything but off).
+/// The operator set `C0MPUTE_INFERENCE_URL` or `[inference] url`.
 pub fn operator_configured() -> bool {
-    std::env::var(crate::inference::RUNTIME_URL_ENV).is_ok_and(|v| !v.trim().is_empty())
+    crate::inference::operator_url().is_some_and(|v| !v.trim().is_empty())
 }
 
 /// Which runtime the worker serves `infernet.inference` from.

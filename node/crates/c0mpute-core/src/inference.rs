@@ -21,6 +21,9 @@
 //! installs a prebuilt llama.cpp `llama-server` and a small Qwen model and
 //! serves it on `127.0.0.1:11439` (`C0MPUTE_INFERENCE_AUTO=0` opts out).
 //!
+//! An operator's own vLLM works the same way: `[inference] url` in config.toml
+//! (docs/bring-your-own-vllm.md), with its `--api-key` in `api_key_file`.
+//!
 //! Answers are one-shot (no token streaming across the network yet).
 
 use std::sync::{Arc, RwLock};
@@ -161,7 +164,7 @@ enum Probe {
 /// Whether the runtime at `base` answers `/v1/models` within 5 s (any HTTP
 /// status counts: it is up and serving requests).
 async fn runtime_probe(base: &str) -> Probe {
-    match probe_client().get(format!("{}/v1/models", base.trim_end_matches('/'))).send().await {
+    match authorize(probe_client().get(format!("{}/v1/models", base.trim_end_matches('/'))), base).send().await {
         Ok(_) => Probe::Answered,
         Err(e) if crate::fd_limit::is_fd_exhaustion(&e) => Probe::OutOfFds,
         Err(_) => Probe::NoAnswer,
@@ -407,13 +410,106 @@ pub fn valid_result(value: &Value) -> bool {
 
 // ─── the local runtime ────────────────────────────────────────────────────
 
+/// Bearer token for the operator's runtime (vLLM `--api-key`).
+pub const API_KEY_ENV: &str = "C0MPUTE_INFERENCE_API_KEY";
+
+/// `[inference] url` and the key read from `api_key_file`.
+static OPERATOR: RwLock<(Option<String>, Option<String>)> = RwLock::new((None, None));
+
+/// Take the runtime address and key from config.toml, once per process. The
+/// installed service starts without the operator's shell environment, so env
+/// vars alone never reached it.
+pub fn install_from(config: &crate::config::InferenceConfig) {
+    let key = config.api_key_file.as_ref().and_then(|p| match std::fs::read_to_string(p) {
+        Ok(k) => Some(k.trim().to_string()).filter(|k| !k.is_empty()),
+        Err(e) => {
+            warn!(path = %p.display(), err = %e, "inference: cannot read [inference] api_key_file");
+            None
+        }
+    });
+    if let Ok(mut o) = OPERATOR.write() {
+        *o = (config.url.clone(), key);
+    }
+}
+
+/// The runtime address the operator set: env var first, then config.toml.
+pub fn operator_url() -> Option<String> {
+    std::env::var(RUNTIME_URL_ENV).ok().or_else(|| OPERATOR.read().ok().and_then(|o| o.0.clone()))
+}
+
+/// A runtime address as requests use it: no trailing slash and no `/v1`
+/// (OpenAI clients take the base with it; the paths here add their own).
+/// None for `off`.
+pub fn parse_runtime_url(v: &str) -> Option<String> {
+    let v = v.trim();
+    if matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no" | "") {
+        return None;
+    }
+    let v = v.trim_end_matches('/');
+    Some(v.strip_suffix("/v1").unwrap_or(v).trim_end_matches('/').to_string())
+}
+
 /// The operator's runtime base URL, or None when the role is turned off.
 pub fn runtime_url() -> Option<String> {
-    match std::env::var(RUNTIME_URL_ENV) {
-        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no" | "") => None,
-        Ok(v) => Some(v.trim().trim_end_matches('/').to_string()),
-        Err(_) => Some(DEFAULT_RUNTIME_URL.to_string()),
+    match operator_url() {
+        Some(v) => parse_runtime_url(&v),
+        None => Some(DEFAULT_RUNTIME_URL.to_string()),
     }
+}
+
+/// The key to send with a request to `base`: only ever to the address the
+/// operator set, never to the house runtime or an Ollama found by default.
+fn api_key_for(base: &str) -> Option<String> {
+    let own = operator_url().and_then(|v| parse_runtime_url(&v))?;
+    if own != base.trim_end_matches('/') {
+        return None;
+    }
+    std::env::var(API_KEY_ENV)
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .or_else(|| OPERATOR.read().ok().and_then(|o| o.1.clone()))
+}
+
+/// `req` with the operator's key when `base` is the operator's runtime.
+pub(crate) fn authorize(req: reqwest::RequestBuilder, base: &str) -> reqwest::RequestBuilder {
+    match api_key_for(base) {
+        Some(k) => req.bearer_auth(k),
+        None => req,
+    }
+}
+
+/// The chat role's slots, shared with everything else on this node that asks
+/// the runtime for answers (agent swarms), so a limit of one is one request.
+static RUNTIME_LOAD: RwLock<Option<WorkerLoad>> = RwLock::new(None);
+
+pub fn share_load(load: &WorkerLoad) {
+    if let Ok(mut l) = RUNTIME_LOAD.write() {
+        *l = Some(load.clone());
+    }
+}
+
+/// Hold one of the runtime's slots (None when no chat role runs here).
+pub async fn runtime_slot() -> Option<crate::runner::JobSlot> {
+    let load = RUNTIME_LOAD.read().ok().and_then(|l| l.clone())?;
+    load.acquire().await
+}
+
+/// Qwen3-family models a vLLM server runs: they think before answering
+/// unless the chat template is told not to.
+static VLLM_THINKERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Ids in a `/v1/models` answer that vLLM serves and that think by default.
+/// `root` is the weights' name, whatever `--served-model-name` says.
+pub fn vllm_thinkers(models: &Value) -> Vec<String> {
+    let qwen3 = |m: &Value, k: &str| m[k].as_str().is_some_and(|s| s.to_ascii_lowercase().contains("qwen3"));
+    models["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["owned_by"].as_str() == Some("vllm") && (qwen3(m, "id") || qwen3(m, "root")))
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect()
 }
 
 static READY: RwLock<Vec<String>> = RwLock::new(Vec::new());
@@ -438,7 +534,13 @@ fn set_ready(models: Vec<String>) {
 
 /// Model ids at `{base}/v1/models` (OpenAI shape, as Ollama and llama-server serve it).
 pub async fn list_models(base: &str) -> Result<Vec<String>> {
-    let v: Value = probe_client().get(format!("{base}/v1/models")).send().await?.error_for_status()?.json().await?;
+    let v: Value = authorize(probe_client().get(format!("{base}/v1/models")), base).send().await?.error_for_status()?.json().await?;
+    // Only the operator's own server: a probe of the house runtime must not clear it.
+    if operator_url().and_then(|u| parse_runtime_url(&u)).as_deref() == Some(base.trim_end_matches('/')) {
+        if let Ok(mut t) = VLLM_THINKERS.write() {
+            *t = vllm_thinkers(&v);
+        }
+    }
     let mut models: Vec<String> = v["data"]
         .as_array()
         .into_iter()
@@ -544,8 +646,16 @@ async fn run(base: &str, spec: &Value, ready: &[String]) -> Result<Value> {
     if thinks_by_default(&model) && base.trim_end_matches('/') != crate::inference_auto::auto_url() {
         body["reasoning_effort"] = json!("none");
     }
+    // vLLM takes the switch through the chat template. Without it a Qwen3.6
+    // spends the whole token budget thinking and the answer is empty.
+    if VLLM_THINKERS.read().is_ok_and(|t| t.contains(&model)) {
+        if let Some(b) = body.as_object_mut() {
+            b.remove("reasoning_effort");
+        }
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    }
     let c = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).timeout(GENERATION_TIMEOUT).build()?;
-    let resp = c.post(format!("{base}/v1/chat/completions")).json(&body).send().await.context("reach the local runtime")?;
+    let resp = authorize(c.post(format!("{base}/v1/chat/completions")), base).json(&body).send().await.context("reach the local runtime")?;
     let status = resp.status();
     let v: Value = resp.json().await.context("runtime answer is not JSON")?;
     if !status.is_success() {
@@ -708,6 +818,25 @@ mod tests {
         assert!(answer_ok(&json!({"v": 1, "ok": true, "text": "hi"})));
         assert!(!answer_ok(&json!({"v": 1, "ok": false, "error": "timed out"})));
         assert!(!answer_ok(&json!({"v": 1})));
+    }
+
+    #[test]
+    fn runtime_addresses_are_normalized() {
+        for v in ["http://127.0.0.1:8000", "http://127.0.0.1:8000/", " http://127.0.0.1:8000/v1 ", "http://127.0.0.1:8000/v1/"] {
+            assert_eq!(parse_runtime_url(v).as_deref(), Some("http://127.0.0.1:8000"), "{v}");
+        }
+        assert_eq!(parse_runtime_url("off"), None);
+        assert_eq!(parse_runtime_url(""), None);
+    }
+
+    #[test]
+    fn only_vllm_qwen3_models_get_the_thinking_switch() {
+        let v = json!({"data": [
+            {"id": "Qwen3.6-35B-A3B", "owned_by": "vllm", "root": "Qwen/Qwen3.6-35B-A3B"},
+            {"id": "prod", "owned_by": "vllm", "root": "/models/qwen3.6-35b-a3b"},
+            {"id": "llama", "owned_by": "vllm", "root": "meta/Llama"},
+            {"id": "qwen3:4b", "owned_by": "library"}]});
+        assert_eq!(vllm_thinkers(&v), vec!["Qwen3.6-35B-A3B".to_string(), "prod".into()]);
     }
 
     fn ready(models: &[&str]) -> Vec<String> {

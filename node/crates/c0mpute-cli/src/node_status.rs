@@ -188,7 +188,10 @@ async fn role_state(role: &Role, cfg: &Config) -> RoleState {
                         }
                         _ if inference_auto::operator_configured() => match operator {
                             Ok(_) => gated(role, format!("{base} lists no chat models (pull one, or unset {})", inference::RUNTIME_URL_ENV)),
-                            Err(_) => gated(role, format!("no Ollama or llama-server at {base} (start one, or unset {})", inference::RUNTIME_URL_ENV)),
+                            Err(e) if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status()).is_some_and(|s| s == 401 || s == 403) => {
+                                gated(role, format!("{base} refused the API key (set [inference] api_key_file or {})", inference::API_KEY_ENV))
+                            }
+                            Err(_) => gated(role, format!("no OpenAI-compatible server at {base} (start it, or unset {} / [inference] url)", inference::RUNTIME_URL_ENV)),
                         },
                         _ => {
                             let c = cfg.inference.clone();
