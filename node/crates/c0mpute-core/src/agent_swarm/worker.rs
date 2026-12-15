@@ -366,6 +366,8 @@ impl Llm {
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "max_tokens": max_tokens,
         });
+        // One of the chat role's slots: swarm work never exceeds the node's limit.
+        let _slot = crate::inference::runtime_slot().await;
         let out: Value = crate::inference::execute(&self.base, &spec, std::slice::from_ref(&self.model)).await;
         if out["ok"].as_bool() != Some(true) {
             bail!("model: {}", out["error"].as_str().unwrap_or("failed"));

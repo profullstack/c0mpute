@@ -280,6 +280,7 @@ impl Supervisor {
                     // (one on a CPU-only box), re-read every minute.
                     let slots = crate::inference::detect_slots(&base, &config.inference).await;
                     let load = crate::inference::worker_load(slots.n);
+                    crate::inference::share_load(&load);
                     tokio::spawn(crate::inference::slots_loop(base.clone(), config.inference.clone(), load.clone()));
                     // How busy the runtime is with other local users, for the ETA.
                     tokio::spawn(crate::inference::busy_loop(base.clone(), load.clone()));
