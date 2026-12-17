@@ -4454,7 +4454,7 @@ async fn run_transcode(cmd: TranscodeCmd) -> Result<()> {
                 fields.extend(pieces.sealed_spec_fields("input", &key));
             }
             let mut required = vec!["c0mpute:role:transcode".into()];
-            if !remote || preset == "hls" {
+            if !remote || matches!(preset.as_str(), "hls" | "video-4k" | "video-4k-av1") {
                 required.push(c0mpute_core::runner::TRANSCODE_V2_TAG.into());
             }
             // Tiny grace period so peer discovery (mDNS) sees us.
