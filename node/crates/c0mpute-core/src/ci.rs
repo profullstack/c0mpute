@@ -600,7 +600,7 @@ pub async fn run(
     progress: Progress,
 ) -> Result<Vec<JobReport>> {
     validate(ci)?;
-    let names = order(ci, &opts.only)?;
+    order(ci, &opts.only)?;
     if opts.builders.is_empty() && !opts.any_worker {
         bail!(
             "no trusted builders: add one with `c0mpute containers add-builder <peer id|multiaddr>` (or set C0MPUTE_BUILDERS), or pass --any-worker"
@@ -608,23 +608,51 @@ pub async fn run(
     }
     let id_dir = container_run::identity_dir();
     let scratch = id_dir.join("tmp").join(format!("ci-{}", unique()));
-    std::fs::create_dir_all(&scratch)?;
+    let _lock = container_run::lock_identity(&id_dir, &progress)?;
+    let supervisor = crate::Supervisor::boot_with_identity(cfg, id_dir.clone()).await?;
+    progress(&format!(
+        "buyer {} joining the network",
+        supervisor.libp2p.peer_id()
+    ));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    run_on(
+        supervisor.libp2p.clone(),
+        supervisor.store.clone(),
+        ci,
+        src,
+        opts,
+        &scratch,
+        progress,
+    )
+    .await
+}
+
+/// [`run`] on a node that is already on the network. `scratch` holds the
+/// run's temporary files; output tarballs stay in `scratch/job-<name>`.
+pub async fn run_on(
+    net: std::sync::Arc<c0mpute_net::Libp2pNetwork>,
+    store: c0mpute_store::ChunkStore,
+    ci: &CiSection,
+    src: &Path,
+    opts: RunOptions,
+    scratch: &Path,
+    progress: Progress,
+) -> Result<Vec<JobReport>> {
+    validate(ci)?;
+    let names = order(ci, &opts.only)?;
+    if opts.builders.is_empty() && !opts.any_worker {
+        bail!("no trusted builders");
+    }
+    std::fs::create_dir_all(scratch)?;
     // Every request is built before anything is sent: a bad job stops the
     // run here, not after its neighbours already ran.
-    let tag_dir = scratch.clone();
+    let tag_dir = scratch.to_path_buf();
     let make_tag = move |image: &str| tag_context(image, &tag_dir);
     let mut requests: BTreeMap<String, Request> = BTreeMap::new();
     for n in &names {
         requests.insert(n.clone(), request_for(ci, n, src, &opts, &make_tag)?);
     }
     let result = async {
-        let _lock = container_run::lock_identity(&id_dir, &progress)?;
-        let supervisor = crate::Supervisor::boot_with_identity(cfg, id_dir.clone()).await?;
-        progress(&format!(
-            "buyer {} joining the network",
-            supervisor.libp2p.peer_id()
-        ));
-        tokio::time::sleep(Duration::from_secs(5)).await;
         if let Some(gh) = &opts.github {
             for n in &names {
                 if let Err(e) = gh.post(n, "pending", "queued on c0mpute").await {
@@ -672,8 +700,8 @@ pub async fn run(
                 progress(&format!("[{n}] starting"));
                 let req = requests.remove(&n).expect("request built above");
                 wave.push(run_one(
-                    supervisor.libp2p.clone(),
-                    supervisor.store.clone(),
+                    net.clone(),
+                    store.clone(),
                     n.clone(),
                     req,
                     scratch.join(format!("job-{n}")),
@@ -695,7 +723,7 @@ pub async fn run(
     }
     .await;
     // Output tarballs live under scratch/job-<name>; keep those, drop the rest.
-    if let Ok(entries) = std::fs::read_dir(&scratch) {
+    if let Ok(entries) = std::fs::read_dir(scratch) {
         for e in entries.flatten() {
             if !e.file_name().to_string_lossy().starts_with("job-") {
                 let p = e.path();
@@ -708,7 +736,7 @@ pub async fn run(
         }
     }
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(scratch);
     }
     result
 }

@@ -136,8 +136,30 @@ The full `[app]` reference is in [apps.md](apps.md). Turn deploys off for one re
 `git config c0mpute.deploy false`. A failed deploy is reported but does not fail the
 push: the repo is stored either way.
 
-There is no CI runner yet (no build or test jobs triggered by a push). To run checks on
-push today, keep a GitHub mirror with Actions, or run them before you push.
+## Actions: CI on push
+
+When the pushed commit also has a `[ci]` table, the push runs its build and test jobs on
+your builders first, and the app deploys only when they pass:
+
+```toml
+[ci]
+image = "node:22"
+
+[ci.jobs.test]
+run = ["npm ci", "npm test"]
+```
+
+```sh
+git push origin main
+# c0mpute: ci for 1a2b3c4d5e6f: 1 job(s) on 1 builder(s)
+# c0mpute: ci test passed in 41s on 12D3Koo...
+# c0mpute: ci passed
+```
+
+The guide is [ci.md](ci.md): the `[ci]` reference, `c0mpute ci run` for any tree, and
+`c0mpute ci watch` for repos that stay on GitHub. Turn CI off for one repo with
+`git config c0mpute.ci false`. A failed run is reported and blocks the deploy, but does
+not fail the push: the repo is stored either way.
 
 ## A second machine
 
@@ -286,8 +308,8 @@ published today is a free (v1) site.
   such repo" and the push is signed as a first version, which then wins on `seq`. The
   old packs stay on holders until garbage collection, but the refs are replaced. Point
   pushes at a gateway that has been up a while (your own node is), or list several.
-- **CI / actions beyond deploy.** A push can deploy an app (see above), but there is no
-  runner for build or test jobs on push.
+- **CI on other branches and tags.** A push that moves the default branch runs CI
+  ([ci.md](ci.md)); other refs do not yet (`c0mpute ci run --ref <rev>` by hand).
 - git-lfs, sha256 repositories, issues and pull requests. The web view is read-only and
   shows no content diffs yet (a commit lists its changed paths).
 
