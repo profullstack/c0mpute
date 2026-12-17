@@ -342,19 +342,20 @@ doctl compute firewall add-rules <firewall-id> \\
       <Section h="transcode" title="[ submit a transcode job ]">
         <P>
           The transcode plugin handles FFmpeg workloads — H.264 / HEVC /
-          AV1 with hardware acceleration where available. Validation is
-          done via ffprobe + (optionally) VMAF.
+          AV1 with hardware acceleration where available. HLS uses the CPU H.264 encoder and packages the master playlist and segments into a ZIP. Local files and HLS require updated transcode workers. The original HEVC codec remains available as video-4k-hevc.
         </P>
         <Code>
 {`# 1080p H.264 four-rendition HLS bundle
 c0mpute transcode submit input.mov \\
   --preset hls \\
-  --max-price 1.25
+  --max-price 1.25 \\
+  --output hls.zip
 
 # AV1 4K transcode capped at $5
 c0mpute transcode submit input.mp4 \\
   --preset video-4k \\
-  --max-price 5.00
+  --max-price 5.00 \\
+  --output output.mp4
 
 # List available presets
 c0mpute transcode preset list`}
