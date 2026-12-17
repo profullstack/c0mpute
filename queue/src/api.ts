@@ -2,10 +2,10 @@ import { Hono, type Context } from 'hono';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { mountAuth, sessionPrincipal } from './auth.ts';
-import { publicLimits } from './config.ts';
+import { EXECUTION, publicLimits, publicPricing } from './config.ts';
 import { createCore, type Ctx, type Principal } from './core.ts';
 import { mcpHandler } from './mcp.ts';
-import { PRESETS, PROTOCOL_VERSIONS, WORKLOAD, presetId } from './presets.ts';
+import { PRESETS, PROTOCOL_VERSIONS, WORKLOAD, presetInfo } from './presets.ts';
 import { LocalStorage } from './storage.ts';
 import { HttpError, scrub } from './util.ts';
 
@@ -57,7 +57,9 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
     version: VERSION,
     limits: publicLimits(cfg),
     workload: WORKLOAD,
-    presets: PRESETS.map((p) => ({ id: presetId(p), name: p.name, version: p.version, description: p.description, ext: p.ext })),
+    presets: PRESETS.map(presetInfo),
+    pricing: publicPricing(cfg),
+    execution: EXECUTION,
     worker_protocols: PROTOCOL_VERSIONS,
     storage: storage.driver,
     database: ctx.db.kind,
@@ -104,20 +106,42 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
   user.post('/inputs', async (c) => c.json(await core.createInput(P(c), await readBody(c)), 201));
   user.get('/inputs/:id', async (c) => c.json(await core.getInput(P(c), c.req.param('id'))));
   user.post('/inputs/:id/finalize', async (c) => c.json(await core.finalizeInput(P(c), c.req.param('id'))));
+  /** The Idempotency-Key header, or `idempotency_key` in the body for clients that cannot set one. */
+  const idem = (c: Context<Env>, body: any) => {
+    const key = c.req.header('idempotency-key') ?? body?.idempotency_key ?? null;
+    return key ? String(key) : null;
+  };
+  user.post('/quotes', async (c) => {
+    const body = await readBody(c);
+    const q = await core.quote(P(c), idem(c, body), body);
+    return c.json(q, q.replayed ? 200 : 201);
+  });
+  user.get('/quotes/:id', async (c) => c.json(await core.getQuote(P(c), c.req.param('id'))));
   user.post('/groups', async (c) => {
     const body = await readBody(c);
-    const key = c.req.header('idempotency-key') ?? body?.idempotency_key ?? null;
-    const g = await core.submitGroup(P(c), key ? String(key) : null, body);
+    const g = await core.submitGroup(P(c), idem(c, body), body);
     return c.json(g, g.replayed ? 200 : 201);
   });
   user.get('/groups', async (c) => c.json({ groups: await core.listGroups(P(c), Number(c.req.query('limit') ?? 30)) }));
   user.get('/groups/:id', async (c) => c.json(await core.getGroup(P(c), c.req.param('id'))));
   user.post('/groups/:id/cancel', async (c) => c.json(await core.cancelGroup(P(c), c.req.param('id'))));
-  user.post('/groups/:id/rerun', async (c) => c.json(await core.rerun(P(c), c.req.param('id'), await readBody(c)), 201));
+  user.post('/groups/:id/rerun', async (c) => {
+    const body = await readBody(c);
+    const g = await core.rerun(P(c), c.req.param('id'), body, idem(c, body));
+    return c.json(g, g.replayed ? 200 : 201);
+  });
+  user.get('/groups/:id/receipt', async (c) => c.json(await core.receipt(P(c), { groupId: c.req.param('id') })));
   user.get('/jobs/:id', async (c) => c.json(await core.getJob(P(c), c.req.param('id'))));
   user.get('/jobs/:id/attempts', async (c) => c.json({ attempts: await core.listAttempts(P(c), c.req.param('id')) }));
   user.post('/jobs/:id/cancel', async (c) => c.json(await core.cancelJob(P(c), c.req.param('id'))));
   user.post('/jobs/:id/result-url', async (c) => c.json(await core.resultUrl(P(c), c.req.param('id'))));
+  user.post('/jobs/:id/preview-url', async (c) => c.json(await core.previewUrl(P(c), c.req.param('id'))));
+  user.get('/jobs/:id/receipt', async (c) => c.json(await core.receipt(P(c), { jobId: c.req.param('id') })));
+  user.post('/jobs/:id/retry', async (c) => {
+    const body = await readBody(c);
+    const r = await core.retryJob(P(c), c.req.param('id'), body, idem(c, body));
+    return c.json(r, r.replayed ? 200 : 201);
+  });
 
   // ------------------------------------------------------- worker protocol
   const worker = new Hono<Env>();
@@ -156,6 +180,15 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
   admin.post('/reap', async (c) => c.json({ expired: await core.reapExpired() }));
   admin.post('/gc', async (c) => c.json(await core.gc()));
 
+  // One file of an HLS bundle. The token in the path is the credential (a player cannot send a
+  // key or a cookie with every segment), it names one job and it expires.
+  app.get('/v1/preview/:token/:file', async (c) => {
+    const f = await core.previewFile(c.req.param('token'), c.req.param('file'));
+    return new Response(f.body as unknown as BodyInit, {
+      headers: { 'content-type': f.contentType, 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' },
+    });
+  });
+
   mountAuth(app, core, cfg, { fetch: opts.fetch });
   app.route('/v1/worker', worker);
   app.route('/v1/admin', admin);
@@ -189,6 +222,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
       const name = q.get('f');
       if (name) headers['content-disposition'] = `attachment; filename="${name.replace(/[^A-Za-z0-9._-]/g, '_')}"`;
       if (/\.mp4$/.test(key)) headers['content-type'] = 'video/mp4';
+      else if (/\.zip$/.test(key)) headers['content-type'] = 'application/zip';
       const m = /^bytes=(\d+)-(\d*)$/.exec(c.req.header('range') ?? '');
       if (m) {
         const size = file.size;
@@ -216,7 +250,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
     if (name === 'index.html') {
       body = body.replace('<!--footer-->', opts.footer ?? '').replaceAll('__ORIGIN__', cfg.publicUrl);
       // The footer is markup from elsewhere: nothing on this page may run a script that is not ours.
-      headers['content-security-policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https:; form-action 'self' https://pit.world; base-uri 'none'; frame-ancestors 'none'";
+      headers['content-security-policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' https:; connect-src 'self' https:; form-action 'self' https://pit.world; base-uri 'none'; frame-ancestors 'none'";
       headers['referrer-policy'] = 'same-origin';
       headers['x-content-type-options'] = 'nosniff';
     }

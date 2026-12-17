@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PRESETS, presetId } from './presets.ts';
+import { microsToUsd, usdToMicros } from './util.ts';
 
 export interface Config {
   port: number;
@@ -44,10 +46,52 @@ export interface Config {
   gcIntervalMs: number;
   workerOnlineSeconds: number;
   urlTtlSeconds: number;
+  /**
+   * Price list, micro-USD, for every preset ("name@version"). All zero = the queue is unpriced.
+   * Prices are quoted and capped, never charged: see `charge` in a quote or receipt.
+   */
+  rates: Record<string, Rate>;
+  quoteTtlSeconds: number;
   storage: 'local' | 's3';
   localDir: string;
   blobSecret: string;
   s3: { endpoint: string; bucket: string; accessKeyId: string; secretAccessKey: string; region: string };
+}
+
+export interface Rate {
+  per_job_micros: number;
+  per_input_gib_micros: number;
+}
+
+/**
+ * QUEUE_RATES is JSON: {"*": {"per_job_usd": "0.01", "per_input_gib_usd": "0.25"}, "hls": {...},
+ * "video-4k-av1@1": {...}}. The most specific entry wins: "name@version", then "name", then "*".
+ */
+export function parseRates(json: string | undefined): Record<string, Rate> {
+  let table: Record<string, any> = {};
+  if (json && json.trim()) {
+    try {
+      table = JSON.parse(json);
+    } catch {
+      throw new Error('QUEUE_RATES is not valid JSON');
+    }
+    if (!table || typeof table !== 'object' || Array.isArray(table)) throw new Error('QUEUE_RATES must be a JSON object');
+  }
+  const micros = (v: unknown, what: string) => {
+    if (v == null) return 0;
+    try {
+      return usdToMicros(v, what);
+    } catch {
+      throw new Error(`QUEUE_RATES: ${what} must be a USD amount with at most six decimals`);
+    }
+  };
+  const out: Record<string, Rate> = {};
+  for (const p of PRESETS) {
+    const id = presetId(p);
+    const r = table[id] ?? table[p.name] ?? table['*'] ?? {};
+    out[id] = { per_job_micros: micros(r.per_job_usd, `${id}.per_job_usd`), per_input_gib_micros: micros(r.per_input_gib_usd, `${id}.per_input_gib_usd`) };
+  }
+  return out;
 }
 
 export function loadConfig(over: Partial<Config> = {}, env: Record<string, string | undefined> = process.env): Config {
@@ -95,6 +139,8 @@ export function loadConfig(over: Partial<Config> = {}, env: Record<string, strin
     gcIntervalMs: num('GC_INTERVAL_MS', 5 * 60_000),
     workerOnlineSeconds: num('WORKER_ONLINE_SECONDS', 60),
     urlTtlSeconds: num('URL_TTL_SECONDS', 3600),
+    rates: parseRates(env.QUEUE_RATES),
+    quoteTtlSeconds: num('QUOTE_TTL_SECONDS', 900),
     storage,
     localDir: env.STORAGE_DIR ?? join(tmpdir(), 'c0mpute-queue-blobs'),
     blobSecret: env.BLOB_SECRET ?? env.QUEUE_ADMIN_KEY ?? 'dev-only-blob-secret',
@@ -115,5 +161,37 @@ export function publicLimits(cfg: Config) {
     lease_seconds: cfg.leaseSeconds,
     renew_seconds: cfg.renewSeconds,
     claim_limit: cfg.claimLimit,
+    quote_ttl_seconds: cfg.quoteTtlSeconds,
   };
 }
+
+/** Says, wherever an amount is shown, that it is a quote and that nothing is taken. */
+export const NOT_CHARGED = {
+  status: 'not_charged',
+  charged_micros: 0,
+  charged_usd: '0.000000',
+  note: 'Nothing is charged for queue jobs: funding and cancellation rules are not defined yet. Amounts are quotes, and max_cost_usd caps what a submission and its reruns can be quoted at.',
+} as const;
+
+export const isPriced = (cfg: Config) => Object.values(cfg.rates).some((r) => r.per_job_micros > 0 || r.per_input_gib_micros > 0);
+
+/** The published price list and who runs the work. */
+export function publicPricing(cfg: Config) {
+  return {
+    currency: 'USD',
+    priced: isPriced(cfg),
+    rates: Object.fromEntries(Object.entries(cfg.rates).map(([id, r]) => [id, {
+      per_job_usd: microsToUsd(r.per_job_micros), per_input_gib_usd: microsToUsd(r.per_input_gib_micros),
+    }])),
+    max_cost_required: isPriced(cfg),
+    charge: NOT_CHARGED,
+  };
+}
+
+/** Queue jobs run only on machines the operator enrolled. Public P2P execution is a separate product. */
+export const EXECUTION = {
+  modes: ['trusted'],
+  default: 'trusted',
+  p2p: false,
+  note: 'Jobs run on the operator\'s own enrolled workers. Public peer-to-peer execution is not offered here: it needs an explicit opt-in and a CoinPay reservation and settlement, which are not defined yet.',
+} as const;
