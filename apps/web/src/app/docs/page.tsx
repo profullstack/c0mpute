@@ -514,6 +514,42 @@ curl -sS https://c0mpute.com/v1/chat/completions \\
         </Code>
       </Section>
 
+      <Section h="decide" title="[ decide API: typed answers, not text ]">
+        <P>
+          <code>POST /api/v1/decide</code> answers typed questions about a{" "}
+          <code>state</code> (text or JSON) with values code can branch on,
+          so there is no prose to parse. Three question types:{" "}
+          <code>choice</code> (one of <code>options</code>), <code>score</code>{" "}
+          (an integer from <code>min</code> to <code>max</code>, default 0 to
+          10) and <code>bool</code>. Up to 20 questions per call.
+        </P>
+        <Code>
+          {`curl -sS https://c0mpute.com/api/v1/decide \\
+  -H "authorization: Bearer $C0MPUTE_API_KEY" -H "content-type: application/json" \\
+  -d '{"state":"I was charged twice and nobody answers!",
+       "questions":{
+         "team":{"type":"choice","question":"Who owns this ticket?","options":["billing","support","sales"]},
+         "anger":{"type":"score","question":"How angry is the customer?","min":0,"max":10},
+         "urgent":{"type":"bool","question":"Does it need a reply today?"}}}'
+
+{"answers":{
+   "team":{"type":"choice","choice":"billing","probabilities":{"billing":0.8,"support":0.2,"sales":0},"confidence":0.8,"votes":5},
+   "anger":{"type":"score","score":8.2,"probabilities":{"8":0.8,"9":0.2},"confidence":0.8,"votes":5},
+   "urgent":{"type":"bool","value":true,"probability":1,"confidence":1,"votes":5}},
+ "method":"vote_share","samples":5,"samples_ok":5, ...}`}
+        </Code>
+        <P>
+          <b>What the numbers mean.</b> <code>probabilities</code> and{" "}
+          <code>confidence</code> are vote shares: the questions are asked{" "}
+          <code>samples</code> times (1 to 9, default 5) and each valid answer
+          is one vote. They are not calibrated model probabilities and move in
+          steps of 1/samples; with <code>samples: 1</code> they are{" "}
+          <code>null</code>. Each sample is billed as one text call: c0mpute
+          first, a paid fallback at 1.25x list price when the network is slow.
+          The same call is the MCP tool <code>decide</code>.
+        </P>
+      </Section>
+
       <Section h="embeddings" title="[ embeddings &amp; rerank API (models c0mpute hosts) ]">
         <P>
           Open embedding, sparse and reranking models hosted by c0mpute nodes
