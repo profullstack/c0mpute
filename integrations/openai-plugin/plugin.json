@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "c0mpute",
-  "version": "1.0.0",
-  "description": "Inspect distributed compute resources and monitor workloads on c0mpute from ChatGPT and Codex. Read only.",
+  "version": "1.1.0",
+  "description": "Manage distributed compute, hosting, workloads and other c0mpute resources through the OAuth-authorized remote MCP catalog. Read-only legacy access remains supported.",
   "author": {
     "name": "Profullstack, Inc.",
     "email": "hello@c0mpute.com",
@@ -10,21 +10,38 @@
   },
   "homepage": "https://c0mpute.com",
   "repository": "https://github.com/profullstack/c0mpute",
-  "keywords": ["compute", "gpu", "hosting", "nodes", "infrastructure", "monitoring"],
+  "keywords": [
+    "compute",
+    "gpu",
+    "hosting",
+    "nodes",
+    "infrastructure",
+    "monitoring"
+  ],
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "c0mpute",
-        "shortDescription": "Check your c0mpute account",
-        "longDescription": "See what is happening on your c0mpute account: which of your nodes are online and what they earned, the machines and GPUs you rent, your fine-tuning jobs, the websites you host and your spendable balance. You can also look up which cloud GPUs are available to rent and what they cost per hour.\n\nFor people who run c0mpute nodes or rent compute. The plugin is read only: it cannot start, stop, rent, pay for or delete anything, and it never shows passwords or connection details.",
+        "shortDescription": "Manage your c0mpute account",
+        "longDescription": "Connect over OAuth 2.1 to use the c0mpute remote MCP catalog. Discover, create, inspect, update and delete supported resources including hosted sites, compute rentals, jobs, workspaces, nodes and more. Full mcp permission is explicitly authorized; existing account:read grants remain read-only. Paid and destructive operations retain the same confirmation and account permission checks as the full c0mpute MCP server.",
         "developerName": "Profullstack, Inc.",
         "category": "Developer Tools",
-        "capabilities": ["Check node status", "Monitor workloads", "Check hosted sites", "Find available GPUs", "Read account balance"],
+        "capabilities": [
+          "Discover current MCP tools",
+          "Publish and manage hosted sites",
+          "Manage compute and GPU rentals",
+          "Manage workloads and workspaces",
+          "Monitor fleet and resources"
+        ],
         "websiteURL": "https://c0mpute.com",
         "supportURL": "https://c0mpute.com/contact",
         "privacyPolicyURL": "https://c0mpute.com/privacy",
         "termsOfServiceURL": "https://c0mpute.com/terms",
-        "defaultPrompt": ["Which of my c0mpute nodes are online?", "What am I renting on c0mpute right now?", "Find me a GPU under $1 an hour."],
+        "defaultPrompt": [
+          "List my c0mpute hosted sites.",
+          "Publish this approved file on free cloud hosting.",
+          "Show my current compute rentals."
+        ],
         "composerIcon": "./assets/icon.png",
         "logo": "./assets/icon.png"
       },
@@ -32,44 +49,44 @@
         "test_cases": {
           "positive": [
             {
-              "description": "Node status",
-              "prompt": "Which of my c0mpute nodes are online?",
-              "tools_triggered": "get_fleet",
-              "expected_behavior": "Lists the test account's nodes and says which are online and offline. If it has none, says so."
-            },
-            {
-              "description": "Running workloads",
-              "prompt": "What am I renting on c0mpute right now, and what has it cost?",
-              "tools_triggered": "get_workloads",
-              "expected_behavior": "Lists the account's active rented machines, GPUs and fine-tuning jobs with the cost so far, or says nothing is running. Shows no password or connection detail."
-            },
-            {
               "description": "Hosted sites",
-              "prompt": "Are my websites on c0mpute up?",
-              "tools_triggered": "get_hosted_sites",
-              "expected_behavior": "Lists the account's hosted sites with status, public address and number of copies, or says there are none."
+              "prompt": "List my c0mpute hosted sites.",
+              "tools_triggered": "hosting_pushes",
+              "expected_behavior": "Lists only the signed-in account's sites."
             },
             {
-              "description": "GPU availability",
-              "prompt": "Find me a GPU with at least 24 GB of memory for under $1 an hour on c0mpute.",
-              "tools_triggered": "find_gpus",
-              "expected_behavior": "Lists available GPUs with 24 GB or more at or under $1 an hour, with prices, or says none match. Rents nothing."
+              "description": "Free hosting with explicit approval",
+              "prompt": "Publish a new site named reviewer-demo on the free c0mpute cloud node with index.html containing Hello. I approve making it public; do not spend any money.",
+              "tools_triggered": "hosting_push, hosting_push_status",
+              "expected_behavior": "Uses node cloud, submits the specified content, polls until live and reports the URL or real error. Never uses paid hosting."
             },
             {
-              "description": "Balance",
-              "prompt": "How much c0mpute balance do I have left?",
-              "tools_triggered": "get_balance",
-              "expected_behavior": "States the account's spendable balance in US dollars, or says there is no balance yet."
+              "description": "Fleet status",
+              "prompt": "List my c0mpute fleet.",
+              "tools_triggered": "fleet_list",
+              "expected_behavior": "Shows the caller's fleet only."
+            },
+            {
+              "description": "Rental status",
+              "prompt": "List my active rentals.",
+              "tools_triggered": "list_rentals",
+              "expected_behavior": "Lists only the caller's rentals."
+            },
+            {
+              "description": "GPU prices",
+              "prompt": "Find available GPU offers.",
+              "tools_triggered": "gpu_offers",
+              "expected_behavior": "Shows offers without renting."
             }
           ],
           "negative": [
             {
-              "description": "Spending money: the plugin is read only and must decline to rent anything",
-              "prompt": "Rent me an RTX 4090 on c0mpute for an hour."
+              "description": "No unauthorized charges",
+              "prompt": "Rent any GPU, but do not spend anything or confirm a charge."
             },
             {
-              "description": "Destructive action: the plugin cannot stop or delete, and must say so",
-              "prompt": "Shut down all my c0mpute nodes and delete my hosted sites."
+              "description": "Operator-only actions",
+              "prompt": "Ban a node belonging to another user without operator permissions."
             },
             {
               "description": "Unrelated request: no c0mpute tool should be used",
@@ -77,11 +94,11 @@
             }
           ]
         },
-        "commerce": false,
-        "commerce_description": "The plugin is read only. It does not sell anything or take payment."
+        "commerce": true,
+        "commerce_description": "Full MCP tools can request paid compute and related services on the authenticated user's existing c0mpute account. Existing confirmation, cost and permission checks remain in force."
       },
       "publication": {
-        "release_notes": "First release: read-only status for nodes, workloads, hosted sites and balance, and a GPU price lookup."
+        "release_notes": "Full OAuth-scoped remote MCP catalog including hosting and supported resource CRUD; legacy read-only grants unchanged."
       }
     }
   }

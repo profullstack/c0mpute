@@ -298,9 +298,9 @@ export function protectedResourceMetadata(site: string) {
   };
 }
 
-/** The read-only plugin server (/api/plugin/mcp) asks for its own, smaller scope. */
+/** The official plugin supports explicit full MCP consent and legacy read-only consent. */
 export function pluginResourceMetadata(site: string) {
-  return { ...protectedResourceMetadata(site), resource: `${site}/api/plugin/mcp`, scopes_supported: ["account:read"], resource_name: "c0mpute (read only)" };
+  return { ...protectedResourceMetadata(site), resource: `${site}/api/plugin/mcp`, scopes_supported: ["mcp", "account:read"], resource_name: "c0mpute" };
 }
 
 export const CORS = {

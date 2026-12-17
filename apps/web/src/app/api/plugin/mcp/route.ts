@@ -1,5 +1,7 @@
 import { fleetFor } from "@/lib/accounts/server";
 import { CORS } from "@/lib/chat/oauth";
+import { handleFullMcp } from "@/lib/chat/mcp-http";
+import { hasFullPluginGrant } from "@/lib/plugin/full-mcp";
 import { publicPush } from "@/lib/chat/push";
 import { balanceFor, currentUser, json, pushStore, rateLimit, siteUrl } from "@/lib/chat/server";
 import { gpuService } from "@/lib/gpu-cloud/server";
@@ -8,20 +10,22 @@ import { rentalsService } from "@/lib/rentals/server";
 import { trainService } from "@/lib/train/server";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 const CALLS_PER_HOUR = 300;
 const MAX_BATCH = 10;
 type Row = Record<string, unknown>;
 
-/** The read-only MCP server behind the ChatGPT / Codex plugin (lib/plugin/mcp.ts). Bearer keys only, never cookies. */
+/** Official plugin endpoint: full OAuth grants use the canonical MCP; older read-only grants remain isolated. */
 export async function POST(req: Request) {
   const bearer = /^Bearer\s/i.test(req.headers.get("authorization") ?? "");
+  const fullUser = bearer ? await currentUser(req, { oauth: true }) : null;
+  if (fullUser && hasFullPluginGrant(fullUser)) return handleFullMcp(req, fullUser, true);
   const user = bearer ? await currentUser(req, { scope: PLUGIN_SCOPE }) : null;
   if (!user) {
     return json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Sign in to c0mpute" } }, 401, {
       ...CORS,
-      "www-authenticate": `Bearer realm="c0mpute", resource_metadata="${siteUrl()}/.well-known/oauth-protected-resource/api/plugin/mcp", scope="${PLUGIN_SCOPE}"`,
+      "www-authenticate": `Bearer realm="c0mpute", resource_metadata="${siteUrl()}/.well-known/oauth-protected-resource/api/plugin/mcp", scope="mcp"`,
       "access-control-expose-headers": "www-authenticate",
     });
   }
@@ -54,4 +58,8 @@ export async function POST(req: Request) {
 
 export function OPTIONS() {
   return new Response(null, { status: 204, headers: CORS });
+}
+
+export async function GET() {
+  return new Response(null, { status: 405, headers: { allow: "POST", ...CORS } });
 }

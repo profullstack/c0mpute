@@ -34,7 +34,7 @@ describe("the plugin only looks", () => {
       expect(t.annotations.destructiveHint).toBe(false);
       expect(t.securitySchemes).toEqual([{ type: "oauth2", scopes: [PLUGIN_SCOPE] }]);
     }
-    expect(pluginResourceMetadata("https://c0mpute.com")).toMatchObject({ resource: "https://c0mpute.com/api/plugin/mcp", scopes_supported: [PLUGIN_SCOPE] });
+    expect(pluginResourceMetadata("https://c0mpute.com")).toMatchObject({ resource: "https://c0mpute.com/api/plugin/mcp", scopes_supported: ["mcp", PLUGIN_SCOPE] });
     expect(parseScope(PLUGIN_SCOPE)).toBe(PLUGIN_SCOPE);
   });
 
@@ -97,12 +97,9 @@ describe("the package we submit to OpenAI", () => {
   const dir = join(import.meta.dir, "../../../../../integrations/openai-plugin");
   const read = (f: string) => JSON.parse(readFileSync(join(dir, f), "utf8"));
   const manifest = read("plugin.json");
-  const names = new Set(PLUGIN_TOOLS.map((t) => t.name));
-
-  test("its review cases name only tools that exist, and cover all of them", () => {
+  test("full-access review cases cover hosting CRUD discovery and compute", () => {
     const used = manifest.extensions["com.openai"].review.test_cases.positive.flatMap((c: { tools_triggered: string }) => c.tools_triggered.split(/,\s*/));
-    for (const n of used) expect(names.has(n)).toBe(true);
-    expect(new Set(used).size).toBe(names.size);
+    for (const name of ["hosting_pushes", "hosting_push", "hosting_push_status", "fleet_list", "list_rentals", "gpu_offers"]) expect(used).toContain(name);
   });
 
   test("it points at this server, and at this version", () => {

@@ -83,7 +83,9 @@ export async function GET(req: Request) {
     can.push(
       "publish, update and take down websites on the c0mpute network for you",
       "ask models on the network, billed to your compute balance",
-      "make promo videos",
+      "make promo videos and manage live streams",
+      "create, inspect, update and delete supported resources, including rented compute, databases, jobs, hosted sites and workspaces; execute commands on your authorized workspaces and manage your fleet",
+      "start or stop paid services and spend your c0mpute balance when you approve charges; actions remain subject to the same account and operator permissions as the full MCP server",
     );
   }
   if (scopes.includes("live:publish")) {
