@@ -453,8 +453,9 @@ export function createPushStore(
       const existing = await store.push(userId, p.target, p.name);
       if (cloud) {
         // Media refs are fetched with the publishing node's key, which cannot read your chat results.
-        if (p.files.some((f) => f.text === undefined))
-          throw new PushError("the c0mpute cloud node publishes inline text files only; link your own node for media", 400);
+        // Inline binary is read from this account-scoped push row, not from another account.
+        if (p.files.some((f) => f.src !== undefined || (f.text === undefined && f.base64 === undefined)))
+          throw new PushError("the c0mpute cloud node publishes inline text and base64 files only; link your own node for chat result media", 400);
         const taken = await one(`SELECT 1 AS x FROM chat_pushes WHERE node_id = ? AND target = ? AND name = ? AND user_id <> ?`, [
           p.node.id,
           p.target,

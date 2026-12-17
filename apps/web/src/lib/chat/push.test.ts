@@ -103,6 +103,18 @@ describe("files", () => {
     expect(validatePushFiles([])).toBeTypeOf("string");
   });
 
+  test("validates uploaded binary bytes, rejects ambiguous sources and bounds the combined upload", () => {
+    const base64 = Buffer.from([0, 255, 0, 13, 10]).toString("base64");
+    expect(validatePushFiles([{ path: "video.mp4", type: "video/mp4", base64 }])).toEqual([{ path: "video.mp4", type: "video/mp4", base64 }]);
+    for (const bad of ["data:video/mp4;base64,AAAA", "AA", "AB==", "AA==\n", "A_A="]) {
+      expect(validatePushFiles([{ path: "a", base64: bad }])).toBeTypeOf("string");
+    }
+    expect(validatePushFiles([{ path: "a", text: "", base64 }])).toBeTypeOf("string");
+    const big = Buffer.alloc(2 * 1024 * 1024).toString("base64");
+    expect(validatePushFiles([{ path: "a", base64: big }])).toHaveLength(1);
+    expect(validatePushFiles([{ path: "a", base64: big }, { path: "b", text: "x" }])).toBeTypeOf("string");
+  });
+
   test("collects every result in a chat plus the transcript", () => {
     const files = collectPushFiles("my chat", [
       { role: "user", content: "/image a cat" },
@@ -318,6 +330,19 @@ describe("cloud node", () => {
     // Updating an existing cloud site is not a new site.
     await s.upsertPush("u1", { target: "hosting", name: "blog", node: cloud, files: FILES });
     expect(house.id).toBe(cloud.id);
+  });
+
+  test("cloud node can publish externally uploaded video; binary stays behind the account-scoped file route", async () => {
+    const { s, house } = await setup();
+    const cloud = (await s.cloudNode())!;
+    const base64 = Buffer.from([0, 255, 1]).toString("base64");
+    const p = await s.upsertPush("u1", { target: "hosting", name: "video", node: cloud, files: [{ path: "video.mp4", type: "video/mp4", base64 }] });
+    expect(p.disks).toBe("free");
+    expect(await s.pushForCaller("u2", p.id)).toBeNull();
+    expect((await s.pushForCaller("house", p.id))?.files[0].base64).toBe(base64);
+    const [job] = await s.claimJobs("house", house.id);
+    expect(nodeJob(job).files).toEqual([{ path: "video.mp4", type: "video/mp4", url: `/api/v1/hosting/pushes/${p.id}/files/0` }]);
+    expect(publicPush(p).files).toEqual([{ path: "video.mp4", type: "video/mp4" }]);
   });
 
   test("your own node wins when you have one; 'cloud' picks the cloud node", async () => {

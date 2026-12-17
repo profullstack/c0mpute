@@ -53,7 +53,7 @@ ChatGPT or Claude connector usually has none, so the site falls back to the
 `chat_nodes.id` of a node linked with `c0mpute chat connect hosting`).
 
 - It publishes with `--disks free` (the network's own copies), so it never spends a wallet.
-- Inline text files only (HTML, CSS, JS, SVG, Markdown, up to 1 MiB per push). Media refs are fetched with the publishing node's key, which cannot read another account's chat results.
+- Inline text (up to 1 MiB) and base64 binary files such as MP4 (up to 2 MiB total decoded inline files per push). Media refs are fetched with the publishing node's key, which cannot read another account's chat results.
 - It signs every site with one key, so site names are first come, first served across accounts.
 - At most 5 sites per account. A person with their own linked node keeps using it; `node: "cloud"` picks the cloud node on purpose.
 - Unset `C0MPUTE_CLOUD_NODE_ID` and nothing changes: pushes need your own node again.
@@ -67,3 +67,13 @@ c0mpute chat connect hosting --name cloud
 
 then put its node id in `C0MPUTE_CLOUD_NODE_ID` in the site's app.env and the
 `c0mpute--prod` vault.
+
+### Publish an existing MP4 from an authenticated MCP client
+
+Call `hosting_push` with `name`, optionally `node: "cloud"`, and
+`files: [{path: "video.mp4", type: "video/mp4", base64: "<standard base64 of the actual MP4 bytes>"}]`.
+An optional `index.html` text file can embed the video. This deliberately publishes
+public content; the account's push is authenticated and its binary upload is delivered
+through the existing account-scoped node download route. Poll `hosting_push_status`
+until `live` before sharing the returned URL. Larger files should use the hosting CLI.
+Never paste OAuth tokens or fabricate base64 in chat: an MCP client must read the file bytes.

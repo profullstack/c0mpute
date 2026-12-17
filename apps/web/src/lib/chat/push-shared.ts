@@ -79,15 +79,26 @@ export function parseConnectCommand(text: string): ConnectCommand | null {
 /**
  * One file of a push. Media is a reference to one of our own result routes
  * (`src`), fetched by the node through c0mpute.com with the account's key, so
- * nothing big is staged on c0mpute.com. Small text (the transcript page) is
- * inline (`text`).
+ * large generated media is not staged on c0mpute.com. Small files can be
+ * inline (`text` or canonical RFC 4648 `base64`), including uploaded MP4s.
  */
-export type PushFile = { path: string; type: string; src?: string; text?: string };
+export type PushFile = { path: string; type: string; src?: string; text?: string; base64?: string };
 
 /** The result routes a push may reference: images, songs, covers, album zips, promo videos. */
 export const SRC =
   /^\/api\/v1\/(?:images\/[A-Za-z0-9_-]{1,80}|music\/[A-Za-z0-9_-]{1,80}(?:\/cover)?|album\/[A-Za-z0-9_-]{1,80}\/(?:zip|cover)|promo\/[A-Za-z0-9_-]{1,80}\/(?:video|captions))$/;
 export const MAX_INLINE_BYTES = 1024 * 1024;
+/** Total decoded size of all inline text and binary files in a push. */
+export const MAX_INLINE_UPLOAD_BYTES = 2 * 1024 * 1024;
+
+/** Strict standard base64 (no data URLs, whitespace, alternate alphabet or trailing bits). */
+export function inlineBinarySize(value: string): number | null {
+  if (value.length > 4 * Math.ceil(MAX_INLINE_UPLOAD_BYTES / 3) || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return null;
+  try {
+    const bytes = atob(value);
+    return btoa(bytes) === value ? bytes.length : null;
+  } catch { return null; }
+}
 
 const utf8Len = (s: string) => new TextEncoder().encode(s).length;
 
@@ -98,12 +109,15 @@ export function validatePushFiles(raw: unknown): PushFile[] | string {
   const seen = new Set<string>();
   const out: PushFile[] = [];
   let inline = 0;
+  let binary = 0;
   for (const f of raw as Record<string, unknown>[]) {
     const path = cleanPath(f?.path);
     if (!path) return `bad file path ${JSON.stringify(f?.path)}`;
     if (seen.has(path.toLowerCase())) return `duplicate file ${path}`;
     seen.add(path.toLowerCase());
     const type = typeof f.type === "string" && /^[a-z]+\/[a-z0-9.+-]+$/i.test(f.type) ? f.type : "application/octet-stream";
+    const sources = [f.src, f.text, f.base64].filter((x) => x !== undefined);
+    if (sources.length !== 1 || typeof sources[0] !== "string") return `${path}: needs exactly one of src, text or base64`;
     if (typeof f.src === "string") {
       if (!SRC.test(f.src)) return `${path}: not a c0mpute chat result`;
       out.push({ path, type, src: f.src });
@@ -111,7 +125,13 @@ export function validatePushFiles(raw: unknown): PushFile[] | string {
       inline += utf8Len(f.text);
       if (inline > MAX_INLINE_BYTES) return "inline files are over 1 MiB";
       out.push({ path, type, text: f.text });
-    } else return `${path}: needs src or text`;
+    } else if (typeof f.base64 === "string") {
+      const size = inlineBinarySize(f.base64);
+      if (size === null) return `${path}: invalid base64 or binary file over 2 MiB`;
+      binary += size;
+      out.push({ path, type, base64: f.base64 });
+    }
+    if (inline + binary > MAX_INLINE_UPLOAD_BYTES) return "inline upload is over 2 MiB decoded";
   }
   return out;
 }
