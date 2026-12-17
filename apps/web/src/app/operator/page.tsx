@@ -80,6 +80,11 @@ export default function OperatorPage() {
           <li>Docker if it is missing, and c0mpute itself, linked to your account.</li>
           <li>Storage and site hosting, sized to the free disk (change it with <code>--hosting-gib</code>).</li>
           <li>
+            A large attached volume (<code>/mnt/vdb</code>, <code>/data</code>), when there is one with more room than the
+            system disk: the node&apos;s directory is made on it and storage and hosting go there. See{" "}
+            <Link href="/docs#disk">docs: disk</Link>.
+          </li>
+          <li>
             The rent role for desktops, sized to the RAM (<code>--max-rentals</code>), at your price per hour (
             <code>--rate</code>).
           </li>

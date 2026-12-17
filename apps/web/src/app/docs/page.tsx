@@ -207,6 +207,59 @@ c0mpute worker stop`}
         </Code>
       </Section>
 
+      <Section h="disk" title="[ disk: your share and attached volumes ]">
+        <P>
+          A node shares its whole disk with the network except 20 GiB, which it always keeps free. That covers storage shards,
+          copies of hosted sites and seeded torrents together. To share less, set one number; the worker reads it when it starts.
+        </P>
+        <Code>
+{`c0mpute disk                 # the share, where it comes from, what is held, the disk
+c0mpute disk share 500GiB    # share at most 500 GiB (also 2TiB, 750G)
+c0mpute disk share auto      # back to the default: everything but 20 GiB`}
+        </Code>
+        <P>
+          <b>A large attached volume is used by itself</b> (c0mpute 0.3.196 and later). Servers often have a small system disk and a
+          big data volume (<code>/mnt/vdb</code>, <code>/data</code>, a second NVMe). A node finds it and keeps what it stores there
+          instead of under your home directory, with nothing to configure.
+        </P>
+        <ul className="text-sm leading-6 list-disc pl-5 space-y-1">
+          <li>
+            A volume counts when it is a real local filesystem (ext4, xfs, btrfs, zfs, apfs) of at least 100 GiB, on another
+            device than the data dir, not removable, and not a system mount (<code>/</code>, <code>/boot</code>,{" "}
+            <code>/home</code>, <code>/snap</code>, Docker&apos;s directories).
+          </li>
+          <li>
+            A worker that holds nothing yet takes the volume with the most free space, when that is more than the data dir&apos;s
+            own disk has. It makes <code>&lt;mount&gt;/c0mpute</code> and records the choice in{" "}
+            <code>storage-volume.json</code> in the data dir. The choice stays put after that.
+          </li>
+          <li>
+            Mount points usually belong to root. The <Link href="/operator">operator installer</Link> makes the directory for
+            your user with its one sudo. By hand: <code>sudo install -d -o &quot;$USER&quot; -m 0750 /mnt/vdb/c0mpute</code>. A
+            worker that cannot write there says so in its log and stays on the data dir.
+          </li>
+          <li>
+            A node that already holds data is never moved by itself, and a directory that holds another node&apos;s data is never
+            taken. <code>c0mpute disk volume</code> prints the exact commands to move.
+          </li>
+          <li>
+            If the chosen volume is not mounted when the worker starts, the node stores on the data dir until it is back. It
+            never writes into the empty mount point, which is the system disk.
+          </li>
+        </ul>
+        <Code>
+{`c0mpute disk volume               # volumes found, the root in use, what the next start does
+c0mpute disk volume use /mnt/vdb  # store there (or \`auto\`: the roomiest one)
+c0mpute disk volume use off       # stay on the data dir`}
+        </Code>
+        <P>
+          A <code>[storage] root</code> you set to any other path in <code>config.toml</code> is used as written and turns this
+          off, as do <code>[storage] auto_volume = false</code> and <code>C0MPUTE_VOLUMES=0</code>. App containers are not
+          covered: their images and volumes live where Docker keeps its data (<code>data-root</code> in{" "}
+          <code>/etc/docker/daemon.json</code>).
+        </P>
+      </Section>
+
       <Section h="duplicate-workers" title="[ troubleshooting: one identity, two workers ]">
         <P>
           A node is its identity (<code>~/.config/c0mpute/identity.key</code>).
