@@ -303,6 +303,21 @@ fn opted_out(cfg: &Config, roles: &[Role]) -> Vec<RoleState> {
     out
 }
 
+/// The `inference:` line of `c0mpute status`; `None` without that role.
+pub async fn inference_line(cfg: &Config) -> Option<String> {
+    let role = cfg.roles.iter().find(|r| **r == Role::Inference)?;
+    Some(inference_text(&role_state(role, cfg).await))
+}
+
+fn inference_text(s: &RoleState) -> String {
+    match (s.serving, &s.detail, &s.reason) {
+        (true, Some(models), _) => format!("inference: serving {models}"),
+        (true, None, _) => "inference: serving".into(),
+        (false, _, Some(why)) => format!("inference: not serving: {why}"),
+        (false, _, None) => "inference: not serving".into(),
+    }
+}
+
 /// What `c0mpute status --json` adds to `worker_status_json`: every role the
 /// worker runs with (`role_states`), serving or gated and why; the tags it
 /// advertises; the worker process found; host load. Keys never collide with
@@ -373,6 +388,13 @@ mod tests {
         assert!(f.private && f.gpu && f.no_hosting && !f.no_live);
         let f = worker_flags(&argv("c0mpute worker start --roles tts --no-live")).unwrap();
         assert!(f.no_live && !f.no_storage);
+    }
+
+    #[test]
+    fn inference_line_names_the_models_or_the_reason() {
+        let role = Role::Inference;
+        assert_eq!(inference_text(&serving(&role, Some("Qwen3.6-35B-A3B".into()))), "inference: serving Qwen3.6-35B-A3B");
+        assert_eq!(inference_text(&gated(&role, "nothing at that address")), "inference: not serving: nothing at that address");
     }
 
     #[test]

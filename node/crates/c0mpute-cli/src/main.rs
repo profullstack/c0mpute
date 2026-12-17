@@ -2792,7 +2792,7 @@ async fn run_doctor(fix: bool) -> Result<()> {
         println!("{:5} {} — {:?}", status_label(&r.status), r.name, r.status);
     }
     print_worker_census(fix);
-    if let Some(v) = worker_open_files(read_worker_pid().filter(|p| pid_alive(*p))) {
+    if let Some(v) = worker_open_files(running_worker().map(|(pid, _)| pid)) {
         let label = if v["warn"].as_bool() == Some(true) { "WARN" } else { "OK" };
         println!("{label:5} worker {}", open_files_line(&v));
     }
@@ -3110,8 +3110,9 @@ fn open_files_line(v: &serde_json::Value) -> String {
 
 fn worker_status_json(config_path: &std::path::Path) -> Result<serde_json::Value> {
     let cfg = Config::load_or_default(config_path)?;
-    let pid = read_worker_pid();
-    let running = pid.is_some_and(pid_alive);
+    let live = running_worker().map(|(pid, _)| pid);
+    let running = live.is_some();
+    let pid = live.or_else(read_worker_pid);
     let (pid_file, log_file) = worker_runtime_paths();
     let worker_peer = config::config_dir().and_then(|d| c0mpute_net::identity::existing_peer_id(&d));
     let publisher_peer = config::data_dir()
@@ -3134,7 +3135,7 @@ fn worker_status_json(config_path: &std::path::Path) -> Result<serde_json::Value
             "pid_file": pid_file,
             "log_file": log_file,
             // Open descriptors against the soft limit: a leak shows here first.
-            "open_files": worker_open_files(pid.filter(|p| pid_alive(*p))),
+            "open_files": worker_open_files(live),
         },
         "peer_id": worker_peer.map(|p| p.to_string()),
         // The key sites are signed with (`hosting ls --mine` matches on it).
@@ -3212,7 +3213,7 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // Roles serving or gated (and why), tags, host load: what the
             // running worker would do, from its own command line.
             let mut cfg = Config::load_or_default(config_path)?;
-            let worker = node_status::find_worker(read_worker_pid());
+            let worker = node_status::find_worker(running_worker().map(|(pid, _)| pid));
             let flags = worker.as_ref().and_then(|(_, argv)| node_status::worker_flags(argv));
             let source = match (&worker, flags.as_ref().and_then(|f| f.roles.as_ref())) {
                 (Some(_), Some(_)) => "worker --roles",
@@ -3234,17 +3235,29 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
         }
         WorkerCmd::Status { json: false } => {
             println!("version: c0mpute {}", env!("CARGO_PKG_VERSION"));
-            match read_worker_pid() {
-                Some(pid) if pid_alive(pid) => {
-                    println!("worker: running (pid {pid})");
-                    if let Some(v) = worker_open_files(Some(pid)) {
+            let running = running_worker();
+            match (&running, read_worker_pid()) {
+                (Some((pid, how)), _) => {
+                    let how = how.as_ref().map(|h| format!(", {h}")).unwrap_or_default();
+                    println!("worker: running (pid {pid}{how})");
+                    if let Some(v) = worker_open_files(Some(*pid)) {
                         println!("{}", open_files_line(&v));
                     }
                 }
-                Some(pid) => println!("worker: not running (stale pid {pid})"),
-                None => println!("worker: not running"),
+                (None, Some(pid)) => println!("worker: not running (stale pid {pid})"),
+                (None, None) => println!("worker: not running"),
             }
             let cfg = Config::load_or_default(config_path)?;
+            // Which models chat jobs can reach here, or why none can.
+            let mut live = cfg.clone();
+            let f = running
+                .and_then(|(pid, _)| node_status::find_worker(Some(pid)))
+                .and_then(|(_, argv)| node_status::worker_flags(&argv))
+                .unwrap_or_default();
+            effective_worker_roles(&mut live, f.roles.as_deref(), f.gpu, f.no_storage, f.no_hosting, f.no_live);
+            if let Some(line) = node_status::inference_line(&live).await {
+                println!("{line}");
+            }
             if cfg.update_auto {
                 let feed = cfg
                     .update_feed_url
@@ -3830,6 +3843,29 @@ fn read_worker_pid() -> Option<i32> {
         .and_then(|s| s.trim().parse::<i32>().ok())
 }
 
+/// The worker running on this machine for this user: (pid, how it runs). The
+/// PID file first (`worker start -d`), then the identity lock, which a worker
+/// started by systemd or in the foreground writes too.
+fn running_worker() -> Option<(i32, Option<String>)> {
+    if let Some(pid) = read_worker_pid().filter(|p| pid_alive(*p) && pid_not_reused(*p)) {
+        return Some((pid, None));
+    }
+    let holder = c0mpute_core::instance::running_holder(&config::config_dir()?)?;
+    let how = holder.unit.as_ref().map(|u| u.describe());
+    Some((i32::try_from(holder.pid).ok()?, how))
+}
+
+/// False only when the PID certainly belongs to another program by now.
+#[cfg(unix)]
+fn pid_not_reused(pid: i32) -> bool {
+    pid_is_worker(pid) != Some(false)
+}
+
+#[cfg(not(unix))]
+fn pid_not_reused(_pid: i32) -> bool {
+    true
+}
+
 /// Fork into the background, redirect stdout/stderr to the worker log, and
 /// write a locked PID file. Runs before the Tokio runtime starts, so the
 /// process is still single-threaded when it forks.
@@ -4369,7 +4405,16 @@ fn stop_worker() -> Result<()> {
             Ok(())
         }
         None => {
-            println!("no running worker");
+            // systemd and foreground workers write no PID file. Say so rather
+            // than deny a worker that is running; install.sh relies on this
+            // command leaving the unit alone.
+            match running_worker() {
+                Some((pid, Some(how))) => println!(
+                    "the worker (pid {pid}) runs under {how}, not as a `worker start -d` daemon; stop it with systemctl"
+                ),
+                Some((pid, None)) => println!("the worker (pid {pid}) is not a `worker start -d` daemon; stop it where it was started"),
+                None => println!("no running worker"),
+            }
             Ok(())
         }
     }

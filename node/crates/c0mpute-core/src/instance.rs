@@ -572,6 +572,18 @@ fn say(msg: &str) {
     }
 }
 
+/// The worker running with `identity_dir`'s key, from the lock file it wrote
+/// at start. Every worker writes one, however it was started; only `worker
+/// start -d` writes a PID file. Reads only: the lock is not touched.
+pub fn running_holder(identity_dir: &Path) -> Option<Holder> {
+    let text = std::fs::read_to_string(identity_dir.join(LOCK_FILE)).ok()?;
+    let h = read_holder(&text).filter(Holder::is_running)?;
+    // A bare pid (old workers) or a system without /proc start times cannot
+    // tell a reused pid apart; a readable command line can.
+    let args = cmdline_of(h.pid);
+    (h.proc_start.is_some() || args.is_empty() || is_worker_cmdline(&args)).then_some(h)
+}
+
 /// Whether this process already holds `identity_dir`'s lock.
 pub fn held(identity_dir: &Path) -> bool {
     HELD.lock()
@@ -1676,6 +1688,26 @@ mod tests {
         assert_eq!(back, me);
         assert!(me.is_running());
         assert!(me.proc_start.is_some());
+    }
+
+    #[test]
+    fn running_holder_reads_the_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(running_holder(dir.path()).is_none(), "no lock file");
+        let lock = dir.path().join(LOCK_FILE);
+        std::fs::write(&lock, "").unwrap();
+        assert!(running_holder(dir.path()).is_none(), "empty lock file");
+        let me = Holder::me();
+        std::fs::write(&lock, serde_json::to_string(&me).unwrap()).unwrap();
+        assert_eq!(running_holder(dir.path()).map(|h| h.pid), Some(me.pid));
+        if me.proc_start.is_some() {
+            let reused = Holder { proc_start: Some(1), ..me.clone() };
+            std::fs::write(&lock, serde_json::to_string(&reused).unwrap()).unwrap();
+            assert!(running_holder(dir.path()).is_none(), "pid reused since");
+            // A bare pid that is some other program (this test binary).
+            std::fs::write(&lock, me.pid.to_string()).unwrap();
+            assert!(running_holder(dir.path()).is_none(), "not a worker");
+        }
     }
 
     #[test]
