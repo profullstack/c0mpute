@@ -4461,29 +4461,43 @@ async fn run_transcode(cmd: TranscodeCmd) -> Result<()> {
             output,
             max_wait,
         } => {
-            // Phase 1: only HTTP(S) URLs are supported as inputs (the
-            // worker fetches via reqwest). Local-file submission needs
-            // chunk-store + libp2p request-response, which is Phase 2.
-            let input_url = input.to_string_lossy().to_string();
-            if !(input_url.starts_with("http://") || input_url.starts_with("https://")) {
-                anyhow::bail!(
-                    "Phase 1 requires an http(s) URL for --input (local file submission \
-                     uses the chunk store and lands in Phase 2). Got: {input_url}"
-                );
-            }
+            let source = input.to_string_lossy().to_string();
+            let remote = source.starts_with("http://") || source.starts_with("https://");
             let spec = preset_to_spec(&preset)?;
+            let price = max_price.unwrap_or(1.0);
+            if !price.is_finite() || price < 0.0 {
+                bail!("--max-price must be a finite, non-negative USD amount");
+            }
+            if !remote && !input.is_file() {
+                bail!("input must be a regular local file or an HTTP(S) URL: {}", input.display());
+            }
+            if output.as_ref().is_some_and(|p| p.exists()) {
+                bail!("output already exists; choose a new path");
+            }
             let inline = TranscodeJobInline {
-                input_url: input_url.clone(),
+                input_url: if remote { source } else { String::new() },
                 preset: preset.clone(),
                 spec,
             };
-            let spec_inline = serde_json::to_value(&inline)?;
+            let mut spec_inline = serde_json::to_value(&inline)?;
 
-            // Boot a buyer-mode libp2p node — this CLI invocation is
-            // ephemeral, no roles, no advertise.
-            let cfg = Config::default();
-            let sup = Supervisor::boot_buyer(cfg).await?;
+            // Boot a buyer-mode libp2p node and keep the encrypted input pieces
+            // available until the worker has completed the auction.
+            let sup = Supervisor::boot_buyer(Config::default()).await?;
             let net = sup.libp2p.clone();
+            if !remote {
+                let (pieces, key) = c0mpute_core::pieces::put_file_pieces_sealed(
+                    &net, &sup.store, &input,
+                    c0mpute_core::runner::MAX_LOCAL_TRANSCODE_BYTES,
+                    c0mpute_core::pieces::INPUT_PIECE_BYTES,
+                ).await?;
+                let fields = spec_inline.as_object_mut().context("transcode spec must be an object")?;
+                fields.extend(pieces.sealed_spec_fields("input", &key));
+            }
+            let mut required = vec!["c0mpute:role:transcode".into()];
+            if !remote || matches!(preset.as_str(), "hls" | "video-4k" | "video-4k-av1") {
+                required.push(c0mpute_core::runner::TRANSCODE_V2_TAG.into());
+            }
             // Tiny grace period so peer discovery (mDNS) sees us.
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
@@ -4493,8 +4507,8 @@ async fn run_transcode(cmd: TranscodeCmd) -> Result<()> {
                 net.clone(),
                 || {
                     JobAuction::new("ffmpeg.transcode", spec_inline.clone())
-                        .with_required_capabilities(vec!["c0mpute:role:transcode".into()])
-                        .with_max_price_usd(max_price.unwrap_or(1.0))
+                        .with_required_capabilities(required.clone())
+                        .with_max_price_usd(price)
                         .with_external_ref(external_ref.clone())
                         .with_policy(policy)
                 },
@@ -4514,6 +4528,9 @@ async fn run_transcode(cmd: TranscodeCmd) -> Result<()> {
             println!("winner        : {}", outcome.accepted_bid.bidder_peer_id);
             println!("price_usd     : {}", outcome.accepted_bid.price_usd);
             println!("status        : {:?}", outcome.receipt.status);
+            if !matches!(&outcome.receipt.status, c0mpute_net::topics::JobStatus::Completed) {
+                bail!("transcode job did not complete");
+            }
             if let Some(h) = &outcome.receipt.output_hash {
                 // The worker stored the output in its chunk store under this
                 // hash and announced it on the DHT.
@@ -4540,9 +4557,7 @@ async fn run_transcode(cmd: TranscodeCmd) -> Result<()> {
         TranscodeCmd::Preset {
             cmd: PresetCmd::List,
         } => {
-            // Keep this list in sync with preset_to_spec. The wider set of
-            // audio/HLS presets is a roadmap, not executable today.
-            for p in ["video-720p", "video-1080p", "video-4k"] {
+            for p in TRANSCODE_PRESETS {
                 println!("{p}");
             }
             Ok(())
@@ -6862,9 +6877,11 @@ fn run_plugin(cmd: PluginCmd) -> Result<()> {
     }
 }
 
-/// Phase-1 preset → TranscodeSpec. Three are wired so the round-trip
-/// demo works — the full preset library lands when the marketplace
-/// flow is mature enough to be worth fleshing out.
+const TRANSCODE_PRESETS: &[&str] = &[
+    "video-720p", "video-1080p", "video-4k", "video-4k-av1", "video-4k-hevc", "hls",
+];
+
+/// Public preset mapping. The legacy HEVC encoding remains explicitly selectable.
 fn preset_to_spec(preset: &str) -> Result<c0mpute_proto::TranscodeSpec> {
     use c0mpute_proto::{Codec, TranscodeSpec};
     let s = match preset {
@@ -6877,7 +6894,7 @@ fn preset_to_spec(preset: &str) -> Result<c0mpute_proto::TranscodeSpec> {
             hardware_pref: None,
             extra_ffmpeg_args: vec![],
         },
-        "video-1080p" => TranscodeSpec {
+        "video-1080p" | "hls" => TranscodeSpec {
             codec: Codec::H264,
             bitrate_bps: 5_000_000,
             width: 1920,
@@ -6886,7 +6903,16 @@ fn preset_to_spec(preset: &str) -> Result<c0mpute_proto::TranscodeSpec> {
             hardware_pref: None,
             extra_ffmpeg_args: vec![],
         },
-        "video-4k" => TranscodeSpec {
+        "video-4k" | "video-4k-av1" => TranscodeSpec {
+            codec: Codec::Av1,
+            bitrate_bps: 15_000_000,
+            width: 3840,
+            height: 2160,
+            keyframe_interval: 60,
+            hardware_pref: None,
+            extra_ffmpeg_args: vec![],
+        },
+        "video-4k-hevc" => TranscodeSpec {
             codec: Codec::Hevc,
             bitrate_bps: 15_000_000,
             width: 3840,
@@ -6895,11 +6921,21 @@ fn preset_to_spec(preset: &str) -> Result<c0mpute_proto::TranscodeSpec> {
             hardware_pref: None,
             extra_ffmpeg_args: vec![],
         },
-        other => anyhow::bail!(
-            "preset '{other}' isn't wired in Phase 1 (try video-720p, video-1080p, video-4k)"
-        ),
+        other => anyhow::bail!("unknown preset '{other}'; try c0mpute transcode preset list"),
     };
     Ok(s)
+}
+
+#[test]
+fn transcode_presets_match_public_contract() {
+    use c0mpute_proto::Codec;
+    for name in TRANSCODE_PRESETS {
+        assert!(preset_to_spec(name).is_ok(), "{name}");
+    }
+    assert_eq!(preset_to_spec("video-4k").unwrap().codec, Codec::Av1);
+    assert_eq!(preset_to_spec("video-4k-hevc").unwrap().codec, Codec::Hevc);
+    assert_eq!(preset_to_spec("hls").unwrap().codec, Codec::H264);
+    assert!(preset_to_spec("not-a-preset").is_err());
 }
 
 /// Resolve a `c0mpute plugin install <target>` argument and dispatch.

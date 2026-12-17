@@ -190,14 +190,14 @@ c0mpute infernet chat --model huihui_ai/qwen3.5-abliterated:4b "summarise this"`
     summary:
       "Run batch work on other people's machines. Every job is a sealed-bid auction under the price cap you set, the lowest bid wins, and the result comes back with a receipt.",
     install: INSTALL,
-    example: `c0mpute transcode submit input.mov --preset hls --max-price 1.25`,
+    example: `c0mpute transcode submit input.mov --preset hls --max-price 1.25 --output hls.zip`,
     result: "Nodes bid under your cap, one runs the job, and you get the output and a receipt. Follow it with the commands under \"track jobs\" in the docs.",
     useCases: [
       {
         title: "Transcode video without a render box",
         text: "Send a file, name a preset and a cap. Good for a backlog of uploads or a one-off 4K encode.",
         example: `c0mpute transcode preset list
-c0mpute transcode submit input.mp4 --preset video-4k --max-price 5.00`,
+c0mpute transcode submit input.mp4 --preset video-4k --max-price 5.00 --output output.mp4`,
       },
       {
         title: "A distributed scraper",

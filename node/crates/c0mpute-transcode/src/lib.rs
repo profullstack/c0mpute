@@ -197,7 +197,14 @@ fn build_args_with_threads(
 
     // Decode on CPU for broad input compatibility. Hardware encoding still
     // accelerates output without requiring a matching hardware decoder.
-    args.extend(["-i".into(), input.to_string_lossy().into_owned()]);
+    // Media is a local file downloaded by the guarded worker. Do not let a
+    // playlist/concat manifest cause FFmpeg to open another URL or local file.
+    args.extend([
+        "-nostdin".into(),
+        "-protocol_whitelist".into(), "file".into(),
+        "-format_whitelist".into(), INPUT_FORMATS.into(),
+        "-i".into(), input.to_string_lossy().into_owned(),
+    ]);
 
     let encoder = spec.codec.ffmpeg_encoder(hw);
     args.extend(["-c:v".into(), encoder.into()]);
@@ -225,13 +232,18 @@ fn build_args_with_threads(
         _ => {}
     }
 
+    if (spec.codec, hw) == (Codec::Av1, HardwarePref::Cpu) {
+        // SVT-AV1 CRF rejects a nonzero target bitrate (and VBR rejects a
+        // CRF maxrate). Keep CRF and use the requested bitrate as a ceiling.
+        args.extend(["-b:v".into(), "0".into(), "-maxrate".into(), spec.bitrate_bps.to_string()]);
+    } else {
+        args.extend([
+            "-b:v".into(), spec.bitrate_bps.to_string(),
+            "-maxrate".into(), (spec.bitrate_bps * 3 / 2).to_string(),
+            "-bufsize".into(), (spec.bitrate_bps * 2).to_string(),
+        ]);
+    }
     args.extend([
-        "-b:v".into(),
-        format!("{}", spec.bitrate_bps),
-        "-maxrate".into(),
-        format!("{}", spec.bitrate_bps * 3 / 2),
-        "-bufsize".into(),
-        format!("{}", spec.bitrate_bps * 2),
         "-g".into(),
         spec.keyframe_interval.to_string(),
         "-vf".into(),
@@ -360,9 +372,136 @@ pub async fn transcode_with_limits(
     }
 }
 
+
+const INPUT_FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,asf,ogg";
+
+// Each variant shares the source timeline and forced 6-second keyframes.
+// CPU libx264 is deliberate for this preset: encoder-specific rate-control
+// and GOP options are not interchangeable across hardware implementations.
+const HLS_LADDER: [(u32, u32, u32, u32); 4] = [
+    (640, 360, 800, 96),
+    (854, 480, 1400, 128),
+    (1280, 720, 2800, 128),
+    (1920, 1080, 5000, 160),
+];
+
+fn hls_args(input: &Path, dir: &Path, width: u32, height: u32, video: u32, audio: u32, threads: usize) -> Vec<String> {
+    let threads = threads.max(1).to_string();
+    vec![
+        "-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostdin".into(), "-y".into(),
+        "-threads".into(), threads.clone(), "-filter_threads".into(), threads.clone(),
+        "-protocol_whitelist".into(), "file".into(),
+        "-format_whitelist".into(), INPUT_FORMATS.into(),
+        "-i".into(), input.to_string_lossy().into_owned(),
+        "-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into(),
+        "-vf".into(), format!("scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"),
+        "-c:v".into(), "libx264".into(), "-threads:v".into(), threads,
+        "-preset".into(), "veryfast".into(), "-pix_fmt".into(), "yuv420p".into(),
+        "-b:v".into(), format!("{video}k"), "-maxrate".into(), format!("{video}k"),
+        "-bufsize".into(), format!("{}k", video * 2),
+        "-sc_threshold".into(), "0".into(), "-flags".into(), "+cgop".into(),
+        "-force_key_frames".into(), "expr:gte(t,n_forced*6)".into(),
+        "-c:a".into(), "aac".into(), "-b:a".into(), format!("{audio}k"),
+        "-f".into(), "hls".into(), "-hls_time".into(), "6".into(),
+        "-hls_playlist_type".into(), "vod".into(), "-hls_flags".into(), "independent_segments".into(),
+        "-hls_segment_filename".into(), dir.join(format!("{height}p-%06d.ts")).to_string_lossy().into_owned(),
+        dir.join(format!("{height}p.m3u8")).to_string_lossy().into_owned(),
+    ]
+}
+
+/// Encode a four-rendition H.264 HLS VOD into a fresh output directory.
+/// One shared time budget covers all four encodes. The caller packages it.
+/// For small/portrait sources we retain the four requested canvas sizes and
+/// letterbox to preserve aspect ratio.
+pub async fn hls_bundle(
+    ffmpeg: &Path, input: &Path, dir: &Path, caps: &Capabilities,
+    budget: Duration, threads: usize, max_bytes: u64,
+) -> Result<()> {
+    if !caps.supports_encoder("libx264") {
+        bail!("HLS requires the libx264 encoder");
+    }
+    tokio::fs::create_dir(dir).await.context("create fresh HLS directory")?;
+    let mut master = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    timeout(budget, async {
+        for (width, height, video, audio) in HLS_LADDER {
+            let args = hls_args(input, dir, width, height, video, audio, threads);
+            let child = Command::new(ffmpeg).args(&args)
+                .stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true)
+                .spawn().context("start HLS encoder")?;
+            let out = child.wait_with_output().await?;
+            if !out.status.success() {
+                bail!("HLS {height}p encode failed: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            let playlist = tokio::fs::read_to_string(dir.join(format!("{height}p.m3u8"))).await?;
+            if !playlist.contains("#EXT-X-ENDLIST") {
+                bail!("incomplete HLS playlist");
+            }
+            let mut count = 0;
+            let mut peak_bps = 0u64;
+            let mut duration = None;
+            for line in playlist.lines() {
+                if let Some(value) = line.strip_prefix("#EXTINF:") {
+                    let seconds: f64 = value.split(',').next().unwrap_or("").parse()?;
+                    if !seconds.is_finite() || seconds <= 0.0 { bail!("invalid segment duration"); }
+                    duration = Some(seconds);
+                } else if !line.is_empty() && !line.starts_with('#') {
+                    if !line.starts_with(&format!("{height}p-")) || !line.ends_with(".ts") ||
+                        line.contains('/') || line.contains('\\') {
+                        bail!("invalid HLS segment reference");
+                    }
+                    let meta = tokio::fs::metadata(dir.join(line)).await?;
+                    if !meta.is_file() || meta.len() == 0 { bail!("empty HLS segment"); }
+                    let secs = duration.take().context("missing EXTINF for segment")?;
+                    peak_bps = peak_bps.max((meta.len() as f64 * 8.0 / secs).ceil() as u64);
+                    count += 1;
+                }
+            }
+            if count == 0 { bail!("empty HLS rendition"); }
+            let mut entries = tokio::fs::read_dir(dir).await?;
+            let mut total = 0u64;
+            while let Some(entry) = entries.next_entry().await? {
+                total = total.checked_add(entry.metadata().await?.len()).context("HLS size overflow")?;
+                if total > max_bytes { bail!("HLS bundle exceeds byte cap"); }
+            }
+            // Include transport overhead; measure segments rather than relying only on target bitrates.
+            let bandwidth = peak_bps.max(u64::from(video + audio) * 1100);
+            master.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={width}x{height}\n{height}p.m3u8\n"));
+        }
+        tokio::fs::write(dir.join("master.m3u8"), master).await?;
+        Ok::<(), anyhow::Error>(())
+    }).await.context("HLS exceeded wall-clock budget")??;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hls_bundle_encodes_four_playable_variants_if_ffmpeg_available() {
+        let ffmpeg = Path::new("ffmpeg");
+        let Ok(caps) = probe_capabilities(ffmpeg).await else { return; };
+        if !caps.supports_encoder("libx264") || !caps.supports_encoder("mpeg4") { return; }
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.mp4");
+        let status = std::process::Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "color=c=black:s=128x72:r=10", "-t", "1", "-c:v", "mpeg4"])
+            .arg(&input).status().unwrap();
+        assert!(status.success());
+        let bundle = dir.path().join("bundle");
+        hls_bundle(ffmpeg, &input, &bundle, &caps, Duration::from_secs(60), 2, 100_000_000)
+            .await.unwrap();
+        let master = std::fs::read_to_string(bundle.join("master.m3u8")).unwrap();
+        assert_eq!(master.matches("#EXT-X-STREAM-INF").count(), 4);
+        for (_, height, _, _) in HLS_LADDER {
+            let status = std::process::Command::new(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(bundle.join(format!("{height}p.m3u8")))
+                .args(["-f", "null", "-"]).status().unwrap();
+            assert!(status.success(), "decode {height}p");
+        }
+    }
 
     #[test]
     fn nvenc_args_select_encoder_without_forcing_hardware_decode() {
@@ -400,6 +539,9 @@ mod tests {
         };
         let args = build_args(Path::new("in.ts"), Path::new("out.ts"), &spec, &caps);
         assert!(args.iter().any(|a| a == "libsvtav1"));
+        assert!(args.windows(2).any(|a| a[0] == "-b:v" && a[1] == "0"));
+        assert!(args.windows(2).any(|a| a[0] == "-maxrate" && a[1] == "3000000"));
+        assert!(!args.iter().any(|a| a == "-bufsize"));
     }
 
     #[test]
@@ -453,11 +595,16 @@ mod tests {
         let presets = [
             ("video-720p", Codec::H264, 2_500_000, 1280, 720),
             ("video-1080p", Codec::H264, 5_000_000, 1920, 1080),
-            ("video-4k", Codec::Hevc, 15_000_000, 3840, 2160),
+            ("video-4k-hevc", Codec::Hevc, 15_000_000, 3840, 2160),
+            ("video-4k-av1", Codec::Av1, 15_000_000, 3840, 2160),
         ];
         for (name, codec, bitrate_bps, width, height) in presets {
             if codec == Codec::Hevc && !caps.supports_encoder("libx265") {
                 eprintln!("skipping {name}: libx265 encoder unavailable");
+                continue;
+            }
+            if codec == Codec::Av1 && !caps.supports_encoder("libsvtav1") {
+                eprintln!("skipping {name}: libsvtav1 encoder unavailable");
                 continue;
             }
             let output = dir.path().join(format!("{name}.mp4"));
@@ -468,7 +615,7 @@ mod tests {
                 height,
                 keyframe_interval: 60,
                 // Exercise the same automatic hardware selection used by CLI presets.
-                hardware_pref: None,
+                hardware_pref: if codec == Codec::Av1 { Some(HardwarePref::Cpu) } else { None },
                 extra_ffmpeg_args: vec!["-threads".into(), "2".into()],
             };
             transcode(
