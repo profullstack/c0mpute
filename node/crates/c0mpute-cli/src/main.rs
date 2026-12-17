@@ -35,6 +35,7 @@ mod chat_connect;
 mod chat_history;
 mod chat_plugins;
 mod chat_push;
+mod ci_cli;
 mod money;
 mod crack;
 mod rtc_relay_cli;
@@ -463,6 +464,14 @@ enum Cmd {
     Containers {
         #[command(subcommand)]
         cmd: container_cli::ContainersCmd,
+    },
+    /// CI on the network: run the `[ci]` jobs of a repo's c0mpute.toml on
+    /// your builders (`c0mpute ci init`, `c0mpute ci run`), on every push to
+    /// c0mpute git hosting, or for GitHub repos with commit statuses and no
+    /// Actions (`c0mpute ci watch owner/repo`). Guide: docs/ci.md.
+    Ci {
+        #[command(subcommand)]
+        cmd: ci_cli::CiCmd,
     },
     /// OCR plugin: extract the text of an image (PNG, JPEG, TIFF, WebP) or a
     /// PDF on a c0mpute worker running Tesseract (`ocr.extract`).
@@ -2608,6 +2617,7 @@ async fn run_app(cli: Cli) -> Result<()> {
         Cmd::Run(args) if args.node.is_some() => workspace_cli::run(args.node.as_deref().unwrap_or(""), &args.cmd, None).await,
         Cmd::Run(args) => container_cli::run_run(args, &config_path).await,
         Cmd::Containers { cmd } => container_cli::run_containers(cmd, &config_path),
+        Cmd::Ci { cmd } => ci_cli::run(cmd, &config_path).await,
         Cmd::Train { args } => train::run(&args).await,
         Cmd::Gameserver { args } => gameserver::run(&args).await,
         Cmd::Rent { args } => rent_cli::run(&args).await,

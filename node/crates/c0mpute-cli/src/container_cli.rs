@@ -894,7 +894,7 @@ fn member_allowed(member: &str, root: Option<&str>) -> bool {
 
 /// Unpack one output archive into `dest`, refusing it whole if any member
 /// falls outside the requested output.
-fn unpack_output(file: &Path, dest: &Path, path: &str) -> Result<()> {
+pub(crate) fn unpack_output(file: &Path, dest: &Path, path: &str) -> Result<()> {
     let root = output_root(path);
     let listing = std::process::Command::new("tar")
         .arg("-tzf")
