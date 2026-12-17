@@ -232,13 +232,18 @@ fn build_args_with_threads(
         _ => {}
     }
 
+    if (spec.codec, hw) == (Codec::Av1, HardwarePref::Cpu) {
+        // SVT-AV1 CRF rejects a nonzero target bitrate (and VBR rejects a
+        // CRF maxrate). Keep CRF and use the requested bitrate as a ceiling.
+        args.extend(["-b:v".into(), "0".into(), "-maxrate".into(), spec.bitrate_bps.to_string()]);
+    } else {
+        args.extend([
+            "-b:v".into(), spec.bitrate_bps.to_string(),
+            "-maxrate".into(), (spec.bitrate_bps * 3 / 2).to_string(),
+            "-bufsize".into(), (spec.bitrate_bps * 2).to_string(),
+        ]);
+    }
     args.extend([
-        "-b:v".into(),
-        format!("{}", spec.bitrate_bps),
-        "-maxrate".into(),
-        format!("{}", spec.bitrate_bps * 3 / 2),
-        "-bufsize".into(),
-        format!("{}", spec.bitrate_bps * 2),
         "-g".into(),
         spec.keyframe_interval.to_string(),
         "-vf".into(),
@@ -534,6 +539,9 @@ mod tests {
         };
         let args = build_args(Path::new("in.ts"), Path::new("out.ts"), &spec, &caps);
         assert!(args.iter().any(|a| a == "libsvtav1"));
+        assert!(args.windows(2).any(|a| a[0] == "-b:v" && a[1] == "0"));
+        assert!(args.windows(2).any(|a| a[0] == "-maxrate" && a[1] == "3000000"));
+        assert!(!args.iter().any(|a| a == "-bufsize"));
     }
 
     #[test]
@@ -588,10 +596,15 @@ mod tests {
             ("video-720p", Codec::H264, 2_500_000, 1280, 720),
             ("video-1080p", Codec::H264, 5_000_000, 1920, 1080),
             ("video-4k-hevc", Codec::Hevc, 15_000_000, 3840, 2160),
+            ("video-4k-av1", Codec::Av1, 15_000_000, 3840, 2160),
         ];
         for (name, codec, bitrate_bps, width, height) in presets {
             if codec == Codec::Hevc && !caps.supports_encoder("libx265") {
                 eprintln!("skipping {name}: libx265 encoder unavailable");
+                continue;
+            }
+            if codec == Codec::Av1 && !caps.supports_encoder("libsvtav1") {
+                eprintln!("skipping {name}: libsvtav1 encoder unavailable");
                 continue;
             }
             let output = dir.path().join(format!("{name}.mp4"));
@@ -602,7 +615,7 @@ mod tests {
                 height,
                 keyframe_interval: 60,
                 // Exercise the same automatic hardware selection used by CLI presets.
-                hardware_pref: None,
+                hardware_pref: if codec == Codec::Av1 { Some(HardwarePref::Cpu) } else { None },
                 extra_ffmpeg_args: vec!["-threads".into(), "2".into()],
             };
             transcode(
