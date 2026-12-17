@@ -3,6 +3,7 @@ name = "sparrow-vision"
 port = 8000
 health = "/"
 # Stateless (no `state`): every holder with the image serves requests.
-memory_mb = 1024
+# 640 fits the room apps nodes have today; the server measured 470 MiB.
+memory_mb = 640
 cpus = 2
 replicas = 2

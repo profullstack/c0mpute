@@ -10,15 +10,19 @@ HTTP from a c0mpute app. The model is [Sparrow](https://github.com/Solenvo/sparr
 ```bash
 docker build -t sparrow-vision:1.0.5 .
 c0mpute apps deploy --image sparrow-vision:1.0.5 --name sparrow-vision \
-  --port 8000 --health / --memory-mb 1024 --cpus 2 --replicas 2
+  --port 8000 --health / --memory-mb 640 --cpus 2 --replicas 2
 ```
 
-The image is 1.47 GB (CPU PyTorch). Build it on a box with room.
+The image is 1.47 GB (CPU PyTorch). Build it on a box with room. A node
+takes a copy only if it has that much app memory free: asking for 1024 MB
+found no node, 640 MB found one.
 
 ## Call it
 
+A copy runs on the network as app `28baab79237cf6d654bc`:
+
 ```bash
-curl -X POST "https://gateway.c0mpute.com/a/<app_id>/predict?conf=0.38&classes=person,car" \
+curl -X POST "https://gateway.c0mpute.com/a/28baab79237cf6d654bc/predict?conf=0.38&classes=person,car" \
   --data-binary @street.jpg
 ```
 
@@ -29,10 +33,12 @@ with the matched objects blurred.
 ## Limits and measured numbers
 
 - Uploads through a c0mpute app are capped at 700 KiB, so resize large photos.
-- Measured on a 2-core container (PyTorch CPU backend, 1280x768 JPEG):
-  13.3 s for the first request, 2.9 s for the next, about 470 MiB of memory.
+- Measured through gateway.c0mpute.com on 2026-12-17 (PyTorch CPU backend,
+  2 cores, a 165 KB 1280x768 JPEG): 6.5 s for the first request, then about
+  1.8 s end to end, of which the model reported 0.55 s. About 470 MiB of memory.
   Sparrow's published 19 ms figure is its C++ engine on 8 pinned desktop
   cores; this app does not use that engine.
+- It ran on one node when measured, so there was no failover.
 - Stateless: nothing is stored between requests.
 
 ## Doing the same for another open model
