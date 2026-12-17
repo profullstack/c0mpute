@@ -3334,6 +3334,52 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
                     if cfg.seeding.enabled { disk_cli::human(cfg.seeding.max_bytes) } else { "off".into() },
                 );
             }
+            // A large attached volume (/mnt/vdb, /data): a node that holds
+            // nothing yet stores there instead of on the system disk.
+            if cfg.roles.contains(&Role::Storage) || cfg.roles.contains(&Role::Hosting) {
+                use c0mpute_core::volumes::{self, Outcome};
+                match cfg.adopt_attached_volume() {
+                    Some(Outcome::Adopted { root, volume }) => eprintln!(
+                        "disk: storing on the attached volume {} ({} free of {}) at {}; `c0mpute disk volume` shows it, `c0mpute disk volume use off` goes back",
+                        volume.mount.display(),
+                        disk_cli::human(volume.free_bytes),
+                        disk_cli::human(volume.total_bytes),
+                        root.display(),
+                    ),
+                    Some(Outcome::HoldsData { volume }) => eprintln!(
+                        "disk: the attached volume {} has {} free, but this node already holds data at {} and was not moved; `c0mpute disk volume` says how to move it",
+                        volume.mount.display(),
+                        disk_cli::human(volume.free_bytes),
+                        cfg.storage.root.display(),
+                    ),
+                    Some(Outcome::NotWritable { dir, volume }) => eprintln!(
+                        "disk: the attached volume {} has {} free, but this node cannot write {d}. Make it yours once and restart:  sudo install -d -o \"$USER\" -m 0750 {d}",
+                        volume.mount.display(),
+                        disk_cli::human(volume.free_bytes),
+                        d = dir.display(),
+                    ),
+                    Some(Outcome::InUse { dir, volume }) => eprintln!(
+                        "disk: the attached volume {} has {} free, but {} already holds data this node did not put there, so it was left alone. If it is this node's: c0mpute disk volume use {}",
+                        volume.mount.display(),
+                        disk_cli::human(volume.free_bytes),
+                        dir.display(),
+                        volume.mount.display(),
+                    ),
+                    None => {}
+                }
+                if cfg.storage_root_is_automatic() {
+                    if let Some(data_dir) = c0mpute_core::config::data_dir() {
+                        if let Some((root, mount)) = volumes::missing(&data_dir, &volumes::mounts()) {
+                            eprintln!(
+                                "disk: WARNING the volume this node stores on ({}) is not mounted; storing on {} until it is back (what it holds is at {})",
+                                mount.display(),
+                                cfg.storage.root.display(),
+                                root.display(),
+                            );
+                        }
+                    }
+                }
+            }
             c0mpute_core::fleet_settings::set_effective(c0mpute_core::fleet_settings::Effective {
                 storage: cfg.roles.contains(&Role::Storage),
                 hosting: cfg.roles.contains(&Role::Hosting),

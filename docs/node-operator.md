@@ -120,6 +120,38 @@ max_bytes` or `[seeding] max_bytes` you set still wins, and the node always keep
 whatever the share. A node holding more than a new, smaller share gives copies back, never leaving the
 network with fewer than two.
 
+## A large attached volume is used by itself
+
+Needs c0mpute v0.3.196 or later.
+
+Servers often have a small system disk and a big data volume (`/mnt/vdb`, `/data`, a second NVMe).
+A node finds it and keeps storage shards, hosted sites and seeded torrents there instead of under
+`$HOME`, with nothing to configure:
+
+- A volume counts when it is a real local filesystem (ext4, xfs, btrfs, zfs, apfs, ...) of at least
+  100 GiB, on another device than the data dir, not removable, and not a system mount (`/`, `/boot`,
+  `/home`, `/snap`, Docker's directories).
+- When a worker starts and holds nothing yet, it takes the volume with the most free space, if that is
+  more than the data dir's own disk has, makes `<mount>/c0mpute` and records the choice in
+  `<data dir>/storage-volume.json`. The choice stays put after that, whatever the free space does.
+- Mount points usually belong to root. The operator script makes `<mount>/c0mpute` for your user with
+  its one sudo; by hand it is `sudo install -d -o "$USER" -m 0750 /mnt/vdb/c0mpute`. A worker that
+  cannot write there says so in its log and stays on the data dir.
+- A node that already holds data is never moved by itself. `c0mpute disk volume` shows the volumes
+  found and the exact commands to move.
+- If the chosen volume is not mounted at start, the node stores on the data dir until it is back
+  (it never writes into the empty mount point, which is the system disk).
+
+```sh
+c0mpute disk volume               # volumes found, the root in use, what the next start does
+c0mpute disk volume use /mnt/vdb  # store there (or `auto`: the roomiest one)
+c0mpute disk volume use off       # stay on the data dir
+```
+
+A `[storage] root` you set to any other path is used as written and turns this off, as do
+`[storage] auto_volume = false` and `C0MPUTE_VOLUMES=0`. App containers are not covered: their images
+and volumes live where Docker keeps its data (`data-root` in `/etc/docker/daemon.json`).
+
 ## On a Mac
 
 The same command. What differs:

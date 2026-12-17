@@ -1140,8 +1140,18 @@ pub struct StorageConfig {
     /// (or `C0MPUTE_STORAGE=0`, or `worker start --no-storage`) is the opt-out.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Where the node keeps what it stores. Left at the data dir (the
+    /// default), a node with a large attached volume keeps it there instead
+    /// (see [`crate::volumes`]); any other path is the operator's choice
+    /// and is used as written.
     #[serde(default = "default_storage_root")]
     pub root: PathBuf,
+    /// Move a node that holds nothing yet to a large attached volume
+    /// (`/mnt/vdb`, `/data`, a second disk) when one has more room than the
+    /// data dir's disk. On by default; `false` or `C0MPUTE_VOLUMES=0` keeps
+    /// the node on the data dir.
+    #[serde(default = "default_true")]
+    pub auto_volume: bool,
     /// The most this node keeps under `shards/` before its storage API
     /// refuses new objects. Unset (the default): the node works one out
     /// from the disk each time it starts, what is there plus all the free
@@ -1195,6 +1205,7 @@ impl Default for StorageConfig {
         Self {
             enabled: true,
             root: default_storage_root(),
+            auto_volume: true,
             cap_bytes: None,
             price_usd_per_gib_month: default_storage_price(),
             trusted_writers: Vec::new(),
@@ -1389,7 +1400,47 @@ impl Config {
     pub fn load_or_default(path: &Path) -> Result<Self> {
         let mut cfg = Self::load_raw(path)?;
         cfg.apply_disk_provider_defaults();
+        cfg.apply_chosen_volume();
         Ok(cfg)
+    }
+
+    /// The storage root is the node's to pick: attached volumes are on, and
+    /// `[storage] root` is the data dir (unset, or written out as that by
+    /// the operator script).
+    pub fn storage_root_is_automatic(&self) -> bool {
+        self.storage.auto_volume && crate::volumes::env_enabled() && self.storage.root == default_storage_root()
+    }
+
+    /// Point the storage root at the attached volume this node chose
+    /// earlier (`<data dir>/storage-volume.json`), when it is mounted. Reads
+    /// only: choosing happens when a worker starts
+    /// ([`Config::adopt_attached_volume`]) or with `c0mpute disk volume use`.
+    pub fn apply_chosen_volume(&mut self) {
+        if !self.storage_root_is_automatic() {
+            return;
+        }
+        let data_dir = default_storage_root();
+        // No choice on record is the common case: do not list the disks for it.
+        if crate::volumes::read_choice(&data_dir).is_none() {
+            return;
+        }
+        if let Some(root) = crate::volumes::chosen(&data_dir, &crate::volumes::mounts()) {
+            self.storage.root = root;
+        }
+    }
+
+    /// At worker start: move a node that holds nothing yet to the roomiest
+    /// large attached volume and record it, then use it. Returns what
+    /// happened when there was a volume to consider.
+    pub fn adopt_attached_volume(&mut self) -> Option<crate::volumes::Outcome> {
+        if !self.storage_root_is_automatic() {
+            return None;
+        }
+        let out = crate::volumes::adopt(&default_storage_root(), &crate::volumes::mounts());
+        if let Some(crate::volumes::Outcome::Adopted { root, .. }) = &out {
+            self.storage.root = root.clone();
+        }
+        out
     }
 
     /// The file as written, without the disk-provider defaults applied.

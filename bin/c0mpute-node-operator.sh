@@ -25,6 +25,7 @@
 #   1. sudo once; Docker if it is missing; your user into the docker group
 #   2. c0mpute itself (https://c0mpute.com/install.sh), linked to your account
 #   3. roles storage + hosting + rent in the node's config.toml
+#      (a large attached volume such as /mnt/vdb is found and used for storage and hosting)
 #   4. the root egress guard, which keeps rented boxes off your LAN, off this
 #      machine and off cloud metadata addresses, plus a unit that keeps the
 #      guard's binary in step with c0mpute upgrades
@@ -468,6 +469,33 @@ EOF
   [ "$GUARD_SYNC" = 0 ] || sudo systemctl enable --now c0mpute-guard-sync.path >/dev/null 2>&1
   sudo systemctl start c0mpute-apps-guard.service || true
   [ -s /run/c0mpute/apps-guard.json ] && echo "guard attested" || echo "warning: no guard attestation yet (sudo journalctl -u c0mpute-apps-guard)"
+fi
+
+# ---------------------------------------------------------------- 4b. a large attached volume
+# A node with a big extra disk mounted (/mnt/vdb, /data) stores there by itself when its worker
+# first starts, if it can write <mount>/c0mpute. Mount points usually belong to root, so that
+# one directory is made here, owned by you. Nothing is moved: a node that already holds data
+# stays where it is (`c0mpute disk volume` says how to move it).
+if [ "$OS" != Darwin ] && { has storage "$SERVICES" || has hosting "$SERVICES"; }; then
+  VOL_DIR="$("$BIN" disk volume show --json 2>/dev/null | python3 -c 'import sys, json
+try:
+    t = sys.stdin.read(); d = json.loads(t[t.index("{"):])
+    b = d.get("best") or {}
+    if d.get("automatic") and not d.get("choice") and not d.get("data_dir_holds_data") and b.get("mount") and str(d.get("next_worker_start", "")).startswith("the next worker start moves"):
+        print(b["mount"].rstrip("/") + "/c0mpute")
+except Exception:
+    pass' 2>/dev/null || true)"
+  case "$VOL_DIR" in
+    /*/c0mpute)
+      say "attached volume"
+      if [ -d "$VOL_DIR" ] && [ -w "$VOL_DIR" ]; then
+        echo "storage goes to $VOL_DIR when the worker starts"
+      elif sudo install -d -o "$ME" -g "$(id -gn)" -m 0750 "$VOL_DIR"; then
+        echo "storage goes to $VOL_DIR when the worker starts (c0mpute disk volume use off: stay on $DATA_DIR)"
+      else
+        echo "warning: could not make $VOL_DIR; the node stores on $DATA_DIR"
+      fi ;;
+  esac
 fi
 
 # ---------------------------------------------------------------- 5. the worker service
