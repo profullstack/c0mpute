@@ -19,6 +19,7 @@ case "$*" in
   "node status") printf 'node 12D3KooWTestPeer\\nlinked to account u_test\\n' ;;
   "status --json") echo '{"roles":["storage","gateway","verifier","tts","stt","crawl","hosting","embed","inference","mailbox"],"roles_source":"default"}' ;;
   "apps guard status") echo "ok: guard attested" ;;
+  "disk volume show --json") [ -z "$FAKE_VOLUME" ] || echo "$FAKE_VOLUME" ;;
   "rent host enable mac") echo "this Mac now offers rent-a-mac" ;;
   "rent host status") echo 'ready to lease: Mac16,10, base VM "c0mpute-base"' ;;
 esac
@@ -86,7 +87,7 @@ EOS
 `,
 };
 
-function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boolean } = {}) {
+function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boolean; volume?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "operator-sh-"));
   const bin = join(dir, "stubs");
   const home = join(dir, "home");
@@ -115,6 +116,8 @@ function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boole
     C0MPUTE_URL: "https://c0mpute.test",
     // No wait before the "is the site taking rentals from this account" check.
     C0MPUTE_OPERATOR_SETTLE: "0",
+    // What `c0mpute disk volume show --json` answers ("" = nothing, as an older binary would).
+    FAKE_VOLUME: opts.volume ?? "",
   };
   const p = opts.stdinScript
     ? Bun.spawnSync(["bash", "-s", "--", ...args], { env, stdin: readFileSync(SCRIPT) })
@@ -208,6 +211,22 @@ describe("operator.sh on Linux", () => {
     expect(again.exitCode).toBe(0);
     expect(readFileSync(cfgPath, "utf8").match(/^roles = .*$/m)![0]).toBe(after.match(/^roles = .*$/m)![0]);
   }, 30_000);
+
+  test("a large attached volume gets the node's directory, made with sudo and owned by the user; none, held data or a choice already made does nothing", () => {
+    const vol = (over: object) => JSON.stringify({ automatic: true, choice: null, data_dir_holds_data: false, best: { mount: "/mnt/vdb", free_bytes: 3e12 }, ...over });
+    const r = run("Linux", ["--enroll", "c0e_test", "--yes"], { volume: vol({}) });
+    expect(r.code).toBe(0);
+    expect(r.log).toMatch(/sudo install -d -o \S+ -g \S+ -m 0750 \/mnt\/vdb\/c0mpute\n/);
+    expect(r.out).toContain("storage goes to /mnt/vdb/c0mpute when the worker starts");
+    for (const volume of ["", vol({ best: null }), vol({ data_dir_holds_data: true }), vol({ choice: { root: "/data/c0mpute" } }), vol({ automatic: false }), "not json"]) {
+      const none = run("Linux", ["--enroll", "c0e_test", "--yes"], { volume });
+      expect(none.code).toBe(0);
+      expect(none.log).not.toContain("-m 0750");
+      expect(none.out).not.toContain("attached volume");
+    }
+    // A Mac's external volumes are the user's already: no sudo there.
+    expect(run("Darwin", ["--enroll", "c0e_test", "--yes"], { volume: vol({ best: { mount: "/Volumes/Archive" } }) }).log).not.toContain("Archive");
+  });
 
   test("a storage table with no cap gets one; a cap that is already set is left alone", () => {
     const first = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting", "--hosting-gib", "20"]);
