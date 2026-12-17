@@ -97,7 +97,10 @@ pub fn role_tags(config: &Config) -> Vec<String> {
                 }
             }
             Role::Storage => tags.push("c0mpute:role:storage".to_string()),
-            Role::Transcode => tags.push("c0mpute:role:transcode".to_string()),
+            Role::Transcode => {
+                tags.push("c0mpute:role:transcode".to_string());
+                tags.push(crate::runner::TRANSCODE_V2_TAG.to_string());
+            }
             Role::Gateway => tags.push("c0mpute:role:gateway".to_string()),
             Role::Verifier => tags.push("c0mpute:role:verifier".to_string()),
             Role::WorkflowStep => tags.push(crate::workflow::ROLE_TAG.to_string()),
