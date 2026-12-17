@@ -4,7 +4,7 @@ import { commandList } from "@/lib/chat/commands";
 
 export const metadata = {
   title: "docs — c0mpute",
-  description: "CLI reference and cookbook for c0mpute: install, identity, workers, transcode jobs, AI inference, reputation, plugins, WebMCP tools for AI agents, and health checks.",
+  description: "CLI reference and cookbook for c0mpute: install, identity, workers, transcode jobs, AI inference, remote builds and CI without GitHub Actions, reputation, plugins, WebMCP tools for AI agents, and health checks.",
   alternates: { canonical: "https://c0mpute.com/docs" },
 };
 
@@ -1020,6 +1020,88 @@ c0mpute dbml from-sql dump.sql --dialect mysql`}
 #   ./shop/migrations/0001_init.up.sql        apply at backend start
 #   ./shop/migrations/0001_init.down.sql`}
         </Code>
+      </Section>
+
+      <Section h="containers" title="[ remote builds: build and run on another node ]">
+        <P>
+          <code>c0mpute build</code> and <code>c0mpute run</code> send a docker build, or one command in a container, to a
+          builder you trust and bring the result back: the image, or the files you name. There is no git step and no registry,
+          the input is any directory. Use it to keep heavy builds off a small or busy machine.
+        </P>
+        <Code>
+{`# on the builder (docker + buildx, a big disk): add "containers" to roles in config.toml, then
+c0mpute containers allow <buyer peer id>
+c0mpute worker restart
+
+# on the machine that wants the build
+c0mpute containers id                          # the peer id the builder must allow
+c0mpute containers add-builder /ip4/<ip>/tcp/46347/p2p/<builder peer id>
+c0mpute build . --load -t myapp:latest         # built remotely, loaded here
+c0mpute run --build . --out coverage -- make test`}
+        </Code>
+        <P>
+          Closed by default, both ways: a builder serves only the buyers it allowed, and a buyer sends jobs only to the builders
+          it named. A build runs your Dockerfile with network access, so use your own nodes for anything that matters. Limits,
+          the egress guard and the HTTP bridge are in{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/docs/container-jobs.md">docs/container-jobs.md</a>.
+        </P>
+      </Section>
+
+      <Section h="ci" title="[ ci: build and test jobs without GitHub Actions ]">
+        <P>
+          <code>c0mpute ci</code> (c0mpute 0.3.197 and later) runs a repository&apos;s build and test jobs on your builders.
+          Jobs are declared once, in the <code>[ci]</code> table of <code>c0mpute.toml</code>, and each one runs as a container
+          job with the commit&apos;s tree copied in. There is no runner service to install and no minutes to buy: a builder is
+          any node with docker and the <code>containers</code> role (see <a href="#containers">remote builds</a>).
+        </P>
+        <Code>
+{`# c0mpute.toml at the repo root
+[ci]
+image = "node:22"
+
+[ci.jobs.test]
+run = ["npm ci", "npm test"]      # steps; the first failure stops the job
+
+[ci.jobs.image]
+dockerfile = "Dockerfile"         # no run: the job passes when it builds
+needs = ["test"]`}
+        </Code>
+        <Code>
+{`c0mpute ci init                  # write a starter [ci] guessed from the project
+c0mpute ci list                  # the jobs, in run order
+c0mpute ci run                   # run them; exits 1 when a job fails
+c0mpute ci run --job test --artifacts out
+c0mpute ci run --ref v1.2.0      # exactly that commit`}
+        </Code>
+        <ul className="text-sm leading-6 list-disc pl-5 space-y-1">
+          <li>
+            <b>On your machine.</b> In a git repository <code>ci run</code> tests HEAD plus your uncommitted changes to tracked
+            files; <code>--ref</code> tests one commit exactly.
+          </li>
+          <li>
+            <b>On push to c0mpute git hosting.</b> A push that moves the default branch runs the jobs before it returns, and an{" "}
+            <code>[app]</code> in the same commit deploys only when they pass. Turn it off for one repo with{" "}
+            <code>git config c0mpute.ci false</code>.
+          </li>
+          <li>
+            <b>For repos on GitHub.</b> <code>c0mpute ci watch owner/repo</code> polls the default branch and open pull requests
+            from the repository itself and reports each job as a commit status named <code>c0mpute/&lt;job&gt;</code>, which is
+            what a pull request shows as its checks. A pull request from a fork is never run. It needs a token that may write
+            commit statuses (<code>GH_TOKEN</code>, <code>GITHUB_TOKEN</code> or a signed-in <code>gh</code>).
+          </li>
+        </ul>
+        <Code>
+{`c0mpute ci run --ref HEAD --github-status     # one commit, reported to GitHub
+c0mpute ci watch acme/api acme/web             # every new commit, as a service
+c0mpute ci watch acme/api --once               # one pass, for cron`}
+        </Code>
+        <P>
+          A job sees the tree at <code>/work</code> and <code>CI=true</code>, <code>C0MPUTE_CI_JOB</code>,{" "}
+          <code>C0MPUTE_SHA</code>. Variables passed with <code>-e KEY=VALUE</code> are readable by the builder, so pass secrets
+          only to builders you own. Not there yet: files handed from one job to the next, matrix builds, service containers,
+          and reading <code>.github/workflows</code>. The full <code>[ci]</code> reference is in{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/docs/ci.md">docs/ci.md</a>.
+        </P>
       </Section>
 
       <Section h="jobs" title="[ track jobs ]">
