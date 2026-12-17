@@ -3249,14 +3249,15 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             }
             let cfg = Config::load_or_default(config_path)?;
             // Which models chat jobs can reach here, or why none can.
-            let mut live = cfg.clone();
-            let f = running
-                .and_then(|(pid, _)| node_status::find_worker(Some(pid)))
-                .and_then(|(_, argv)| node_status::worker_flags(&argv))
-                .unwrap_or_default();
-            effective_worker_roles(&mut live, f.roles.as_deref(), f.gpu, f.no_storage, f.no_hosting, f.no_live);
-            if let Some(line) = node_status::inference_line(&live).await {
-                println!("{line}");
+            if let Some((pid, _)) = running {
+                let mut live = cfg.clone();
+                let f = node_status::find_worker(Some(pid))
+                    .and_then(|(_, argv)| node_status::worker_flags(&argv))
+                    .unwrap_or_default();
+                effective_worker_roles(&mut live, f.roles.as_deref(), f.gpu, f.no_storage, f.no_hosting, f.no_live);
+                if let Some(line) = node_status::inference_line(&live).await {
+                    println!("{line}");
+                }
             }
             if cfg.update_auto {
                 let feed = cfg
@@ -3846,8 +3847,9 @@ fn read_worker_pid() -> Option<i32> {
 /// The worker running on this machine for this user: (pid, how it runs). The
 /// PID file first (`worker start -d`), then the identity lock, which a worker
 /// started by systemd or in the foreground writes too.
+#[cfg(unix)]
 fn running_worker() -> Option<(i32, Option<String>)> {
-    if let Some(pid) = read_worker_pid().filter(|p| pid_alive(*p) && pid_not_reused(*p)) {
+    if let Some(pid) = read_worker_pid().filter(|p| pid_alive(*p) && pid_is_worker(*p) != Some(false)) {
         return Some((pid, None));
     }
     let holder = c0mpute_core::instance::running_holder(&config::config_dir()?)?;
@@ -3855,15 +3857,9 @@ fn running_worker() -> Option<(i32, Option<String>)> {
     Some((i32::try_from(holder.pid).ok()?, how))
 }
 
-/// False only when the PID certainly belongs to another program by now.
-#[cfg(unix)]
-fn pid_not_reused(pid: i32) -> bool {
-    pid_is_worker(pid) != Some(false)
-}
-
 #[cfg(not(unix))]
-fn pid_not_reused(_pid: i32) -> bool {
-    true
+fn running_worker() -> Option<(i32, Option<String>)> {
+    None
 }
 
 /// Fork into the background, redirect stdout/stderr to the worker log, and
