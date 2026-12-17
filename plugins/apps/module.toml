@@ -18,7 +18,7 @@
 [module]
 id          = "apps"
 name        = "Apps — backends with 3x redundancy"
-version     = "0.3.197"
+version     = "0.3.198"
 kind        = "workload"
 category    = "infrastructure"
 status      = "available"

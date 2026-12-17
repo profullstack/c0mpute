@@ -28,8 +28,12 @@ systemctl --user restart c0mpute-worker   # or: c0mpute worker stop; c0mpute wor
 c0mpute status
 ```
 
-`c0mpute status` should show `inference` serving your model's id. If it does
-not, it says why (nothing at that address, or the API key was refused).
+`c0mpute status` should show `worker: running` and
+`inference: serving <your model's id>`. If it does not, it says why (nothing at
+that address, or the API key was refused). Before v0.3.198 it said
+`worker: not running` for a worker started by systemd, and had no inference
+line; there, read `worker_process` and `role_states` in
+`c0mpute worker status --json`.
 
 ## What each setting does
 
@@ -70,11 +74,19 @@ infernet stop
 
 ## Test it
 
-From any machine signed in with `c0mpute chat login`:
+From any machine, with no sign-in and no balance:
+
+```sh
+c0mpute chat --p2p --debug -m Qwen3.6-35B-A3B "Say hi"
+```
+
+The `p2p.done` line names the worker that answered. Through c0mpute.com
+instead, from a machine signed in with `c0mpute chat login` (this spends your
+free queries or balance):
 
 ```sh
 c0mpute chat --debug -m Qwen3.6-35B-A3B "Say hi"
 ```
 
-The `served_by` line names the worker that answered. The last 8 characters of
+There the `served_by` line names the worker. The last 8 characters of
 its id are the node's id on [c0mpute.com/nodes](https://c0mpute.com/nodes).
