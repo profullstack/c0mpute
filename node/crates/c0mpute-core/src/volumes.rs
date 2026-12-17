@@ -83,6 +83,10 @@ pub enum Outcome {
     HoldsData { volume: Mount },
     /// The node could not make or write its directory on the volume.
     NotWritable { dir: PathBuf, volume: Mount },
+    /// `<mount>/c0mpute` already holds data this node did not put there:
+    /// another node on the same machine, or a move done by hand that
+    /// `c0mpute disk volume use` has not been told about.
+    InUse { dir: PathBuf, volume: Mount },
 }
 
 /// Off by `C0MPUTE_VOLUMES=0` (also `false`, `no`, `off`).
@@ -279,6 +283,9 @@ pub fn adopt(data_dir: &Path, mounts: &[Mount]) -> Option<Outcome> {
         return Some(Outcome::HoldsData { volume });
     }
     let dir = volume.mount.join(DIR_NAME);
+    if holds_data(&dir) {
+        return Some(Outcome::InUse { dir, volume });
+    }
     let Ok(root) = prepare(&volume) else {
         return Some(Outcome::NotWritable { dir, volume });
     };
@@ -414,6 +421,18 @@ mod tests {
         std::fs::write(data.path().join("shards/ab/cd"), b"x").unwrap();
         assert!(matches!(adopt(data.path(), &mounts), Some(Outcome::HoldsData { .. })));
         assert!(read_choice(data.path()).is_none(), "nothing is recorded");
+    }
+
+    #[test]
+    fn a_directory_another_node_stores_in_is_not_taken() {
+        // Two nodes on one machine (two users, two HOMEs): the second must
+        // not share the first one's store.
+        let (data, vol, mounts) = fake(50 * GIB, 3000 * GIB);
+        let theirs = resolve(vol.path()).join(DIR_NAME);
+        std::fs::create_dir_all(theirs.join("shards/ab")).unwrap();
+        std::fs::write(theirs.join("shards/ab/cd"), b"x").unwrap();
+        assert!(matches!(adopt(data.path(), &mounts), Some(Outcome::InUse { .. })));
+        assert!(read_choice(data.path()).is_none());
     }
 
     #[test]

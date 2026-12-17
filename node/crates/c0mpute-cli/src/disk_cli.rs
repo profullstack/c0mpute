@@ -115,6 +115,11 @@ fn volume_show(config_path: &Path, as_json: bool) -> Result<()> {
     } else {
         match (&best, holds) {
             (None, _) => "nothing: no attached volume has more room than the data dir's disk".to_string(),
+            (Some(v), false) if volumes::holds_data(&v.mount.join(volumes::DIR_NAME)) => format!(
+                "nothing by itself: {} already holds data this node did not put there. If it is this node's: c0mpute disk volume use {}",
+                v.mount.join(volumes::DIR_NAME).display(),
+                v.mount.display()
+            ),
             (Some(v), false) => format!("the next worker start moves storage to {}", v.mount.join(volumes::DIR_NAME).display()),
             (Some(v), true) => format!("nothing by itself: the data dir holds data. To move: {}", move_steps(&data_dir, v)),
         }

@@ -3358,6 +3358,13 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
                         disk_cli::human(volume.free_bytes),
                         d = dir.display(),
                     ),
+                    Some(Outcome::InUse { dir, volume }) => eprintln!(
+                        "disk: the attached volume {} has {} free, but {} already holds data this node did not put there, so it was left alone. If it is this node's: c0mpute disk volume use {}",
+                        volume.mount.display(),
+                        disk_cli::human(volume.free_bytes),
+                        dir.display(),
+                        volume.mount.display(),
+                    ),
                     None => {}
                 }
                 if cfg.storage_root_is_automatic() {

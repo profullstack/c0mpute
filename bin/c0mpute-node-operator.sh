@@ -481,7 +481,7 @@ if [ "$OS" != Darwin ] && { has storage "$SERVICES" || has hosting "$SERVICES"; 
 try:
     t = sys.stdin.read(); d = json.loads(t[t.index("{"):])
     b = d.get("best") or {}
-    if d.get("automatic") and not d.get("choice") and not d.get("data_dir_holds_data") and b.get("mount"):
+    if d.get("automatic") and not d.get("choice") and not d.get("data_dir_holds_data") and b.get("mount") and str(d.get("next_worker_start", "")).startswith("the next worker start moves"):
         print(b["mount"].rstrip("/") + "/c0mpute")
 except Exception:
     pass' 2>/dev/null || true)"

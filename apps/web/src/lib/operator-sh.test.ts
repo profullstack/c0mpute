@@ -213,12 +213,12 @@ describe("operator.sh on Linux", () => {
   }, 30_000);
 
   test("a large attached volume gets the node's directory, made with sudo and owned by the user; none, held data or a choice already made does nothing", () => {
-    const vol = (over: object) => JSON.stringify({ automatic: true, choice: null, data_dir_holds_data: false, best: { mount: "/mnt/vdb", free_bytes: 3e12 }, ...over });
+    const vol = (over: object) => JSON.stringify({ automatic: true, choice: null, data_dir_holds_data: false, best: { mount: "/mnt/vdb", free_bytes: 3e12 }, next_worker_start: "the next worker start moves storage to /mnt/vdb/c0mpute", ...over });
     const r = run("Linux", ["--enroll", "c0e_test", "--yes"], { volume: vol({}) });
     expect(r.code).toBe(0);
     expect(r.log).toMatch(/sudo install -d -o \S+ -g \S+ -m 0750 \/mnt\/vdb\/c0mpute\n/);
     expect(r.out).toContain("storage goes to /mnt/vdb/c0mpute when the worker starts");
-    for (const volume of ["", vol({ best: null }), vol({ data_dir_holds_data: true }), vol({ choice: { root: "/data/c0mpute" } }), vol({ automatic: false }), "not json"]) {
+    for (const volume of ["", vol({ best: null }), vol({ data_dir_holds_data: true }), vol({ choice: { root: "/data/c0mpute" } }), vol({ automatic: false }), vol({ next_worker_start: "nothing by itself: /mnt/vdb/c0mpute already holds data this node did not put there" }), "not json"]) {
       const none = run("Linux", ["--enroll", "c0e_test", "--yes"], { volume });
       expect(none.code).toBe(0);
       expect(none.log).not.toContain("-m 0750");
