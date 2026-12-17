@@ -142,6 +142,62 @@ print(reply.choices[0].message.content)`,
     ],
   },
   {
+    slug: "decide-api",
+    label: "c0mpute decide API",
+    desc: "typed answers your code can branch on",
+    summary:
+      "Ask typed questions about a piece of text or JSON and get values back instead of prose: one of your options, an integer score, or true/false. Nothing to parse, and each answer says how many of the repeated asks agreed.",
+    install: API_KEY,
+    example: `curl -sS https://c0mpute.com/api/v1/decide \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"state": "I was charged twice and nobody answers!",
+       "questions": {
+         "team": {"type": "choice", "question": "Who owns this ticket?", "options": ["billing", "support", "sales"]},
+         "anger": {"type": "score", "question": "How angry is the customer?", "min": 0, "max": 10},
+         "urgent": {"type": "bool", "question": "Does it need a reply today?"}}}'`,
+    result:
+      'An answers object with one typed value per question (choice, score or value), plus probabilities, confidence and votes. The probabilities and confidence are vote shares over the repeated asks (samples, default 5), not calibrated model probabilities; the reply says method: "vote_share".',
+    useCases: [
+      {
+        title: "Route a support ticket",
+        text: "Pick the owning team and flag urgency in one call, then branch on the values. Send low-confidence tickets to a person instead of trusting the pick.",
+        example: `r = requests.post("https://c0mpute.com/api/v1/decide",
+    headers={"Authorization": "Bearer c0k_..."},
+    json={"state": ticket_text, "questions": {
+        "team": {"type": "choice", "question": "Who owns this ticket?",
+                 "options": ["billing", "support", "sales"]},
+        "urgent": {"type": "bool", "question": "Does it need a reply today?"}}}).json()
+
+team = r["answers"]["team"]
+queue = team["choice"] if (team["confidence"] or 0) >= 0.8 else "human-review"`,
+      },
+      {
+        title: "Score a record against a rubric",
+        text: "Send the record as JSON and ask several score questions at once. Every question is answered against the same state in one request.",
+        example: `curl -sS https://c0mpute.com/api/v1/decide \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"state": {"role": "backend engineer", "resume": "8 years Go and Postgres, led a team of 4"},
+       "questions": {
+         "fit": {"type": "score", "question": "How well does the resume fit the role?", "min": 0, "max": 10},
+         "senior": {"type": "bool", "question": "Is this a senior candidate?"}}}'`,
+      },
+      {
+        title: "One cheap yes/no check",
+        text: "Set samples to 1 for a single ask. You get the value alone: with one vote the probability and confidence fields are null.",
+        example: `curl -sS https://c0mpute.com/api/v1/decide \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" -H "Content-Type: application/json" \\
+  -d '{"samples": 1, "state": "Win a free cruise, click here now",
+       "questions": {"spam": {"type": "bool", "question": "Is this message spam?"}}}'
+# -> answers.spam = {"type": "bool", "value": true, "probability": null, "confidence": null, "votes": 1}`,
+      },
+    ],
+    links: [
+      { href: "/docs#decide", label: "decide API docs" },
+      { href: "/chat", label: "get an API key" },
+      { href: "/agents", label: "agents & MCP" },
+    ],
+  },
+  {
     slug: "infernet-chat",
     label: "Infernet chat",
     desc: "chat with open models, web or CLI",

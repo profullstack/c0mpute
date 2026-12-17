@@ -178,6 +178,7 @@ export const SUBMIT_URL = "https://c0mpute.com/gallery/submit";
 export const BUILT_WITH = [
   "c0mpute hosting",
   "c0mpute chat API",
+  "c0mpute decide API",
   "Infernet chat",
   "c0mpute jobs",
   "c0mpute music",
