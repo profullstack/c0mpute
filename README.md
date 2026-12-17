@@ -170,7 +170,7 @@ git clone c0mpute://<owner-key>/my-project
 c0mpute git --help                   # full guide: URLs, push to deploy, gateways
 ```
 
-Guide: [docs/git-hosting.md](docs/git-hosting.md).
+Guide: [docs/git-hosting.md](docs/git-hosting.md). CI for those repos, and for GitHub repos without Actions: [docs/ci.md](docs/ci.md).
 
 ### LLM inference (automatic)
 

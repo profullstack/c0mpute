@@ -176,10 +176,34 @@ fn serve(
                     }
                     if report.gateway.is_some()
                         && let Some(sha) = &report.head_moved
-                        && super::deploy::enabled(&local)
-                        && let Err(e) = rt.block_on(super::deploy::deploy_commit(&local, sha))
                     {
-                        eprintln!("c0mpute: deploy failed: {e:#}");
+                        // CI first (docs/ci.md): a commit with a `[ci]`
+                        // table deploys only when its jobs pass.
+                        let ci_passed = if crate::ci::push_enabled(&local) {
+                            match rt.block_on(crate::ci::run_for_push(&local, sha)) {
+                                Ok(None) => true,
+                                Ok(Some(true)) => {
+                                    eprintln!("c0mpute: ci passed");
+                                    true
+                                }
+                                Ok(Some(false)) => {
+                                    eprintln!("c0mpute: ci FAILED (the push is stored; nothing is deployed)");
+                                    false
+                                }
+                                Err(e) => {
+                                    eprintln!("c0mpute: ci did not run: {e:#}");
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if ci_passed
+                            && super::deploy::enabled(&local)
+                            && let Err(e) = rt.block_on(super::deploy::deploy_commit(&local, sha))
+                        {
+                            eprintln!("c0mpute: deploy failed: {e:#}");
+                        }
                     }
                 }
                 Err(e) => {

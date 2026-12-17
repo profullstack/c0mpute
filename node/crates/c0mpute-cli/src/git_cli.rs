@@ -77,7 +77,12 @@ ACTIONS: PUSH TO DEPLOY
   c0mpute.toml with an [app] table, the push also deploys it as a c0mpute app
   (served at /a/<app_id>/ on every gateway). Turn it off per repo:
     git config c0mpute.deploy false
-  There is no CI runner (build/test jobs on push) yet.
+
+ACTIONS: CI ON PUSH
+  When that commit has a [ci] table, the push first runs its jobs on your
+  builders (`c0mpute ci --help`, docs/ci.md) and deploys only when they pass.
+  Try them before pushing with `c0mpute ci run`. Turn it off per repo:
+    git config c0mpute.ci false
 
 GATEWAYS
   Pushes and clones go through a gateway over HTTP. Order tried:

@@ -2190,6 +2190,8 @@ pub struct Request {
     pub builders: Vec<String>,
     pub any_worker: bool,
     pub max_price_usd: f64,
+    /// Do not download the built image (a CI build only asks "does it build").
+    pub leave_image: bool,
 }
 
 /// What came back, with every artifact fetched, opened and checked.
@@ -2491,7 +2493,9 @@ pub async fn submit(
     }
     tokio::fs::create_dir_all(out_dir).await?;
     let mut image = None;
-    if let Some(a) = result.get("image").filter(|i| i.get("stored").is_some()) {
+    if !req.leave_image
+        && let Some(a) = result.get("image").filter(|i| i.get("stored").is_some())
+    {
         let a: Artifact = serde_json::from_value(a.clone()).context("image entry")?;
         let dest = out_dir.join(format!("image-{}.tar.gz", short_id(&outcome.job_id)));
         progress(&format!("downloading the image ({} MiB)", a.size >> 20));

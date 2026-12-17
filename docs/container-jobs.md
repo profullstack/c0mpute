@@ -9,6 +9,10 @@ tarball of any directory. The protocol is [DIP 0033](../dips/0033-container-run.
 Use it to keep heavy builds (Rust `target/`, Next.js caches, BuildKit cache)
 off a small or busy machine, or to run tests on a bigger one.
 
+For a repository's build and test jobs (declared once, run on every push or
+for GitHub pull requests without Actions), see [ci.md](ci.md): it is built on
+the jobs described here.
+
 ## Quick start
 
 On the builder (a machine with docker, buildx and a big disk):

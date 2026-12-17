@@ -18,6 +18,7 @@ pub mod buyer_queue;
 pub mod canary;
 pub mod capabilities;
 pub mod captcha;
+pub mod ci;
 pub mod config;
 pub mod content_policy;
 pub mod gateway_announce;

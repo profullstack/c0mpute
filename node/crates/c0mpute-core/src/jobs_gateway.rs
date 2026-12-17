@@ -1471,6 +1471,7 @@ async fn run_container_job(state: &JobsBridge, req: JobRequest) -> Result<Value,
         builders,
         any_worker: spec.any_worker,
         max_price_usd: max_price,
+        leave_image: false,
     };
     let _slot = state.slots.clone().acquire_owned().await.map_err(|_| {
         ApiError(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "no_bids", "detail": "bridge is shutting down" }))

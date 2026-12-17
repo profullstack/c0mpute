@@ -42,6 +42,22 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "ci_run",
+            "description": "Run the [ci] jobs of a repository's c0mpute.toml on trusted c0mpute builders (docs/ci.md): each job is a container.run job with the tree copied into the workdir. In a git repository it tests HEAD plus uncommitted changes to tracked files, or exactly `ref`. Returns passed plus every job's status, exit code and log tail.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": {"type": "string", "description": "The repository (a directory with c0mpute.toml)"},
+                    "jobs": {"type": "array", "items": {"type": "string"}, "description": "Run these jobs and what they need (default: all)"},
+                    "ref": {"type": "string", "description": "Test exactly this commit"},
+                    "parallel": {"type": "integer", "description": "Jobs at once (default 1)"},
+                    "peers": {"type": "array", "items": {"type": "string"}, "description": "Builder peer ids"},
+                    "any_worker": {"type": "boolean"}
+                },
+                "required": ["dir"]
+            }
+        },
+        {
             "name": "container_run",
             "description": "Run a command in a digest-pinned image (or a build of `build`) on a trusted c0mpute builder, with `input` copied into the workdir, and unpack `outputs` into `dest`. Returns the exit code and log tail.",
             "inputSchema": {
@@ -143,6 +159,7 @@ async fn call(gateway: &str, name: &str, a: &Value) -> Result<String> {
     match name {
         "container_build" => Ok(serde_json::to_string_pretty(&crate::container_cli::mcp_build(a).await?)?),
         "container_run" => Ok(serde_json::to_string_pretty(&crate::container_cli::mcp_run(a).await?)?),
+        "ci_run" => Ok(serde_json::to_string_pretty(&crate::ci_cli::mcp_run(a).await?)?),
         "apps_deploy" => {
             let app_name = s("name").unwrap_or_default();
             let wait = Duration::from_secs(n("wait_secs").unwrap_or(600));
