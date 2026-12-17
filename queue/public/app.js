@@ -10,8 +10,8 @@ let timer = null;
 // undefined = not asked yet, null = signed out, else { role, name, sub, ... } from /v1/whoami.
 let me;
 let uploading = false;
-// The preset chosen on the home page, kept across redraws.
-let chosen = localStorage.getItem('c0q_preset') || 'h264-720p';
+// The preset chosen on the home page, kept across redraws (in memory: this page stores nothing).
+let chosen = 'h264-720p';
 // The page (its hash) on which a preview or receipt is open: it is not redrawn under it.
 let showing = null;
 
@@ -158,7 +158,6 @@ async function home() {
   const pickPreset = document.getElementById('preset');
   if (pickPreset) pickPreset.onchange = () => {
     chosen = pickPreset.value;
-    try { localStorage.setItem('c0q_preset', chosen); } catch {}
     document.getElementById('preset-about').textContent = presets.find((p) => p.name === chosen)?.description || '';
   };
   const drop = document.getElementById('drop');
