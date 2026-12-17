@@ -35,6 +35,10 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   if (file.text !== undefined) {
     return new Response(file.text, { headers: { "content-type": `${file.type}; charset=utf-8`, "cache-control": "no-store", ...INERT } });
   }
+  if (file.base64 !== undefined) {
+    const bytes = new Uint8Array(Buffer.from(file.base64, "base64"));
+    return new Response(bytes, { headers: { "content-type": file.type, "content-length": String(bytes.byteLength), "cache-control": "no-store", ...INERT } });
+  }
   if (!file.src || !SRC.test(file.src)) return bad("no such file", 404);
   const self = `http://127.0.0.1:${env("PORT") || "3000"}${file.src}`;
   let upstream: Response;

@@ -108,7 +108,7 @@ export type Verdict =
   | { verdict: "refused"; labels: Array<{ path: string; val: string; evidence?: string }>; message: string }
   | { verdict: "unchecked"; reason: string };
 
-const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 /** Labels that count: verified, from the pinned DID, positive, unexpired, refused here, about a file we sent. */
 export function acceptedLabels(labels: unknown, cfg: Pick<LabelerConfig, "did" | "publicKey" | "refuse">, sent: Map<string, string>, now = Date.now()): Array<{ path: string; val: string; evidence?: string }> {
@@ -133,16 +133,19 @@ export function acceptedLabels(labels: unknown, cfg: Pick<LabelerConfig, "did" |
  * returns "unchecked" and the caller lets the push through.
  */
 export async function moderatePush(files: PushFile[], cfg: LabelerConfig, f: typeof fetch = fetch): Promise<Verdict> {
-  const inline = files.filter((x): x is PushFile & { text: string } => typeof x.text === "string");
+  const inline = files.flatMap((x) => {
+    const content_b64 = typeof x.text === "string" ? Buffer.from(x.text, "utf8").toString("base64") : x.base64;
+    return content_b64 === undefined ? [] : [{ path: x.path, content_b64 }];
+  });
   if (inline.length === 0) return { verdict: "ok", checked: 0 };
   const sent = new Map<string, string>();
-  for (const x of inline) sent.set(`sha256:${sha256(x.text)}`, x.path);
+  for (const x of inline) sent.set(`sha256:${sha256(Buffer.from(x.content_b64, "base64"))}`, x.path);
   let res: Response;
   try {
     res = await f(`${cfg.url}/api/v1/labels/scan`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${cfg.token}`, "user-agent": "c0mpute-cloud-node-moderation/1 (+https://c0mpute.com)" },
-      body: JSON.stringify({ files: inline.map((x) => ({ path: x.path, content_b64: Buffer.from(x.text, "utf8").toString("base64") })) }),
+      body: JSON.stringify({ files: inline }),
       signal: AbortSignal.timeout(cfg.timeoutMs),
       redirect: "error",
     });

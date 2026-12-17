@@ -37,8 +37,10 @@ c0mpute chat push hosting rm <name> -w
 c0mpute chat push hosting <name> ./site -w       # push a folder of text files (1 MiB in all)
 ```
 
-A folder pushed this way travels inline, so it is text only. For media or big
-folders, run `c0mpute hosting publish <dir> --name <name> --disks auto` on a
+The chat CLI folder command still travels as inline text. MCP/HTTP clients can
+also send binary files as standard base64 in the file's `base64` field (up to
+2 MiB decoded total inline text and binary; text alone is limited to 1 MiB).
+For larger media or folders, run `c0mpute hosting publish <dir> --name <name> --disks auto` on a
 machine that has the files.
 
 MCP (`https://c0mpute.com/api/mcp`, Bearer `c0k_` key) has `hosting_nodes`,

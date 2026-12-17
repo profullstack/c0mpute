@@ -80,6 +80,15 @@ describe("moderatePush", () => {
     expect(Buffer.from(sent.files[0].content_b64, "base64").toString()).toBe("<h1>evil</h1>");
   });
 
+  test("scans and hashes decoded MP4 bytes instead of their base64 representation", async () => {
+    const bytes = Buffer.from([0, 255, 13, 10, 128]);
+    const base64 = bytes.toString("base64");
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const { f, calls } = labeler([label({ uri: `sha256:${digest}`, val: "malware" })]);
+    expect((await moderatePush([{ path: "video.mp4", type: "video/mp4", base64 }], cfg, f)).verdict).toBe("refused");
+    expect(JSON.parse(String(calls[0].init.body)).files).toEqual([{ path: "video.mp4", content_b64: base64 }]);
+  });
+
   test("ignores every label that must not count", async () => {
     const other = await (await import("node:crypto")).generateKeyPairSync("ed25519").privateKey;
     const bad = [

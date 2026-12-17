@@ -13,7 +13,7 @@ export const HOSTING_TOOLS = [
   {
     name: "hosting_push",
     description:
-      "Publish files as a website on the c0mpute network (content-addressed, at least three self-healing copies, served by every gateway). With no node of your own it goes through the shared c0mpute cloud node: free, inline text files only (HTML, CSS, JS, SVG, Markdown), names first come first served, up to 5 sites per account. Your own linked node publishes with `--disks auto` (paid hosts via CoinPay) and also takes c0mpute chat results as `src` (/api/v1/images/<id>, /api/v1/music/<id>[/cover], /api/v1/album/<id>/zip|cover, /api/v1/promo/<id>/video|captions). Pushing the same name again ships a new version. Files are inline text (`text`, up to 1 MiB in all). Returns at once; poll hosting_push_status until it is live, then give the user its url.",
+      "Publish files as a website on the c0mpute network (content-addressed, at least three self-healing copies, served by every gateway). With no node of your own it goes through the shared c0mpute cloud node: free, inline text and binary files (including MP4), names first come first served, up to 5 sites per account. Your own linked node publishes with `--disks auto` (paid hosts via CoinPay) and also takes c0mpute chat results as `src` (/api/v1/images/<id>, /api/v1/music/<id>[/cover], /api/v1/album/<id>/zip|cover, /api/v1/promo/<id>/video|captions). Pushing the same name again ships a new version. For each file supply exactly one of text (UTF-8, up to 1 MiB total), base64 (standard base64, including MP4; up to 2 MiB total decoded inline text + binary), or an owned c0mpute chat result src (linked nodes only). Clients must encode actual file bytes, not invent data; never use a remote URL. Returns at once; poll hosting_push_status until it is live, then give the user its url.",
     inputSchema: {
       type: "object",
       properties: {
@@ -28,6 +28,7 @@ export const HOSTING_TOOLS = [
               type: { type: "string", description: "MIME type" },
               text: { type: "string" },
               src: { type: "string" },
+              base64: { type: "string", description: "Standard padded base64 of local binary file bytes, no data URL. Total decoded inline upload ≤ 2 MiB." },
             },
             required: ["path"],
           },
@@ -70,7 +71,7 @@ export async function hostingTool(name: string, args: Record<string, unknown>, u
       const cloud = await ps.cloudNode();
       return out({
         nodes: (await ps.nodes(userId)).filter((n) => !ps.isCloud(n.id)).map((n) => publicNode(n)),
-        cloud: cloud ? { ...publicNode(cloud), name: "cloud", note: `free, inline text files, up to ${CLOUD_MAX_PUSHES} sites per account` } : null,
+        cloud: cloud ? { ...publicNode(cloud), name: "cloud", note: `free, inline text and binary files, up to ${CLOUD_MAX_PUSHES} sites per account` } : null,
       });
     }
     if (name === "hosting_pushes") {
