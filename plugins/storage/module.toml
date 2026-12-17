@@ -20,7 +20,7 @@
 [module]
 id          = "storage"
 name        = "Storage — Reed-Solomon shard service"
-version     = "0.3.196"
+version     = "0.3.197"
 kind        = "service"
 category    = "data"
 status      = "available"

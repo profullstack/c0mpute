@@ -315,6 +315,8 @@ pub fn request_for(
         builders: opts.builders.clone(),
         any_worker: opts.any_worker,
         max_price_usd: opts.max_price_usd,
+        // CI never needs the image itself, only whether it built.
+        leave_image: true,
         ..Default::default()
     };
     if runs && job.checkout.unwrap_or(true) {
