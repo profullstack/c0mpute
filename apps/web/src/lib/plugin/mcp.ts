@@ -12,7 +12,7 @@
 
 export const PLUGIN_SCOPE = "account:read";
 export const PLUGIN_PROTOCOL = "2025-06-18";
-export const PLUGIN_VERSION = "1.0.0";
+export const PLUGIN_VERSION = "1.1.0";
 const MAX_ROWS = 100;
 
 type Row = Record<string, unknown>;

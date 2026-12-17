@@ -1,28 +1,44 @@
 # The ChatGPT and Codex plugin
 
-Issue #841. It lets someone ask ChatGPT or Codex about their c0mpute account.
-**It is not published until OpenAI's portal says it is.**
+The official remote MCP endpoint is **https://c0mpute.com/api/plugin/mcp**.
+It exposes the canonical c0mpute MCP tool catalog after OAuth 2.1 authorization.
+**It is not published in OpenAI's plugin directory until OpenAI's portal says it is.**
+
+## Install and use
+
+- ChatGPT: add a custom MCP connector for the URL above (Streamable HTTP, OAuth).
+- Codex: `codex mcp add c0mpute --url https://c0mpute.com/api/plugin/mcp`, then `codex mcp login c0mpute`.
+- Claude Code: `claude mcp add --transport http c0mpute https://c0mpute.com/api/plugin/mcp`.
+
+The first request advertises `mcp` using the plugin's RFC 9728 metadata.
+Sign in, review the full permissions and approve. No API key needs to be pasted.
+Disconnect/revoke an existing account:read connection and explicitly authorize
+the mcp scope to upgrade; old read-only keys never gain write access silently.
 
 ## What it can do
 
-Five tools at `https://c0mpute.com/api/plugin/mcp`, all read only:
+`mcp` uses the exact same authorized dispatcher and live registry as `/api/mcp`,
+including hosting CRUD, conversations, model inference, promo media, rentals,
+GPU/workload and fleet management, workspaces, sandboxes, databases, live streams,
+and all other tools wired into that registry. Discover tools using `tools/list`;
+the catalog automatically follows future additions there. Account, operator,
+billing, and explicit charge-confirmation checks remain unchanged.
+Do not weaken those checks merely to expose a tool.
 
-| Tool | Answers |
-|---|---|
-| `get_fleet` | which of your nodes are online, and what they earned |
-| `get_workloads` | machines and GPUs you rent, and fine-tuning jobs |
-| `get_hosted_sites` | websites you host |
-| `find_gpus` | cloud GPUs available now, with prices |
-| `get_balance` | your spendable balance |
+Example: upload HTML or an MP4 using `hosting_push` with actual inline file bytes
+(`base64` for binary, 2 MiB combined decoded limit), select `node: "cloud"` for
+free hosting, and poll `hosting_push_status` until live. The returned url is the
+public gateway link. Only publish files the person actually authorized.
 
-It is not `/api/mcp`, which can rent machines, run commands and spend money.
-Signing in to the plugin grants the `account:read` scope alone, which no other
-route accepts. Each result is built from a list of named fields
-(`apps/web/src/lib/plugin/mcp.ts`), because a rental's own record contains its
-login password. Keep both when adding a tool.
+`account:read` remains restricted to the five existing redacted tools:
+`get_fleet`, `get_workloads`, `get_hosted_sites`, `find_gpus`, `get_balance`.
+Ordinary API keys retain the old read-only plugin behavior; legacy scope-less
+OAuth keys cannot acquire full access through this endpoint. Full keys still work on the original `/api/mcp` as before.
 
-`find_gpus` is marked `openWorldHint: true`: it reads live listings from
-outside marketplaces. The other four read only the person's own account.
+This unifies existing **remote MCP** functionality. CLI-only operations, local
+signing-identity operations (e.g. `c0mpute apps mcp`), and the separate tenant
+queue MCP do not magically become remote tools; each needs its own supported,
+authenticated service integration to achieve full CLI/REST parity.
 
 ## Build the ZIP
 

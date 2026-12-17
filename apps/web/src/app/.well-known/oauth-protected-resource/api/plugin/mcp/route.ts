@@ -3,7 +3,7 @@ import { json, siteUrl } from "@/lib/chat/server";
 
 export const dynamic = "force-dynamic";
 
-/** RFC 9728 for the read-only plugin server: its keys need "account:read" and nothing else. */
+/** RFC 9728 for the official plugin: explicit mcp scope for full access, account:read for legacy read-only access. */
 export function GET() {
   return json(pluginResourceMetadata(siteUrl()), 200, { ...CORS, "cache-control": "public, max-age=3600" });
 }
