@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, readdir, rm, stat, statfs, writeFile } from 'node:fs/promises';
-import { cpus, hostname, totalmem, tmpdir } from 'node:os';
+import { cpus, freemem, hostname, totalmem, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BundleError, buildMaster, checkBundle } from './hls.ts';
 import { ALLOWED_FORMATS, HLS_MASTER, PROTOCOL, findPreset, hlsRenditionArgs, presetId, runnablePresets, type Preset } from './presets.ts';
@@ -123,7 +123,9 @@ export async function runWorker(opts: WorkerOpts) {
     await Promise.all([readOut, readErr]);
     if (timer) clearTimeout(timer);
     signal?.removeEventListener('abort', kill);
-    return { code, out, err, timedOut };
+    // An encoder's own banner (SVT-AV1 prints one at any log level) is not an error message.
+    err = err.split('\n').filter((l) => !/^Svt\[(info|warn)\]/.test(l)).join('\n').trim();
+    return { code, out, err, timedOut, killedBy: proc.signalCode ?? (code === 137 ? 'SIGKILL' : null) };
   }
 
   async function probe(path: string, signal?: AbortSignal) {
@@ -207,6 +209,10 @@ export async function runWorker(opts: WorkerOpts) {
       if (fs.bavail * fs.bsize < lease.input.size_bytes * preset.diskFactor + 200 * 1024 * 1024) {
         throw new JobError('insufficient_disk', 'not enough temporary disk on this worker');
       }
+      // Better to hand the job back than to be killed halfway through it.
+      if (preset.minMemoryMb && freemem() < preset.minMemoryMb * 1024 * 1024) {
+        throw new JobError('insufficient_memory', `this worker has less than the ${preset.minMemoryMb} MiB free that ${presetId(preset)} needs right now`);
+      }
 
       job.stage = 'downloading';
       let t = performance.now();
@@ -276,8 +282,12 @@ export async function runWorker(opts: WorkerOpts) {
         );
         if (signal.aborted) return false;
         if (run.timedOut) throw new JobError('timeout', `transcode exceeded the ${lease.limits.max_runtime_seconds} second limit`);
+        // Killed from outside with nothing said: the kernel or the memory cap, not the media.
+        if (run.code !== 0 && run.killedBy && !run.err) {
+          throw new JobError('encoder_killed', `the encoder was stopped by the system (${run.killedBy}), usually for lack of memory on this worker`);
+        }
         if (run.code !== 0) {
-          const tail = scrub(run.err, 600).replaceAll(dir, '');
+          const tail = scrub(run.err.slice(-600), 600).replaceAll(dir, '');
           const corrupt = /Invalid data found when processing input|moov atom not found|could not find codec parameters|does not contain any stream|Output file .* does not contain|Error opening input/i.test(run.err);
           throw new JobError(corrupt ? 'corrupt_input' : 'transcode_failed', tail || `ffmpeg exited ${run.code}`);
         }
@@ -385,7 +395,9 @@ export async function runWorker(opts: WorkerOpts) {
   // Carry only the presets this FFmpeg build can encode: the coordinator routes by this list.
   const enc = await exec([ffmpeg, '-hide_banner', '-encoders']).catch(() => null);
   const encoders = parseEncoders(enc?.out ?? '');
-  const carried = runnablePresets(encoders).map(presetId).filter((id) => !opts.presets || opts.presets.includes(id));
+  // One encode may use the per-transcode cap when there is one, else what the machine has.
+  const memoryMb = opts.memoryMb ?? Math.floor(totalmem() / 1024 ** 2);
+  const carried = runnablePresets(encoders, memoryMb).map(presetId).filter((id) => !opts.presets || opts.presets.includes(id));
   if (!carried.length) throw new Error(`${ffmpeg} has none of the encoders any preset needs (libx264, libsvtav1, libx265, aac)`);
   const wanted = ['libx264', 'libx265', 'libsvtav1', 'aac'];
   let enrolled: any;

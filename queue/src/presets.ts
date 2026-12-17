@@ -36,7 +36,16 @@ export interface Preset {
   renditions?: Rendition[];
   /** Temporary disk a worker needs, as a multiple of the input size. */
   diskFactor: number;
+  /** Memory one encode of this preset needs free, MiB. Zero: no more than any transcode. */
+  minMemoryMb: number;
 }
+
+/**
+ * A 3840x2160 SVT-AV1 encode with these settings peaked at 2.6 GiB on a one second clip
+ * (FFmpeg 9.0.1, SVT-AV1, 1 and 4 threads). Longer inputs hold more frames, so workers are asked
+ * for a little over twice that. The same floor is used for 4K HEVC, which was not measured.
+ */
+const MEMORY_4K_MB = 6144;
 
 const h264 = (height: number, crf: number, audio: string): Preset => ({
   name: `h264-${height}p`,
@@ -55,6 +64,7 @@ const h264 = (height: number, crf: number, audio: string): Preset => ({
   requires: ['libx264', 'aac'],
   expect: { vcodec: 'h264', height },
   diskFactor: 3,
+  minMemoryMb: 0,
 });
 
 const KEYFRAME_INTERVAL = '60';
@@ -81,6 +91,7 @@ const contractAbr = (name: string, encoder: 'libx264' | 'libx265', vcodec: strin
   expect: { vcodec, height, width },
   contract: name,
   diskFactor: 3,
+  minMemoryMb: height >= 2160 ? MEMORY_4K_MB : 0,
 });
 
 /** Contract AV1 on SVT-AV1: constant quality with the contract bitrate as a ceiling (CRF rejects a target). */
@@ -102,6 +113,7 @@ const contractAv1 = (name: string, width: number, height: number, bps: number): 
   expect: { vcodec: 'av1', height, width },
   contract: name,
   diskFactor: 4,
+  minMemoryMb: MEMORY_4K_MB,
 });
 
 /** The contract's HLS ladder: four H.264 renditions on one timeline with 6 second segments. */
@@ -127,6 +139,7 @@ const hls: Preset = {
   renditions: HLS_LADDER,
   // Four renditions on disk, then the ZIP beside them.
   diskFactor: 8,
+  minMemoryMb: 0,
 };
 
 /** FFmpeg arguments for one HLS rendition, written into `dir` (after the input, before nothing else). */
@@ -173,10 +186,13 @@ export function findPreset(name: string, version?: number | null): Preset | unde
   return all.find((p) => p.version === version);
 }
 
-/** The presets a machine with these FFmpeg encoders can run. A worker enrolls only these. */
-export function runnablePresets(encoders: Iterable<string>): Preset[] {
+/**
+ * The presets a machine with these FFmpeg encoders, and this much memory for one encode, can
+ * run. A worker enrolls only these, and the coordinator leases by that list.
+ */
+export function runnablePresets(encoders: Iterable<string>, memoryMb = Infinity): Preset[] {
   const have = new Set(encoders);
-  return PRESETS.filter((p) => p.requires.every((e) => have.has(e)));
+  return PRESETS.filter((p) => p.requires.every((e) => have.has(e)) && p.minMemoryMb <= memoryMb);
 }
 
 /** What a client needs to choose a preset: no FFmpeg arguments. */
@@ -193,6 +209,7 @@ export function presetInfo(p: Preset) {
     width: p.expect.width ?? null,
     height: p.expect.height,
     requires_encoders: p.requires,
+    min_memory_mb: p.minMemoryMb,
     contract: p.contract ?? null,
     ...(p.renditions ? { renditions: p.renditions.map((r) => ({ width: r.width, height: r.height, video_kbps: r.video, audio_kbps: r.audio })), segment_seconds: HLS_SEGMENT_SECONDS } : {}),
   };
