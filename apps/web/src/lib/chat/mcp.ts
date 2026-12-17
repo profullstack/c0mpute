@@ -25,6 +25,7 @@ import { GRID_TOOL_NAMES, GRID_TOOLS, gridTool } from "../grid/mcp";
 import type { GridService } from "../grid/service";
 import type { SandboxService } from "../sandbox/service";
 import { EXPERTS_TOOL_NAMES, EXPERTS_TOOLS, expertsTool, type ExpertsMcpDeps } from "../experts/mcp";
+import { DECIDE_TOOL_NAMES, DECIDE_TOOLS, decideTool, type DecideDeps } from "../ai/decide";
 import { RENTAL_TOOL_NAMES, RENTAL_TOOLS, rentalTool } from "../rentals/mcp";
 import { GPU_TOOL_NAMES, GPU_TOOLS, gpuTool } from "../gpu-cloud/mcp";
 import type { GpuService } from "../gpu-cloud/service";
@@ -161,6 +162,8 @@ export type McpCtx = {
   grid?: GridService;
   /** The Experts store (list_experts, ask_expert, experts_status), when wired. */
   experts?: ExpertsMcpDeps;
+  /** Typed decisions (decide), when wired: the text call and an idempotency-key maker. */
+  decide?: DecideDeps & { newIdem: () => string };
   /** Rent-a-shell / rent-a-desktop (DIP 0038). */
   rentals?: RentalsService;
   /** The caller's IP bucket (chat/server clientIp): the second key a desktop's free minutes count against. */
@@ -230,7 +233,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "c0mpute", title: "c0mpute", version: "1.1.0" },
         instructions:
-          "c0mpute is a peer-to-peer network of everyday computers. hosting_push publishes a website (inline HTML/CSS/JS files) on the network with at least three self-healing copies, free through the shared cloud node when the person has no node of their own; poll hosting_push_status until it is live and give them the url (https://gateway.c0mpute.com/s/<site_id>/). hosting_pushes lists their sites, hosting_push_rm takes one down. chat asks open models on the network (list_models first); with chat plugins on (chat_plugins_list / chat_plugins_add / chat_plugins_update / chat_plugins_remove: any remote MCP server, sign-in by link or an API key) those models can use the plugins' tools. promo_video makes a promo video of a website; poll promo_status. gallery_submit lists something built on c0mpute in the c0mpute gallery (free with the badge or after a 30-day queue, or priority via a CoinPay checkout link); gallery_status follows it. live_stream_create makes a live stream (RTMP server + key for OBS or PairUX, and a watch link); live_streams lists them; live_stream_end deletes one. list_experts / ask_expert reach the c0mpute Experts (security analyst, sales coach, automation engineer, legal info, tax info): the first question starts a 90-day free trial per CoinPay account.",
+          "c0mpute is a peer-to-peer network of everyday computers. hosting_push publishes a website (inline HTML/CSS/JS files) on the network with at least three self-healing copies, free through the shared cloud node when the person has no node of their own; poll hosting_push_status until it is live and give them the url (https://gateway.c0mpute.com/s/<site_id>/). hosting_pushes lists their sites, hosting_push_rm takes one down. chat asks open models on the network (list_models first); with chat plugins on (chat_plugins_list / chat_plugins_add / chat_plugins_update / chat_plugins_remove: any remote MCP server, sign-in by link or an API key) those models can use the plugins' tools. promo_video makes a promo video of a website; poll promo_status. gallery_submit lists something built on c0mpute in the c0mpute gallery (free with the badge or after a 30-day queue, or priority via a CoinPay checkout link); gallery_status follows it. live_stream_create makes a live stream (RTMP server + key for OBS or PairUX, and a watch link); live_streams lists them; live_stream_end deletes one. decide answers typed questions (choice, score, bool) about a state with vote-share confidence instead of text. list_experts / ask_expert reach the c0mpute Experts (security analyst, sales coach, automation engineer, legal info, tax info): the first question starts a 90-day free trial per CoinPay account.",
       });
     case "ping":
       return ok(id, {});
@@ -240,7 +243,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
       return null;
     }
     case "tools/list":
-      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.sandboxes ? SANDBOX_TOOLS : []), ...(ctx.grid ? GRID_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.train ? TRAIN_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
+      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.sandboxes ? SANDBOX_TOOLS : []), ...(ctx.grid ? GRID_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.decide ? DECIDE_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.train ? TRAIN_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
     case "tools/call": {
       const name = params.name as string;
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -291,6 +294,11 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         if (LIVE_TOOL_NAMES.has(name)) {
           if (!ctx.live) return fail(id, -32602, `unknown tool: ${name}`);
           const r = await liveTool(name, args, { id: ctx.user.id, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.live);
+          return ok(id, text(r.text, r.isError));
+        }
+        if (DECIDE_TOOL_NAMES.has(name)) {
+          if (!ctx.decide) return fail(id, -32602, `unknown tool: ${name}`);
+          const r = await decideTool(args, ctx.decide, ctx.decide.newIdem);
           return ok(id, text(r.text, r.isError));
         }
         if (EXPERTS_TOOL_NAMES.has(name)) {

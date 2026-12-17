@@ -2,7 +2,10 @@ import { handleRpc } from "@/lib/chat/mcp";
 import { serviceCtx } from "@/lib/store/server";
 import { CORS } from "@/lib/chat/oauth";
 import { addPlugin, catalogFor, connectLink, hasEnabledPlugins, readPatch, runPluginChat, updatePlugin } from "@/lib/chat/plugins";
+import { randomBytes } from "node:crypto";
 import { gallery } from "@/lib/gallery/server";
+import { aiTextDeps } from "@/lib/ai/server";
+import { aiText } from "@/lib/ai/text";
 import { experts } from "@/lib/experts/catalog";
 import { expertPriceUsd, expertsConfig } from "@/lib/experts/config";
 import { expertAnswer, expertsService } from "@/lib/experts/server";
@@ -64,7 +67,7 @@ export async function handleFullMcp(req: Request, user: AuthorizedUser, plugin =
     run: runPluginChat,
   };
   const out = (await Promise.all(batch.map(async (m) => {
-    const result = await handleRpc(m, { user, upstream, push: pushStore(), plugins, signal: req.signal, convos: convoStore(), jobs: { record: (u, k, j) => recordJob(u, k, j), owns: ownsJob }, gallery: gallery(), experts: { list: () => experts(), price: (m) => expertPriceUsd(m.pricing.monthly_usd, expertsConfig()), ask: expertAnswer, status: (u) => expertsService().status(u), startTrial: (u) => expertsService().startTrial(u) }, fleet: fleetDeps(user), network: networkDeps(user), workspace: { connectList, start: startRun, view: (u, i, a) => workspaceService().view(u, i, a) }, sandboxes: sandboxService(), sandboxExtras: { processes: sandboxProcesses(), tokens: sandboxTokens() }, grid: gridService(), live: { store: liveStore(), site: siteUrl() }, rentals: rentalsService(), ip: clientIp(req), gpus: gpuService(), train: trainService(), marketers: marketerService(), builders: builderService(), doofbox: doofboxService(), dbadmins: dbadminService(), dbml: { service: dbmlService(), rules: () => staticAnswer("rules"), syntax: () => String(staticAnswer("syntax")) }, tools: { caller: callerFor(user, { mcp: true }), deps: toolDeps() }, store: serviceCtx(user), mosh: moshEnabled(env) ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }) : null });
+    const result = await handleRpc(m, { user, upstream, push: pushStore(), plugins, signal: req.signal, convos: convoStore(), jobs: { record: (u, k, j) => recordJob(u, k, j), owns: ownsJob }, gallery: gallery(), decide: { ask: (b) => aiText(aiTextDeps(), { id: user.id, coinpay_sub: user.coinpay_sub ?? null }, b), newIdem: () => randomBytes(12).toString("base64url") }, experts: { list: () => experts(), price: (m) => expertPriceUsd(m.pricing.monthly_usd, expertsConfig()), ask: expertAnswer, status: (u) => expertsService().status(u), startTrial: (u) => expertsService().startTrial(u) }, fleet: fleetDeps(user), network: networkDeps(user), workspace: { connectList, start: startRun, view: (u, i, a) => workspaceService().view(u, i, a) }, sandboxes: sandboxService(), sandboxExtras: { processes: sandboxProcesses(), tokens: sandboxTokens() }, grid: gridService(), live: { store: liveStore(), site: siteUrl() }, rentals: rentalsService(), ip: clientIp(req), gpus: gpuService(), train: trainService(), marketers: marketerService(), builders: builderService(), doofbox: doofboxService(), dbadmins: dbadminService(), dbml: { service: dbmlService(), rules: () => staticAnswer("rules"), syntax: () => String(staticAnswer("syntax")) }, tools: { caller: callerFor(user, { mcp: true }), deps: toolDeps() }, store: serviceCtx(user), mosh: moshEnabled(env) ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }) : null });
     return plugin && m.method === "tools/list" ? withMcpOAuthMetadata(result) : result;
   }))).filter(Boolean);
   if (out.length === 0) return new Response(null, { status: 202, headers: CORS });
