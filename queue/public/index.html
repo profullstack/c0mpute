@@ -28,7 +28,7 @@
   <p class="lead">The queue is a waiting line for background jobs on the c0mpute network. You hand it a batch of work and leave. Each job runs as soon as a machine has a free slot, and every job ends with its own outcome: finished, failed with the reason, or canceled.</p>
 
   <h2>What runs on it</h2>
-  <p>Today it runs one kind of job: converting video and audio files with FFmpeg. One job is one file in and one MP4 out, in the size you pick (<span data-presets>h264-480p, h264-720p or h264-1080p</span>). You can submit up to <span data-lim="max_group_jobs">100</span> files at once.</p>
+  <p>Today it runs one kind of job: converting video and audio files with FFmpeg. One job is one file in and one result out, an MP4 or an HLS bundle in a ZIP, as you pick (<span data-presets>h264-480p, h264-720p or h264-1080p</span>). You can submit up to <span data-lim="max_group_jobs">100</span> files at once.</p>
   <p class="dim">This is a pilot. Other c0mpute work, such as chat, images, music and hosted apps, has its own waiting lines and does not go through this queue yet.</p>
 
   <h2>How a job moves</h2>
@@ -39,7 +39,7 @@
     <li><b>Run.</b> The worker downloads the file, converts it and uploads the result. The result's size and checksum are checked before the job is marked finished.</li>
     <li><b>Download.</b> Each result is ready as soon as its job finishes, while the others are still running. Results are kept for <span data-lim="retention_days">7</span> days.</li>
   </ol>
-  <p>If a worker disappears in the middle of a job, its loan runs out and another machine takes the job over. A job gets up to <span data-lim="max_attempts">3</span> tries. A file that is broken or not a video fails at once and tells you why. You can cancel what has not finished and rerun what failed.</p>
+  <p>If a worker disappears in the middle of a job, its loan runs out and another machine takes the job over. A job gets up to <span data-lim="max_attempts">3</span> tries. A file that is broken or not a video fails at once and tells you why. You can cancel what has not finished and rerun what failed. Before you submit, the queue shows what the batch is quoted at; that figure is also the most the batch and its retries can come to. Nothing is charged.</p>
 
   <h2>How machines take part</h2>
   <div class="parts">
@@ -63,14 +63,14 @@ c0q fetch &lt;group&gt; -o out/                    # download what has finished<
   <p><b>From your own code.</b> The same key works on the HTTP API. The limits need no key:</p>
   <pre><code>curl __ORIGIN__/v1/limits
 curl -H "Authorization: Bearer &lt;api key&gt;" __ORIGIN__/v1/groups</code></pre>
-  <p><b>From an AI agent.</b> Point it at the MCP endpoint <code>__ORIGIN__/mcp</code> with the same key as the Bearer token. It can upload, submit, check on jobs later and fetch results.</p>
+  <p><b>From an AI agent.</b> Point it at the MCP endpoint <code>__ORIGIN__/mcp</code> with the same key as the Bearer token. It can upload, get a quote, submit, check on jobs later, retry, fetch or preview results and read receipts.</p>
 </section>
 
 <dialog id="confirm">
   <form method="dialog">
     <p id="confirm-text"></p>
     <menu>
-      <button value="no" class="ghost">Keep running</button>
+      <button value="no" class="ghost" id="confirm-no">Keep running</button>
       <button value="yes" class="danger" id="confirm-yes">Cancel jobs</button>
     </menu>
   </form>

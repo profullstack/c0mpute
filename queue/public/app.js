@@ -1,4 +1,5 @@
-// c0mpute queue PWA: drop videos to convert them, follow every job, download each result.
+// c0mpute queue PWA: pick a preset, see the quote, drop videos, follow every job, then watch,
+// download, retry or cancel each one and read its receipt.
 import { md5File } from '/md5.js';
 const view = document.getElementById('view');
 const how = document.getElementById('how');
@@ -9,6 +10,10 @@ let timer = null;
 // undefined = not asked yet, null = signed out, else { role, name, sub, ... } from /v1/whoami.
 let me;
 let uploading = false;
+// The preset chosen on the home page, kept across redraws.
+let chosen = localStorage.getItem('c0q_preset') || 'h264-720p';
+// The page (its hash) on which a preview or receipt is open: it is not redrawn under it.
+let showing = null;
 
 // The page signs in with c0mpute and keeps an httpOnly session cookie. Keys once kept in the
 // browser, and the old #key= links, are dropped.
@@ -21,6 +26,15 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const dur = (s) => (s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
 const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
 const ago = (t) => `${dur((Date.now() - new Date(t).getTime()) / 1000)} ago`;
+const usd = (s) => `$${String(s).replace(/(\.\d\d\d*?)0+$/, '$1')}`;
+/** One line about what a preset makes, from the published metadata. */
+const presetLine = (p) => (p.kind === 'hls-bundle'
+  ? `HLS, ${p.renditions.map((r) => `${r.height}p`).join(' / ')}, one ZIP`
+  : `${p.video_codec.toUpperCase()} ${p.height}p ${p.ext.toUpperCase()}`);
+/** What was made, from a result's media description. */
+const mediaLine = (m) => (m.container === 'hls'
+  ? `HLS ${(m.renditions || []).map((r) => `${r.height}p`).join(' / ')} · ${m.segments} segments`
+  : `${m.width || '?'}×${m.height || '?'} ${esc(m.vcodec || '')}`);
 
 async function api(method, path, body, headers = {}) {
   const r = await fetch(path, {
@@ -59,7 +73,8 @@ function limitsCard(lim) {
   return lim ? `<h2>Published limits</h2><div class="card dim">
       Input up to ${mb(lim.limits.max_input_bytes)} · runtime up to ${dur(lim.limits.max_runtime_seconds)} · results kept ${lim.limits.retention_days} days<br>
       Up to ${lim.limits.max_group_jobs} jobs per group · ${lim.limits.max_attempts} attempts per job<br>
-      Presets: ${lim.presets.map((p) => esc(p.id)).join(', ')}</div>` : '';
+      Presets: ${lim.presets.map((p) => esc(p.id)).join(', ')}<br>
+      ${lim.pricing.priced ? 'Jobs are quoted before you submit, and you set the most a batch may come to.' : 'Jobs are not priced.'} Nothing is charged.</div>` : '';
 }
 
 /** Signed out: what this is, one button, and the explanation underneath. */
@@ -86,11 +101,16 @@ function pending() {
 
 async function home() {
   const op = me.role === 'operator';
-  const [{ groups }, ov, tn] = await Promise.all([api('GET', '/v1/groups'), op ? api('GET', '/v1/admin/overview') : null, op ? api('GET', '/v1/admin/tenants') : null]);
+  const [{ groups }, ov, tn, lim] = await Promise.all([api('GET', '/v1/groups'), op ? api('GET', '/v1/admin/overview') : null, op ? api('GET', '/v1/admin/tenants') : null, loadLimits()]);
+  const presets = lim ? lim.presets : [];
+  if (presets.length && !presets.some((p) => p.name === chosen)) chosen = presets[0].name;
+  const now = presets.find((p) => p.name === chosen);
   let html = me.role === 'tenant' ? `<h1>Convert videos</h1>
+    <p><label for="preset">Convert to </label><select id="preset">${presets.map((p) => `<option value="${esc(p.name)}"${p.name === chosen ? ' selected' : ''}>${esc(p.name)}: ${esc(presetLine(p))}</option>`).join('')}</select></p>
+    <p class="dim" id="preset-about">${now ? esc(now.description) : ''}</p>
     <label class="drop" id="drop" for="pick">
       <input id="pick" type="file" accept="video/*,audio/*,.mkv,.mov,.mp4,.webm,.avi" multiple hidden>
-      <b>Drop videos here</b><span>or click to choose files · converted to H.264 720p MP4</span>
+      <b>Drop videos here</b><span>or click to choose files</span>
     </label>
     <div id="up"></div>` : '';
   if (ov) {
@@ -135,6 +155,12 @@ async function home() {
     const k = await api('POST', '/v1/keys', { label: 'web' });
     document.getElementById('keyout').innerHTML = `<pre>${esc(k.api_key)}</pre><p class="dim">Copy it now. It is not shown again.</p>`;
   };
+  const pickPreset = document.getElementById('preset');
+  if (pickPreset) pickPreset.onchange = () => {
+    chosen = pickPreset.value;
+    try { localStorage.setItem('c0q_preset', chosen); } catch {}
+    document.getElementById('preset-about').textContent = presets.find((p) => p.name === chosen)?.description || '';
+  };
   const drop = document.getElementById('drop');
   if (drop) {
     document.getElementById('pick').onchange = (e) => upload([...e.target.files]);
@@ -167,7 +193,7 @@ async function upload(files) {
       const inp = await api('POST', '/v1/inputs', { filename: f.name, size_bytes: f.size, md5, content_type: f.type || undefined });
       await put(inp.upload.url, f, (p) => say(i, `uploading ${Math.round(p * 100)}%`, 0.2 + p * 0.8));
       await api('POST', `/v1/inputs/${inp.input_id}/finalize`);
-      jobs.push({ input_id: inp.input_id, preset: 'h264-720p' });
+      jobs.push({ input_id: inp.input_id, preset: chosen });
       say(i, 'uploaded', 1);
     } catch (e) {
       failed++;
@@ -177,9 +203,34 @@ async function upload(files) {
   uploading = false;
   if (!jobs.length) { up.insertAdjacentHTML('beforeend', `<p><button id="again">Try again</button></p>`); document.getElementById('again').onclick = route; return; }
   const name = files.length === 1 ? files[0].name : `${jobs.length} videos, ${new Date().toLocaleString()}`;
-  const g = await api('POST', '/v1/groups', { name, jobs }, { 'idempotency-key': `web-${crypto.randomUUID()}` });
+  // Quote first. The quote's total becomes the most this batch, and any retry of it, may come to.
+  const batch = crypto.randomUUID();
+  let q;
+  try {
+    q = await api('POST', '/v1/quotes', { jobs }, { 'idempotency-key': `web-quote-${batch}` });
+  } catch (e) {
+    up.insertAdjacentHTML('beforeend', `<div class="card err">Could not get a quote: ${esc(e.message)}</div><p><button id="again">Back</button></p>`);
+    document.getElementById('again').onclick = route;
+    return;
+  }
+  if (q.total_micros > 0) {
+    const go = await ask(`These ${jobs.length} job${jobs.length === 1 ? '' : 's'} are quoted at ${usd(q.total_usd)}. Nothing is charged: it is a quote, and it is the most this batch and its retries can come to. Submit?`, 'Submit', 'Not now');
+    if (!go) { route(); return; }
+  }
+  const g = await api('POST', '/v1/groups', { name, jobs, quote_id: q.quote_id, max_cost_usd: q.total_usd }, { 'idempotency-key': `web-${batch}` });
   location.hash = `#/g/${g.id}`;
   if (failed) alert(`${failed} file(s) could not be uploaded; the other ${jobs.length} are converting.`);
+}
+
+/** Ask a yes/no question in the page's own dialog. */
+function ask(text, yes, no) {
+  return new Promise((resolve) => {
+    document.getElementById('confirm-text').textContent = text;
+    document.getElementById('confirm-yes').textContent = yes;
+    document.getElementById('confirm-no').textContent = no;
+    dialog.onclose = () => resolve(dialog.returnValue === 'yes');
+    dialog.showModal();
+  });
 }
 
 /** PUT with upload progress (fetch cannot report it). */
@@ -201,10 +252,18 @@ function jobCard(j) {
   if (j.error && j.state !== 'succeeded') body += `<div class="err"><b>${esc(j.error.code)}</b> ${esc(String(j.error.message || '').slice(0, 300))}</div>`;
   if (j.state === 'succeeded') {
     const m = j.result.media || {};
-    body = `<div class="row"><span class="dim">${mb(j.result.size_bytes)} · ${m.width || '?'}×${m.height || '?'} ${esc(m.vcodec || '')}${j.result.expired ? ' · expired' : ` · kept until ${new Date(j.result.expires_at).toLocaleDateString()}`}</span>
-      ${j.result.expired ? '' : `<button class="small" data-dl="${esc(j.id)}">Download</button>`}</div>`;
+    body = `<div class="row"><span class="dim">${mb(j.result.size_bytes)} · ${mediaLine(m)}${j.result.expired ? ' · expired' : ` · kept until ${new Date(j.result.expires_at).toLocaleDateString()}`}</span>
+      ${j.result.expired ? '' : `<span><button class="ghost small" data-pv="${esc(j.id)}">Preview</button> <button class="small" data-dl="${esc(j.id)}">Download</button></span>`}</div>
+      <div class="dim mono">md5 ${esc(j.result.md5)}</div>`;
   }
-  if (j.rerun_job_id) body += `<div class="dim">Rerun as <span class="mono">${esc(j.rerun_job_id)}</span></div>`;
+  const acts = [];
+  if (j.state === 'queued' || j.state === 'running') acts.push(`<button class="danger small" data-cancel="${esc(j.id)}">Cancel</button>`);
+  if ((j.state === 'failed' || j.state === 'canceled') && !j.rerun_job_id) acts.push(`<button class="ghost small" data-retry="${esc(j.id)}">Retry</button>`);
+  if (j.state !== 'queued' && j.state !== 'running') acts.push(`<button class="ghost small" data-receipt="${esc(j.id)}">Receipt</button>`);
+  if (acts.length) body += `<p>${acts.join(' ')}</p>`;
+  body += `<div data-panel="${esc(j.id)}"></div>`;
+  if (j.rerun_job_id) body += `<div class="dim">Run again as <span class="mono">${esc(j.rerun_job_id)}</span></div>`;
+  if (j.cost.quoted_micros) body += `<div class="dim">Quoted ${usd(j.cost.quoted_usd)} · nothing charged</div>`;
   const hist = j.attempts ? `<details data-att="${esc(j.id)}"><summary>Attempt history (${j.attempts})</summary><div class="dim">Loading…</div></details>` : '';
   return `<div class="card"><div class="row"><b>${esc(j.filename || j.input_id)}</b><span class="state ${j.state}">${j.state}</span></div>
     <div class="dim mono">${esc(j.preset)} · ${esc(j.id)}</div>${body}${hist}</div>`;
@@ -222,6 +281,8 @@ async function group(id) {
     <div class="dim mono">${esc(g.id)} · submitted ${ago(g.created_at)}${g.rerun_of ? ` · rerun of <a href="#/g/${esc(g.rerun_of)}">${esc(g.rerun_of)}</a>` : ''}</div>
     ${chips(c)}${bar(c, g.job_count)}
     <p class="dim">${g.done ? 'Every job has finished.' : `${open} unfinished`}${c.queued ? ` · oldest queued ${dur(g.oldest_queued_age_seconds)}` : ''}${g.next_eligible_at ? ` · next retry ${new Date(g.next_eligible_at).toLocaleTimeString()}` : ''}</p>
+    <p class="dim">${g.cost.chain_quoted_micros ? `Quoted ${usd(g.cost.chain_quoted_usd)} with retries${g.cost.max_cost_usd ? `, at most ${usd(g.cost.max_cost_usd)}` : ''} · ` : ''}Nothing is charged. <a href="#" id="greceipt">Receipt for this group</a></p>
+    <div id="gpanel"></div>
     <p>${c.succeeded ? `<button id="dlall">Download ${c.succeeded === 1 ? 'the result' : `all ${c.succeeded} results`}</button> ` : ''}${open ? `<button class="danger small" id="cancel">Cancel ${open} unfinished</button> ` : ''}${c.failed + c.canceled ? `<button class="ghost small" id="rerun">Rerun ${c.failed + c.canceled} failed or canceled</button>` : ''}</p>
     ${[...g.jobs].sort((a, b) => order[a.state] - order[b.state] || a.index - b.index).map(jobCard).join('')}`;
 
@@ -236,6 +297,58 @@ async function group(id) {
   view.querySelectorAll('[data-dl]').forEach((b) => (b.onclick = async () => {
     const r = await api('POST', `/v1/jobs/${b.dataset.dl}/result-url`);
     location.href = r.url;
+  }));
+  const panel = (id) => view.querySelector(`[data-panel="${id}"]`);
+  const hold = () => { showing = location.hash; clearTimeout(timer); };
+  const fail = (el, e) => { el.innerHTML = `<div class="err">${esc(e.message)}</div>`; };
+  view.querySelectorAll('[data-pv]').forEach((b) => (b.onclick = async () => {
+    const el = panel(b.dataset.pv);
+    hold(b.dataset.pv);
+    try {
+      const p = await api('POST', `/v1/jobs/${b.dataset.pv}/preview-url`);
+      const v = Object.assign(document.createElement('video'), { controls: true, playsInline: true, preload: 'metadata' });
+      v.style.maxWidth = '100%';
+      // HLS plays where the browser plays it natively; nothing is loaded from anywhere else to add it.
+      if (p.kind === 'hls' && !v.canPlayType('application/vnd.apple.mpegurl')) {
+        el.innerHTML = `<div class="dim">This browser does not play HLS by itself. Open the playlist in a player that does (Safari, VLC, ffplay), or download the bundle:</div><pre>${esc(p.url)}</pre>`;
+      } else {
+        v.src = p.url;
+        v.onerror = () => { el.innerHTML = '<div class="dim">This browser cannot play this file. Download it instead.</div>'; };
+        el.replaceChildren(v);
+      }
+      el.insertAdjacentHTML('beforeend', '<p><button class="ghost small" data-close>Close preview</button></p>');
+      el.querySelector('[data-close]').onclick = () => { showing = null; route(); };
+    } catch (e) { fail(el, e); }
+  }));
+  const receiptHtml = (r) => {
+    const line = (l) => `<tr><td>${esc(l.filename || l.job_id)}<div class="dim mono">${esc(l.preset)}</div></td><td>${esc(l.state)}</td><td>${l.attempts}</td><td>${l.usage.exec_ms != null ? dur(l.usage.exec_ms / 1000) : ''}</td><td>${l.output ? mb(l.output.size_bytes) : ''}</td><td>${usd(l.quoted_usd)}</td><td>${usd(l.charged_usd)}</td></tr>`;
+    const lines = r.receipt === 'group' ? r.jobs : [r];
+    return `<div class="card"><b>Receipt</b>${r.receipt === 'group' && !r.final ? ' <span class="dim">(not final: jobs are still open)</span>' : ''}
+      <table><tr><th>file</th><th>state</th><th>tries</th><th>encode</th><th>result</th><th>quoted</th><th>charged</th></tr>${lines.map(line).join('')}</table>
+      ${r.receipt === 'job' && r.output ? `<div class="dim mono">in md5 ${esc(r.input.md5)} · out md5 ${esc(r.output.md5)}</div>` : ''}
+      <p class="dim">${esc(r.charge.note)}</p>
+      <p><button class="ghost small" data-close>Close receipt</button></p></div>`;
+  };
+  const showReceipt = async (el, path, id) => {
+    hold(id);
+    try {
+      el.innerHTML = receiptHtml(await api('GET', path));
+      el.querySelector('[data-close]').onclick = () => { showing = null; route(); };
+    } catch (e) { fail(el, e); }
+  };
+  view.querySelectorAll('[data-receipt]').forEach((b) => (b.onclick = () => showReceipt(panel(b.dataset.receipt), `/v1/jobs/${b.dataset.receipt}/receipt`, b.dataset.receipt)));
+  document.getElementById('greceipt').onclick = (e) => { e.preventDefault(); showReceipt(document.getElementById('gpanel'), `/v1/groups/${g.id}/receipt`, g.id); };
+  view.querySelectorAll('[data-cancel]').forEach((b) => (b.onclick = async () => {
+    b.disabled = true;
+    try { await api('POST', `/v1/jobs/${b.dataset.cancel}/cancel`); route(); } catch (e) { fail(panel(b.dataset.cancel), e); }
+  }));
+  view.querySelectorAll('[data-retry]').forEach((b) => (b.onclick = async () => {
+    b.disabled = true;
+    // One key per press: pressing twice, or a retry the network repeats, is still one new job.
+    try {
+      const r = await api('POST', `/v1/jobs/${b.dataset.retry}/retry`, {}, { 'idempotency-key': `web-retry-${b.dataset.retry}-${crypto.randomUUID()}` });
+      location.hash = `#/g/${r.group_id}`;
+    } catch (e) { fail(panel(b.dataset.retry), e); b.disabled = false; }
   }));
   const dlall = document.getElementById('dlall');
   if (dlall) dlall.onclick = async () => {
@@ -252,15 +365,25 @@ async function group(id) {
     // Confirm with the number of jobs the cancellation affects.
     document.getElementById('confirm-text').textContent = `Cancel ${open} unfinished job${open === 1 ? '' : 's'} in this group? ${c.running} running now will stop; finished jobs keep their results.`;
     document.getElementById('confirm-yes').textContent = `Cancel ${open} job${open === 1 ? '' : 's'}`;
+    document.getElementById('confirm-no').textContent = 'Keep running';
     dialog.onclose = async () => { if (dialog.returnValue === 'yes') { await api('POST', `/v1/groups/${g.id}/cancel`); route(); } };
     dialog.showModal();
   };
   const rerun = document.getElementById('rerun');
-  if (rerun) rerun.onclick = async () => { const n = await api('POST', `/v1/groups/${g.id}/rerun`, {}); location.hash = `#/g/${n.id}`; };
+  if (rerun) rerun.onclick = async () => {
+    rerun.disabled = true;
+    try {
+      const n = await api('POST', `/v1/groups/${g.id}/rerun`, {}, { 'idempotency-key': `web-rerun-${g.id}-${crypto.randomUUID()}` });
+      location.hash = `#/g/${n.id}`;
+    } catch (e) { fail(document.getElementById('gpanel'), e); rerun.disabled = false; }
+  };
 }
 
 async function route() {
   clearTimeout(timer);
+  // A preview or receipt is open: leave the page as it is until it is closed or the view changes.
+  if (showing === location.hash && view.querySelector('[data-close]')) return;
+  showing = null;
   if (me === undefined) me = await fetch('/v1/whoami').then((r) => (r.ok ? r.json() : null)).catch(() => null);
   signout.hidden = !me;
   who.hidden = !me;

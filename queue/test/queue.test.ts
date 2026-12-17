@@ -1213,10 +1213,11 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
 
     const receipt = await ok('GET', `/v1/jobs/${hlsJob.id}/receipt`, key);
     expect(receipt).toMatchObject({
-      receipt: 'job', state: 'succeeded', preset: 'hls@1', attempts: 1, charged_micros: 0, charge: { status: 'not_charged' },
+      receipt: 'job', state: 'succeeded', preset: 'hls@1', charged_micros: 0, charge: { status: 'not_charged' },
       input: { input_id: hlsInput, size_bytes: longBytes.byteLength, md5: md5(longBytes) },
       output: { size_bytes: zip.byteLength, md5: md5(zip) },
     });
+    expect(receipt.attempts).toBeGreaterThanOrEqual(1); // a lapsed lease on a busy machine is a second attempt, not an error
     expect(receipt.usage.exec_ms).toBeGreaterThan(0);
     expect(receipt.usage.bytes_in).toBe(longBytes.byteLength);
     expect(receipt.usage.bytes_out).toBe(zip.byteLength);

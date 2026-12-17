@@ -8,8 +8,9 @@ import { runWorker } from './worker.ts';
 const HELP = `c0q: c0mpute distributed job queue
 
   c0q login --url <url> --key <api key>      save credentials (or set C0Q_URL / C0Q_KEY)
-  c0q limits                                 published limits, presets, retention
-  c0q submit <file...> [--preset h264-720p] [--name <label>] [--watch]
+  c0q limits                                 published limits, presets, prices, retention
+  c0q submit <file...> [--preset h264-720p] [--name <label>] [--max-cost <usd>] [--watch]
+  c0q submit <file...> --quote               upload and print the quote; nothing is submitted
   c0q submit --manifest jobs.json            [{"file": "a.mov", "preset": "h264-720p"}, ...] or "file,preset" lines
   c0q groups                                 recent groups
   c0q status <group|job>                     counts and per-job state
@@ -17,7 +18,11 @@ const HELP = `c0q: c0mpute distributed job queue
   c0q attempts <job>                         attempt history of one job
   c0q fetch <group|job> [-o <dir>]           download completed outputs (safe to repeat while jobs run)
   c0q cancel <group|job> [--yes]             cancel unfinished jobs
-  c0q rerun <group> [job...]                 rerun failed or canceled jobs as new, linked jobs
+  c0q rerun <group> [job...] [--max-cost <usd>]
+                                             rerun failed or canceled jobs as new, linked jobs
+  c0q retry <job> [--max-cost <usd>]         run one failed or canceled job again
+  c0q preview <job>                          a time-limited URL to watch a result
+  c0q receipt <group|job>                    what ran and what it was quoted at (nothing is charged)
 
   c0q worker run --token <worker token> [--slots 1] [--threads 1] [--tmp <dir>] [--memory-mb <n>]
                                              SIGTERM or Ctrl-C drains: active jobs finish, no new claims
@@ -31,7 +36,7 @@ const HELP = `c0q: c0mpute distributed job queue
   c0q mcp                                    how to connect an MCP client
   Add --json to any command for machine-readable output.`;
 
-const BOOL = new Set(['json', 'yes', 'watch', 'help', 'failed']);
+const BOOL = new Set(['json', 'yes', 'watch', 'help', 'failed', 'quote']);
 function parse(argv: string[]) {
   const pos: string[] = [];
   const flags: Record<string, string | boolean> = {};
@@ -173,7 +178,10 @@ async function submit() {
 
   // The idempotency key and finished uploads survive a crash or a network failure: running the
   // same submission again continues it instead of creating a second group.
-  const sig = sha256(JSON.stringify([URL_BASE, sha256(KEY), flags.name ?? null, entries.map((e) => [e.path, statSync(e.path).size, statSync(e.path).mtimeMs, e.preset])]));
+  const maxCost = flags['max-cost'] == null ? undefined : String(flags['max-cost']);
+  // A cap is part of the request: the old signature is kept when there is none, so a submission
+  // started before an upgrade of this CLI still continues.
+  const sig = sha256(JSON.stringify([URL_BASE, sha256(KEY), flags.name ?? null, ...(maxCost ? [`max-cost ${maxCost}`] : []), entries.map((e) => [e.path, statSync(e.path).size, statSync(e.path).mtimeMs, e.preset])]));
   mkdirSync(STATE_DIR, { recursive: true });
   const stateFile = join(STATE_DIR, `submit-${sig.slice(0, 24)}.json`);
   const state: { key: string; inputs: Record<string, string> } = existsSync(stateFile)
@@ -205,7 +213,16 @@ async function submit() {
   };
   await Promise.all(Array.from({ length: Math.min(4, unique.length) }, one));
 
-  const body = { name: flags.name ? String(flags.name) : undefined, jobs: entries.map((e) => ({ input_id: state.inputs[e.path], preset: e.preset })) };
+  const body = { name: flags.name ? String(flags.name) : undefined, jobs: entries.map((e) => ({ input_id: state.inputs[e.path], preset: e.preset })), max_cost_usd: maxCost };
+  if (flags.quote) {
+    // The uploads stay recorded, so the submit that follows does not send the files again.
+    const q = await req('POST', '/v1/quotes', { jobs: body.jobs, max_cost_usd: maxCost }, { 'idempotency-key': `${state.key}-quote` });
+    if (JSON_OUT) return out(q);
+    for (const i of q.items) console.log(`  ${String(i.preset).padEnd(18)} ${mb(i.size_bytes).padStart(10)}  $${i.cost_usd}`);
+    console.log(`total $${q.total_usd}${q.max_cost_usd ? ` (maximum $${q.max_cost_usd})` : ''}, valid until ${new Date(q.expires_at).toLocaleTimeString()}`);
+    console.log(q.charge.note);
+    return console.log(`\nsubmit: run the same command without --quote${q.total_micros > 0 && !maxCost ? `, with --max-cost ${q.total_usd}` : ''}`);
+  }
   let group: any;
   for (let i = 0; ; i++) {
     try {
@@ -226,6 +243,7 @@ async function submit() {
   if (JSON_OUT) return out(group);
   console.log(`group ${group.id}: ${group.job_count} job(s)${group.replayed ? ' (already submitted; same IDs)' : ''}`);
   for (const j of group.jobs) console.log(`  ${j.id}  ${j.filename}  ${j.preset}`);
+  if (group.cost.quoted_micros) console.log(`quoted $${group.cost.quoted_usd}, at most $${group.cost.max_cost_usd} with retries; nothing is charged`);
   console.log(`\nwatch:  c0q watch ${group.id}\nfetch:  c0q fetch ${group.id} -o out/`);
 }
 
@@ -279,7 +297,12 @@ async function main() {
       console.log(`c0mpute queue ${l.version} (${URL_BASE}), storage ${l.storage}`);
       console.log(`max input ${mb(l.limits.max_input_bytes)}, max runtime ${dur(l.limits.max_runtime_seconds)}, results kept ${l.limits.retention_days} days`);
       console.log(`up to ${l.limits.max_group_jobs} jobs per group, ${l.limits.max_open_jobs} open jobs per tenant, ${l.limits.max_attempts} attempts per job`);
-      for (const p of l.presets) console.log(`  ${p.id.padEnd(14)} ${p.description}`);
+      for (const p of l.presets) {
+        const r = l.pricing.rates[p.id];
+        const price = l.pricing.priced ? `  $${r.per_job_usd}/job + $${r.per_input_gib_usd}/GiB in` : '';
+        console.log(`  ${p.id.padEnd(18)} ${p.description}${price}`);
+      }
+      console.log(l.pricing.priced ? 'priced: a submission needs --max-cost. Nothing is charged; amounts are quotes.' : 'not priced. Nothing is charged.');
       return;
     }
     case 'submit': return submit();
@@ -332,8 +355,27 @@ async function main() {
       return JSON_OUT ? out(r) : console.log(isJob ? `${r.id}: ${r.state}` : `canceled ${r.canceled} job(s)`);
     }
     case 'rerun': {
-      const g = await req('POST', `/v1/groups/${pos[1] ?? die('usage: c0q rerun <group> [job...]')}/rerun`, { job_ids: pos.slice(2) });
+      const g = await req('POST', `/v1/groups/${pos[1] ?? die('usage: c0q rerun <group> [job...]')}/rerun`, { job_ids: pos.slice(2), max_cost_usd: flags['max-cost'] == null ? undefined : String(flags['max-cost']) }, { 'idempotency-key': String(flags['idempotency-key'] ?? `c0q-${rand(24)}`) });
       return JSON_OUT ? out(g) : console.log(`group ${g.id}: ${g.job_count} rerun job(s), linked to the originals\nwatch:  c0q watch ${g.id}`);
+    }
+    case 'retry': {
+      const id = pos[1] ?? die('usage: c0q retry <job> [--max-cost <usd>]');
+      const r = await req('POST', `/v1/jobs/${id}/retry`, { max_cost_usd: flags['max-cost'] == null ? undefined : String(flags['max-cost']) }, { 'idempotency-key': String(flags['idempotency-key'] ?? `c0q-${rand(24)}`) });
+      return JSON_OUT ? out(r) : console.log(`${r.job.id}: ${r.job.state}, a retry of ${id}\nwatch:  c0q watch ${r.group_id}`);
+    }
+    case 'preview': {
+      const r = await req('POST', `/v1/jobs/${pos[1] ?? die('usage: c0q preview <job>')}/preview-url`);
+      return JSON_OUT ? out(r) : console.log(`${r.url}\n${r.kind === 'hls' ? 'an HLS master playlist: open it in Safari, VLC or ffplay' : r.content_type}, valid for ${dur(r.url_expires_in)}`);
+    }
+    case 'receipt': {
+      const id = pos[1] ?? die('usage: c0q receipt <group|job>');
+      const r = await req('GET', id.startsWith('job_') ? `/v1/jobs/${id}/receipt` : `/v1/groups/${id}/receipt`);
+      if (JSON_OUT) return out(r);
+      for (const l of r.receipt === 'group' ? r.jobs : [r]) {
+        console.log(`  ${l.job_id}  ${String(l.state).padEnd(9)} ${String(l.preset).padEnd(18)} ${l.attempts} attempt(s)  ${l.output ? `${mb(l.output.size_bytes)} md5 ${l.output.md5}` : '-'}  quoted $${l.quoted_usd}  charged $${l.charged_usd}`);
+      }
+      if (r.receipt === 'group') console.log(`${r.totals.succeeded} succeeded, ${r.totals.failed} failed, ${r.totals.canceled} canceled, ${r.totals.open} open${r.final ? '' : ' (not final)'}; quoted $${r.cost.chain_quoted_usd} with retries${r.cost.max_cost_usd ? `, maximum $${r.cost.max_cost_usd}` : ''}`);
+      return console.log(r.charge.note);
     }
     case 'mcp':
       return console.log(JSON.stringify({ mcpServers: { 'c0mpute-queue': { type: 'http', url: `${URL_BASE || 'https://<coordinator>'}/mcp`, headers: { Authorization: 'Bearer <tenant api key>' } } } }, null, 2));
