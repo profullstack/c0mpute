@@ -634,18 +634,14 @@ pub fn spawn_transcode_runner(
 }
 
 async fn run_transcode_job(
-    net: &Libp2pNetwork,
+    net: &Arc<Libp2pNetwork>,
     store: &ChunkStore,
     cache_root: &std::path::Path,
     ffmpeg_bin: &std::path::Path,
     caps: &c0mpute_transcode::Capabilities,
     job: &AcceptedJob,
 ) -> Result<String> {
-    let spec_inline = job
-        .accept
-        .spec_inline
-        .as_ref()
-        .context("accept missing spec_inline (Phase 1 requires inline)")?;
+    let spec_inline = crate::workflow::resolve_spec(net, job).await?;
     let inline: TranscodeJobInline = serde_json::from_value(spec_inline.clone())
         .context("decode spec_inline as TranscodeJobInline")?;
     validate_transcode_spec(&inline.spec)?;
@@ -653,9 +649,27 @@ async fn run_transcode_job(
     let job_dir = safe_job_dir(cache_root, &job.accept.job_id)?;
     fs::create_dir_all(&job_dir).await?;
     let input_path = job_dir.join("input.bin");
-    let output_path = job_dir.join("output.mp4");
+    let is_hls = inline.preset == "hls";
+    let output_path = job_dir.join(if is_hls { "output.zip" } else { "output.mp4" });
 
-    download_to_file(&inline.input_url, &input_path).await?;
+    if let Some(hash) = spec_inline.get("input_hash").and_then(serde_json::Value::as_str) {
+        if !inline.input_url.is_empty() {
+            bail!("spec must select exactly one input source");
+        }
+        let size = spec_inline.get("input_size").map(|v| serde_json::from_value::<u64>(v.clone())).transpose()?;
+        let pieces = spec_inline.get("input_pieces").map(|v| serde_json::from_value::<Vec<String>>(v.clone())).transpose()?;
+        let key = crate::pieces::input_key(spec_inline.get("input_key").and_then(serde_json::Value::as_str))?
+            .context("local transcode input must be sealed")?;
+        let max = MAX_LOCAL_TRANSCODE_BYTES as usize;
+        let input = crate::pieces::InputRef::parse("input", hash, size, pieces.as_deref(),
+            crate::pieces::input_limit(max, true)).map_err(anyhow::Error::msg)?;
+        let provider = job.accept.buyer_peer_id.parse().context("invalid buyer peer id")?;
+        tokio::time::timeout(INPUT_FETCH_TIMEOUT,
+            input.fetch_to_file_opened(net, Some(provider), max, Some(&key), &input_path))
+            .await.context("local input transfer timed out")??;
+    } else {
+        download_to_file(&inline.input_url, &input_path).await?;
+    }
     let input_bytes = fs::metadata(&input_path)
         .await
         .map(|m| m.len())
@@ -664,18 +678,32 @@ async fn run_transcode_job(
 
     let budget = Duration::from_secs(15 * 60);
     let cuda_devices = crate::resources::cuda_devices_per_job();
-    c0mpute_transcode::transcode_with_limits(
-        ffmpeg_bin,
-        &input_path,
-        &output_path,
-        &inline.spec,
-        caps,
-        budget,
-        crate::resources::cpu_threads_per_job(),
-        cuda_devices.as_deref(),
-    )
-    .await
-    .context("ffmpeg")?;
+    if is_hls {
+        if inline.spec.codec != c0mpute_proto::Codec::H264 {
+            bail!("HLS preset requires H.264");
+        }
+        let bundle = job_dir.join("hls");
+        c0mpute_transcode::hls_bundle(
+            ffmpeg_bin, &input_path, &bundle, caps, budget,
+            crate::resources::cpu_threads_per_job(), MAX_OUTPUT_BYTES,
+        ).await.context("encode HLS bundle")?;
+        // The archive contains only regular files created by this worker.
+        // Store MPEG-TS segments without recompression and enforce the cap.
+        zip_hls_bundle(&bundle, &output_path)?;
+    } else {
+        c0mpute_transcode::transcode_with_limits(
+            ffmpeg_bin,
+            &input_path,
+            &output_path,
+            &inline.spec,
+            caps,
+            budget,
+            crate::resources::cpu_threads_per_job(),
+            cuda_devices.as_deref(),
+        )
+        .await
+        .context("ffmpeg")?;
+    }
 
     // The input is no longer needed once the output exists.
     let _ = fs::remove_file(&input_path).await;
@@ -684,6 +712,40 @@ async fn run_transcode_job(
     crate::pieces::publish_result_file(net, store, &job.accept, &output_path, MAX_OUTPUT_BYTES)
         .await
         .context("publish transcode output")
+}
+
+/// Version tag prevents old workers from accepting a bundle or local input
+/// they would interpret as a single MP4/HTTP-only job.
+pub const TRANSCODE_V2_TAG: &str = "c0mpute:transcode:v2";
+
+/// Bound sealed piece manifests and the temporary local video on each peer.
+pub const MAX_LOCAL_TRANSCODE_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn zip_hls_bundle(bundle: &std::path::Path, output: &std::path::Path) -> Result<()> {
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(output)?);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    let mut paths = std::fs::read_dir(bundle)?.collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort_by_key(|entry| entry.file_name());
+    let mut total = 0u64;
+    for entry in paths {
+        let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("invalid HLS filename"))?;
+        let meta = entry.metadata()?;
+        if !entry.file_type()?.is_file() || !(name.ends_with(".m3u8") || name.ends_with(".ts")) {
+            bail!("unexpected HLS bundle entry");
+        }
+        total = total.checked_add(meta.len()).context("HLS size overflow")?;
+        if total > MAX_OUTPUT_BYTES {
+            bail!("HLS bundle exceeds output size limit");
+        }
+        zip.start_file(name, options)?;
+        std::io::copy(&mut std::fs::File::open(entry.path())?, &mut zip)?;
+    }
+    zip.finish()?;
+    if std::fs::metadata(output)?.len() > MAX_OUTPUT_BYTES {
+        bail!("HLS archive exceeds output size limit");
+    }
+    Ok(())
 }
 
 /// Largest transcode output a worker stores and serves. Over the cap the
