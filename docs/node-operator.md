@@ -122,6 +122,8 @@ network with fewer than two.
 
 ## A large attached volume is used by itself
 
+Needs c0mpute v0.3.196 or later.
+
 Servers often have a small system disk and a big data volume (`/mnt/vdb`, `/data`, a second NVMe).
 A node finds it and keeps storage shards, hosted sites and seeded torrents there instead of under
 `$HOME`, with nothing to configure:
