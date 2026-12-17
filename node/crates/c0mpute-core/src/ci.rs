@@ -210,7 +210,12 @@ pub fn order(ci: &CiSection, only: &[String]) -> Result<Vec<String>> {
             .iter()
             .copied()
             .filter(|n| !placed.contains(n))
-            .filter(|n| ci.jobs[*n].needs.iter().all(|d| placed.contains(d.as_str())))
+            .filter(|n| {
+                ci.jobs[*n]
+                    .needs
+                    .iter()
+                    .all(|d| placed.contains(d.as_str()))
+            })
             .collect();
         if next.is_empty() {
             let stuck: Vec<&str> = wanted
@@ -238,7 +243,10 @@ pub fn script(steps: &[&str]) -> String {
     let mut s = String::from("set -e\n");
     for step in steps {
         let first = step.lines().next().unwrap_or("");
-        s.push_str(&format!("printf '%s\\n' {}\n", sh_quote(&format!("$ {first}"))));
+        s.push_str(&format!(
+            "printf '%s\\n' {}\n",
+            sh_quote(&format!("$ {first}"))
+        ));
         s.push_str(step);
         s.push('\n');
     }
@@ -520,7 +528,10 @@ impl GithubStatus {
             ),
             Status::Skipped => (
                 "failure",
-                format!("skipped: {}", r.error.as_deref().unwrap_or("a needed job failed")),
+                format!(
+                    "skipped: {}",
+                    r.error.as_deref().unwrap_or("a needed job failed")
+                ),
             ),
         };
         if let Err(e) = self.post(&r.name, state, &text).await {
@@ -805,7 +816,9 @@ pub async fn run_for_push(local: &crate::git::client::Local, sha: &str) -> Resul
             "the commit has a [ci] table but this machine has no builders: `c0mpute containers add-builder <peer id|multiaddr>`, or turn CI off for this repo with `git config c0mpute.ci false`"
         );
     }
-    let dir = local.git_dir.join(format!("c0mpute-ci-{}", std::process::id()));
+    let dir = local
+        .git_dir
+        .join(format!("c0mpute-ci-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     let src = dir.join("commit.tar.gz");
@@ -893,7 +906,10 @@ checkout = false
     #[test]
     fn jobs_run_after_their_needs() {
         let ci = sample();
-        assert_eq!(order(&ci, &[]).unwrap(), ["lint", "pinned", "test", "image"]);
+        assert_eq!(
+            order(&ci, &[]).unwrap(),
+            ["lint", "pinned", "test", "image"]
+        );
         assert_eq!(order(&ci, &["test".into()]).unwrap(), ["lint", "test"]);
         assert!(order(&ci, &["nope".into()]).is_err());
     }
@@ -914,7 +930,10 @@ checkout = false
                 "[ci.jobs.a]\nrun = \"x\"\nimage = \"a\"\ndockerfile = \"D\"\n",
                 "not both",
             ),
-            ("[ci.jobs.a]\ndockerfile = \"D\"\noutputs = [\"x\"]\n", "outputs"),
+            (
+                "[ci.jobs.a]\ndockerfile = \"D\"\noutputs = [\"x\"]\n",
+                "outputs",
+            ),
             ("[ci.jobs.a]\nrun = \"x\"\nrnu = 1\n", "unknown field"),
             ("[ci.jobs.\"a b\"]\nrun = \"x\"\n", "job name"),
             ("[ci.jobs.a]\nrun = [\"ok\", \" \"]\n", "empty step"),
@@ -980,7 +999,10 @@ checkout = false
         let image = request_for(&ci, "image", src, &opts, &no_tag).unwrap();
         assert!(image.cmd.is_empty(), "a build-only job");
         assert_eq!(image.context.as_deref(), Some(src));
-        assert_eq!(image.build.as_ref().unwrap().dockerfile, "docker/Dockerfile");
+        assert_eq!(
+            image.build.as_ref().unwrap().dockerfile,
+            "docker/Dockerfile"
+        );
         assert!(image.input.is_none() && image.env.is_empty());
     }
 

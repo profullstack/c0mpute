@@ -227,7 +227,10 @@ fn prepare(dir: &Path, rev: Option<&str>) -> Result<Prepared> {
     let root = PathBuf::from(root);
     let (tree, sha, dirty, text) = match rev {
         Some(rev) => {
-            let sha = git(&root, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")])?;
+            let sha = git(
+                &root,
+                &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+            )?;
             let text = git(&root, &["show", &format!("{sha}:c0mpute.toml")])
                 .with_context(|| format!("{rev} has no c0mpute.toml"))?;
             (sha.clone(), sha, false, text)
@@ -485,7 +488,10 @@ fn list(dir: &Path, as_json: bool) -> Result<()> {
 pub fn starter(dir: &Path) -> String {
     let has = |f: &str| dir.join(f).exists();
     let (image, steps): (&str, Vec<&str>) = if has("bun.lock") || has("bun.lockb") {
-        ("oven/bun:1", vec!["bun install --frozen-lockfile", "bun test"])
+        (
+            "oven/bun:1",
+            vec!["bun install --frozen-lockfile", "bun test"],
+        )
     } else if has("pnpm-lock.yaml") {
         (
             "node:22",
@@ -836,9 +842,16 @@ pub async fn mcp_run(a: &Value) -> Result<Value> {
         } else {
             peers
         },
-        any_worker: a.get("any_worker").and_then(Value::as_bool).unwrap_or(false),
+        any_worker: a
+            .get("any_worker")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         max_price_usd: a.get("max_price").and_then(Value::as_f64).unwrap_or(0.0),
-        parallel: a.get("parallel").and_then(Value::as_u64).unwrap_or(1).max(1) as usize,
+        parallel: a
+            .get("parallel")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize,
         only: strs("jobs"),
         sha: p.sha.clone(),
         git_ref: p.git_ref.clone(),
@@ -869,7 +882,10 @@ mod tests {
             ("https://github.com/acme/api", Some("acme/api")),
             ("git@github.com:acme/api.git", Some("acme/api")),
             ("ssh://git@github.com/acme/api.git", Some("acme/api")),
-            ("https://x-access-token:abc@github.com/acme/my.repo/", Some("acme/my.repo")),
+            (
+                "https://x-access-token:abc@github.com/acme/my.repo/",
+                Some("acme/my.repo"),
+            ),
             ("c0mpute://owner/repo", None),
             ("/srv/git/api.git", None),
             ("https://github.com/acme", None),
@@ -881,7 +897,9 @@ mod tests {
     #[test]
     fn repo_names_cannot_smuggle_a_path_or_an_option() {
         assert!(valid_repo("acme/api.v2_x-1"));
-        for bad in ["acme", "acme/", "/api", "a/b/c", "-x/y", "a/..", "a/b c", "a/b?x"] {
+        for bad in [
+            "acme", "acme/", "/api", "a/b/c", "-x/y", "a/..", "a/b c", "a/b?x",
+        ] {
             assert!(!valid_repo(bad), "{bad}");
         }
     }
@@ -912,6 +930,9 @@ mod tests {
     #[test]
     fn enterprise_api_roots_map_to_their_git_host() {
         assert_eq!(web_root("https://api.github.com/"), "https://github.com");
-        assert_eq!(web_root("https://ghe.acme.dev/api/v3"), "https://ghe.acme.dev");
+        assert_eq!(
+            web_root("https://ghe.acme.dev/api/v3"),
+            "https://ghe.acme.dev"
+        );
     }
 }
