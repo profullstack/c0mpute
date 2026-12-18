@@ -53,6 +53,21 @@ begin
   return jsonb_build_object('tenant_id', t.id, 'approved', t.approved_at is not null);
 end $$;
 
+-- An operator who signs in with c0mpute also has an account of their own, approved from the
+-- start, so they can submit work like anyone else. Bound to the c0mpute user id, as every
+-- account is. Safe to call again: it returns the account that is already there.
+create or replace function c0q_operator_tenant(a jsonb) returns jsonb language plpgsql volatile as $$
+declare t tenants;
+begin
+  insert into tenants (id, name, c0mpute_sub, c0mpute_name, approved_at)
+  values (a->>'tenant_id', a->>'tenant_name', a->>'sub', a->>'name', now())
+  on conflict (c0mpute_sub) do update
+    set c0mpute_name = coalesce(excluded.c0mpute_name, tenants.c0mpute_name),
+        approved_at = coalesce(tenants.approved_at, now())
+  returning * into t;
+  return jsonb_build_object('tenant_id', t.id);
+end $$;
+
 -- Who a session cookie is. The role is worked out on every call, so approving an account or
 -- taking someone off the operator list takes effect at once, without a new sign-in.
 create or replace function c0q_session(a jsonb) returns jsonb language sql stable as $$
