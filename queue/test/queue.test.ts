@@ -27,11 +27,16 @@ const C0 = 'https://c0mpute.test';
 const c0mpute = (() => {
   const codes = new Map<string, { sub: string; name: string; challenge: string; redirect: string }>();
   const live = new Map<string, { sub: string; name: string }>();
-  const state = { revoked: 0 };
+  const state = { revoked: 0, down: false };
+  /** Spendable balance per c0mpute user, micro-USD, and the charges taken, by person and idempotency key. */
+  const balances = new Map<string, number>();
+  const charges = new Map<string, { sub: string; micros: number; kind: string }>();
   const b64 = (b: Uint8Array) => Buffer.from(b).toString('base64url');
   return {
-    live,
+    live, balances, charges,
     get revoked() { return state.revoked; },
+    /** While true, billing answers 503: c0mpute is there, the charge is not known to have happened. */
+    set down(v: boolean) { state.down = v; },
     approve(c: { sub: string; name: string; challenge: string; redirect: string }) {
       const code = `code-${codes.size + 1}-${Math.random().toString(36).slice(2)}`;
       codes.set(code, c);
@@ -56,6 +61,22 @@ const c0mpute = (() => {
         const u = live.get(String(new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, ''));
         // An email is offered on purpose: nothing may bind to it.
         return u ? Response.json({ id: u.sub, name: u.name, email: 'operator@profullstack.com' }) : Response.json({ error: 'unauthorized' }, { status: 401 });
+      }
+      if (url.pathname === '/api/v1/billing/charge') {
+        const u = live.get(String(new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, ''));
+        if (!u) return Response.json({ error: { code: 'unauthorized' } }, { status: 401 });
+        if (state.down) return Response.json({ error: { code: 'unavailable' } }, { status: 503 });
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const micros = Math.round(Number(body.cost_usd) * 1e6);
+        if (body.kind !== 'queue.job' || !(micros > 0) || typeof body.idem_key !== 'string') return Response.json({ error: { code: 'bad_request' } }, { status: 400 });
+        const key = `${u.sub}|${body.idem_key}`;
+        const balance = balances.get(u.sub) ?? 0;
+        // A repeated key is the same charge, answered again, never taken again.
+        if (charges.has(key)) return Response.json({ charged: true, cost_usd: micros / 1e6, balance_usd: balance / 1e6 });
+        if (balance < micros) return Response.json({ charged: false, reason: 'insufficient_balance', balance_usd: balance / 1e6, top_up_url: `${C0}/checkout` }, { status: 402 });
+        balances.set(u.sub, balance - micros);
+        charges.set(key, { sub: u.sub, micros, kind: body.kind });
+        return Response.json({ charged: true, cost_usd: micros / 1e6, balance_usd: (balance - micros) / 1e6 });
       }
       if (url.pathname === '/api/oauth/revoke') {
         if (live.delete(form.get('token') ?? '')) state.revoked++;
@@ -716,16 +737,21 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
   // ------------------------------------------------ presets, quotes, caps
 
   /** Price h264-720p at $0.01 a job plus $0.25 per GiB of input for one test; a tiny input costs 10001 micro-USD. */
-  async function priced<T>(fn: () => Promise<T>): Promise<T> {
+  async function priced<T>(fn: () => Promise<T>, free = 1_000_000_000_000): Promise<T> {
     const before = { ...s.cfg.rates['h264-720p@1']! };
+    const allowance = s.cfg.freeMonthlyMicros;
     Object.assign(s.cfg.rates['h264-720p@1']!, { per_job_micros: 10_000, per_input_gib_micros: 250_000 });
+    // These tests are about quotes and caps: an allowance nobody reaches keeps payment out of them.
+    s.cfg.freeMonthlyMicros = free;
     try {
       return await fn();
     } finally {
       Object.assign(s.cfg.rates['h264-720p@1']!, before);
+      s.cfg.freeMonthlyMicros = allowance;
     }
   }
   const JOB = 10_001;
+  const microsOf = (n: number) => `${Math.floor(n / 1e6)}.${String(n % 1_000_000).padStart(6, '0')}`;
   const mcpCall = async (name: string, args: object, key: string) =>
     (await ok('POST', '/mcp', key, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).result;
   /** Upload these bytes as a lease's output and return the completion body. */
@@ -914,7 +940,7 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
       const [a, b] = [l0.job_id as string, l1.job_id as string];
 
       // A job receipt exists only once the job has finished.
-      expect((await ok('GET', `/v1/jobs/${a}/receipt`, key))).toMatchObject({ receipt: 'job', state: 'failed', attempts: 2, quoted_micros: JOB, charged_micros: 0, charge: { status: 'not_charged' } });
+      expect((await ok('GET', `/v1/jobs/${a}/receipt`, key))).toMatchObject({ receipt: 'job', state: 'failed', attempts: 2, quoted_micros: JOB, batch_charged_micros: 0, charge: { status: 'not_charged' } });
 
       // Five retries of one job at once, no key: one new job, never two.
       const burst = await Promise.all(Array.from({ length: 5 }, () => http('POST', `/v1/jobs/${a}/retry`, key, {})));
@@ -1048,7 +1074,7 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     const key = await tenant();
     const tools = (await ok('POST', '/mcp', '', { jsonrpc: '2.0', id: 2, method: 'tools/list' })).result.tools as any[];
     expect(tools.map((t) => t.name).sort()).toEqual([
-      'queue_cancel', 'queue_create_input', 'queue_finalize_input', 'queue_limits', 'queue_list_groups', 'queue_preview',
+      'queue_account', 'queue_cancel', 'queue_create_input', 'queue_finalize_input', 'queue_limits', 'queue_list_groups', 'queue_preview',
       'queue_quote', 'queue_receipt', 'queue_result', 'queue_retry', 'queue_status', 'queue_submit', 'queue_tools',
     ]);
     for (const t of tools) expect(t.inputSchema.additionalProperties, t.name).toBe(false);
@@ -1078,6 +1104,164 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
       expect((await mcpCall('queue_preview', { job_id: jobId }, key)).structuredContent.error.code).toBe('no_result');
       expect((await http('POST', `/v1/jobs/${jobId}/preview-url`, key)).body.error.code).toBe('no_result');
     });
+    await settle();
+  });
+
+  // --------------------------------------------------------------- billing
+
+  test('beyond the free allowance a batch is paid from the c0mpute balance, exactly once', async () => {
+    await priced(async () => {
+      // A person signs in, is approved, and makes a key: an account bound to their c0mpute user id.
+      const b = browser();
+      await b.signIn('u_payer', 'Payer');
+      const who = (await b.req('GET', '/v1/whoami')).body;
+      await ok('PATCH', `/v1/admin/tenants/${who.tenantId}`, ADMIN, { approved: true });
+      const key = (await b.req('POST', '/v1/keys', { label: 'pay' })).body.api_key as string;
+      const id = await input(key);
+      const job = { input_id: id, preset: 'h264-720p' };
+      const groups = async () => (await ok('GET', '/v1/groups', key)).groups.length;
+      const account = () => ok('GET', '/v1/account', key);
+      const w = await worker(8);
+
+      expect(await account()).toMatchObject({ priced: true, free_monthly_micros: 25_000, used_this_month_micros: 0, free_remaining_usd: '0.025000', credit_micros: 0, billing: { connected: false } });
+      expect((await ok('GET', '/v1/limits', '')).pricing).toMatchObject({ priced: true, free_monthly_usd: '0.025000', paid_from: 'c0mpute balance' });
+
+      // Inside the allowance: nothing is asked for and nothing is taken.
+      const free = await ok('POST', '/v1/groups', key, { jobs: [job, job], max_cost_usd: '1' });
+      expect(free.cost).toMatchObject({ quoted_micros: 2 * JOB, payment: 'none', due_micros: 0, charge: { status: 'not_charged', charged_micros: 0 } });
+      expect(await account()).toMatchObject({ used_this_month_micros: 2 * JOB, free_remaining_micros: 25_000 - 2 * JOB });
+      // A quote says what the next job would take from the balance: the part the allowance does not cover.
+      const DUE = 3 * JOB - 25_000;
+      expect(await ok('POST', '/v1/quotes', key, { jobs: [job] })).toMatchObject({ total_micros: JOB, free_micros: JOB - DUE, due_micros: DUE, charge: { status: 'not_charged' } });
+
+      // Past the allowance without billing connected: refused, and nothing is created.
+      const none = await http('POST', '/v1/groups', key, { jobs: [job], max_cost_usd: '1' });
+      expect(none.status).toBe(402);
+      expect(none.body.error).toMatchObject({ code: 'billing_required', details: { due_micros: DUE } });
+      expect(await groups()).toBe(1);
+
+      // Connecting billing is its own step: it asks c0mpute for "billing", and the key is kept, not revoked.
+      const revokedBefore = c0mpute.revoked;
+      const start = await b.req('GET', '/auth/c0mpute?billing=1');
+      const to = new URL(start.location);
+      expect(to.searchParams.get('scope')!.split(' ').sort()).toEqual(['billing', 'profile']);
+      const code = c0mpute.approve({ sub: 'u_payer', name: 'Payer', challenge: to.searchParams.get('code_challenge')!, redirect: to.searchParams.get('redirect_uri')! });
+      await b.req('GET', `/auth/c0mpute/callback?code=${code}&state=${to.searchParams.get('state')}`);
+      expect(c0mpute.revoked).toBe(revokedBefore);
+      expect((await account()).billing.connected).toBe(true);
+      // The key is sealed where it is kept, and the operator's account list never carries it.
+      const stored = (await raw`select billing_token from tenants where id = ${who.tenantId}`)[0]!.billing_token as string;
+      expect(stored.startsWith('v1.')).toBe(true);
+      expect(stored).not.toContain('c0k_');
+      const listed = (await ok('GET', '/v1/admin/tenants', ADMIN)).tenants.find((t: any) => t.id === who.tenantId);
+      expect(listed).toMatchObject({ billing_connected: true });
+      expect('billing_token' in listed).toBe(false);
+      expect('billing_token' in (await ok('PATCH', `/v1/admin/tenants/${who.tenantId}`, ADMIN, { approved: true }))).toBe(false);
+
+      // An empty balance: the batch is canceled, nothing ran, nothing is billable, and the answer says where to add funds.
+      c0mpute.balances.set('u_payer', 0);
+      const broke = await http('POST', '/v1/groups', key, { jobs: [job], max_cost_usd: '1' });
+      expect(broke.status).toBe(402);
+      expect(broke.body.error).toMatchObject({ code: 'insufficient_balance', details: { due_micros: DUE, due_usd: microsOf(DUE), top_up_url: `${C0}/checkout`, balance_micros: 0 } });
+      const refused = await ok('GET', `/v1/groups/${broke.body.error.details.group_id}`, key);
+      expect(refused).toMatchObject({ counts: { canceled: 1 }, cost: { payment: 'refused', charge: { status: 'payment_refused', charged_micros: 0 } } });
+      expect(refused.jobs[0].error.code).toBe('payment_refused');
+      expect((await account()).used_this_month_micros).toBe(2 * JOB);
+      expect(c0mpute.charges.size).toBe(0);
+
+      // With funds: charged exactly what was due, and only then can a worker take the job.
+      c0mpute.balances.set('u_payer', 1_000_000);
+      const head = { 'Idempotency-Key': 'paid-batch-0001' };
+      const paid = await http('POST', '/v1/groups', key, { jobs: [job], max_cost_usd: '1' }, head);
+      expect(paid.status).toBe(201);
+      expect(paid.body.cost).toMatchObject({ payment: 'paid', due_micros: 0, charge: { status: 'charged', charged_micros: DUE, charged_usd: microsOf(DUE) } });
+      expect(c0mpute.balances.get('u_payer')).toBe(1_000_000 - DUE);
+      expect([...c0mpute.charges.values()]).toEqual([{ sub: 'u_payer', micros: DUE, kind: 'queue.job' }]);
+      // The same submission again is the same batch and no second charge.
+      const again = await http('POST', '/v1/groups', key, { jobs: [job], max_cost_usd: '1' }, head);
+      expect([again.status, again.body.id]).toEqual([200, paid.body.id]);
+      expect(c0mpute.charges.size).toBe(1);
+      expect(c0mpute.balances.get('u_payer')).toBe(1_000_000 - DUE);
+      const leases = await claim(w, 8, 8);
+      expect(leases.length).toBe(3);
+      const receipt = await ok('GET', `/v1/groups/${paid.body.id}/receipt`, key);
+      expect(receipt).toMatchObject({ charge: { status: 'charged', charged_micros: DUE }, totals: { charged_micros: DUE, charged_usd: microsOf(DUE) } });
+
+      // A job that fails is not billable: what was paid for it becomes credit, and the next job uses it.
+      const mine = leases.find((l) => l.job_id === paid.body.jobs[0].id)!;
+      await ok('POST', '/v1/worker/fail', w.token, { attempt_id: mine.attempt_id, token: mine.token, code: 'corrupt_input', message: 'bad' });
+      expect(await account()).toMatchObject({ used_this_month_micros: 2 * JOB, paid_total_micros: DUE, credit_micros: DUE, credit_usd: microsOf(DUE) });
+      const onCredit = await ok('POST', '/v1/groups', key, { jobs: [job], max_cost_usd: '1' });
+      expect(onCredit.cost).toMatchObject({ payment: 'none', charge: { status: 'not_charged' } });
+      expect(c0mpute.charges.size).toBe(1);
+      expect((await account()).credit_micros).toBe(0);
+
+      // c0mpute does not answer: the batch is held, not lost and not run, and paying later charges it once.
+      c0mpute.down = true;
+      const held = await http('POST', '/v1/groups', key, { jobs: [job], max_cost_usd: '1' });
+      c0mpute.down = false;
+      expect(held.status).toBe(503);
+      expect(held.body.error).toMatchObject({ code: 'billing_unavailable', details: { due_micros: JOB } });
+      const gid = held.body.error.details.group_id as string;
+      let view = await ok('GET', `/v1/groups/${gid}`, key);
+      expect(view).toMatchObject({ counts: { queued: 1 }, cost: { payment: 'pending', due_micros: JOB, charge: { status: 'payment_pending' } } });
+      expect(view.jobs[0].waiting.code).toBe('payment_pending');
+      expect((await claim(w, 8, 8)).map((l) => l.job_id)).toEqual([onCredit.jobs[0].id]);
+      // Another account cannot pay for it, see it, or learn anything from trying.
+      expect((await http('POST', `/v1/groups/${gid}/pay`, await tenant())).status).toBe(404);
+      const [p1, p2] = await Promise.all([http('POST', `/v1/groups/${gid}/pay`, key), http('POST', `/v1/groups/${gid}/pay`, key)]);
+      expect([p1.status, p2.status]).toEqual([200, 200]);
+      view = await ok('GET', `/v1/groups/${gid}`, key);
+      expect(view.cost).toMatchObject({ payment: 'paid', charge: { status: 'charged', charged_micros: JOB } });
+      expect(c0mpute.charges.size).toBe(2);
+      expect(c0mpute.balances.get('u_payer')).toBe(1_000_000 - DUE - JOB);
+      expect(Number((await raw`select count(*)::int as n from charges where group_id = ${gid}`)[0]!.n)).toBe(1);
+      expect((await claim(w, 8, 8)).map((l) => l.job_id)).toEqual([view.jobs[0].id]);
+
+      // A retry is paid for like any other work, and by MCP the account reads the same as by REST.
+      await ok('POST', `/v1/jobs/${view.jobs[0].id}/cancel`, key);
+      expect((await account()).credit_micros).toBe(JOB);
+      const retried = await ok('POST', `/v1/jobs/${view.jobs[0].id}/retry`, key, {});
+      expect(retried.cost.charge.status).toBe('not_charged');
+      expect(c0mpute.charges.size).toBe(2);
+      expect((await mcpCall('queue_account', {}, key)).structuredContent).toEqual(await account());
+
+      // Disconnecting gives the key back to c0mpute and forgets it.
+      const off = await ok('POST', '/v1/account/billing/disconnect', key);
+      expect(off.billing.connected).toBe(false);
+      expect(c0mpute.revoked).toBe(revokedBefore + 1);
+      expect((await raw`select billing_token from tenants where id = ${who.tenantId}`)[0]!.billing_token).toBeNull();
+      expect((await http('POST', '/v1/groups', key, { jobs: [job, job], max_cost_usd: '1' })).body.error.code).toBe('billing_required');
+      await settle();
+    }, 25_000);
+  });
+
+  test('a key c0mpute no longer accepts is dropped, and an unpriced queue never asks for payment', async () => {
+    await priced(async () => {
+      const b = browser();
+      await b.signIn('u_lapsed', 'Lapsed');
+      const who = (await b.req('GET', '/v1/whoami')).body;
+      await ok('PATCH', `/v1/admin/tenants/${who.tenantId}`, ADMIN, { approved: true });
+      const key = (await b.req('POST', '/v1/keys', { label: 'pay' })).body.api_key as string;
+      const start = await b.req('GET', '/auth/c0mpute?billing=1');
+      const to = new URL(start.location);
+      const code = c0mpute.approve({ sub: 'u_lapsed', name: 'Lapsed', challenge: to.searchParams.get('code_challenge')!, redirect: to.searchParams.get('redirect_uri')! });
+      await b.req('GET', `/auth/c0mpute/callback?code=${code}&state=${to.searchParams.get('state')}`);
+      expect((await ok('GET', '/v1/account', key)).billing.connected).toBe(true);
+      // The person revoked the app at c0mpute.
+      for (const [k, u] of c0mpute.live) if (u.sub === 'u_lapsed') c0mpute.live.delete(k);
+      const job = { input_id: await input(key), preset: 'h264-720p' };
+      const r = await http('POST', '/v1/groups', key, { jobs: [job], max_cost_usd: '1' });
+      expect(r.status).toBe(402);
+      expect(r.body.error).toMatchObject({ code: 'billing_required', details: { due_micros: JOB } });
+      expect(r.body.error.details.connect_url).toContain('/auth/c0mpute?billing=1');
+      expect((await ok('GET', '/v1/account', key)).billing.connected).toBe(false);
+    }, 0);
+    // No prices: no allowance to speak of, no payment, whatever was or was not connected.
+    const key = await tenant();
+    const g = await ok('POST', '/v1/groups', key, { jobs: [{ input_id: await input(key), preset: 'h264-720p' }] });
+    expect(g.cost).toMatchObject({ payment: 'none', quoted_micros: 0, charge: { status: 'not_charged' } });
+    expect(await ok('GET', '/v1/account', key)).toMatchObject({ priced: false, used_this_month_micros: 0, credit_micros: 0 });
     await settle();
   });
 
@@ -1279,7 +1463,7 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
 
     const receipt = await ok('GET', `/v1/jobs/${hlsJob.id}/receipt`, key);
     expect(receipt).toMatchObject({
-      receipt: 'job', state: 'succeeded', preset: 'hls@1', charged_micros: 0, charge: { status: 'not_charged' },
+      receipt: 'job', state: 'succeeded', preset: 'hls@1', batch_charged_micros: 0, charge: { status: 'not_charged' },
       input: { input_id: hlsInput, size_bytes: longBytes.byteLength, md5: md5(longBytes) },
       output: { size_bytes: zip.byteLength, md5: md5(zip) },
     });

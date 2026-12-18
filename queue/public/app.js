@@ -62,8 +62,29 @@ async function api(method, path, body, headers = {}) {
   });
   const j = await r.json().catch(() => ({}));
   if (r.status === 401) { const was = me; me = null; if (was) route(); throw new Error('signed out'); }
-  if (!r.ok) throw new Error(j?.error?.message || `HTTP ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(j?.error?.message || `HTTP ${r.status}`), { code: j?.error?.code, details: j?.error?.details || {} });
   return j;
+}
+
+/** An error, with the step that gets past it when there is one: connect billing, or add to the balance. */
+function errorHtml(e) {
+  const d = e.details || {};
+  const next = d.top_up_url ? `<a class="btn" href="${esc(d.top_up_url)}" target="_blank" rel="noopener">Add to your c0mpute balance</a>`
+    : e.code === 'billing_required' ? '<a class="btn" href="/auth/c0mpute?billing=1">Connect billing</a>'
+    : e.code === 'billing_unavailable' && d.group_id ? `<a class="btn" href="#/g/${esc(d.group_id)}">Open the batch to pay for it</a>` : '';
+  return `<div class="card err">${esc(e.message)}${next ? `<p>${next}</p>` : ''}</div>`;
+}
+
+/** The account's standing where prices are set: the free allowance, credit, and billing. */
+function accountCard(a) {
+  if (!a || !a.priced) return '';
+  return `<div class="card" id="account">
+    <div class="row"><span>Free this month</span><b>${usd(a.used_this_month_usd)} of ${usd(a.free_monthly_usd)} used</b></div>
+    ${a.credit_micros ? `<div class="row"><span>Credit from failed or canceled jobs</span><b>${usd(a.credit_usd)}</b></div>` : ''}
+    <div class="row"><span>Beyond that, paid from your c0mpute balance</span>${a.billing.connected
+    ? '<span><span class="state succeeded">billing connected</span> <button class="ghost small" id="billing-off">Disconnect</button></span>'
+    : '<a class="btn small" href="/auth/c0mpute?billing=1">Connect billing</a>'}</div>
+  </div>`;
 }
 
 function chips(c) {
@@ -92,7 +113,7 @@ function limitsCard(lim) {
       Input up to ${mb(lim.limits.max_input_bytes)} · runtime up to ${dur(lim.limits.max_runtime_seconds)} · results kept ${lim.limits.retention_days} days<br>
       Up to ${lim.limits.max_group_jobs} jobs per group · ${lim.limits.max_attempts} attempts per job<br>
       Presets: ${lim.presets.map((p) => esc(p.id)).join(', ')}<br>
-      ${lim.pricing.priced ? 'Jobs are quoted before you submit, and you set the most a batch may come to.' : 'Jobs are not priced.'} Nothing is charged.</div>` : '';
+      ${lim.pricing.priced ? `${usd(lim.pricing.free_monthly_usd)} of work is free per account each month. Beyond that, a batch is quoted before you submit and paid from your c0mpute balance.` : 'Jobs are not priced: nothing is charged.'}</div>` : '';
 }
 
 /** Signed out: what this is, one button, and the explanation underneath. */
@@ -105,7 +126,7 @@ async function landing() {
     <p class="lead">Hand over up to ${lim ? lim.limits.max_group_jobs : 100} files, close the page, and come back to one finished result per file. The work runs on the c0mpute network.</p>`}
     ${signinError ? `<div class="card err">${esc(signinError)}</div>` : ''}
     <p class="cta"><a class="btn big" id="signin" href="/auth/c0mpute">Sign in with c0mpute</a></p>
-    <p class="dim">You sign in with your c0mpute account. This site learns who you are and nothing else: it keeps no key to your account.</p>
+    <p class="dim">You sign in with your c0mpute account. Signing in tells this site who you are and nothing else. Paying for work beyond the free allowance is a separate step you take yourself.</p>
     ${tool ? '' : `<h2>Tools</h2>${toolCards(tools)}`}
     ${limitsCard(lim)}`;
 }
@@ -126,6 +147,7 @@ async function home() {
   const canSubmit = me.role === 'tenant' || (op && !!me.tenantId);
   const onTool = !!TOOL_ID;
   // The operator panels live on the directory; a tool page is about that tool.
+  const acct = canSubmit ? await api('GET', '/v1/account').catch(() => null) : null;
   const [{ groups }, ov, tn, lim, tools] = await Promise.all([api('GET', '/v1/groups'), op && !onTool ? api('GET', '/v1/admin/overview') : null, op && !onTool ? api('GET', '/v1/admin/tenants') : null, loadLimits(), loadTools()]);
   const tool = tools.find((t) => t.id === TOOL_ID);
   const presets = lim && tool ? lim.presets.filter((p) => p.tool === tool.id) : [];
@@ -170,6 +192,7 @@ async function home() {
       <details><summary>${tn.tenants.length - waiting.length} approved account(s)</summary>${tn.tenants.filter((t) => t.approved_at).map((t) => `<div class="row"><span>${label(t)}</span><button class="ghost small" data-suspend="${esc(t.id)}">Suspend</button></div>`).join('')}</details>
     </div>`;
   }
+  html += accountCard(acct);
   html += `<h2>${op ? 'Recent jobs, all accounts and tools' : 'Your jobs, all tools'}</h2>`;
   if (!groups.length) html += `<div class="card dim">${op ? 'No one has submitted anything yet.' : 'Nothing yet.'}</div>`;
   for (const g of groups) {
@@ -194,6 +217,8 @@ async function home() {
     const k = await api('POST', '/v1/keys', { label: 'web' });
     document.getElementById('keyout').innerHTML = `<pre>${esc(k.api_key)}</pre><p class="dim">Copy it now. It is not shown again.</p>`;
   };
+  const off = document.getElementById('billing-off');
+  if (off) off.onclick = async () => { off.disabled = true; await api('POST', '/v1/account/billing/disconnect').catch(() => {}); route(); };
   const pickPreset = document.getElementById('preset');
   if (pickPreset) pickPreset.onchange = () => {
     chosenFor[tool.id] = pickPreset.value;
@@ -252,10 +277,22 @@ async function upload(files) {
     return;
   }
   if (q.total_micros > 0) {
-    const go = await ask(`These ${jobs.length} job${jobs.length === 1 ? '' : 's'} are quoted at ${usd(q.total_usd)}. Nothing is charged: it is a quote, and it is the most this batch and its retries can come to. Submit?`, 'Submit', 'Not now');
+    const n = `These ${jobs.length} job${jobs.length === 1 ? '' : 's'}`;
+    // Say what will actually be taken, before anything is.
+    const text = q.due_micros > 0
+      ? `${n} come to ${usd(q.total_usd)}. ${q.free_micros > 0 ? `${usd((q.free_micros / 1e6).toFixed(6))} is covered by your free allowance or credit; ` : ''}${usd((q.due_micros / 1e6).toFixed(6))} will be taken from your c0mpute balance now. Jobs that fail are not billed. Submit?`
+      : `${n} come to ${usd(q.total_usd)}, all covered by your free allowance or credit. Nothing will be taken from your balance. Submit?`;
+    const go = await ask(text, q.due_micros > 0 ? `Pay ${usd((q.due_micros / 1e6).toFixed(6))} and submit` : 'Submit', 'Not now');
     if (!go) { route(); return; }
   }
-  const g = await api('POST', '/v1/groups', { name, jobs, quote_id: q.quote_id, max_cost_usd: q.total_usd }, { 'idempotency-key': `web-${batch}` });
+  let g;
+  try {
+    g = await api('POST', '/v1/groups', { name, jobs, quote_id: q.quote_id, max_cost_usd: q.total_usd }, { 'idempotency-key': `web-${batch}` });
+  } catch (e) {
+    up.insertAdjacentHTML('beforeend', `${errorHtml(e)}<p><button id="again">Back</button></p>`);
+    document.getElementById('again').onclick = route;
+    return;
+  }
   location.hash = `#/g/${g.id}`;
   if (failed) alert(`${failed} file(s) could not be uploaded; the other ${jobs.length} are converting.`);
 }
@@ -319,7 +356,8 @@ async function group(id) {
     <div class="dim mono">${esc(g.id)} · submitted ${ago(g.created_at)}${g.rerun_of ? ` · rerun of <a href="#/g/${esc(g.rerun_of)}">${esc(g.rerun_of)}</a>` : ''}</div>
     ${chips(c)}${bar(c, g.job_count)}
     <p class="dim">${g.done ? 'Every job has finished.' : `${open} unfinished`}${c.queued ? ` · oldest queued ${dur(g.oldest_queued_age_seconds)}` : ''}${g.next_eligible_at ? ` · next retry ${new Date(g.next_eligible_at).toLocaleTimeString()}` : ''}</p>
-    <p class="dim">${g.cost.chain_quoted_micros ? `Quoted ${usd(g.cost.chain_quoted_usd)} with retries${g.cost.max_cost_usd ? `, at most ${usd(g.cost.max_cost_usd)}` : ''} · ` : ''}Nothing is charged. <a href="#" id="greceipt">Receipt for this group</a></p>
+    <p class="dim">${g.cost.chain_quoted_micros ? `Quoted ${usd(g.cost.chain_quoted_usd)} with retries${g.cost.max_cost_usd ? `, at most ${usd(g.cost.max_cost_usd)}` : ''} · ` : ''}${g.cost.charge.charged_micros ? `${usd(g.cost.charge.charged_usd)} paid from your c0mpute balance.` : g.cost.payment === 'pending' ? `Held until ${usd(g.cost.due_usd)} is paid.` : g.cost.payment === 'refused' ? 'The payment was not accepted, so nothing ran.' : 'Nothing was charged.'} <a href="#" id="greceipt">Receipt for this group</a></p>
+    ${g.cost.payment === 'pending' ? `<p><button id="pay">Pay ${usd(g.cost.due_usd)} from your c0mpute balance</button></p>` : ''}
     <div id="gpanel"></div>
     <p>${c.succeeded ? `<button id="dlall">Download ${c.succeeded === 1 ? 'the result' : `all ${c.succeeded} results`}</button> ` : ''}${open ? `<button class="danger small" id="cancel">Cancel ${open} unfinished</button> ` : ''}${c.failed + c.canceled ? `<button class="ghost small" id="rerun">Rerun ${c.failed + c.canceled} failed or canceled</button>` : ''}</p>
     ${[...g.jobs].sort((a, b) => order[a.state] - order[b.state] || a.index - b.index).map(jobCard).join('')}`;
@@ -374,10 +412,11 @@ async function group(id) {
     } catch (e) { fail(el, e); }
   }));
   const receiptHtml = (r) => {
-    const line = (l) => `<tr><td>${esc(l.filename || l.job_id)}<div class="dim mono">${esc(l.preset)}</div></td><td>${esc(l.state)}</td><td>${l.attempts}</td><td>${l.usage.exec_ms != null ? dur(l.usage.exec_ms / 1000) : ''}</td><td>${l.output ? mb(l.output.size_bytes) : ''}</td><td>${usd(l.quoted_usd)}</td><td>${usd(l.charged_usd)}</td></tr>`;
+    const line = (l) => `<tr><td>${esc(l.filename || l.job_id)}<div class="dim mono">${esc(l.preset)}</div></td><td>${esc(l.state)}</td><td>${l.attempts}</td><td>${l.usage.exec_ms != null ? dur(l.usage.exec_ms / 1000) : ''}</td><td>${l.output ? mb(l.output.size_bytes) : ''}</td><td>${usd(l.quoted_usd)}</td></tr>`;
     const lines = r.receipt === 'group' ? r.jobs : [r];
     return `<div class="card"><b>Receipt</b>${r.receipt === 'group' && !r.final ? ' <span class="dim">(not final: jobs are still open)</span>' : ''}
-      <table><tr><th>file</th><th>state</th><th>tries</th><th>encode</th><th>result</th><th>quoted</th><th>charged</th></tr>${lines.map(line).join('')}</table>
+      <table><tr><th>file</th><th>state</th><th>tries</th><th>encode</th><th>result</th><th>list price</th></tr>${lines.map(line).join('')}</table>
+      <p><b>${r.charge.charged_micros ? `${usd(r.charge.charged_usd)} was paid from your c0mpute balance for ${r.receipt === 'job' ? 'the batch this job was in' : 'this batch'}.` : 'Nothing was charged for this batch.'}</b></p>
       ${r.receipt === 'job' && r.output ? `<div class="dim mono">in md5 ${esc(r.input.md5)} · out md5 ${esc(r.output.md5)}</div>` : ''}
       <p class="dim">${esc(r.charge.note)}</p>
       <p><button class="ghost small" data-close>Close receipt</button></p></div>`;
@@ -390,6 +429,11 @@ async function group(id) {
     } catch (e) { fail(el, e); }
   };
   view.querySelectorAll('[data-receipt]').forEach((b) => (b.onclick = () => showReceipt(panel(b.dataset.receipt), `/v1/jobs/${b.dataset.receipt}/receipt`, b.dataset.receipt)));
+  const pay = document.getElementById('pay');
+  if (pay) pay.onclick = async () => {
+    pay.disabled = true;
+    try { await api('POST', `/v1/groups/${g.id}/pay`); route(); } catch (e) { document.getElementById('gpanel').innerHTML = errorHtml(e); pay.disabled = false; }
+  };
   document.getElementById('greceipt').onclick = (e) => { e.preventDefault(); showReceipt(document.getElementById('gpanel'), `/v1/groups/${g.id}/receipt`, g.id); };
   view.querySelectorAll('[data-cancel]').forEach((b) => (b.onclick = async () => {
     b.disabled = true;

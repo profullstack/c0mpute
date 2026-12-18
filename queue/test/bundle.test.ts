@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { open, seal } from '../src/billing.ts';
 import { parseRates } from '../src/config.ts';
 import { BundleError, buildMaster, checkBundle } from '../src/hls.ts';
 import { HLS_LADDER, PRESETS, TOOLS, WORKER_ENCODERS, WORKER_MODULES, WORKER_PROGRAMS, findPreset, presetId, presetInfo, runnablePresets, toolInfo } from '../src/presets.ts';
@@ -108,6 +109,22 @@ describe('transcripts', () => {
     // Silence is an empty transcript, not an error.
     expect(formatTranscript('txt', [])).toBe('');
     expect(formatTranscript('vtt', [])).toBe('WEBVTT\n\n');
+  });
+});
+
+describe('billing key', () => {
+  test('sealed with the coordinator secret, opened only with it, and never the same twice', () => {
+    const a = seal('secret-one', 'c0k_abcdef');
+    const b = seal('secret-one', 'c0k_abcdef');
+    expect(a).not.toBe(b);
+    expect(a).not.toContain('c0k_abcdef');
+    expect(open('secret-one', a)).toBe('c0k_abcdef');
+    expect(open('secret-one', b)).toBe('c0k_abcdef');
+    expect(open('secret-two', a)).toBeNull();
+    // Altered in storage: refused, not half-read.
+    const bent = `${a.slice(0, -2)}${a.endsWith('AA') ? 'BB' : 'AA'}`;
+    expect(open('secret-one', bent)).toBeNull();
+    for (const junk of [null, undefined, '', 'v1.', 'c0k_plain', 'v2.abc']) expect(open('secret-one', junk)).toBeNull();
   });
 });
 

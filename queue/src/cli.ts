@@ -9,6 +9,7 @@ const HELP = `c0q: c0mpute distributed job queue
 
   c0q login --url <url> --key <api key>      save credentials (or set C0Q_URL / C0Q_KEY)
   c0q tools                                  the job types, their presets and whether a worker is online for each
+  c0q account                                free allowance used this month, credit, and whether billing is connected
   c0q limits                                 published limits, presets, prices, retention
   c0q submit <file...> [--preset h264-720p] [--name <label>] [--max-cost <usd>] [--watch]
   c0q submit <file...> --quote               upload and print the quote; nothing is submitted
@@ -92,6 +93,10 @@ function fail(e: unknown): never {
     else {
       console.error(`c0q: ${e.body?.error?.code ?? e.status}: ${e.message}`);
       for (const x of e.body?.error?.details?.errors ?? []) console.error(`  entry ${x.index}: ${x.code}: ${x.message}`);
+      const d = e.body?.error?.details ?? {};
+      if (d.top_up_url) console.error(`  add to your c0mpute balance: ${d.top_up_url}`);
+      if (d.connect_url) console.error(`  connect billing (in a browser, signed in): ${d.connect_url}`);
+      if (d.pay) console.error(`  the batch is held; pay for it with: c0q pay ${d.group_id}`);
     }
     process.exit(1);
   }
@@ -222,6 +227,7 @@ async function submit() {
     const q = await req('POST', '/v1/quotes', { jobs: body.jobs, max_cost_usd: maxCost }, { 'idempotency-key': `${state.key}-quote` });
     if (JSON_OUT) return out(q);
     for (const i of q.items) console.log(`  ${String(i.preset).padEnd(18)} ${mb(i.size_bytes).padStart(10)}  $${i.cost_usd}`);
+    if (q.total_micros > 0) console.log(q.due_micros > 0 ? `submitting now would take $${(q.due_micros / 1e6).toFixed(6)} from your c0mpute balance (the rest is free allowance or credit)` : 'submitting now would take nothing from your balance: free allowance or credit covers it');
     console.log(`total $${q.total_usd}${q.max_cost_usd ? ` (maximum $${q.max_cost_usd})` : ''}, valid until ${new Date(q.expires_at).toLocaleTimeString()}`);
     console.log(q.charge.note);
     return console.log(`\nsubmit: run the same command without --quote${q.total_micros > 0 && !maxCost ? `, with --max-cost ${q.total_usd}` : ''}`);
@@ -246,7 +252,7 @@ async function submit() {
   if (JSON_OUT) return out(group);
   console.log(`group ${group.id}: ${group.job_count} job(s)${group.replayed ? ' (already submitted; same IDs)' : ''}`);
   for (const j of group.jobs) console.log(`  ${j.id}  ${j.filename}  ${j.preset}`);
-  if (group.cost.quoted_micros) console.log(`quoted $${group.cost.quoted_usd}, at most $${group.cost.max_cost_usd} with retries; nothing is charged`);
+  if (group.cost.quoted_micros) console.log(`list price $${group.cost.quoted_usd}, at most $${group.cost.max_cost_usd} with retries; ${group.cost.charge.charged_micros ? `$${group.cost.charge.charged_usd} paid from your c0mpute balance` : 'nothing charged (free allowance or credit)'}`);
   console.log(`\nwatch:  c0q watch ${group.id}\nfetch:  c0q fetch ${group.id} -o out/`);
 }
 
@@ -293,6 +299,18 @@ async function main() {
       writeFileSync(CONFIG_FILE, JSON.stringify({ url: String(flags.url).replace(/\/+$/, ''), key: flags.key }, null, 2), { mode: 0o600 });
       return console.log(`saved ${CONFIG_FILE}`);
     }
+    case 'account': {
+      const a = await req('GET', '/v1/account');
+      if (JSON_OUT) return out(a);
+      if (!a.priced) return console.log('this queue has no prices set: nothing is charged');
+      console.log(`free this month (${a.month}): $${a.used_this_month_usd} of $${a.free_monthly_usd} used, $${a.free_remaining_usd} left`);
+      console.log(`paid so far: $${a.paid_total_usd}    credit: $${a.credit_usd}`);
+      return console.log(a.billing.connected ? 'billing: connected (work beyond the free allowance is paid from your c0mpute balance)' : `billing: not connected. Connect it in a browser: ${a.billing.connect_url}`);
+    }
+    case 'pay': {
+      const g = await req('POST', `/v1/groups/${pos[1] ?? die('usage: c0q pay <group>')}/pay`);
+      return JSON_OUT ? out(g) : console.log(`group ${g.id}: payment ${g.cost.payment}, charged $${g.cost.charge.charged_usd}`);
+    }
     case 'tools': {
       const { tools } = await req('GET', '/v1/tools');
       if (JSON_OUT) return out(tools);
@@ -314,7 +332,7 @@ async function main() {
         const price = l.pricing.priced ? `  $${r.per_job_usd}/job + $${r.per_input_gib_usd}/GiB in` : '';
         console.log(`  ${p.id.padEnd(18)} ${p.description}${price}`);
       }
-      console.log(l.pricing.priced ? 'priced: a submission needs --max-cost. Nothing is charged; amounts are quotes.' : 'not priced. Nothing is charged.');
+      console.log(l.pricing.priced ? `priced: $${l.pricing.free_monthly_usd} of work is free per account each month, then batches are paid from the c0mpute balance. A submission needs --max-cost.` : 'not priced. Nothing is charged.');
       return;
     }
     case 'submit': return submit();
@@ -384,9 +402,10 @@ async function main() {
       const r = await req('GET', id.startsWith('job_') ? `/v1/jobs/${id}/receipt` : `/v1/groups/${id}/receipt`);
       if (JSON_OUT) return out(r);
       for (const l of r.receipt === 'group' ? r.jobs : [r]) {
-        console.log(`  ${l.job_id}  ${String(l.state).padEnd(9)} ${String(l.preset).padEnd(18)} ${l.attempts} attempt(s)  ${l.output ? `${mb(l.output.size_bytes)} md5 ${l.output.md5}` : '-'}  quoted $${l.quoted_usd}  charged $${l.charged_usd}`);
+        console.log(`  ${l.job_id}  ${String(l.state).padEnd(9)} ${String(l.preset).padEnd(18)} ${l.attempts} attempt(s)  ${l.output ? `${mb(l.output.size_bytes)} md5 ${l.output.md5}` : '-'}  list price $${l.quoted_usd}`);
       }
       if (r.receipt === 'group') console.log(`${r.totals.succeeded} succeeded, ${r.totals.failed} failed, ${r.totals.canceled} canceled, ${r.totals.open} open${r.final ? '' : ' (not final)'}; quoted $${r.cost.chain_quoted_usd} with retries${r.cost.max_cost_usd ? `, maximum $${r.cost.max_cost_usd}` : ''}`);
+      console.log(r.charge.charged_micros ? `charged for this batch: $${r.charge.charged_usd} from the c0mpute balance` : 'nothing was charged for this batch');
       return console.log(r.charge.note);
     }
     case 'mcp':

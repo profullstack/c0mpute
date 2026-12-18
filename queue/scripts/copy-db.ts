@@ -16,7 +16,7 @@ const to = c0mputeDb(process.env.C0MPUTE_DB_URL, process.env.C0MPUTE_DB_TOKEN ??
 console.log('target migrations:', (await migrate(to)).join(', ') || 'up to date');
 await migrate(from);
 // Parents before children.
-for (const table of ['tenants', 'api_keys', 'inputs', 'quotes', 'groups', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters']) {
+for (const table of ['tenants', 'api_keys', 'inputs', 'quotes', 'groups', 'charges', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters']) {
   const rows = await from.call('c0q_export', { table });
   let inserted = 0;
   // Jobs point at each other (rerun_of), so that table goes in one statement.

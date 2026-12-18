@@ -71,10 +71,67 @@ Jobs run only on the operator's enrolled workers (`execution: "trusted"`). Publi
 execution is not offered here and asking for it is refused: it needs an explicit opt-in and a
 CoinPay reservation and settlement, which are not defined.
 
+## Prices, the free allowance and payment
+
+Every tool can have a price. With prices set, each account gets a free allowance every calendar
+month, and work beyond it is paid from the person's c0mpute balance. With no prices set (the
+default) nothing is charged and none of this applies.
+
+- **Prices.** `QUEUE_RATES`, per preset: a flat part per job plus a part per GiB of input.
+- **Free allowance.** `QUEUE_FREE_MONTHLY_USD`: what each account may use per calendar month (UTC)
+  for nothing, at list price. It does not roll over.
+- **Payment.** When a submission would take an account past its allowance and credit, the amount
+  due is charged to the person's c0mpute balance before anything runs
+  (`POST https://c0mpute.com/api/v1/billing/charge`, kind `queue.job`, idempotent on the batch).
+  The batch is held (`payment: "pending"`, its jobs not claimable) until c0mpute confirms.
+  - Confirmed: the batch runs. `cost.charge` and the receipt show what was taken.
+  - Refused (balance too low): the batch is canceled, nothing ran, and the `402` carries
+    `top_up_url`.
+  - No answer: the batch stays held. Repeating the submission with the same
+    `Idempotency-Key`, or `POST /v1/groups/:id/pay`, sends the same charge again: once paid, never twice.
+  - One payment is at most $50; a larger batch is refused with `charge_too_large`.
+- **Connecting billing.** Signing in still asks c0mpute only who the person is. Paying needs a
+  second, explicit step: `/auth/c0mpute?billing=1` asks c0mpute for the `billing` scope, and the
+  key the person grants is kept sealed (AES-256-GCM under the coordinator's secret). It is used
+  for charges and nothing else, is never returned by any API, and
+  `POST /v1/account/billing/disconnect` revokes and forgets it. Without it, a submission past
+  the allowance is refused with `402 billing_required` and nothing is created. c0mpute only
+  grants `billing` to clients listed in its `C0MPUTE_BILLING_CLIENTS`.
+- **What is billable.** Jobs that fail or are canceled are not. What was paid for them stays on
+  the account as credit and is used before the balance is charged again. Automatic retries of a
+  job cost nothing more; a rerun or retry is new work at the original price.
+- **Where an account stands.** `GET /v1/account`, MCP `queue_account`, `c0q account`, and the
+  card on every page: allowance used this month, credit, total paid, whether billing is connected.
+
+A price list for every tool, as a starting point. These are suggestions; nothing sets them:
+
+```sh
+QUEUE_FREE_MONTHLY_USD=5
+QUEUE_RATES='{
+  "*":                 {"per_job_usd": "0.02",  "per_input_gib_usd": "0.50"},
+  "video-4k":          {"per_job_usd": "0.10",  "per_input_gib_usd": "2.00"},
+  "video-4k-av1":      {"per_job_usd": "0.10",  "per_input_gib_usd": "2.00"},
+  "video-4k-hevc":     {"per_job_usd": "0.10",  "per_input_gib_usd": "2.00"},
+  "hls":               {"per_job_usd": "0.05",  "per_input_gib_usd": "1.00"},
+  "audio-mp3":         {"per_job_usd": "0.005", "per_input_gib_usd": "0.10"},
+  "audio-m4a":         {"per_job_usd": "0.005", "per_input_gib_usd": "0.10"},
+  "audio-opus":        {"per_job_usd": "0.005", "per_input_gib_usd": "0.10"},
+  "audio-wav-16k":     {"per_job_usd": "0.005", "per_input_gib_usd": "0.10"},
+  "poster-jpg":        {"per_job_usd": "0.005"},
+  "contact-sheet-jpg": {"per_job_usd": "0.005"},
+  "transcript-txt":    {"per_job_usd": "0.02",  "per_input_gib_usd": "1.00"},
+  "transcript-srt":    {"per_job_usd": "0.02",  "per_input_gib_usd": "1.00"},
+  "transcript-vtt":    {"per_job_usd": "0.02",  "per_input_gib_usd": "1.00"},
+  "speech-mp3":        {"per_job_usd": "0.01"},
+  "speech-wav":        {"per_job_usd": "0.01"},
+  "ocr-text":          {"per_job_usd": "0.01"}
+}'
+```
+
 ## Quotes and cost caps
 
-Nothing is charged for queue jobs: funding and cancellation rules are not defined yet. What
-exists is a price list, quotes and a maximum that is enforced.
+A quote prices a set of jobs before they are submitted, and `max_cost_usd` is a ceiling the
+queue enforces on a submission and everything rerun from it.
 
 - `QUEUE_RATES` sets prices per preset as JSON, e.g.
   `{"*": {"per_job_usd": "0.01", "per_input_gib_usd": "0.25"}, "hls": {...}, "video-4k-av1@1": {...}}`.
@@ -90,8 +147,8 @@ exists is a price list, quotes and a maximum that is enforced.
   new `max_cost_usd` sent with it raises that maximum.
 - A job whose rerun is queued, running or succeeded cannot be rerun again, so two retries of one
   job never both run. `Idempotency-Key` on a rerun or retry returns the one already made.
-- Receipts (`/receipt`) show input and output checksums, attempts, time and bytes, the quoted
-  amount and `charged_usd: "0.000000"`.
+- Receipts (`/receipt`) show input and output checksums, attempts, time and bytes, each job's
+  list price, and what was actually paid for the batch (`charge`), which is what c0mpute confirmed.
 
 | Piece | Where |
 | --- | --- |
@@ -150,6 +207,8 @@ REST, MCP, CLI and the web page offer the same operations:
 | Download | `POST /v1/jobs/:id/result-url` | `queue_result` | `c0q fetch` | Download |
 | Preview | `POST /v1/jobs/:id/preview-url` | `queue_preview` | `c0q preview` | Preview |
 | Receipt | `GET .../receipt` | `queue_receipt` | `c0q receipt` | Receipt |
+| Allowance, credit, billing | `GET /v1/account` | `queue_account` | `c0q account` | account card |
+| Pay for a held batch | `POST /v1/groups/:id/pay` | repeat `queue_submit` with its key | `c0q pay` | Pay button |
 
 ## Signing in on the web page
 

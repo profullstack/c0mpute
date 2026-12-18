@@ -17,6 +17,7 @@ const MAX_COST = str('The most this may be quoted at, in USD with at most six de
 
 export const TOOLS = [
   { name: 'queue_tools', description: 'The job types this queue runs (transcode, hls, audio, thumbnails, transcribe, speak, ocr), each with its presets, what it accepts and returns, its page, and whether a worker that can run it is online right now.', inputSchema: obj({}) },
+  { name: 'queue_account', description: 'Where this account stands: the free monthly allowance and how much of it is used, what has been paid, credit, and whether billing is connected (with the link to connect it). Work beyond the free allowance is paid from the c0mpute balance when it is submitted.', inputSchema: obj({}) },
   { name: 'queue_limits', description: 'Published limits, presets (codec, size, kind, required encoders), price list, retention and who runs the jobs.', inputSchema: obj({}) },
   {
     name: 'queue_create_input',
@@ -30,7 +31,7 @@ export const TOOLS = [
   },
   {
     name: 'queue_quote',
-    description: 'Price up to 100 input/preset pairs without submitting them. Returns quote_id, the cost per job and the total in USD, and when the quote expires. With max_cost_usd a total above it is refused. Nothing is charged.',
+    description: 'Price up to 100 input/preset pairs without submitting them. Returns quote_id, the cost per job and the total in USD, and when the quote expires. With max_cost_usd a total above it is refused. due_micros is what submitting it now would take from the c0mpute balance after the free allowance and credit; a quote itself charges nothing.',
     inputSchema: obj({ jobs: JOBS, max_cost_usd: MAX_COST, idempotency_key: str('Optional client-chosen key, 8 to 200 characters: the same key returns the same quote') }, ['jobs']),
   },
   {
@@ -75,7 +76,7 @@ export const TOOLS = [
   },
   {
     name: 'queue_receipt',
-    description: 'What ran and what it was quoted at: input and output checksums, attempts, time and bytes, quoted cost and the cost cap. Pass job_id (once it has finished) or group_id. Nothing is charged for queue jobs.',
+    description: 'What ran and what it was quoted at: input and output checksums, attempts, time and bytes, quoted cost and the cost cap. Pass job_id (once it has finished) or group_id. The batch charge is what c0mpute confirmed.',
     inputSchema: obj({ job_id: str('Job ID'), group_id: str('Group ID') }),
   },
 ];
@@ -84,6 +85,7 @@ async function call(core: Core, limits: () => unknown, p: Principal, name: strin
   switch (name) {
     case 'queue_limits': return limits();
     case 'queue_tools': return { tools: await core.tools() };
+    case 'queue_account': return core.account(p);
     case 'queue_create_input': return core.createInput(p, a);
     case 'queue_finalize_input': return core.finalizeInput(p, String(a.input_id));
     case 'queue_quote': return core.quote(p, String(a.idempotency_key ?? '') || null, a);
@@ -122,7 +124,7 @@ async function one(core: Core, limits: () => unknown, p: Principal | null, m: an
         protocolVersion: m.params?.protocolVersion ?? '2025-03-26',
         capabilities: { tools: {} },
         serverInfo: { name: 'c0mpute-queue', version: '0.1.0' },
-        instructions: 'Run batch jobs on the c0mpute job queue: video transcoding, HLS packaging, audio extraction, thumbnails, speech to text, text to speech and OCR (queue_tools lists them and says which are available). Upload with queue_create_input + queue_finalize_input, price with queue_quote, submit with queue_submit (max_cost_usd caps the cost), then poll queue_status and fetch each success with queue_result, or watch it with queue_preview. queue_retry runs failed work again; queue_receipt says what ran. Nothing is charged.',
+        instructions: 'Run batch jobs on the c0mpute job queue: video transcoding, HLS packaging, audio extraction, thumbnails, speech to text, text to speech and OCR (queue_tools lists them and says which are available). Upload with queue_create_input + queue_finalize_input, price with queue_quote, submit with queue_submit (max_cost_usd caps the cost), then poll queue_status and fetch each success with queue_result, or watch it with queue_preview. queue_retry runs failed work again; queue_receipt says what ran and what was paid; queue_account shows the free allowance.',
       });
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS });

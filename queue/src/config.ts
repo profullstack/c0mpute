@@ -52,6 +52,11 @@ export interface Config {
    */
   rates: Record<string, Rate>;
   quoteTtlSeconds: number;
+  /**
+   * What each account may use per calendar month (UTC) for nothing, in micro-USD of list price.
+   * Beyond it, work is paid from the person's c0mpute balance. Means nothing while unpriced.
+   */
+  freeMonthlyMicros: number;
   storage: 'local' | 's3';
   localDir: string;
   blobSecret: string;
@@ -141,6 +146,7 @@ export function loadConfig(over: Partial<Config> = {}, env: Record<string, strin
     urlTtlSeconds: num('URL_TTL_SECONDS', 3600),
     rates: parseRates(env.QUEUE_RATES),
     quoteTtlSeconds: num('QUOTE_TTL_SECONDS', 900),
+    freeMonthlyMicros: env.QUEUE_FREE_MONTHLY_USD ? usdToMicros(env.QUEUE_FREE_MONTHLY_USD, 'QUEUE_FREE_MONTHLY_USD') : 0,
     storage,
     localDir: env.STORAGE_DIR ?? join(tmpdir(), 'c0mpute-queue-blobs'),
     blobSecret: env.BLOB_SECRET ?? env.QUEUE_ADMIN_KEY ?? 'dev-only-blob-secret',
@@ -165,15 +171,23 @@ export function publicLimits(cfg: Config) {
   };
 }
 
-/** Says, wherever an amount is shown, that it is a quote and that nothing is taken. */
-export const NOT_CHARGED = {
-  status: 'not_charged',
-  charged_micros: 0,
-  charged_usd: '0.000000',
-  note: 'Nothing is charged for queue jobs: funding and cancellation rules are not defined yet. Amounts are quotes, and max_cost_usd caps what a submission and its reruns can be quoted at.',
-} as const;
-
 export const isPriced = (cfg: Config) => Object.values(cfg.rates).some((r) => r.per_job_micros > 0 || r.per_input_gib_micros > 0);
+
+/** The terms, in words, wherever an amount is shown. */
+export const chargeNote = (cfg: Config) => (isPriced(cfg)
+  ? `Each account gets $${microsToUsd(cfg.freeMonthlyMicros).replace(/0{4}$/, '')} of work free per calendar month. Beyond that, a batch is paid from your c0mpute balance when you submit it, and it runs once the payment is confirmed. Jobs that fail or are canceled are not billed: what was paid for them stays as credit and is used first next time. max_cost_usd caps what a submission and its reruns can come to.`
+  : 'This queue has no prices set: nothing is charged.');
+
+/** What was taken for one batch. `micros` is what c0mpute confirmed, never an estimate. */
+export function chargeOf(cfg: Config, micros: unknown = 0, payment = 'none') {
+  const n = Number(micros ?? 0);
+  return {
+    status: n > 0 ? 'charged' : payment === 'pending' ? 'payment_pending' : payment === 'refused' ? 'payment_refused' : 'not_charged',
+    charged_micros: n,
+    charged_usd: microsToUsd(n),
+    note: chargeNote(cfg),
+  };
+}
 
 /** The published price list and who runs the work. */
 export function publicPricing(cfg: Config) {
@@ -184,7 +198,10 @@ export function publicPricing(cfg: Config) {
       per_job_usd: microsToUsd(r.per_job_micros), per_input_gib_usd: microsToUsd(r.per_input_gib_micros),
     }])),
     max_cost_required: isPriced(cfg),
-    charge: NOT_CHARGED,
+    free_monthly_micros: isPriced(cfg) ? cfg.freeMonthlyMicros : null,
+    free_monthly_usd: isPriced(cfg) ? microsToUsd(cfg.freeMonthlyMicros) : null,
+    paid_from: isPriced(cfg) ? 'c0mpute balance' : null,
+    charge: chargeOf(cfg),
   };
 }
 

@@ -1,3 +1,4 @@
+import { BILLING_SCOPES } from './billing.ts';
 import { createOAuthClient } from '@profullstack/bridges';
 import type { Context, Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
@@ -19,6 +20,7 @@ import { HttpError, scrub } from './util.ts';
  */
 export const SESSION_COOKIE = 'c0q_session';
 const STATE_COOKIE = 'c0q_oauth';
+const BILLING_COOKIE = 'c0q_oauth_billing';
 
 const WHY: Record<string, string> = {
   access_denied: 'You cancelled the c0mpute sign-in.',
@@ -54,8 +56,12 @@ export function mountAuth(app: Hono<any>, core: Core, cfg: Config, opts: { fetch
   const redirectUri = `${cfg.publicUrl}/auth/c0mpute/callback`;
   const upstream = opts.fetch ?? fetch;
 
-  /** One client per request, so the access token it sees can be revoked afterwards. */
-  function client() {
+  /**
+   * One client per request, so the access token it sees can be revoked afterwards. Signing in
+   * asks c0mpute who this is and nothing else. Connecting billing is its own step and asks for
+   * "billing" too: only then is the key kept (sealed), to pay for work beyond the free allowance.
+   */
+  function client(billing = false) {
     const seen = { token: '' };
     const oauth = createOAuthClient({
       authorizeUrl: `${cfg.c0mputeOrigin}/oauth/authorize`,
@@ -64,7 +70,7 @@ export function mountAuth(app: Hono<any>, core: Core, cfg: Config, opts: { fetch
       clientId: cfg.oauthClientId,
       stateSecret: cfg.sessionSecret,
       redirectUri,
-      scopes: cfg.oauthScope.split(/\s+/).filter(Boolean),
+      scopes: billing ? BILLING_SCOPES : cfg.oauthScope.split(/\s+/).filter(Boolean),
       toClaims: (me: any) => ({ sub: String(me?.id ?? ''), name: me?.name || me?.did || undefined }),
       fetch: ((input: any, init?: any) => {
         const auth = new Headers(init?.headers).get('authorization');
@@ -81,7 +87,7 @@ export function mountAuth(app: Hono<any>, core: Core, cfg: Config, opts: { fetch
         signal: AbortSignal.timeout(8000),
       }).catch((e) => console.error('[queue] c0mpute token revoke failed:', scrub(e?.message ?? e)));
     };
-    return { oauth, revoke };
+    return { oauth, revoke, token: () => seen.token };
   }
 
   const failed = (c: Context, code: string) => {
@@ -91,8 +97,12 @@ export function mountAuth(app: Hono<any>, core: Core, cfg: Config, opts: { fetch
 
   app.get('/auth/c0mpute', async (c) => {
     if (!cfg.oauthClientId) return failed(c, 'not_configured');
-    const { url, cookie, maxAge } = await client().oauth.begin({ returnTo: '/' });
+    const billing = c.req.query('billing') === '1';
+    const { url, cookie, maxAge } = await client(billing).oauth.begin({ returnTo: '/' });
     setCookie(c, STATE_COOKIE, cookie, { path: '/auth/c0mpute', httpOnly: true, secure, sameSite: 'Lax', maxAge });
+    // Remembered in the browser that started it, so the callback knows the key is to be kept.
+    if (billing) setCookie(c, BILLING_COOKIE, '1', { path: '/auth/c0mpute', httpOnly: true, secure, sameSite: 'Lax', maxAge });
+    else deleteCookie(c, BILLING_COOKIE, { path: '/auth/c0mpute' });
     c.header('cache-control', 'no-store');
     return c.redirect(url, 302);
   });
@@ -101,14 +111,18 @@ export function mountAuth(app: Hono<any>, core: Core, cfg: Config, opts: { fetch
     if (!cfg.oauthClientId) return failed(c, 'not_configured');
     const pending = getCookie(c, STATE_COOKIE);
     deleteCookie(c, STATE_COOKIE, { path: '/auth/c0mpute' });
-    const { oauth, revoke } = client();
+    const billing = getCookie(c, BILLING_COOKIE) === '1';
+    deleteCookie(c, BILLING_COOKIE, { path: '/auth/c0mpute' });
+    const { oauth, revoke, token } = client(billing);
     const result = await oauth.complete(c.req.url, pending);
-    await revoke();
+    if (!billing || !result.ok) await revoke();
     if (!result.ok) return failed(c, result.error);
     // A browser that was signed in as someone else starts clean.
     const old = sessionToken(c);
     if (old) await core.signOut(old);
     const s = await core.signIn({ sub: result.user.sub, name: result.user.name });
+    // The account exists now: keep the key for it, or give it back if there is nowhere to keep it.
+    if (billing && !(token() && (await core.connectBilling(result.user.sub, token())))) await revoke();
     setCookie(c, SESSION_COOKIE, s.token, { path: '/', httpOnly: true, secure, sameSite: 'Lax', maxAge: s.maxAge });
     c.header('cache-control', 'no-store');
     return c.redirect('/', 302);
