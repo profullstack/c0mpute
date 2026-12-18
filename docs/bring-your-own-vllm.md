@@ -49,6 +49,18 @@ The environment variables `C0MPUTE_INFERENCE_URL`,
 `C0MPUTE_INFERENCE_CONCURRENCY` and `C0MPUTE_INFERENCE_API_KEY` override the
 file, but the installed service does not see variables set in your shell.
 
+## How your node is ranked
+
+Buyers' chats go first to a node that answers at GPU speed, before every CPU
+node. A node serving from your own runtime has no graphics card on the machine
+the worker runs on, so the worker does not go by the card: it times its own
+answers. Once at least 3 of its last 16 answers (of 32 tokens or more) come
+back, and their median is 50 output tokens a second or faster, counted over the
+whole answer, its bids say GPU. Until then, and after a restart, it bids as a
+CPU node and still wins chats whenever no GPU node is free, which is how it
+gets its first measurements. A CPU decodes a 4B model at 10 to 30 tokens a
+second; a GPU does several times 50.
+
 ## Model name
 
 Buyers ask for the id your server lists at `/v1/models`, exactly. With vLLM
