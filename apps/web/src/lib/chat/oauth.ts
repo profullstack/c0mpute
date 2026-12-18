@@ -67,11 +67,12 @@ export function profileOnlyMe(user: { id: string; did?: string | null; name?: st
 /**
  * What an app holding "billing" may charge for (Infernet usage-charge kinds billed to the house).
  * "board.meeting": Board as a Service. "social.plan": a 30-day Myna Studio plan (the social
- * scheduler at mynaposter.com/studio and crawlproof.com/studio). "call.relay": relayed
+ * scheduler at mynaposter.com/studio and crawlproof.com/studio). "queue.job": a batch of jobs on
+ * the c0mpute queue (queue.c0mpute.com) beyond its free monthly allowance. "call.relay": relayed
  * call minutes (Pit Call through a TURN relay), accepted for when relay is charged; no app
  * charges it yet.
  */
-export const BILLING_KINDS = ["board.meeting", "social.plan", "call.relay"] as const;
+export const BILLING_KINDS = ["board.meeting", "social.plan", "call.relay", "queue.job"] as const;
 
 /** The client ids allowed to request "billing", from C0MPUTE_BILLING_CLIENTS (comma separated). */
 export function billingClientAllowed(clientId: string, list = process.env.C0MPUTE_BILLING_CLIENTS ?? ""): boolean {

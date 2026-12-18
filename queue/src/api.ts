@@ -30,7 +30,7 @@ async function readBody(c: Context): Promise<any> {
 }
 
 export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetch } = {}) {
-  const core = createCore(ctx);
+  const core = createCore({ ...ctx, fetch: ctx.fetch ?? opts.fetch });
   const { cfg, storage } = ctx;
   const app = new Hono<Env>();
 
@@ -138,6 +138,10 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
     const g = await core.rerun(P(c), c.req.param('id'), body, idem(c, body));
     return c.json(g, g.replayed ? 200 : 201);
   });
+  // Pay for a batch that is held because its payment did not finish.
+  user.post('/groups/:id/pay', async (c) => c.json(await core.payGroup(P(c), c.req.param('id'))));
+  user.get('/account', async (c) => c.json(await core.account(P(c))));
+  user.post('/account/billing/disconnect', async (c) => c.json(await core.disconnectBilling(P(c))));
   user.get('/groups/:id/receipt', async (c) => c.json(await core.receipt(P(c), { groupId: c.req.param('id') })));
   user.get('/jobs/:id', async (c) => c.json(await core.getJob(P(c), c.req.param('id'))));
   user.get('/jobs/:id/attempts', async (c) => c.json({ attempts: await core.listAttempts(P(c), c.req.param('id')) }));

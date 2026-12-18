@@ -108,6 +108,88 @@ $$;
 -- Up to 100 input/preset pairs, all or nothing. Preset checks arrive from the coordinator as
 -- preset_errors; input ownership and readiness are checked here. Replay first: the same tenant,
 -- key and body return the original group even if its inputs have since expired.
+-- Where an account stands. Billable is derived: per calendar month (UTC), the cost of its jobs
+-- that did not fail and were not canceled, less the free allowance. Paid is what c0mpute
+-- confirmed. Paid above billable is credit; billable above paid is due.
+create or replace function c0q_account(a jsonb) returns jsonb language sql stable as $$
+  with m as (
+    select date_trunc('month', j.created_at at time zone 'utc') as mon, sum(j.cost_micros)::bigint as used
+    from jobs j where j.tenant_id = a->>'tenant_id' and j.state not in ('failed', 'canceled') group by 1),
+  x as (select
+    coalesce((select used from m where mon = date_trunc('month', now() at time zone 'utc')), 0)::bigint as used_month,
+    coalesce((select sum(greatest(used - (a->>'allowance')::bigint, 0)) from m), 0)::bigint as billable,
+    coalesce((select sum(micros) from charges where tenant_id = a->>'tenant_id'), 0)::bigint as paid)
+  select jsonb_build_object(
+    'month', to_char(now() at time zone 'utc', 'YYYY-MM'), 'allowance_micros', (a->>'allowance')::bigint,
+    'used_month_micros', used_month, 'free_remaining_micros', greatest((a->>'allowance')::bigint - used_month, 0),
+    'billable_micros', billable, 'paid_micros', paid,
+    'credit_micros', greatest(paid - billable, 0), 'due_micros', greatest(billable - paid, 0),
+    'billing_connected', coalesce((select billing_token is not null from tenants where id = a->>'tenant_id'), false),
+    'billing_connected_at', (select billing_connected_at from tenants where id = a->>'tenant_id'))
+  from x
+$$;
+
+-- Called in the transaction that just created a group's jobs. When the account now owes
+-- something, the group is held until that is paid: its jobs cannot be claimed. Without a
+-- billing key the whole submission is undone (the caller turns C0Q40 into 402).
+create or replace function c0q_hold_if_due(tenant text, gid text, allowance bigint, has_billing boolean) returns bigint language plpgsql volatile as $$
+declare due bigint;
+begin
+  perform 1 from tenants where id = tenant for update;
+  due := (c0q_account(jsonb_build_object('tenant_id', tenant, 'allowance', allowance))->>'due_micros')::bigint;
+  if due <= 0 then return 0; end if;
+  if not has_billing then raise exception using errcode = 'C0Q40', message = due::text; end if;
+  update groups set payment = 'pending', due_micros = due where id = gid;
+  update jobs set eligible_at = 'infinity' where group_id = gid;
+  return due;
+end $$;
+
+create or replace function c0q_billing_required(due text) returns jsonb language sql immutable as $$
+  select c0q_err(402, 'billing_required',
+    'this goes past the free allowance: connect billing to pay for it from your c0mpute balance',
+    jsonb_build_object('due_micros', due::bigint))
+$$;
+
+-- c0mpute confirmed the charge for a held group: record it once and let its jobs run.
+create or replace function c0q_paid(a jsonb) returns jsonb language plpgsql volatile as $$
+declare g groups;
+begin
+  select * into g from groups where id = a->>'group_id' for update;
+  if g.payment <> 'pending' then return jsonb_build_object('payment', g.payment); end if;
+  insert into charges (id, tenant_id, group_id, micros, idem_key, balance_after_micros)
+  values (a->>'id', g.tenant_id, g.id, g.due_micros, a->>'idem_key', (a->>'balance_after_micros')::bigint)
+  on conflict (idem_key) do nothing;
+  update groups set payment = 'paid' where id = g.id;
+  update jobs set eligible_at = now() where group_id = g.id and state = 'queued';
+  return jsonb_build_object('payment', 'paid');
+end $$;
+
+-- The charge was refused: the held jobs never run and are not billable.
+create or replace function c0q_refuse(a jsonb) returns jsonb language plpgsql volatile as $$
+declare n int;
+begin
+  update groups set payment = 'refused' where id = a->>'group_id' and payment = 'pending';
+  if not found then return jsonb_build_object('refused', false); end if;
+  update jobs set state = 'canceled', finished_at = now(), error_code = 'payment_refused',
+    error_message = 'the charge for this batch was not accepted' where group_id = a->>'group_id' and state = 'queued';
+  get diagnostics n = row_count;
+  return jsonb_build_object('refused', true, 'canceled', n);
+end $$;
+
+-- The sealed billing key of an account, by tenant or by c0mpute user id. Null token = disconnect.
+create or replace function c0q_set_billing(a jsonb) returns jsonb language sql volatile as $$
+  with u as (
+    update tenants set billing_token = a->>'token',
+      billing_connected_at = case when a->>'token' is null then null else now() end
+    where (a->>'tenant_id' is not null and id = a->>'tenant_id') or (a->>'sub' is not null and c0mpute_sub = a->>'sub')
+    returning id)
+  select jsonb_build_object('tenant_id', (select id from u))
+$$;
+
+create or replace function c0q_billing(a jsonb) returns jsonb language sql stable as $$
+  select jsonb_build_object('token', (select billing_token from tenants where id = a->>'tenant_id'))
+$$;
+
 -- Entries of a submission or quote that cannot be used, or null when all are fine.
 create or replace function c0q_job_errors(tenant text, jobs jsonb, preset_errors jsonb) returns jsonb language sql stable as $$
   select (select jsonb_agg(t.e - 'ord' order by t.n)
@@ -207,6 +289,7 @@ declare
   total bigint;
   cap bigint := (a->>'cap_micros')::bigint;
   q quotes;
+  due bigint;
 begin
   if idem is not null then
     select body_hash, group_id into ex from submission_keys where tenant_id = tenant and idem_key = idem;
@@ -277,9 +360,12 @@ begin
          (select (x->>'cost_micros')::bigint from jsonb_array_elements(items) x where (x->>'index')::int = (j->>'idx')::int)
   from jsonb_array_elements(a->'jobs') j;
   if a->>'quote_id' is not null then update quotes set group_id = a->>'group_id' where id = a->>'quote_id'; end if;
-  return jsonb_build_object('group_id', a->>'group_id', 'replayed', false);
+  due := c0q_hold_if_due(tenant, a->>'group_id', coalesce((a->>'allowance')::bigint, 0), coalesce((a->>'has_billing')::boolean, false));
+  return jsonb_build_object('group_id', a->>'group_id', 'replayed', false, 'due_micros', due);
 exception when sqlstate 'C0Q29' then
   return c0q_err(429, 'quota_exceeded', sqlerrm);
+when sqlstate 'C0Q40' then
+  return c0q_billing_required(sqlerrm);
 end $$;
 
 -- ------------------------------------------------------------------ views
@@ -300,7 +386,8 @@ $$;
 create or replace function c0q_group_json(g groups) returns jsonb language sql stable as $$
   select to_jsonb(g) || jsonb_build_object(
     'chain_cost_micros', (select coalesce(sum(x.cost_micros), 0) from groups x where x.root_group_id = g.root_group_id),
-    'chain_cap_micros', (select r.cost_cap_micros from groups r where r.id = g.root_group_id))
+    'chain_cap_micros', (select r.cost_cap_micros from groups r where r.id = g.root_group_id),
+    'charged_micros', (select coalesce(sum(c.micros), 0) from charges c where c.group_id = g.id))
 $$;
 
 -- One job (job_id) or every job of a group (group_id), with what a view needs.
@@ -313,6 +400,7 @@ create or replace function c0q_view(a jsonb) returns jsonb language sql stable a
           'filename', i.filename, 'progress', t.progress, 'stage', t.stage, 'worker_id', t.worker_id,
           'delayed', (j.state = 'queued' and j.eligible_at > now()),
           'age_seconds', extract(epoch from (now() - j.created_at))::float8,
+          'payment', (select gg.payment from groups gg where gg.id = j.group_id),
           'rerun_job_id', (select r.id from jobs r where r.rerun_of = j.id order by r.created_at desc limit 1))
         order by j.created_at, j.idx)
       from jobs j join inputs i on i.id = j.input_id
@@ -380,6 +468,7 @@ declare
   added bigint;
   spent bigint;
   cap bigint;
+  due bigint;
 begin
   select * into g from groups where id = a->>'group_id';
   -- One rerun of a chain at a time: the cap, the "already rerun" check and the replay of an
@@ -434,7 +523,10 @@ begin
          (e.v->>'workload_version')::int, e.v->>'preset', (e.v->>'preset_version')::int, (a->>'max_attempts')::int, e.v->>'id',
          (e.v->>'cost_micros')::bigint
   from jsonb_array_elements(src) with ordinality as e(v, ord);
-  return jsonb_build_object('group_id', a->>'new_group_id', 'replayed', false);
+  due := c0q_hold_if_due(g.tenant_id, a->>'new_group_id', coalesce((a->>'allowance')::bigint, 0), coalesce((a->>'has_billing')::boolean, false));
+  return jsonb_build_object('group_id', a->>'new_group_id', 'replayed', false, 'due_micros', due);
+exception when sqlstate 'C0Q40' then
+  return c0q_billing_required(sqlerrm);
 end $$;
 
 -- What a receipt is made of: each job with its input, its published result and the attempt
@@ -748,11 +840,11 @@ create or replace function c0q_update_tenant(a jsonb) returns jsonb language sql
       max_open = case when a ? 'max_open' then (a->>'max_open')::int else max_open end,
       approved_at = case when a ? 'approved' then (case when (a->>'approved')::boolean then coalesce(approved_at, now()) end) else approved_at end
     where id = a->>'id' returning *)
-  select coalesce((select to_jsonb(u) from u), c0q_err(404, 'tenant_not_found', 'tenant not found'))
+  select coalesce((select to_jsonb(u) - 'billing_token' from u), c0q_err(404, 'tenant_not_found', 'tenant not found'))
 $$;
 
 create or replace function c0q_tenants(a jsonb) returns jsonb language sql stable as $$
-  select coalesce(jsonb_agg(to_jsonb(t) order by t.created_at), '[]'::jsonb) from tenants t
+  select coalesce(jsonb_agg((to_jsonb(t) - 'billing_token') || jsonb_build_object('billing_connected', t.billing_token is not null) order by t.created_at), '[]'::jsonb) from tenants t
 $$;
 
 create or replace function c0q_create_key(a jsonb) returns jsonb language plpgsql volatile as $$
@@ -833,7 +925,7 @@ $$;
 create or replace function c0q_export(a jsonb) returns jsonb language plpgsql stable as $$
 declare r jsonb;
 begin
-  if a->>'table' not in ('tenants', 'api_keys', 'inputs', 'quotes', 'groups', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters') then
+  if a->>'table' not in ('tenants', 'api_keys', 'inputs', 'quotes', 'groups', 'charges', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters') then
     return c0q_err(422, 'bad_table', 'unknown table');
   end if;
   execute format('select coalesce(jsonb_agg(to_jsonb(t)), ''[]''::jsonb) from %I t', a->>'table') into r;
@@ -843,7 +935,7 @@ end $$;
 create or replace function c0q_import(a jsonb) returns jsonb language plpgsql volatile as $$
 declare n int;
 begin
-  if a->>'table' not in ('tenants', 'api_keys', 'inputs', 'quotes', 'groups', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters') then
+  if a->>'table' not in ('tenants', 'api_keys', 'inputs', 'quotes', 'groups', 'charges', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters') then
     return c0q_err(422, 'bad_table', 'unknown table');
   end if;
   execute format('insert into %I select * from jsonb_populate_recordset(null::%I, $1) on conflict do nothing', a->>'table', a->>'table')

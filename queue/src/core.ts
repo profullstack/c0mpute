@@ -1,4 +1,5 @@
-import { EXECUTION, NOT_CHARGED, type Config } from './config.ts';
+import { BILLING_KIND, MAX_CHARGE_MICROS, chargeBalance, open, revokeKey, seal } from './billing.ts';
+import { EXECUTION, chargeOf, isPriced, type Config } from './config.ts';
 import type { Db } from './db.ts';
 import { BundleError, checkBundle } from './hls.ts';
 import { HLS_FILE_RE, HLS_MASTER, PRESETS, PROTOCOL_VERSIONS, TOOLS, WORKLOAD, findPreset, presetId, toolInfo, type Preset } from './presets.ts';
@@ -19,6 +20,8 @@ export interface Ctx {
   db: Db;
   cfg: Config;
   storage: Storage;
+  /** How c0mpute is reached for charges. Tests put a stand-in here. */
+  fetch?: typeof fetch;
 }
 
 /** Failures that will not get better on another machine: fail the job at once. */
@@ -35,7 +38,7 @@ export type Core = ReturnType<typeof createCore>;
  * function call (sql/functions.sql): one statement, one transaction. What stays here is
  * validation, presets, signed URLs and object verification.
  */
-export function createCore({ db, cfg, storage }: Ctx) {
+export function createCore({ db, cfg, storage, fetch: fetchImpl = fetch }: Ctx) {
   /** Call a queue function; an {"error": ...} answer becomes the matching HTTP error. */
   async function call(fn: string, args: Record<string, unknown> = {}, opts: { stale?: boolean } = {}): Promise<any> {
     const r = await db.call(fn, args, opts);
@@ -156,8 +159,102 @@ export function createCore({ db, cfg, storage }: Ctx) {
     expires_at: q.expires_at,
     group_id: q.group_id ?? null,
     execution: EXECUTION.default,
-    charge: NOT_CHARGED,
+    charge: chargeOf(cfg),
   });
+
+  // ---------------------------------------------------------------- billing
+
+  const usd = (m: unknown) => microsToUsd(Number(m ?? 0));
+  /** Where an account stands this month: what is free, what is paid, what it has in credit. */
+  async function account(p: Principal) {
+    needTenant(p);
+    const a = await call('c0q_account', { tenant_id: p.tenantId, allowance: cfg.freeMonthlyMicros });
+    return {
+      priced: isPriced(cfg), currency: 'USD', month: a.month,
+      free_monthly_micros: a.allowance_micros, free_monthly_usd: usd(a.allowance_micros),
+      used_this_month_micros: a.used_month_micros, used_this_month_usd: usd(a.used_month_micros),
+      free_remaining_micros: a.free_remaining_micros, free_remaining_usd: usd(a.free_remaining_micros),
+      paid_total_micros: a.paid_micros, paid_total_usd: usd(a.paid_micros),
+      credit_micros: a.credit_micros, credit_usd: usd(a.credit_micros),
+      billing: { connected: a.billing_connected as boolean, connected_at: a.billing_connected_at, connect_url: `${cfg.publicUrl}/auth/c0mpute?billing=1`, paid_from: 'c0mpute balance' },
+      charge: chargeOf(cfg),
+    };
+  }
+
+  /** What a submission of `total` would take from the balance right now: nothing while free allowance or credit covers it. */
+  async function dueFor(p: TenantPrincipal | Submitter, total: number) {
+    if (!isPriced(cfg) || total <= 0) return { free_micros: total, due_micros: 0 };
+    const a = await call('c0q_account', { tenant_id: p.tenantId, allowance: cfg.freeMonthlyMicros });
+    const covered = Number(a.free_remaining_micros) + Number(a.credit_micros);
+    const due = Math.max(0, total - covered);
+    return { free_micros: total - due, due_micros: due };
+  }
+
+  const hasBilling = async (tenantId: string) => (isPriced(cfg) ? !!open(cfg.blobSecret, (await call('c0q_billing', { tenant_id: tenantId })).token) : false);
+
+  /** Keep the key a person granted at c0mpute, sealed. `sub` is their c0mpute user id. */
+  async function connectBilling(sub: string, token: string) {
+    const r = await call('c0q_set_billing', { sub, token: seal(cfg.blobSecret, token) });
+    return !!r.tenant_id;
+  }
+
+  /** Forget the key and give it back to c0mpute. Held batches stay held until billing is connected again. */
+  async function disconnectBilling(p: Principal) {
+    needTenant(p);
+    const token = open(cfg.blobSecret, (await call('c0q_billing', { tenant_id: p.tenantId })).token);
+    await call('c0q_set_billing', { tenant_id: p.tenantId, token: null });
+    if (token) await revokeKey(fetchImpl, cfg.c0mputeOrigin, token);
+    return account(p);
+  }
+
+  /**
+   * Pay for a held batch: charge exactly what it was held for, once, and let it run. A charge
+   * c0mpute refuses cancels the batch (nothing ran, nothing is billable). No answer leaves the
+   * batch held: asking again, here or by repeating the submission, sends the same charge.
+   */
+  async function settle(groupId: string) {
+    const v = await call('c0q_view', { group_id: groupId, online_secs: cfg.workerOnlineSeconds });
+    const g = v.group;
+    if (!g || g.payment !== 'pending') return;
+    const due = Number(g.due_micros);
+    const dueUsd = usd(due);
+    const refuse = () => call('c0q_refuse', { group_id: g.id });
+    if (due > MAX_CHARGE_MICROS) {
+      await refuse();
+      throw new HttpError(402, 'charge_too_large', `this batch comes to $${dueUsd}, above the $${usd(MAX_CHARGE_MICROS)} limit for one payment: submit it in smaller batches`, { due_micros: due, group_id: g.id });
+    }
+    const token = open(cfg.blobSecret, (await call('c0q_billing', { tenant_id: g.tenant_id })).token);
+    const connect = `${cfg.publicUrl}/auth/c0mpute?billing=1`;
+    if (!token) {
+      await refuse();
+      throw new HttpError(402, 'billing_required', 'connect billing to pay for this from your c0mpute balance', { due_micros: due, due_usd: dueUsd, connect_url: connect, group_id: g.id });
+    }
+    const idemKey = `queue:${g.id}`;
+    const r = await chargeBalance(fetchImpl, cfg.c0mputeOrigin, token, { idemKey, amountMicros: due, meta: { group_id: g.id, jobs: g.job_count, kind: BILLING_KIND } });
+    if (r.ok) {
+      await call('c0q_paid', { group_id: g.id, id: newId('chg'), idem_key: idemKey, balance_after_micros: r.balanceMicros });
+      return;
+    }
+    if (r.why === 'unavailable') {
+      throw new HttpError(503, 'billing_unavailable', `${r.message}. The batch is held, not lost: try again and it is paid once.`, { group_id: g.id, due_micros: due, pay: `POST /v1/groups/${g.id}/pay` });
+    }
+    await refuse();
+    if (r.why === 'unauthorized') {
+      await call('c0q_set_billing', { tenant_id: g.tenant_id, token: null });
+      throw new HttpError(402, 'billing_required', 'c0mpute no longer accepts the billing connection: connect billing again', { due_micros: due, due_usd: dueUsd, connect_url: connect, group_id: g.id });
+    }
+    throw new HttpError(402, 'insufficient_balance', `your c0mpute balance does not cover $${dueUsd}: add to it and submit again`, {
+      due_micros: due, due_usd: dueUsd, balance_micros: r.balanceMicros, balance_usd: r.balanceMicros == null ? null : usd(r.balanceMicros),
+      top_up_url: r.topUpUrl, reason: r.reason, group_id: g.id,
+    });
+  }
+
+  /** Pay for a held batch from the page or the API. */
+  async function payGroup(p: Principal, id: string) {
+    await getGroup(p, id);
+    await settle(id);
+    return getGroup(p, id);
+  }
 
   /**
    * Price a set of jobs before submitting them. With `max_cost_usd`, a total above it is
@@ -173,7 +270,8 @@ export function createCore({ db, cfg, storage }: Ctx) {
       id: newId('quo'), tenant_id: p.tenantId, idem_key: idemKey, body_hash: sha256(JSON.stringify({ jobs: pairs, cap })),
       jobs_hash: jobsHash, jobs, preset_errors: presetErrors, rates: cfg.rates, cap_micros: cap, ttl_secs: cfg.quoteTtlSeconds,
     });
-    return { ...quoteView(q), replayed: q.replayed as boolean };
+    // What it would take from the balance if it were submitted now: an estimate, the quote is the price.
+    return { ...quoteView(q), ...(await dueFor(p, Number(q.total_micros))), replayed: q.replayed as boolean };
   }
 
   async function getQuote(p: Principal, id: string) {
@@ -200,7 +298,10 @@ export function createCore({ db, cfg, storage }: Ctx) {
       name: norm.name, jobs, preset_errors: presetErrors, max_open_default: cfg.maxOpenJobs, max_attempts: cfg.maxAttempts,
       workload_type: WORKLOAD.type, workload_version: WORKLOAD.version,
       rates: cfg.rates, quote_id: quoteId, cap_micros: cap, jobs_hash: jobsHash,
+      allowance: cfg.freeMonthlyMicros, has_billing: await hasBilling(p.tenantId),
     });
+    // A new batch that owes something, or a repeated submission whose payment never finished.
+    if (out.due_micros > 0 || out.replayed) await settle(out.group_id);
     return { ...(await getGroup(p, out.group_id)), replayed: out.replayed as boolean };
   }
 
@@ -220,7 +321,9 @@ export function createCore({ db, cfg, storage }: Ctx) {
     if (r.rerun_job_id) v.rerun_job_id = r.rerun_job_id;
     if (r.state === 'queued') {
       v.queue_age_seconds = Math.round(r.age_seconds);
-      if (r.delayed) {
+      if (r.payment === 'pending') {
+        v.waiting = { code: 'payment_pending', message: 'this batch is held until its payment is confirmed' };
+      } else if (r.delayed) {
         v.next_eligible_at = r.eligible_at;
         v.waiting = { code: 'retry_backoff', message: `retry ${r.attempts + 1} of ${r.max_attempts} is scheduled` };
       } else if (!online.has(pid)) {
@@ -291,7 +394,10 @@ export function createCore({ db, cfg, storage }: Ctx) {
     chain_quoted_usd: microsToUsd(g.chain_cost_micros),
     max_cost_micros: g.chain_cap_micros ?? null,
     max_cost_usd: g.chain_cap_micros == null ? null : microsToUsd(g.chain_cap_micros),
-    charge: NOT_CHARGED,
+    payment: g.payment ?? 'none',
+    due_micros: g.payment === 'pending' ? Number(g.due_micros) : 0,
+    due_usd: microsToUsd(g.payment === 'pending' ? g.due_micros : 0),
+    charge: chargeOf(cfg, g.charged_micros, g.payment),
   });
 
   async function listGroups(p: Principal, limit = 30) {
@@ -429,7 +535,6 @@ export function createCore({ db, cfg, storage }: Ctx) {
     },
     created_at: r.created_at, started_at: r.started_at, finished_at: r.finished_at,
     quoted_micros: r.cost_micros ?? 0, quoted_usd: microsToUsd(r.cost_micros),
-    charged_micros: 0, charged_usd: microsToUsd(0),
   });
 
   /**
@@ -442,7 +547,9 @@ export function createCore({ db, cfg, storage }: Ctx) {
     const missing = which.jobId ? new HttpError(404, 'job_not_found', 'job not found') : new HttpError(404, 'group_not_found', 'group not found');
     if (!g || !mine(p, g.tenant_id) || (which.jobId && !r.rows.length)) throw missing;
     const lines = (r.rows as any[]).map(receiptLine);
-    const head = { currency: 'USD', execution: g.execution, charge: NOT_CHARGED };
+    // What was taken is a fact about the batch: a job's receipt carries its batch's charge.
+    const charge = chargeOf(cfg, g.charged_micros, g.payment);
+    const head = { currency: 'USD', execution: g.execution, charge, batch_charged_micros: charge.charged_micros, batch_charged_usd: charge.charged_usd };
     if (which.jobId) {
       const line = lines[0]!;
       if (!TERMINAL.has(line.state)) throw new HttpError(409, 'not_final', `job is ${line.state}; a receipt is issued when it has finished`, { state: line.state });
@@ -458,7 +565,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
         jobs: lines.length, succeeded: count('succeeded'), failed: count('failed'), canceled: count('canceled'), open,
         bytes_in: lines.reduce((s, l) => s + (l.usage.bytes_in ?? 0), 0), bytes_out: lines.reduce((s, l) => s + (l.usage.bytes_out ?? 0), 0),
         exec_ms: lines.reduce((s, l) => s + (l.usage.exec_ms ?? 0), 0),
-        charged_micros: 0, charged_usd: microsToUsd(0),
+        charged_micros: charge.charged_micros, charged_usd: charge.charged_usd,
       },
       cost: groupCost(g),
       jobs: lines,
@@ -487,13 +594,16 @@ export function createCore({ db, cfg, storage }: Ctx) {
    */
   async function rerun(p: Principal, groupId: string, body: any, idemKey: string | null = null) {
     await getGroup(p, groupId);
+    const source = (await call('c0q_view', { group_id: groupId, online_secs: cfg.workerOnlineSeconds })).group;
     checkKey(idemKey);
     const only: string[] | null = Array.isArray(body?.job_ids) && body.job_ids.length ? body.job_ids.map(String) : null;
     const cap = capOf(body);
     const r = await call('c0q_rerun', {
       group_id: groupId, job_ids: only, new_group_id: newId('grp'), max_attempts: cfg.maxAttempts, cap_micros: cap, idem_key: idemKey,
       body_hash: sha256(JSON.stringify({ rerun: groupId, job_ids: only ? [...only].sort() : null, cap })),
+      allowance: cfg.freeMonthlyMicros, has_billing: await hasBilling(source.tenant_id),
     });
+    if (r.due_micros > 0 || r.replayed) await settle(r.group_id);
     return { ...(await getGroup(p, r.group_id)), replayed: r.replayed as boolean };
   }
 
@@ -798,7 +908,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
   return {
     signIn, session, signOut,
     createInput, getInput, finalizeInput, quote, getQuote, submitGroup, getJob, getGroup, listGroups, listAttempts, resultUrl,
-    previewUrl, previewFile, receipt, tools, cancelJob, cancelGroup, rerun, retryJob, enroll, claim, renew, progress, uploadUrl, complete, fail, setDraining,
+    previewUrl, previewFile, receipt, tools, account, connectBilling, disconnectBilling, payGroup, cancelJob, cancelGroup, rerun, retryJob, enroll, claim, renew, progress, uploadUrl, complete, fail, setDraining,
     reapExpired, gc, createTenant, updateTenant, listTenants, createKey, createWorker, updateWorker, listWorkers,
     overview, authenticate,
   };

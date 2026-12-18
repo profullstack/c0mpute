@@ -40,7 +40,7 @@
     <li><b>Run.</b> The worker downloads the file, converts it and uploads the result. The result's size and checksum are checked before the job is marked finished.</li>
     <li><b>Download.</b> Each result is ready as soon as its job finishes, while the others are still running. Results are kept for <span data-lim="retention_days">7</span> days.</li>
   </ol>
-  <p>If a worker disappears in the middle of a job, its loan runs out and another machine takes the job over. A job gets up to <span data-lim="max_attempts">3</span> tries. A file that is broken or not a video fails at once and tells you why. You can cancel what has not finished and rerun what failed. Before you submit, the queue shows what the batch is quoted at; that figure is also the most the batch and its retries can come to. Nothing is charged.</p>
+  <p>If a worker disappears in the middle of a job, its loan runs out and another machine takes the job over. A job gets up to <span data-lim="max_attempts">3</span> tries. A file that is broken or not a video fails at once and tells you why. You can cancel what has not finished and rerun what failed. Before you submit, the queue shows what the batch comes to and how much of that, if any, will be taken from your c0mpute balance. Jobs that fail or are canceled are not billed: what you paid for them stays as credit for your next jobs.</p>
 
   <h2>How machines take part</h2>
   <div class="parts">
@@ -54,7 +54,7 @@
 c0q worker run --url __ORIGIN__ --token &lt;worker token&gt; --slots 2 --threads 2</code></pre>
 
   <h2>How to use it</h2>
-  <p><b>In the browser.</b> Press <a href="/auth/c0mpute">Sign in with c0mpute</a>. The first time, an operator approves your account, because this is a pilot. c0mpute tells the queue only who you are (your account id and name): it cannot spend from your account or see anything else there. After that you drop your videos on the page, close it if you like, and come back for the results.</p>
+  <p><b>In the browser.</b> Press <a href="/auth/c0mpute">Sign in with c0mpute</a>. The first time, an operator approves your account, because this is a pilot. Signing in tells the queue only who you are (your account id and name). Where the queue has prices, each account gets an allowance of free work every month; to run more, you connect billing, a separate step in which you let the queue take the price of a batch from your c0mpute balance when you submit it. It can do nothing else with your account, and you can disconnect it at any time. After that you drop your videos on the page, close it if you like, and come back for the results.</p>
   <p><b>From a terminal.</b> Sign in on this page first and press "Make an API key" on your home screen. Then:</p>
   <pre><code>curl -fsSL __ORIGIN__/install.sh | sh        # needs bun
 c0q login --url __ORIGIN__ --key &lt;api key&gt;
