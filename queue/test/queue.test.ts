@@ -1480,6 +1480,7 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     const g2 = await ok('POST', '/v1/groups', key, { jobs: [{ input_id: heardIn, preset: 'transcript-txt' }, { input_id: heardIn, preset: 'transcript-srt' }, { input_id: heardIn, preset: 'transcript-vtt' }, { input_id: textIn, preset: 'transcript-txt' }] });
     const v2 = await finish(g2.id);
     await w.drain();
+    for (const j of v2.jobs) if (j.error && j.error.code !== 'corrupt_input') console.warn(`${j.preset} failed: ${j.error.code}: ${j.error.message}`);
     expect(v2.jobs.map((j: any) => [j.preset, j.tool, j.state, j.error?.code])).toEqual([
       ['transcript-txt@1', 'transcribe', 'succeeded', undefined], ['transcript-srt@1', 'transcribe', 'succeeded', undefined], ['transcript-vtt@1', 'transcribe', 'succeeded', undefined],
       ['transcript-txt@1', 'transcribe', 'failed', 'corrupt_input'], // a text file is not audio
