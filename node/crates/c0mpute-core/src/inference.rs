@@ -215,12 +215,81 @@ pub fn upgrades_for(asked: Option<&str>) -> Vec<String> {
     }
 }
 
-/// Whether this node answers chats on a GPU: it has a real card (any NVIDIA,
-/// a discrete AMD, never an APU) and is not serving from the house CPU
-/// runtime. Said on every inference bid; the card is probed once.
+/// Whether this node answers chats at GPU speed. Said on every inference bid
+/// (routing puts a GPU with room before every CPU bid) and, like every bid
+/// field, self-reported: a worker that claims it falsely just runs slowly.
+///
+/// Never while serving from the house CPU runtime. Otherwise yes when this
+/// host has a real card (any NVIDIA, a discrete AMD, never an APU; probed
+/// once), or when this node's own recent answers were measured at GPU speed
+/// ([`measured_gpu_speed`]). The second covers an operator runtime on
+/// another machine (`[inference] url`, docs/bring-your-own-vllm.md): the card
+/// is there, not here, so local detection cannot see it, and the label of a
+/// card is a guess anyway; the speed it answers at is not.
 pub fn answers_on_gpu() -> bool {
     static CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !crate::inference_auto::active() && *CARD.get_or_init(|| crate::gpu::detect().is_some())
+    !crate::inference_auto::active() && (*CARD.get_or_init(|| crate::gpu::detect().is_some()) || measured_gpu_speed())
+}
+
+/// Output tokens per second, over the whole answer (prompt processing and the
+/// round trip included, so it understates pure decode), at or above which an
+/// answer counts as GPU speed. CPU decoding is bound by memory bandwidth: a
+/// 4B Q4 model is ~2.5 GB of weights read once per token, so dual-channel
+/// DDR5 (~80 GB/s) tops out near 30 tok/s and real desktops land at 10-25.
+/// A consumer GPU decodes the same model at 100-250 tok/s and a 9B at 80+.
+/// 50 leaves room for a fast many-channel server CPU on a small model; one
+/// that really answers this fast is as quick for the buyer as a GPU, which is
+/// all the GPU preference is for.
+pub const GPU_SPEED_TOK_S: f64 = 50.0;
+
+/// Answers shorter than this say little about decode speed and are not kept.
+const SPEED_MIN_TOKENS: u64 = 32;
+/// Recent answers kept; the median of them decides.
+const SPEED_WINDOW: usize = 16;
+/// Answers needed before a measurement counts.
+const SPEED_MIN_SAMPLES: usize = 3;
+
+static SPEEDS: std::sync::Mutex<std::collections::VecDeque<f64>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Keep the speed of one completed answer (`completion_tokens` over the
+/// whole `duration_ms`). Failed and short answers are skipped.
+pub fn record_answer_speed(completion_tokens: u64, duration_ms: u64) {
+    if let Some(v) = answer_speed(completion_tokens, duration_ms) {
+        if let Ok(mut q) = SPEEDS.lock() {
+            push_speed(&mut q, v);
+        }
+    }
+}
+
+fn answer_speed(completion_tokens: u64, duration_ms: u64) -> Option<f64> {
+    (completion_tokens >= SPEED_MIN_TOKENS && duration_ms > 0).then(|| completion_tokens as f64 * 1000.0 / duration_ms as f64)
+}
+
+fn push_speed(q: &mut std::collections::VecDeque<f64>, v: f64) {
+    if q.len() == SPEED_WINDOW {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
+
+/// Median of the kept speeds once there are enough of them.
+fn median_speed(q: &std::collections::VecDeque<f64>) -> Option<f64> {
+    if q.len() < SPEED_MIN_SAMPLES {
+        return None;
+    }
+    let mut v: Vec<f64> = q.iter().copied().collect();
+    v.sort_by(|a, b| a.total_cmp(b));
+    Some(v[v.len() / 2])
+}
+
+/// The median output speed of this node's recent answers, when measured.
+pub fn measured_tok_s() -> Option<f64> {
+    SPEEDS.lock().ok().and_then(|q| median_speed(&q))
+}
+
+/// Whether this node's recent answers came back at GPU speed.
+pub fn measured_gpu_speed() -> bool {
+    measured_tok_s().is_some_and(|v| v >= GPU_SPEED_TOK_S)
 }
 
 /// Largest prompt still routed as "plain text" (bytes over all messages).
@@ -609,7 +678,13 @@ pub async fn execute(base: &str, spec: &Value, ready: &[String]) -> Value {
         Err(e) => json!({"v": 1, "ok": false, "error": format!("{e:#}")}),
     };
     let mut blob = blob;
-    blob["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+    let duration_ms = started.elapsed().as_millis() as u64;
+    blob["duration_ms"] = json!(duration_ms);
+    if blob["ok"] == json!(true) {
+        if let Some(n) = blob["usage"]["completion_tokens"].as_u64() {
+            record_answer_speed(n, duration_ms);
+        }
+    }
     if serde_json::to_vec(&blob).map(|b| b.len()).unwrap_or(usize::MAX) > MAX_RESULT_BYTES {
         return json!({"v": 1, "ok": false, "error": format!("answer is over {MAX_RESULT_BYTES} bytes")});
     }
@@ -795,6 +870,46 @@ pub fn spawn_inference_runner(net: Arc<Libp2pNetwork>, store: ChunkStore, base: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn answer_speed_skips_short_and_zero() {
+        assert_eq!(answer_speed(10, 100), None, "too few tokens to tell");
+        assert_eq!(answer_speed(64, 0), None);
+        assert_eq!(answer_speed(200, 1000), Some(200.0));
+    }
+
+    #[test]
+    fn median_speed_needs_samples_and_ignores_one_outlier() {
+        let mut q = std::collections::VecDeque::new();
+        push_speed(&mut q, 180.0);
+        push_speed(&mut q, 190.0);
+        assert_eq!(median_speed(&q), None, "two answers are not a measurement");
+        push_speed(&mut q, 4.0); // one slow answer (cold model load)
+        assert_eq!(median_speed(&q), Some(180.0));
+        assert!(median_speed(&q).unwrap() >= GPU_SPEED_TOK_S);
+    }
+
+    #[test]
+    fn cpu_speeds_stay_below_the_gpu_line() {
+        let mut q = std::collections::VecDeque::new();
+        for v in [12.0, 18.0, 22.0, 9.0, 25.0] {
+            push_speed(&mut q, v);
+        }
+        assert!(median_speed(&q).unwrap() < GPU_SPEED_TOK_S);
+    }
+
+    #[test]
+    fn speed_window_keeps_only_recent_answers() {
+        let mut q = std::collections::VecDeque::new();
+        for _ in 0..SPEED_WINDOW {
+            push_speed(&mut q, 200.0);
+        }
+        for _ in 0..SPEED_WINDOW {
+            push_speed(&mut q, 10.0);
+        }
+        assert_eq!(q.len(), SPEED_WINDOW);
+        assert_eq!(median_speed(&q), Some(10.0), "a runtime that slowed down stops counting as GPU");
+    }
+
     use super::*;
 
     #[test]
