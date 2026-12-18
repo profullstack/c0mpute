@@ -1,5 +1,6 @@
-// c0mpute queue PWA: pick a preset, see the quote, drop videos, follow every job, then watch,
-// download, retry or cancel each one and read its receipt.
+// c0mpute queue PWA. "/" lists the tools (job types); each tool has its own page at "/<tool>":
+// pick a preset, see the quote, drop files, follow every job, then preview, download, retry or
+// cancel each one and read its receipt.
 import { md5File } from '/md5.js';
 const view = document.getElementById('view');
 const how = document.getElementById('how');
@@ -10,8 +11,10 @@ let timer = null;
 // undefined = not asked yet, null = signed out, else { role, name, sub, ... } from /v1/whoami.
 let me;
 let uploading = false;
-// The preset chosen on the home page, kept across redraws (in memory: this page stores nothing).
-let chosen = 'h264-720p';
+// The preset chosen on each tool page, kept across redraws (in memory: this page stores nothing).
+const chosenFor = { transcode: 'h264-720p' };
+// Which tool page this is: "/audio" is "audio"; empty on the directory.
+const TOOL_ID = location.pathname.replace(/^\/+|\/+$/g, '');
 // The page (its hash) on which a preview or receipt is open: it is not redrawn under it.
 let showing = null;
 
@@ -24,17 +27,30 @@ if (signinError) history.replaceState(null, '', location.pathname + location.has
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const dur = (s) => (s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
-const mb = (n) => `${(n / 1048576).toFixed(1)} MB`;
+const mb = (n) => (n < 104858 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`);
 const ago = (t) => `${dur((Date.now() - new Date(t).getTime()) / 1000)} ago`;
 const usd = (s) => `$${String(s).replace(/(\.\d\d\d*?)0+$/, '$1')}`;
 /** One line about what a preset makes, from the published metadata. */
-const presetLine = (p) => (p.kind === 'hls-bundle'
-  ? `HLS, ${p.renditions.map((r) => `${r.height}p`).join(' / ')}, one ZIP`
-  : `${p.video_codec.toUpperCase()} ${p.height}p ${p.ext.toUpperCase()}`);
+const presetLine = (p) => {
+  const ext = p.ext.toUpperCase();
+  if (p.kind === 'hls-bundle') return `HLS, ${p.renditions.map((r) => `${r.height}p`).join(' / ')}, one ZIP`;
+  if (p.kind === 'ocr') return 'plain text';
+  if (p.content_type.startsWith('image/')) return `JPEG, ${p.width} px wide`;
+  if (p.video_codec) return `${p.video_codec.toUpperCase()} ${p.height}p ${ext}`;
+  return `${ext} audio`;
+};
 /** What was made, from a result's media description. */
-const mediaLine = (m) => (m.container === 'hls'
-  ? `HLS ${(m.renditions || []).map((r) => `${r.height}p`).join(' / ')} · ${m.segments} segments`
-  : `${m.width || '?'}×${m.height || '?'} ${esc(m.vcodec || '')}`);
+const mediaLine = (m) => {
+  if (m.container === 'hls') return `HLS ${(m.renditions || []).map((r) => `${r.height}p`).join(' / ')} · ${m.segments} segments`;
+  if (m.container === 'txt') return `${m.pages} page${m.pages === 1 ? '' : 's'} · ${m.words} words`;
+  if (m.width) return `${m.width}×${m.height} ${esc(m.vcodec || '')}`;
+  return `${esc(m.acodec || '')} audio${m.duration_seconds ? ` · ${dur(m.duration_seconds)}` : ''}`;
+};
+/** The tools with whether a worker that can run each is online. Asked for on every draw: it changes. */
+const loadTools = () => fetch('/v1/tools').then((r) => (r.ok ? r.json() : null)).then((j) => j?.tools || []).catch(() => []);
+const toolCards = (tools) => `<div class="tools">${tools.map((t) => `<a class="card" href="${esc(t.path)}">
+    <div class="row"><b>${esc(t.title)}</b><span class="state ${t.available ? 'succeeded' : 'canceled'}">${t.available ? 'available' : 'no worker online'}</span></div>
+    <div class="dim">${esc(t.summary)}</div><div class="dim">${esc(t.output)}.</div></a>`).join('')}</div>`;
 
 async function api(method, path, body, headers = {}) {
   const r = await fetch(path, {
@@ -79,13 +95,16 @@ function limitsCard(lim) {
 
 /** Signed out: what this is, one button, and the explanation underneath. */
 async function landing() {
-  const lim = await loadLimits();
+  const [lim, tools] = await Promise.all([loadLimits(), loadTools()]);
+  const tool = tools.find((t) => t.id === TOOL_ID);
   view.innerHTML = `
-    <h1>A waiting line for big batches of work</h1>
-    <p class="lead">Hand over up to ${lim ? lim.limits.max_group_jobs : 100} videos, close the page, and come back to one finished file per video. The work runs on the c0mpute network.</p>
+    ${tool ? `<p><a href="/">&larr; All tools</a></p><h1>${esc(tool.title)}</h1><p class="lead">${esc(tool.summary)} ${esc(tool.output)}.</p>`
+    : `<h1>A waiting line for big batches of work</h1>
+    <p class="lead">Hand over up to ${lim ? lim.limits.max_group_jobs : 100} files, close the page, and come back to one finished result per file. The work runs on the c0mpute network.</p>`}
     ${signinError ? `<div class="card err">${esc(signinError)}</div>` : ''}
     <p class="cta"><a class="btn big" id="signin" href="/auth/c0mpute">Sign in with c0mpute</a></p>
     <p class="dim">You sign in with your c0mpute account. This site learns who you are and nothing else: it keeps no key to your account.</p>
+    ${tool ? '' : `<h2>Tools</h2>${toolCards(tools)}`}
     ${limitsCard(lim)}`;
 }
 
@@ -103,18 +122,29 @@ async function home() {
   const op = me.role === 'operator';
   // Anyone with an account of their own can submit: a tenant, or an operator signed in with c0mpute.
   const canSubmit = me.role === 'tenant' || (op && !!me.tenantId);
-  const [{ groups }, ov, tn, lim] = await Promise.all([api('GET', '/v1/groups'), op ? api('GET', '/v1/admin/overview') : null, op ? api('GET', '/v1/admin/tenants') : null, loadLimits()]);
-  const presets = lim ? lim.presets : [];
-  if (presets.length && !presets.some((p) => p.name === chosen)) chosen = presets[0].name;
-  const now = presets.find((p) => p.name === chosen);
-  let html = canSubmit ? `<h1>Convert videos</h1>
-    <p><label for="preset">Convert to </label><select id="preset">${presets.map((p) => `<option value="${esc(p.name)}"${p.name === chosen ? ' selected' : ''}>${esc(p.name)}: ${esc(presetLine(p))}</option>`).join('')}</select></p>
+  const onTool = !!TOOL_ID;
+  // The operator panels live on the directory; a tool page is about that tool.
+  const [{ groups }, ov, tn, lim, tools] = await Promise.all([api('GET', '/v1/groups'), op && !onTool ? api('GET', '/v1/admin/overview') : null, op && !onTool ? api('GET', '/v1/admin/tenants') : null, loadLimits(), loadTools()]);
+  const tool = tools.find((t) => t.id === TOOL_ID);
+  const presets = lim && tool ? lim.presets.filter((p) => p.tool === tool.id) : [];
+  if (tool && !presets.some((p) => p.name === chosenFor[tool.id])) chosenFor[tool.id] = presets[0]?.name;
+  const now = tool ? presets.find((p) => p.name === chosenFor[tool.id]) : null;
+  document.title = tool ? `${tool.title} · c0mpute queue` : 'c0mpute queue';
+  let html = '';
+  if (tool) {
+    html += `<p><a href="/">&larr; All tools</a></p><h1>${esc(tool.title)}</h1><p class="lead">${esc(tool.summary)} ${esc(tool.output)}.</p>`;
+    if (!tool.available) html += '<div class="card err">No worker that can run this tool is online right now. Jobs you submit wait in line until one is.</div>';
+    if (canSubmit) html += `
+    <p><label for="preset">Make </label><select id="preset">${presets.map((p) => `<option value="${esc(p.name)}"${p.name === chosenFor[tool.id] ? ' selected' : ''}>${esc(p.name)}: ${esc(presetLine(p))}</option>`).join('')}</select></p>
     <p class="dim" id="preset-about">${now ? esc(now.description) : ''}</p>
     <label class="drop" id="drop" for="pick">
-      <input id="pick" type="file" accept="video/*,audio/*,.mkv,.mov,.mp4,.webm,.avi" multiple hidden>
-      <b>Drop videos here</b><span>or click to choose files</span>
+      <input id="pick" type="file" accept="${esc(tool.accept)}" multiple hidden>
+      <b>Drop files here</b><span>or click to choose files</span>
     </label>
-    <div id="up"></div>` : '';
+    <div id="up"></div>`;
+  } else {
+    html += `<h1>Tools</h1><p class="lead">Pick what you want done. Each tool takes a batch of files, runs one job per file, and keeps the results for you to download.</p>${toolCards(tools)}`;
+  }
   if (ov) {
     // Revoked workers can never take a job again: fold them away from the ones that can.
     const workerRow = (w) => `<tr><td>${esc(w.name)}</td><td>${w.status === 'revoked' ? 'revoked' : w.draining ? 'draining' : w.online ? 'online' : 'offline'}</td><td>${w.active}/${w.slots}</td><td>${w.last_seen_at ? ago(w.last_seen_at) : 'never'}</td></tr>`;
@@ -138,8 +168,8 @@ async function home() {
       <details><summary>${tn.tenants.length - waiting.length} approved account(s)</summary>${tn.tenants.filter((t) => t.approved_at).map((t) => `<div class="row"><span>${label(t)}</span><button class="ghost small" data-suspend="${esc(t.id)}">Suspend</button></div>`).join('')}</details>
     </div>`;
   }
-  html += `<h2>${op ? 'Recent groups, all accounts' : 'Your conversions'}</h2>`;
-  if (!groups.length) html += `<div class="card dim">${op ? 'No one has submitted anything yet. Drop a video above to try it.' : 'Nothing yet. Drop a video above to start.'}</div>`;
+  html += `<h2>${op ? 'Recent jobs, all accounts and tools' : 'Your jobs, all tools'}</h2>`;
+  if (!groups.length) html += `<div class="card dim">${op ? 'No one has submitted anything yet.' : 'Nothing yet.'}</div>`;
   for (const g of groups) {
     const c = g.counts;
     html += `<a class="card" href="#/g/${esc(g.id)}">
@@ -164,8 +194,8 @@ async function home() {
   };
   const pickPreset = document.getElementById('preset');
   if (pickPreset) pickPreset.onchange = () => {
-    chosen = pickPreset.value;
-    document.getElementById('preset-about').textContent = presets.find((p) => p.name === chosen)?.description || '';
+    chosenFor[tool.id] = pickPreset.value;
+    document.getElementById('preset-about').textContent = presets.find((p) => p.name === pickPreset.value)?.description || '';
   };
   const drop = document.getElementById('drop');
   if (drop) {
@@ -199,7 +229,7 @@ async function upload(files) {
       const inp = await api('POST', '/v1/inputs', { filename: f.name, size_bytes: f.size, md5, content_type: f.type || undefined });
       await put(inp.upload.url, f, (p) => say(i, `uploading ${Math.round(p * 100)}%`, 0.2 + p * 0.8));
       await api('POST', `/v1/inputs/${inp.input_id}/finalize`);
-      jobs.push({ input_id: inp.input_id, preset: chosen });
+      jobs.push({ input_id: inp.input_id, preset: chosenFor[TOOL_ID] });
       say(i, 'uploaded', 1);
     } catch (e) {
       failed++;
@@ -208,7 +238,7 @@ async function upload(files) {
   }
   uploading = false;
   if (!jobs.length) { up.insertAdjacentHTML('beforeend', `<p><button id="again">Try again</button></p>`); document.getElementById('again').onclick = route; return; }
-  const name = files.length === 1 ? files[0].name : `${jobs.length} videos, ${new Date().toLocaleString()}`;
+  const name = files.length === 1 ? files[0].name : `${jobs.length} files, ${new Date().toLocaleString()}`;
   // Quote first. The quote's total becomes the most this batch, and any retry of it, may come to.
   const batch = crypto.randomUUID();
   let q;
@@ -312,15 +342,30 @@ async function group(id) {
     hold(b.dataset.pv);
     try {
       const p = await api('POST', `/v1/jobs/${b.dataset.pv}/preview-url`);
-      const v = Object.assign(document.createElement('video'), { controls: true, playsInline: true, preload: 'metadata' });
-      v.style.maxWidth = '100%';
-      // HLS plays where the browser plays it natively; nothing is loaded from anywhere else to add it.
-      if (p.kind === 'hls' && !v.canPlayType('application/vnd.apple.mpegurl')) {
-        el.innerHTML = `<div class="dim">This browser does not play HLS by itself. Open the playlist in a player that does (Safari, VLC, ffplay), or download the bundle:</div><pre>${esc(p.url)}</pre>`;
+      const type = p.content_type || '';
+      if (type.startsWith('image/')) {
+        const img = Object.assign(document.createElement('img'), { src: p.url, alt: 'Result' });
+        img.style.maxWidth = '100%';
+        el.replaceChildren(img);
+      } else if (type.startsWith('text/')) {
+        // Shown as text, never as markup.
+        const pre = document.createElement('pre');
+        try {
+          const text = await fetch(p.url).then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))));
+          pre.textContent = text.length > 20000 ? `${text.slice(0, 20000)}\n\n[${text.length - 20000} more characters: download the file for all of it]` : text || '(no text was found)';
+        } catch { pre.textContent = 'The text could not be loaded here. Download the file instead.'; }
+        el.replaceChildren(pre);
       } else {
-        v.src = p.url;
-        v.onerror = () => { el.innerHTML = '<div class="dim">This browser cannot play this file. Download it instead.</div>'; };
-        el.replaceChildren(v);
+        const v = Object.assign(document.createElement(type.startsWith('audio/') ? 'audio' : 'video'), { controls: true, preload: 'metadata' });
+        v.style.maxWidth = '100%';
+        // HLS plays where the browser plays it natively; nothing is loaded from anywhere else to add it.
+        if (p.kind === 'hls' && !v.canPlayType('application/vnd.apple.mpegurl')) {
+          el.innerHTML = `<div class="dim">This browser does not play HLS by itself. Open the playlist in a player that does (Safari, VLC, ffplay), or download the bundle:</div><pre>${esc(p.url)}</pre>`;
+        } else {
+          v.src = p.url;
+          v.onerror = () => { el.innerHTML = '<div class="dim">This browser cannot play this file. Download it instead.</div>'; };
+          el.replaceChildren(v);
+        }
       }
       el.insertAdjacentHTML('beforeend', '<p><button class="ghost small" data-close>Close preview</button></p>');
       el.querySelector('[data-close]').onclick = () => { showing = null; route(); };
@@ -401,7 +446,7 @@ async function route() {
   if (onHow) requestAnimationFrame(() => how.scrollIntoView({ block: 'start' }));
   if (onHow) {
     if (!me) return landing();
-    const back = Object.assign(document.createElement('a'), { href: '#/', textContent: me.role === 'operator' ? '\u2190 Back to the queue' : '\u2190 Back to your conversions' });
+    const back = Object.assign(document.createElement('a'), { href: '#/', textContent: me.role === 'operator' ? '\u2190 Back to the queue' : '\u2190 Back to your jobs' });
     const p = document.createElement('p');
     p.append(back);
     view.replaceChildren(p);

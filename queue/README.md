@@ -5,8 +5,32 @@ Workers pull jobs as slots open. If a machine disconnects, the others finish its
 videos can be downloaded while the rest are still running.
 
 Pilot scope: independent background jobs for approved tenants, run by an operator's trusted
-machines. The first workload is FFmpeg whole-file transcoding: one job is one immutable input
-and one versioned output preset. A group is a submission convenience with per-job status.
+machines. One job is one immutable input and one versioned output preset. A group is a
+submission convenience with per-job status.
+
+## Tools
+
+A tool is a job type. Each has a page of its own on the site at `/<tool>`, its own presets, and
+its own idea of what goes in and what comes out. `GET /v1/tools` (no key) lists them and says,
+for each, whether a worker that can run it is online right now.
+
+| Tool | Page | Takes | Gives | A worker needs |
+| --- | --- | --- | --- | --- |
+| Transcode video | `/transcode` | video | MP4 (H.264, HEVC, AV1) | FFmpeg with `libx264`, `libx265`, `libsvtav1` |
+| Package for streaming | `/hls` | video | HLS ladder in one ZIP | FFmpeg with `libx264` |
+| Extract and convert audio | `/audio` | video or audio | MP3, M4A, Opus, 16 kHz WAV | FFmpeg with `libmp3lame`, `aac`, `libopus` |
+| Thumbnails | `/thumbnails` | video | poster frame or 4x4 contact sheet, JPEG | FFmpeg |
+| Read text from images and PDFs | `/ocr` | PNG, JPEG, TIFF, WebP, PDF | plain text, pages split by a form feed | `tesseract` and `pdftoppm` |
+
+A worker carries a tool's presets only when it has what they need, and a job is leased only to
+a worker that carries its preset. A tool nobody can run still takes jobs: they wait, and say
+`no_compatible_worker`, until a machine with the program enrolls. To give a worker OCR:
+`apt install tesseract-ocr poppler-utils`, then restart it.
+
+Adding a tool is three things in `src/presets.ts` and one in `src/worker.ts`: an entry in
+`TOOLS`, its presets with `tool`, `input`, `kind` and `requires` (FFmpeg encoders by name,
+programs as `bin:<name>`), and, if FFmpeg cannot do the work in one pass, a runner for the new
+`kind`. The page, the routing, the API, MCP and the CLI pick it up from the catalog.
 
 ## Presets
 
@@ -20,6 +44,9 @@ with codec, size, kind, the encoders and memory a worker needs, and the price li
 | `video-4k`, `video-4k-av1` | 3840x2160 AV1 MP4 on SVT-AV1: CRF 32, at most 15 Mbit/s |
 | `video-4k-hevc` | 3840x2160 HEVC MP4 at 15 Mbit/s |
 | `hls` | HLS VOD: H.264 360p, 480p, 720p and 1080p, 6 second segments, `master.m3u8`, delivered as one ZIP |
+| `audio-mp3`, `audio-m4a`, `audio-opus`, `audio-wav-16k` | The first audio track, as MP3 192k, AAC 160k, Opus 96k, or 16 kHz mono WAV |
+| `poster-jpg`, `contact-sheet-jpg` | A representative frame, or sixteen frames from across the video in a 4x4 grid, 1280 px wide |
+| `ocr-text` | English text from an image or the first 50 pages of a PDF |
 
 The contract names and settings are those of `c0mpute transcode --preset ...`, encoded on CPU.
 An HLS result is a stored (uncompressed) ZIP of at most 4 GiB with flat file names. The worker
@@ -74,7 +101,9 @@ payouts, splitting one video across nodes, job dependency graphs. `workload_type
 ```sh
 curl -fsSL https://<coordinator>/install.sh | sh     # needs bun
 c0q login --url https://<coordinator> --key <api key>
+c0q tools                                             # the job types and which have a worker online
 c0q limits                                            # published limits, presets and prices
+c0q submit talk.mov --preset audio-mp3                # any tool's preset: audio-mp3, poster-jpg, ocr-text, ...
 c0q submit *.mov --preset h264-720p --watch
 c0q submit talk.mov --preset hls --quote              # upload and print the quote, submit nothing
 c0q submit talk.mov --preset hls --max-cost 2.50      # refuse the batch if it is quoted above $2.50
@@ -91,7 +120,7 @@ disk until the coordinator has answered, so running the same command again after
 network failure continues that submission instead of creating a second group.
 
 Agents use the same tenant key at `POST /mcp`: `queue_create_input`, `queue_finalize_input`,
-`queue_quote`, `queue_submit`, `queue_status`, `queue_cancel`, `queue_retry`, `queue_result`,
+`queue_tools`, `queue_quote`, `queue_submit`, `queue_status`, `queue_cancel`, `queue_retry`, `queue_result`,
 `queue_preview`, `queue_receipt`, `queue_list_groups`, `queue_limits`. Tools return IDs and
 artifact references, so an agent can poll later.
 
@@ -99,6 +128,7 @@ REST, MCP, CLI and the web page offer the same operations:
 
 | Operation | REST | MCP | CLI | Page |
 | --- | --- | --- | --- | --- |
+| Tools and availability | `GET /v1/tools` | `queue_tools` | `c0q tools` | the directory at `/`, a page per tool |
 | Presets, limits, prices | `GET /v1/limits` | `queue_limits` | `c0q limits` | preset picker |
 | Quote | `POST /v1/quotes` | `queue_quote` | `c0q submit --quote` | shown before submitting |
 | Submit with a maximum | `POST /v1/groups` | `queue_submit` | `c0q submit --max-cost` | the quote is the maximum |
@@ -262,6 +292,7 @@ TEST_DATABASE_URL=postgres://.../c0q_test bun test    # database name must conta
 DATABASE_URL=postgres://.../c0mpute_queue QUEUE_ADMIN_KEY=dev bun src/server.ts
 TEST_DB_DRIVER=http TEST_DATABASE_URL=... bun test    # the same suite through the c0mpute db driver
 C0Q_TEST_SKIP_4K=1 bun test                          # skip the real 4K AV1 encode (about 3 GiB) on a shared machine
+C0Q_TEST_REQUIRE_OCR=1 bun test                      # fail, not skip, when tesseract and pdftoppm are missing (CI sets it)
 ```
 
 `deploy/install.sh` sets up a coordinator (systemd user units, nginx, certificate) and

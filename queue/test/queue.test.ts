@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { freemem, tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
@@ -1049,7 +1049,7 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     const tools = (await ok('POST', '/mcp', '', { jsonrpc: '2.0', id: 2, method: 'tools/list' })).result.tools as any[];
     expect(tools.map((t) => t.name).sort()).toEqual([
       'queue_cancel', 'queue_create_input', 'queue_finalize_input', 'queue_limits', 'queue_list_groups', 'queue_preview',
-      'queue_quote', 'queue_receipt', 'queue_result', 'queue_retry', 'queue_status', 'queue_submit',
+      'queue_quote', 'queue_receipt', 'queue_result', 'queue_retry', 'queue_status', 'queue_submit', 'queue_tools',
     ]);
     for (const t of tools) expect(t.inputSchema.additionalProperties, t.name).toBe(false);
     await priced(async () => {
@@ -1078,6 +1078,49 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
       expect((await mcpCall('queue_preview', { job_id: jobId }, key)).structuredContent.error.code).toBe('no_result');
       expect((await http('POST', `/v1/jobs/${jobId}/preview-url`, key)).body.error.code).toBe('no_result');
     });
+    await settle();
+  });
+
+  // ------------------------------------------------------------ tool pages
+
+  test('every tool has a page of its own and says whether a worker can run it', async () => {
+    await settle(); // no worker of an earlier test may count as online
+    const ids = ['transcode', 'hls', 'audio', 'thumbnails', 'ocr'];
+    const before = (await ok('GET', '/v1/tools', '')).tools as any[];
+    expect(before.map((t) => t.id)).toEqual(ids);
+    for (const t of before) {
+      expect(t).toMatchObject({ path: `/${t.id}`, available: false, presets_online: [] });
+      expect(t.presets.length).toBeGreaterThan(0);
+      expect(t.title.length * t.summary.length * t.accept.length * t.output.length).toBeGreaterThan(0);
+      // The page is the app shell at the tool's own path.
+      const page = await fetch(s.url + t.path);
+      expect(page.status).toBe(200);
+      expect(page.headers.get('content-type')).toContain('text/html');
+      expect(await page.text()).toContain('id="view"');
+    }
+    expect((await fetch(`${s.url}/no-such-tool`)).status).toBe(404);
+    // Every preset belongs to exactly one tool, and the tools between them hold every preset.
+    const l = await ok('GET', '/v1/limits', '');
+    expect(l.tools.map((t: any) => t.id)).toEqual(ids);
+    expect(l.tools.flatMap((t: any) => t.presets).sort()).toEqual(l.presets.map((p: any) => p.id).sort());
+    for (const p of l.presets) expect(ids).toContain(p.tool);
+    expect(l.presets.find((p: any) => p.id === 'audio-mp3@1')).toMatchObject({ tool: 'audio', input: 'audio', audio_codec: 'mp3', video_codec: null, ext: 'mp3', requires: ['libmp3lame'] });
+    expect(l.presets.find((p: any) => p.id === 'ocr-text@1')).toMatchObject({ tool: 'ocr', kind: 'ocr', input: 'document', requires: ['bin:tesseract', 'bin:pdftoppm'], requires_encoders: [] });
+    expect(JSON.stringify(l.presets)).not.toContain('{sheet_fps}');
+
+    // Availability follows the workers that are online, preset by preset.
+    await worker(1, ['ocr-text@1', 'audio-mp3@1']);
+    const after = Object.fromEntries(((await ok('GET', '/v1/tools', '')).tools as any[]).map((t) => [t.id, t]));
+    expect(after.ocr).toMatchObject({ available: true, presets_online: ['ocr-text@1'] });
+    expect(after.audio).toMatchObject({ available: true, presets_online: ['audio-mp3@1'] });
+    expect(after.transcode.available).toBe(false);
+    expect(after.thumbnails.available).toBe(false);
+    // The same answer by MCP.
+    const key = await tenant();
+    expect((await mcpCall('queue_tools', {}, key)).structuredContent.tools).toEqual(Object.values(after));
+    // A job for a tool nobody can run waits, and says why.
+    const g = await ok('POST', '/v1/groups', key, { jobs: [{ input_id: await input(key), preset: 'poster-jpg' }] });
+    expect(g.jobs[0]).toMatchObject({ tool: 'thumbnails', preset: 'poster-jpg@1', state: 'queued', waiting: { code: 'no_compatible_worker' } });
     await settle();
   });
 
@@ -1270,4 +1313,124 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     const total = await ok('GET', `/v1/groups/${g.id}/receipt`, key);
     expect(total).toMatchObject({ final: true, totals: { jobs: hasAv1 ? 2 : 1, succeeded: hasAv1 ? 2 : 1, failed: 0, charged_micros: 0 } });
   }, 420_000);
+
+  (hasFfmpeg ? test : test.skip)('end to end: audio, thumbnail and OCR jobs make what their tool promises', async () => {
+    const hasOcr = !!Bun.which('tesseract') && !!Bun.which('pdftoppm');
+    // CI installs Tesseract and says so: there, a missing OCR run is a failure, not a skip.
+    if (process.env.C0Q_TEST_REQUIRE_OCR) expect(hasOcr).toBe(true);
+    if (!hasOcr) console.warn('OCR half skipped: tesseract or pdftoppm is not installed');
+    const key = await tenant();
+    const run = (cmd: string[]) => Bun.spawnSync(cmd);
+    const bytesOf = async (path: string) => new Uint8Array(await Bun.file(path).arrayBuffer());
+    const video = join(dir, 'tools.mp4');
+    const sound = join(dir, 'tools.m4a');
+    expect(run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=24:duration=7', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=7', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-shortest', video]).exitCode).toBe(0);
+    expect(run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=660:duration=3', '-c:a', 'aac', sound]).exitCode).toBe(0);
+    const videoIn = await input(key, await bytesOf(video));
+    const soundIn = await input(key, await bytesOf(sound));
+    const jobs: { input_id: string; preset: string }[] = [
+      { input_id: videoIn, preset: 'audio-mp3' }, { input_id: videoIn, preset: 'audio-wav-16k' }, { input_id: soundIn, preset: 'audio-opus' },
+      { input_id: videoIn, preset: 'poster-jpg' }, { input_id: videoIn, preset: 'contact-sheet-jpg' },
+      { input_id: soundIn, preset: 'poster-jpg' }, // sound has no picture: refused once, not retried
+    ];
+    if (hasOcr) {
+      const font = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf';
+      const page = (n: number, text: string) => {
+        const out = join(dir, `page${n}.png`);
+        const draw = `drawtext=text='${text}':fontsize=96:fontcolor=black:x=60:y=120${existsSync(font) ? `:fontfile=${font}` : ''}`;
+        expect(run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=white:s=1600x360', '-vf', draw, '-frames:v', '1', out]).exitCode).toBe(0);
+        return out;
+      };
+      const [p1, p2] = [page(1, 'HELLO QUEUE 2026'), page(2, 'SECOND PAGE HERE')];
+      // Tesseract itself makes the PDF fixture: two image pages.
+      writeFileSync(join(dir, 'pages.txt'), `${p1}\n${p2}\n`);
+      expect(run(['tesseract', join(dir, 'pages.txt'), join(dir, 'scan'), 'pdf']).exitCode).toBe(0);
+      jobs.push({ input_id: await input(key, await bytesOf(p1)), preset: 'ocr-text' }, { input_id: await input(key, await bytesOf(join(dir, 'scan.pdf'))), preset: 'ocr-text' }, { input_id: videoIn, preset: 'ocr-text' });
+    }
+    const g = await ok('POST', '/v1/groups', key, { jobs });
+    const reg = await ok('POST', '/v1/admin/workers', ADMIN, { name: `real-${++n}`, slots_ceiling: 2 });
+    const w = await runWorker({ url: s.url, token: reg.worker_token, slots: 2, threads: 2, pollMs: 200, tmpDir: join(dir, 'work'), log: () => {} });
+    const enrolled = (await ok('GET', '/v1/admin/workers', ADMIN)).workers.find((x: any) => x.id === reg.worker_id);
+    for (const id of ['audio-mp3@1', 'audio-m4a@1', 'audio-opus@1', 'audio-wav-16k@1', 'poster-jpg@1', 'contact-sheet-jpg@1']) expect(enrolled.presets).toContain(id);
+    // A worker carries OCR exactly when both programs are installed.
+    expect(enrolled.presets.includes('ocr-text@1')).toBe(hasOcr);
+    expect(enrolled.hardware.programs.includes('tesseract')).toBe(!!Bun.which('tesseract'));
+    let view: any;
+    for (let i = 0; i < 240; i++) {
+      view = await ok('GET', `/v1/groups/${g.id}`, key);
+      if (view.done) break;
+      await sleep(500);
+    }
+    await w.drain();
+    const by = (i: number) => view.jobs[i];
+    expect(view.jobs.slice(0, 6).map((j: any) => [j.preset, j.tool, j.state, j.error?.code])).toEqual([
+      ['audio-mp3@1', 'audio', 'succeeded', undefined], ['audio-wav-16k@1', 'audio', 'succeeded', undefined], ['audio-opus@1', 'audio', 'succeeded', undefined],
+      ['poster-jpg@1', 'thumbnails', 'succeeded', undefined], ['contact-sheet-jpg@1', 'thumbnails', 'succeeded', undefined],
+      ['poster-jpg@1', 'thumbnails', 'failed', 'unsupported_input'],
+    ]);
+    expect(by(5)).toMatchObject({ attempts: 1, error: { message: 'the file has no video stream' } });
+
+    /** Download a result, check its checksum, and return what ffprobe says about it. */
+    const fetched = async (job: any, ext: string) => {
+      const dl = await ok('POST', `/v1/jobs/${job.id}/result-url`, key);
+      expect(dl.filename.endsWith(`.${ext}`)).toBe(true);
+      const res = await fetch(dl.url);
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      const file = join(dir, `dl-${job.index}.${ext}`);
+      await Bun.write(file, res);
+      expect(md5(await bytesOf(file))).toBe(dl.md5);
+      const probe = run(['ffprobe', '-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', file]);
+      return { dl, file, type: res.headers.get('content-type'), info: probe.exitCode === 0 ? JSON.parse(probe.stdout.toString()) : null };
+    };
+    const mp3 = await fetched(by(0), 'mp3');
+    expect(mp3.type).toBe('audio/mpeg');
+    expect(mp3.info.streams.map((x: any) => [x.codec_type, x.codec_name])).toEqual([['audio', 'mp3']]);
+    expect(Math.abs(Number(mp3.info.format.duration) - 7)).toBeLessThan(0.5);
+    expect(by(0).result.media).toMatchObject({ container: 'mp3', acodec: 'mp3', vcodec: null, width: null });
+    const wav = await fetched(by(1), 'wav');
+    expect(wav.info.streams[0]).toMatchObject({ codec_name: 'pcm_s16le', sample_rate: '16000', channels: 1 });
+    const opus = await fetched(by(2), 'opus');
+    expect(opus.info.streams.map((x: any) => x.codec_name)).toEqual(['opus']);
+    expect(Math.abs(Number(opus.info.format.duration) - 3)).toBeLessThan(0.5);
+    const poster = await fetched(by(3), 'jpg');
+    expect(poster.type).toBe('image/jpeg');
+    expect(poster.info.streams[0]).toMatchObject({ codec_name: 'mjpeg', width: 1280, height: 720 });
+    expect(by(3).result).toMatchObject({ content_type: 'image/jpeg', media: { container: 'jpg', vcodec: 'mjpeg', width: 1280, duration_seconds: null } });
+    const sheet = await fetched(by(4), 'jpg');
+    // Sixteen 320x180 cells in a 4 by 4 grid.
+    expect(sheet.info.streams[0]).toMatchObject({ codec_name: 'mjpeg', width: 1280, height: 720 });
+    // The sheet is not one frame blown up: its lower half differs from its upper half.
+    const half = (crop: string) => md5(run(['ffmpeg', '-v', 'error', '-i', sheet.file, '-vf', crop, '-f', 'rawvideo', '-pix_fmt', 'gray', '-']).stdout);
+    expect(half('crop=1280:360:0:0')).not.toBe(half('crop=1280:360:0:360'));
+    // A picture previews as a picture, shown in the page.
+    const pv = await ok('POST', `/v1/jobs/${by(3).id}/preview-url`, key);
+    expect(pv).toMatchObject({ kind: 'file', content_type: 'image/jpeg' });
+    const shown = await fetch(pv.url);
+    expect([shown.status, shown.headers.get('content-type'), shown.headers.get('content-disposition')]).toEqual([200, 'image/jpeg', null]);
+
+    if (hasOcr) {
+      expect(view.jobs.slice(6).map((j: any) => [j.preset, j.tool, j.state, j.error?.code])).toEqual([
+        ['ocr-text@1', 'ocr', 'succeeded', undefined], ['ocr-text@1', 'ocr', 'succeeded', undefined], ['ocr-text@1', 'ocr', 'failed', 'unsupported_input'],
+      ]);
+      expect(by(8).attempts).toBe(1);
+      const one = await ok('POST', `/v1/jobs/${by(6).id}/result-url`, key);
+      expect(one).toMatchObject({ kind: 'ocr', content_type: 'text/plain; charset=utf-8' });
+      const text = await (await fetch(one.url)).text();
+      expect(md5(text)).toBe(one.md5);
+      expect(text).toContain('HELLO QUEUE 2026');
+      expect(by(6).result.media).toMatchObject({ container: 'txt', source: 'image', pages: 1, language: 'eng' });
+      expect(by(6).result.media.words).toBeGreaterThanOrEqual(3);
+      const pdf = await ok('POST', `/v1/jobs/${by(7).id}/preview-url`, key);
+      expect(pdf.content_type).toBe('text/plain; charset=utf-8');
+      const both = await fetch(pdf.url);
+      expect(both.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+      const pages = (await both.text()).split('\f');
+      expect(pages.length).toBe(2);
+      expect(pages[0]).toContain('HELLO QUEUE 2026');
+      expect(pages[1]).toContain('SECOND PAGE HERE');
+      expect(by(7).result.media).toMatchObject({ source: 'pdf', pages: 2 });
+    }
+    const receipt = await ok('GET', `/v1/groups/${g.id}/receipt`, key);
+    expect(receipt.totals).toMatchObject({ jobs: jobs.length, succeeded: hasOcr ? 7 : 5, failed: hasOcr ? 2 : 1, charged_micros: 0 });
+  }, 300_000);
 });

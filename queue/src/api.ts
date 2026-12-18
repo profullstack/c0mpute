@@ -5,12 +5,16 @@ import { mountAuth, sessionPrincipal } from './auth.ts';
 import { EXECUTION, publicLimits, publicPricing } from './config.ts';
 import { createCore, type Ctx, type Principal } from './core.ts';
 import { mcpHandler } from './mcp.ts';
-import { PRESETS, PROTOCOL_VERSIONS, WORKLOAD, presetInfo } from './presets.ts';
+import { PRESETS, PROTOCOL_VERSIONS, TOOLS, WORKLOAD, presetInfo, toolInfo } from './presets.ts';
 import { LocalStorage } from './storage.ts';
 import { HttpError, scrub } from './util.ts';
 
 export const VERSION = '0.1.0';
 const PUBLIC_DIR = join(import.meta.dir, '..', 'public');
+const BLOB_TYPES: Record<string, string> = {
+  mp4: 'video/mp4', zip: 'application/zip', mp3: 'audio/mpeg', m4a: 'audio/mp4', opus: 'audio/ogg', wav: 'audio/wav',
+  jpg: 'image/jpeg', txt: 'text/plain; charset=utf-8',
+};
 const DIST_CLI = join(import.meta.dir, '..', 'dist', 'c0q.js');
 
 type Env = { Variables: { principal: Principal; workerId: string; via: 'key' | 'session' } };
@@ -57,6 +61,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
     version: VERSION,
     limits: publicLimits(cfg),
     workload: WORKLOAD,
+    tools: TOOLS.map(toolInfo),
     presets: PRESETS.map(presetInfo),
     pricing: publicPricing(cfg),
     execution: EXECUTION,
@@ -71,6 +76,8 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
   });
   app.get('/v1/limits', (c) => c.json(limits()));
   app.get('/v1/presets', (c) => c.json({ presets: limits().presets }));
+  // Public, like the limits: which job types exist and which of them a worker can run right now.
+  app.get('/v1/tools', async (c) => c.json({ tools: await core.tools() }));
 
   // ------------------------------------------------------------ tenant API
   const user = new Hono<Env>();
@@ -222,8 +229,10 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
       const headers: Record<string, string> = { 'accept-ranges': 'bytes', 'cache-control': 'private, no-store' };
       const name = q.get('f');
       if (name) headers['content-disposition'] = `attachment; filename="${name.replace(/[^A-Za-z0-9._-]/g, '_')}"`;
-      if (/\.mp4$/.test(key)) headers['content-type'] = 'video/mp4';
-      else if (/\.zip$/.test(key)) headers['content-type'] = 'application/zip';
+      // Results are served as what they are, and never as anything a browser would run.
+      const type = BLOB_TYPES[key.slice(key.lastIndexOf('.') + 1)];
+      if (type) headers['content-type'] = type;
+      headers['x-content-type-options'] = 'nosniff';
       const m = /^bytes=(\d+)-(\d*)$/.exec(c.req.header('range') ?? '');
       if (m) {
         const size = file.size;
@@ -258,6 +267,8 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
     return new Response(body, { headers });
   };
   app.get('/', () => asset('index.html')!);
+  // Every tool has a page of its own at /<tool id>, served by the same app shell.
+  for (const t of TOOLS) app.get(`/${t.id}`, () => asset('index.html')!);
   for (const f of ['app.js', 'md5.js', 'app.css', 'sw.js', 'manifest.webmanifest', 'icon.svg']) app.get(`/${f}`, (c) => asset(f) ?? c.notFound());
   app.get('/cli.js', (c) =>
     existsSync(DIST_CLI)

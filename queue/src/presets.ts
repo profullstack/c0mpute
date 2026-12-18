@@ -18,19 +18,48 @@ export interface Rendition {
   audio: number;
 }
 
+/** A tool is one job type with its own page on the queue site (`/<id>`) and its own presets. */
+export interface Tool {
+  id: string;
+  title: string;
+  summary: string;
+  /** What the page's file picker offers. */
+  accept: string;
+  /** What a job of this tool hands back, in a few words. */
+  output: string;
+}
+
+export const TOOLS: Tool[] = [
+  { id: 'transcode', title: 'Transcode video', summary: 'Convert video files to MP4 in H.264, HEVC or AV1, from 480p to 4K.', accept: 'video/*,.mkv,.mov,.mp4,.webm,.avi,.ts', output: 'One MP4 per file' },
+  { id: 'hls', title: 'Package for streaming', summary: 'Turn a video into an HLS ladder (360p to 1080p) that players switch between as bandwidth changes.', accept: 'video/*,.mkv,.mov,.mp4,.webm,.avi,.ts', output: 'One ZIP per file: master playlist, rendition playlists and segments' },
+  { id: 'audio', title: 'Extract and convert audio', summary: 'Pull the audio out of a video, or convert audio files to MP3, M4A, Opus or 16 kHz WAV.', accept: 'audio/*,video/*,.mkv,.mov,.mp4,.webm,.mp3,.m4a,.wav,.flac,.ogg,.opus', output: 'One audio file per file' },
+  { id: 'thumbnails', title: 'Thumbnails', summary: 'Pick a representative poster frame from a video, or lay sixteen frames out as a contact sheet.', accept: 'video/*,.mkv,.mov,.mp4,.webm,.avi,.ts', output: 'One JPEG per file' },
+  { id: 'ocr', title: 'Read text from images and PDFs', summary: 'Get the text out of scans, photos and PDFs (English, up to 50 pages each).', accept: 'image/png,image/jpeg,image/tiff,image/webp,application/pdf,.png,.jpg,.jpeg,.tif,.tiff,.webp,.pdf', output: 'One text file per file' },
+];
+
+export const OCR_MAX_PAGES = 50;
+
 export interface Preset {
   name: string;
   version: number;
   description: string;
-  /** `file`: one media file. `hls-bundle`: an HLS VOD ladder delivered as one stored ZIP. */
-  kind: 'file' | 'hls-bundle';
+  /** The tool (job type) this preset belongs to. */
+  tool: string;
+  /**
+   * `file`: one FFmpeg pass, one output file. `hls-bundle`: an HLS VOD ladder delivered as one
+   * stored ZIP. `ocr`: Tesseract over an image or the pages of a PDF, one text file.
+   */
+  kind: 'file' | 'hls-bundle' | 'ocr';
+  /** What the input must be: media with a video stream, media with an audio stream, or an image or PDF. */
+  input: 'video' | 'audio' | 'document';
   ext: string;
   contentType: string;
   /** FFmpeg arguments for a `file` preset. Empty for a bundle, whose passes come from `renditions`. */
   args: string[];
-  /** FFmpeg encoders a worker must have to carry this preset. */
+  /** What a worker must have to carry this preset: FFmpeg encoders by name, programs as `bin:<name>`. */
   requires: string[];
-  expect: { vcodec: string; height: number; width?: number };
+  /** What the output must be, checked by the worker before it uploads. Only what is given is checked. */
+  expect: { vcodec?: string; acodec?: string; height?: number; width?: number };
   /** The public media contract name this preset implements, when it has one. */
   contract?: string;
   renditions?: Rendition[];
@@ -51,6 +80,8 @@ const h264 = (height: number, crf: number, audio: string): Preset => ({
   name: `h264-${height}p`,
   version: 1,
   description: `H.264 ${height}p MP4, AAC audio, fast start`,
+  tool: 'transcode',
+  input: 'video',
   kind: 'file',
   ext: 'mp4',
   contentType: 'video/mp4',
@@ -76,6 +107,8 @@ const contractAbr = (name: string, encoder: 'libx264' | 'libx265', vcodec: strin
   name,
   version: 1,
   description: `${label} ${height}p MP4 at ${bps / 1e6} Mbit/s, AAC audio, fast start`,
+  tool: 'transcode',
+  input: 'video',
   kind: 'file',
   ext: 'mp4',
   contentType: 'video/mp4',
@@ -99,6 +132,8 @@ const contractAv1 = (name: string, width: number, height: number, bps: number): 
   name,
   version: 1,
   description: `AV1 ${height}p MP4 (SVT-AV1 CRF 32, at most ${bps / 1e6} Mbit/s), AAC audio, fast start`,
+  tool: 'transcode',
+  input: 'video',
   kind: 'file',
   ext: 'mp4',
   contentType: 'video/mp4',
@@ -129,6 +164,8 @@ const hls: Preset = {
   name: 'hls',
   version: 1,
   description: 'HLS VOD: H.264 360p, 480p, 720p and 1080p with 6 second segments and a master playlist, as one ZIP',
+  tool: 'hls',
+  input: 'video',
   kind: 'hls-bundle',
   ext: 'zip',
   contentType: 'application/zip',
@@ -139,6 +176,57 @@ const hls: Preset = {
   renditions: HLS_LADDER,
   // Four renditions on disk, then the ZIP beside them.
   diskFactor: 8,
+  minMemoryMb: 0,
+};
+
+/** Audio only: the first audio stream of a video or audio file, re-encoded. */
+const audio = (name: string, description: string, ext: string, contentType: string, acodec: string, encoder: string, args: string[]): Preset => ({
+  name,
+  version: 1,
+  description,
+  tool: 'audio',
+  input: 'audio',
+  kind: 'file',
+  ext,
+  contentType,
+  args: ['-map', '0:a:0', '-vn', '-c:a', encoder, ...args],
+  requires: [encoder],
+  expect: { acodec },
+  diskFactor: 3,
+  minMemoryMb: 0,
+});
+
+/** One JPEG from a video. `{sheet_fps}` is filled in by the worker: sixteen frames spread over the whole video. */
+const still = (name: string, description: string, width: number, filter: string, quality: string): Preset => ({
+  name,
+  version: 1,
+  description,
+  tool: 'thumbnails',
+  input: 'video',
+  kind: 'file',
+  ext: 'jpg',
+  contentType: 'image/jpeg',
+  args: ['-map', '0:v:0', '-an', '-vf', filter, '-frames:v', '1', '-update', '1', '-c:v', 'mjpeg', '-q:v', quality, '-pix_fmt', 'yuvj420p'],
+  requires: ['mjpeg'],
+  expect: { vcodec: 'mjpeg', width },
+  diskFactor: 2,
+  minMemoryMb: 0,
+});
+
+const ocr: Preset = {
+  name: 'ocr-text',
+  version: 1,
+  description: `English text from a PNG, JPEG, TIFF or WebP image, or from the first ${OCR_MAX_PAGES} pages of a PDF, as plain text`,
+  tool: 'ocr',
+  input: 'document',
+  kind: 'ocr',
+  ext: 'txt',
+  contentType: 'text/plain; charset=utf-8',
+  args: [],
+  requires: ['bin:tesseract', 'bin:pdftoppm'],
+  expect: {},
+  // A PDF is rendered to one PNG per page before it is read.
+  diskFactor: 40,
   minMemoryMb: 0,
 };
 
@@ -170,7 +258,16 @@ export const PRESETS: Preset[] = [
   contractAv1('video-4k-av1', 3840, 2160, 15_000_000),
   contractAbr('video-4k-hevc', 'libx265', 'hevc', 3840, 2160, 15_000_000, 'HEVC'),
   hls,
+  audio('audio-mp3', 'MP3 audio at 192 kbit/s', 'mp3', 'audio/mpeg', 'mp3', 'libmp3lame', ['-b:a', '192k']),
+  audio('audio-m4a', 'AAC audio in an M4A file at 160 kbit/s, fast start', 'm4a', 'audio/mp4', 'aac', 'aac', ['-b:a', '160k', '-movflags', '+faststart']),
+  audio('audio-opus', 'Opus audio at 96 kbit/s', 'opus', 'audio/ogg', 'opus', 'libopus', ['-b:a', '96k']),
+  audio('audio-wav-16k', 'Uncompressed 16 kHz mono WAV, the format speech recognition expects', 'wav', 'audio/wav', 'pcm_s16le', 'pcm_s16le', ['-ac', '1', '-ar', '16000']),
+  still('poster-jpg', 'One representative frame as a 1280 pixel wide JPEG', 1280, 'thumbnail=100,scale=1280:-2', '3'),
+  still('contact-sheet-jpg', 'Sixteen frames from across the video in a 4 by 4 grid, as one 1280 pixel wide JPEG', 1280, 'fps={sheet_fps},scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2,tile=4x4', '4'),
+  ocr,
 ];
+
+export const findTool = (id: string) => TOOLS.find((t) => t.id === id);
 
 export const WORKLOAD = { type: 'ffmpeg.transcode', version: 1 };
 
@@ -202,18 +299,34 @@ export function presetInfo(p: Preset) {
     name: p.name,
     version: p.version,
     description: p.description,
+    tool: p.tool,
     kind: p.kind,
+    input: p.input,
     ext: p.ext,
     content_type: p.contentType,
-    video_codec: p.expect.vcodec,
+    video_codec: p.expect.vcodec ?? null,
+    audio_codec: p.expect.acodec ?? null,
     width: p.expect.width ?? null,
-    height: p.expect.height,
-    requires_encoders: p.requires,
+    height: p.expect.height ?? null,
+    requires: p.requires,
+    requires_encoders: p.requires.filter((r) => !r.startsWith('bin:')),
     min_memory_mb: p.minMemoryMb,
     contract: p.contract ?? null,
     ...(p.renditions ? { renditions: p.renditions.map((r) => ({ width: r.width, height: r.height, video_kbps: r.video, audio_kbps: r.audio })), segment_seconds: HLS_SEGMENT_SECONDS } : {}),
   };
 }
 
+/** A tool as the site and clients see it: its page, its presets and what it takes and gives. */
+export function toolInfo(t: Tool) {
+  return { id: t.id, path: `/${t.id}`, title: t.title, summary: t.summary, accept: t.accept, output: t.output, presets: PRESETS.filter((p) => p.tool === t.id).map(presetId) };
+}
+
+/** Programs, other than FFmpeg, that some preset needs on a worker. */
+export const WORKER_PROGRAMS = [...new Set(PRESETS.flatMap((p) => p.requires).filter((r) => r.startsWith('bin:')).map((r) => r.slice(4)))];
+/** FFmpeg encoders some preset needs. */
+export const WORKER_ENCODERS = [...new Set(PRESETS.flatMap((p) => p.requires).filter((r) => !r.startsWith('bin:')))];
+
 /** Containers a worker will hand to FFmpeg. Playlists and network formats are refused. */
 export const ALLOWED_FORMATS = ['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2', 'matroska', 'webm', 'avi', 'mpegts', 'mpeg', 'flv', 'asf', 'ogg'];
+/** Audio-only containers, accepted where the input only needs an audio stream. */
+export const AUDIO_FORMATS = ['mp3', 'wav', 'flac', 'aac', 'aiff'];

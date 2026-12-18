@@ -11,11 +11,12 @@ const str = (description: string) => ({ type: 'string', description });
 
 const JOBS = {
   type: 'array', minItems: 1, maxItems: 100,
-  items: obj({ input_id: str('Input ID'), preset: str('Preset name from queue_limits, e.g. h264-720p, video-4k-av1 or hls'), preset_version: { type: 'integer' } }, ['input_id', 'preset']),
+  items: obj({ input_id: str('Input ID'), preset: str('Preset name from queue_tools or queue_limits, e.g. h264-720p, hls, audio-mp3, poster-jpg or ocr-text'), preset_version: { type: 'integer' } }, ['input_id', 'preset']),
 };
 const MAX_COST = str('The most this may be quoted at, in USD with at most six decimals, e.g. "2.50"');
 
 export const TOOLS = [
+  { name: 'queue_tools', description: 'The job types this queue runs (transcode, hls, audio, thumbnails, ocr), each with its presets, what it accepts and returns, its page, and whether a worker that can run it is online right now.', inputSchema: obj({}) },
   { name: 'queue_limits', description: 'Published limits, presets (codec, size, kind, required encoders), price list, retention and who runs the jobs.', inputSchema: obj({}) },
   {
     name: 'queue_create_input',
@@ -82,6 +83,7 @@ export const TOOLS = [
 async function call(core: Core, limits: () => unknown, p: Principal, name: string, a: any): Promise<unknown> {
   switch (name) {
     case 'queue_limits': return limits();
+    case 'queue_tools': return { tools: await core.tools() };
     case 'queue_create_input': return core.createInput(p, a);
     case 'queue_finalize_input': return core.finalizeInput(p, String(a.input_id));
     case 'queue_quote': return core.quote(p, String(a.idempotency_key ?? '') || null, a);
@@ -120,7 +122,7 @@ async function one(core: Core, limits: () => unknown, p: Principal | null, m: an
         protocolVersion: m.params?.protocolVersion ?? '2025-03-26',
         capabilities: { tools: {} },
         serverInfo: { name: 'c0mpute-queue', version: '0.1.0' },
-        instructions: 'Transcode media on the c0mpute job queue. Upload with queue_create_input + queue_finalize_input, price with queue_quote, submit with queue_submit (max_cost_usd caps the cost), then poll queue_status and fetch each success with queue_result, or watch it with queue_preview. queue_retry runs failed work again; queue_receipt says what ran. Nothing is charged.',
+        instructions: 'Run batch jobs on the c0mpute job queue: video transcoding, HLS packaging, audio extraction, thumbnails and OCR (queue_tools lists them and says which are available). Upload with queue_create_input + queue_finalize_input, price with queue_quote, submit with queue_submit (max_cost_usd caps the cost), then poll queue_status and fetch each success with queue_result, or watch it with queue_preview. queue_retry runs failed work again; queue_receipt says what ran. Nothing is charged.',
       });
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS });

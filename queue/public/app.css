@@ -70,6 +70,8 @@ header nav a:hover { color: var(--text); }
 #how h1 { margin-top: 16px; }
 #how ol, #how ul { padding-left: 1.3rem; margin: 8px 0; }
 #how li { margin: 6px 0; }
+.tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.tools .card { margin: 0; }
 #how .parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
 #how .parts .card { margin: 0; }
 #how code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.85em; background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
