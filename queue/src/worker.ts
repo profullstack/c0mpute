@@ -61,12 +61,18 @@ export function speechModules(cfg = speechConfig()): string[] {
 }
 
 // Prints one JSON line about the audio, then one per phrase as it is recognized.
-const STT_SCRIPT = `import json, sys
+// The worker has already made the audio 16 kHz mono 16-bit WAV with FFmpeg, so the samples are
+// read here directly: the recognizer's own decoder (PyAV) is never used, and its version never matters.
+const STT_SCRIPT = `import json, sys, wave
+import numpy as np
 from faster_whisper import WhisperModel
 wav, model, root, threads = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+with wave.open(wav, "rb") as f:
+    assert f.getframerate() == 16000 and f.getnchannels() == 1 and f.getsampwidth() == 2, "expected 16 kHz mono 16-bit audio"
+    audio = np.frombuffer(f.readframes(f.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
 where = {"download_root": root, "local_files_only": True} if root else {}
 m = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads, **where)
-segments, info = m.transcribe(wav, vad_filter=True)
+segments, info = m.transcribe(audio, vad_filter=True)
 print(json.dumps({"language": info.language, "duration": info.duration}), flush=True)
 for s in segments:
     print(json.dumps({"start": s.start, "end": s.end, "text": s.text.strip()}), flush=True)
