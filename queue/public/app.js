@@ -114,12 +114,17 @@ async function home() {
     </label>
     <div id="up"></div>` : '';
   if (ov) {
+    // Revoked workers can never take a job again: fold them away from the ones that can.
+    const workerRow = (w) => `<tr><td>${esc(w.name)}</td><td>${w.status === 'revoked' ? 'revoked' : w.draining ? 'draining' : w.online ? 'online' : 'offline'}</td><td>${w.active}/${w.slots}</td><td>${w.last_seen_at ? ago(w.last_seen_at) : 'never'}</td></tr>`;
+    const live = ov.workers.filter((w) => w.status !== 'revoked');
+    const revoked = ov.workers.filter((w) => w.status === 'revoked');
     html += `<h2>Operator</h2><div class="card">
       <div class="row"><span>Slots in use</span><b>${ov.slots.active} / ${ov.slots.capacity}</b></div>
       <div class="row"><span>Lease expirations (1h / 24h)</span><b>${ov.lease_expirations.last_hour} / ${ov.lease_expirations.last_24h}</b></div>
       <div class="row"><span>Stale completions</span><b>${ov.stale_completions}</b></div>
       ${ov.queue.map((q) => `<div class="row"><span>${esc(q.preset)}: ${q.ready} ready, ${q.delayed} delayed</span><b>${q.ready ? `oldest ${dur(q.oldest_ready_age_seconds)}` : ''}</b></div>${q.ready && !q.compatible_workers_online ? `<div class="err">No online worker supports ${esc(q.preset)}.</div>` : ''}`).join('')}
-      <details><summary>${ov.workers.length} worker(s)</summary><table>${ov.workers.map((w) => `<tr><td>${esc(w.name)}</td><td>${w.status === 'revoked' ? 'revoked' : w.draining ? 'draining' : w.online ? 'online' : 'offline'}</td><td>${w.active}/${w.slots}</td><td>${w.last_seen_at ? ago(w.last_seen_at) : 'never'}</td></tr>`).join('')}</table></details>
+      <details><summary>${live.length} worker(s)${live.length ? `, ${live.filter((w) => w.online && !w.draining).length} online` : ''}</summary><table>${live.map(workerRow).join('')}</table>
+        ${revoked.length ? `<details><summary>${revoked.length} revoked</summary><p class="dim">A revoked worker's token no longer works. It stays listed because its past attempts name it.</p><table>${revoked.map(workerRow).join('')}</table></details>` : ''}</details>
       <details><summary>Retry reasons (24h)</summary><div class="dim">${Object.entries(ov.retry_reasons_24h).map(([k, v]) => `${esc(k)}: ${v}`).join(' · ') || 'none'}</div></details>
     </div>`;
   }
