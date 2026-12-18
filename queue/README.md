@@ -261,6 +261,7 @@ bun install
 TEST_DATABASE_URL=postgres://.../c0q_test bun test    # database name must contain "test"; needs ffmpeg for the end-to-end test
 DATABASE_URL=postgres://.../c0mpute_queue QUEUE_ADMIN_KEY=dev bun src/server.ts
 TEST_DB_DRIVER=http TEST_DATABASE_URL=... bun test    # the same suite through the c0mpute db driver
+C0Q_TEST_SKIP_4K=1 bun test                          # skip the real 4K AV1 encode (about 3 GiB) on a shared machine
 ```
 
 `deploy/install.sh` sets up a coordinator (systemd user units, nginx, certificate) and

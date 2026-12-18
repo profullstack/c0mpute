@@ -257,7 +257,29 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     expect((await imposter.req('GET', '/v1/admin/tenants')).status).toBe(403);
     const op = browser();
     await op.signIn('u_operator', 'Op');
-    expect((await op.req('GET', '/v1/whoami')).body).toMatchObject({ role: 'operator', sub: 'u_operator' });
+    const opWho = (await op.req('GET', '/v1/whoami')).body;
+    expect(opWho).toMatchObject({ role: 'operator', sub: 'u_operator' });
+    // An operator has an account of their own, approved from the start, and can submit with it.
+    expect(opWho.tenantId).toMatch(/^ten_/);
+    const bytes = new TextEncoder().encode('operator upload');
+    const opInput = await op.req('POST', '/v1/inputs', { filename: 'op.mov', size_bytes: bytes.byteLength, md5: md5(bytes) });
+    expect(opInput.status).toBe(201);
+    expect((await fetch(opInput.body.upload.url, { method: 'PUT', body: bytes as any })).status).toBe(200);
+    expect((await op.req('POST', `/v1/inputs/${opInput.body.input_id}/finalize`)).body.status).toBe('ready');
+    const opGroup = await op.req('POST', '/v1/groups', { jobs: [{ input_id: opInput.body.input_id, preset: 'h264-720p' }] });
+    expect(opGroup.status).toBe(201);
+    expect((await raw`select tenant_id from groups where id = ${opGroup.body.id}`)[0]!.tenant_id).toBe(opWho.tenantId);
+    // Signing in again is the same account, and a key made on the page is a tenant key for it.
+    const opAgain = browser();
+    await opAgain.signIn('u_operator', 'Op');
+    expect((await opAgain.req('GET', '/v1/whoami')).body.tenantId).toBe(opWho.tenantId);
+    const opKey = await op.req('POST', '/v1/keys', { label: 'op' });
+    expect(opKey.body.role).toBe('tenant');
+    expect((await http('GET', '/v1/whoami', opKey.body.api_key)).body).toMatchObject({ role: 'tenant', tenantId: opWho.tenantId });
+    expect((await http('GET', '/v1/admin/overview', opKey.body.api_key)).status).toBe(403);
+    // The bootstrap admin key has no account and still cannot submit.
+    expect((await http('POST', '/v1/inputs', ADMIN, { size_bytes: 1, md5: md5('x') })).body.error.code).toBe('tenant_key_required');
+    await settle();
     const { tenants } = (await op.req('GET', '/v1/admin/tenants')).body;
     const alice = tenants.find((t: any) => t.c0mpute_sub === 'u_alice');
     expect(alice.approved_at).toBeNull();
@@ -1134,7 +1156,8 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     // encode. The test submits it only when that memory is also free right now.
     const av1Preset = findPreset('video-4k-av1')!;
     const carriesAv1 = runnablePresets(encoders, Math.floor(totalmem() / 1024 ** 2)).some((p) => presetId(p) === presetId(av1Preset));
-    const hasAv1 = carriesAv1 && freemem() >= (av1Preset.minMemoryMb + 1024) * 1024 ** 2;
+    // C0Q_TEST_SKIP_4K=1: for a shared machine where free memory is no promise (swap full, an OOM daemon).
+    const hasAv1 = carriesAv1 && !process.env.C0Q_TEST_SKIP_4K && freemem() >= (av1Preset.minMemoryMb + 1024) * 1024 ** 2;
     if (!hasAv1) console.warn(`4K AV1 half skipped: libsvtav1 ${encoders.includes('libsvtav1') ? 'present' : 'missing'}, ${Math.round(freemem() / 1024 ** 2)} MiB free, ${av1Preset.minMemoryMb + 1024} needed`);
     const key = await tenant();
     // Seven seconds, so every rendition has a full six-second segment and a short one.
