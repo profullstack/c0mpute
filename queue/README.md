@@ -8,6 +8,52 @@ Pilot scope: independent background jobs for approved tenants, run by an operato
 machines. The first workload is FFmpeg whole-file transcoding: one job is one immutable input
 and one versioned output preset. A group is a submission convenience with per-job status.
 
+## Presets
+
+One catalog (`src/presets.ts`), two families, every entry versioned. `GET /v1/limits` lists them
+with codec, size, kind, the encoders and memory a worker needs, and the price list.
+
+| Preset | Output |
+| --- | --- |
+| `h264-480p`, `h264-720p`, `h264-1080p` | The queue's original constant-quality MP4s. Unchanged. |
+| `video-720p`, `video-1080p` | The public media contract's H.264 MP4s (2.5 and 5 Mbit/s) |
+| `video-4k`, `video-4k-av1` | 3840x2160 AV1 MP4 on SVT-AV1: CRF 32, at most 15 Mbit/s |
+| `video-4k-hevc` | 3840x2160 HEVC MP4 at 15 Mbit/s |
+| `hls` | HLS VOD: H.264 360p, 480p, 720p and 1080p, 6 second segments, `master.m3u8`, delivered as one ZIP |
+
+The contract names and settings are those of `c0mpute transcode --preset ...`, encoded on CPU.
+An HLS result is a stored (uncompressed) ZIP of at most 4 GiB with flat file names. The worker
+checks every playlist and segment before packing it, and the coordinator checks the uploaded
+ZIP again before publishing: only stored entries, only `master.m3u8`, `<height>p.m3u8` and
+`<height>p-NNNNNN.ts`, every segment named by exactly one playlist, and no playlist line that
+points outside the bundle. What a job reports about a bundle is what the coordinator measured.
+
+Jobs run only on the operator's enrolled workers (`execution: "trusted"`). Public peer-to-peer
+execution is not offered here and asking for it is refused: it needs an explicit opt-in and a
+CoinPay reservation and settlement, which are not defined.
+
+## Quotes and cost caps
+
+Nothing is charged for queue jobs: funding and cancellation rules are not defined yet. What
+exists is a price list, quotes and a maximum that is enforced.
+
+- `QUEUE_RATES` sets prices per preset as JSON, e.g.
+  `{"*": {"per_job_usd": "0.01", "per_input_gib_usd": "0.25"}, "hls": {...}, "video-4k-av1@1": {...}}`.
+  The most specific entry wins. Unset, every preset is free and nothing below is required.
+- `POST /v1/quotes` prices a set of jobs: a flat part plus a part per GiB of input, in whole
+  micro-USD. A quote lasts `QUOTE_TTL_SECONDS` (15 minutes) and is spent by one submission, for
+  exactly the jobs and prices it was made for.
+- `max_cost_usd` on a quote or a submission is the most the group **and every rerun or retry of
+  it** may be quoted at. Above it: `402 cost_cap_exceeded`, nothing created, and the idempotency
+  key is not spent. When the queue has prices, a submission without a maximum is refused.
+- A job's price is fixed when it is created. Automatic retries of that job cost nothing more. A
+  rerun or retry is a new job at the original price and counts against the same maximum; only a
+  new `max_cost_usd` sent with it raises that maximum.
+- A job whose rerun is queued, running or succeeded cannot be rerun again, so two retries of one
+  job never both run. `Idempotency-Key` on a rerun or retry returns the one already made.
+- Receipts (`/receipt`) show input and output checksums, attempts, time and bytes, the quoted
+  amount and `charged_usd: "0.000000"`.
+
 | Piece | Where |
 | --- | --- |
 | Coordinator (Hono API, stateless) | `src/server.ts`, `src/api.ts`, `src/core.ts` |
@@ -28,11 +74,16 @@ payouts, splitting one video across nodes, job dependency graphs. `workload_type
 ```sh
 curl -fsSL https://<coordinator>/install.sh | sh     # needs bun
 c0q login --url https://<coordinator> --key <api key>
-c0q limits                                            # published limits and presets
+c0q limits                                            # published limits, presets and prices
 c0q submit *.mov --preset h264-720p --watch
+c0q submit talk.mov --preset hls --quote              # upload and print the quote, submit nothing
+c0q submit talk.mov --preset hls --max-cost 2.50      # refuse the batch if it is quoted above $2.50
 c0q submit --manifest jobs.json                       # [{"file": "a.mov", "preset": "h264-480p"}, ...]
 c0q fetch <group> -o out/                             # safe to repeat while jobs still run
 c0q rerun <group>                                     # failed or canceled jobs, as new linked jobs
+c0q retry <job>                                       # one of them
+c0q preview <job>                                     # a URL to watch a result
+c0q receipt <group>                                   # what ran, checksums, quoted and charged amounts
 ```
 
 Every command takes `--json`. `c0q submit` keeps its idempotency key and finished uploads on
@@ -40,8 +91,23 @@ disk until the coordinator has answered, so running the same command again after
 network failure continues that submission instead of creating a second group.
 
 Agents use the same tenant key at `POST /mcp`: `queue_create_input`, `queue_finalize_input`,
-`queue_submit`, `queue_status`, `queue_cancel`, `queue_result`, `queue_list_groups`,
-`queue_limits`. Tools return IDs and artifact references, so an agent can poll later.
+`queue_quote`, `queue_submit`, `queue_status`, `queue_cancel`, `queue_retry`, `queue_result`,
+`queue_preview`, `queue_receipt`, `queue_list_groups`, `queue_limits`. Tools return IDs and
+artifact references, so an agent can poll later.
+
+REST, MCP, CLI and the web page offer the same operations:
+
+| Operation | REST | MCP | CLI | Page |
+| --- | --- | --- | --- | --- |
+| Presets, limits, prices | `GET /v1/limits` | `queue_limits` | `c0q limits` | preset picker |
+| Quote | `POST /v1/quotes` | `queue_quote` | `c0q submit --quote` | shown before submitting |
+| Submit with a maximum | `POST /v1/groups` | `queue_submit` | `c0q submit --max-cost` | the quote is the maximum |
+| Progress | `GET /v1/groups/:id`, `GET /v1/jobs/:id` | `queue_status` | `c0q watch`, `c0q status` | group page |
+| Cancel | `POST .../cancel` | `queue_cancel` | `c0q cancel` | per job and per group |
+| Retry | `POST /v1/jobs/:id/retry`, `POST /v1/groups/:id/rerun` | `queue_retry` | `c0q retry`, `c0q rerun` | per job and per group |
+| Download | `POST /v1/jobs/:id/result-url` | `queue_result` | `c0q fetch` | Download |
+| Preview | `POST /v1/jobs/:id/preview-url` | `queue_preview` | `c0q preview` | Preview |
+| Receipt | `GET .../receipt` | `queue_receipt` | `c0q receipt` | Receipt |
 
 ## Signing in on the web page
 
@@ -81,12 +147,17 @@ Bearer key (or, from the web page, the session cookie) on everything except `/v1
 | --- | --- |
 | `POST /v1/inputs` `{filename, size_bytes, md5}` | Returns `input_id` and a scoped, time-limited upload URL |
 | `POST /v1/inputs/:id/finalize` | Verifies size and checksum; the input is then immutable and usable |
-| `POST /v1/groups` `{name?, jobs: [{input_id, preset, preset_version?}]}` + `Idempotency-Key` | Up to 100 pairs, created in one transaction. An invalid entry returns its index and reason. Same tenant, key and body returns the original IDs; a changed body is `409 idempotency_conflict` |
+| `POST /v1/quotes` `{jobs, max_cost_usd?}` + `Idempotency-Key` | Price per job and total, `quote_id`, expiry. Same key and body returns the same quote. `402 cost_cap_exceeded` above the maximum |
+| `GET /v1/quotes/:id` | The quote, and the group that used it once one has |
+| `POST /v1/groups` `{name?, jobs: [{input_id, preset, preset_version?}], quote_id?, max_cost_usd?}` + `Idempotency-Key` | Up to 100 pairs, created in one transaction. An invalid entry returns its index and reason. Same tenant, key and body returns the original IDs; a changed body is `409 idempotency_conflict`. A quote that is used, expired, for other jobs or at other prices is `409 quote_used`, `quote_expired`, `quote_mismatch`, `quote_stale` |
 | `GET /v1/groups`, `GET /v1/groups/:id` | Counts for queued, running, succeeded, failed, canceled; a delayed retry counts as queued and shows `next_eligible_at` |
 | `GET /v1/jobs/:id`, `GET /v1/jobs/:id/attempts` | One job, its waiting reason or last error, and its attempt history |
 | `POST /v1/jobs/:id/cancel`, `POST /v1/groups/:id/cancel` | Ends queued or running jobs and revokes leases. A job whose completion already committed keeps its state |
-| `POST /v1/jobs/:id/result-url` | Time-limited download URL, size, md5 and retention expiry |
-| `POST /v1/groups/:id/rerun` `{job_ids?}` | New jobs linked to the originals (`rerun_of`), in a new group |
+| `POST /v1/jobs/:id/result-url` | Time-limited download URL, size, md5 and retention expiry. For `hls`, the ZIP |
+| `POST /v1/jobs/:id/preview-url` | Time-limited URL a browser or player can open: the file itself, shown inline, or for `hls` a master playlist served from the stored ZIP under `/v1/preview/<token>/` |
+| `POST /v1/groups/:id/rerun` `{job_ids?, max_cost_usd?}` + `Idempotency-Key` | New jobs linked to the originals (`rerun_of`), in a new group, under the original maximum |
+| `POST /v1/jobs/:id/retry` `{max_cost_usd?}` + `Idempotency-Key` | A rerun of that one job |
+| `GET /v1/jobs/:id/receipt`, `GET /v1/groups/:id/receipt` | What ran and what it was quoted at. A job's receipt exists once the job has finished |
 | `POST /v1/keys` | From the signed-in page only: a new API key for that account, shown once |
 | `PATCH /v1/admin/tenants/:id` `{approved}` | Operator: approve or suspend an account |
 
@@ -159,8 +230,15 @@ c0q worker run --url https://<coordinator> --token <token> --slots 4 --threads 2
 ```
 
 A slot is one transcode: `--threads` CPUs, an optional `--memory-mb` cap, temporary disk of
-three times the input, and the published wall-clock limit. Presets are a versioned allowlist
-compiled into the worker (`src/presets.ts`); arguments never arrive over the wire. Playlists
+three times the input (eight times for `hls`), and the published wall-clock limit. Presets are
+a versioned allowlist compiled into the worker (`src/presets.ts`); arguments never arrive over
+the wire. At enrollment a worker reads `ffmpeg -encoders` and carries only the presets it can
+encode (`libx264`, `libsvtav1`, `libx265`, `aac`) and has the memory for: the 4K presets need
+6 GiB for one encode (a 4K SVT-AV1 encode measured 2.6 GiB on a one second clip), counted
+against `--memory-mb` when set and the machine's memory otherwise. The coordinator leases a job
+only to a worker that carries its preset at that version. A worker short of free memory when a
+4K job starts hands it back (`insufficient_memory`) instead of being killed halfway, and an
+encoder the system kills is reported as `encoder_killed`. Playlists
 and stream descriptions are refused and FFmpeg is held to the `file` protocol. The protocol is
 versioned and an unsupported version is refused at enrollment. `SIGTERM` drains: the worker
 takes no new claims and exits when its active jobs finish. `c0q admin worker drain <name>`

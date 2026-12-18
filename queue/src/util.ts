@@ -37,4 +37,16 @@ export function scrub(s: unknown, max = 2000): string {
     .slice(0, max);
 }
 
-export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Money is whole micro-USD everywhere; decimal strings at the edges, never floats in between. */
+export function usdToMicros(v: unknown, field = 'max_cost_usd'): number {
+  const s = typeof v === 'number' && Number.isFinite(v) ? v.toFixed(6) : String(v ?? '').trim();
+  const m = /^(\d{1,9})(?:\.(\d{1,6}))?$/.exec(s);
+  if (!m) throw new HttpError(422, 'bad_amount', `${field} must be a non-negative amount in USD with at most six decimals`);
+  return Number(m[1]) * 1_000_000 + Number((m[2] ?? '').padEnd(6, '0'));
+}
+export function microsToUsd(n: unknown): string {
+  const v = BigInt(Math.trunc(Number(n ?? 0)));
+  return `${v / 1_000_000n}.${String(v % 1_000_000n).padStart(6, '0')}`;
+}
+
+export const sleep =(ms: number) => new Promise<void>((r) => setTimeout(r, ms));

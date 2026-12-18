@@ -1,8 +1,10 @@
-import type { Config } from './config.ts';
+import { EXECUTION, NOT_CHARGED, type Config } from './config.ts';
 import type { Db } from './db.ts';
-import { PRESETS, PROTOCOL_VERSIONS, WORKLOAD, findPreset, presetId } from './presets.ts';
+import { BundleError, checkBundle } from './hls.ts';
+import { HLS_FILE_RE, HLS_MASTER, PRESETS, PROTOCOL_VERSIONS, WORKLOAD, findPreset, presetId, type Preset } from './presets.ts';
 import type { Storage } from './storage.ts';
-import { HttpError, newId, newSecret, safeEqual, scrub, sha256 } from './util.ts';
+import { HttpError, hmac, microsToUsd, newId, newSecret, safeEqual, scrub, sha256, usdToMicros } from './util.ts';
+import { ZipError, checkLocalHeader, entryRange, readZipDirectory, type ZipEntry } from './zip.ts';
 
 /** Set when the caller signed in with c0mpute in a browser (a session cookie), not with a key. */
 type Account = { sub?: string; name?: string };
@@ -16,7 +18,10 @@ export interface Ctx {
 }
 
 /** Failures that will not get better on another machine: fail the job at once. */
-export const PERMANENT_ERRORS = new Set(['unsupported_input', 'corrupt_input']);
+export const PERMANENT_ERRORS = new Set(['unsupported_input', 'corrupt_input', 'bundle_too_large']);
+const TERMINAL = new Set(['succeeded', 'failed', 'canceled']);
+/** A playlist is text of a few kilobytes; nothing larger is read into memory to check one. */
+const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
 const MD5_RE = /^[0-9a-f]{32}$/;
 
 export type Core = ReturnType<typeof createCore>;
@@ -95,37 +100,99 @@ export function createCore({ db, cfg, storage }: Ctx) {
 
   // ------------------------------------------------------------ submission
 
-  async function submitGroup(p: Principal, idemKey: string | null, body: any) {
-    needTenant(p);
+  /** The input/preset pairs of a quote or submission, checked against the catalog. */
+  function normJobs(body: any) {
     const list = body?.jobs;
     if (!Array.isArray(list) || list.length < 1) throw new HttpError(422, 'no_jobs', 'jobs must be a non-empty array');
     if (list.length > cfg.maxGroupJobs) {
       throw new HttpError(422, 'too_many_jobs', `a group holds at most ${cfg.maxGroupJobs} jobs`);
     }
-    if (idemKey != null && (idemKey.length < 8 || idemKey.length > 200)) {
-      throw new HttpError(422, 'bad_idempotency_key', 'idempotency key must be 8 to 200 characters');
-    }
-    const norm = {
-      name: body?.name ? String(body.name).slice(0, 200) : null,
-      jobs: list.map((j: any) => ({
-        input_id: String(j?.input_id ?? ''),
-        preset: String(j?.preset ?? ''),
-        preset_version: j?.preset_version == null ? null : Number(j.preset_version),
-      })),
-    };
+    const pairs = list.map((j: any) => ({
+      input_id: String(j?.input_id ?? ''),
+      preset: String(j?.preset ?? ''),
+      preset_version: j?.preset_version == null ? null : Number(j.preset_version),
+    }));
     const presetErrors: { index: number; code: string; message: string }[] = [];
-    const jobs = norm.jobs.map((j: any, idx: number) => {
+    const jobs = pairs.map((j: any, idx: number) => {
       const preset = findPreset(j.preset, j.preset_version);
       if (!preset) {
         presetErrors.push({ index: idx, code: 'unknown_preset', message: `no preset ${j.preset}${j.preset_version ? '@' + j.preset_version : ''}` });
       }
       return { idx, input_id: j.input_id, preset: preset?.name ?? '', preset_version: preset?.version ?? 0 };
     });
-    // One call: replay check, per-entry validation, quota and every insert, all or nothing.
+    // What a quote and the submission that uses it must agree on: the resolved pairs.
+    const jobsHash = sha256(JSON.stringify(jobs.map((j: any) => [j.input_id, j.preset, j.preset_version])));
+    return { pairs, jobs, presetErrors, jobsHash };
+  }
+  const checkKey = (idemKey: string | null) => {
+    if (idemKey != null && (idemKey.length < 8 || idemKey.length > 200)) {
+      throw new HttpError(422, 'bad_idempotency_key', 'idempotency key must be 8 to 200 characters');
+    }
+  };
+  const capOf = (body: any): number | null => (body?.max_cost_usd == null ? null : usdToMicros(body.max_cost_usd));
+  /** Queue jobs run on the operator's own workers. Asking for anything else is refused, not ignored. */
+  function checkExecution(body: any) {
+    if (body?.execution != null && body.execution !== EXECUTION.default) {
+      throw new HttpError(422, 'execution_not_available', EXECUTION.note, { modes: EXECUTION.modes });
+    }
+  }
+
+  const quoteView = (q: any) => ({
+    quote_id: q.id,
+    currency: q.currency,
+    total_micros: q.total_micros,
+    total_usd: microsToUsd(q.total_micros),
+    max_cost_micros: q.cap_micros ?? null,
+    max_cost_usd: q.cap_micros == null ? null : microsToUsd(q.cap_micros),
+    items: (q.items as any[]).map((i) => ({ ...i, cost_usd: microsToUsd(i.cost_micros) })),
+    created_at: q.created_at,
+    expires_at: q.expires_at,
+    group_id: q.group_id ?? null,
+    execution: EXECUTION.default,
+    charge: NOT_CHARGED,
+  });
+
+  /**
+   * Price a set of jobs before submitting them. With `max_cost_usd`, a total above it is
+   * refused here and again at submission. The same idempotency key returns the same quote.
+   */
+  async function quote(p: Principal, idemKey: string | null, body: any) {
+    needTenant(p);
+    checkKey(idemKey);
+    checkExecution(body);
+    const { pairs, jobs, presetErrors, jobsHash } = normJobs(body);
+    const cap = capOf(body);
+    const q = await call('c0q_quote', {
+      id: newId('quo'), tenant_id: p.tenantId, idem_key: idemKey, body_hash: sha256(JSON.stringify({ jobs: pairs, cap })),
+      jobs_hash: jobsHash, jobs, preset_errors: presetErrors, rates: cfg.rates, cap_micros: cap, ttl_secs: cfg.quoteTtlSeconds,
+    });
+    return { ...quoteView(q), replayed: q.replayed as boolean };
+  }
+
+  async function getQuote(p: Principal, id: string) {
+    const q = await call('c0q_get_quote', { id });
+    if (!q || !mine(p, q.tenant_id)) throw new HttpError(404, 'quote_not_found', 'no such quote');
+    return quoteView(q);
+  }
+
+  async function submitGroup(p: Principal, idemKey: string | null, body: any) {
+    needTenant(p);
+    checkKey(idemKey);
+    checkExecution(body);
+    const { pairs, jobs, presetErrors, jobsHash } = normJobs(body);
+    const cap = capOf(body);
+    const quoteId = body?.quote_id ? String(body.quote_id) : null;
+    // A body without a quote or a cap hashes as it always did, so a retry that straddles an
+    // upgrade of the coordinator still finds its submission.
+    const norm: Record<string, unknown> = { name: body?.name ? String(body.name).slice(0, 200) : null, jobs: pairs };
+    if (quoteId) norm.quote_id = quoteId;
+    if (cap != null) norm.max_cost_micros = cap;
+    // One call: replay check, per-entry validation, price, quote, cap, quota and every insert, all or nothing.
     const out = await call('c0q_submit', {
       tenant_id: p.tenantId, idem_key: idemKey, body_hash: sha256(JSON.stringify(norm)), group_id: newId('grp'),
       name: norm.name, jobs, preset_errors: presetErrors, max_open_default: cfg.maxOpenJobs, max_attempts: cfg.maxAttempts,
       workload_type: WORKLOAD.type, workload_version: WORKLOAD.version,
+      rates: cfg.rates, quote_id: quoteId, cap_micros: cap, jobs_hash: jobsHash,
     });
     return { ...(await getGroup(p, out.group_id)), replayed: out.replayed as boolean };
   }
@@ -139,6 +206,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
       workload: { type: r.workload_type, version: r.workload_version }, preset: pid, state: r.state,
       attempts: r.attempts, max_attempts: r.max_attempts,
       created_at: r.created_at, started_at: r.started_at, finished_at: r.finished_at,
+      cost: { quoted_micros: r.cost_micros ?? 0, quoted_usd: microsToUsd(r.cost_micros) },
     };
     if (r.rerun_of) v.rerun_of = r.rerun_of;
     if (r.rerun_job_id) v.rerun_job_id = r.rerun_job_id;
@@ -197,9 +265,25 @@ export function createCore({ db, cfg, storage }: Ctx) {
       id: g.id, name: g.name, created_at: g.created_at, job_count: g.job_count,
       ...(g.rerun_of ? { rerun_of: g.rerun_of } : {}),
       ...summarize(jobs),
+      execution: g.execution,
+      cost: groupCost(g),
       jobs,
     };
   }
+
+  /** What a group is quoted at, and the cap that binds it together with every rerun of it. */
+  const groupCost = (g: any) => ({
+    currency: 'USD',
+    quote_id: g.quote_id ?? null,
+    quoted_micros: g.cost_micros ?? 0,
+    quoted_usd: microsToUsd(g.cost_micros),
+    chain_group_id: g.root_group_id,
+    chain_quoted_micros: g.chain_cost_micros ?? 0,
+    chain_quoted_usd: microsToUsd(g.chain_cost_micros),
+    max_cost_micros: g.chain_cap_micros ?? null,
+    max_cost_usd: g.chain_cap_micros == null ? null : microsToUsd(g.chain_cap_micros),
+    charge: NOT_CHARGED,
+  });
 
   async function listGroups(p: Principal, limit = 30) {
     const rows = await call('c0q_list_groups', {
@@ -220,17 +304,155 @@ export function createCore({ db, cfg, storage }: Ctx) {
     return call('c0q_attempts', { job_id: jobId });
   }
 
-  async function resultUrl(p: Principal, jobId: string) {
+  /** A succeeded job whose result is still kept, or the error that says why there is none. */
+  async function resultJob(p: Principal, jobId: string) {
     const j = await call('c0q_job_raw', { job_id: jobId });
     if (!j || !mine(p, j.tenant_id)) throw new HttpError(404, 'job_not_found', 'job not found');
     if (j.state !== 'succeeded') throw new HttpError(409, 'no_result', `job is ${j.state}`, { state: j.state });
     if (j.output_deleted_at) throw new HttpError(410, 'result_expired', 'the result passed its retention period');
-    const ext = findPreset(j.preset, j.preset_version)?.ext ?? 'bin';
+    return j;
+  }
+
+  async function resultUrl(p: Principal, jobId: string) {
+    const j = await resultJob(p, jobId);
+    const preset = findPreset(j.preset, j.preset_version);
     const base = String(j.filename ?? j.id).replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9._-]+/g, '_') || j.id;
-    const filename = `${base}.${j.preset}.${ext}`;
+    const filename = `${base}.${j.preset}.${preset?.ext ?? 'bin'}`;
     return {
       job_id: j.id, url: await storage.presignGet(j.output_key, cfg.urlTtlSeconds, filename), url_expires_in: cfg.urlTtlSeconds,
-      filename, size_bytes: j.output_size, md5: j.output_md5, media: j.output_meta, retention_expires_at: j.output_expires_at,
+      filename, kind: preset?.kind ?? 'file', content_type: preset?.contentType ?? 'application/octet-stream',
+      size_bytes: j.output_size, md5: j.output_md5, media: j.output_meta, retention_expires_at: j.output_expires_at,
+    };
+  }
+
+  // ---------------------------------------------------------------- preview
+
+  const previewSig = (jobId: string, exp: number) => hmac(cfg.blobSecret, `preview\n${jobId}\n${exp}`);
+
+  /**
+   * Something a browser can play. A file preset gives a URL of the result itself, served inline.
+   * An HLS bundle gives a master playlist URL under a time-limited token: the coordinator serves
+   * the playlists and segments straight out of the stored ZIP, and nothing else from it.
+   */
+  async function previewUrl(p: Principal, jobId: string) {
+    const j = await resultJob(p, jobId);
+    const preset = findPreset(j.preset, j.preset_version);
+    const common = { job_id: j.id, url_expires_in: cfg.urlTtlSeconds, media: j.output_meta, retention_expires_at: j.output_expires_at };
+    if (preset?.kind === 'hls-bundle') {
+      const exp = Math.floor(Date.now() / 1000) + cfg.urlTtlSeconds;
+      return {
+        ...common, kind: 'hls', content_type: 'application/vnd.apple.mpegurl',
+        url: `${cfg.publicUrl}/v1/preview/${j.id}.${exp}.${previewSig(j.id, exp)}/${HLS_MASTER}`,
+      };
+    }
+    return { ...common, kind: 'file', content_type: preset?.contentType ?? 'application/octet-stream', url: await storage.presignGet(j.output_key, cfg.urlTtlSeconds) };
+  }
+
+  // The directory of a published bundle never changes: keep the last few in memory.
+  const bundleDirs = new Map<string, Map<string, ZipEntry>>();
+  async function bundleDir(key: string, size: number) {
+    let dir = bundleDirs.get(key);
+    if (!dir) {
+      dir = new Map((await readZipDirectory(size, (a, b) => storage.read(key, a, b))).map((e) => [e.name, e]));
+      if (bundleDirs.size >= 200) bundleDirs.delete(bundleDirs.keys().next().value!);
+      bundleDirs.set(key, dir);
+    }
+    return dir;
+  }
+
+  /** One file of an HLS bundle, for whoever holds an unexpired preview token. */
+  async function previewFile(token: string, name: string) {
+    const gone = () => new HttpError(404, 'no_preview', 'no such preview');
+    const [jobId, expText, sig] = token.split('.');
+    const exp = Number(expText);
+    if (!jobId || !sig || !Number.isInteger(exp) || !safeEqual(sig, previewSig(jobId, exp))) throw new HttpError(403, 'bad_signature', 'bad signature');
+    if (exp < Date.now() / 1000) throw new HttpError(403, 'url_expired', 'url expired');
+    if (!HLS_FILE_RE.test(name)) throw gone();
+    const j = await call('c0q_job_raw', { job_id: jobId });
+    if (!j || j.state !== 'succeeded' || j.output_deleted_at || findPreset(j.preset, j.preset_version)?.kind !== 'hls-bundle') throw gone();
+    const e = (await bundleDir(j.output_key, Number(j.output_size))).get(name);
+    if (!e) throw gone();
+    const { start, end } = entryRange(e);
+    return {
+      body: await storage.read(j.output_key, start, end),
+      contentType: name.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
+    };
+  }
+
+  /**
+   * Check an uploaded HLS bundle before it can be published: the ZIP holds only what this queue
+   * writes, every entry's local header agrees with the directory, and the playlists name only
+   * files of the bundle. Returns what the coordinator itself measured.
+   */
+  async function verifyBundle(key: string, size: number, preset: Preset) {
+    const read = (a: number, b: number) => storage.read(key, a, b);
+    try {
+      const entries = await readZipDirectory(size, read);
+      const byName = new Map(entries.map((e) => [e.name, e]));
+      for (let i = 0; i < entries.length; i += 16) await Promise.all(entries.slice(i, i + 16).map((e) => checkLocalHeader(e, read)));
+      const text = async (name: string) => {
+        const e = byName.get(name)!;
+        if (e.size > MAX_PLAYLIST_BYTES) throw new BundleError(`${name} is too large to be a playlist`);
+        const { start, end } = entryRange(e);
+        return new TextDecoder().decode(await read(start, end));
+      };
+      return await checkBundle(entries.map((e) => ({ name: e.name, size: e.size })), text, preset.renditions ?? []);
+    } catch (e) {
+      if (e instanceof ZipError || e instanceof BundleError) throw new HttpError(422, 'bundle_invalid', `the uploaded bundle was refused: ${e.message}`);
+      throw e;
+    }
+  }
+
+  // --------------------------------------------------------------- receipts
+
+  const receiptLine = (r: any) => ({
+    job_id: r.id, group_id: r.group_id, index: r.idx, preset: `${r.preset}@${r.preset_version}`, state: r.state,
+    filename: r.filename,
+    ...(r.rerun_of ? { rerun_of: r.rerun_of } : {}),
+    input: { input_id: r.input_id, size_bytes: r.input_size, md5: r.input_md5 },
+    output: r.state === 'succeeded' ? { size_bytes: r.output_size, md5: r.output_md5, media: r.output_meta } : null,
+    ...(r.error_code && r.state !== 'succeeded' ? { error_code: r.error_code } : {}),
+    attempts: r.attempts,
+    usage: {
+      download_ms: r.timings?.download_ms ?? null, probe_ms: r.timings?.probe_ms ?? null,
+      exec_ms: r.timings?.exec_ms ?? null, upload_ms: r.timings?.upload_ms ?? null,
+      bytes_in: r.bytes_in ?? null, bytes_out: r.bytes_out ?? null,
+    },
+    created_at: r.created_at, started_at: r.started_at, finished_at: r.finished_at,
+    quoted_micros: r.cost_micros ?? 0, quoted_usd: microsToUsd(r.cost_micros),
+    charged_micros: 0, charged_usd: microsToUsd(0),
+  });
+
+  /**
+   * What happened and what it was quoted at, for one finished job or for a group. Built from
+   * recorded state every time, so asking twice gives the same receipt. Nothing is charged.
+   */
+  async function receipt(p: Principal, which: { jobId?: string; groupId?: string }) {
+    const r = await call('c0q_receipt', { job_id: which.jobId ?? null, group_id: which.groupId ?? null });
+    const g = r.group;
+    const missing = which.jobId ? new HttpError(404, 'job_not_found', 'job not found') : new HttpError(404, 'group_not_found', 'group not found');
+    if (!g || !mine(p, g.tenant_id) || (which.jobId && !r.rows.length)) throw missing;
+    const lines = (r.rows as any[]).map(receiptLine);
+    const head = { currency: 'USD', execution: g.execution, charge: NOT_CHARGED };
+    if (which.jobId) {
+      const line = lines[0]!;
+      if (!TERMINAL.has(line.state)) throw new HttpError(409, 'not_final', `job is ${line.state}; a receipt is issued when it has finished`, { state: line.state });
+      return { receipt: 'job', ...head, ...line };
+    }
+    const count = (state: string) => lines.filter((l) => l.state === state).length;
+    const open = lines.filter((l) => !TERMINAL.has(l.state)).length;
+    return {
+      receipt: 'group', ...head, group_id: g.id, name: g.name, created_at: g.created_at,
+      ...(g.rerun_of ? { rerun_of: g.rerun_of } : {}),
+      final: open === 0,
+      totals: {
+        jobs: lines.length, succeeded: count('succeeded'), failed: count('failed'), canceled: count('canceled'), open,
+        bytes_in: lines.reduce((s, l) => s + (l.usage.bytes_in ?? 0), 0), bytes_out: lines.reduce((s, l) => s + (l.usage.bytes_out ?? 0), 0),
+        exec_ms: lines.reduce((s, l) => s + (l.usage.exec_ms ?? 0), 0),
+        charged_micros: 0, charged_usd: microsToUsd(0),
+      },
+      cost: groupCost(g),
+      jobs: lines,
     };
   }
 
@@ -249,12 +471,28 @@ export function createCore({ db, cfg, storage }: Ctx) {
     return { canceled: r.canceled as number, ...(await getGroup(p, id)) };
   }
 
-  /** Reruns are new jobs linked to the originals, whose history stays as it was. */
-  async function rerun(p: Principal, groupId: string, body: any) {
+  /**
+   * Reruns are new jobs linked to the originals, whose history stays as it was. A job is rerun
+   * at the price it was quoted at and the chain's cap covers it; `max_cost_usd` replaces that cap.
+   * With an idempotency key, asking again returns the rerun that was already made.
+   */
+  async function rerun(p: Principal, groupId: string, body: any, idemKey: string | null = null) {
     await getGroup(p, groupId);
-    const only = Array.isArray(body?.job_ids) && body.job_ids.length ? body.job_ids.map(String) : null;
-    const r = await call('c0q_rerun', { group_id: groupId, job_ids: only, new_group_id: newId('grp'), max_attempts: cfg.maxAttempts });
-    return getGroup(p, r.group_id);
+    checkKey(idemKey);
+    const only: string[] | null = Array.isArray(body?.job_ids) && body.job_ids.length ? body.job_ids.map(String) : null;
+    const cap = capOf(body);
+    const r = await call('c0q_rerun', {
+      group_id: groupId, job_ids: only, new_group_id: newId('grp'), max_attempts: cfg.maxAttempts, cap_micros: cap, idem_key: idemKey,
+      body_hash: sha256(JSON.stringify({ rerun: groupId, job_ids: only ? [...only].sort() : null, cap })),
+    });
+    return { ...(await getGroup(p, r.group_id)), replayed: r.replayed as boolean };
+  }
+
+  /** Run one failed or canceled job again: a rerun of just that job. */
+  async function retryJob(p: Principal, jobId: string, body: any, idemKey: string | null = null) {
+    const j = await getJob(p, jobId);
+    const g = await rerun(p, j.group_id, { job_ids: [jobId], max_cost_usd: body?.max_cost_usd }, idemKey);
+    return { job: g.jobs[0], group_id: g.id, retry_of: jobId, cost: g.cost, replayed: g.replayed };
   }
 
   // ------------------------------------------------------- worker protocol
@@ -348,10 +586,23 @@ export function createCore({ db, cfg, storage }: Ctx) {
     if (st.size !== size || st.md5 !== md5) {
       throw new HttpError(422, 'output_mismatch', 'uploaded object does not match the reported size and md5');
     }
+    let media: Record<string, unknown> = body?.media && typeof body.media === 'object' ? body.media : {};
+    const preset = findPreset(a.preset, a.preset_version);
+    if (preset?.kind === 'hls-bundle') {
+      // Only a live lease is worth the reads; anything else is answered by c0q_complete below.
+      if (a.state === 'leased' && a.live) {
+        const stats = await verifyBundle(a.output_key, size, preset);
+        // What is published about a bundle is what the coordinator measured, not what it was told.
+        media = {
+          ...media, container: 'hls', bundle: 'zip', entry: HLS_MASTER, verified: true,
+          files: stats.files, segments: stats.segments, duration_seconds: stats.duration_seconds, renditions: stats.renditions,
+        };
+      }
+    }
     const r = await call('c0q_complete', {
       attempt_id: a.id, size_bytes: size, md5, bytes_in: Number(body?.bytes_in) || 0, retention_days: cfg.retentionDays,
       timings: body?.timings && typeof body.timings === 'object' ? body.timings : {},
-      media: body?.media && typeof body.media === 'object' ? body.media : {},
+      media,
     });
     if (!r.replayed) await storage.seal(a.output_key).catch(() => {});
     return { ok: true, replayed: r.replayed as boolean, job_id: a.job_id, state: 'succeeded' };
@@ -522,8 +773,8 @@ export function createCore({ db, cfg, storage }: Ctx) {
 
   return {
     signIn, session, signOut,
-    createInput, getInput, finalizeInput, submitGroup, getJob, getGroup, listGroups, listAttempts, resultUrl,
-    cancelJob, cancelGroup, rerun, enroll, claim, renew, progress, uploadUrl, complete, fail, setDraining,
+    createInput, getInput, finalizeInput, quote, getQuote, submitGroup, getJob, getGroup, listGroups, listAttempts, resultUrl,
+    previewUrl, previewFile, receipt, cancelJob, cancelGroup, rerun, retryJob, enroll, claim, renew, progress, uploadUrl, complete, fail, setDraining,
     reapExpired, gc, createTenant, updateTenant, listTenants, createKey, createWorker, updateWorker, listWorkers,
     overview, authenticate,
   };

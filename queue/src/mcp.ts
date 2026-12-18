@@ -9,8 +9,14 @@ import { HttpError } from './util.ts';
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const str = (description: string) => ({ type: 'string', description });
 
+const JOBS = {
+  type: 'array', minItems: 1, maxItems: 100,
+  items: obj({ input_id: str('Input ID'), preset: str('Preset name from queue_limits, e.g. h264-720p, video-4k-av1 or hls'), preset_version: { type: 'integer' } }, ['input_id', 'preset']),
+};
+const MAX_COST = str('The most this may be quoted at, in USD with at most six decimals, e.g. "2.50"');
+
 export const TOOLS = [
-  { name: 'queue_limits', description: 'Published limits, presets and retention of this queue.', inputSchema: obj({}) },
+  { name: 'queue_limits', description: 'Published limits, presets (codec, size, kind, required encoders), price list, retention and who runs the jobs.', inputSchema: obj({}) },
   {
     name: 'queue_create_input',
     description: 'Register a media file to upload. Returns input_id and a time-limited PUT url. PUT the bytes there, then call queue_finalize_input.',
@@ -22,12 +28,19 @@ export const TOOLS = [
     inputSchema: obj({ input_id: str('Input ID') }, ['input_id']),
   },
   {
+    name: 'queue_quote',
+    description: 'Price up to 100 input/preset pairs without submitting them. Returns quote_id, the cost per job and the total in USD, and when the quote expires. With max_cost_usd a total above it is refused. Nothing is charged.',
+    inputSchema: obj({ jobs: JOBS, max_cost_usd: MAX_COST, idempotency_key: str('Optional client-chosen key, 8 to 200 characters: the same key returns the same quote') }, ['jobs']),
+  },
+  {
     name: 'queue_submit',
-    description: 'Submit up to 100 input/preset pairs as one group. Returns the group ID and one job ID per pair. Reusing idempotency_key with the same body returns the original IDs.',
+    description: 'Submit up to 100 input/preset pairs as one group. Returns the group ID and one job ID per pair. Reusing idempotency_key with the same body returns the original IDs. max_cost_usd caps what this group and every rerun of it can be quoted at; when the queue has prices, it (or a quote_id that carries one) is required.',
     inputSchema: obj(
       {
-        jobs: { type: 'array', minItems: 1, maxItems: 100, items: obj({ input_id: str('Input ID'), preset: str('Preset name, e.g. h264-720p'), preset_version: { type: 'integer' } }, ['input_id', 'preset']) },
+        jobs: JOBS,
         name: str('Optional label for the group'),
+        quote_id: str('Optional quote from queue_quote, for exactly these jobs'),
+        max_cost_usd: MAX_COST,
         idempotency_key: str('Client-chosen key, 8 to 200 characters; keep it across retries'),
       },
       ['jobs', 'idempotency_key'],
@@ -45,9 +58,24 @@ export const TOOLS = [
     inputSchema: obj({ group_id: str('Group ID'), job_id: str('Job ID') }),
   },
   {
+    name: 'queue_retry',
+    description: 'Run failed or canceled work again as new jobs linked to the originals, at the price first quoted and under the same cost cap. Pass job_id for one job or group_id for every failed or canceled job of a group. A job whose retry is queued, running or done is not retried again.',
+    inputSchema: obj({ job_id: str('Job ID'), group_id: str('Group ID'), max_cost_usd: MAX_COST, idempotency_key: str('Optional client-chosen key, 8 to 200 characters') }),
+  },
+  {
     name: 'queue_result',
-    description: 'Artifact reference for a succeeded job: a time-limited download url, size, md5 and when retention ends.',
+    description: 'Artifact reference for a succeeded job: a time-limited download url, size, md5 and when retention ends. An HLS preset gives one ZIP holding master.m3u8, the rendition playlists and the segments.',
     inputSchema: obj({ job_id: str('Job ID') }, ['job_id']),
+  },
+  {
+    name: 'queue_preview',
+    description: 'A time-limited url a browser or player can open to watch a succeeded job: the media file itself, or for an HLS preset the master playlist, served from the stored bundle.',
+    inputSchema: obj({ job_id: str('Job ID') }, ['job_id']),
+  },
+  {
+    name: 'queue_receipt',
+    description: 'What ran and what it was quoted at: input and output checksums, attempts, time and bytes, quoted cost and the cost cap. Pass job_id (once it has finished) or group_id. Nothing is charged for queue jobs.',
+    inputSchema: obj({ job_id: str('Job ID'), group_id: str('Group ID') }),
   },
 ];
 
@@ -56,6 +84,7 @@ async function call(core: Core, limits: () => unknown, p: Principal, name: strin
     case 'queue_limits': return limits();
     case 'queue_create_input': return core.createInput(p, a);
     case 'queue_finalize_input': return core.finalizeInput(p, String(a.input_id));
+    case 'queue_quote': return core.quote(p, String(a.idempotency_key ?? '') || null, a);
     case 'queue_submit': return core.submitGroup(p, String(a.idempotency_key ?? '') || null, a);
     case 'queue_list_groups': return { groups: await core.listGroups(p, Number(a.limit ?? 20)) };
     case 'queue_status':
@@ -66,7 +95,16 @@ async function call(core: Core, limits: () => unknown, p: Principal, name: strin
       if (a.job_id) return core.cancelJob(p, String(a.job_id));
       if (a.group_id) return core.cancelGroup(p, String(a.group_id));
       throw new HttpError(422, 'missing_id', 'pass group_id or job_id');
+    case 'queue_retry':
+      if (a.job_id) return core.retryJob(p, String(a.job_id), a, String(a.idempotency_key ?? '') || null);
+      if (a.group_id) return core.rerun(p, String(a.group_id), a, String(a.idempotency_key ?? '') || null);
+      throw new HttpError(422, 'missing_id', 'pass group_id or job_id');
     case 'queue_result': return core.resultUrl(p, String(a.job_id));
+    case 'queue_preview': return core.previewUrl(p, String(a.job_id));
+    case 'queue_receipt':
+      if (a.job_id) return core.receipt(p, { jobId: String(a.job_id) });
+      if (a.group_id) return core.receipt(p, { groupId: String(a.group_id) });
+      throw new HttpError(422, 'missing_id', 'pass group_id or job_id');
     default: throw new HttpError(404, 'unknown_tool', `unknown tool ${name}`);
   }
 }
@@ -82,7 +120,7 @@ async function one(core: Core, limits: () => unknown, p: Principal | null, m: an
         protocolVersion: m.params?.protocolVersion ?? '2025-03-26',
         capabilities: { tools: {} },
         serverInfo: { name: 'c0mpute-queue', version: '0.1.0' },
-        instructions: 'Transcode media on the c0mpute job queue. Upload with queue_create_input + queue_finalize_input, submit with queue_submit, then poll queue_status and fetch each success with queue_result.',
+        instructions: 'Transcode media on the c0mpute job queue. Upload with queue_create_input + queue_finalize_input, price with queue_quote, submit with queue_submit (max_cost_usd caps the cost), then poll queue_status and fetch each success with queue_result, or watch it with queue_preview. queue_retry runs failed work again; queue_receipt says what ran. Nothing is charged.',
       });
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS });

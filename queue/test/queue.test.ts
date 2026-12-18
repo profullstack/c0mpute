@@ -1,10 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { freemem, tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
+import { buildMaster, checkBundle } from '../src/hls.ts';
+import { HLS_LADDER, findPreset, presetId, runnablePresets } from '../src/presets.ts';
 import { startServer } from '../src/server.ts';
-import { runWorker } from '../src/worker.ts';
+import { parseEncoders, runWorker } from '../src/worker.ts';
+import { entryRange, readZipDirectory, writeStoredZip } from '../src/zip.ts';
 import { sleep } from '../src/util.ts';
 
 // Needs a throwaway PostgreSQL database whose name contains "test": its public schema is reset.
@@ -688,6 +691,374 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     await settle();
   });
 
+  // ------------------------------------------------ presets, quotes, caps
+
+  /** Price h264-720p at $0.01 a job plus $0.25 per GiB of input for one test; a tiny input costs 10001 micro-USD. */
+  async function priced<T>(fn: () => Promise<T>): Promise<T> {
+    const before = { ...s.cfg.rates['h264-720p@1']! };
+    Object.assign(s.cfg.rates['h264-720p@1']!, { per_job_micros: 10_000, per_input_gib_micros: 250_000 });
+    try {
+      return await fn();
+    } finally {
+      Object.assign(s.cfg.rates['h264-720p@1']!, before);
+    }
+  }
+  const JOB = 10_001;
+  const mcpCall = async (name: string, args: object, key: string) =>
+    (await ok('POST', '/mcp', key, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).result;
+  /** Upload these bytes as a lease's output and return the completion body. */
+  async function uploadBytes(w: { token: string }, lease: any, data: Uint8Array, media: object = {}) {
+    const up = await ok('POST', '/v1/worker/upload-url', w.token, { attempt_id: lease.attempt_id, token: lease.token });
+    expect((await fetch(up.url, { method: 'PUT', body: data as any })).status).toBe(200);
+    return { attempt_id: lease.attempt_id, token: lease.token, size_bytes: data.byteLength, md5: md5(data), media, timings: { exec_ms: 5 } };
+  }
+  /** A two-rendition-free, full-ladder HLS bundle made of filler bytes, as a stored ZIP. */
+  async function fakeBundle(edit: (files: Record<string, string>) => void = () => {}) {
+    const files: Record<string, string> = {};
+    for (const r of HLS_LADDER) {
+      files[`${r.height}p.m3u8`] = `#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.000000,\n${r.height}p-000000.ts\n#EXTINF:1.000000,\n${r.height}p-000001.ts\n#EXT-X-ENDLIST\n`;
+      files[`${r.height}p-000000.ts`] = `segment ${r.height} zero `.repeat(40);
+      files[`${r.height}p-000001.ts`] = `segment ${r.height} one `.repeat(10);
+    }
+    const sizes = () => Object.entries(files).map(([name, v]) => ({ name, size: v.length }));
+    files['master.m3u8'] = buildMaster((await checkBundle(sizes(), async (name) => files[name]!, HLS_LADDER, { master: false })).renditions);
+    edit(files);
+    const work = mkdtempSync(join(dir, 'bundle-'));
+    const list = Object.entries(files).map(([name, body], i) => {
+      writeFileSync(join(work, `f${i}`), body);
+      return { name, path: join(work, `f${i}`) };
+    });
+    await writeStoredZip(join(work, 'out.zip'), list);
+    return { files, bytes: new Uint8Array(await Bun.file(join(work, 'out.zip')).arrayBuffer()) };
+  }
+
+  test('limits publish preset metadata, the price list and who runs the jobs', async () => {
+    const l = await ok('GET', '/v1/limits', '');
+    const ids = l.presets.map((p: any) => p.id);
+    for (const id of ['h264-480p@1', 'h264-720p@1', 'h264-1080p@1', 'video-720p@1', 'video-1080p@1', 'video-4k@1', 'video-4k-av1@1', 'video-4k-hevc@1', 'hls@1']) expect(ids).toContain(id);
+    expect(l.presets.find((p: any) => p.id === 'video-4k-av1@1')).toMatchObject({ kind: 'file', ext: 'mp4', video_codec: 'av1', width: 3840, height: 2160, requires_encoders: ['libsvtav1', 'aac'], contract: 'video-4k-av1' });
+    const hls = l.presets.find((p: any) => p.id === 'hls@1');
+    expect(hls).toMatchObject({ kind: 'hls-bundle', ext: 'zip', segment_seconds: 6 });
+    expect(hls.renditions.map((r: any) => r.height)).toEqual([360, 480, 720, 1080]);
+    expect(JSON.stringify(l.presets)).not.toContain('libx264 -');
+    expect(l.pricing).toMatchObject({ currency: 'USD', priced: false, max_cost_required: false, charge: { status: 'not_charged', charged_micros: 0 } });
+    expect(l.execution).toMatchObject({ modes: ['trusted'], p2p: false });
+    expect((await ok('GET', '/v1/presets', '')).presets.length).toBe(l.presets.length);
+    expect((await mcpCall('queue_limits', {}, await tenant())).structuredContent.presets.map((p: any) => p.id)).toEqual(ids);
+  });
+
+  test('routing is by preset and version: a worker is leased only what it enrolled for', async () => {
+    const key = await tenant();
+    const id = await input(key);
+    const g = await ok('POST', '/v1/groups', key, { jobs: [{ input_id: id, preset: 'hls' }, { input_id: id, preset: 'video-4k-av1', preset_version: 1 }, { input_id: id, preset: 'h264-720p' }] });
+    expect(g.jobs.map((j: any) => j.preset)).toEqual(['hls@1', 'video-4k-av1@1', 'h264-720p@1']);
+    // An FFmpeg without SVT-AV1 enrolls without the AV1 presets; a version nobody defined is dropped.
+    const h264Only = await worker(4, ['h264-720p@1', 'hls@2', 'video-4k-av1@7']);
+    expect(h264Only.enroll.body.presets).toEqual(['h264-720p@1']);
+    const first = await claim(h264Only, 4, 4);
+    expect(first.map((l) => `${l.preset.name}@${l.preset.version}`)).toEqual(['h264-720p@1']);
+    expect(await claim(h264Only, 4, 4)).toEqual([]);
+    let view = await ok('GET', `/v1/groups/${g.id}`, key);
+    expect(view.jobs[0].waiting.code).toBe('no_compatible_worker');
+    expect(view.jobs[1].waiting.code).toBe('no_compatible_worker');
+    const bundles = await worker(4, ['hls@1']);
+    expect((await claim(bundles, 4, 4)).map((l) => l.preset.name)).toEqual(['hls']);
+    const av1 = await worker(4, ['video-4k-av1@1', 'h264-720p@1']);
+    expect((await claim(av1, 4, 4)).map((l) => l.preset.name)).toEqual(['video-4k-av1']);
+    view = await ok('GET', `/v1/groups/${g.id}`, key);
+    expect(view.counts.running).toBe(3);
+    expect((await http('POST', '/v1/groups', key, { jobs: [{ input_id: id, preset: 'hls', preset_version: 2 }] })).body.error.details.errors[0]).toMatchObject({ index: 0, code: 'unknown_preset' });
+    await settle();
+  });
+
+  test('a quote prices jobs, repeats under its key and refuses a total above the maximum', async () => {
+    await priced(async () => {
+      const key = await tenant();
+      const other = await tenant();
+      const id = await input(key);
+      const jobs = [{ input_id: id, preset: 'h264-720p' }, { input_id: id, preset: 'h264-720p' }, { input_id: id, preset: 'h264-480p' }];
+      const q = await http('POST', '/v1/quotes', key, { jobs, max_cost_usd: '0.05' }, { 'Idempotency-Key': 'quote-key-1' });
+      expect(q.status).toBe(201);
+      expect(q.body).toMatchObject({
+        currency: 'USD', total_micros: 2 * JOB, total_usd: '0.020002', max_cost_usd: '0.050000', group_id: null, execution: 'trusted',
+        charge: { status: 'not_charged', charged_usd: '0.000000' },
+      });
+      expect(q.body.items.map((i: any) => [i.index, i.preset, i.cost_micros])).toEqual([[0, 'h264-720p@1', JOB], [1, 'h264-720p@1', JOB], [2, 'h264-480p@1', 0]]);
+      // The same key and body is the same quote; the same key with another body is a conflict.
+      const again = await http('POST', '/v1/quotes', key, { jobs, max_cost_usd: '0.05' }, { 'Idempotency-Key': 'quote-key-1' });
+      expect(again.status).toBe(200);
+      expect(again.body).toMatchObject({ quote_id: q.body.quote_id, replayed: true });
+      expect((await http('POST', '/v1/quotes', key, { jobs: jobs.slice(0, 1) }, { 'Idempotency-Key': 'quote-key-1' })).body.error.code).toBe('idempotency_conflict');
+      expect((await ok('GET', `/v1/quotes/${q.body.quote_id}`, key)).total_micros).toBe(2 * JOB);
+      // Above the maximum: refused with the numbers, and nothing is kept.
+      const over = await http('POST', '/v1/quotes', key, { jobs, max_cost_usd: '0.02' });
+      expect(over.status).toBe(402);
+      expect(over.body.error).toMatchObject({ code: 'cost_cap_exceeded', details: { cost_micros: 2 * JOB, max_cost_micros: 20_000 } });
+      expect((await http('POST', '/v1/quotes', key, { jobs, max_cost_usd: '1.0000001' })).body.error.code).toBe('bad_amount');
+      expect((await http('POST', '/v1/quotes', key, { jobs: [{ input_id: 'inp_nope', preset: 'h264-720p' }] })).body.error.code).toBe('invalid_jobs');
+      expect(Number((await raw`select count(*)::int as n from quotes where tenant_id = (select tenant_id from quotes where id = ${q.body.quote_id})`)[0]!.n)).toBe(1);
+      // Another account can neither read the quote nor spend it.
+      expect((await http('GET', `/v1/quotes/${q.body.quote_id}`, other)).status).toBe(404);
+      const theirs = await input(other);
+      expect((await http('POST', '/v1/groups', other, { jobs: [{ input_id: theirs, preset: 'h264-720p' }], quote_id: q.body.quote_id })).body.error.code).toBe('quote_not_found');
+    });
+  });
+
+  test('a priced submission needs a maximum, and a refused one creates nothing and keeps its key usable', async () => {
+    await priced(async () => {
+      const key = await tenant();
+      const id = await input(key);
+      const jobs = [{ input_id: id, preset: 'h264-720p' }, { input_id: id, preset: 'h264-720p' }];
+      const groups = async () => (await ok('GET', '/v1/groups', key)).groups.length;
+      const head = { 'Idempotency-Key': 'capped-submit-1' };
+      const none = await http('POST', '/v1/groups', key, { jobs }, head);
+      expect(none.status).toBe(422);
+      expect(none.body.error).toMatchObject({ code: 'cost_cap_required', details: { cost_micros: 2 * JOB } });
+      const low = await http('POST', '/v1/groups', key, { jobs, max_cost_usd: '0.02' }, head);
+      expect(low.status).toBe(402);
+      expect(low.body.error.code).toBe('cost_cap_exceeded');
+      expect((await http('POST', '/v1/groups', key, { jobs, max_cost_usd: '0.03', execution: 'p2p' }, head)).body.error.code).toBe('execution_not_available');
+      expect(await groups()).toBe(0);
+      // The key was not spent by the refusals.
+      const g = await http('POST', '/v1/groups', key, { jobs, max_cost_usd: '0.03' }, head);
+      expect(g.status).toBe(201);
+      expect(g.body).toMatchObject({ execution: 'trusted', cost: { quoted_micros: 2 * JOB, quoted_usd: '0.020002', max_cost_micros: 30_000, chain_quoted_micros: 2 * JOB, charge: { status: 'not_charged' } } });
+      expect(g.body.jobs[0].cost).toEqual({ quoted_micros: JOB, quoted_usd: '0.010001' });
+      const replay = await http('POST', '/v1/groups', key, { jobs, max_cost_usd: '0.03' }, head);
+      expect(replay.status).toBe(200);
+      expect(replay.body.id).toBe(g.body.id);
+      // The same key with another maximum is another request.
+      expect((await http('POST', '/v1/groups', key, { jobs, max_cost_usd: '0.04' }, head)).body.error.code).toBe('idempotency_conflict');
+      expect(await groups()).toBe(1);
+      await settle();
+    });
+  });
+
+  test('a quote is spent once, by the jobs and prices it was made for', async () => {
+    await priced(async () => {
+      const key = await tenant();
+      const id = await input(key);
+      const jobs = [{ input_id: id, preset: 'h264-720p' }];
+      const fresh = async (body: object = {}) => (await ok('POST', '/v1/quotes', key, { jobs, max_cost_usd: '0.02', ...body })).quote_id as string;
+
+      // Two submissions race for one quote under different keys: exactly one group exists.
+      const q1 = await fresh();
+      const race = await Promise.all(['race-key-aaaa', 'race-key-bbbb'].map((k) => http('POST', '/v1/groups', key, { jobs, quote_id: q1 }, { 'Idempotency-Key': k })));
+      expect(race.map((r) => r.status).sort()).toEqual([201, 409]);
+      expect(race.find((r) => r.status === 409)!.body.error.code).toBe('quote_used');
+      const won = race.find((r) => r.status === 201)!.body;
+      expect(won.cost).toMatchObject({ quote_id: q1, quoted_micros: JOB, max_cost_micros: 20_000 });
+      expect((await ok('GET', `/v1/quotes/${q1}`, key)).group_id).toBe(won.id);
+
+      // A submission's own maximum can only tighten the quote's.
+      const tight = await http('POST', '/v1/groups', key, { jobs, quote_id: await fresh(), max_cost_usd: '0.005' });
+      expect(tight.body.error.code).toBe('cost_cap_exceeded');
+      const loose = await ok('POST', '/v1/groups', key, { jobs, quote_id: await fresh(), max_cost_usd: '9' });
+      expect(loose.cost.max_cost_micros).toBe(20_000);
+
+      expect((await http('POST', '/v1/groups', key, { jobs: [...jobs, ...jobs], quote_id: await fresh() })).body.error.code).toBe('quote_mismatch');
+      const expired = await fresh();
+      await raw`update quotes set expires_at = now() - interval '1 second' where id = ${expired}`;
+      expect((await http('POST', '/v1/groups', key, { jobs, quote_id: expired })).body.error.code).toBe('quote_expired');
+      // Prices moved after the quote: it is not honoured silently at either price.
+      const stale = await fresh();
+      s.cfg.rates['h264-720p@1']!.per_job_micros = 15_000;
+      const moved = await http('POST', '/v1/groups', key, { jobs, quote_id: stale });
+      s.cfg.rates['h264-720p@1']!.per_job_micros = 10_000;
+      expect(moved.status).toBe(409);
+      expect(moved.body.error).toMatchObject({ code: 'quote_stale', details: { quoted_micros: JOB, cost_micros: 15_001 } });
+      expect((await ok('GET', '/v1/groups', key)).groups.length).toBe(2);
+      await settle();
+    });
+  });
+
+  test('the maximum covers retries and reruns; retries of one job cannot both run; nothing is charged', async () => {
+    await priced(async () => {
+      const key = await tenant();
+      const id = await input(key);
+      const pair = [{ input_id: id, preset: 'h264-720p' }, { input_id: id, preset: 'h264-720p' }];
+      // Room for the two jobs and exactly one more.
+      const g = await ok('POST', '/v1/groups', key, { jobs: pair, max_cost_usd: '0.030003' });
+      const w = await worker(4);
+      const [l0, l1] = await claim(w, 2, 2);
+      // A failure that is retried automatically is the same job at the same price.
+      await ok('POST', '/v1/worker/fail', w.token, { attempt_id: l0.attempt_id, token: l0.token, code: 'transcode_failed', message: 'flaky' });
+      let view = await ok('GET', `/v1/groups/${g.id}`, key);
+      expect(view.jobs[0]).toMatchObject({ state: 'queued', attempts: 1, cost: { quoted_micros: JOB } });
+      expect(view.cost.chain_quoted_micros).toBe(2 * JOB);
+      await raw`update jobs set eligible_at = now() where group_id = ${g.id}`;
+      const [l0b] = await claim(w, 1, 1);
+      for (const l of [l0b, l1]) await ok('POST', '/v1/worker/fail', w.token, { attempt_id: l.attempt_id, token: l.token, code: 'corrupt_input', message: 'bad' });
+      const [a, b] = [l0.job_id as string, l1.job_id as string];
+
+      // A job receipt exists only once the job has finished.
+      expect((await ok('GET', `/v1/jobs/${a}/receipt`, key))).toMatchObject({ receipt: 'job', state: 'failed', attempts: 2, quoted_micros: JOB, charged_micros: 0, charge: { status: 'not_charged' } });
+
+      // Five retries of one job at once, no key: one new job, never two.
+      const burst = await Promise.all(Array.from({ length: 5 }, () => http('POST', `/v1/jobs/${a}/retry`, key, {})));
+      expect(burst.filter((r) => r.status === 201).length).toBe(1);
+      expect(burst.filter((r) => r.status !== 201).every((r) => r.body.error.code === 'not_rerunnable')).toBe(true);
+      const retry = burst.find((r) => r.status === 201)!.body;
+      expect(retry).toMatchObject({ retry_of: a, job: { rerun_of: a, state: 'queued', cost: { quoted_micros: JOB } }, cost: { chain_quoted_micros: 3 * JOB, max_cost_micros: 30_003 } });
+      expect((await http('GET', `/v1/jobs/${retry.job.id}/receipt`, key)).body.error.code).toBe('not_final');
+
+      // The chain is at its maximum: the other job cannot be retried until the tenant raises it.
+      const full = await http('POST', `/v1/jobs/${b}/retry`, key, {});
+      expect(full.status).toBe(402);
+      expect(full.body.error).toMatchObject({ code: 'cost_cap_exceeded', details: { cost_micros: JOB, already_quoted_micros: 3 * JOB, max_cost_micros: 30_003 } });
+      expect((await http('POST', `/v1/groups/${g.id}/rerun`, key, {})).status).toBe(402);
+      const raised = await http('POST', `/v1/jobs/${b}/retry`, key, { max_cost_usd: '0.07' }, { 'Idempotency-Key': 'retry-b-key-1' });
+      expect(raised.status).toBe(201);
+      expect(raised.body.cost).toMatchObject({ chain_quoted_micros: 4 * JOB, max_cost_micros: 70_000 });
+      // The same key answers with the retry already made, also once that retry has been canceled.
+      const sameKey = await http('POST', `/v1/jobs/${b}/retry`, key, { max_cost_usd: '0.07' }, { 'Idempotency-Key': 'retry-b-key-1' });
+      expect(sameKey.status).toBe(200);
+      expect(sameKey.body.job.id).toBe(raised.body.job.id);
+
+      // Cancel and retry racing on the retried job: afterwards there is at most one live job for `a`.
+      const [cancel, racing] = await Promise.all([
+        http('POST', `/v1/jobs/${retry.job.id}/cancel`, key),
+        http('POST', `/v1/jobs/${a}/retry`, key, {}),
+      ]);
+      expect(cancel.body.state).toBe('canceled');
+      expect([201, 422]).toContain(racing.status);
+      const live = await raw`select count(*)::int as n from jobs where rerun_of = ${a} and state in ('queued', 'running', 'succeeded')`;
+      expect(Number(live[0]!.n)).toBe(racing.status === 201 ? 1 : 0);
+
+      // Two jobs retried at once under a maximum that fits one of them.
+      const key2 = await tenant();
+      const id2 = await input(key2);
+      const g2 = await ok('POST', '/v1/groups', key2, { jobs: [{ input_id: id2, preset: 'h264-720p' }, { input_id: id2, preset: 'h264-720p' }], max_cost_usd: '0.030003' });
+      await ok('POST', `/v1/groups/${g2.id}/cancel`, key2);
+      const both = await Promise.all(g2.jobs.map((j: any) => http('POST', `/v1/jobs/${j.id}/retry`, key2, {})));
+      expect(both.map((r) => r.status).sort()).toEqual([201, 402]);
+      const chain = await ok('GET', `/v1/groups/${g2.id}`, key2);
+      expect(chain.cost.chain_quoted_micros).toBe(3 * JOB);
+      expect(chain.cost.chain_quoted_micros).toBeLessThanOrEqual(chain.cost.max_cost_micros);
+
+      const r = await ok('GET', `/v1/groups/${g.id}/receipt`, key);
+      expect(r).toMatchObject({ receipt: 'group', final: true, execution: 'trusted', totals: { jobs: 2, failed: 2, charged_micros: 0, charged_usd: '0.000000' }, charge: { status: 'not_charged' } });
+      expect(r.cost).toMatchObject({ quoted_micros: 2 * JOB, max_cost_micros: 70_000 });
+      await settle();
+    });
+  });
+
+  test('an HLS bundle is checked by the coordinator before it is published, then previewed from the ZIP', async () => {
+    const key = await tenant();
+    const other = await tenant();
+    const id = await input(key);
+    const submitHls = async () => (await ok('POST', '/v1/groups', key, { jobs: [{ input_id: id, preset: 'hls' }] })).jobs[0].id as string;
+    const w = await worker(8, ['hls@1']);
+    const refused: [string, Uint8Array][] = [
+      ['not a ZIP', new TextEncoder().encode('MZ this is something else entirely, and long enough')],
+      ['a playlist that sends players to another host', (await fakeBundle((f) => (f['720p.m3u8'] = f['720p.m3u8']!.replace('720p-000000.ts', 'https://evil.example/720p-000000.ts')))).bytes],
+      ['a file that is not part of an HLS ladder', (await fakeBundle((f) => (f['index.html'] = '<script>alert(1)</script>'))).bytes],
+      ['a rendition missing', (await fakeBundle((f) => {
+        for (const n of Object.keys(f)) if (n.startsWith('480p')) delete f[n];
+      })).bytes],
+    ];
+    for (const [what, bytes] of refused) {
+      const jobId = await submitHls();
+      const [lease] = await claim(w, 1, 1);
+      const done = await http('POST', '/v1/worker/complete', w.token, await uploadBytes(w, lease, bytes, { renditions: 'whatever the worker says' }));
+      expect(done.status, what).toBe(422);
+      expect(done.body.error.code, what).toBe('bundle_invalid');
+      expect((await ok('GET', `/v1/jobs/${jobId}`, key)).state, what).toBe('running');
+      await ok('POST', `/v1/jobs/${jobId}/cancel`, key);
+    }
+
+    const jobId = await submitHls();
+    const [lease] = await claim(w, 1, 1);
+    const good = await fakeBundle();
+    expect((await http('POST', '/v1/worker/complete', w.token, await uploadBytes(w, lease, good.bytes, { segments: 999, acodec: 'aac' }))).status).toBe(200);
+    const job = await ok('GET', `/v1/jobs/${jobId}`, key);
+    // What is published is what the coordinator measured, not what the worker claimed.
+    expect(job.result.media).toMatchObject({ container: 'hls', bundle: 'zip', entry: 'master.m3u8', verified: true, files: 13, segments: 8, duration_seconds: 7, acodec: 'aac' });
+    expect(job.result.media.renditions.map((r: any) => [r.height, r.segments])).toEqual([[360, 2], [480, 2], [720, 2], [1080, 2]]);
+
+    const dl = await ok('POST', `/v1/jobs/${jobId}/result-url`, key);
+    expect(dl).toMatchObject({ kind: 'hls-bundle', content_type: 'application/zip', md5: md5(good.bytes) });
+    expect(dl.filename.endsWith('.hls.zip')).toBe(true);
+    const got = new Uint8Array(await (await fetch(dl.url)).arrayBuffer());
+    expect(md5(got)).toBe(dl.md5);
+
+    const pv = await ok('POST', `/v1/jobs/${jobId}/preview-url`, key);
+    expect(pv).toMatchObject({ kind: 'hls', content_type: 'application/vnd.apple.mpegurl' });
+    // A player has no key and no cookie: the URL alone is the credential.
+    const master = await fetch(pv.url);
+    expect(master.status).toBe(200);
+    expect(master.headers.get('content-type')).toBe('application/vnd.apple.mpegurl');
+    expect(await master.text()).toBe(good.files['master.m3u8']!);
+    const variant = await fetch(new URL('720p.m3u8', pv.url));
+    expect(await variant.text()).toBe(good.files['720p.m3u8']!);
+    const seg = await fetch(new URL('720p-000001.ts', pv.url));
+    expect(seg.headers.get('content-type')).toBe('video/mp2t');
+    expect(await seg.text()).toBe(good.files['720p-000001.ts']!);
+    expect((await fetch(new URL('999p-000000.ts', pv.url))).status).toBe(404);
+    expect((await fetch(new URL('..%2Fsecret', pv.url))).status).toBe(404);
+    // A token is for one job and one expiry: changing either breaks the signature.
+    const [, token] = /\/v1\/preview\/([^/]+)\//.exec(pv.url)!;
+    const [tJob, tExp, tSig] = token!.split('.');
+    for (const forged of [`${tJob}.${Number(tExp) + 60}.${tSig}`, `job_someoneelse00000000.${tExp}.${tSig}`, `${tJob}.${tExp}.${'0'.repeat(64)}`]) {
+      expect((await fetch(`${s.url}/v1/preview/${forged}/master.m3u8`)).status).toBe(403);
+    }
+    const past = Math.floor(Date.now() / 1000) - 5;
+    const expiredSig = new Bun.CryptoHasher('sha256', 'test-secret').update(`preview\n${tJob}\n${past}`).digest('hex');
+    const late = await fetch(`${s.url}/v1/preview/${tJob}.${past}.${expiredSig}/master.m3u8`);
+    expect(late.status).toBe(403);
+    expect(((await late.json()) as any).error.code).toBe('url_expired');
+
+    // Nothing of it is reachable from another account, by REST or by MCP.
+    for (const [method, path] of [['POST', `/v1/jobs/${jobId}/preview-url`], ['POST', `/v1/jobs/${jobId}/result-url`], ['GET', `/v1/jobs/${jobId}/receipt`], ['GET', `/v1/groups/${job.group_id}/receipt`], ['POST', `/v1/jobs/${jobId}/retry`]] as const) {
+      expect((await http(method, path, other)).status, path).toBe(404);
+    }
+    for (const tool of ['queue_preview', 'queue_receipt', 'queue_retry', 'queue_result']) {
+      expect((await mcpCall(tool, { job_id: jobId }, other)).isError, tool).toBe(true);
+    }
+    // A preview stops with the result's retention.
+    await raw`update jobs set output_deleted_at = now() where id = ${jobId}`;
+    expect((await fetch(pv.url)).status).toBe(404);
+    expect((await http('POST', `/v1/jobs/${jobId}/preview-url`, key)).status).toBe(410);
+    await settle();
+  });
+
+  test('REST and MCP offer the same operations with the same answers', async () => {
+    const key = await tenant();
+    const tools = (await ok('POST', '/mcp', '', { jsonrpc: '2.0', id: 2, method: 'tools/list' })).result.tools as any[];
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      'queue_cancel', 'queue_create_input', 'queue_finalize_input', 'queue_limits', 'queue_list_groups', 'queue_preview',
+      'queue_quote', 'queue_receipt', 'queue_result', 'queue_retry', 'queue_status', 'queue_submit',
+    ]);
+    for (const t of tools) expect(t.inputSchema.additionalProperties, t.name).toBe(false);
+    await priced(async () => {
+      const id = await input(key);
+      const jobs = [{ input_id: id, preset: 'h264-720p' }];
+      const q = await mcpCall('queue_quote', { jobs, max_cost_usd: '0.03', idempotency_key: 'mcp-quote-1' }, key);
+      expect(q.structuredContent).toMatchObject({ total_usd: '0.010001', max_cost_usd: '0.030000', charge: { status: 'not_charged' } });
+      expect((await ok('GET', `/v1/quotes/${q.structuredContent.quote_id}`, key)).total_micros).toBe(JOB);
+      expect((await mcpCall('queue_quote', { jobs, max_cost_usd: '0.01' }, key))).toMatchObject({ isError: true, structuredContent: { error: { code: 'cost_cap_exceeded' } } });
+      expect((await mcpCall('queue_submit', { jobs, idempotency_key: 'mcp-submit-1' }, key)).structuredContent.error.code).toBe('cost_cap_required');
+      const g = (await mcpCall('queue_submit', { jobs, quote_id: q.structuredContent.quote_id, idempotency_key: 'mcp-submit-1' }, key)).structuredContent;
+      expect(g.cost).toMatchObject({ quoted_micros: JOB, max_cost_micros: 30_000 });
+      const jobId = g.jobs[0].id as string;
+      expect((await mcpCall('queue_receipt', { job_id: jobId }, key)).structuredContent.error.code).toBe('not_final');
+      await mcpCall('queue_cancel', { job_id: jobId }, key);
+      const retried = (await mcpCall('queue_retry', { job_id: jobId, idempotency_key: 'mcp-retry-1' }, key)).structuredContent;
+      expect(retried).toMatchObject({ retry_of: jobId, job: { state: 'queued' }, cost: { chain_quoted_micros: 2 * JOB } });
+      expect((await mcpCall('queue_retry', { job_id: jobId, idempotency_key: 'mcp-retry-1' }, key)).structuredContent).toMatchObject({ replayed: true, job: { id: retried.job.id } });
+      // Over the maximum by MCP exactly as by REST.
+      await mcpCall('queue_cancel', { job_id: retried.job.id }, key);
+      expect((await mcpCall('queue_retry', { job_id: jobId }, key)).structuredContent.error.code).toBe('cost_cap_exceeded');
+      expect((await http('POST', `/v1/jobs/${jobId}/retry`, key, {})).body.error.code).toBe('cost_cap_exceeded');
+      const viaMcp = (await mcpCall('queue_receipt', { group_id: g.id }, key)).structuredContent;
+      expect(viaMcp).toEqual(await ok('GET', `/v1/groups/${g.id}/receipt`, key));
+      expect((await mcpCall('queue_receipt', { job_id: jobId }, key)).structuredContent).toEqual(await ok('GET', `/v1/jobs/${jobId}/receipt`, key));
+      expect((await mcpCall('queue_preview', { job_id: jobId }, key)).structuredContent.error.code).toBe('no_result');
+      expect((await http('POST', `/v1/jobs/${jobId}/preview-url`, key)).body.error.code).toBe('no_result');
+    });
+    await settle();
+  });
+
   test('recovery runs with no workers polling, and state survives a coordinator restart', async () => {
     const key = await tenant();
     const g = await submit(key, 2);
@@ -756,4 +1127,124 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     expect(o.succeeded_24h.exec_ms).toBeGreaterThan(0);
     expect(o.bytes_transferred.bytes_out).toBeGreaterThan(0);
   }, 180_000);
+
+  (hasFfmpeg ? test : test.skip)('end to end: a real worker makes an HLS bundle and a 4K AV1 file that play, download and preview', async () => {
+    const encoders = parseEncoders(Bun.spawnSync(['ffmpeg', '-hide_banner', '-encoders']).stdout.toString());
+    // A worker carries 4K AV1 when FFmpeg has SVT-AV1 and the machine has the memory for one
+    // encode. The test submits it only when that memory is also free right now.
+    const av1Preset = findPreset('video-4k-av1')!;
+    const carriesAv1 = runnablePresets(encoders, Math.floor(totalmem() / 1024 ** 2)).some((p) => presetId(p) === presetId(av1Preset));
+    const hasAv1 = carriesAv1 && freemem() >= (av1Preset.minMemoryMb + 1024) * 1024 ** 2;
+    if (!hasAv1) console.warn(`4K AV1 half skipped: libsvtav1 ${encoders.includes('libsvtav1') ? 'present' : 'missing'}, ${Math.round(freemem() / 1024 ** 2)} MiB free, ${av1Preset.minMemoryMb + 1024} needed`);
+    const key = await tenant();
+    // Seven seconds, so every rendition has a full six-second segment and a short one.
+    const long = join(dir, 'seven.mp4');
+    const short = join(dir, 'one.mp4');
+    const make = (out: string, secs: number) => Bun.spawnSync(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', `testsrc2=size=320x240:rate=24:duration=${secs}`, '-f', 'lavfi', '-i', `sine=frequency=440:duration=${secs}`, '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-shortest', out]);
+    expect(make(long, 7).exitCode).toBe(0);
+    expect(make(short, 1).exitCode).toBe(0);
+    const longBytes = new Uint8Array(await Bun.file(long).arrayBuffer());
+    const hlsInput = await input(key, longBytes);
+    const av1Input = await input(key, new Uint8Array(await Bun.file(short).arrayBuffer()));
+    const g = await ok('POST', '/v1/groups', key, {
+      jobs: [{ input_id: hlsInput, preset: 'hls' }, ...(hasAv1 ? [{ input_id: av1Input, preset: 'video-4k-av1' }] : [])],
+    }, { 'Idempotency-Key': 'e2e-hls-av1-1' });
+    const reg = await ok('POST', '/v1/admin/workers', ADMIN, { name: `real-${++n}`, slots_ceiling: 1 });
+    const w = await runWorker({ url: s.url, token: reg.worker_token, slots: 1, threads: 4, pollMs: 200, tmpDir: join(dir, 'work'), log: () => {} });
+    // The worker told the coordinator what this FFmpeg can encode, and carries exactly that.
+    const enrolled = (await ok('GET', '/v1/admin/workers', ADMIN)).workers.find((x: any) => x.id === reg.worker_id);
+    expect(enrolled.presets).toContain('hls@1');
+    expect(enrolled.presets.includes('video-4k-av1@1')).toBe(carriesAv1);
+    expect(enrolled.hardware.encoders).toContain('libx264');
+    let view: any;
+    for (let i = 0; i < 400; i++) {
+      view = await ok('GET', `/v1/groups/${g.id}`, key);
+      if (view.done) break;
+      await sleep(500);
+    }
+    await w.drain();
+    expect(view.jobs.map((j: any) => [j.preset, j.state, j.error?.message])).toEqual([['hls@1', 'succeeded', undefined], ...(hasAv1 ? [['video-4k-av1@1', 'succeeded', undefined]] : [])]);
+
+    // ---- HLS: the bundle, its checksum, and that a player can play it.
+    const hlsJob = view.jobs[0];
+    expect(hlsJob.result.media).toMatchObject({ container: 'hls', bundle: 'zip', entry: 'master.m3u8', vcodec: 'h264', acodec: 'aac', verified: true, files: 13, segments: 8 });
+    expect(hlsJob.result.media.renditions.map((r: any) => [r.width, r.height, r.segments])).toEqual([[640, 360, 2], [854, 480, 2], [1280, 720, 2], [1920, 1080, 2]]);
+    expect(Math.abs(hlsJob.result.media.duration_seconds - 7)).toBeLessThan(0.5);
+    const dl = await ok('POST', `/v1/jobs/${hlsJob.id}/result-url`, key);
+    const zip = new Uint8Array(await (await fetch(dl.url)).arrayBuffer());
+    expect(zip.byteLength).toBe(dl.size_bytes);
+    expect(md5(zip)).toBe(dl.md5);
+    expect(md5(zip)).toBe(hlsJob.result.md5);
+    const entries = await readZipDirectory(zip.byteLength, async (a, b) => zip.subarray(a, b));
+    expect(entries[0]!.name).toBe('master.m3u8');
+    const out = join(dir, 'unpacked');
+    mkdirSync(out);
+    for (const e of entries) {
+      const { start, end } = entryRange(e);
+      writeFileSync(join(out, e.name), zip.subarray(start, end));
+    }
+    const masterText = await Bun.file(join(out, 'master.m3u8')).text();
+    expect(masterText.match(/#EXT-X-STREAM-INF/g)!.length).toBe(4);
+    expect(masterText).toContain('RESOLUTION=1920x1080\n1080p.m3u8');
+    for (const [height, width] of [[360, 640], [1080, 1920]]) {
+      // Every frame of the rendition decodes, and it is what the ladder says.
+      const dec = Bun.spawnSync(['ffmpeg', '-v', 'error', '-allowed_extensions', 'ALL', '-i', join(out, `${height}p.m3u8`), '-f', 'null', '-']);
+      expect(dec.stderr.toString()).toBe('');
+      expect(dec.exitCode).toBe(0);
+      const info = JSON.parse(Bun.spawnSync(['ffprobe', '-v', 'error', '-allowed_extensions', 'ALL', '-print_format', 'json', '-show_streams', '-show_format', join(out, `${height}p.m3u8`)]).stdout.toString());
+      const v = info.streams.find((x: any) => x.codec_type === 'video');
+      expect([v.codec_name, v.width, v.height, v.pix_fmt]).toEqual(['h264', width, height, 'yuv420p']);
+      expect(info.streams.find((x: any) => x.codec_type === 'audio').codec_name).toBe('aac');
+      expect(Math.abs(Number(info.format.duration) - 7)).toBeLessThan(0.5);
+    }
+    // Segments start on a keyframe: a player can switch rendition at every boundary.
+    const key0 = JSON.parse(Bun.spawnSync(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames', '-read_intervals', '%+#1', '-print_format', 'json', join(out, '720p-000001.ts')]).stdout.toString());
+    expect(key0.frames[0].key_frame).toBe(1);
+    // The preview serves the same bytes straight from the stored ZIP.
+    const pv = await ok('POST', `/v1/jobs/${hlsJob.id}/preview-url`, key);
+    expect(await (await fetch(pv.url)).text()).toBe(masterText);
+    const seg = new Uint8Array(await (await fetch(new URL('1080p-000000.ts', pv.url))).arrayBuffer());
+    expect(md5(seg)).toBe(md5(new Uint8Array(await Bun.file(join(out, '1080p-000000.ts')).arrayBuffer())));
+    // A real player, over HTTP, with nothing but the URL. Not spawnSync: this process is the server.
+    const player = Bun.spawn(['ffmpeg', '-v', 'error', '-i', pv.url, '-t', '2', '-f', 'null', '-'], { stdout: 'ignore', stderr: 'pipe' });
+    const playerErr = await new Response(player.stderr).text();
+    expect(await player.exited).toBe(0);
+    expect(playerErr).toBe('');
+
+    const receipt = await ok('GET', `/v1/jobs/${hlsJob.id}/receipt`, key);
+    expect(receipt).toMatchObject({
+      receipt: 'job', state: 'succeeded', preset: 'hls@1', charged_micros: 0, charge: { status: 'not_charged' },
+      input: { input_id: hlsInput, size_bytes: longBytes.byteLength, md5: md5(longBytes) },
+      output: { size_bytes: zip.byteLength, md5: md5(zip) },
+    });
+    expect(receipt.attempts).toBeGreaterThanOrEqual(1); // a lapsed lease on a busy machine is a second attempt, not an error
+    expect(receipt.usage.exec_ms).toBeGreaterThan(0);
+    expect(receipt.usage.bytes_in).toBe(longBytes.byteLength);
+    expect(receipt.usage.bytes_out).toBe(zip.byteLength);
+
+    // ---- AV1: a real 3840x2160 AV1 file.
+    if (hasAv1) {
+      const av1Job = view.jobs[1];
+      expect(av1Job.result.media).toMatchObject({ container: 'mp4', vcodec: 'av1', acodec: 'aac', width: 3840, height: 2160 });
+      const a = await ok('POST', `/v1/jobs/${av1Job.id}/result-url`, key);
+      expect(a.filename.endsWith('.video-4k-av1.mp4')).toBe(true);
+      const file = join(dir, 'result-av1.mp4');
+      await Bun.write(file, await fetch(a.url));
+      expect(md5(new Uint8Array(await Bun.file(file).arrayBuffer()))).toBe(a.md5);
+      const info = JSON.parse(Bun.spawnSync(['ffprobe', '-v', 'error', '-print_format', 'json', '-show_streams', file]).stdout.toString());
+      const v = info.streams.find((x: any) => x.codec_type === 'video');
+      expect([v.codec_name, v.width, v.height, v.pix_fmt]).toEqual(['av1', 3840, 2160, 'yuv420p']);
+      const dec = Bun.spawnSync(['ffmpeg', '-v', 'error', '-i', file, '-f', 'null', '-']);
+      expect(dec.stderr.toString()).toBe('');
+      expect(dec.exitCode).toBe(0);
+      const apv = await ok('POST', `/v1/jobs/${av1Job.id}/preview-url`, key);
+      expect(apv).toMatchObject({ kind: 'file', content_type: 'video/mp4' });
+      const part = await fetch(apv.url, { headers: { range: 'bytes=0-99' } });
+      expect(part.status).toBe(206);
+      expect(part.headers.get('content-type')).toBe('video/mp4');
+      expect(part.headers.get('content-disposition')).toBeNull(); // shown in the page, not saved
+    }
+    const total = await ok('GET', `/v1/groups/${g.id}/receipt`, key);
+    expect(total).toMatchObject({ final: true, totals: { jobs: hasAv1 ? 2 : 1, succeeded: hasAv1 ? 2 : 1, failed: 0, charged_micros: 0 } });
+  }, 420_000);
 });

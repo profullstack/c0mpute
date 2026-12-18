@@ -93,6 +93,92 @@ $$;
 -- Up to 100 input/preset pairs, all or nothing. Preset checks arrive from the coordinator as
 -- preset_errors; input ownership and readiness are checked here. Replay first: the same tenant,
 -- key and body return the original group even if its inputs have since expired.
+-- Entries of a submission or quote that cannot be used, or null when all are fine.
+create or replace function c0q_job_errors(tenant text, jobs jsonb, preset_errors jsonb) returns jsonb language sql stable as $$
+  select (select jsonb_agg(t.e - 'ord' order by t.n)
+          from jsonb_array_elements(jsonb_agg(q.e order by (q.e->>'index')::int, (q.e->>'ord')::int)) with ordinality as t(e, n))
+  from (
+    select x || jsonb_build_object('ord', 0) as e from jsonb_array_elements(coalesce(preset_errors, '[]'::jsonb)) x
+    union all
+    select jsonb_build_object('index', (j->>'idx')::int, 'ord', 1,
+        'code', case when i.id is null or i.status = 'deleted' then 'input_not_found' else 'input_not_ready' end,
+        'message', case when i.id is null or i.status = 'deleted' then 'no input ' || (j->>'input_id')
+                        else 'input ' || (j->>'input_id') || ' has not been finalized' end)
+    from jsonb_array_elements(jobs) j
+    left join inputs i on i.id = j->>'input_id' and i.tenant_id = tenant
+    where i.id is null or i.status <> 'ready') q
+$$;
+
+-- The price of one job in micro-USD: a flat part plus a part per GiB of input, rounded up.
+-- `rates` maps "name@version" to {per_job_micros, per_input_gib_micros}; a missing preset is free.
+create or replace function c0q_price(rates jsonb, preset_id text, size_bytes bigint) returns bigint language sql immutable as $$
+  select coalesce((rates->preset_id->>'per_job_micros')::bigint, 0)
+       + ceil(size_bytes::numeric * coalesce((rates->preset_id->>'per_input_gib_micros')::numeric, 0) / 1073741824)::bigint
+$$;
+
+-- Each job of a submission with its price, in submission order.
+create or replace function c0q_priced(tenant text, jobs jsonb, rates jsonb) returns jsonb language sql stable as $$
+  select coalesce(jsonb_agg(jsonb_build_object(
+      'index', (j->>'idx')::int, 'input_id', j->>'input_id', 'preset', (j->>'preset') || '@' || (j->>'preset_version'),
+      'size_bytes', i.size_bytes,
+      'cost_micros', c0q_price(rates, (j->>'preset') || '@' || (j->>'preset_version'), i.size_bytes))
+    order by (j->>'idx')::int), '[]'::jsonb)
+  from jsonb_array_elements(jobs) j join inputs i on i.id = j->>'input_id' and i.tenant_id = tenant
+$$;
+
+create or replace function c0q_cap_error(total bigint, cap bigint, spent bigint default 0) returns jsonb language sql immutable as $$
+  select c0q_err(402, 'cost_cap_exceeded',
+    format('this would bring the quoted cost to %s micro-USD, above the maximum of %s', spent + total, cap),
+    jsonb_build_object('cost_micros', total, 'already_quoted_micros', spent, 'max_cost_micros', cap))
+$$;
+
+-- A price for a set of jobs, kept so a submission can be bound to it. Charges nothing.
+create or replace function c0q_quote(a jsonb) returns jsonb language plpgsql volatile as $$
+declare
+  tenant text := a->>'tenant_id';
+  idem text := a->>'idem_key';
+  cap bigint := (a->>'cap_micros')::bigint;
+  q quotes;
+  errs jsonb;
+  items jsonb;
+  total bigint;
+begin
+  if idem is not null then
+    select * into q from quotes where tenant_id = tenant and idem_key = idem;
+    if found then
+      if q.body_hash <> a->>'body_hash' then
+        return c0q_err(409, 'idempotency_conflict', 'this idempotency key was used with a different body');
+      end if;
+      return to_jsonb(q) || jsonb_build_object('replayed', true);
+    end if;
+  end if;
+  errs := c0q_job_errors(tenant, a->'jobs', a->'preset_errors');
+  if errs is not null then
+    return c0q_err(422, 'invalid_jobs', 'fix the listed entries and ask again', jsonb_build_object('errors', errs));
+  end if;
+  items := c0q_priced(tenant, a->'jobs', a->'rates');
+  select coalesce(sum((x->>'cost_micros')::bigint), 0) into total from jsonb_array_elements(items) x;
+  if cap is not null and total > cap then return c0q_cap_error(total, cap); end if;
+  insert into quotes (id, tenant_id, idem_key, body_hash, jobs_hash, total_micros, cap_micros, items, rates, expires_at)
+  values (a->>'id', tenant, idem, a->>'body_hash', a->>'jobs_hash', total, cap, items, a->'rates',
+          now() + make_interval(secs => (a->>'ttl_secs')::float8))
+  on conflict do nothing;
+  if not found then
+    -- A concurrent first use of the same key won: answer with its quote.
+    select * into q from quotes where tenant_id = tenant and idem_key = idem;
+    if q.body_hash <> a->>'body_hash' then
+      return c0q_err(409, 'idempotency_conflict', 'this idempotency key was used with a different body');
+    end if;
+    return to_jsonb(q) || jsonb_build_object('replayed', true);
+  end if;
+  select * into q from quotes where id = a->>'id';
+  return to_jsonb(q) || jsonb_build_object('replayed', false);
+end $$;
+
+create or replace function c0q_get_quote(a jsonb) returns jsonb language sql stable as $$
+  select coalesce((select to_jsonb(q) from quotes q where q.id = a->>'id'), 'null'::jsonb)
+$$;
+
 create or replace function c0q_submit(a jsonb) returns jsonb language plpgsql volatile as $$
 declare
   tenant text := a->>'tenant_id';
@@ -102,6 +188,10 @@ declare
   open_jobs int;
   quota int;
   n int := jsonb_array_length(a->'jobs');
+  items jsonb;
+  total bigint;
+  cap bigint := (a->>'cap_micros')::bigint;
+  q quotes;
 begin
   if idem is not null then
     select body_hash, group_id into ex from submission_keys where tenant_id = tenant and idem_key = idem;
@@ -113,20 +203,36 @@ begin
     end if;
   end if;
 
-  select jsonb_agg(e order by (e->>'index')::int, (e->>'ord')::int) into errs from (
-    select x || jsonb_build_object('ord', 0) as e from jsonb_array_elements(coalesce(a->'preset_errors', '[]'::jsonb)) x
-    union all
-    select jsonb_build_object('index', (j->>'idx')::int, 'ord', 1,
-        'code', case when i.id is null or i.status = 'deleted' then 'input_not_found' else 'input_not_ready' end,
-        'message', case when i.id is null or i.status = 'deleted' then 'no input ' || (j->>'input_id')
-                        else 'input ' || (j->>'input_id') || ' has not been finalized' end)
-    from jsonb_array_elements(a->'jobs') j
-    left join inputs i on i.id = j->>'input_id' and i.tenant_id = tenant
-    where i.id is null or i.status <> 'ready') q;
+  errs := c0q_job_errors(tenant, a->'jobs', a->'preset_errors');
   if errs is not null then
-    return c0q_err(422, 'invalid_jobs', 'fix the listed entries and submit again',
-      jsonb_build_object('errors', (select jsonb_agg(e - 'ord') from jsonb_array_elements(errs) e)));
+    return c0q_err(422, 'invalid_jobs', 'fix the listed entries and submit again', jsonb_build_object('errors', errs));
   end if;
+
+  -- Price, quote and cap, before anything is written.
+  items := c0q_priced(tenant, a->'jobs', a->'rates');
+  select coalesce(sum((x->>'cost_micros')::bigint), 0) into total from jsonb_array_elements(items) x;
+  if a->>'quote_id' is not null then
+    -- The lock makes a second submission with this quote wait, then see that it was used.
+    select * into q from quotes where id = a->>'quote_id' and tenant_id = tenant for update;
+    if not found then return c0q_err(404, 'quote_not_found', 'no such quote'); end if;
+    if q.group_id is not null then
+      return c0q_err(409, 'quote_used', 'this quote was already used by a submission', jsonb_build_object('group_id', q.group_id));
+    end if;
+    if q.expires_at < now() then return c0q_err(409, 'quote_expired', 'this quote has expired; ask for a new one'); end if;
+    if q.jobs_hash <> a->>'jobs_hash' then
+      return c0q_err(409, 'quote_mismatch', 'this quote was made for different jobs');
+    end if;
+    if q.total_micros <> total then
+      return c0q_err(409, 'quote_stale', 'prices changed since this quote was made; ask for a new one',
+        jsonb_build_object('quoted_micros', q.total_micros, 'cost_micros', total));
+    end if;
+    cap := least(cap, q.cap_micros);
+  end if;
+  if total > 0 and cap is null then
+    return c0q_err(422, 'cost_cap_required', 'this submission has a price: send max_cost_usd or a quote_id that carries one',
+      jsonb_build_object('cost_micros', total));
+  end if;
+  if cap is not null and total > cap then return c0q_cap_error(total, cap); end if;
 
   if idem is not null then
     -- Waits for a concurrent first submission of the same key, then sees its row.
@@ -148,11 +254,14 @@ begin
     raise exception using errcode = 'C0Q29', message = format('%s jobs open; this submission would exceed the quota of %s', open_jobs, quota);
   end if;
 
-  insert into groups (id, tenant_id, name, job_count) values (a->>'group_id', tenant, a->>'name', n);
-  insert into jobs (id, tenant_id, group_id, idx, input_id, workload_type, workload_version, preset, preset_version, max_attempts)
+  insert into groups (id, tenant_id, name, job_count, root_group_id, quote_id, cost_micros, cost_cap_micros)
+  values (a->>'group_id', tenant, a->>'name', n, a->>'group_id', a->>'quote_id', total, cap);
+  insert into jobs (id, tenant_id, group_id, idx, input_id, workload_type, workload_version, preset, preset_version, max_attempts, cost_micros)
   select c0q_id('job'), tenant, a->>'group_id', (j->>'idx')::int, j->>'input_id', a->>'workload_type',
-         (a->>'workload_version')::int, j->>'preset', (j->>'preset_version')::int, (a->>'max_attempts')::int
+         (a->>'workload_version')::int, j->>'preset', (j->>'preset_version')::int, (a->>'max_attempts')::int,
+         (select (x->>'cost_micros')::bigint from jsonb_array_elements(items) x where (x->>'index')::int = (j->>'idx')::int)
   from jsonb_array_elements(a->'jobs') j;
+  if a->>'quote_id' is not null then update quotes set group_id = a->>'group_id' where id = a->>'quote_id'; end if;
   return jsonb_build_object('group_id', a->>'group_id', 'replayed', false);
 exception when sqlstate 'C0Q29' then
   return c0q_err(429, 'quota_exceeded', sqlerrm);
@@ -167,10 +276,17 @@ create or replace function c0q_online_presets(online_secs float8) returns jsonb 
     and w.last_seen_at > now() - make_interval(secs => online_secs)
 $$;
 
+-- A group with what its chain (the group and every rerun of it) is quoted at and capped to.
+create or replace function c0q_group_json(g groups) returns jsonb language sql stable as $$
+  select to_jsonb(g) || jsonb_build_object(
+    'chain_cost_micros', (select coalesce(sum(x.cost_micros), 0) from groups x where x.root_group_id = g.root_group_id),
+    'chain_cap_micros', (select r.cost_cap_micros from groups r where r.id = g.root_group_id))
+$$;
+
 -- One job (job_id) or every job of a group (group_id), with what a view needs.
 create or replace function c0q_view(a jsonb) returns jsonb language sql stable as $$
   select jsonb_build_object(
-    'group', (select to_jsonb(g) from groups g where g.id = a->>'group_id'),
+    'group', (select c0q_group_json(g) from groups g where g.id = a->>'group_id'),
     'online', c0q_online_presets((a->>'online_secs')::float8),
     'rows', coalesce((
       select jsonb_agg(to_jsonb(j) || jsonb_build_object(
@@ -234,34 +350,94 @@ end $$;
 create or replace function c0q_rerun(a jsonb) returns jsonb language plpgsql volatile as $$
 declare
   g groups;
+  root groups;
+  idem text := a->>'idem_key';
+  ex record;
   only_ids jsonb := nullif(a->'job_ids', 'null'::jsonb);
   src jsonb;
   picked int;
   gone jsonb;
+  added bigint;
+  spent bigint;
+  cap bigint;
 begin
   select * into g from groups where id = a->>'group_id';
+  -- One rerun of a chain at a time: the cap, the "already rerun" check and the replay of an
+  -- idempotency key all depend on it.
+  select * into root from groups where id = g.root_group_id for update;
+  if idem is not null then
+    select body_hash, group_id into ex from submission_keys where tenant_id = g.tenant_id and idem_key = idem;
+    if found then
+      if ex.body_hash <> a->>'body_hash' then
+        return c0q_err(409, 'idempotency_conflict', 'this idempotency key was used with a different body');
+      end if;
+      return jsonb_build_object('group_id', ex.group_id, 'replayed', true);
+    end if;
+  end if;
+  -- A job whose rerun is queued, running or has succeeded is not rerun again, so two retries of
+  -- one job can never both run.
   select coalesce(jsonb_agg(to_jsonb(x) order by x.idx), '[]'::jsonb) into src from (
-    select j.id, j.idx, j.input_id, j.workload_type, j.workload_version, j.preset, j.preset_version, i.status as input_status
+    select j.id, j.idx, j.input_id, j.workload_type, j.workload_version, j.preset, j.preset_version, j.cost_micros, i.status as input_status
     from jobs j join inputs i on i.id = j.input_id
     where j.group_id = g.id and j.state in ('failed', 'canceled')
+      and not exists (select 1 from jobs r where r.rerun_of = j.id and r.state in ('queued', 'running', 'succeeded'))
       and (only_ids is null or j.id in (select jsonb_array_elements_text(only_ids)))) x;
   picked := jsonb_array_length(src);
   if only_ids is not null and picked <> jsonb_array_length(only_ids) then
-    return c0q_err(422, 'not_rerunnable', 'only failed or canceled jobs of this group can be rerun');
+    return c0q_err(422, 'not_rerunnable', 'only failed or canceled jobs of this group, with no rerun under way or done, can be rerun');
   end if;
-  if picked = 0 then return c0q_err(422, 'nothing_to_rerun', 'no failed or canceled jobs in this group'); end if;
+  if picked = 0 then return c0q_err(422, 'nothing_to_rerun', 'no failed or canceled jobs in this group are waiting for a rerun'); end if;
   select jsonb_agg(e->>'id') into gone from jsonb_array_elements(src) e where e->>'input_status' <> 'ready';
   if gone is not null then
     return c0q_err(422, 'input_expired', 'some inputs passed their retention period', jsonb_build_object('job_ids', gone));
   end if;
-  insert into groups (id, tenant_id, name, job_count, rerun_of)
-  values (a->>'new_group_id', g.tenant_id, case when g.name is null then 'rerun' else g.name || ' (rerun)' end, picked, g.id);
-  insert into jobs (id, tenant_id, group_id, idx, input_id, workload_type, workload_version, preset, preset_version, max_attempts, rerun_of)
+
+  -- A job is rerun at the price it was quoted at, and the chain's cap covers the new jobs too.
+  select coalesce(sum((e->>'cost_micros')::bigint), 0) into added from jsonb_array_elements(src) e;
+  select coalesce(sum(x.cost_micros), 0) into spent from groups x where x.root_group_id = root.id;
+  -- A cap sent with the rerun replaces the chain's cap: raising it is the tenant's explicit act.
+  cap := coalesce((a->>'cap_micros')::bigint, root.cost_cap_micros);
+  if added > 0 and cap is null then
+    return c0q_err(422, 'cost_cap_required', 'this rerun has a price: send max_cost_usd', jsonb_build_object('cost_micros', added));
+  end if;
+  if cap is not null and spent + added > cap then return c0q_cap_error(added, cap, spent); end if;
+  if a->>'cap_micros' is not null then update groups set cost_cap_micros = cap where id = root.id; end if;
+
+  if idem is not null then
+    insert into submission_keys (tenant_id, idem_key, body_hash, group_id)
+    values (g.tenant_id, idem, a->>'body_hash', a->>'new_group_id');
+  end if;
+  insert into groups (id, tenant_id, name, job_count, rerun_of, root_group_id, cost_micros)
+  values (a->>'new_group_id', g.tenant_id, case when g.name is null then 'rerun' else g.name || ' (rerun)' end, picked, g.id, root.id, added);
+  insert into jobs (id, tenant_id, group_id, idx, input_id, workload_type, workload_version, preset, preset_version, max_attempts, rerun_of, cost_micros)
   select c0q_id('job'), g.tenant_id, a->>'new_group_id', (e.ord - 1)::int, e.v->>'input_id', e.v->>'workload_type',
-         (e.v->>'workload_version')::int, e.v->>'preset', (e.v->>'preset_version')::int, (a->>'max_attempts')::int, e.v->>'id'
+         (e.v->>'workload_version')::int, e.v->>'preset', (e.v->>'preset_version')::int, (a->>'max_attempts')::int, e.v->>'id',
+         (e.v->>'cost_micros')::bigint
   from jsonb_array_elements(src) with ordinality as e(v, ord);
-  return jsonb_build_object('group_id', a->>'new_group_id');
+  return jsonb_build_object('group_id', a->>'new_group_id', 'replayed', false);
 end $$;
+
+-- What a receipt is made of: each job with its input, its published result and the attempt
+-- that produced it, plus the group. Pass job_id or group_id.
+create or replace function c0q_receipt(a jsonb) returns jsonb language sql stable as $$
+  select jsonb_build_object(
+    'group', (select c0q_group_json(g) from groups g
+              where g.id = coalesce(a->>'group_id', (select group_id from jobs where id = a->>'job_id'))),
+    'rows', coalesce((
+      select jsonb_agg(jsonb_build_object(
+          'id', j.id, 'tenant_id', j.tenant_id, 'group_id', j.group_id, 'idx', j.idx, 'state', j.state,
+          'preset', j.preset, 'preset_version', j.preset_version, 'attempts', j.attempts, 'rerun_of', j.rerun_of,
+          'cost_micros', j.cost_micros, 'created_at', j.created_at, 'started_at', j.started_at, 'finished_at', j.finished_at,
+          'error_code', j.error_code,
+          'input_id', i.id, 'filename', i.filename, 'input_size', i.size_bytes, 'input_md5', i.md5,
+          'output_size', j.output_size, 'output_md5', j.output_md5, 'output_meta', j.output_meta,
+          'timings', t.timings, 'bytes_in', t.bytes_in, 'bytes_out', t.bytes_out)
+        order by j.created_at, j.idx)
+      from jobs j join inputs i on i.id = j.input_id
+      left join attempts t on t.id = j.result_attempt_id
+      where (a->>'job_id' is not null and j.id = a->>'job_id')
+         or (a->>'group_id' is not null and j.group_id = a->>'group_id')), '[]'::jsonb))
+$$;
 
 -- -------------------------------------------------------- worker protocol
 
@@ -637,7 +813,7 @@ $$;
 create or replace function c0q_export(a jsonb) returns jsonb language plpgsql stable as $$
 declare r jsonb;
 begin
-  if a->>'table' not in ('tenants', 'api_keys', 'inputs', 'groups', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters') then
+  if a->>'table' not in ('tenants', 'api_keys', 'inputs', 'quotes', 'groups', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters') then
     return c0q_err(422, 'bad_table', 'unknown table');
   end if;
   execute format('select coalesce(jsonb_agg(to_jsonb(t)), ''[]''::jsonb) from %I t', a->>'table') into r;
@@ -647,7 +823,7 @@ end $$;
 create or replace function c0q_import(a jsonb) returns jsonb language plpgsql volatile as $$
 declare n int;
 begin
-  if a->>'table' not in ('tenants', 'api_keys', 'inputs', 'groups', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters') then
+  if a->>'table' not in ('tenants', 'api_keys', 'inputs', 'quotes', 'groups', 'submission_keys', 'workers', 'jobs', 'attempts', 'counters') then
     return c0q_err(422, 'bad_table', 'unknown table');
   end if;
   execute format('insert into %I select * from jsonb_populate_recordset(null::%I, $1) on conflict do nothing', a->>'table', a->>'table')

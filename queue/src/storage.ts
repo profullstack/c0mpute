@@ -19,6 +19,8 @@ export interface Storage {
   presignPut(key: string, expiresIn: number): Promise<string>;
   presignGet(key: string, expiresIn: number, filename?: string): Promise<string>;
   stat(key: string): Promise<ObjectStat | null>;
+  /** Bytes `[start, end)` of an object. Used to read a bundle's directory and single files of it. */
+  read(key: string, start: number, end: number): Promise<Uint8Array>;
   /** Make the object immutable where the driver can enforce it. */
   seal(key: string): Promise<void>;
   delete(key: string): Promise<void>;
@@ -68,6 +70,9 @@ export class LocalStorage implements Storage {
     } catch {
       return null;
     }
+  }
+  async read(key: string, start: number, end: number) {
+    return Bun.file(this.path(key)).slice(start, end).bytes();
   }
   async seal(key: string) {
     await writeFile(this.path(key) + '.sealed', '');
@@ -145,6 +150,10 @@ export class S3Storage implements Storage {
       if (/NoSuchKey|NotFound|404/i.test(code) || /not ?found|404/i.test(String(e?.message ?? ''))) return null;
       throw e;
     }
+  }
+  async read(key: string, start: number, end: number) {
+    checkKey(key);
+    return this.client.file(key).slice(start, end).bytes();
   }
   async seal() {
     // A presigned PUT stays valid until it expires. Readers verify the recorded MD5 instead.

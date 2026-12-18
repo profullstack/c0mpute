@@ -1,7 +1,9 @@
-import { mkdir, mkdtemp, rm, statfs } from 'node:fs/promises';
-import { cpus, hostname, totalmem, tmpdir } from 'node:os';
+import { mkdir, mkdtemp, readdir, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { cpus, freemem, hostname, totalmem, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ALLOWED_FORMATS, PRESETS, PROTOCOL, findPreset, presetId } from './presets.ts';
+import { BundleError, buildMaster, checkBundle } from './hls.ts';
+import { ALLOWED_FORMATS, HLS_MASTER, PROTOCOL, findPreset, hlsRenditionArgs, presetId, runnablePresets, type Preset } from './presets.ts';
+import { ZipError, writeStoredZip } from './zip.ts';
 import { scrub, sleep } from './util.ts';
 
 export interface WorkerOpts {
@@ -17,7 +19,19 @@ export interface WorkerOpts {
   pollMs?: number;
   ffmpeg?: string;
   ffprobe?: string;
+  /** Carry only these presets (`name@version`), of those this machine's FFmpeg can run. */
+  presets?: string[];
   log?: (line: string) => void;
+}
+
+/** The encoders an FFmpeg build has, from `ffmpeg -encoders`. */
+export function parseEncoders(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split('\n')) {
+    const m = /^\s[VAS][A-Z.]{5}\s+(\S+)/.exec(line);
+    if (m && m[1] !== '=') out.push(m[1]!);
+  }
+  return out;
 }
 
 class ApiError extends Error {
@@ -109,7 +123,9 @@ export async function runWorker(opts: WorkerOpts) {
     await Promise.all([readOut, readErr]);
     if (timer) clearTimeout(timer);
     signal?.removeEventListener('abort', kill);
-    return { code, out, err, timedOut };
+    // An encoder's own banner (SVT-AV1 prints one at any log level) is not an error message.
+    err = err.split('\n').filter((l) => !/^Svt\[(info|warn)\]/.test(l)).join('\n').trim();
+    return { code, out, err, timedOut, killedBy: proc.signalCode ?? (code === 137 ? 'SIGKILL' : null) };
   }
 
   async function probe(path: string, signal?: AbortSignal) {
@@ -126,6 +142,57 @@ export async function runWorker(opts: WorkerOpts) {
   if (Bun.which('nice')) prefix.push('nice', '-n', '10');
   if (opts.memoryMb && Bun.which('prlimit')) prefix.push('prlimit', `--as=${opts.memoryMb * 1024 * 1024}`);
 
+  /**
+   * Encode an HLS ladder into `dir/hls`, check every playlist and segment, write the master
+   * playlist and pack the bundle into one stored ZIP at `dst`. Returns what was made, or null
+   * when the job was dropped meanwhile.
+   */
+  async function encodeBundle(
+    preset: Preset, dir: string, dst: string,
+    encode: (args: string[], share: (f: number) => number) => Promise<boolean>, signal: AbortSignal,
+  ): Promise<Record<string, unknown> | null> {
+    const ladder = preset.renditions ?? [];
+    const out = join(dir, 'hls');
+    await mkdir(out);
+    for (const [i, r] of ladder.entries()) {
+      const done = await encode([...hlsRenditionArgs(r, out), join(out, `${r.height}p.m3u8`)], (f) => ((i + f) / ladder.length) * 0.97);
+      if (!done) return null;
+    }
+    const list = async () => Promise.all((await readdir(out)).sort().map(async (name) => ({ name, size: (await stat(join(out, name))).size })));
+    const text = (name: string) => Bun.file(join(out, name)).text();
+    try {
+      const before = await checkBundle(await list(), text, ladder, { master: false });
+      let acodec: string | null = null;
+      for (const r of before.renditions) {
+        // The playlist is ours; the segment it starts with must be what the preset promises.
+        const first = (await readdir(out)).filter((n) => n.startsWith(`${r.height}p-`)).sort()[0]!;
+        const info = await probe(join(out, first), signal);
+        if (signal.aborted) return null;
+        const v = (info?.streams ?? []).find((s: any) => s.codec_type === 'video');
+        if (!v || v.codec_name !== preset.expect.vcodec || v.width !== r.width || v.height !== r.height) {
+          throw new JobError('output_verification_failed', `the ${r.height}p rendition does not match the preset`);
+        }
+        acodec = (info?.streams ?? []).find((s: any) => s.codec_type === 'audio')?.codec_name ?? acodec;
+      }
+      await writeFile(join(out, HLS_MASTER), buildMaster(before.renditions));
+      const files = await list();
+      const stats = await checkBundle(files, text, ladder);
+      // Master first, then each rendition's playlist and segments in order.
+      const rank = (n: string) => (n === HLS_MASTER ? '0' : `1${n.replace(/^(\d+)p/, (_, h) => h.padStart(5, '0'))}`);
+      files.sort((a, b) => (rank(a.name) < rank(b.name) ? -1 : 1));
+      await writeStoredZip(dst, files.map((f) => ({ name: f.name, path: join(out, f.name) })));
+      const top = ladder[ladder.length - 1]!;
+      return {
+        container: 'hls', bundle: 'zip', entry: HLS_MASTER, vcodec: preset.expect.vcodec, acodec, width: top.width, height: top.height,
+        duration_seconds: stats.duration_seconds, files: stats.files, segments: stats.segments, renditions: stats.renditions,
+      };
+    } catch (e) {
+      if (e instanceof BundleError) throw new JobError('output_verification_failed', e.message);
+      if (e instanceof ZipError) throw new JobError('bundle_too_large', e.message);
+      throw e;
+    }
+  }
+
   async function process(job: Active): Promise<void> {
     const { lease } = job;
     const signal = job.abort.signal;
@@ -139,8 +206,12 @@ export async function runWorker(opts: WorkerOpts) {
     try {
       // Temporary disk for the input, the output and headroom.
       const fs = await statfs(dir);
-      if (fs.bavail * fs.bsize < lease.input.size_bytes * 3 + 200 * 1024 * 1024) {
+      if (fs.bavail * fs.bsize < lease.input.size_bytes * preset.diskFactor + 200 * 1024 * 1024) {
         throw new JobError('insufficient_disk', 'not enough temporary disk on this worker');
+      }
+      // Better to hand the job back than to be killed halfway through it.
+      if (preset.minMemoryMb && freemem() < preset.minMemoryMb * 1024 * 1024) {
+        throw new JobError('insufficient_memory', `this worker has less than the ${preset.minMemoryMb} MiB free that ${presetId(preset)} needs right now`);
       }
 
       job.stage = 'downloading';
@@ -184,46 +255,65 @@ export async function runWorker(opts: WorkerOpts) {
 
       job.stage = 'transcoding';
       t = performance.now();
+      const deadline = performance.now() + lease.limits.max_runtime_seconds * 1000;
       let lastReport = 0;
-      const run = await exec(
-        [
-          ...prefix, ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-          '-protocol_whitelist', 'file', '-threads', String(threads), '-i', src,
-          ...preset.args, '-threads', String(threads), '-progress', 'pipe:1', dst,
-        ],
-        signal,
-        (line) => {
-          const m = /^out_time_(?:us|ms)=(\d+)/.exec(line);
-          if (!m || !duration) return;
-          job.progress = Math.max(job.progress, Math.min(0.99, Number(m[1]) / 1e6 / duration));
-          // Progress goes out on its own, apart from lease renewal.
-          if (performance.now() - lastReport > 5000) {
-            lastReport = performance.now();
-            api('progress', { attempt_id: lease.attempt_id, token: lease.token, progress: job.progress, stage: job.stage }).catch(() => {});
-          }
-        },
-        lease.limits.max_runtime_seconds * 1000,
-      );
-      if (signal.aborted) return;
-      if (run.timedOut) throw new JobError('timeout', `transcode exceeded the ${lease.limits.max_runtime_seconds} second limit`);
-      if (run.code !== 0) {
-        const tail = scrub(run.err, 600).replaceAll(dir, '');
-        const corrupt = /Invalid data found when processing input|moov atom not found|could not find codec parameters|does not contain any stream|Output file .* does not contain|Error opening input/i.test(run.err);
-        throw new JobError(corrupt ? 'corrupt_input' : 'transcode_failed', tail || `ffmpeg exited ${run.code}`);
+      /** One FFmpeg pass over the source. `share` maps its own 0..1 progress onto the job's. */
+      const encode = async (args: string[], share: (f: number) => number) => {
+        const left = deadline - performance.now();
+        if (left <= 0) throw new JobError('timeout', `transcode exceeded the ${lease.limits.max_runtime_seconds} second limit`);
+        const run = await exec(
+          [
+            ...prefix, ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+            '-protocol_whitelist', 'file', '-threads', String(threads), '-i', src,
+            ...args.slice(0, -1), '-threads', String(threads), '-progress', 'pipe:1', args[args.length - 1]!,
+          ],
+          signal,
+          (line) => {
+            const m = /^out_time_(?:us|ms)=(\d+)/.exec(line);
+            if (!m || !duration) return;
+            job.progress = Math.max(job.progress, Math.min(0.99, share(Math.min(1, Number(m[1]) / 1e6 / duration))));
+            // Progress goes out on its own, apart from lease renewal.
+            if (performance.now() - lastReport > 5000) {
+              lastReport = performance.now();
+              api('progress', { attempt_id: lease.attempt_id, token: lease.token, progress: job.progress, stage: job.stage }).catch(() => {});
+            }
+          },
+          left,
+        );
+        if (signal.aborted) return false;
+        if (run.timedOut) throw new JobError('timeout', `transcode exceeded the ${lease.limits.max_runtime_seconds} second limit`);
+        // Killed from outside with nothing said: the kernel or the memory cap, not the media.
+        if (run.code !== 0 && run.killedBy && !run.err) {
+          throw new JobError('encoder_killed', `the encoder was stopped by the system (${run.killedBy}), usually for lack of memory on this worker`);
+        }
+        if (run.code !== 0) {
+          const tail = scrub(run.err.slice(-600), 600).replaceAll(dir, '');
+          const corrupt = /Invalid data found when processing input|moov atom not found|could not find codec parameters|does not contain any stream|Output file .* does not contain|Error opening input/i.test(run.err);
+          throw new JobError(corrupt ? 'corrupt_input' : 'transcode_failed', tail || `ffmpeg exited ${run.code}`);
+        }
+        return true;
+      };
+
+      let media: Record<string, unknown>;
+      if (preset.kind === 'hls-bundle') {
+        const made = await encodeBundle(preset, dir, dst, encode, signal);
+        if (!made) return;
+        media = made;
+      } else {
+        if (!(await encode([...preset.args, dst], (f) => f))) return;
+        // Verify the result: decodable media that matches the preset.
+        const outInfo = await probe(dst, signal);
+        const v = (outInfo?.streams ?? []).find((s: any) => s.codec_type === 'video');
+        const a = (outInfo?.streams ?? []).find((s: any) => s.codec_type === 'audio');
+        if (!v || v.codec_name !== preset.expect.vcodec || v.height !== preset.expect.height || (preset.expect.width && v.width !== preset.expect.width)) {
+          throw new JobError('output_verification_failed', 'output does not match the preset');
+        }
+        media = {
+          container: preset.ext, vcodec: v.codec_name, acodec: a?.codec_name ?? null, width: v.width, height: v.height,
+          duration_seconds: Number(outInfo.format?.duration) || null, bit_rate: Number(outInfo.format?.bit_rate) || null,
+        };
       }
       timings.exec_ms = Math.round(performance.now() - t);
-
-      // Verify the result: decodable media that matches the preset.
-      const outInfo = await probe(dst, signal);
-      const v = (outInfo?.streams ?? []).find((s: any) => s.codec_type === 'video');
-      const a = (outInfo?.streams ?? []).find((s: any) => s.codec_type === 'audio');
-      if (!v || v.codec_name !== preset.expect.vcodec || v.height !== preset.expect.height) {
-        throw new JobError('output_verification_failed', 'output does not match the preset');
-      }
-      const media = {
-        container: preset.ext, vcodec: v.codec_name, acodec: a?.codec_name ?? null, width: v.width, height: v.height,
-        duration_seconds: Number(outInfo.format?.duration) || null, bit_rate: Number(outInfo.format?.bit_rate) || null,
-      };
 
       job.stage = 'uploading';
       t = performance.now();
@@ -302,14 +392,22 @@ export async function runWorker(opts: WorkerOpts) {
   // Enroll. An unsupported protocol version is refused here, before any work is leased.
   const ver = await exec([ffmpeg, '-version']).catch(() => null);
   if (!ver || ver.code !== 0) throw new Error(`${ffmpeg} not found; a worker needs ffmpeg and ffprobe`);
+  // Carry only the presets this FFmpeg build can encode: the coordinator routes by this list.
+  const enc = await exec([ffmpeg, '-hide_banner', '-encoders']).catch(() => null);
+  const encoders = parseEncoders(enc?.out ?? '');
+  // One encode may use the per-transcode cap when there is one, else what the machine has.
+  const memoryMb = opts.memoryMb ?? Math.floor(totalmem() / 1024 ** 2);
+  const carried = runnablePresets(encoders, memoryMb).map(presetId).filter((id) => !opts.presets || opts.presets.includes(id));
+  if (!carried.length) throw new Error(`${ffmpeg} has none of the encoders any preset needs (libx264, libsvtav1, libx265, aac)`);
+  const wanted = ['libx264', 'libx265', 'libsvtav1', 'aac'];
   let enrolled: any;
   for (let i = 0; ; i++) {
     try {
       enrolled = await api('enroll', {
         protocol: PROTOCOL,
-        presets: PRESETS.map(presetId),
+        presets: carried,
         slots,
-        hardware: { host: hostname(), cpus: cpus().length, mem_gb: Math.round(totalmem() / 1024 ** 3), platform: `${globalThis.process.platform}/${globalThis.process.arch}`, threads_per_slot: threads, ffmpeg: ver.out.split('\n')[0]?.slice(0, 80) },
+        hardware: { host: hostname(), cpus: cpus().length, mem_gb: Math.round(totalmem() / 1024 ** 3), platform: `${globalThis.process.platform}/${globalThis.process.arch}`, threads_per_slot: threads, ffmpeg: ver.out.split('\n')[0]?.slice(0, 80), encoders: wanted.filter((e) => encoders.includes(e)) },
       });
       break;
     } catch (e) {
@@ -320,7 +418,7 @@ export async function runWorker(opts: WorkerOpts) {
   }
   leaseSeconds = enrolled.lease_seconds;
   renewSeconds = enrolled.renew_seconds;
-  log(`enrolled as ${enrolled.name}: ${enrolled.slots} slot(s) (ceiling ${enrolled.slots_ceiling}), protocol ${enrolled.protocol}`);
+  log(`enrolled as ${enrolled.name}: ${enrolled.slots} slot(s) (ceiling ${enrolled.slots_ceiling}), protocol ${enrolled.protocol}, presets ${carried.join(' ')}`);
 
   const renewTimer = setInterval(renewAll, renewSeconds * 1000);
 
