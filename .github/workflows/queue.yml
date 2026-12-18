@@ -42,6 +42,21 @@ jobs:
           bun-version: "1.4"
       - name: FFmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg tesseract-ocr poppler-utils fonts-dejavu-core
+      - name: Speech engines (Piper and faster-whisper)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/speech"
+          "$RUNNER_TEMP/speech/bin/pip" install -q piper-tts faster-whisper
+          mkdir -p "$RUNNER_TEMP/voices"
+          for f in en_US-lessac-low.onnx en_US-lessac-low.onnx.json; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/voices/$f" "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/low/$f"
+          done
+          # The smallest recognizer is enough to check the pipeline; it is fetched on first use.
+          {
+            echo "C0Q_SPEECH_PYTHON=$RUNNER_TEMP/speech/bin/python"
+            echo "C0Q_PIPER_VOICE=$RUNNER_TEMP/voices/en_US-lessac-low.onnx"
+            echo "C0Q_WHISPER_MODEL=tiny"
+            echo "C0Q_TEST_REQUIRE_SPEECH=1"
+          } >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile
       - run: bunx tsc --noEmit
       - run: bun test

@@ -101,7 +101,7 @@ function fail(e: unknown): never {
 const dur = (s: number) => (s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
 const mb = (n: number) => (n < 104858 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 /** What a result is, in a few words, whatever tool made it. */
-const made = (m: any) => (!m ? '' : m.container === 'hls' ? `HLS ${m.segments} segments` : m.container === 'txt' ? `${m.pages} page(s) ${m.words} words` : m.width ? `${m.width}x${m.height}` : `${m.acodec ?? ''} audio`);
+const made = (m: any) => (!m ? '' : m.container === 'hls' ? `HLS ${m.segments} segments` : m.language && m.model ? `${m.words} words (${m.language})` : m.container === 'txt' ? `${m.pages} page(s) ${m.words} words` : m.width ? `${m.width}x${m.height}` : `${m.acodec ?? ''} audio`);
 
 async function md5File(path: string): Promise<string> {
   const h = new Bun.CryptoHasher('md5');

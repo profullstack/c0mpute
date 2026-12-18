@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseRates } from '../src/config.ts';
 import { BundleError, buildMaster, checkBundle } from '../src/hls.ts';
-import { HLS_LADDER, PRESETS, TOOLS, WORKER_ENCODERS, WORKER_PROGRAMS, findPreset, presetId, presetInfo, runnablePresets, toolInfo } from '../src/presets.ts';
+import { HLS_LADDER, PRESETS, TOOLS, WORKER_ENCODERS, WORKER_MODULES, WORKER_PROGRAMS, findPreset, presetId, presetInfo, runnablePresets, toolInfo } from '../src/presets.ts';
 import { microsToUsd, usdToMicros } from '../src/util.ts';
-import { parseEncoders } from '../src/worker.ts';
+import { formatTranscript, parseEncoders, stamp } from '../src/worker.ts';
 import { ZipError, checkLocalHeader, entryRange, readZipDirectory, writeStoredZip } from '../src/zip.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'c0q-bundle-'));
@@ -78,7 +78,14 @@ describe('preset catalog', () => {
     expect(runnablePresets([...encoders, 'libsvtav1']).map(presetId)).toContain('video-4k-av1@1');
     expect(runnablePresets([])).toEqual([]);
     // ...and has the memory for: a small machine with every encoder still leaves 4K to others.
-    const all = [...WORKER_ENCODERS, ...WORKER_PROGRAMS.map((p) => `bin:${p}`)];
+    const all = [...WORKER_ENCODERS, ...WORKER_PROGRAMS.map((p) => `bin:${p}`), ...WORKER_MODULES.map((m) => `py:${m}`)];
+    // Speech engines are capabilities too: no engine, no speech tool, however much FFmpeg there is.
+    expect(WORKER_MODULES.sort()).toEqual(['faster_whisper', 'piper']);
+    expect(WORKER_ENCODERS.some((e) => e.includes(':'))).toBe(false);
+    expect(runnablePresets(WORKER_ENCODERS).some((p) => p.tool === 'transcribe' || p.tool === 'speak')).toBe(false);
+    expect(runnablePresets(['py:faster_whisper']).map(presetId)).toEqual(['transcript-txt@1', 'transcript-srt@1', 'transcript-vtt@1']);
+    expect(runnablePresets(['py:piper']).map(presetId)).toEqual(['speech-wav@1']);
+    expect(runnablePresets(['py:piper', 'libmp3lame']).map(presetId)).toEqual(['audio-mp3@1', 'speech-mp3@1', 'speech-wav@1']);
     expect(runnablePresets(all).length).toBe(PRESETS.length);
     expect(runnablePresets(all, 4096).map(presetId).filter((id) => /^(h264|video|hls)/.test(id))).toEqual(['h264-480p@1', 'h264-720p@1', 'h264-1080p@1', 'video-720p@1', 'video-1080p@1', 'hls@1']);
     // A program is a capability like an encoder: no Tesseract, no OCR; Tesseract without pdftoppm is not enough either.
@@ -87,6 +94,20 @@ describe('preset catalog', () => {
     expect(runnablePresets([...WORKER_ENCODERS, 'bin:tesseract']).some((p) => p.tool === 'ocr')).toBe(false);
     expect(runnablePresets(['bin:tesseract', 'bin:pdftoppm']).map(presetId)).toEqual(['ocr-text@1']);
     expect(presetInfo(findPreset('video-4k-av1')!).min_memory_mb).toBeGreaterThan(4096);
+  });
+});
+
+describe('transcripts', () => {
+  const segs = [{ start: 0, end: 2.5, text: 'Hello world.' }, { start: 3723.5, end: 3725.04, text: 'Much later.' }];
+  test('timings and the three forms', () => {
+    expect(stamp(3723.5, ',')).toBe('01:02:03,500');
+    expect(stamp(0.0004, '.')).toBe('00:00:00.000');
+    expect(formatTranscript('txt', segs)).toBe('Hello world.\nMuch later.\n');
+    expect(formatTranscript('srt', segs)).toBe('1\n00:00:00,000 --> 00:00:02,500\nHello world.\n\n2\n01:02:03,500 --> 01:02:05,040\nMuch later.\n');
+    expect(formatTranscript('vtt', segs)).toBe('WEBVTT\n\n00:00:00.000 --> 00:00:02.500\nHello world.\n\n01:02:03.500 --> 01:02:05.040\nMuch later.\n');
+    // Silence is an empty transcript, not an error.
+    expect(formatTranscript('txt', [])).toBe('');
+    expect(formatTranscript('vtt', [])).toBe('WEBVTT\n\n');
   });
 });
 

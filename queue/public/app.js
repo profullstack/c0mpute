@@ -35,6 +35,7 @@ const presetLine = (p) => {
   const ext = p.ext.toUpperCase();
   if (p.kind === 'hls-bundle') return `HLS, ${p.renditions.map((r) => `${r.height}p`).join(' / ')}, one ZIP`;
   if (p.kind === 'ocr') return 'plain text';
+  if (p.kind === 'stt') return `${ext} transcript`;
   if (p.content_type.startsWith('image/')) return `JPEG, ${p.width} px wide`;
   if (p.video_codec) return `${p.video_codec.toUpperCase()} ${p.height}p ${ext}`;
   return `${ext} audio`;
@@ -42,6 +43,7 @@ const presetLine = (p) => {
 /** What was made, from a result's media description. */
 const mediaLine = (m) => {
   if (m.container === 'hls') return `HLS ${(m.renditions || []).map((r) => `${r.height}p`).join(' / ')} · ${m.segments} segments`;
+  if (m.language && m.model) return `${m.words} words · ${esc(m.language)}${m.duration_seconds ? ` · ${dur(m.duration_seconds)} of audio` : ''}`;
   if (m.container === 'txt') return `${m.pages} page${m.pages === 1 ? '' : 's'} · ${m.words} words`;
   if (m.width) return `${m.width}×${m.height} ${esc(m.vcodec || '')}`;
   return `${esc(m.acodec || '')} audio${m.duration_seconds ? ` · ${dur(m.duration_seconds)}` : ''}`;
