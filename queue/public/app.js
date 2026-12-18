@@ -101,11 +101,13 @@ function pending() {
 
 async function home() {
   const op = me.role === 'operator';
+  // Anyone with an account of their own can submit: a tenant, or an operator signed in with c0mpute.
+  const canSubmit = me.role === 'tenant' || (op && !!me.tenantId);
   const [{ groups }, ov, tn, lim] = await Promise.all([api('GET', '/v1/groups'), op ? api('GET', '/v1/admin/overview') : null, op ? api('GET', '/v1/admin/tenants') : null, loadLimits()]);
   const presets = lim ? lim.presets : [];
   if (presets.length && !presets.some((p) => p.name === chosen)) chosen = presets[0].name;
   const now = presets.find((p) => p.name === chosen);
-  let html = me.role === 'tenant' ? `<h1>Convert videos</h1>
+  let html = canSubmit ? `<h1>Convert videos</h1>
     <p><label for="preset">Convert to </label><select id="preset">${presets.map((p) => `<option value="${esc(p.name)}"${p.name === chosen ? ' selected' : ''}>${esc(p.name)}: ${esc(presetLine(p))}</option>`).join('')}</select></p>
     <p class="dim" id="preset-about">${now ? esc(now.description) : ''}</p>
     <label class="drop" id="drop" for="pick">
@@ -136,8 +138,8 @@ async function home() {
       <details><summary>${tn.tenants.length - waiting.length} approved account(s)</summary>${tn.tenants.filter((t) => t.approved_at).map((t) => `<div class="row"><span>${label(t)}</span><button class="ghost small" data-suspend="${esc(t.id)}">Suspend</button></div>`).join('')}</details>
     </div>`;
   }
-  html += `<h2>${me.role === 'tenant' ? 'Your conversions' : 'Recent groups'}</h2>`;
-  if (!groups.length) html += `<div class="card dim">${op ? 'No one has submitted anything yet.' : 'Nothing yet. Drop a video above to start.'}</div>`;
+  html += `<h2>${op ? 'Recent groups, all accounts' : 'Your conversions'}</h2>`;
+  if (!groups.length) html += `<div class="card dim">${op ? 'No one has submitted anything yet. Drop a video above to try it.' : 'Nothing yet. Drop a video above to start.'}</div>`;
   for (const g of groups) {
     const c = g.counts;
     html += `<a class="card" href="#/g/${esc(g.id)}">
@@ -145,7 +147,7 @@ async function home() {
       <div class="dim">${c.succeeded + c.failed + c.canceled} of ${g.job_count} finished${c.failed ? ` · ${c.failed} failed` : ''}${c.queued ? ` · oldest queued ${dur(g.oldest_queued_age_seconds)}` : ''} · ${ago(g.created_at)}</div>
       ${bar(c, g.job_count)}</a>`;
   }
-  if (me.role === 'tenant') html += `<details><summary>For developers: terminal, API and agents</summary>
+  if (canSubmit) html += `<details><summary>For developers: terminal, API and agents</summary>
     <p class="dim">The <a href="#/how">how it works</a> page has the commands. They need an API key, shown once:</p>
     <p><button class="ghost small" id="mkkey">Make an API key</button></p><div id="keyout"></div></details>`;
   view.innerHTML = html;

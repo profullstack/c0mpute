@@ -99,7 +99,8 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
   // A key for the terminal and agents, made from the signed-in page only: a key must not mint keys.
   user.post('/keys', async (c) => {
     const p = P(c);
-    if (c.get('via') !== 'session' || p.role !== 'tenant') throw new HttpError(403, 'session_required', 'make API keys from the signed-in web page');
+    // The key is for the caller's own account: for an operator that is a tenant key, never an operator key.
+    if (c.get('via') !== 'session' || !(p.role === 'tenant' || p.role === 'operator') || !p.tenantId) throw new HttpError(403, 'session_required', 'make API keys from the signed-in web page');
     c.header('cache-control', 'no-store');
     return c.json(await core.createKey({ tenant_id: p.tenantId, label: String((await readBody(c))?.label ?? 'web').slice(0, 100) }), 201);
   });

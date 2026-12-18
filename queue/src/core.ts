@@ -10,7 +10,11 @@ import { ZipError, checkLocalHeader, entryRange, readZipDirectory, type ZipEntry
 type Account = { sub?: string; name?: string };
 export type TenantPrincipal = { role: 'tenant'; tenantId: string } & Account;
 /** `pending`: signed in with c0mpute, waiting for an operator to approve the account. */
-export type Principal = TenantPrincipal | ({ role: 'operator' } & Account) | ({ role: 'pending'; tenantId: string } & Account);
+/** An operator signed in with c0mpute has an account of their own (`tenantId`); the bootstrap admin key has none. */
+export type OperatorPrincipal = { role: 'operator'; tenantId?: string } & Account;
+export type Principal = TenantPrincipal | OperatorPrincipal | ({ role: 'pending'; tenantId: string } & Account);
+/** Someone who can own inputs, quotes and submissions. */
+export type Submitter = Principal & { role: 'tenant' | 'operator'; tenantId: string };
 export interface Ctx {
   db: Db;
   cfg: Config;
@@ -41,8 +45,11 @@ export function createCore({ db, cfg, storage }: Ctx) {
     return r;
   }
 
-  function needTenant(p: Principal): asserts p is TenantPrincipal {
-    if (p.role !== 'tenant') throw new HttpError(403, 'tenant_key_required', 'this call needs a tenant key');
+  /** Uploading and submitting need an account to own the work: a tenant, or an operator signed in with c0mpute. */
+  function needTenant(p: Principal): asserts p is Submitter {
+    if (!((p.role === 'tenant' || p.role === 'operator') && p.tenantId)) {
+      throw new HttpError(403, 'tenant_key_required', 'this call needs a tenant key, or an operator signed in with c0mpute');
+    }
   }
   const mine = (p: Principal, tenantId: string) => p.role === 'operator' || (p.role === 'tenant' && p.tenantId === tenantId);
 
@@ -746,6 +753,9 @@ export function createCore({ db, cfg, storage }: Ctx) {
 
   const isOperator = (sub: string) => cfg.operatorSubs.includes(sub);
 
+  const operatorTenant = async (sub: string, name: string | null): Promise<string> =>
+    (await call('c0q_operator_tenant', { sub, name, tenant_id: newId('ten'), tenant_name: `c0mpute ${sub}`.slice(0, 61) })).tenant_id;
+
   /** Start a session for a c0mpute account (its user id is the only thing accounts bind to). */
   async function signIn(who: { sub: string; name?: string }) {
     const sub = String(who.sub);
@@ -755,6 +765,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
       id: newId('ses'), hash: sha256(token), sub, name, ttl_secs: cfg.sessionDays * 86400,
       operator: isOperator(sub), tenant_id: newId('ten'), tenant_name: `c0mpute ${sub}`.slice(0, 61),
     });
+    if (isOperator(sub)) await operatorTenant(sub, name);
     return { token, maxAge: cfg.sessionDays * 86400 };
   }
 
@@ -764,7 +775,8 @@ export function createCore({ db, cfg, storage }: Ctx) {
     const r = await call('c0q_session', { hash: sha256(token) });
     if (!r) return null;
     const account = { sub: r.sub as string, name: (r.name as string) ?? undefined };
-    if (isOperator(r.sub)) return { role: 'operator', ...account };
+    // An operator session from before operators had accounts gets one the first time it is seen.
+    if (isOperator(r.sub)) return { role: 'operator', tenantId: (r.tenant_id as string) ?? (await operatorTenant(account.sub, account.name ?? null)), ...account };
     if (!r.tenant_id) return null;
     return { role: r.approved ? 'tenant' : 'pending', tenantId: r.tenant_id, ...account };
   }
