@@ -1,7 +1,7 @@
 import { EXECUTION, NOT_CHARGED, type Config } from './config.ts';
 import type { Db } from './db.ts';
 import { BundleError, checkBundle } from './hls.ts';
-import { HLS_FILE_RE, HLS_MASTER, PRESETS, PROTOCOL_VERSIONS, WORKLOAD, findPreset, presetId, type Preset } from './presets.ts';
+import { HLS_FILE_RE, HLS_MASTER, PRESETS, PROTOCOL_VERSIONS, TOOLS, WORKLOAD, findPreset, presetId, toolInfo, type Preset } from './presets.ts';
 import type { Storage } from './storage.ts';
 import { HttpError, hmac, microsToUsd, newId, newSecret, safeEqual, scrub, sha256, usdToMicros } from './util.ts';
 import { ZipError, checkLocalHeader, entryRange, readZipDirectory, type ZipEntry } from './zip.ts';
@@ -210,6 +210,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
     const pid = `${r.preset}@${r.preset_version}`;
     const v: any = {
       id: r.id, group_id: r.group_id, index: r.idx, input_id: r.input_id, filename: r.filename,
+      tool: findPreset(r.preset, r.preset_version)?.tool ?? null,
       workload: { type: r.workload_type, version: r.workload_version }, preset: pid, state: r.state,
       attempts: r.attempts, max_attempts: r.max_attempts,
       created_at: r.created_at, started_at: r.started_at, finished_at: r.finished_at,
@@ -236,6 +237,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
     if (r.error_code) v.error = { code: r.error_code, message: r.error_message };
     if (r.state === 'succeeded') {
       v.result = {
+        content_type: findPreset(r.preset, r.preset_version)?.contentType ?? 'application/octet-stream',
         size_bytes: r.output_size, md5: r.output_md5, media: r.output_meta,
         expires_at: r.output_expires_at, expired: !!r.output_deleted_at,
       };
@@ -649,6 +651,16 @@ export function createCore({ db, cfg, storage }: Ctx) {
     return { attempts: done.attempts.length, results: done.results.length, inputs: done.inputs.length };
   }
 
+  /** Every tool with its presets and whether a worker that can run it is online. */
+  async function tools() {
+    const online = new Set<string>(await call('c0q_online', { online_secs: cfg.workerOnlineSeconds }, { stale: true }));
+    return TOOLS.map((t) => {
+      const info = toolInfo(t);
+      const up = info.presets.filter((id) => online.has(id));
+      return { ...info, available: up.length > 0, presets_online: up };
+    });
+  }
+
   // ----------------------------------------------------------------- admin
 
   async function createTenant(body: any) {
@@ -786,7 +798,7 @@ export function createCore({ db, cfg, storage }: Ctx) {
   return {
     signIn, session, signOut,
     createInput, getInput, finalizeInput, quote, getQuote, submitGroup, getJob, getGroup, listGroups, listAttempts, resultUrl,
-    previewUrl, previewFile, receipt, cancelJob, cancelGroup, rerun, retryJob, enroll, claim, renew, progress, uploadUrl, complete, fail, setDraining,
+    previewUrl, previewFile, receipt, tools, cancelJob, cancelGroup, rerun, retryJob, enroll, claim, renew, progress, uploadUrl, complete, fail, setDraining,
     reapExpired, gc, createTenant, updateTenant, listTenants, createKey, createWorker, updateWorker, listWorkers,
     overview, authenticate,
   };

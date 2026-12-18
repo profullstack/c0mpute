@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseRates } from '../src/config.ts';
 import { BundleError, buildMaster, checkBundle } from '../src/hls.ts';
-import { HLS_LADDER, PRESETS, findPreset, presetId, presetInfo, runnablePresets } from '../src/presets.ts';
+import { HLS_LADDER, PRESETS, TOOLS, WORKER_ENCODERS, WORKER_PROGRAMS, findPreset, presetId, presetInfo, runnablePresets, toolInfo } from '../src/presets.ts';
 import { microsToUsd, usdToMicros } from '../src/util.ts';
 import { parseEncoders } from '../src/worker.ts';
 import { ZipError, checkLocalHeader, entryRange, readZipDirectory, writeStoredZip } from '../src/zip.ts';
@@ -57,17 +57,35 @@ describe('preset catalog', () => {
     expect(JSON.stringify(PRESETS.map(presetInfo))).not.toContain('-c:v');
   });
 
+  test('every preset belongs to one tool and every tool has presets', () => {
+    const ids = TOOLS.map((t) => t.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ids) expect(id).toMatch(/^[a-z][a-z0-9-]*$/); // it is a path on the site
+    for (const p of PRESETS) expect(ids, presetId(p)).toContain(p.tool);
+    for (const t of TOOLS) expect(toolInfo(t).presets.length, t.id).toBeGreaterThan(0);
+    expect(toolInfo(TOOLS.find((t) => t.id === 'audio')!).presets).toEqual(['audio-mp3@1', 'audio-m4a@1', 'audio-opus@1', 'audio-wav-16k@1']);
+    // The tools that existed before keep their presets under the names they had.
+    expect(findPreset('h264-720p')).toMatchObject({ tool: 'transcode', input: 'video', kind: 'file' });
+    expect(findPreset('hls')).toMatchObject({ tool: 'hls', input: 'video', kind: 'hls-bundle' });
+    expect(findPreset('contact-sheet-jpg')!.args.join(' ')).toContain('fps={sheet_fps}');
+  });
+
   test('a worker carries only what its FFmpeg can encode', () => {
     const encoders = parseEncoders(' V....D libx264              libx264 H.264\n A....D aac                  AAC (Advanced Audio Coding)\n ------\n V..... = Video\n');
     expect(encoders).toEqual(['libx264', 'aac']);
     const carried = runnablePresets(encoders).map(presetId);
-    expect(carried).toEqual(['h264-480p@1', 'h264-720p@1', 'h264-1080p@1', 'video-720p@1', 'video-1080p@1', 'hls@1']);
+    expect(carried).toEqual(['h264-480p@1', 'h264-720p@1', 'h264-1080p@1', 'video-720p@1', 'video-1080p@1', 'hls@1', 'audio-m4a@1']);
     expect(runnablePresets([...encoders, 'libsvtav1']).map(presetId)).toContain('video-4k-av1@1');
     expect(runnablePresets([])).toEqual([]);
     // ...and has the memory for: a small machine with every encoder still leaves 4K to others.
-    const all = ['libx264', 'libx265', 'libsvtav1', 'aac'];
+    const all = [...WORKER_ENCODERS, ...WORKER_PROGRAMS.map((p) => `bin:${p}`)];
     expect(runnablePresets(all).length).toBe(PRESETS.length);
-    expect(runnablePresets(all, 4096).map(presetId)).toEqual(['h264-480p@1', 'h264-720p@1', 'h264-1080p@1', 'video-720p@1', 'video-1080p@1', 'hls@1']);
+    expect(runnablePresets(all, 4096).map(presetId).filter((id) => /^(h264|video|hls)/.test(id))).toEqual(['h264-480p@1', 'h264-720p@1', 'h264-1080p@1', 'video-720p@1', 'video-1080p@1', 'hls@1']);
+    // A program is a capability like an encoder: no Tesseract, no OCR; Tesseract without pdftoppm is not enough either.
+    expect(WORKER_PROGRAMS.sort()).toEqual(['pdftoppm', 'tesseract']);
+    expect(runnablePresets(WORKER_ENCODERS).some((p) => p.tool === 'ocr')).toBe(false);
+    expect(runnablePresets([...WORKER_ENCODERS, 'bin:tesseract']).some((p) => p.tool === 'ocr')).toBe(false);
+    expect(runnablePresets(['bin:tesseract', 'bin:pdftoppm']).map(presetId)).toEqual(['ocr-text@1']);
     expect(presetInfo(findPreset('video-4k-av1')!).min_memory_mb).toBeGreaterThan(4096);
   });
 });

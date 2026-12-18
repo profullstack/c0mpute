@@ -291,6 +291,11 @@ create or replace function c0q_online_presets(online_secs float8) returns jsonb 
     and w.last_seen_at > now() - make_interval(secs => online_secs)
 $$;
 
+-- Presets some online worker can run right now: what makes a tool "available".
+create or replace function c0q_online(a jsonb) returns jsonb language sql stable as $$
+  select c0q_online_presets((a->>'online_secs')::float8)
+$$;
+
 -- A group with what its chain (the group and every rerun of it) is quoted at and capped to.
 create or replace function c0q_group_json(g groups) returns jsonb language sql stable as $$
   select to_jsonb(g) || jsonb_build_object(

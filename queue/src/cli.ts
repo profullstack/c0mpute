@@ -8,6 +8,7 @@ import { runWorker } from './worker.ts';
 const HELP = `c0q: c0mpute distributed job queue
 
   c0q login --url <url> --key <api key>      save credentials (or set C0Q_URL / C0Q_KEY)
+  c0q tools                                  the job types, their presets and whether a worker is online for each
   c0q limits                                 published limits, presets, prices, retention
   c0q submit <file...> [--preset h264-720p] [--name <label>] [--max-cost <usd>] [--watch]
   c0q submit <file...> --quote               upload and print the quote; nothing is submitted
@@ -98,7 +99,9 @@ function fail(e: unknown): never {
 }
 
 const dur = (s: number) => (s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`);
-const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+const mb = (n: number) => (n < 104858 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+/** What a result is, in a few words, whatever tool made it. */
+const made = (m: any) => (!m ? '' : m.container === 'hls' ? `HLS ${m.segments} segments` : m.container === 'txt' ? `${m.pages} page(s) ${m.words} words` : m.width ? `${m.width}x${m.height}` : `${m.acodec ?? ''} audio`);
 
 async function md5File(path: string): Promise<string> {
   const h = new Bun.CryptoHasher('md5');
@@ -117,7 +120,7 @@ function jobLine(j: any): string {
     extra = `[${'#'.repeat(n)}${'.'.repeat(20 - n)}] ${Math.round((j.progress ?? 0) * 100)}% ${j.stage}`;
   } else if (j.state === 'queued') extra = `${j.waiting?.code ?? ''}${j.next_eligible_at ? ` until ${new Date(j.next_eligible_at).toLocaleTimeString()}` : ''} (attempt ${j.attempts + 1}/${j.max_attempts})`;
   else if (j.state === 'failed') extra = `${j.error?.code}: ${String(j.error?.message ?? '').split('\n')[0].slice(0, 70)} (${j.attempts} attempt${j.attempts === 1 ? '' : 's'})`;
-  else if (j.state === 'succeeded') extra = `${mb(j.result.size_bytes)} ${j.result.media?.width ?? '?'}x${j.result.media?.height ?? '?'}`;
+  else if (j.state === 'succeeded') extra = `${mb(j.result.size_bytes)} ${made(j.result.media)}`;
   return `  ${tag} ${name} ${j.preset.padEnd(13)} ${extra}  ${j.id}`;
 }
 function groupText(g: any): string {
@@ -289,6 +292,15 @@ async function main() {
       mkdirSync(CONFIG_DIR, { recursive: true });
       writeFileSync(CONFIG_FILE, JSON.stringify({ url: String(flags.url).replace(/\/+$/, ''), key: flags.key }, null, 2), { mode: 0o600 });
       return console.log(`saved ${CONFIG_FILE}`);
+    }
+    case 'tools': {
+      const { tools } = await req('GET', '/v1/tools');
+      if (JSON_OUT) return out(tools);
+      for (const t of tools) {
+        console.log(`${t.id.padEnd(12)} ${t.available ? 'available       ' : 'no worker online'}  ${t.title}: ${t.summary}`);
+        console.log(`${''.padEnd(12)} presets: ${t.presets.map((p: string) => p.replace(/@\d+$/, '')).join(', ')}    ${URL_BASE}${t.path}`);
+      }
+      return;
     }
     case 'limits':
     case 'presets': {

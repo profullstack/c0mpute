@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, rm, stat, statfs, writeFile } from 'node:fs/pr
 import { cpus, freemem, hostname, totalmem, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BundleError, buildMaster, checkBundle } from './hls.ts';
-import { ALLOWED_FORMATS, HLS_MASTER, PROTOCOL, findPreset, hlsRenditionArgs, presetId, runnablePresets, type Preset } from './presets.ts';
+import { ALLOWED_FORMATS, AUDIO_FORMATS, HLS_MASTER, OCR_MAX_PAGES, PROTOCOL, WORKER_ENCODERS, WORKER_PROGRAMS, findPreset, hlsRenditionArgs, presetId, runnablePresets, type Preset } from './presets.ts';
 import { ZipError, writeStoredZip } from './zip.ts';
 import { scrub, sleep } from './util.ts';
 
@@ -193,6 +193,47 @@ export async function runWorker(opts: WorkerOpts) {
     }
   }
 
+  /**
+   * Read the text of an image, or of the first pages of a PDF, with Tesseract, into one text
+   * file at `dst` (pages separated by a form feed). Returns what was made, or null when the job
+   * was dropped meanwhile.
+   */
+  async function readDocument(src: string, dir: string, dst: string, deadline: number, limitSeconds: number, job: Active, signal: AbortSignal): Promise<Record<string, unknown> | null> {
+    const magic = new Uint8Array(await Bun.file(src).slice(0, 12).arrayBuffer());
+    const sig = String.fromCharCode(...magic);
+    const pdf = sig.startsWith('%PDF');
+    const image = sig.startsWith('\x89PNG') || sig.startsWith('\xff\xd8\xff') || sig.startsWith('II*\0') || sig.startsWith('MM\0*') || (sig.startsWith('RIFF') && sig.slice(8, 12) === 'WEBP');
+    if (!pdf && !image) throw new JobError('unsupported_input', 'upload a PNG, JPEG, TIFF or WebP image, or a PDF');
+    const late = () => new JobError('timeout', `reading exceeded the ${limitSeconds} second limit`);
+    const left = () => {
+      const ms = deadline - performance.now();
+      if (ms <= 0) throw late();
+      return ms;
+    };
+    let pages = [src];
+    if (pdf) {
+      const out = join(dir, 'pages');
+      await mkdir(out);
+      const r = await exec([...prefix, 'pdftoppm', '-r', '200', '-png', '-f', '1', '-l', String(OCR_MAX_PAGES), src, join(out, 'page')], signal, undefined, left());
+      if (signal.aborted) return null;
+      if (r.timedOut) throw late();
+      pages = (await readdir(out)).filter((n) => n.endsWith('.png')).sort().map((n) => join(out, n));
+      if (r.code !== 0 || !pages.length) throw new JobError('corrupt_input', 'the PDF could not be read');
+    }
+    const texts: string[] = [];
+    for (const [i, page] of pages.entries()) {
+      const r = await exec([...prefix, 'env', `OMP_THREAD_LIMIT=${threads}`, 'tesseract', page, 'stdout', '-l', 'eng'], signal, undefined, left());
+      if (signal.aborted) return null;
+      if (r.timedOut) throw late();
+      if (r.code !== 0) throw new JobError(pdf ? 'ocr_failed' : 'corrupt_input', scrub(r.err.slice(-400), 400).replaceAll(dir, '') || 'the image could not be read');
+      texts.push(r.out.replace(/\f/g, '').trimEnd());
+      job.progress = ((i + 1) / pages.length) * 0.97;
+    }
+    const text = `${texts.join('\n\f\n')}\n`;
+    await Bun.write(dst, text);
+    return { container: 'txt', source: pdf ? 'pdf' : 'image', pages: pages.length, characters: text.length, words: (text.match(/\S+/g) ?? []).length, language: 'eng' };
+  }
+
   async function process(job: Active): Promise<void> {
     const { lease } = job;
     const signal = job.abort.signal;
@@ -239,18 +280,24 @@ export async function runWorker(opts: WorkerOpts) {
       t = performance.now();
       const head = await Bun.file(src).slice(0, 1024).text().catch(() => '');
       if (PLAYLIST_RE.test(head)) throw new JobError('unsupported_input', 'playlists and stream descriptions are not accepted; upload the media file itself');
-      const info = await probe(src, signal);
-      if (signal.aborted) return;
-      const streams: any[] = info?.streams ?? [];
-      if (!info || !streams.length) throw new JobError('corrupt_input', 'the file could not be read as media');
-      const formats = String(info.format?.format_name ?? '').split(',');
-      if (!formats.some((f) => ALLOWED_FORMATS.includes(f))) {
-        throw new JobError('unsupported_input', `container ${info.format?.format_name ?? 'unknown'} is not supported`);
+      let duration = 0;
+      if (preset.input !== 'document') {
+        const info = await probe(src, signal);
+        if (signal.aborted) return;
+        const streams: any[] = info?.streams ?? [];
+        if (!info || !streams.length) throw new JobError('corrupt_input', 'the file could not be read as media');
+        const formats = String(info.format?.format_name ?? '').split(',');
+        const accepted = preset.input === 'audio' ? [...ALLOWED_FORMATS, ...AUDIO_FORMATS] : ALLOWED_FORMATS;
+        if (!formats.some((f) => accepted.includes(f))) {
+          throw new JobError('unsupported_input', `container ${info.format?.format_name ?? 'unknown'} is not supported`);
+        }
+        if (preset.input === 'audio') {
+          if (!streams.some((s) => s.codec_type === 'audio')) throw new JobError('unsupported_input', 'the file has no audio track');
+        } else if (!streams.some((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1)) {
+          throw new JobError('unsupported_input', 'the file has no video stream');
+        }
+        duration = Number(info.format?.duration) || 0;
       }
-      if (!streams.some((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1)) {
-        throw new JobError('unsupported_input', 'the file has no video stream');
-      }
-      const duration = Number(info.format?.duration) || 0;
       timings.probe_ms = Math.round(performance.now() - t);
 
       job.stage = 'transcoding';
@@ -299,18 +346,27 @@ export async function runWorker(opts: WorkerOpts) {
         const made = await encodeBundle(preset, dir, dst, encode, signal);
         if (!made) return;
         media = made;
+      } else if (preset.kind === 'ocr') {
+        job.stage = 'reading';
+        const made = await readDocument(src, dir, dst, deadline, lease.limits.max_runtime_seconds, job, signal);
+        if (!made) return;
+        media = made;
       } else {
-        if (!(await encode([...preset.args, dst], (f) => f))) return;
-        // Verify the result: decodable media that matches the preset.
+        // A contact sheet takes sixteen frames spread over the whole video, however long it is.
+        const args = preset.args.map((a) => a.replace('{sheet_fps}', (16 / Math.max(duration, 1)).toFixed(6)));
+        if (!(await encode([...args, dst], (f) => f))) return;
+        // Verify the result: decodable, and what the preset promises.
         const outInfo = await probe(dst, signal);
         const v = (outInfo?.streams ?? []).find((s: any) => s.codec_type === 'video');
         const a = (outInfo?.streams ?? []).find((s: any) => s.codec_type === 'audio');
-        if (!v || v.codec_name !== preset.expect.vcodec || v.height !== preset.expect.height || (preset.expect.width && v.width !== preset.expect.width)) {
-          throw new JobError('output_verification_failed', 'output does not match the preset');
-        }
+        const e = preset.expect;
+        const wrong = !outInfo || (e.vcodec && v?.codec_name !== e.vcodec) || (e.height && v?.height !== e.height)
+          || (e.width && v?.width !== e.width) || (e.acodec && a?.codec_name !== e.acodec);
+        if (wrong) throw new JobError('output_verification_failed', 'output does not match the preset');
         media = {
-          container: preset.ext, vcodec: v.codec_name, acodec: a?.codec_name ?? null, width: v.width, height: v.height,
-          duration_seconds: Number(outInfo.format?.duration) || null, bit_rate: Number(outInfo.format?.bit_rate) || null,
+          container: preset.ext, vcodec: v?.codec_name ?? null, acodec: a?.codec_name ?? null, width: v?.width ?? null, height: v?.height ?? null,
+          duration_seconds: preset.contentType.startsWith('image/') ? null : Number(outInfo.format?.duration) || null,
+          bit_rate: Number(outInfo.format?.bit_rate) || null,
         };
       }
       timings.exec_ms = Math.round(performance.now() - t);
@@ -397,9 +453,11 @@ export async function runWorker(opts: WorkerOpts) {
   const encoders = parseEncoders(enc?.out ?? '');
   // One encode may use the per-transcode cap when there is one, else what the machine has.
   const memoryMb = opts.memoryMb ?? Math.floor(totalmem() / 1024 ** 2);
-  const carried = runnablePresets(encoders, memoryMb).map(presetId).filter((id) => !opts.presets || opts.presets.includes(id));
-  if (!carried.length) throw new Error(`${ffmpeg} has none of the encoders any preset needs (libx264, libsvtav1, libx265, aac)`);
-  const wanted = ['libx264', 'libx265', 'libsvtav1', 'aac'];
+  // Tools other than FFmpeg (Tesseract, pdftoppm) are carried when the program is installed.
+  const programs = WORKER_PROGRAMS.filter((p) => Bun.which(p));
+  const carried = runnablePresets([...encoders, ...programs.map((p) => `bin:${p}`)], memoryMb).map(presetId).filter((id) => !opts.presets || opts.presets.includes(id));
+  if (!carried.length) throw new Error(`${ffmpeg} has none of the encoders any preset needs (${WORKER_ENCODERS.join(', ')})`);
+  const wanted = WORKER_ENCODERS;
   let enrolled: any;
   for (let i = 0; ; i++) {
     try {
@@ -407,7 +465,7 @@ export async function runWorker(opts: WorkerOpts) {
         protocol: PROTOCOL,
         presets: carried,
         slots,
-        hardware: { host: hostname(), cpus: cpus().length, mem_gb: Math.round(totalmem() / 1024 ** 3), platform: `${globalThis.process.platform}/${globalThis.process.arch}`, threads_per_slot: threads, ffmpeg: ver.out.split('\n')[0]?.slice(0, 80), encoders: wanted.filter((e) => encoders.includes(e)) },
+        hardware: { host: hostname(), cpus: cpus().length, mem_gb: Math.round(totalmem() / 1024 ** 3), platform: `${globalThis.process.platform}/${globalThis.process.arch}`, threads_per_slot: threads, ffmpeg: ver.out.split('\n')[0]?.slice(0, 80), encoders: wanted.filter((e) => encoders.includes(e)), programs },
       });
       break;
     } catch (e) {
