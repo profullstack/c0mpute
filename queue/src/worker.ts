@@ -1,8 +1,9 @@
 import { mkdir, mkdtemp, readdir, rm, stat, statfs, writeFile } from 'node:fs/promises';
-import { cpus, freemem, hostname, totalmem, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync, readdirSync } from 'node:fs';
+import { cpus, freemem, homedir, hostname, totalmem, tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { BundleError, buildMaster, checkBundle } from './hls.ts';
-import { ALLOWED_FORMATS, AUDIO_FORMATS, HLS_MASTER, OCR_MAX_PAGES, PROTOCOL, WORKER_ENCODERS, WORKER_PROGRAMS, findPreset, hlsRenditionArgs, presetId, runnablePresets, type Preset } from './presets.ts';
+import { ALLOWED_FORMATS, AUDIO_FORMATS, HLS_MASTER, OCR_MAX_PAGES, PROTOCOL, TTS_MAX_BYTES, WORKER_ENCODERS, WORKER_MODULES, WORKER_PROGRAMS, findPreset, hlsRenditionArgs, presetId, runnablePresets, type Preset } from './presets.ts';
 import { ZipError, writeStoredZip } from './zip.ts';
 import { scrub, sleep } from './util.ts';
 
@@ -22,6 +23,73 @@ export interface WorkerOpts {
   /** Carry only these presets (`name@version`), of those this machine's FFmpeg can run. */
   presets?: string[];
   log?: (line: string) => void;
+}
+
+/**
+ * Where a worker finds its speech engines. By default the speech environment a c0mpute node
+ * sets up (`c0mpute tts setup`, `c0mpute stt setup`); every part can be pointed elsewhere.
+ *   C0Q_SPEECH_DIR     the environment's directory (default ~/.local/share/c0mpute/speech)
+ *   C0Q_SPEECH_PYTHON  a Python that can `import piper` and `import faster_whisper`
+ *   C0Q_PIPER_VOICE    a Piper voice (.onnx with its .onnx.json beside it)
+ *   C0Q_WHISPER_MODEL  faster-whisper model name (default base)
+ *   C0Q_WHISPER_DIR    where that model is kept; when set, nothing is downloaded
+ */
+export function speechConfig(env: Record<string, string | undefined> = globalThis.process.env) {
+  const dir = env.C0Q_SPEECH_DIR ?? join(homedir(), '.local', 'share', 'c0mpute', 'speech');
+  const own = join(dir, 'venv', 'bin', 'python');
+  const voices = join(dir, 'models', 'piper');
+  const found = existsSync(voices) ? readdirSync(voices).filter((n) => n.endsWith('.onnx')).sort()[0] : undefined;
+  const models = join(dir, 'models', 'whisper');
+  return {
+    python: env.C0Q_SPEECH_PYTHON ?? (existsSync(own) ? own : 'python3'),
+    voice: env.C0Q_PIPER_VOICE ?? (found ? join(voices, found) : ''),
+    whisperModel: env.C0Q_WHISPER_MODEL ?? 'base',
+    whisperDir: env.C0Q_WHISPER_DIR ?? (existsSync(models) ? models : ''),
+  };
+}
+
+/** The Python modules of the speech environment that are usable here. Piper also needs a voice. */
+export function speechModules(cfg = speechConfig()): string[] {
+  return WORKER_MODULES.filter((m) => {
+    if (m === 'piper' && !(cfg.voice && existsSync(cfg.voice))) return false;
+    try {
+      return Bun.spawnSync([cfg.python, '-c', `import ${m}`], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
+    } catch {
+      return false;
+    }
+  });
+}
+
+// Prints one JSON line about the audio, then one per phrase as it is recognized.
+// The worker has already made the audio 16 kHz mono 16-bit WAV with FFmpeg, so the samples are
+// read here directly: the recognizer's own decoder (PyAV) is never used, and its version never matters.
+const STT_SCRIPT = `import json, sys, wave
+import numpy as np
+from faster_whisper import WhisperModel
+wav, model, root, threads = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+with wave.open(wav, "rb") as f:
+    assert f.getframerate() == 16000 and f.getnchannels() == 1 and f.getsampwidth() == 2, "expected 16 kHz mono 16-bit audio"
+    audio = np.frombuffer(f.readframes(f.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+where = {"download_root": root, "local_files_only": True} if root else {}
+m = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads, **where)
+segments, info = m.transcribe(audio, vad_filter=True)
+print(json.dumps({"language": info.language, "duration": info.duration}), flush=True)
+for s in segments:
+    print(json.dumps({"start": s.start, "end": s.end, "text": s.text.strip()}), flush=True)
+`;
+
+/** 3723.5 seconds as 01:02:03,500 (SRT) or 01:02:03.500 (WebVTT). */
+export function stamp(seconds: number, sep: ',' | '.'): string {
+  const ms = Math.max(0, Math.round(seconds * 1000));
+  const p = (n: number, w = 2) => String(n).padStart(w, '0');
+  return `${p(Math.floor(ms / 3_600_000))}:${p(Math.floor(ms / 60_000) % 60)}:${p(Math.floor(ms / 1000) % 60)}${sep}${p(ms % 1000, 3)}`;
+}
+
+/** A transcript in the form a preset asks for. */
+export function formatTranscript(ext: string, segs: { start: number; end: number; text: string }[]): string {
+  if (ext === 'srt') return segs.map((s, i) => `${i + 1}\n${stamp(s.start, ',')} --> ${stamp(s.end, ',')}\n${s.text}\n`).join('\n');
+  if (ext === 'vtt') return `WEBVTT\n\n${segs.map((s) => `${stamp(s.start, '.')} --> ${stamp(s.end, '.')}\n${s.text}\n`).join('\n')}`;
+  return segs.map((s) => `${s.text}\n`).join('');
 }
 
 /** The encoders an FFmpeg build has, from `ffmpeg -encoders`. */
@@ -89,8 +157,8 @@ export async function runWorker(opts: WorkerOpts) {
     return j;
   }
 
-  async function exec(cmd: string[], signal?: AbortSignal, onStdoutLine?: (l: string) => void, timeoutMs?: number) {
-    const proc = Bun.spawn(cmd, { stdout: 'pipe', stderr: 'pipe', stdin: 'ignore' });
+  async function exec(cmd: string[], signal?: AbortSignal, onStdoutLine?: (l: string) => void, timeoutMs?: number, stdinFile?: string) {
+    const proc = Bun.spawn(cmd, { stdout: 'pipe', stderr: 'pipe', stdin: stdinFile ? Bun.file(stdinFile) : 'ignore' });
     let timedOut = false;
     const kill = () => {
       try {
@@ -138,6 +206,7 @@ export async function runWorker(opts: WorkerOpts) {
     }
   }
 
+  const speech = speechConfig();
   const prefix: string[] = [];
   if (Bun.which('nice')) prefix.push('nice', '-n', '10');
   if (opts.memoryMb && Bun.which('prlimit')) prefix.push('prlimit', `--as=${opts.memoryMb * 1024 * 1024}`);
@@ -234,6 +303,85 @@ export async function runWorker(opts: WorkerOpts) {
     return { container: 'txt', source: pdf ? 'pdf' : 'image', pages: pages.length, characters: text.length, words: (text.match(/\S+/g) ?? []).length, language: 'eng' };
   }
 
+  interface Run { src: string; dir: string; dst: string; deadline: number; limitSeconds: number; job: Active; signal: AbortSignal }
+  /** Time left for a job, or the timeout error once there is none. */
+  const remaining = (r: Run, what: string) => {
+    const ms = r.deadline - performance.now();
+    if (ms <= 0) throw new JobError('timeout', `${what} exceeded the ${r.limitSeconds} second limit`);
+    return ms;
+  };
+  /** Turn a finished child process into nothing, or the error that says why it failed. */
+  const ended = (r: Run, x: Awaited<ReturnType<typeof exec>>, what: string, code: string) => {
+    if (x.timedOut) throw new JobError('timeout', `${what} exceeded the ${r.limitSeconds} second limit`);
+    if (x.code !== 0 && x.killedBy && !x.err) throw new JobError('encoder_killed', `${what} was stopped by the system (${x.killedBy}), usually for lack of memory on this worker`);
+    if (x.code !== 0) throw new JobError(code, scrub(x.err.slice(-600), 600).replaceAll(r.dir, '') || `${what} failed`);
+  };
+
+  /** Speech to text: the audio as 16 kHz mono, faster-whisper over it, one transcript at `dst`. */
+  async function transcribe(preset: Preset, r: Run): Promise<Record<string, unknown> | null> {
+    const wav = join(r.dir, 'speech.wav');
+    const cut = await exec([...prefix, ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-protocol_whitelist', 'file', '-i', r.src, '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav], r.signal, undefined, remaining(r, 'transcription'));
+    if (r.signal.aborted) return null;
+    ended(r, cut, 'transcription', 'transcode_failed');
+    const script = join(r.dir, 'stt.py');
+    await Bun.write(script, STT_SCRIPT);
+    let info: { language: string; duration: number } | null = null;
+    const segs: { start: number; end: number; text: string }[] = [];
+    const x = await exec([speech.python, script, wav, speech.whisperModel, speech.whisperDir, String(threads)], r.signal, (line) => {
+      let o: any;
+      try {
+        o = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!info) info = o;
+      else if (typeof o.text === 'string') {
+        if (o.text) segs.push(o);
+        if (info.duration > 0) r.job.progress = Math.max(r.job.progress, Math.min(0.97, o.end / info.duration));
+      }
+    }, remaining(r, 'transcription'));
+    if (r.signal.aborted) return null;
+    ended(r, x, 'transcription', 'stt_failed');
+    const heard = info as { language: string; duration: number } | null;
+    if (!heard) throw new JobError('stt_failed', 'the recognizer said nothing about this audio');
+    const text = formatTranscript(preset.ext, segs);
+    await Bun.write(r.dst, text);
+    return {
+      container: preset.ext, language: heard.language, duration_seconds: Math.round(heard.duration * 1000) / 1000, segments: segs.length,
+      words: segs.reduce((n, s) => n + (s.text.match(/\S+/g) ?? []).length, 0), characters: text.length, model: `faster-whisper ${speech.whisperModel}`,
+    };
+  }
+
+  /** Text to speech: a plain text file read aloud by Piper, one audio file at `dst`. */
+  async function speak(preset: Preset, r: Run): Promise<Record<string, unknown> | null> {
+    const raw = await Bun.file(r.src).bytes();
+    if (raw.byteLength > TTS_MAX_BYTES) throw new JobError('unsupported_input', `the text is longer than ${TTS_MAX_BYTES / 1000} kB`);
+    let text = '';
+    try {
+      if (raw.includes(0)) throw new Error('binary');
+      text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+    } catch {
+      throw new JobError('unsupported_input', 'upload a plain text file (UTF-8)');
+    }
+    if (!text.trim()) throw new JobError('unsupported_input', 'the file has no text in it');
+    const wav = preset.ext === 'wav' ? r.dst : join(r.dir, 'speech.wav');
+    const said = await exec([...prefix, speech.python, '-m', 'piper', '-m', speech.voice, '-f', wav], r.signal, undefined, remaining(r, 'speech'), r.src);
+    if (r.signal.aborted) return null;
+    ended(r, said, 'speech', 'tts_failed');
+    if (wav !== r.dst) {
+      const enc = await exec([...prefix, ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-i', wav, '-c:a', 'libmp3lame', '-b:a', '128k', r.dst], r.signal, undefined, remaining(r, 'speech'));
+      if (r.signal.aborted) return null;
+      ended(r, enc, 'speech', 'transcode_failed');
+    }
+    const info = await probe(r.dst, r.signal);
+    const a = (info?.streams ?? []).find((s: any) => s.codec_type === 'audio');
+    if (!a || a.codec_name !== preset.expect.acodec || !(Number(info.format?.duration) > 0)) throw new JobError('output_verification_failed', 'output does not match the preset');
+    return {
+      container: preset.ext, vcodec: null, acodec: a.codec_name, duration_seconds: Number(info.format.duration), characters: text.length,
+      voice: basename(speech.voice).replace(/\.onnx$/, ''),
+    };
+  }
+
   async function process(job: Active): Promise<void> {
     const { lease } = job;
     const signal = job.abort.signal;
@@ -281,7 +429,7 @@ export async function runWorker(opts: WorkerOpts) {
       const head = await Bun.file(src).slice(0, 1024).text().catch(() => '');
       if (PLAYLIST_RE.test(head)) throw new JobError('unsupported_input', 'playlists and stream descriptions are not accepted; upload the media file itself');
       let duration = 0;
-      if (preset.input !== 'document') {
+      if (preset.input === 'video' || preset.input === 'audio') {
         const info = await probe(src, signal);
         if (signal.aborted) return;
         const streams: any[] = info?.streams ?? [];
@@ -344,6 +492,12 @@ export async function runWorker(opts: WorkerOpts) {
       let media: Record<string, unknown>;
       if (preset.kind === 'hls-bundle') {
         const made = await encodeBundle(preset, dir, dst, encode, signal);
+        if (!made) return;
+        media = made;
+      } else if (preset.kind === 'stt' || preset.kind === 'tts') {
+        job.stage = preset.kind === 'stt' ? 'transcribing' : 'speaking';
+        const run = { src, dir, dst, deadline, limitSeconds: lease.limits.max_runtime_seconds as number, job, signal };
+        const made = preset.kind === 'stt' ? await transcribe(preset, run) : await speak(preset, run);
         if (!made) return;
         media = made;
       } else if (preset.kind === 'ocr') {
@@ -455,7 +609,8 @@ export async function runWorker(opts: WorkerOpts) {
   const memoryMb = opts.memoryMb ?? Math.floor(totalmem() / 1024 ** 2);
   // Tools other than FFmpeg (Tesseract, pdftoppm) are carried when the program is installed.
   const programs = WORKER_PROGRAMS.filter((p) => Bun.which(p));
-  const carried = runnablePresets([...encoders, ...programs.map((p) => `bin:${p}`)], memoryMb).map(presetId).filter((id) => !opts.presets || opts.presets.includes(id));
+  const modules = speechModules(speech);
+  const carried = runnablePresets([...encoders, ...programs.map((p) => `bin:${p}`), ...modules.map((m) => `py:${m}`)], memoryMb).map(presetId).filter((id) => !opts.presets || opts.presets.includes(id));
   if (!carried.length) throw new Error(`${ffmpeg} has none of the encoders any preset needs (${WORKER_ENCODERS.join(', ')})`);
   const wanted = WORKER_ENCODERS;
   let enrolled: any;
@@ -465,7 +620,7 @@ export async function runWorker(opts: WorkerOpts) {
         protocol: PROTOCOL,
         presets: carried,
         slots,
-        hardware: { host: hostname(), cpus: cpus().length, mem_gb: Math.round(totalmem() / 1024 ** 3), platform: `${globalThis.process.platform}/${globalThis.process.arch}`, threads_per_slot: threads, ffmpeg: ver.out.split('\n')[0]?.slice(0, 80), encoders: wanted.filter((e) => encoders.includes(e)), programs },
+        hardware: { host: hostname(), cpus: cpus().length, mem_gb: Math.round(totalmem() / 1024 ** 3), platform: `${globalThis.process.platform}/${globalThis.process.arch}`, threads_per_slot: threads, ffmpeg: ver.out.split('\n')[0]?.slice(0, 80), encoders: wanted.filter((e) => encoders.includes(e)), programs, speech: modules },
       });
       break;
     } catch (e) {

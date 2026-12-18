@@ -13,7 +13,7 @@ export const VERSION = '0.1.0';
 const PUBLIC_DIR = join(import.meta.dir, '..', 'public');
 const BLOB_TYPES: Record<string, string> = {
   mp4: 'video/mp4', zip: 'application/zip', mp3: 'audio/mpeg', m4a: 'audio/mp4', opus: 'audio/ogg', wav: 'audio/wav',
-  jpg: 'image/jpeg', txt: 'text/plain; charset=utf-8',
+  jpg: 'image/jpeg', txt: 'text/plain; charset=utf-8', srt: 'text/plain; charset=utf-8', vtt: 'text/vtt; charset=utf-8',
 };
 const DIST_CLI = join(import.meta.dir, '..', 'dist', 'c0q.js');
 

@@ -6,7 +6,7 @@ import postgres from 'postgres';
 import { buildMaster, checkBundle } from '../src/hls.ts';
 import { HLS_LADDER, findPreset, presetId, runnablePresets } from '../src/presets.ts';
 import { startServer } from '../src/server.ts';
-import { parseEncoders, runWorker } from '../src/worker.ts';
+import { parseEncoders, runWorker, speechConfig, speechModules } from '../src/worker.ts';
 import { entryRange, readZipDirectory, writeStoredZip } from '../src/zip.ts';
 import { sleep } from '../src/util.ts';
 
@@ -1085,7 +1085,7 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
 
   test('every tool has a page of its own and says whether a worker can run it', async () => {
     await settle(); // no worker of an earlier test may count as online
-    const ids = ['transcode', 'hls', 'audio', 'thumbnails', 'ocr'];
+    const ids = ['transcode', 'hls', 'audio', 'thumbnails', 'transcribe', 'speak', 'ocr'];
     const before = (await ok('GET', '/v1/tools', '')).tools as any[];
     expect(before.map((t) => t.id)).toEqual(ids);
     for (const t of before) {
@@ -1433,4 +1433,77 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     const receipt = await ok('GET', `/v1/groups/${g.id}/receipt`, key);
     expect(receipt.totals).toMatchObject({ jobs: jobs.length, succeeded: hasOcr ? 7 : 5, failed: hasOcr ? 2 : 1, charged_micros: 0 });
   }, 300_000);
+
+  (hasFfmpeg ? test : test.skip)('end to end: text is read aloud, and the speech is written down again', async () => {
+    const speech = speechConfig();
+    const modules = speechModules(speech);
+    const hasSpeech = modules.includes('piper') && modules.includes('faster_whisper');
+    // CI installs both engines and says so: there, a missing speech run is a failure, not a skip.
+    if (process.env.C0Q_TEST_REQUIRE_SPEECH) expect(modules.sort()).toEqual(['faster_whisper', 'piper']);
+    if (!hasSpeech) {
+      console.warn(`speech round trip skipped: this machine has ${modules.join(', ') || 'neither piper nor faster_whisper'}`);
+      return;
+    }
+    const key = await tenant();
+    const said = 'Hello world. This is a test of the queue.';
+    const textIn = await input(key, said);
+    const binary = await input(key, new Uint8Array(2048).fill(0));
+    const g1 = await ok('POST', '/v1/groups', key, { jobs: [{ input_id: textIn, preset: 'speech-wav' }, { input_id: textIn, preset: 'speech-mp3' }, { input_id: binary, preset: 'speech-wav' }] });
+    const reg = await ok('POST', '/v1/admin/workers', ADMIN, { name: `real-${++n}`, slots_ceiling: 1 });
+    const w = await runWorker({ url: s.url, token: reg.worker_token, slots: 1, threads: 2, pollMs: 200, tmpDir: join(dir, 'work'), log: () => {} });
+    const enrolled = (await ok('GET', '/v1/admin/workers', ADMIN)).workers.find((x: any) => x.id === reg.worker_id);
+    for (const id of ['speech-wav@1', 'speech-mp3@1', 'transcript-txt@1', 'transcript-srt@1', 'transcript-vtt@1']) expect(enrolled.presets).toContain(id);
+    expect(enrolled.hardware.speech.sort()).toEqual(['faster_whisper', 'piper']);
+    const finish = async (id: string) => {
+      let view: any;
+      for (let i = 0; i < 360; i++) {
+        view = await ok('GET', `/v1/groups/${id}`, key);
+        if (view.done) break;
+        await sleep(500);
+      }
+      return view;
+    };
+    const v1 = await finish(g1.id);
+    expect(v1.jobs.map((j: any) => [j.preset, j.tool, j.state, j.error?.code])).toEqual([
+      ['speech-wav@1', 'speak', 'succeeded', undefined], ['speech-mp3@1', 'speak', 'succeeded', undefined], ['speech-wav@1', 'speak', 'failed', 'unsupported_input'],
+    ]);
+    expect(v1.jobs[2].attempts).toBe(1);
+    expect(v1.jobs[0].result).toMatchObject({ content_type: 'audio/wav', media: { container: 'wav', acodec: 'pcm_s16le', characters: said.length } });
+    expect(v1.jobs[0].result.media.duration_seconds).toBeGreaterThan(1.5);
+    expect(v1.jobs[1].result.media).toMatchObject({ container: 'mp3', acodec: 'mp3' });
+    const wav = await ok('POST', `/v1/jobs/${v1.jobs[0].id}/result-url`, key);
+    const spoken = new Uint8Array(await (await fetch(wav.url)).arrayBuffer());
+    expect(md5(spoken)).toBe(wav.md5);
+
+    // The speech the queue made is the input of the transcription.
+    const heardIn = await input(key, spoken);
+    const g2 = await ok('POST', '/v1/groups', key, { jobs: [{ input_id: heardIn, preset: 'transcript-txt' }, { input_id: heardIn, preset: 'transcript-srt' }, { input_id: heardIn, preset: 'transcript-vtt' }, { input_id: textIn, preset: 'transcript-txt' }] });
+    const v2 = await finish(g2.id);
+    await w.drain();
+    for (const j of v2.jobs) if (j.error && j.error.code !== 'corrupt_input') console.warn(`${j.preset} failed: ${j.error.code}: ${j.error.message}`);
+    expect(v2.jobs.map((j: any) => [j.preset, j.tool, j.state, j.error?.code])).toEqual([
+      ['transcript-txt@1', 'transcribe', 'succeeded', undefined], ['transcript-srt@1', 'transcribe', 'succeeded', undefined], ['transcript-vtt@1', 'transcribe', 'succeeded', undefined],
+      ['transcript-txt@1', 'transcribe', 'failed', 'corrupt_input'], // a text file is not audio
+    ]);
+    const body = async (job: any) => {
+      const dl = await ok('POST', `/v1/jobs/${job.id}/result-url`, key);
+      const res = await fetch(dl.url);
+      const text = await res.text();
+      expect(md5(text)).toBe(dl.md5);
+      return { text, type: res.headers.get('content-type'), dl };
+    };
+    const txt = await body(v2.jobs[0]);
+    // Small models mishear a word now and then; the sentence is recognizably the one that went in.
+    expect(txt.text.toLowerCase()).toContain('hello');
+    expect(txt.text.toLowerCase()).toContain('test');
+    expect(v2.jobs[0].result.media).toMatchObject({ container: 'txt', language: 'en' });
+    expect(v2.jobs[0].result.media.words).toBeGreaterThanOrEqual(5);
+    expect(v2.jobs[0].result.media.model).toContain('faster-whisper');
+    const srt = await body(v2.jobs[1]);
+    expect(srt.dl.filename.endsWith('.transcript-srt.srt')).toBe(true);
+    expect(srt.text).toMatch(/^1\n00:00:0\d,\d{3} --> 00:00:0\d,\d{3}\n\S/);
+    const vtt = await body(v2.jobs[2]);
+    expect(vtt.type).toBe('text/vtt; charset=utf-8');
+    expect(vtt.text).toMatch(/^WEBVTT\n\n00:00:0\d\.\d{3} --> 00:00:0\d\.\d{3}\n\S/);
+  }, 420_000);
 });

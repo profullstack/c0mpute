@@ -20,12 +20,22 @@ for each, whether a worker that can run it is online right now.
 | Package for streaming | `/hls` | video | HLS ladder in one ZIP | FFmpeg with `libx264` |
 | Extract and convert audio | `/audio` | video or audio | MP3, M4A, Opus, 16 kHz WAV | FFmpeg with `libmp3lame`, `aac`, `libopus` |
 | Thumbnails | `/thumbnails` | video | poster frame or 4x4 contact sheet, JPEG | FFmpeg |
+| Transcribe speech | `/transcribe` | video or audio | TXT, SRT or WebVTT; language detected | faster-whisper in its speech environment |
+| Read text aloud | `/speak` | a plain text file, up to 200 kB | MP3 or WAV, English | Piper and a voice in its speech environment |
 | Read text from images and PDFs | `/ocr` | PNG, JPEG, TIFF, WebP, PDF | plain text, pages split by a form feed | `tesseract` and `pdftoppm` |
 
 A worker carries a tool's presets only when it has what they need, and a job is leased only to
 a worker that carries its preset. A tool nobody can run still takes jobs: they wait, and say
 `no_compatible_worker`, until a machine with the program enrolls. To give a worker OCR:
 `apt install tesseract-ocr poppler-utils`, then restart it.
+
+The speech tools use the speech environment a c0mpute node sets up with `c0mpute stt setup`
+and `c0mpute tts setup` (`~/.local/share/c0mpute/speech`): its Python, the first Piper voice
+there, and the faster-whisper `base` model, with nothing downloaded at job time. A worker
+without that environment points at its own with `C0Q_SPEECH_PYTHON` (a Python that can
+`import piper` and `import faster_whisper`), `C0Q_PIPER_VOICE`, `C0Q_WHISPER_MODEL` and
+`C0Q_WHISPER_DIR`. At enrollment the worker tries the imports and carries a speech preset only
+when they work.
 
 Adding a tool is three things in `src/presets.ts` and one in `src/worker.ts`: an entry in
 `TOOLS`, its presets with `tool`, `input`, `kind` and `requires` (FFmpeg encoders by name,
@@ -47,6 +57,8 @@ with codec, size, kind, the encoders and memory a worker needs, and the price li
 | `audio-mp3`, `audio-m4a`, `audio-opus`, `audio-wav-16k` | The first audio track, as MP3 192k, AAC 160k, Opus 96k, or 16 kHz mono WAV |
 | `poster-jpg`, `contact-sheet-jpg` | A representative frame, or sixteen frames from across the video in a 4x4 grid, 1280 px wide |
 | `ocr-text` | English text from an image or the first 50 pages of a PDF |
+| `transcript-txt`, `transcript-srt`, `transcript-vtt` | What was said in an audio or video file, as text or timed subtitles |
+| `speech-mp3`, `speech-wav` | A plain text file read aloud |
 
 The contract names and settings are those of `c0mpute transcode --preset ...`, encoded on CPU.
 An HLS result is a stored (uncompressed) ZIP of at most 4 GiB with flat file names. The worker
@@ -293,6 +305,7 @@ DATABASE_URL=postgres://.../c0mpute_queue QUEUE_ADMIN_KEY=dev bun src/server.ts
 TEST_DB_DRIVER=http TEST_DATABASE_URL=... bun test    # the same suite through the c0mpute db driver
 C0Q_TEST_SKIP_4K=1 bun test                          # skip the real 4K AV1 encode (about 3 GiB) on a shared machine
 C0Q_TEST_REQUIRE_OCR=1 bun test                      # fail, not skip, when tesseract and pdftoppm are missing (CI sets it)
+C0Q_TEST_REQUIRE_SPEECH=1 bun test                   # fail, not skip, when Piper or faster-whisper is missing (CI sets it)
 ```
 
 `deploy/install.sh` sets up a coordinator (systemd user units, nginx, certificate) and

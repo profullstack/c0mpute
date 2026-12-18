@@ -16,7 +16,7 @@ const JOBS = {
 const MAX_COST = str('The most this may be quoted at, in USD with at most six decimals, e.g. "2.50"');
 
 export const TOOLS = [
-  { name: 'queue_tools', description: 'The job types this queue runs (transcode, hls, audio, thumbnails, ocr), each with its presets, what it accepts and returns, its page, and whether a worker that can run it is online right now.', inputSchema: obj({}) },
+  { name: 'queue_tools', description: 'The job types this queue runs (transcode, hls, audio, thumbnails, transcribe, speak, ocr), each with its presets, what it accepts and returns, its page, and whether a worker that can run it is online right now.', inputSchema: obj({}) },
   { name: 'queue_limits', description: 'Published limits, presets (codec, size, kind, required encoders), price list, retention and who runs the jobs.', inputSchema: obj({}) },
   {
     name: 'queue_create_input',
@@ -122,7 +122,7 @@ async function one(core: Core, limits: () => unknown, p: Principal | null, m: an
         protocolVersion: m.params?.protocolVersion ?? '2025-03-26',
         capabilities: { tools: {} },
         serverInfo: { name: 'c0mpute-queue', version: '0.1.0' },
-        instructions: 'Run batch jobs on the c0mpute job queue: video transcoding, HLS packaging, audio extraction, thumbnails and OCR (queue_tools lists them and says which are available). Upload with queue_create_input + queue_finalize_input, price with queue_quote, submit with queue_submit (max_cost_usd caps the cost), then poll queue_status and fetch each success with queue_result, or watch it with queue_preview. queue_retry runs failed work again; queue_receipt says what ran. Nothing is charged.',
+        instructions: 'Run batch jobs on the c0mpute job queue: video transcoding, HLS packaging, audio extraction, thumbnails, speech to text, text to speech and OCR (queue_tools lists them and says which are available). Upload with queue_create_input + queue_finalize_input, price with queue_quote, submit with queue_submit (max_cost_usd caps the cost), then poll queue_status and fetch each success with queue_result, or watch it with queue_preview. queue_retry runs failed work again; queue_receipt says what ran. Nothing is charged.',
       });
     case 'ping': return reply({});
     case 'tools/list': return reply({ tools: TOOLS });

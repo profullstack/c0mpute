@@ -34,10 +34,14 @@ export const TOOLS: Tool[] = [
   { id: 'hls', title: 'Package for streaming', summary: 'Turn a video into an HLS ladder (360p to 1080p) that players switch between as bandwidth changes.', accept: 'video/*,.mkv,.mov,.mp4,.webm,.avi,.ts', output: 'One ZIP per file: master playlist, rendition playlists and segments' },
   { id: 'audio', title: 'Extract and convert audio', summary: 'Pull the audio out of a video, or convert audio files to MP3, M4A, Opus or 16 kHz WAV.', accept: 'audio/*,video/*,.mkv,.mov,.mp4,.webm,.mp3,.m4a,.wav,.flac,.ogg,.opus', output: 'One audio file per file' },
   { id: 'thumbnails', title: 'Thumbnails', summary: 'Pick a representative poster frame from a video, or lay sixteen frames out as a contact sheet.', accept: 'video/*,.mkv,.mov,.mp4,.webm,.avi,.ts', output: 'One JPEG per file' },
+  { id: 'transcribe', title: 'Transcribe speech', summary: 'Turn the speech in an audio or video file into text, or into SRT or WebVTT subtitles with timings. The language is detected.', accept: 'audio/*,video/*,.mkv,.mov,.mp4,.webm,.mp3,.m4a,.wav,.flac,.ogg,.opus', output: 'One transcript per file' },
+  { id: 'speak', title: 'Read text aloud', summary: 'Turn a plain text file into spoken English audio.', accept: 'text/plain,.txt', output: 'One audio file per file' },
   { id: 'ocr', title: 'Read text from images and PDFs', summary: 'Get the text out of scans, photos and PDFs (English, up to 50 pages each).', accept: 'image/png,image/jpeg,image/tiff,image/webp,application/pdf,.png,.jpg,.jpeg,.tif,.tiff,.webp,.pdf', output: 'One text file per file' },
 ];
 
 export const OCR_MAX_PAGES = 50;
+/** The most text one read-aloud job takes. */
+export const TTS_MAX_BYTES = 200_000;
 
 export interface Preset {
   name: string;
@@ -47,16 +51,20 @@ export interface Preset {
   tool: string;
   /**
    * `file`: one FFmpeg pass, one output file. `hls-bundle`: an HLS VOD ladder delivered as one
-   * stored ZIP. `ocr`: Tesseract over an image or the pages of a PDF, one text file.
+   * stored ZIP. `ocr`: Tesseract over an image or the pages of a PDF, one text file. `stt`:
+   * faster-whisper over the audio, one transcript. `tts`: Piper over a text file, one audio file.
    */
-  kind: 'file' | 'hls-bundle' | 'ocr';
-  /** What the input must be: media with a video stream, media with an audio stream, or an image or PDF. */
-  input: 'video' | 'audio' | 'document';
+  kind: 'file' | 'hls-bundle' | 'ocr' | 'stt' | 'tts';
+  /** What the input must be: media with a video stream, media with an audio stream, an image or PDF, or plain text. */
+  input: 'video' | 'audio' | 'document' | 'text';
   ext: string;
   contentType: string;
   /** FFmpeg arguments for a `file` preset. Empty for a bundle, whose passes come from `renditions`. */
   args: string[];
-  /** What a worker must have to carry this preset: FFmpeg encoders by name, programs as `bin:<name>`. */
+  /**
+   * What a worker must have to carry this preset: FFmpeg encoders by name, programs as
+   * `bin:<name>`, and Python modules of its speech environment as `py:<name>`.
+   */
   requires: string[];
   /** What the output must be, checked by the worker before it uploads. Only what is given is checked. */
   expect: { vcodec?: string; acodec?: string; height?: number; width?: number };
@@ -230,6 +238,41 @@ const ocr: Preset = {
   minMemoryMb: 0,
 };
 
+/** Speech to text with faster-whisper. The worker turns the audio into 16 kHz mono first. */
+const transcript = (name: string, ext: string, contentType: string, description: string): Preset => ({
+  name,
+  version: 1,
+  description,
+  tool: 'transcribe',
+  input: 'audio',
+  kind: 'stt',
+  ext,
+  contentType,
+  args: [],
+  requires: ['py:faster_whisper'],
+  expect: {},
+  diskFactor: 6,
+  minMemoryMb: 1536,
+});
+
+/** Text to speech with Piper, in the worker's voice. */
+const speech = (name: string, ext: string, contentType: string, acodec: string, description: string, requires: string[]): Preset => ({
+  name,
+  version: 1,
+  description,
+  tool: 'speak',
+  input: 'text',
+  kind: 'tts',
+  ext,
+  contentType,
+  args: [],
+  requires: ['py:piper', ...requires],
+  expect: { acodec },
+  // A minute of speech is megabytes of WAV from a kilobyte of text.
+  diskFactor: 4000,
+  minMemoryMb: 512,
+});
+
 /** FFmpeg arguments for one HLS rendition, written into `dir` (after the input, before nothing else). */
 export function hlsRenditionArgs(r: Rendition, dir: string): string[] {
   return [
@@ -265,6 +308,11 @@ export const PRESETS: Preset[] = [
   still('poster-jpg', 'One representative frame as a 1280 pixel wide JPEG', 1280, 'thumbnail=100,scale=1280:-2', '3'),
   still('contact-sheet-jpg', 'Sixteen frames from across the video in a 4 by 4 grid, as one 1280 pixel wide JPEG', 1280, 'fps={sheet_fps},scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2,tile=4x4', '4'),
   ocr,
+  transcript('transcript-txt', 'txt', 'text/plain; charset=utf-8', 'What was said, as plain text, one line per phrase'),
+  transcript('transcript-srt', 'srt', 'text/plain; charset=utf-8', 'What was said, as SRT subtitles with timings'),
+  transcript('transcript-vtt', 'vtt', 'text/vtt; charset=utf-8', 'What was said, as WebVTT subtitles with timings'),
+  speech('speech-mp3', 'mp3', 'audio/mpeg', 'mp3', `A plain text file (up to ${TTS_MAX_BYTES / 1000} kB) read aloud in English, as MP3`, ['libmp3lame']),
+  speech('speech-wav', 'wav', 'audio/wav', 'pcm_s16le', `A plain text file (up to ${TTS_MAX_BYTES / 1000} kB) read aloud in English, as WAV`, []),
 ];
 
 export const findTool = (id: string) => TOOLS.find((t) => t.id === id);
@@ -309,7 +357,7 @@ export function presetInfo(p: Preset) {
     width: p.expect.width ?? null,
     height: p.expect.height ?? null,
     requires: p.requires,
-    requires_encoders: p.requires.filter((r) => !r.startsWith('bin:')),
+    requires_encoders: p.requires.filter((r) => !r.includes(':')),
     min_memory_mb: p.minMemoryMb,
     contract: p.contract ?? null,
     ...(p.renditions ? { renditions: p.renditions.map((r) => ({ width: r.width, height: r.height, video_kbps: r.video, audio_kbps: r.audio })), segment_seconds: HLS_SEGMENT_SECONDS } : {}),
@@ -323,8 +371,10 @@ export function toolInfo(t: Tool) {
 
 /** Programs, other than FFmpeg, that some preset needs on a worker. */
 export const WORKER_PROGRAMS = [...new Set(PRESETS.flatMap((p) => p.requires).filter((r) => r.startsWith('bin:')).map((r) => r.slice(4)))];
+/** Python modules of the speech environment that some preset needs. */
+export const WORKER_MODULES = [...new Set(PRESETS.flatMap((p) => p.requires).filter((r) => r.startsWith('py:')).map((r) => r.slice(3)))];
 /** FFmpeg encoders some preset needs. */
-export const WORKER_ENCODERS = [...new Set(PRESETS.flatMap((p) => p.requires).filter((r) => !r.startsWith('bin:')))];
+export const WORKER_ENCODERS = [...new Set(PRESETS.flatMap((p) => p.requires).filter((r) => !r.includes(':')))];
 
 /** Containers a worker will hand to FFmpeg. Playlists and network formats are refused. */
 export const ALLOWED_FORMATS = ['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2', 'matroska', 'webm', 'avi', 'mpegts', 'mpeg', 'flv', 'asf', 'ogg'];
