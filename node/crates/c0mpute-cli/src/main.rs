@@ -692,7 +692,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: account_cli::NodeCmd,
     },
-    /// Run a fleet of nodes: `ls`, `show`, `pause|resume|update|restart`,
+    /// Run a fleet of nodes: `ls`, `show`, `plan`, `pause|resume|update|restart`,
     /// `tag|untag|set-tags`, `rename`, `unlink`, `earnings`, `audit`,
     /// `token create|ls|revoke`. Node ids, `--tag <t>` or `--all`; `--json`.
     Fleet {

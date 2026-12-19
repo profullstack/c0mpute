@@ -2,6 +2,7 @@
 // actions (single or bulk), and how to link more nodes.
 
 import type { FleetNode, FleetTotals } from "./fleet";
+import { fleetPlan } from "./fleet-plan";
 
 export type FleetMcpDeps = {
   fleet: (userId: string) => Promise<{ nodes: FleetNode[]; totals: FleetTotals }>;
@@ -45,6 +46,12 @@ export const FLEET_TOOLS = [
     description: "Per-node earnings breakdown across the fleet (24h, 30d, all) with totals. Same data as my_earnings.",
     inputSchema: { type: "object", properties: { tag: { type: "string" } } },
     annotations: { title: "Fleet earnings", readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "fleet_plan",
+    description: "Preview maintenance on your inference fleet. Choose nodes, a tag or all. See which models would lose every reported provider, suggested rolling batches and nodes to hold. Read only. Check recovery and rerun between batches.",
+    inputSchema: { type: "object", properties: sel, additionalProperties: false },
+    annotations: { title: "Preview fleet maintenance", readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
   {
     name: "fleet_action",
@@ -134,6 +141,10 @@ export async function fleetTool(name: string, args: Record<string, unknown>, use
     return err ? { text: err, isError: true } : { text: JSON.stringify(r) };
   }
   const f = await deps.fleet(userId);
+  if (name === "fleet_plan") {
+    const plan = fleetPlan(f.nodes, args);
+    return "error" in plan ? { text: plan.error, isError: true } : { text: JSON.stringify(plan) };
+  }
   const tag = typeof args.tag === "string" && args.tag ? args.tag.toLowerCase() : null;
   const shown = args.archived === true ? f.nodes : f.nodes.filter((n) => !n.archived);
   const nodes = tag ? shown.filter((n) => n.tags.includes(tag)) : shown;

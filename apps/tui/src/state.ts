@@ -73,6 +73,8 @@ export interface FleetState {
   sel: number;
   /** Selected node ids (Space / a). Empty = actions apply to the highlighted node. */
   picked: string[];
+  /** Read-only maintenance preview. A null summary means the request is pending. */
+  plan: { summary: string | null; scroll: number } | null;
   /** Asking for tags or models before the confirmation. */
   prompt: { action: TextAction; nodes: string[]; input: TextEditState } | null;
   /** Nothing is sent until this is answered with y. */
@@ -203,7 +205,7 @@ export function initialState(parts: {
     netPanel: "nodes",
     netScroll: 0,
     settingsSel: 0,
-    fleet: { list: idle(), sel: 0, picked: [], prompt: null, confirm: null, menu: null, outcome: null, sending: null },
+    fleet: { list: idle(), sel: 0, picked: [], plan: null, prompt: null, confirm: null, menu: null, outcome: null, sending: null },
     sandboxes: emptySandboxes(),
     editing: null,
     login: null,

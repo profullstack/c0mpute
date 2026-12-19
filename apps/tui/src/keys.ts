@@ -43,7 +43,15 @@ export function handleKey(ctl: Controller, e: KeyEvent): "quit" | void {
     }
     return;
   }
-  // The fleet's confirmation, prompt and action menu: nothing else while one is up.
+  // Fleet overlays own the keyboard. A preview can never execute a batch.
+  if (s.fleet.plan) {
+    if (is(e, "escape", "enter", "q")) ctl.cancelFleet();
+    else if (is(e, "up", "k")) ctl.scrollFleetPlan(-1);
+    else if (is(e, "down", "j")) ctl.scrollFleetPlan(1);
+    else if (is(e, "pageup")) ctl.scrollFleetPlan(-10);
+    else if (is(e, "pagedown")) ctl.scrollFleetPlan(10);
+    return;
+  }
   if (s.fleet.confirm) {
     if (e.char === "y" || e.char === "Y") void ctl.confirmFleet();
     else if (e.char === "t" && !e.ctrl && !e.alt) ctl.flipFleetConfirm();
@@ -198,6 +206,7 @@ function fleetKeys(ctl: Controller, e: KeyEvent): void {
     return ctl.toast("refreshing the fleet…");
   }
   if (!s.fleet.list.data?.nodes.length || !e.char || e.ctrl || e.alt) return;
+  if (e.char === "v") return void ctl.previewFleet();
   const a = FLEET_ACTIONS.find((x) => x.key === e.char);
   if (a) ctl.startFleetAction(a.action);
 }

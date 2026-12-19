@@ -6,7 +6,7 @@
 import { truncate, type Container, type Theme } from "@profullstack/hqtui";
 import { FLEET_ACTIONS, fleetRow, nodeDetail, type FleetOutcome } from "../fleet.ts";
 import type { AppState } from "../state.ts";
-import { clock, panel, wrapBlock } from "./common.ts";
+import { clock, drawLines, panel, wrapBlock } from "./common.ts";
 
 export interface FleetHandlers {
   onCancel?: () => void;
@@ -89,6 +89,17 @@ export function renderFleet(ui: Container, state: AppState, theme: Theme, h: Fle
 export function fleetOverlay(ui: Container, state: AppState, theme: Theme, onDismiss: () => void): boolean {
   const f = state.fleet;
   const width = Math.min(ui.width - 4, 80);
+  if (f.plan) {
+    const plan = f.plan;
+    ui.modal({ title: " maintenance preview ", width, height: Math.min(ui.height - 2, 26), onDismiss }, (m) => {
+      m.draw((surface) => {
+        const lines = wrapBlock(plan.summary ?? "Checking fleet model coverage…", surface.width - 1);
+        drawLines(surface, lines.map((text) => ({ text })), plan.scroll, theme, false);
+      });
+      m.label("↑/↓ scroll · Esc closes · read only", { fg: theme.muted, size: 1 });
+    });
+    return true;
+  }
   if (f.confirm) {
     const isToggle = "on" in f.confirm.req.args;
     const lines = wrapBlock(f.confirm.text, width - 4);

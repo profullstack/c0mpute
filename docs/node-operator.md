@@ -17,6 +17,13 @@ On the new machine, as the user the node should run as:
 curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...
 ```
 
+## Preview inference maintenance
+
+Before updating a rack, check which models depend on it. Run
+`c0mpute fleet plan --tag rack-a` or use the Fleet tab's **preview maintenance**
+button. The [maintenance guide](fleet-maintenance.md) covers how to read the
+batches and run the check locally with an older CLI.
+
 ## It turns on everything the machine can do
 
 With no flags it offers all of this, and each part only runs where the hardware fits:

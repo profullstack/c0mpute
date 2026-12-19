@@ -1128,6 +1128,28 @@ export class Controller {
     this.setFleet({ picked: [], outcome: null });
   }
 
+  async previewFleet(): Promise<void> {
+    const nodes = targets(this.fleetNodes(), this.state.fleet.sel, this.state.fleet.picked);
+    if (!nodes.length) return;
+    const pending = { summary: null, scroll: 0 };
+    this.setFleet({ plan: pending });
+    try {
+      const r = await this.deps.api.json<{ summary: string }>("/api/v1/fleet/plan", { body: { nodes } });
+      if (this.state.fleet.plan !== pending) return;
+      if (r.status !== 200 || !r.body?.summary) throw new Error(errorMessage(r.body, r.status));
+      this.setFleet({ plan: { summary: r.body.summary, scroll: 0 } });
+    } catch (e) {
+      if (this.state.fleet.plan !== pending) return;
+      this.setFleet({ plan: null });
+      this.toast(`fleet preview: ${e instanceof Error ? e.message : String(e)}`, "error");
+    }
+  }
+
+  scrollFleetPlan(delta: number): void {
+    const plan = this.state.fleet.plan;
+    if (plan?.summary) this.setFleet({ plan: { ...plan, scroll: Math.max(0, plan.scroll + delta) } });
+  }
+
   openFleetMenu(): void {
     if (this.fleetNodes().length) this.setFleet({ menu: 0 });
   }
@@ -1192,13 +1214,14 @@ export class Controller {
   /** n, Esc or Enter (the default is No): drop the prompt, menu or confirmation, send nothing. */
   cancelFleet(): void {
     const f = this.state.fleet;
+    if (f.plan) return this.setFleet({ plan: null });
     if (f.confirm || f.prompt || f.menu !== null) {
       this.setFleet({ confirm: null, prompt: null, menu: null });
       this.toast("cancelled: nothing sent", "info");
     }
   }
 
-  /** y: the only path that POSTs. */
+  /** y: the only path that sends a fleet action. */
   confirmFleet(): Promise<void> {
     const c = this.state.fleet.confirm;
     if (!c) return Promise.resolve();

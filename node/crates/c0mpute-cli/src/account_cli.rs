@@ -5,7 +5,7 @@
 //! c0mpute whoami | logout
 //! c0mpute node link [--token c0e_...] [--label NAME] [--tags a,b]
 //! c0mpute node unlink
-//! c0mpute fleet ls|show|pause|resume|update|restart|tag|untag|set-tags|rename|unlink|earnings|audit
+//! c0mpute fleet ls|show|plan|pause|resume|update|restart|tag|untag|set-tags|rename|unlink|earnings|audit
 //! c0mpute fleet token create|ls|revoke
 //! ```
 //!
@@ -350,6 +350,8 @@ pub enum FleetCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Preview model coverage and rolling maintenance batches. Sends no worker commands.
+    Plan(TargetArgs),
     /// Stop bidding on new jobs (running jobs finish). Queued; runs on the node's next poll.
     Pause(TargetArgs),
     /// Start bidding again.
@@ -732,6 +734,13 @@ fn selection(t: &Target) -> Result<Value> {
     Ok(json!({"nodes": t.nodes}))
 }
 
+fn plan_selection(t: &Target) -> Result<Value> {
+    if usize::from(t.all) + usize::from(t.tag.is_some()) + usize::from(!t.nodes.is_empty()) != 1 {
+        bail!("choose exactly one of <node...>, --tag <tag> or --all");
+    }
+    selection(t)
+}
+
 async fn action(name: &str, t: &Target, args: Value, as_json: bool) -> Result<()> {
     let mut body = selection(t)?;
     body["action"] = json!(name);
@@ -837,6 +846,16 @@ pub async fn fleet(cmd: FleetCmd) -> Result<()> {
             let key = node.trim().chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>();
             let n = v["nodes"].as_array().and_then(|a| a.iter().find(|n| n["node"].as_str() == Some(key.as_str())).cloned()).ok_or_else(|| anyhow!("not one of your nodes: {node}"))?;
             println!("{}", if json { serde_json::to_string_pretty(&n)? } else { serde_json::to_string_pretty(&n)? });
+            Ok(())
+        }
+        FleetCmd::Plan(a) => {
+            let plan = api(Method::POST, "/api/v1/fleet/plan", Some(plan_selection(&a.target)?)).await?;
+            let summary = plan["summary"].as_str().ok_or_else(|| anyhow!("missing fleet plan in server response"))?;
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                println!("{summary}");
+            }
             Ok(())
         }
         FleetCmd::Pause(a) => action("pause", &a.target, json!({}), a.json).await,
@@ -1027,6 +1046,16 @@ mod tests {
         let st = json!({"effective": {"served_models": ["a", "b"], "house_models": true, "uncensored": false, "hosting": false, "storage": true}, "settings": {"models": ["a", "b"]}, "disk": {"free_bytes": 50e9}});
         assert_eq!(settings_line(&st).unwrap(), "models 2 (allowlist 2)  house on  uncensored off  hosting off  storage on  disk 50 GB free");
         assert_eq!(settings_line(&Value::Null), None);
+    }
+
+    #[test]
+    fn plan_requires_one_selection() {
+        let nodes = Target { nodes: vec!["AbCd1234".into()], ..Default::default() };
+        assert_eq!(plan_selection(&nodes).unwrap(), json!({"nodes": ["AbCd1234"]}));
+        assert_eq!(plan_selection(&Target { tag: Some("rack".into()), ..Default::default() }).unwrap(), json!({"tag": "rack"}));
+        assert_eq!(plan_selection(&Target { all: true, ..Default::default() }).unwrap(), json!({"all": true}));
+        assert!(plan_selection(&Target::default()).is_err());
+        assert!(plan_selection(&Target { all: true, ..nodes }).is_err());
     }
 
     #[test]
