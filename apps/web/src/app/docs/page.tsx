@@ -70,7 +70,7 @@ c0mpute chat login   # the same thing, kept for scripts that use it`}
         <P>
           API and MCP take <code>Authorization: Bearer c0k_...</code> (a key from <code>c0mpute login</code> or the account page). MCP clients
           (Claude, ChatGPT) can instead connect to <code>https://c0mpute.com/api/mcp</code> and sign in through OAuth; tools include{" "}
-          <code>whoami</code>, <code>list_my_nodes</code>, <code>my_earnings</code>, <code>fleet_list</code>, <code>fleet_action</code>,{" "}
+          <code>whoami</code>, <code>list_my_nodes</code>, <code>my_earnings</code>, <code>fleet_list</code>, <code>fleet_plan</code>, <code>fleet_action</code>,{" "}
           <code>fleet_earnings</code>, <code>fleet_alerts_get</code>, <code>fleet_alerts_set</code> and <code>link_node</code>.
         </P>
         <Code>
@@ -150,11 +150,23 @@ POST /api/v1/rentals {"kind": "desktop", "desktop": "kde", "minutes": 120}
         <Code>
 {`c0mpute fleet ls [--tag rack-a] [--json]
 c0mpute fleet show <node>
+c0mpute fleet plan --tag rack-a [--json]
 c0mpute fleet pause|resume|update|restart <node...> | --tag rack-a | --all
 c0mpute fleet tag <node...> --set vast,home  c0mpute fleet untag <node...> --set home
 c0mpute fleet rename <node> "den 3060"       c0mpute fleet unlink <node...>
 c0mpute fleet earnings [--json]              c0mpute fleet audit
 c0mpute fleet token create|ls|revoke`}
+        </Code>
+        <P>
+          Before maintenance, select nodes and choose <b>preview maintenance</b> or press <code>v</code> in the Fleet tab.
+          The preview shows which models would lose their last reported provider on your account and suggests batches that
+          keep another provider available. It sends no commands. Verify recovery and rerun the preview between batches.
+          Check capacity, jobs, hosting and storage separately.
+        </P>
+        <Code>
+{`c0mpute fleet plan <node...> | --tag rack-a | --all
+# POST /api/v1/fleet/plan {"tag":"rack-a"}
+# MCP fleet_plan {"tag":"rack-a"}`}
         </Code>
         <P>
           Node settings are signed commands too. The node writes them to <code>fleet-settings.json</code> in its config dir (never to your

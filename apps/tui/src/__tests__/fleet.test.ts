@@ -117,6 +117,29 @@ describe("fleet selection", () => {
   });
 });
 
+describe("read-only fleet preview", () => {
+  it("previews the chosen nodes without queuing actions and keeps the selection", async () => {
+    const { ctl, posts } = fleetController({
+      "POST /api/v1/fleet/plan": () => Response.json({ summary: "Hold b2c3d4e5 · only provider for model-x\nBatch 1 · a1b2c3d4" }),
+    });
+    press(ctl, "space", "j", "space", "v");
+    await tick();
+    expect(draw(ctl.state, 80, 24)).toContain("only provider for model-x");
+    press(ctl, "X", "y", "escape");
+    expect(ctl.state.fleet.plan).toBeNull();
+    expect(ctl.state.fleet.picked).toEqual(["b2c3d4e5", "a1b2c3d4"]);
+    expect(posts()).toEqual([{ method: "POST", path: "/api/v1/fleet/plan", body: { nodes: ["b2c3d4e5", "a1b2c3d4"] } }]);
+  });
+
+  it("does not reopen a dismissed preview when the response arrives", async () => {
+    const { ctl, posts } = fleetController({ "POST /api/v1/fleet/plan": () => Response.json({ summary: "late" }) });
+    press(ctl, "v", "escape");
+    await tick();
+    expect(ctl.state.fleet.plan).toBeNull();
+    expect(posts()[0]?.body).toEqual({ nodes: ["b2c3d4e5"] });
+  });
+});
+
 describe("fleet actions need a confirmation", () => {
   it("n, Esc and Enter send nothing", async () => {
     const { ctl, posts } = fleetController({ "POST /api/v1/fleet/actions": () => new Response("{}") });

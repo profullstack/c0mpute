@@ -81,6 +81,7 @@ export function tabKeys(state: AppState): { key: string; label: string }[] {
         { key: "↑↓", label: "move" },
         { key: "Space", label: "select" },
         { key: "a", label: "all" },
+        { key: "v", label: "preview maintenance" },
         { key: "Enter", label: "actions" },
         { key: "p", label: "pause" },
         { key: "c", label: "resume" },

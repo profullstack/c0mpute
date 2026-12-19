@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { FleetPlan } from "@/lib/accounts/fleet-plan";
 
 type Node = {
   node: string;
@@ -60,6 +61,8 @@ export function FleetPanel() {
   const [msg, setMsg] = useState<string | null>(null);
   const [audit, setAudit] = useState<Audit | null>(null);
   const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<{ selection: Set<string>; plan: FleetPlan } | null>(null);
+  const plan = preview?.selection === sel ? preview.plan : null;
   const [showArchived, setShowArchived] = useState(false);
 
   const load = useCallback(async () => {
@@ -101,6 +104,22 @@ export function FleetPanel() {
 
   if (fleet === undefined || fleet === null) return null;
 
+  const previewMaintenance = async () => {
+    setBusy(true);
+    setMsg(null);
+    setPreview(null);
+    try {
+      const r = await fetch("/api/v1/fleet/plan", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ nodes: Array.from(sel) }) });
+      const result = await r.json();
+      if (!r.ok) setMsg(result.error?.message ?? "Could not preview maintenance.");
+      else setPreview({ selection: sel, plan: result });
+    } catch {
+      setMsg("Could not preview maintenance. Check your connection and try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const act = async (action: string, args: Record<string, unknown> = {}) => {
     if (!sel.size) return;
     if ((action === "unlink" || action === "restart" || action === "update") && !confirm(`${action} ${sel.size} node(s)?`)) return;
@@ -114,6 +133,7 @@ export function FleetPanel() {
       const list = (args.models as string[]) ?? [];
       if (!confirm(list.length ? `Serve only ${list.join(", ")} on ${sel.size} node(s)?` : `Serve every model each of ${sel.size} node(s) has?`)) return;
     }
+    setPreview(null);
     setBusy(true);
     setMsg(null);
     try {
@@ -180,6 +200,9 @@ export function FleetPanel() {
               ))}
             </select>
             <span className="text-[var(--color-dim)]">{sel.size} selected:</span>
+            <button className={btn} disabled={!sel.size || busy} onClick={previewMaintenance}>
+              preview maintenance
+            </button>
             {["pause", "resume", "update", "restart"].map((a) => (
               <button key={a} className={btn} disabled={!sel.size || busy} onClick={() => act(a)}>
                 {a}
@@ -219,6 +242,33 @@ export function FleetPanel() {
               unlink
             </button>
           </div>
+          {plan && (
+            <div className="border border-[var(--color-rule)] p-3 space-y-2 break-words" aria-live="polite">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <b>Fleet model coverage · {new Date(plan.as_of).toLocaleTimeString()}</b>
+                <button className="underline" onClick={() => setPreview(null)}>close preview</button>
+              </div>
+              {plan.models.length ? (
+                <p className={plan.gaps.length ? "text-[var(--color-warn)]" : ""}>
+                  Taking all {plan.selected.length} selected nodes offline would leave {plan.gaps.length} of {plan.models.length} affected models without a reported provider.
+                  {plan.gaps.length > 0 && <strong> {plan.gaps.join(", ")}</strong>}
+                </p>
+              ) : <p>No eligible models to assess for this selection.</p>}
+              {plan.held.map((h) => <p key={h.node}>Hold <code>{h.node}</code> · {h.reason}{h.models && ` for ${h.models.join(", ")}`}</p>)}
+              {plan.batches.map((ids, i) => (
+                <p key={i}>
+                  <button className={btn} disabled={busy} onClick={() => setSel(new Set(ids))}>select batch {i + 1}</button>{" "}
+                  <code>{ids.join(", ")}</code>
+                </p>
+              ))}
+              <details>
+                <summary className="cursor-pointer">Provider counts before and after · {plan.excluded.length} fleet nodes excluded</summary>
+                {plan.models.map((m) => <div key={m.model}>{m.model} · {m.before} → {m.after}</div>)}
+                {plan.excluded.map((n) => <div key={n.node}>{n.node} · {n.reason}</div>)}
+              </details>
+              <p className="text-[var(--color-dim)]">Selecting a batch only changes the selection. Verify recovery and preview again before each batch. This checks reported models only. Check spare capacity, jobs, hosting and storage separately.</p>
+            </div>
+          )}
           <div className="flex flex-wrap gap-2 items-center">
             <span className="text-[var(--color-dim)]">node settings:</span>
             <button
