@@ -33,6 +33,7 @@ pub mod owner;
 pub mod placement;
 pub mod proxy;
 pub mod record;
+mod restart;
 pub mod runtime;
 pub mod snapshot;
 pub mod stream;
@@ -74,6 +75,12 @@ pub const RPC_RECORD: &str = "apps.record";
 /// [`AppsMsg::Seal`] gossip, which a node outside the holder's mesh may
 /// never get through).
 pub const RPC_SEAL: &str = "apps.seal";
+// A live stateless container can wedge without exiting. Allow slow initial
+// migrations two minutes; a previously healthy process gets six probes.
+fn stateless_restart_due(misses: u32, was_healthy: bool, age: Option<Duration>) -> bool {
+    misses >= 6 && (was_healthy || age.is_some_and(|t| t >= Duration::from_secs(120)))
+}
+
 /// A primary that was healthy and then failed this many health probes in a
 /// row (one per tick, each up to 3 s against a hung container: ~16-24 s by
 /// default) hands the app to a standby that can run it, instead of staying
@@ -198,6 +205,10 @@ struct Local {
     last_snap: Option<Instant>,
     #[serde(skip)]
     failures: u32,
+    #[serde(skip)]
+    restart: restart::Backoff,
+    #[serde(skip)]
+    started_at: Option<Instant>,
     /// Size of the last state tar, or the observed lower bound when a
     /// positive operator quota interrupted the copy.
     #[serde(skip)]
@@ -226,13 +237,15 @@ struct Local {
     #[serde(skip)]
     follower_seq: Option<u64>,
     #[serde(skip)]
-    follow_failures: u32,
-    #[serde(skip)]
-    follow_retry_at: Option<Instant>,
+    follow_retry: restart::Backoff,
     /// The epoch of the primary this follower last streamed WAL from, and
     /// when (unix seconds): what a failover by WAL position trusts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     followed: Option<(u64, u64)>,
+    /// A disconnected bootstrap must not restore a snapshot from an
+    /// earlier primary just because the current one fell out of gossip.
+    #[serde(default)]
+    observed_primary: u64,
     /// This copy's WAL position, as gossiped ([`placement::WalPos`]).
     #[serde(skip)]
     wal: Option<WalPos>,
@@ -261,6 +274,8 @@ impl Local {
             busy: false,
             last_snap: None,
             failures: 0,
+            restart: Default::default(),
+            started_at: None,
             state_bytes: 0,
             disk_checked: None,
             unhealthy: 0,
@@ -269,9 +284,9 @@ impl Local {
             cooloff_until: None,
             error: None,
             follower_seq: None,
-            follow_failures: 0,
-            follow_retry_at: None,
+            follow_retry: Default::default(),
             followed: None,
+            observed_primary: 0,
             wal: None,
             promote: false,
             archive_bytes: 0,
@@ -294,6 +309,15 @@ impl Local {
         }
     }
 
+    fn can_promote(&self) -> bool {
+        if !self.rec.streams() || self.role == AppRole::Primary || self.observed_primary == 0 {
+            return true;
+        }
+        self.snapshot.as_ref().is_some_and(|s| s.epoch >= self.observed_primary)
+            || (self.follower_seq == Some(self.rec.seq) && self.wal.as_ref().is_some_and(|w|
+                w.epoch >= self.observed_primary && w.streamed_at > 0 && w.lsn > 0))
+    }
+
     fn held(&self) -> HeldApp {
         HeldApp {
             app_id: self.rec.app_id.clone(),
@@ -303,7 +327,7 @@ impl Local {
             snapshot: self.snapshot.clone(),
             healthy: self.healthy,
             has_secrets: self.has_secrets(),
-            ready: self.ready() && !self.cooling_off(),
+            ready: self.ready() && !self.cooling_off() && self.can_promote(),
             wal: self.wal.clone(),
         }
     }
@@ -350,6 +374,7 @@ struct Inner {
     records: RwLock<HashMap<String, AppRecord>>,
     nodes: RwLock<HashMap<String, (NodeView, Instant)>>,
     local: RwLock<HashMap<String, Local>>,
+    retry_wake: Arc<tokio::sync::Notify>,
     /// Owner side: secrets this machine hands to the holders of its apps.
     owned: RwLock<HashMap<String, AppSecrets>>,
     /// `<data_dir>/apps/owner`, read by a worker on the machine apps were
@@ -932,6 +957,7 @@ impl Apps {
             dns: opts.dns,
             records: RwLock::new(records),
             nodes: RwLock::new(HashMap::new()),
+            retry_wake: Arc::default(),
             local: RwLock::new(if hosts { local } else { HashMap::new() }),
             owned: RwLock::new(persisted.owned),
             owner_dir: opts.owner_dir,
@@ -1369,12 +1395,20 @@ impl Apps {
             if a.0.hosts {
                 a.sweep_orphans().await;
             }
+            let mut next = Instant::now() + a.0.timing.tick;
             loop {
-                tokio::time::sleep(a.0.timing.tick).await;
-                if a.is_stopped() {
-                    return;
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(next.into()) => {
+                        if a.is_stopped() { return; }
+                        a.tick().await;
+                        next = Instant::now() + a.0.timing.tick;
+                    }
+                    _ = a.0.retry_wake.notified() => {
+                        if a.is_stopped() { return; }
+                        a.retry_due().await;
+                    }
                 }
-                a.tick().await;
             }
         });
     }
@@ -1397,6 +1431,7 @@ impl Apps {
             let adopted = match adoptable.get(id) {
                 Some((port, seq)) if runtime::running(id).await => match runtime::host_port(id, *port).await {
                     Ok(host_port) => {
+                        self.recover_snapshot_pause(id).await;
                         let image = self.0.local.read().await.get(id).map(|l| l.rec.image_ref().to_string());
                         let image_here = match image {
                             Some(i) => runtime::image_present(&i).await,
@@ -1405,8 +1440,10 @@ impl Apps {
                         let mut local = self.0.local.write().await;
                         if let Some(l) = local.get_mut(id) {
                             l.host_port = Some(host_port);
-                            l.healthy = true;
-                            l.was_healthy = true;
+                            // A running container can still be paused or warming.
+                            l.started_at = Some(Instant::now());
+                            l.healthy = false;
+                            l.was_healthy = false;
                             // The image is loaded (a container runs on it);
                             // fetching it again would leave the app
                             // unsupervised until that finished.
@@ -1499,6 +1536,26 @@ impl Apps {
         }
         if !was_down {
             self.announce().await;
+        }
+    }
+
+    async fn retry_due(&self) {
+        // A delayed restart must still be allowed by the current record
+        // and election. Do not advance health counters on unrelated apps.
+        let ids: Vec<_> = self.0.local.read().await.iter()
+            .filter(|(_, l)| !l.busy && (l.restart.due() || l.follow_retry.due()))
+            .map(|(id, _)| id.clone()).collect();
+        if ids.is_empty() { return; }
+        let view = self.live_view().await;
+        let mut capacity = self.capacity();
+        let mut changed = false;
+        for id in ids {
+            let Some(rec) = self.record(&id).await else { continue };
+            changed |= self.step(&rec, &scoped(&rec, &view), &mut capacity).await;
+        }
+        if changed {
+            self.announce().await;
+            self.persist().await;
         }
     }
 
@@ -1657,9 +1714,31 @@ impl Apps {
                 // snapshots need the key) until the new ones are sealed here.
                 // `has_secrets` is false meanwhile, so the new version never
                 // starts on them and holders that have them seal them here.
+                // Re-signing placement alone must not put an already loaded
+                // image behind a network fetch or interrupt a healthy app.
+                if l.rec.image == rec.image && l.ready() {
+                    l.ready_seq = Some(rec.seq);
+                }
+                if l.rec.same_container(rec) {
+                    if l.running_seq == Some(l.rec.seq) { l.running_seq = Some(rec.seq); }
+                    if l.follower_seq == Some(l.rec.seq) { l.follower_seq = Some(rec.seq); }
+                } else {
+                    l.restart.healthy();
+                    l.follow_retry.healthy();
+                    l.failures = 0;
+                }
                 l.rec = rec.clone();
                 changed = true;
             }
+        }
+        if rec.streams()
+            && let Primary::Running { peer, epoch } = placement::primary(&id, rec.needs_secrets(), view)
+            && peer != self.0.me
+            && let Some(l) = self.0.local.write().await.get_mut(&id)
+            && epoch > l.observed_primary
+        {
+            l.observed_primary = epoch;
+            changed = true;
         }
         if placement::surplus(&id, rec.replicas as usize, view).as_deref()
             == Some(self.0.me.as_str())
@@ -1786,9 +1865,10 @@ impl Apps {
                         // Elected for the WAL its follower holds (it streamed
                         // from the primary just before this epoch): start on
                         // that volume. Otherwise the newest snapshot, as ever.
+                        if !l.can_promote() { return changed; }
                         l.promote = streams
-                            && l.follower_seq.is_some()
-                            && l.wal.as_ref().is_some_and(|w| w.epoch + 1 == epoch && w.streamed_at > 0);
+                            && l.follower_seq == Some(rec.seq)
+                            && l.wal.as_ref().is_some_and(|w| w.epoch.saturating_add(1) == epoch && w.lsn > 0 && w.streamed_at > 0);
                         info!(app = %id, epoch, from_wal = l.promote, "apps: promoting to primary");
                         l.role = AppRole::Primary;
                         l.epoch = epoch;
@@ -2000,15 +2080,14 @@ impl Apps {
         // Streaming through a tunnel to the primary of `epoch` right now.
         if let (Some((epoch, _)), Some(st)) = (live, st.as_ref())
             && l.role == AppRole::Standby
-            && st.streaming
+            && st.role == "standby" && st.streaming
+            && sock::parse_lsn(&st.lsn).is_some_and(|n| n > 0)
             && st.at / 1000 + 30 >= now
         {
+            // The base backup opens a tunnel too. Only a confirmed replay
+            // means a standby has started or can safely promote its WAL.
+            l.follow_retry.healthy();
             l.followed = Some((epoch, now));
-        } else if let Some((epoch, at)) = live
-            && l.role == AppRole::Standby
-            && l.followed.is_none_or(|(_, t)| at > t)
-        {
-            l.followed = Some((epoch, at));
         }
         let running = match l.role {
             AppRole::Primary => l.running_seq.is_some(),
@@ -2099,7 +2178,7 @@ impl Apps {
             let local = self.0.local.read().await;
             let Some(l) = local.get(id) else { return false };
             let can = l.ready() && (!rec.needs_secrets() || l.has_secrets()) && l.role == AppRole::Standby;
-            let due = l.follow_retry_at.is_none_or(|t| Instant::now() >= t);
+            let due = !l.follow_retry.waiting();
             (can && due && l.follower_seq != Some(rec.seq), l.busy)
         };
         if busy {
@@ -2107,9 +2186,10 @@ impl Apps {
         }
         let running = self.0.local.read().await.get(id).and_then(|l| l.follower_seq).is_some();
         if running && !start && !runtime::running(id).await {
-            warn!(app = %id, "apps: follower container stopped; restarting");
             if let Some(l) = self.0.local.write().await.get_mut(id) {
                 l.follower_seq = None;
+                let wait = l.follow_retry.failed(&self.0.me, id, &self.0.retry_wake);
+                warn!(app = %id, retry_in = ?wait, "apps: follower container stopped");
             }
             return true;
         }
@@ -2134,13 +2214,10 @@ impl Apps {
                     Ok(seq) => {
                         info!(app = %id, epoch, "apps: running as a streaming follower");
                         l.follower_seq = Some(seq);
-                        l.follow_failures = 0;
-                        l.follow_retry_at = None;
+                        l.follow_retry.started();
                     }
                     Err(e) => {
-                        l.follow_failures += 1;
-                        let wait = Duration::from_secs((30 * l.follow_failures as u64).min(300));
-                        l.follow_retry_at = Some(Instant::now() + wait);
+                        let wait = l.follow_retry.failed(&a.0.me, &id, &a.0.retry_wake);
                         warn!(app = %id, err = %format!("{e:#}"), retry_in = ?wait, "apps: follower start failed");
                     }
                 }
@@ -2338,6 +2415,14 @@ impl Apps {
         let Some(l) = local.get_mut(id) else {
             return false;
         };
+        // Voluntary database handover is more restrictive than disaster
+        // recovery. An image, a snapshot or a base backup is not a hot standby.
+        let standby = standby && (!rec.streams() || view.iter().any(|(peer, node)| {
+            peer != &self.0.me && node.apps.get(id).is_some_and(|other| {
+                other.role == AppRole::Standby && other.seq == rec.seq && other.ready && other.has_secrets
+                    && other.wal.as_ref().is_some_and(|w| w.epoch == l.epoch && w.streaming && w.lsn > 0)
+            })
+        }));
         l.standby_ready = standby;
         standby && failover_due(l.was_healthy, l.unhealthy)
     }
@@ -2442,8 +2527,18 @@ impl Apps {
     /// died, and schedule the disk check and (when due) a snapshot. True when
     /// its announced health changed.
     async fn keep_running(&self, id: &str, rec: &AppRecord, port: u16, snap_due: bool) -> bool {
-        let ok = runtime::healthy(port, &rec.health_path).await;
+        if rec.state_path.is_some() {
+            self.recover_snapshot_pause(id).await;
+        }
+        let mut ok = runtime::healthy(port, &rec.health_path).await;
         let alive = ok || runtime::running(id).await;
+        // Docker can publish a different loopback port on a manual restart.
+        let rebound = if alive && !ok {
+            runtime::host_port(id, rec.port).await.ok().filter(|p| *p != port)
+        } else { None };
+        if let Some(p) = rebound {
+            ok = runtime::healthy(p, &rec.health_path).await;
+        }
         let mut changed = false;
         let mut disk_due = false;
         let mut local = self.0.local.write().await;
@@ -2451,17 +2546,26 @@ impl Apps {
             if l.healthy != ok {
                 changed = true;
             }
+            if let Some(p) = rebound {
+                l.host_port = Some(p);
+            }
             l.healthy = ok;
             if ok {
+                l.restart.healthy();
+                l.failures = 0;
                 l.unhealthy = 0;
                 l.was_healthy = true;
             } else if alive {
                 l.unhealthy = l.unhealthy.saturating_add(1);
             }
-            if !alive {
-                warn!(app = %id, "apps: container stopped; restarting");
+            let hung = rec.state_path.is_none() && l.running_seq == Some(rec.seq)
+                && stateless_restart_due(l.unhealthy, l.was_healthy, l.started_at.map(|t| t.elapsed()));
+            if !alive || hung {
+                let wait = l.restart.failed(&self.0.me, id, &self.0.retry_wake);
+                warn!(app = %id, hung, retry_in = ?wait, "apps: scheduling container restart");
                 l.running_seq = None;
-                l.failures += 1;
+                l.host_port = None;
+                changed = true;
             } else if l.disk_checked.is_none_or(|t| t.elapsed() >= DISK_CHECK_EVERY) {
                 l.disk_checked = Some(Instant::now());
                 disk_due = true;
@@ -2471,7 +2575,7 @@ impl Apps {
         if disk_due {
             self.spawn_disk_check(id.to_string());
         }
-        if alive && snap_due {
+        if alive && snap_due && ok {
             self.spawn_snapshot(id.to_string());
         }
         changed
@@ -2529,7 +2633,6 @@ impl Apps {
                         }
                     }
                     Err(e) => {
-                        l.failures += 1;
                         warn!(app = %id, err = %e, "apps: image not ready");
                     }
                 }
@@ -2611,8 +2714,16 @@ impl Apps {
     fn spawn_start(&self, id: String, newest: Option<(String, SnapRef)>) {
         let a = self.clone();
         tokio::spawn(async move {
-            if !a.set_busy(&id, true).await {
-                return;
+            {
+                let mut local = a.0.local.write().await;
+                let Some(l) = local.get_mut(&id) else { return };
+                if l.busy || l.restart.waiting() || l.role != AppRole::Primary { return; }
+                l.busy = true;
+                l.healthy = false;
+                l.was_healthy = false;
+                l.unhealthy = 0;
+                l.running_seq = None;
+                l.host_port = None;
             }
             let res = a.start_container(&id, newest).await;
             let mut local = a.0.local.write().await;
@@ -2623,7 +2734,8 @@ impl Apps {
                         l.running_seq = Some(l.rec.seq);
                         l.host_port = Some(port);
                         l.volume_epoch = Some(l.epoch);
-                        l.failures = 0;
+                        l.restart.started();
+                        l.started_at = Some(Instant::now());
                         l.promote = false;
                         l.follower_seq = None;
                         // It runs again, so the reason it was last stopped
@@ -2634,8 +2746,9 @@ impl Apps {
                         info!(app = %id, epoch = l.epoch, port, "apps: running as primary");
                     }
                     Err(e) => {
-                        l.failures += 1;
-                        warn!(app = %id, err = %e, "apps: start failed");
+                        l.failures = l.failures.saturating_add(1);
+                        let wait = l.restart.failed(&a.0.me, &id, &a.0.retry_wake);
+                        warn!(app = %id, err = %e, retry_in = ?wait, "apps: start failed");
                         // A local snapshot that does not read back (a piece
                         // missing or damaged) is forgotten, so the next pass
                         // pulls a fresh copy from the other holders instead
@@ -2840,6 +2953,18 @@ impl Apps {
         snapshot::Index::resolve(m, |hash| async move { self.0.store.get(&hash).await }).await
     }
 
+    fn pause_marker(&self, id: &str) -> Option<PathBuf> {
+        self.0.alive_path.as_ref().map(|p| p.with_file_name(format!("{id}.snapshot-pause")))
+    }
+
+    async fn recover_snapshot_pause(&self, id: &str) {
+        if let Some(marker) = self.pause_marker(id)
+            && let Err(e) = runtime::recover_pause(id, &marker).await
+        {
+            warn!(app = %id, err = %e, "apps: snapshot pause recovery failed");
+        }
+    }
+
     fn spawn_snapshot(&self, id: String) {
         let a = self.clone();
         tokio::spawn(async move {
@@ -2896,6 +3021,7 @@ impl Apps {
         let meta = SnapManifest::new(id, epoch, n, taken_at);
         let (manifest, bytes) = runtime::snapshot_state(
             path, &self.0.store, &secrets.key()?, meta, self.0.max_disk_bytes,
+            self.pause_marker(id).as_deref(),
         ).await?;
         if let Some(l) = self.0.local.write().await.get_mut(id) {
             l.state_bytes = bytes;
@@ -3304,7 +3430,8 @@ impl Apps {
         let Ok(body) = serde_json::to_vec(req) else {
             return ((StatusCode::BAD_REQUEST, "bad request").into_response(), None);
         };
-        for peer in order {
+        for (index, peer) in order.iter().enumerate() {
+            let another = index + 1 < order.len();
             let resp = if *peer == self.0.me {
                 self.serve_local(req).await
             } else {
@@ -3316,7 +3443,8 @@ impl Apps {
                 // With one holder there is no next peer to fail over to, so a request
                 // safe to repeat is tried on the same holder again before moving on.
                 let mut answer = None;
-                for attempt in 0..FORWARD_ATTEMPTS {
+                let attempts = if another { 1 } else { FORWARD_ATTEMPTS };
+                for attempt in 0..attempts {
                     match self.0.net.rpc(pid, RPC_HTTP, body.clone()).await {
                         Ok(b) => {
                             answer = Some(b);
@@ -3327,7 +3455,7 @@ impl Apps {
                             if !retry_on_error {
                                 return (proxy::unavailable("the app's holder did not answer"), None);
                             }
-                            if attempt + 1 < FORWARD_ATTEMPTS {
+                            if attempt + 1 < attempts {
                                 tokio::time::sleep(FORWARD_RETRY_PAUSE * (attempt + 1)).await;
                             }
                         }
@@ -4155,6 +4283,14 @@ mod tests {
     }
 
     #[test]
+    fn stateless_hangs_get_a_startup_grace_and_do_not_need_a_standby() {
+        assert!(!stateless_restart_due(5, true, None));
+        assert!(stateless_restart_due(6, true, None));
+        assert!(!stateless_restart_due(6, false, Some(Duration::from_secs(119))));
+        assert!(stateless_restart_due(6, false, Some(Duration::from_secs(120))));
+    }
+
+    #[test]
     fn a_failing_primary_fails_fast_only_on_the_way_to_a_handover() {
         assert!(FAIL_FAST_PROBES < HEALTH_FAILOVER_PROBES, "refuse requests before the handover, not after");
         assert!(fail_fast(true, FAIL_FAST_PROBES, true));
@@ -4194,6 +4330,27 @@ mod tests {
         let v = view(&[("c", standby(5)), ("b", standby(6))]);
         assert_eq!(stateful_order("a", Some("b"), &v), (vec!["b".to_string(), "c".to_string()], 0));
         assert_eq!(stateful_order("a", None, &view(&[])), (vec![], 0));
+    }
+
+    #[test]
+    fn a_bootstrapping_standby_cannot_promote_an_old_database() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let mut spec = record::tests::spec("db");
+        spec.env.insert("C0MPUTE_REPLICATION".into(), "stream".into());
+        let mut l = Local::new(AppRecord::sign(&kp, spec, 1).unwrap());
+        l.ready_seq = Some(1);
+        assert!(l.can_promote(), "first deployment");
+        l.observed_primary = 42;
+        l.follower_seq = Some(1);
+        l.snapshot = Some(SnapRef { manifest: String::new(), epoch: 41, n: 30, taken_at: 99 });
+        l.wal = Some(WalPos { epoch: 42, streamed_at: 100, ..Default::default() });
+        assert!(!l.held().ready, "a tunnel with no replayed WAL is not a replica");
+        l.wal.as_mut().unwrap().lsn = 5;
+        assert!(l.held().ready);
+        l.observed_primary = 43;
+        assert!(!l.held().ready);
+        l.snapshot.as_mut().unwrap().epoch = 43;
+        assert!(l.held().ready, "a snapshot of the observed primary can be restored");
     }
 
     #[test]

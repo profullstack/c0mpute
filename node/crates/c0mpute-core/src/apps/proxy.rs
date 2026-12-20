@@ -220,11 +220,23 @@ pub fn wrap(
 pub async fn forward_local(host_port: u16, req: &HttpReq) -> HttpResp {
     match forward_inner(host_port, req).await {
         Ok(r) => r,
-        Err(e) => HttpResp {
-            status: 502,
-            headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
-            body: format!("app did not answer: {e}").into_bytes(),
-        },
+        Err(e) => {
+            // Never expose loopback ports, query parameters or transport
+            // errors to visitors. Only replay a failed read on another host.
+            let read = matches!(req.method.as_str(), "GET" | "HEAD");
+            tracing::debug!(app = %req.app_id, port = host_port,
+                connect = e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect()),
+                "apps: upstream failed");
+            if read {
+                super::not_serving("app temporarily unavailable")
+            } else {
+                HttpResp {
+                    status: 502,
+                    headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+                    body: b"app temporarily unavailable".to_vec(),
+                }
+            }
+        }
     }
 }
 
@@ -457,5 +469,12 @@ mod tests {
         assert!(r.headers.iter().any(|(k, v)| k == "x-app" && v == "yes"));
         let dead = forward_local(1, &req).await;
         assert_eq!(dead.status, 502);
+        assert!(!not_serving(&dead));
+        assert!(!String::from_utf8_lossy(&dead.body).contains("127.0.0.1"));
+        let mut read = req;
+        read.method = "GET".into();
+        let dead = forward_local(1, &read).await;
+        assert!(not_serving(&dead));
+        assert!(!String::from_utf8_lossy(&dead.body).contains("127.0.0.1"));
     }
 }

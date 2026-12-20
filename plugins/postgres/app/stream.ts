@@ -90,7 +90,7 @@ export async function streamStatus(db: Sql, role: 'primary' | 'standby'): Promis
   const [w] = await db.unsafe(`SELECT pg_current_wal_lsn()::text AS lsn, current_setting('synchronous_standby_names') AS sync_names`);
   const standbys = await db.unsafe(`SELECT application_name AS name, state, sync_state, replay_lsn::text AS replay_lsn,
       (extract(epoch FROM replay_lag) * 1000)::bigint AS replay_lag_ms
-    FROM pg_stat_replication ORDER BY application_name`);
+    FROM pg_stat_replication WHERE replay_lsn IS NOT NULL ORDER BY application_name`);
   return {
     role,
     lsn: w.lsn,
@@ -124,7 +124,10 @@ async function primaryTick(db: Sql): Promise<void> {
   try {
     holders = parseStandbys(existsSync(STANDBYS) ? readFileSync(STANDBYS, 'utf8') : null);
   } catch {}
-  const rows = await db.unsafe(`SELECT application_name AS name FROM pg_stat_replication WHERE state = 'streaming'`);
+  // Older holders run pg_basebackup with the standby's application_name.
+  // Its WAL sender says streaming but never reports a replay position.
+  const rows = await db.unsafe(`SELECT application_name AS name FROM pg_stat_replication
+    WHERE state = 'streaming' AND replay_lsn IS NOT NULL AND replay_lsn > '0/0'::pg_lsn`);
   const streaming = [...rows].map((r: any) => r.name as string);
   if (streaming.some((n) => holders.includes(n))) lastStreamed = Date.now();
   const want = syncSetting(mode, holders, streaming, lastStreamed ? Date.now() - lastStreamed : Infinity);

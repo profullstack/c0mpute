@@ -122,11 +122,13 @@ if [ "$COPY_ROLE" = standby ]; then
   # has fully arrived.
   if [ ! -f "$PGDATA/standby.signal" ] || [ ! -f "$PGDATA/global/pg_control" ] || [ -f /data/.replication/rebootstrap ]; then
     base=/data/.replication/base
+    # The backup WAL stream cannot acknowledge a commit on a live
+    # standby. Only the actual postgres receiver uses the holder tag.
     for attempt in $(seq 1 60); do
       rm -rf "$base"; mkdir -p -m 0700 "$base"
       echo "taking a base backup from the primary (attempt $attempt)" >&2
       if PGPASSWORD="$REPL_PASSWORD" pg_basebackup -h /run/c0mpute/up -p 5432 -U c0mpute_repl -D "$base" \
-           -X stream -c fast -d "application_name=${C0MPUTE_NODE_TAG:-c0_standby}" -l "c0mpute follower ${C0MPUTE_NODE_TAG:-}"; then
+           -X stream -c fast -d "application_name=bootstrap_${C0MPUTE_NODE_TAG:-c0_standby}" -l "c0mpute follower ${C0MPUTE_NODE_TAG:-}"; then
         break
       fi
       rm -rf "$base"
