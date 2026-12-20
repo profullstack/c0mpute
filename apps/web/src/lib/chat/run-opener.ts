@@ -5,7 +5,7 @@ import { billingSubject } from "./billed-subject";
 import { forwardChat, parseChatRequest, withRouteComment, type ChatMessage, type ChatRequest, type Upstream } from "./completions";
 import type { Router } from "@/lib/router";
 import { pluginChatResponse } from "./plugin-http";
-import { pinRoutedModel, routeRequest, routedChat } from "./routed";
+import { pinRoutedChain, routeRequest, routedChat } from "./routed";
 import { CONTINUE_PROMPT, type RunOpener } from "./runs";
 import { groundQuestion, groundedMessages, lastUserText, needsWeb, questionUrls, type Grounding } from "./web-grounding";
 import { commandOnlyTurn, moshStream, type MoshDeps } from "../mosh/chat";
@@ -72,7 +72,8 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
       // A plugin turn runs again after a restart. Approvals are dropped then: an
       // approved destructive call may already have run, so it asks again.
       const approvals = cont ? [] : Array.isArray(req.body.approvals) ? req.body.approvals : [];
-      let pinned = await pinRoutedModel(opts.router?.() ?? null, parsed, req.body);
+      const pin = await pinRoutedChain(opts.router?.() ?? null, parsed, req.body);
+      let pinned = pin.req;
       // Plugins bring their own web search tool, but a page the person pasted is
       // read up front (2026-11-30: "is this page up to date? <url>" got "I cannot browse").
       const asked = lastUserText(parsed.messages);
@@ -80,7 +81,7 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
         const g = await ground(asked, { signal, onStatus: () => {}, namedOnly: true }).catch(() => null);
         if (g) pinned = { ...pinned, messages: groundedMessages(pinned.messages, g) };
       }
-      const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal, mosh: pluginMosh(moshFor(opts, req, cont)) });
+      const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal, mosh: pluginMosh(moshFor(opts, req, cont)), fallbackModels: pin.fallbacks, modelFailed: pin.failed });
       return res.body;
     }
     const messages = cont ? continuationMessages(parsed.messages, cont.partial) : parsed.messages;

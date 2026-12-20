@@ -16,6 +16,8 @@ export const ERROR_STREAK_COOLDOWN = 2;
 // a node whose runtime died), so a 2-minute bench after 3 failures let one
 // dead model eat several minutes of every chat (2026-11-30).
 export const COOLDOWN_MS = 10 * 60_000;
+/** How long a model sits out after a call so slow the caller gave up on it. */
+export const SLOW_COOLDOWN_MS = 30 * 60_000;
 const EWMA = 0.2;
 /** One observation counts as at most this slow (ms per output token). */
 export const MAX_SAMPLE_MS_PER_TOKEN = 400;
@@ -106,6 +108,22 @@ export class Stats {
       h.errorStreak += 1;
       if (h.errorStreak >= ERROR_STREAK_COOLDOWN) h.coolUntil = now + COOLDOWN_MS;
     }
+    this.health.set(model, h);
+    this.version++;
+  }
+
+  /**
+   * A node answered but far too slowly to wait for (the caller moved on to
+   * another model). One such call benches the model: a second person should
+   * not sit through it too. 2026-12-20: "auto" kept devstral, whose only
+   * server wrote 0.05 tokens a second, because a slow call is not an error.
+   */
+  recordSlow(model: string, now = Date.now()) {
+    const h = this.health.get(model) ?? { errorRate: 0, errorStreak: 0, calls: 0 };
+    h.calls += 1;
+    h.errorRate = h.errorRate * (1 - EWMA) + EWMA;
+    h.msPerToken = MAX_SAMPLE_MS_PER_TOKEN;
+    h.coolUntil = Math.max(h.coolUntil ?? 0, now + SLOW_COOLDOWN_MS);
     this.health.set(model, h);
     this.version++;
   }

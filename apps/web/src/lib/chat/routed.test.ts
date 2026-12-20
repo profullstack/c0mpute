@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { Router, buildProfiles, MemoryStore, type Snapshot } from "@/lib/router";
-import { completionJson, failoverStream, pinRoutedModel, routeRequest, routedChat, routedStream, sqlStatsStore, teeForLearning } from "./routed";
+import { completionJson, failoverStream, pinRoutedChain, pinRoutedModel, routeRequest, routedChat, routedStream, sqlStatsStore, teeForLearning } from "./routed";
 import type { Sql } from "./store";
 
 const pool = buildProfiles(["qwen2.5:0.5b", "qwen2.5:7b", "qwen3:4b", "qwen2.5-coder:7b"]);
@@ -160,5 +160,28 @@ describe("pinRoutedModel (plugin turns, 2026-11-30)", () => {
   test("a named model, or no router, is left alone", async () => {
     expect((await pinRoutedModel(router, { ...req, model: "qwen3:4b" }, { model: "qwen3:4b" })).model).toBe("qwen3:4b");
     expect((await pinRoutedModel(null, req, { model: "auto" })).model).toBeUndefined();
+  });
+});
+
+describe("pinRoutedChain (plugin turns get fallbacks, 2026-12-20)", () => {
+  const req = { messages: [{ role: "user" as const, content: "hello" }] };
+
+  test("auto: the pick, its fallbacks, and a slow model sits out the next turn", async () => {
+    const router = new Router({ call: async (m) => ({ text: "hi", model: m }), models: async () => pool });
+    const pin = await pinRoutedChain(router, req, { model: "auto" });
+    const first = pin.req.model as string;
+    expect(pin.fallbacks.length).toBeGreaterThan(0);
+    expect(pin.fallbacks).not.toContain(first);
+    pin.failed(first, 30_000, true);
+    const again = await pinRoutedChain(router, req, { model: "auto" });
+    expect(again.req.model).not.toBe(first);
+    expect(again.fallbacks).not.toContain(first);
+  });
+
+  test("a named model has no fallbacks", async () => {
+    const router = new Router({ call: async (m) => ({ text: "hi", model: m }), models: async () => pool });
+    const pin = await pinRoutedChain(router, { ...req, model: "qwen3:4b" }, { model: "qwen3:4b" });
+    expect(pin.req.model).toBe("qwen3:4b");
+    expect(pin.fallbacks).toEqual([]);
   });
 });

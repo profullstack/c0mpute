@@ -5,7 +5,7 @@ import { hasEnabledPlugins } from "@/lib/chat/plugins";
 import { pluginChatResponse } from "@/lib/chat/plugin-http";
 import { runManager } from "@/lib/chat/run-manager";
 import { RunLimitError, SSE_HEADERS } from "@/lib/chat/runs";
-import { pinRoutedModel, routeRequest, routedChat, routerEnabled } from "@/lib/chat/routed";
+import { pinRoutedChain, routeRequest, routedChat, routerEnabled } from "@/lib/chat/routed";
 import { toolChatResponse } from "@/lib/chat/tools-http";
 import { houseLaneChat, wantsHouseLane } from "@/lib/chat/house-lane";
 import { balanceFor, bearer, currentUser, env, infernetFor, json, manualRateLimit, modelRouter, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
@@ -208,8 +208,9 @@ async function serve(req: Request, user: ChatUser, raw: Record<string, unknown> 
   // Only $(cmd) / mosh blocks: the exec container answers, not the plugin loop (lib/mosh onlyRuns).
   const commandOnly = !!mosh && commandOnlyTurn(parsed.messages) !== null;
   if (withPlugins && !commandOnly) {
-    const pinned = routerEnabled(env) ? await pinRoutedModel(modelRouter(), parsed, raw) : parsed;
-    return pluginChatResponse({ userId: user.id, upstream: infernetFor(billingSubject(user)), req: pinned, approvals, events: raw?.plugin_events === true, signal: req.signal, mosh: mosh?.modelRuns ? mosh.deps : null });
+    const pin = await pinRoutedChain(routerEnabled(env) ? modelRouter() : null, parsed, raw);
+    const pinned = pin.req;
+    return pluginChatResponse({ userId: user.id, upstream: infernetFor(billingSubject(user)), req: pinned, approvals, events: raw?.plugin_events === true, signal: req.signal, mosh: mosh?.modelRuns ? mosh.deps : null, fallbackModels: pin.fallbacks, modelFailed: pin.failed });
   }
 
   // moshscript on the plain API: opt in with `mosh: true` (c0mpute's own chat
