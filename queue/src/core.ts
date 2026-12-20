@@ -30,6 +30,8 @@ const TERMINAL = new Set(['succeeded', 'failed', 'canceled']);
 /** A playlist is text of a few kilobytes; nothing larger is read into memory to check one. */
 const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
 const MD5_RE = /^[0-9a-f]{32}$/;
+/** The part size clients are told to use for a resumable upload: what a dropped connection can cost. */
+export const UPLOAD_PART_BYTES = 16 * 1024 * 1024;
 
 export type Core = ReturnType<typeof createCore>;
 
@@ -75,10 +77,34 @@ export function createCore({ db, cfg, storage, fetch: fetchImpl = fetch }: Ctx) 
       content_type: body?.content_type ? String(body.content_type).slice(0, 100) : null,
       sha256: body?.sha256 ? String(body.sha256).toLowerCase().slice(0, 64) : null,
     });
+    return { input_id: id, status: 'pending', upload: await uploadTarget(key) };
+  }
+
+  /**
+   * Where and how to send an input's bytes. `resumable` stores also take the object in parts
+   * (`Content-Range: bytes <start>-<end>/<total>` on the same URL), `part_bytes` at a time.
+   */
+  async function uploadTarget(key: string) {
     return {
-      input_id: id,
-      status: 'pending',
-      upload: { method: 'PUT', url: await storage.presignPut(key, cfg.urlTtlSeconds), expires_in: cfg.urlTtlSeconds },
+      method: 'PUT', url: await storage.presignPut(key, cfg.urlTtlSeconds), expires_in: cfg.urlTtlSeconds,
+      resumable: storage.resumable, ...(storage.resumable ? { part_bytes: UPLOAD_PART_BYTES } : {}),
+    };
+  }
+
+  /**
+   * A fresh upload URL for an input that is not finalized yet, and how many of its bytes the
+   * store already holds: what a client needs to continue an upload after a dropped connection,
+   * a restart, or an expired URL.
+   */
+  async function inputUploadUrl(p: Principal, id: string) {
+    const i = await loadInput(p, id);
+    if (i.status !== 'pending') throw new HttpError(409, 'input_finalized', 'this input is already uploaded and verified');
+    // Every byte may already be here with only the answer to the last part lost.
+    const st = await storage.stat(i.object_key);
+    const whole = !!st && st.size === i.size_bytes && st.md5 === i.md5;
+    return {
+      input_id: i.id, status: i.status, size_bytes: i.size_bytes,
+      received_bytes: whole ? i.size_bytes : await storage.received(i.object_key), upload: await uploadTarget(i.object_key),
     };
   }
 
@@ -907,7 +933,7 @@ export function createCore({ db, cfg, storage, fetch: fetchImpl = fetch }: Ctx) 
 
   return {
     signIn, session, signOut,
-    createInput, getInput, finalizeInput, quote, getQuote, submitGroup, getJob, getGroup, listGroups, listAttempts, resultUrl,
+    createInput, getInput, inputUploadUrl, finalizeInput, quote, getQuote, submitGroup, getJob, getGroup, listGroups, listAttempts, resultUrl,
     previewUrl, previewFile, receipt, tools, account, connectBilling, disconnectBilling, payGroup, cancelJob, cancelGroup, rerun, retryJob, enroll, claim, renew, progress, uploadUrl, complete, fail, setDraining,
     reapExpired, gc, createTenant, updateTenant, listTenants, createKey, createWorker, updateWorker, listWorkers,
     overview, authenticate,

@@ -184,11 +184,13 @@ c0q preview <job>                                     # a URL to watch a result
 c0q receipt <group>                                   # what ran, checksums, quoted and charged amounts
 ```
 
-Every command takes `--json`. `c0q submit` keeps its idempotency key and finished uploads on
-disk until the coordinator has answered, so running the same command again after a crash or a
-network failure continues that submission instead of creating a second group.
+Every command takes `--json`. `c0q submit` keeps its idempotency key, finished uploads and the
+upload in flight on disk until the coordinator has answered, so running the same command again
+after a crash or a network failure continues that submission instead of creating a second
+group. A file that was half sent is continued from the byte the store holds, not sent again
+(see "Uploads in parts" below).
 
-Agents use the same tenant key at `POST /mcp`: `queue_create_input`, `queue_finalize_input`,
+Agents use the same tenant key at `POST /mcp`: `queue_create_input`, `queue_upload_url`, `queue_finalize_input`,
 `queue_tools`, `queue_quote`, `queue_submit`, `queue_status`, `queue_cancel`, `queue_retry`, `queue_result`,
 `queue_preview`, `queue_receipt`, `queue_list_groups`, `queue_limits`. Tools return IDs and
 artifact references, so an agent can poll later.
@@ -247,6 +249,7 @@ Bearer key (or, from the web page, the session cookie) on everything except `/v1
 | Call | What it does |
 | --- | --- |
 | `POST /v1/inputs` `{filename, size_bytes, md5}` | Returns `input_id` and a scoped, time-limited upload URL |
+| `POST /v1/inputs/:id/upload-url` | For an input not finalized yet: a fresh upload URL and `received_bytes`, where a resumable upload continues |
 | `POST /v1/inputs/:id/finalize` | Verifies size and checksum; the input is then immutable and usable |
 | `POST /v1/quotes` `{jobs, max_cost_usd?}` + `Idempotency-Key` | Price per job and total, `quote_id`, expiry. Same key and body returns the same quote. `402 cost_cap_exceeded` above the maximum |
 | `GET /v1/quotes/:id` | The quote, and the group that used it once one has |
@@ -320,8 +323,31 @@ One interface, two drivers. With `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID
 `R2_SECRET_ACCESS_KEY` set, media lives in a private R2 bucket and everyone gets presigned URLs
 for exactly one object and one method. Without them the coordinator hosts objects itself under
 `STORAGE_DIR` behind HMAC-signed URLs with the same shape. Either way a worker can read only
-its claimed input and write only its own attempt destination. Uploads are single-part, so the
-object's MD5 can be checked without downloading it.
+its claimed input and write only its own attempt destination. An object's MD5 is known when
+its last byte arrives, so it is checked without downloading it.
+
+### Uploads in parts
+
+The upload of `POST /v1/inputs` says whether its store takes an object in parts:
+`upload: { method: "PUT", url, expires_in, resumable, part_bytes }`. The coordinator's own
+storage does (`resumable: true`); R2 through a presigned URL takes the whole object in one
+request (`resumable: false`).
+
+- One `PUT` of the whole file to `url` always works.
+- In parts, each `PUT` to the same `url` carries `Content-Range: bytes <start>-<end>/<total>`.
+  The answer is `202 {"complete": false, "offset": n}` until the last byte, then
+  `200 {"size", "md5"}`. `part_bytes` (16 MiB) is the suggested part size; any size works.
+- A part is taken only where the stored bytes end. Anything else is `409 offset_mismatch` with
+  the right `offset` in `details`. A part that starts at 0 starts the upload over.
+- When a connection drops in the middle of a part, the bytes that arrived are kept. Ask where
+  to continue with an empty `PUT` and `Content-Range: bytes */<total>`, or with
+  `POST /v1/inputs/:id/upload-url`, which also gives a fresh URL when the old one has expired.
+- One writer per object: a second part sent while one is being written is `409 upload_in_progress`.
+- Nothing is usable until every byte is there and `finalize` has checked size and MD5 against
+  what was declared. Partial bytes of an input that is never finished are deleted with it.
+
+`c0q submit` and the web page upload this way by themselves. Results that workers upload are
+still one request each; a failed result upload is retried as part of the attempt.
 
 ## Workers
 
