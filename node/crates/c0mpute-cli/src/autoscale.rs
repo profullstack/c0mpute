@@ -1073,6 +1073,8 @@ fn log(ctx: &Ctx, name: &str, msg: &str) {
 
 /// Run an operator hook with `C0MPUTE_AUTOSCALE_{NAME,INSTANCE,NODE}` set, so
 /// one script can follow the node across a replacement.
+/// `cmd` comes only from the operator's config file (checked by
+/// `check_hook_config_trust`); values go in by env, never into the string.
 async fn sh(cmd: &str, n: &NodeCfg, instance: &str) -> Option<i32> {
     let fut = tokio::process::Command::new("sh").arg("-c").arg(cmd)
         .env("C0MPUTE_AUTOSCALE_NAME", &n.name).env("C0MPUTE_AUTOSCALE_INSTANCE", instance).env("C0MPUTE_AUTOSCALE_NODE", &n.node).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
@@ -1440,6 +1442,9 @@ async fn billing_pass(ctx: &Ctx, states: &BTreeMap<String, NodeState>, pools: &m
     let Some(cmd) = &b.low_balance_cmd else { return };
     let runway = if burn > 0.0 { available.max(0.0) / burn } else { f64::INFINITY };
     let need = b.topup_usd.max(b.floor_usd - available + burn * b.min_runway_hours);
+    // `cmd` is the operator's own `low_balance_cmd`, run as written (see
+    // `check_hook_config_trust`); every runtime value goes in by env, never
+    // into the command string.
     let fut = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
@@ -1448,7 +1453,7 @@ async fn billing_pass(ctx: &Ctx, states: &BTreeMap<String, NodeState>, pools: &m
         .env("C0MPUTE_AUTOSCALE_RUNWAY_H", if runway.is_finite() { format!("{runway:.1}") } else { "inf".into() })
         .env("C0MPUTE_AUTOSCALE_TOPUP_USD", format!("{:.0}", need.ceil()))
         .env("C0MPUTE_AUTOSCALE_TOPUP_URL", VAST_TOPUP_URL)
-        .env("C0MPUTE_AUTOSCALE_REASON", &why)
+        .env("C0MPUTE_AUTOSCALE_REASON", env_safe(&why))
         .stdin(std::process::Stdio::null())
         .status();
     let r = tokio::time::timeout(Duration::from_secs(60), fut).await;
@@ -1820,7 +1825,62 @@ async fn pool_tick(ctx: &Ctx, p: &PoolCfg, ps: &mut PoolState) -> Result<()> {
 
 fn load_config(path: &Path) -> Result<Config> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {} (run `c0mpute autoscale init`)", path.display()))?;
-    parse_config(&text)
+    let cfg = parse_config(&text)?;
+    if cfg.has_hooks() {
+        check_hook_config_trust(path)?;
+    }
+    Ok(cfg)
+}
+
+impl Config {
+    /// True when the file carries a shell hook (`busy_cmd`, `pre_stop_cmd`,
+    /// `low_balance_cmd`) that `autoscale` will run.
+    fn has_hooks(&self) -> bool {
+        self.billing.as_ref().is_some_and(|b| b.low_balance_cmd.is_some())
+            || self.nodes.iter().any(|n| n.busy_cmd.is_some() || n.pre_stop_cmd.is_some())
+    }
+}
+
+/// Hook commands are run through `sh -c` exactly as written, like a crontab
+/// line: the config file is the trust boundary, and nothing from the network
+/// or a provider is ever interpolated into them (runtime values reach the
+/// hook only as `C0MPUTE_AUTOSCALE_*` environment variables). So the file
+/// must be as private as an SSH key: owned by us (or root) and writable by
+/// nobody else. Otherwise anyone who could edit it could run commands as us.
+#[cfg(unix)]
+fn check_hook_config_trust(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    hook_config_trust(m.mode(), m.uid(), me).map_err(|why| {
+        anyhow!("{}: {why}; it holds shell hooks, so fix it with `chmod 600 {0}` (and chown it to yourself)", path.display())
+    })
+}
+
+#[cfg(not(unix))]
+fn check_hook_config_trust(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Pure check behind [`check_hook_config_trust`]: `mode` and `owner` of the
+/// config file, `me` the effective uid running autoscale.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn hook_config_trust(mode: u32, owner: u32, me: u32) -> std::result::Result<(), String> {
+    if owner != me && owner != 0 {
+        return Err(format!("owned by uid {owner}, not by you (uid {me}) or root"));
+    }
+    if mode & 0o022 != 0 {
+        return Err(format!("group- or world-writable (mode {:o})", mode & 0o777));
+    }
+    Ok(())
+}
+
+/// Text from a provider error can end up in a hook's environment: drop
+/// control characters so a hook that logs or echoes it cannot be fed
+/// terminal escapes or forged log lines.
+fn env_safe(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 pub async fn run(args: AutoscaleArgs) -> Result<()> {
@@ -1970,6 +2030,25 @@ pub async fn run(args: AutoscaleArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_config_must_be_private() {
+        assert!(hook_config_trust(0o100600, 1000, 1000).is_ok());
+        assert!(hook_config_trust(0o100644, 1000, 1000).is_ok());
+        assert!(hook_config_trust(0o100600, 0, 1000).is_ok());
+        assert!(hook_config_trust(0o100664, 1000, 1000).is_err());
+        assert!(hook_config_trust(0o100606, 1000, 1000).is_err());
+        assert!(hook_config_trust(0o100600, 1001, 1000).is_err());
+    }
+
+    #[test]
+    fn hooks_detected_and_env_scrubbed() {
+        let plain = parse_config("[[node]]\nname = \"g\"\nprovider = \"vast\"\ninstance = \"1\"\nnode = \"sdNT3kCN\"\nmodels = [\"m:9b\"]\n").unwrap();
+        assert!(!plain.has_hooks());
+        let hooked = parse_config("[[node]]\nname = \"g\"\nprovider = \"vast\"\ninstance = \"1\"\nnode = \"sdNT3kCN\"\nmodels = [\"m:9b\"]\nbusy_cmd = \"true\"\n").unwrap();
+        assert!(hooked.has_hooks());
+        assert_eq!(env_safe("a\x1b[2Jb\nc"), "a [2Jb c");
+    }
 
     fn node() -> NodeCfg {
         parse_config(
