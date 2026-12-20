@@ -37,7 +37,12 @@
 //! to a sender without a profile. The server runs no scripts, checks no
 //! passwords, and when run as root drops to `nobody` after start-up. It
 //! reads its certificates from a directory that holds only what it needs
-//! (never the CA key). Clients cannot reach each other: a FIB rule in the
+//! (never the CA key). One device is cut off with
+//! `c0mpute scallion openvpn revoke`: the gateway CA signs a certificate
+//! revocation list, `openvpn` checks it (`crl-verify`) on every new TLS
+//! handshake, and a running `serve` picks a new list up within about a
+//! second, without a restart. A session that is already established is not
+//! dropped by a revocation. Clients cannot reach each other: a FIB rule in the
 //! namespace refuses traffic from the OpenVPN TUN to the tunnel subnet.
 //! Spec: docs/protocol/scallion-openvpn-gateway.md.
 
@@ -196,11 +201,28 @@ const SERVER_CERT: &str = "server.crt";
 const TLS_CRYPT: &str = "tls-crypt.key";
 const META: &str = "gateway.json";
 const ISSUED: &str = "issued.json";
+/// The revocation list, signed by the gateway CA (PEM). Not secret.
+const CRL: &str = "crl.pem";
+/// Which serials are revoked and the list's sequence number.
+const REVOKED: &str = "revoked.json";
+const PKI_LOCK: &str = ".lock";
+/// How long a signed revocation list says it is good for. The gateway signs
+/// a new one at every `serve` start and at every revocation, and nothing
+/// else ever reads the list, so this only has to outlast one run of
+/// `serve`. OpenSSL refuses every client once a list is past this date.
+const CRL_VALID_DAYS: i64 = 3650;
 
 const STATIC_KEY_BEGIN: &str = "-----BEGIN OpenVPN Static key V1-----";
 const STATIC_KEY_END: &str = "-----END OpenVPN Static key V1-----";
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic(path, bytes, 0o600)
+}
+
+/// Write `bytes` to a temporary file next to `path` and rename it over
+/// `path`, so a reader sees the old file or the new one, never part of
+/// either. The mode is set on the file itself, whatever the umask is.
+fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::io::Write;
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -209,16 +231,56 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(mode & 0o600);
     }
     let mut f = opts
         .open(&tmp)
         .with_context(|| format!("create {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
     Ok(())
+}
+
+/// Held while the PKI's records are read and rewritten, so two commands
+/// run at once (`profile` and `revoke`, say) cannot lose each other's
+/// change. Released when dropped.
+struct PkiLock(#[allow(dead_code)] std::fs::File);
+
+fn lock_pki(dir: &Path) -> Result<PkiLock> {
+    let path = dir.join(PKI_LOCK);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e).with_context(|| format!("lock {}", path.display()));
+            }
+        }
+    }
+    Ok(PkiLock(f))
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
@@ -352,7 +414,10 @@ pub fn load_or_create_pki(dir: &Path) -> Result<Pki> {
     private_dir(dir)?;
     if dir.join(META).exists() {
         ensure_tls_crypt(dir)?;
-        return load_pki(dir);
+        let pki = load_pki(dir)?;
+        // A PKI made before revocation existed gets an empty list.
+        ensure_crl(&pki)?;
+        return Ok(pki);
     }
     let id = random_hex(4);
     let ca_cn = format!("c0mpute Scallion OpenVPN gateway CA {id}");
@@ -373,7 +438,11 @@ pub fn load_or_create_pki(dir: &Path) -> Result<Pki> {
         created_ms: unix_now_ms(),
     };
     write_private(&dir.join(META), &serde_json::to_vec_pretty(&meta)?)?;
-    load_pki(dir)
+    let pki = load_pki(dir)?;
+    // An empty revocation list from the start, so `crl-verify` never points
+    // at a missing file.
+    ensure_crl(&pki)?;
+    Ok(pki)
 }
 
 pub fn load_pki(dir: &Path) -> Result<Pki> {
@@ -410,12 +479,89 @@ pub struct OpenVpnFiles {
     pub cert: PathBuf,
     pub key: PathBuf,
     pub tls_crypt: PathBuf,
+    /// The staged revocation list (`crl-verify`).
+    pub crl: StagedCrl,
+}
+
+/// Where the copy of the revocation list that `openvpn` reads is, and who
+/// may read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedCrl {
+    pub path: PathBuf,
+    /// `false`: mode 0600 next to the server key, for a rootless gateway,
+    /// where `openvpn` keeps the gateway user's rights. `true`: mode 0644
+    /// in a directory of its own that any user can enter, for a gateway
+    /// run as root, where `openvpn` reads the list again as `nobody` on
+    /// every new connection and can no longer enter the gateway directory.
+    /// The list holds serial numbers and the CA's name, nothing secret.
+    pub public: bool,
+}
+
+impl StagedCrl {
+    fn mode(&self) -> u32 {
+        if self.public { 0o644 } else { 0o600 }
+    }
+}
+
+/// Where a gateway run as root puts the revocation list for `openvpn`.
+pub const PUBLIC_CRL_BASE: &str = "/run/c0mpute-scallion-openvpn";
+
+/// The directory under `base` for the gateway at `gateway`: named after a
+/// hash of the gateway directory, so two gateways on one host (two data
+/// directories) do not share a list.
+pub fn public_crl_dir(base: &Path, gateway: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let full = std::fs::canonicalize(gateway).unwrap_or_else(|_| gateway.to_path_buf());
+    let digest = Sha256::digest(full.to_string_lossy().as_bytes());
+    base.join(hex::encode(&digest[..8]))
+}
+
+/// Create `dir` (and its parent) as directories any user can enter and only
+/// their owner can change (mode 0755). Refuses a path that is a symlink, is
+/// not a directory, or that someone other than this user could have
+/// swapped: the list in it decides who may connect.
+pub fn prepare_public_crl_dir(dir: &Path) -> Result<()> {
+    let parent = dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("{} has no parent", dir.display()))?;
+    for d in [parent, dir] {
+        match std::fs::create_dir(d) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", d.display())),
+        }
+        let meta = std::fs::symlink_metadata(d).with_context(|| format!("check {}", d.display()))?;
+        ensure!(
+            meta.file_type().is_dir(),
+            "{} is not a directory (a symlink or a file is in its place)",
+            d.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            ensure!(
+                meta.uid() == unsafe { libc::geteuid() },
+                "{} belongs to another user",
+                d.display()
+            );
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
 }
 
 /// Copy what `openvpn` needs out of the PKI into `dir` (mode 0700, files
 /// 0600), replacing what was there. The CA key is never copied: it stays
 /// in the PKI directory, which `openvpn` is never told about.
-pub fn stage_openvpn_files(pki: &Pki, dir: &Path) -> Result<OpenVpnFiles> {
+///
+/// The revocation list goes next to the other files, or, with
+/// `public_crl_dir`, into that directory with mode 0644 (see
+/// [`StagedCrl`]; the caller prepares it with [`prepare_public_crl_dir`]).
+pub fn stage_openvpn_files(
+    pki: &Pki,
+    dir: &Path,
+    public_crl_dir: Option<&Path>,
+) -> Result<OpenVpnFiles> {
     private_dir(dir)?;
     // Anything else in the directory (an older layout, a stray file) goes.
     for entry in std::fs::read_dir(dir)? {
@@ -431,13 +577,62 @@ pub fn stage_openvpn_files(pki: &Pki, dir: &Path) -> Result<OpenVpnFiles> {
         write_private(&dst, &bytes)?;
         Ok(dst)
     };
+    let crl = match public_crl_dir {
+        Some(public) => StagedCrl {
+            path: public.join(CRL),
+            public: true,
+        },
+        None => StagedCrl {
+            path: dir.join(CRL),
+            public: false,
+        },
+    };
+    sync_staged_crl(pki, &crl)?;
     Ok(OpenVpnFiles {
         dir: dir.to_path_buf(),
         ca: copy(CA_CERT)?,
         cert: copy(SERVER_CERT)?,
         key: copy(SERVER_KEY)?,
         tls_crypt: copy(TLS_CRYPT)?,
+        crl,
     })
+}
+
+/// Make the staged copy of the revocation list the same as the PKI's.
+/// Returns the SHA-256 of the list now staged and whether the copy was
+/// rewritten. The copy is replaced by a rename, so `openvpn` (which reads
+/// it again for each new connection) sees the old list or the new one,
+/// never part of a file. An error means the staged list may be out of
+/// date: the caller must not keep serving.
+pub fn sync_staged_crl(pki: &Pki, staged: &StagedCrl) -> Result<(String, bool)> {
+    let src = pki.dir.join(CRL);
+    let want = std::fs::read(&src).with_context(|| format!("read {}", src.display()))?;
+    ensure!(
+        want.starts_with(b"-----BEGIN X509 CRL-----"),
+        "{} is not a PEM revocation list",
+        src.display()
+    );
+    let sha = crl_sha256(&want);
+    let have = std::fs::read(&staged.path).ok();
+    #[cfg(unix)]
+    let mode_ok = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&staged.path)
+            .map(|m| m.permissions().mode() & 0o777 == staged.mode())
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let mode_ok = true;
+    if have.as_deref() == Some(&want[..]) && mode_ok {
+        return Ok((sha, false));
+    }
+    write_atomic(&staged.path, &want, staged.mode())?;
+    Ok((sha, true))
+}
+
+fn crl_sha256(pem: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(pem))
 }
 
 /// A device name: lowercase letters, digits and dashes, 1 to 32.
@@ -464,12 +659,8 @@ pub fn issue_device(
 ) -> Result<(OpenVpnClientCertificate, IssuedDevice)> {
     check_device_name(name)?;
     ensure!((1..=397).contains(&days), "--days must be 1..=397");
-    let meta: PkiMeta = serde_json::from_slice(&std::fs::read(pki.dir.join(META))?)?;
-    let ca_key = rcgen::KeyPair::from_pem(&std::fs::read_to_string(pki.dir.join(CA_KEY))?)
-        .context("read the gateway CA key")?;
-    // The same subject and key as the stored CA certificate, so what this
-    // signs chains to it (issuer name and key identifier match).
-    let issuer = ca_params(&meta.ca_common_name)?.self_signed(&ca_key)?;
+    let _lock = lock_pki(&pki.dir)?;
+    let (issuer, ca_key) = issuer(pki)?;
     let common_name = format!("scallion-device-{name}");
     let key = rcgen::KeyPair::generate()?;
     let params = leaf_params(&common_name, days as i64, false)?;
@@ -504,6 +695,262 @@ pub fn issued_devices(pki: &Pki) -> Vec<IssuedDevice> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
+}
+
+/// The CA as a signer: a certificate with the same subject and key as the
+/// stored CA certificate, so what it signs chains to that one (issuer name
+/// and key identifier match), and the CA key.
+fn issuer(pki: &Pki) -> Result<(rcgen::Certificate, rcgen::KeyPair)> {
+    let meta: PkiMeta = serde_json::from_slice(&std::fs::read(pki.dir.join(META))?)?;
+    let ca_key = rcgen::KeyPair::from_pem(&std::fs::read_to_string(pki.dir.join(CA_KEY))?)
+        .context("read the gateway CA key")?;
+    let cert = ca_params(&meta.ca_common_name)?.self_signed(&ca_key)?;
+    Ok((cert, ca_key))
+}
+
+// ---------------------------------------------------------------------------
+// Revocation: cutting one device off without replacing the CA
+// ---------------------------------------------------------------------------
+
+/// One revoked device certificate, as recorded.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokedDevice {
+    pub name: String,
+    pub serial: String,
+    pub revoked_unix: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Revocations {
+    /// The sequence number of the list last signed.
+    crl_number: u64,
+    revoked: Vec<RevokedDevice>,
+}
+
+/// The recorded revocations. No file yet means none. A file that cannot be
+/// read is an error, never "none": treating it as empty would let every
+/// revoked device back in at the next signing.
+fn revocations(pki: &Pki) -> Result<Revocations> {
+    let path = pki.dir.join(REVOKED);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} is damaged; not guessing who is revoked", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Revocations::default()),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// The revoked device certificates.
+pub fn revoked_devices(pki: &Pki) -> Result<Vec<RevokedDevice>> {
+    Ok(revocations(pki)?.revoked)
+}
+
+/// What the revocation list on disk is.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CrlInfo {
+    /// Its sequence number (goes up by one each time a list is signed).
+    pub number: u64,
+    /// How many certificates it revokes.
+    pub revoked: usize,
+    /// SHA-256 of the PEM file. A running gateway reports the same value
+    /// once `openvpn` is reading this list.
+    pub sha256: String,
+}
+
+/// The current revocation list's number, size and hash.
+pub fn crl_info(pki: &Pki) -> Result<CrlInfo> {
+    let state = revocations(pki)?;
+    let pem = std::fs::read(pki.dir.join(CRL))
+        .with_context(|| format!("read {}", pki.dir.join(CRL).display()))?;
+    Ok(CrlInfo {
+        number: state.crl_number,
+        revoked: state.revoked.len(),
+        sha256: crl_sha256(&pem),
+    })
+}
+
+/// Sign a new revocation list from `state` (its number goes up by one) and
+/// write the record, then the list. The record goes first: if this stops
+/// half way, the next signing still knows everything that was revoked.
+/// The caller holds the PKI lock.
+fn sign_crl(pki: &Pki, mut state: Revocations) -> Result<CrlInfo> {
+    use rcgen::{
+        CertificateRevocationListParams, KeyIdMethod, RevokedCertParams, SerialNumber,
+    };
+    let (issuer, ca_key) = issuer(pki)?;
+    state.crl_number += 1;
+    let mut revoked_certs = Vec::with_capacity(state.revoked.len());
+    for r in &state.revoked {
+        let serial = hex::decode(&r.serial)
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() <= 20)
+            .ok_or_else(|| anyhow::anyhow!("bad serial {:?} in {REVOKED}", r.serial))?;
+        revoked_certs.push(RevokedCertParams {
+            serial_number: SerialNumber::from_slice(&serial),
+            revocation_time: time::OffsetDateTime::from_unix_timestamp(r.revoked_unix)
+                .context("bad revocation time")?,
+            reason_code: None,
+            invalidity_date: None,
+        });
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let crl = CertificateRevocationListParams {
+        this_update: now - time::Duration::minutes(5),
+        next_update: now + time::Duration::days(CRL_VALID_DAYS),
+        crl_number: SerialNumber::from(state.crl_number),
+        issuing_distribution_point: None,
+        revoked_certs,
+        key_identifier_method: KeyIdMethod::Sha256,
+    }
+    .signed_by(&issuer, &ca_key)
+    .context("sign the revocation list")?;
+    let pem = crl.pem().context("encode the revocation list")?;
+    write_private(&pki.dir.join(REVOKED), &serde_json::to_vec_pretty(&state)?)?;
+    write_private(&pki.dir.join(CRL), pem.as_bytes())?;
+    Ok(CrlInfo {
+        number: state.crl_number,
+        revoked: state.revoked.len(),
+        sha256: crl_sha256(pem.as_bytes()),
+    })
+}
+
+/// Make sure a revocation list exists (an empty one for a PKI that has
+/// revoked nothing).
+fn ensure_crl(pki: &Pki) -> Result<()> {
+    if pki.dir.join(CRL).exists() {
+        return Ok(());
+    }
+    let _lock = lock_pki(&pki.dir)?;
+    if pki.dir.join(CRL).exists() {
+        return Ok(());
+    }
+    sign_crl(pki, revocations(pki)?).map(|_| ())
+}
+
+/// Sign the revocation list again from the record, with a new date.
+/// `serve` does this at every start, so the list `openvpn` is given is
+/// never an old one near its "next update" date, and a list file that was
+/// lost or edited is replaced by what the record says.
+pub fn refresh_crl(pki: &Pki) -> Result<CrlInfo> {
+    let _lock = lock_pki(&pki.dir)?;
+    sign_crl(pki, revocations(pki)?)
+}
+
+/// What [`revoke_device`] did.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Revocation {
+    pub name: String,
+    /// The serials revoked by this call. Empty: every certificate issued
+    /// under the name was revoked before.
+    pub serials: Vec<String>,
+    pub crl: CrlInfo,
+}
+
+/// Revoke every certificate issued under device name `name` that is not
+/// revoked yet, and sign a new revocation list. A name with several
+/// certificates (a profile issued more than once) loses all of them. A
+/// profile issued for the name afterwards has a new serial, which the list
+/// does not name, so it works. An unknown name is an error.
+pub fn revoke_device(pki: &Pki, name: &str) -> Result<Revocation> {
+    check_device_name(name)?;
+    let _lock = lock_pki(&pki.dir)?;
+    let issued: Vec<IssuedDevice> = issued_devices(pki)
+        .into_iter()
+        .filter(|d| d.name == name)
+        .collect();
+    ensure!(
+        !issued.is_empty(),
+        "no device named {name:?} has been issued a profile by this gateway (see `c0mpute scallion openvpn devices`)"
+    );
+    let mut state = revocations(pki)?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut serials = Vec::new();
+    for d in issued {
+        if d.serial.is_empty() || state.revoked.iter().any(|r| r.serial == d.serial) {
+            continue;
+        }
+        state.revoked.push(RevokedDevice {
+            name: d.name,
+            serial: d.serial.clone(),
+            revoked_unix: now,
+        });
+        serials.push(d.serial);
+    }
+    let crl = if serials.is_empty() && pki.dir.join(CRL).exists() {
+        crl_info(pki)?
+    } else {
+        sign_crl(pki, state)?
+    };
+    Ok(Revocation {
+        name: name.to_string(),
+        serials,
+        crl,
+    })
+}
+
+/// One issued device certificate with its state, for listings.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct DeviceEntry {
+    pub name: String,
+    pub common_name: String,
+    pub serial: String,
+    pub not_after_unix: i64,
+    pub issued_ms: u64,
+    pub revoked: bool,
+    /// When it was revoked (Unix seconds).
+    pub revoked_unix: Option<i64>,
+    pub expired: bool,
+    /// "active", "revoked" or "expired" (revoked wins).
+    pub state: &'static str,
+}
+
+/// Every device certificate this gateway issued, oldest first, each marked
+/// revoked or not.
+pub fn device_list(pki: &Pki) -> Result<Vec<DeviceEntry>> {
+    let revoked = revocations(pki)?.revoked;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    Ok(issued_devices(pki)
+        .into_iter()
+        .map(|d| {
+            let hit = revoked.iter().find(|r| r.serial == d.serial);
+            let expired = d.not_after_unix <= now;
+            DeviceEntry {
+                revoked: hit.is_some(),
+                revoked_unix: hit.map(|r| r.revoked_unix),
+                expired,
+                state: if hit.is_some() {
+                    "revoked"
+                } else if expired {
+                    "expired"
+                } else {
+                    "active"
+                },
+                name: d.name,
+                common_name: d.common_name,
+                serial: d.serial,
+                not_after_unix: d.not_after_unix,
+                issued_ms: d.issued_ms,
+            }
+        })
+        .collect())
+}
+
+/// Whether this user owns the PKI directory. `revoke` and `profile` write
+/// files a running gateway reads; written by another user (root over a
+/// rootless gateway, say) the gateway could no longer read them.
+pub fn owns_pki(pki: &Pki) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&pki.dir)
+            .map(|m| m.uid() == unsafe { libc::geteuid() })
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pki;
+        true
+    }
 }
 
 /// Delete the CA and server key: every profile issued so far stops working
@@ -724,7 +1171,7 @@ mod linux {
     use anyhow::{Context, Result, anyhow, bail, ensure};
     use c0mpute_net::scallion_openvpn::{
         GatewayShim, OPENVPN_TUN, RunAs, ServerConfigInput, ShimLimits, VPN_SUBNET,
-        openvpn_server_config,
+        gateway_socks_limits, openvpn_server_config,
     };
     use c0mpute_net::scallion_paths::PathPolicy;
     use c0mpute_net::scallion_socks::require_loopback;
@@ -1786,14 +2233,31 @@ mod linux {
         let _ = std::fs::remove_file(opts.dir.join(STOP_FILE));
         let bin = find_openvpn(opts.openvpn.as_deref())?;
         let pki = load_or_create_pki(&pki_dir(&opts.dir))?;
-        // openvpn reads only these copies; the CA key stays in the PKI.
-        let files = stage_openvpn_files(&pki, &openvpn_dir(&opts.dir))?;
+        // A newly dated revocation list, signed from the record of who is
+        // revoked, before openvpn is given anything.
+        refresh_crl(&pki)?;
         let run_as = openvpn_run_as();
         if run_as.is_none() {
             warn!(
                 "scallion openvpn: not root, so openvpn keeps this user's rights inside its user namespace (it cannot switch to nobody)"
             );
         }
+        // openvpn reads the revocation list again for every new connection.
+        // As root it does that as `nobody`, which cannot enter the gateway
+        // directory, so the list then lives in a directory of its own.
+        let public_crl = match &run_as {
+            Some(_) => {
+                let dir = public_crl_dir(Path::new(PUBLIC_CRL_BASE), &opts.dir);
+                prepare_public_crl_dir(&dir).context(
+                    "prepare the directory openvpn reads the revocation list from after it drops to nobody",
+                )?;
+                Some(dir)
+            }
+            None => None,
+        };
+        // openvpn reads only these copies; the CA key stays in the PKI.
+        let files = stage_openvpn_files(&pki, &openvpn_dir(&opts.dir), public_crl.as_deref())?;
+        let crl_staged = StdMutex::new(crl_info(&pki)?);
         let conf = opts.dir.join("openvpn-server.conf");
         let text = openvpn_server_config(&ServerConfigInput {
             transport: opts.proto.transport(),
@@ -1803,6 +2267,7 @@ mod linux {
             cert: &files.cert,
             key: &files.key,
             tls_crypt: &files.tls_crypt,
+            crl: &files.crl.path,
             run_as,
         })?;
         write_private(&conf, text.as_bytes())?;
@@ -1815,11 +2280,14 @@ mod linux {
             }
             None => {
                 let listen: SocketAddr = "127.0.0.1:0".parse()?;
-                let run = crate::scallion_client::ClientRun::start_billed(
+                // Circuit limits sized for the device limit: each device
+                // is its own isolation key at this client.
+                let run = crate::scallion_client::ClientRun::start_with_limits(
                     &client_dir(&opts.dir),
                     listen,
                     opts.paths.clone(),
                     crate::scallion_billing::UsageSource::Openvpn,
+                    gateway_socks_limits(opts.max_clients),
                 )
                 .await?;
                 let addr = run.local_addr();
@@ -1889,6 +2357,9 @@ mod linux {
         );
         println!("  UDP other than DNS is dropped; IPv6 is blocked. No direct fallback.");
         println!(
+            "  Each device has circuits of its own. Cut one device off with `c0mpute scallion openvpn revoke --name <device>`."
+        );
+        println!(
             "  Issue a device profile with `c0mpute scallion openvpn profile --host <public name or address>`."
         );
         println!(
@@ -1896,6 +2367,8 @@ mod linux {
         );
 
         let write_status = |reason: Option<&str>| -> Result<()> {
+            // One lock, released before the status is built.
+            let crl = lock(&crl_staged).clone();
             let status = json!({
                 "running": reason.is_none(),
                 "pid": std::process::id(),
@@ -1906,6 +2379,13 @@ mod linux {
                 "namespace": namespace_mode(),
                 "connections": active.load(Ordering::Relaxed),
                 "max_clients": opts.max_clients,
+                // The revocation list openvpn is reading now.
+                "crl": {
+                    "staged": files.crl.path,
+                    "number": crl.number,
+                    "revoked": crl.revoked,
+                    "sha256": crl.sha256,
+                },
                 "shim": shim.status(),
                 "socks_client": if client_task.is_some() { "started by the gateway" } else { "external (--socks)" },
                 "experimental": true,
@@ -1941,6 +2421,28 @@ mod linux {
                     if client_task.as_ref().is_some_and(|t| t.is_finished()) {
                         break Err(anyhow!("the gateway's SOCKS5 client stopped; the gateway stops with it (fail closed)"));
                     }
+                    // A revocation made by `c0mpute scallion openvpn revoke`
+                    // (another process) reaches openvpn here: the staged
+                    // list is replaced by a rename and openvpn reads it for
+                    // the next connection. If the list cannot be staged the
+                    // gateway stops: it never serves on a list it knows is
+                    // out of date.
+                    let staged = sync_staged_crl(&pki, &files.crl).and_then(|(sha, _)| {
+                        let reported = lock(&crl_staged).sha256.clone();
+                        if reported != sha {
+                            let now = crl_info(&pki)?;
+                            // The record is written just before the list:
+                            // report the list only once both agree.
+                            if now.sha256 == sha {
+                                info!(number = now.number, revoked = now.revoked, "scallion openvpn: new revocation list staged");
+                                *lock(&crl_staged) = now;
+                            }
+                        }
+                        Ok(())
+                    });
+                    if let Err(e) = staged {
+                        break Err(anyhow!("could not stage the revocation list ({e:#}); the gateway stops (fail closed)"));
+                    }
                     if let Err(e) = write_status(None) {
                         warn!(err = %format!("{e:#}"), "scallion openvpn: could not write status");
                     }
@@ -1970,6 +2472,13 @@ mod linux {
         }
         let _ = std::fs::remove_file(opts.dir.join(STATUS_FILE));
         let _ = std::fs::remove_file(opts.dir.join(STOP_FILE));
+        if files.crl.public {
+            // The list's directory outside the gateway directory (root mode).
+            let _ = std::fs::remove_file(&files.crl.path);
+            if let Some(dir) = files.crl.path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
         result
     }
 
@@ -2269,7 +2778,7 @@ mod tests {
         assert_eq!(profile.matches("<tls-crypt>").count(), 1);
         #[cfg(unix)]
         {
-            for f in [CA_KEY, SERVER_KEY, CA_CERT, SERVER_CERT, TLS_CRYPT, META, ISSUED] {
+            for f in [CA_KEY, SERVER_KEY, CA_CERT, SERVER_CERT, TLS_CRYPT, META, ISSUED, CRL] {
                 assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
             }
             assert_eq!(mode(&dir), 0o700);
@@ -2386,13 +2895,15 @@ mod tests {
         // A stray file (say, a CA key from an older layout) is cleared out.
         std::fs::create_dir_all(openvpn_dir(&gw)).unwrap();
         std::fs::write(openvpn_dir(&gw).join(CA_KEY), b"old").unwrap();
-        let files = stage_openvpn_files(&pki, &openvpn_dir(&gw)).unwrap();
+        let files = stage_openvpn_files(&pki, &openvpn_dir(&gw), None).unwrap();
         let mut names: Vec<String> = std::fs::read_dir(&files.dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, [CA_CERT, SERVER_CERT, SERVER_KEY, TLS_CRYPT]);
+        assert_eq!(names, [CA_CERT, CRL, SERVER_CERT, SERVER_KEY, TLS_CRYPT]);
+        assert_eq!(files.crl.path, files.dir.join(CRL));
+        assert!(!files.crl.public);
         let ca_key = std::fs::read(pki_dir(&gw).join(CA_KEY)).unwrap();
         for f in &names {
             assert_ne!(std::fs::read(files.dir.join(f)).unwrap(), ca_key, "{f}");
@@ -2413,15 +2924,327 @@ mod tests {
             cert: &files.cert,
             key: &files.key,
             tls_crypt: &files.tls_crypt,
+            crl: &files.crl.path,
             run_as: None,
         })
         .unwrap();
+        assert!(
+            cfg.contains(&format!("crl-verify \"{}\"\n", files.crl.path.display())),
+            "the server checks the staged revocation list"
+        );
         assert!(!cfg.contains("ca.key"), "no CA key path in the server config");
         assert!(
             !cfg.contains(pki_dir(&gw).to_str().unwrap()),
             "nothing from the PKI directory"
         );
         assert!(cfg.contains("tls-crypt "));
+    }
+
+    /// Whether `cert_pem` is accepted as a client certificate under `pki`'s
+    /// CA when the revocation list `crl_pem` is enforced: the check
+    /// OpenVPN's TLS library makes with `crl-verify`, done here with
+    /// webpki (signature of the list against the stored CA included).
+    fn accepted_with_crl(pki: &Pki, cert_pem: &str, crl_pem: &str) -> std::result::Result<(), webpki::Error> {
+        use rustls_pki_types::{CertificateDer, UnixTime};
+        let ca_der = CertificateDer::from(pem_body(&pki.ca_cert_pem));
+        let anchor = webpki::anchor_from_trusted_cert(&ca_der).unwrap();
+        let crl_der = pem_body(crl_pem);
+        let crl: webpki::CertRevocationList<'_> =
+            webpki::BorrowedCertRevocationList::from_der(&crl_der)?.into();
+        let crls = [&crl];
+        let revocation = webpki::RevocationOptionsBuilder::new(&crls)
+            .unwrap()
+            .with_depth(webpki::RevocationCheckDepth::EndEntity)
+            .with_status_policy(webpki::UnknownStatusPolicy::Deny)
+            .with_expiration_policy(webpki::ExpirationPolicy::Enforce)
+            .build();
+        let der = CertificateDer::from(pem_body(cert_pem));
+        let ee = webpki::EndEntityCert::try_from(&der).unwrap();
+        ee.verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &[anchor],
+            &[],
+            UnixTime::now(),
+            webpki::KeyUsage::client_auth(),
+            Some(revocation),
+            None,
+        )
+        .map(|_| ())
+    }
+
+    fn crl_pem(pki: &Pki) -> String {
+        std::fs::read_to_string(pki.dir.join(CRL)).unwrap()
+    }
+
+    #[test]
+    fn a_new_pki_has_an_empty_signed_revocation_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pki = load_or_create_pki(&tmp.path().join("pki")).unwrap();
+        let pem = crl_pem(&pki);
+        assert!(pem.starts_with("-----BEGIN X509 CRL-----"), "{pem}");
+        let info = crl_info(&pki).unwrap();
+        assert_eq!((info.number, info.revoked), (1, 0));
+        assert!(revoked_devices(&pki).unwrap().is_empty());
+        // Signed by this CA and in date: a device is accepted against it.
+        let (device, _) = issue_device(&pki, "phone", 30).unwrap();
+        accepted_with_crl(&pki, &device.certificate_pem, &pem).expect("nothing revoked yet");
+        // Another gateway's list says nothing about this gateway's devices:
+        // with unknown status denied, the device is refused, not let in.
+        let other = load_or_create_pki(&tmp.path().join("other")).unwrap();
+        assert!(accepted_with_crl(&pki, &device.certificate_pem, &crl_pem(&other)).is_err());
+        // A PKI made before revocation existed gets a list on next load.
+        std::fs::remove_file(pki.dir.join(CRL)).unwrap();
+        load_or_create_pki(&pki.dir).unwrap();
+        accepted_with_crl(&pki, &device.certificate_pem, &crl_pem(&pki)).unwrap();
+        // The list holds no key material.
+        let ca_key = std::fs::read_to_string(pki.dir.join(CA_KEY)).unwrap();
+        let body: String = ca_key.lines().filter(|l| !l.starts_with("-----")).collect();
+        assert!(!crl_pem(&pki).lines().collect::<String>().contains(&body));
+    }
+
+    #[test]
+    fn revoking_a_device_cuts_off_that_device_only_and_a_new_profile_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pki = load_or_create_pki(&tmp.path().join("pki")).unwrap();
+        let (phone, phone_rec) = issue_device(&pki, "phone", 30).unwrap();
+        let (laptop, laptop_rec) = issue_device(&pki, "laptop", 30).unwrap();
+        let before = crl_info(&pki).unwrap();
+
+        let done = revoke_device(&pki, "phone").unwrap();
+        assert_eq!(done.serials, vec![phone_rec.serial.clone()]);
+        assert_eq!((done.crl.number, done.crl.revoked), (before.number + 1, 1));
+        assert_ne!(done.crl.sha256, before.sha256);
+        assert_eq!(done.crl, crl_info(&pki).unwrap());
+        let pem = crl_pem(&pki);
+        assert_eq!(
+            accepted_with_crl(&pki, &phone.certificate_pem, &pem),
+            Err(webpki::Error::CertRevoked),
+            "the revoked device is refused"
+        );
+        accepted_with_crl(&pki, &laptop.certificate_pem, &pem).expect("the other device still connects");
+
+        // The listing shows both, one revoked.
+        let list = device_list(&pki).unwrap();
+        let state = |n: &str| list.iter().find(|d| d.name == n).unwrap();
+        assert_eq!((state("phone").state, state("phone").revoked), ("revoked", true));
+        assert!(state("phone").revoked_unix.is_some());
+        assert_eq!((state("laptop").state, state("laptop").revoked), ("active", false));
+        assert_eq!(state("laptop").serial, laptop_rec.serial);
+
+        // Revoking again changes nothing and signs nothing new.
+        let again = revoke_device(&pki, "phone").unwrap();
+        assert!(again.serials.is_empty());
+        assert_eq!(again.crl, done.crl);
+        // An unknown or malformed name is an error, and revokes nothing.
+        assert!(revoke_device(&pki, "tablet").is_err());
+        assert!(revoke_device(&pki, "Bad Name").is_err());
+        assert_eq!(crl_info(&pki).unwrap(), done.crl);
+
+        // A new profile for the revoked name: a new serial, accepted. The
+        // old certificate stays refused.
+        let (phone2, phone2_rec) = issue_device(&pki, "phone", 30).unwrap();
+        assert_ne!(phone2_rec.serial, phone_rec.serial);
+        let pem = crl_pem(&pki);
+        accepted_with_crl(&pki, &phone2.certificate_pem, &pem).expect("the re-issued profile works");
+        assert_eq!(accepted_with_crl(&pki, &phone.certificate_pem, &pem), Err(webpki::Error::CertRevoked));
+        let list = device_list(&pki).unwrap();
+        let phones: Vec<&str> = list.iter().filter(|d| d.name == "phone").map(|d| d.state).collect();
+        assert_eq!(phones, ["revoked", "active"]);
+        // Revoking the name again takes the new one too; the laptop stays.
+        let third = revoke_device(&pki, "phone").unwrap();
+        assert_eq!(third.serials, vec![phone2_rec.serial.clone()]);
+        assert_eq!(third.crl.revoked, 2);
+        let pem = crl_pem(&pki);
+        for cert in [&phone, &phone2] {
+            assert_eq!(accepted_with_crl(&pki, &cert.certificate_pem, &pem), Err(webpki::Error::CertRevoked));
+        }
+        accepted_with_crl(&pki, &laptop.certificate_pem, &pem).unwrap();
+
+        // `serve` signs the list again at start: same revocations, a higher
+        // number. And a list file that was lost or emptied is rebuilt from
+        // the record, never treated as "nobody is revoked".
+        std::fs::remove_file(pki.dir.join(CRL)).unwrap();
+        let fresh = refresh_crl(&pki).unwrap();
+        assert_eq!((fresh.number, fresh.revoked), (third.crl.number + 1, 2));
+        assert_eq!(accepted_with_crl(&pki, &phone.certificate_pem, &crl_pem(&pki)), Err(webpki::Error::CertRevoked));
+        // A damaged record stops everything rather than un-revoking.
+        std::fs::write(pki.dir.join(REVOKED), b"{ not json").unwrap();
+        assert!(refresh_crl(&pki).is_err());
+        assert!(revoke_device(&pki, "laptop").is_err());
+        assert!(device_list(&pki).is_err());
+        #[cfg(unix)]
+        assert_eq!(mode(&pki.dir.join(CRL)), 0o600);
+    }
+
+    #[test]
+    fn a_revocation_reaches_the_staged_list_by_an_atomic_replace() {
+        // What a running `serve` does on its one-second tick after another
+        // process ran `revoke`: the staged copy becomes the new list.
+        let tmp = tempfile::tempdir().unwrap();
+        let gw = tmp.path().join("gw");
+        let pki = load_or_create_pki(&pki_dir(&gw)).unwrap();
+        let (phone, _) = issue_device(&pki, "phone", 30).unwrap();
+        let files = stage_openvpn_files(&pki, &openvpn_dir(&gw), None).unwrap();
+        let staged = || std::fs::read_to_string(&files.crl.path).unwrap();
+        accepted_with_crl(&pki, &phone.certificate_pem, &staged()).unwrap();
+        let (sha, changed) = sync_staged_crl(&pki, &files.crl).unwrap();
+        assert!(!changed, "nothing to do while the list is the same");
+        assert_eq!(sha, crl_info(&pki).unwrap().sha256);
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&files.crl.path).unwrap().ino()
+        };
+
+        let done = revoke_device(&pki, "phone").unwrap();
+        // Until the gateway's next tick the staged copy is the old list.
+        accepted_with_crl(&pki, &phone.certificate_pem, &staged()).unwrap();
+        let (sha, changed) = sync_staged_crl(&pki, &files.crl).unwrap();
+        assert!(changed);
+        assert_eq!(sha, done.crl.sha256, "the hash `revoke` waits to see in the gateway's status");
+        assert_eq!(accepted_with_crl(&pki, &phone.certificate_pem, &staged()), Err(webpki::Error::CertRevoked));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_ne!(
+                std::fs::metadata(&files.crl.path).unwrap().ino(),
+                inode_before,
+                "replaced by a rename, not rewritten in place"
+            );
+            assert_eq!(mode(&files.crl.path), 0o600);
+            assert!(!files.dir.join("crl.tmp").exists(), "no temporary file left");
+        }
+        // The staged directory still holds no CA key.
+        assert!(!files.dir.join(CA_KEY).exists());
+        // A PKI list that is missing or not a list is an error (the gateway
+        // stops), and the staged copy is left as it was.
+        let good = staged();
+        std::fs::write(pki.dir.join(CRL), b"").unwrap();
+        assert!(sync_staged_crl(&pki, &files.crl).is_err());
+        std::fs::remove_file(pki.dir.join(CRL)).unwrap();
+        assert!(sync_staged_crl(&pki, &files.crl).is_err());
+        assert_eq!(staged(), good);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn as_root_the_list_is_staged_where_nobody_can_read_it_and_nothing_else_is() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root mode: openvpn reads the list again as `nobody` after it
+        // dropped privileges. The list goes to a directory of its own
+        // (0755) with mode 0644; keys stay 0600 in the 0700 directory.
+        let tmp = tempfile::tempdir().unwrap();
+        let gw = tmp.path().join("gw");
+        let pki = load_or_create_pki(&pki_dir(&gw)).unwrap();
+        let base = tmp.path().join("run");
+        let dir = public_crl_dir(&base, &gw);
+        assert_eq!(dir.parent(), Some(base.as_path()));
+        assert_ne!(dir, public_crl_dir(&base, &tmp.path().join("other-gw")), "one directory per gateway");
+        prepare_public_crl_dir(&dir).unwrap();
+        let files = stage_openvpn_files(&pki, &openvpn_dir(&gw), Some(&dir)).unwrap();
+        assert!(files.crl.public);
+        assert_eq!(files.crl.path, dir.join(CRL));
+        assert_eq!(mode(&base), 0o755);
+        assert_eq!(mode(&dir), 0o755);
+        assert_eq!(mode(&files.crl.path), 0o644);
+        assert_eq!(std::fs::read(&files.crl.path).unwrap(), std::fs::read(pki.dir.join(CRL)).unwrap());
+        // Only the list is public.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [CRL]);
+        assert!(!files.dir.join(CRL).exists(), "no second, stale copy next to the keys");
+        assert_eq!(mode(&files.dir), 0o700);
+        assert_eq!(mode(&files.key), 0o600);
+        // A revocation replaces it with the same mode.
+        issue_device(&pki, "phone", 30).unwrap();
+        revoke_device(&pki, "phone").unwrap();
+        assert!(sync_staged_crl(&pki, &files.crl).unwrap().1);
+        assert_eq!(mode(&files.crl.path), 0o644);
+        // A list whose mode was tightened by hand is put right.
+        std::fs::set_permissions(&files.crl.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(sync_staged_crl(&pki, &files.crl).unwrap().1);
+        assert_eq!(mode(&files.crl.path), 0o644);
+        // A symlink where the directory should be is refused.
+        let trap = tmp.path().join("run2");
+        std::fs::create_dir(&trap).unwrap();
+        let link = trap.join("abc");
+        std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+        assert!(prepare_public_crl_dir(&link).is_err());
+        assert!(owns_pki(&pki));
+    }
+
+    /// The same question put to OpenSSL, the TLS library a stock `openvpn`
+    /// is usually built with: `openssl verify -crl_check` with the CA and
+    /// the list. Linux only, like the gateway. Skipped (with a note) where
+    /// there is no `openssl` binary.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn openssl_accepts_the_list_and_refuses_only_the_revoked_certificate() {
+        let have_openssl = std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !have_openssl {
+            eprintln!("skipped: no `openssl` binary on this host");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let pki = load_or_create_pki(&tmp.path().join("pki")).unwrap();
+        let (phone, _) = issue_device(&pki, "phone", 30).unwrap();
+        let (laptop, _) = issue_device(&pki, "laptop", 30).unwrap();
+        let cert_file = |name: &str, pem: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, pem).unwrap();
+            path
+        };
+        let phone_crt = cert_file("phone.crt", &phone.certificate_pem);
+        let laptop_crt = cert_file("laptop.crt", &laptop.certificate_pem);
+        let verify = |cert: &Path| {
+            let out = std::process::Command::new("openssl")
+                .args(["verify", "-crl_check", "-purpose", "sslclient", "-CAfile"])
+                .arg(pki.dir.join(CA_CERT))
+                .arg("-CRLfile")
+                .arg(pki.dir.join(CRL))
+                .arg(cert)
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            (out.status.success(), text)
+        };
+        // The empty list: OpenSSL reads it, checks its signature against
+        // the CA, and accepts both devices.
+        for cert in [&phone_crt, &laptop_crt] {
+            let (ok, text) = verify(cert);
+            assert!(ok, "accepted with the empty list: {text}");
+        }
+        revoke_device(&pki, "phone").unwrap();
+        let (ok, text) = verify(&phone_crt);
+        assert!(!ok && text.contains("certificate revoked"), "{text}");
+        let (ok, text) = verify(&laptop_crt);
+        assert!(ok, "the other device: {text}");
+        // Issued again: accepted; the old certificate stays revoked.
+        let (again, _) = issue_device(&pki, "phone", 30).unwrap();
+        let (ok, text) = verify(&cert_file("phone2.crt", &again.certificate_pem));
+        assert!(ok, "the re-issued profile: {text}");
+        assert!(!verify(&phone_crt).0);
+        // The list as OpenSSL prints it: issued by this CA, a far "next
+        // update", and one revoked serial.
+        let out = std::process::Command::new("openssl")
+            .args(["crl", "-noout", "-text", "-in"])
+            .arg(pki.dir.join(CRL))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("c0mpute Scallion OpenVPN gateway CA"), "{text}");
+        assert_eq!(text.matches("Serial Number:").count(), 1, "{text}");
     }
 
     fn pem_body(pem: &str) -> Vec<u8> {
