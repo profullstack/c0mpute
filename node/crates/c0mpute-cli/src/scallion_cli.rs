@@ -20,7 +20,8 @@
 //! `openvpn` is the EXPERIMENTAL, opt-in OpenVPN entry gateway
 //! (`c0mpute_core::scallion_openvpn`): `on`/`off` opt in or out, `serve`
 //! runs it in the foreground (Linux; supervises a stock `openvpn` it finds,
-//! never installs one), `profile` issues a per-device `.ovpn`, `status`,
+//! never installs one), `profile` issues a per-device `.ovpn`, `devices`
+//! lists them, `revoke` cuts one device off (new connections only), `status`,
 //! `stop` and `reset`. The gateway sees its clients' IP addresses; not a VPN
 //! product, no anonymity claim.
 
@@ -169,8 +170,26 @@ pub enum OpenvpnCmd {
     },
     /// Stop a running `c0mpute scallion openvpn serve`.
     Stop,
+    /// List the device profiles this gateway issued: name, serial, expiry,
+    /// and whether each is revoked.
+    Devices {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cut one device off: revoke every certificate issued under its name.
+    /// The gateway CA signs a new revocation list and a running gateway
+    /// uses it for new connections within about a second, without a
+    /// restart. A session that is already connected is NOT dropped (see
+    /// the note this prints). Other devices are not affected. A profile
+    /// issued for the same name afterwards works.
+    Revoke {
+        /// The device name the profile was issued with (`--name`).
+        #[arg(long)]
+        name: String,
+    },
     /// Delete the gateway's CA and server key. Every profile issued so far
-    /// stops working; the next `serve` or `profile` makes a new CA.
+    /// stops working; the next `serve` or `profile` makes a new CA. To cut
+    /// off one device only, use `revoke`.
     Reset {
         /// Confirm.
         #[arg(long)]
@@ -449,10 +468,13 @@ fn print_client_status(status: Option<&serde_json::Value>) {
     }
     let circuits = socks["circuits"].as_array().cloned().unwrap_or_default();
     println!(
-        "  circuits: {} ({} built on a ranked path, {} rotated out)",
+        "  circuits: {} of at most {} ({} built on a ranked path, {} rotated out), {} isolation key(s), at most {} circuit(s) a key",
         circuits.len(),
+        socks["max_circuits"].as_u64().unwrap_or(0),
         socks["circuits_ranked"].as_u64().unwrap_or(0),
-        socks["circuits_rotated"].as_u64().unwrap_or(0)
+        socks["circuits_rotated"].as_u64().unwrap_or(0),
+        socks["isolation_keys"].as_u64().unwrap_or(0),
+        socks["max_circuits_per_key"].as_u64().unwrap_or(0)
     );
     for c in &circuits {
         let path: Vec<&str> = c["path"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
@@ -587,7 +609,11 @@ async fn run_openvpn(cmd: OpenvpnCmd, config_path: &Path) -> Result<()> {
             let info = gateway::prerequisites_json(openvpn.as_deref(), cfg.scallion.openvpn_gateway);
             let running = gateway::read_status(&dir);
             let socks = client::read_status(&gateway::client_dir(&dir));
-            let issued = gateway::load_pki(&gateway::pki_dir(&dir)).map(|p| gateway::issued_devices(&p)).unwrap_or_default();
+            let pki = gateway::load_pki(&gateway::pki_dir(&dir)).ok();
+            let issued = pki.as_ref().map(gateway::issued_devices).unwrap_or_default();
+            // `None`: no PKI yet. `Err`: the revocation record is unreadable.
+            let devices = pki.as_ref().map(gateway::device_list).transpose().map_err(|e| format!("{e:#}"));
+            let crl = pki.as_ref().and_then(|p| gateway::crl_info(p).ok());
             if json {
                 let out = serde_json::json!({
                     "prerequisites": info,
@@ -596,6 +622,15 @@ async fn run_openvpn(cmd: OpenvpnCmd, config_path: &Path) -> Result<()> {
                     "gateway": running.unwrap_or_else(|| serde_json::json!({"running": false})),
                     "socks_client": socks,
                     "devices_issued": issued.iter().map(|d| serde_json::json!({"name": d.name, "not_after_unix": d.not_after_unix})).collect::<Vec<_>>(),
+                    // Every issued certificate with its serial and whether it
+                    // is revoked; an error string if the record is unreadable.
+                    "devices": match &devices {
+                        Ok(list) => serde_json::json!(list.clone().unwrap_or_default()),
+                        Err(e) => serde_json::json!({"error": e}),
+                    },
+                    // The revocation list in the PKI. A running gateway
+                    // reports the one openvpn reads under gateway.crl.
+                    "crl": crl,
                     "production_ready": false,
                 });
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -605,6 +640,19 @@ async fn run_openvpn(cmd: OpenvpnCmd, config_path: &Path) -> Result<()> {
             print_gateway_prereqs(&info);
             println!("  configured: {} port {}", cfg.scallion.openvpn_proto.as_str(), cfg.scallion.openvpn_port);
             println!("  device profiles issued: {}", issued.len());
+            match &devices {
+                Ok(Some(list)) => {
+                    let count = |state: &str| list.iter().filter(|d| d.state == state).count();
+                    println!(
+                        "  device certificates: {} active, {} revoked, {} expired (`c0mpute scallion openvpn devices` lists them)",
+                        count("active"),
+                        count("revoked"),
+                        count("expired")
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => println!("  device certificates: the revocation record cannot be read ({e})"),
+            }
             match &running {
                 None => println!("  not running (`c0mpute scallion openvpn serve` runs it in the foreground)"),
                 Some(s) => {
@@ -626,6 +674,16 @@ async fn run_openvpn(cmd: OpenvpnCmd, config_path: &Path) -> Result<()> {
                         shim["dns_answered"], shim["dns_names_held"], shim["udp_dropped"], shim["ipv6_dropped"], shim["other_dropped"]
                     );
                     println!("  direct fallback: never");
+                    let staged = &s["crl"];
+                    if staged.is_object() {
+                        let current = crl.as_ref().is_some_and(|c| staged["sha256"].as_str() == Some(c.sha256.as_str()));
+                        println!(
+                            "  revocation list in use: #{} ({} revoked){}",
+                            staged["number"],
+                            staged["revoked"],
+                            if current { "" } else { "; a newer list is being picked up" }
+                        );
+                    }
                 }
             }
             if running.is_some() {
@@ -647,6 +705,80 @@ async fn run_openvpn(cmd: OpenvpnCmd, config_path: &Path) -> Result<()> {
             } else {
                 println!("no Scallion OpenVPN entry gateway is running.");
             }
+        }
+        OpenvpnCmd::Devices { json } => {
+            let Ok(pki) = gateway::load_pki(&gateway::pki_dir(&dir)) else {
+                if json {
+                    println!("[]");
+                } else {
+                    println!("This gateway has issued no device profiles (`c0mpute scallion openvpn profile --host <name>`).");
+                }
+                return Ok(());
+            };
+            let list = gateway::device_list(&pki)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(());
+            }
+            if list.is_empty() {
+                println!("This gateway has issued no device profiles (`c0mpute scallion openvpn profile --host <name>`).");
+                return Ok(());
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+            println!("{:<32}  {:<8}  {:<18}  SERIAL", "DEVICE", "STATE", "EXPIRES");
+            for d in &list {
+                let left = d.not_after_unix - now;
+                let expires = if left <= 0 { "expired".to_string() } else { format!("in {} day(s)", (left + 86_399) / 86_400) };
+                println!("{:<32}  {:<8}  {:<18}  {}", d.name, d.state, expires, d.serial);
+            }
+            println!("Revoke one with `c0mpute scallion openvpn revoke --name <device>`. A revoked or expired certificate cannot start a new connection.");
+        }
+        OpenvpnCmd::Revoke { name } => {
+            gateway::check_device_name(&name)?;
+            let pki = gateway::load_pki(&gateway::pki_dir(&dir))
+                .context("this gateway has no CA yet, so it has issued no profile to revoke")?;
+            ensure!(
+                gateway::owns_pki(&pki),
+                "{} belongs to another user: run `revoke` as the user who runs the gateway, so the gateway can still read what this writes",
+                pki.dir.display()
+            );
+            let done = gateway::revoke_device(&pki, &name)?;
+            if done.serials.is_empty() {
+                println!("Device \"{name}\" was already revoked: nothing changed (revocation list #{}).", done.crl.number);
+            } else {
+                println!(
+                    "Revoked device \"{name}\": {} certificate(s) (serial {}). Revocation list #{} now names {} certificate(s).",
+                    done.serials.len(),
+                    done.serials.join(", "),
+                    done.crl.number,
+                    done.crl.revoked
+                );
+            }
+            // A running gateway stages the new list on its one-second tick;
+            // wait until its status reports this exact list.
+            if gateway::read_status(&dir).is_some() {
+                let mut loaded = false;
+                for _ in 0..50 {
+                    let in_use = gateway::read_status(&dir).and_then(|s| s["crl"]["sha256"].as_str().map(str::to_string));
+                    if in_use.as_deref() == Some(done.crl.sha256.as_str()) {
+                        loaded = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                ensure!(
+                    loaded,
+                    "the running gateway did not report the new revocation list within 5 seconds. The revocation is recorded, but do not rely on it until `c0mpute scallion openvpn status` shows revocation list #{} in use, or restart the gateway.",
+                    done.crl.number
+                );
+                println!("  The running gateway now checks this list: a new connection with a revoked certificate is refused.");
+            } else {
+                println!("  No gateway is running; the next `c0mpute scallion openvpn serve` starts with this list.");
+            }
+            println!("  A session that is already connected is NOT dropped by this: OpenVPN checks the list when a TLS");
+            println!("  handshake starts, not on an established session. To end such a session now, restart the gateway");
+            println!("  (`c0mpute scallion openvpn stop`, then `serve`); every device reconnects and the revoked one is refused.");
+            println!("  Other devices keep working. `c0mpute scallion openvpn profile --name {name} ...` issues a new certificate that works.");
         }
         OpenvpnCmd::Reset { yes } => {
             ensure!(yes, "this deletes the gateway's CA: every issued profile stops working. Pass --yes to confirm.");
@@ -992,12 +1124,16 @@ mod tests {
             vec!["scallion", "openvpn", "profile", "--host", "gw.example.org", "--name", "phone"],
             vec!["scallion", "openvpn", "status", "--json"],
             vec!["scallion", "openvpn", "stop"],
+            vec!["scallion", "openvpn", "devices"],
+            vec!["scallion", "openvpn", "devices", "--json"],
+            vec!["scallion", "openvpn", "revoke", "--name", "phone"],
             vec!["scallion", "openvpn", "reset", "--yes"],
         ] {
             assert!(TestRoot::try_parse_from(args.clone()).is_ok(), "{args:?}");
         }
         assert!(TestRoot::try_parse_from(["scallion", "relay", "maybe"]).is_err());
         assert!(TestRoot::try_parse_from(["scallion", "openvpn", "profile"]).is_err(), "profile needs --host");
+        assert!(TestRoot::try_parse_from(["scallion", "openvpn", "revoke"]).is_err(), "revoke needs --name");
         assert!(TestRoot::try_parse_from(["scallion", "openvpn", "on", "--proto", "icmp"]).is_err());
         assert!(TestRoot::try_parse_from(["scallion", "exit"]).is_err());
         assert!(TestRoot::try_parse_from(["scallion", "exit", "on", "--ports", "http"]).is_err());

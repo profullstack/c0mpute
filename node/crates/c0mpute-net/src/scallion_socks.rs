@@ -3,16 +3,24 @@
 //!
 //! - Binds loopback only ([`require_loopback`]); a non-loopback address is
 //!   refused before anything is bound.
-//! - Speaks SOCKS5 `CONNECT` (RFC 1928) with no authentication, to a domain
-//!   name, an IPv4 or an IPv6 address. A domain name is sent to the exit as
-//!   is: this side never resolves it, so no DNS query leaves the client.
-//!   `BIND` and `UDP ASSOCIATE` are refused (reply 7).
+//! - Speaks SOCKS5 `CONNECT` (RFC 1928) to a domain name, an IPv4 or an IPv6
+//!   address. A domain name is sent to the exit as is: this side never
+//!   resolves it, so no DNS query leaves the client. `BIND` and
+//!   `UDP ASSOCIATE` are refused (reply 7).
+//! - Stream isolation by SOCKS credentials, the way Tor does it. An app may
+//!   offer the username/password method (RFC 1929). The credentials are
+//!   never checked: any pair is accepted, and it only names an isolation
+//!   key ([`Isolation`]). Streams with different keys never share a
+//!   circuit. Apps that use no authentication all share one key. The key
+//!   stays in this process: it is hashed on arrival, never logged, never in
+//!   the status, and never sent to a relay.
 //! - Fails closed. With no eligible path (no relays, no exit that allows the
 //!   port, fewer than three distinct peers) the request is refused with
 //!   reply 3 and nothing is connected; there is no direct connection, ever.
 //!   A refused or failed stream is never retried outside the circuit.
 //! - Bounded: concurrent streams, connections still in the SOCKS handshake,
-//!   circuits, streams per circuit, and buffers (one cell per direction plus
+//!   circuits (all keys together, and per isolation key), streams per
+//!   circuit, and buffers (one cell per direction plus
 //!   the stream window of [`STREAM_WINDOW`] cells). A stream ends when
 //!   either side closes; there is no half-close.
 //!
@@ -48,6 +56,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail, ensure};
 use rand::seq::SliceRandom;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -66,6 +75,9 @@ pub const DEFAULT_SOCKS_PORT: u16 = 9150;
 
 const SOCKS_VERSION: u8 = 5;
 const METHOD_NO_AUTH: u8 = 0x00;
+const METHOD_USER_PASS: u8 = 0x02;
+/// The version byte of the RFC 1929 username/password exchange.
+const USER_PASS_VERSION: u8 = 1;
 const METHOD_NONE_ACCEPTABLE: u8 = 0xFF;
 const CMD_CONNECT: u8 = 1;
 const ATYP_IPV4: u8 = 1;
@@ -128,8 +140,16 @@ pub struct SocksLimits {
     /// Connections still in the SOCKS greeting or request. More are closed
     /// at once.
     pub max_pending: usize,
-    /// Circuits held open at once.
+    /// Circuits held open at once, all isolation keys together. This is
+    /// what bounds the load one client puts on relays however many keys
+    /// its apps present; it must stay at or under what a guard allows one
+    /// peer ([`LinkLimits::max_circuits_per_peer`]).
     pub max_circuits: usize,
+    /// Circuits one isolation key may hold at once (at most
+    /// `max_circuits`). A key at this limit that needs another circuit
+    /// gives up one of its own idle circuits or is refused; it never takes
+    /// a stream slot on another key's circuit.
+    pub max_circuits_per_key: usize,
     /// Streams per circuit, at most what a relay allows
     /// ([`LinkLimits::max_streams_per_circuit`]).
     pub streams_per_circuit: usize,
@@ -148,6 +168,7 @@ impl Default for SocksLimits {
             max_streams: 4 * per_circuit,
             max_pending: 64,
             max_circuits: 4,
+            max_circuits_per_key: 4,
             streams_per_circuit: per_circuit,
             handshake_timeout: Duration::from_secs(10),
             build_timeout: Duration::from_secs(20),
@@ -209,6 +230,10 @@ pub struct CircuitStatus {
     pub chosen: String,
     /// Past its lifetime: takes no new streams, closes after its last one.
     pub retired: bool,
+    /// Whether the circuit belongs to an isolation key an app named with
+    /// SOCKS credentials (`false`: the key shared by apps that sent none).
+    /// The key itself is never shown.
+    pub isolated: bool,
 }
 
 /// What a running client reports.
@@ -217,6 +242,10 @@ pub struct SocksStatus {
     pub listen: String,
     pub streams: usize,
     pub max_streams: usize,
+    pub max_circuits: usize,
+    pub max_circuits_per_key: usize,
+    /// Distinct isolation keys among the open circuits (a count only).
+    pub isolation_keys: usize,
     pub circuits: Vec<CircuitStatus>,
     pub streams_opened: u64,
     /// Refused by the exit, by a limit, or failed to open.
@@ -254,8 +283,46 @@ fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Which streams may share a circuit: only those with the same key.
+///
+/// `Shared` is every app that used no authentication. `Key` is a SHA-256
+/// of the username and password an app sent (RFC 1929), so the credentials
+/// themselves are not kept. A key is compared, never checked against
+/// anything: it is not authentication. It is used only to pick a circuit
+/// in this process and is never logged, reported or sent to a relay.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Isolation {
+    Shared,
+    Key([u8; 32]),
+}
+
+impl Isolation {
+    /// The key for one username and password. Lengths are part of the
+    /// hash, so ("ab", "c") and ("a", "bc") differ.
+    pub fn from_credentials(username: &[u8], password: &[u8]) -> Self {
+        let mut h = Sha256::new();
+        h.update(b"c0mpute scallion socks isolation v1");
+        h.update((username.len() as u64).to_be_bytes());
+        h.update(username);
+        h.update((password.len() as u64).to_be_bytes());
+        h.update(password);
+        Self::Key(h.finalize().into())
+    }
+}
+
+/// Never prints the key.
+impl std::fmt::Debug for Isolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Shared => "Isolation::Shared",
+            Self::Key(_) => "Isolation::Key(..)",
+        })
+    }
+}
+
 struct Pooled {
     id: u64,
+    key: Isolation,
     session: Arc<Session>,
     path: Arc<Vec<String>>,
     exit_ports: Vec<u16>,
@@ -335,6 +402,7 @@ impl SocksHandle {
             .iter()
             .filter(|c| c.session.is_open())
             .map(|c| CircuitStatus {
+                isolated: c.key != Isolation::Shared,
                 id: c.id,
                 hops: c.path.len(),
                 path: c.path.to_vec(),
@@ -356,6 +424,14 @@ impl SocksHandle {
             listen: s.listen.to_string(),
             streams: s.limits.max_streams.saturating_sub(s.streams.available_permits()),
             max_streams: s.limits.max_streams,
+            max_circuits: s.limits.max_circuits,
+            max_circuits_per_key: s.per_key(),
+            isolation_keys: {
+                let pool = s.lock_pool();
+                let keys: std::collections::HashSet<&Isolation> =
+                    pool.iter().filter(|c| c.session.is_open()).map(|c| &c.key).collect();
+                keys.len()
+            },
             circuits,
             streams_opened: load(&s.counters.streams_opened),
             streams_refused: load(&s.counters.streams_refused),
@@ -382,7 +458,10 @@ impl Drop for SocksHandle {
 /// built on demand from `options.relays` through `net`.
 pub async fn start_socks(net: Arc<Libp2pNetwork>, options: SocksOptions) -> Result<SocksHandle> {
     require_loopback(&options.listen)?;
-    ensure!(options.limits.max_streams > 0 && options.limits.max_circuits > 0, "Scallion SOCKS limits must be positive");
+    ensure!(
+        options.limits.max_streams > 0 && options.limits.max_circuits > 0 && options.limits.max_circuits_per_key > 0,
+        "Scallion SOCKS limits must be positive"
+    );
     let listener = TcpListener::bind(options.listen).await?;
     let listen = listener.local_addr()?;
     // Checked again on the bound address, in case the OS chose otherwise.
@@ -475,14 +554,20 @@ impl Shared {
         self.limits.streams_per_circuit.clamp(1, LinkLimits::default().max_streams_per_circuit)
     }
 
-    /// A slot on an open, unretired circuit whose exit allows `port`, if
-    /// one has room. A retired circuit never takes a new stream.
-    fn existing(&self, port: u16) -> Option<Slot> {
+    fn per_key(&self) -> usize {
+        self.limits.max_circuits_per_key.clamp(1, self.limits.max_circuits.max(1))
+    }
+
+    /// A slot on an open, unretired circuit of isolation key `key` whose
+    /// exit allows `port`, if one has room. A retired circuit never takes a
+    /// new stream, and neither does a circuit of any other key.
+    fn existing(&self, key: &Isolation, port: u16) -> Option<Slot> {
         self.reap();
         let per = self.per_circuit();
         let pool = self.lock_pool();
         let c = pool.iter().find(|c| {
-            c.session.is_open()
+            c.key == *key
+                && c.session.is_open()
                 && !c.retired(self.lifetime)
                 && c.exit_ports.contains(&port)
                 && c.streams.load(Ordering::Relaxed) < per
@@ -491,12 +576,47 @@ impl Shared {
         Some(Slot { session: c.session.clone(), streams: c.streams.clone(), path: c.path.clone() })
     }
 
-    async fn circuit_for(&self, port: u16) -> std::result::Result<Slot, NoCircuit> {
-        if let Some(slot) = self.existing(port) {
+    /// Make room in the pool for one more circuit of `key`, or say there
+    /// is none. Only a circuit with no stream is ever dropped.
+    ///
+    /// A key at its own limit gives up one of its own idle circuits. When
+    /// the pool is full, the idle circuit to go is one of the key that
+    /// holds the most circuits (the oldest of them), so a key with several
+    /// circuits makes way before a key with one. With no idle circuit to
+    /// drop the request is refused: it is never put on another key's
+    /// circuit and never connected directly.
+    fn make_room(pool: &mut Vec<Pooled>, key: &Isolation, max_total: usize, max_per_key: usize) -> bool {
+        let victim = {
+            let view: &[Pooled] = pool;
+            let idle = |c: &Pooled| c.streams.load(Ordering::Relaxed) == 0;
+            let held = |k: &Isolation| view.iter().filter(|c| c.key == *k).count();
+            if held(key) >= max_per_key {
+                match view.iter().position(|c| c.key == *key && idle(c)) {
+                    Some(i) => Some(i),
+                    None => return false,
+                }
+            } else if view.len() < max_total {
+                None
+            } else {
+                // Most circuits first; among those, the oldest in the pool.
+                match (0..view.len()).filter(|&i| idle(&view[i])).max_by_key(|&i| (held(&view[i].key), std::cmp::Reverse(i))) {
+                    Some(i) => Some(i),
+                    None => return false,
+                }
+            }
+        };
+        if let Some(i) = victim {
+            pool.remove(i);
+        }
+        true
+    }
+
+    async fn circuit_for(&self, key: &Isolation, port: u16) -> std::result::Result<Slot, NoCircuit> {
+        if let Some(slot) = self.existing(key, port) {
             return Ok(slot);
         }
         let _building = self.building.lock().await;
-        if let Some(slot) = self.existing(port) {
+        if let Some(slot) = self.existing(key, port) {
             return Ok(slot);
         }
         let local = self.net.peer_id().to_string();
@@ -513,13 +633,8 @@ impl Shared {
         {
             // Make room: drop an idle circuit, or refuse.
             let mut pool = self.lock_pool();
-            if pool.len() >= self.limits.max_circuits {
-                match pool.iter().position(|c| c.streams.load(Ordering::Relaxed) == 0) {
-                    Some(i) => {
-                        pool.remove(i);
-                    }
-                    None => return Err(NoCircuit::Limit),
-                }
+            if !Self::make_room(&mut pool, key, self.limits.max_circuits, self.per_key()) {
+                return Err(NoCircuit::Limit);
             }
         }
         let mut steps = Vec::with_capacity(HOPS);
@@ -537,6 +652,7 @@ impl Shared {
             bump(&self.counters.circuits_ranked);
         }
         let pooled = Pooled {
+            key: key.clone(),
             id: self.next_circuit.fetch_add(1, Ordering::Relaxed),
             path: Arc::new(circuit.path()),
             session: Arc::new(circuit.into_session()),
@@ -599,9 +715,17 @@ pub enum Request {
     Refuse(Reply),
 }
 
-/// Read the greeting and answer it. `Ok(false)`: no acceptable method was
-/// offered (answered with 0xFF); close.
-pub async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<bool> {
+/// Read the greeting and answer it, and the username/password exchange
+/// (RFC 1929) when the app offered that method. Returns the stream's
+/// isolation key. `Ok(None)`: no acceptable method was offered (answered
+/// with 0xFF); close.
+///
+/// Username/password is chosen whenever it is offered, as Tor does, so an
+/// app that offers both methods gets its own key. Any username and
+/// password are accepted, empty ones included: they are an isolation key,
+/// not a login, and nothing here compares them with anything. They are
+/// hashed at once and not kept, logged or sent anywhere.
+pub async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Option<Isolation>> {
     let mut head = [0u8; 2];
     s.read_exact(&mut head).await?;
     if head[0] != SOCKS_VERSION {
@@ -609,12 +733,29 @@ pub async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<b
     }
     let mut methods = vec![0u8; head[1] as usize];
     s.read_exact(&mut methods).await?;
-    if methods.contains(&METHOD_NO_AUTH) {
+    if methods.contains(&METHOD_USER_PASS) {
+        s.write_all(&[SOCKS_VERSION, METHOD_USER_PASS]).await?;
+        let mut head = [0u8; 2];
+        s.read_exact(&mut head).await?;
+        if head[0] != USER_PASS_VERSION {
+            s.write_all(&[USER_PASS_VERSION, 1]).await?;
+            bail!("bad SOCKS5 username/password version");
+        }
+        let mut username = vec![0u8; head[1] as usize];
+        s.read_exact(&mut username).await?;
+        let mut len = [0u8; 1];
+        s.read_exact(&mut len).await?;
+        let mut password = vec![0u8; len[0] as usize];
+        s.read_exact(&mut password).await?;
+        let key = Isolation::from_credentials(&username, &password);
+        s.write_all(&[USER_PASS_VERSION, 0]).await?;
+        Ok(Some(key))
+    } else if methods.contains(&METHOD_NO_AUTH) {
         s.write_all(&[SOCKS_VERSION, METHOD_NO_AUTH]).await?;
-        Ok(true)
+        Ok(Some(Isolation::Shared))
     } else {
         s.write_all(&[SOCKS_VERSION, METHOD_NONE_ACCEPTABLE]).await?;
-        Ok(false)
+        Ok(None)
     }
 }
 
@@ -686,12 +827,12 @@ async fn refuse(tcp: &mut TcpStream, reply: Reply) {
 
 async fn serve(shared: Arc<Shared>, mut tcp: TcpStream, pending: tokio::sync::OwnedSemaphorePermit) {
     let handshake = async {
-        if !negotiate(&mut tcp).await? {
-            return Ok::<Option<Request>, anyhow::Error>(None);
-        }
-        read_request(&mut tcp).await.map(Some)
+        let Some(key) = negotiate(&mut tcp).await? else {
+            return Ok::<Option<(Isolation, Request)>, anyhow::Error>(None);
+        };
+        read_request(&mut tcp).await.map(|r| Some((key, r)))
     };
-    let request = match tokio::time::timeout(shared.limits.handshake_timeout, handshake).await {
+    let (key, request) = match tokio::time::timeout(shared.limits.handshake_timeout, handshake).await {
         Ok(Ok(Some(r))) => r,
         _ => return,
     };
@@ -717,7 +858,7 @@ async fn serve(shared: Arc<Shared>, mut tcp: TcpStream, pending: tokio::sync::Ow
         refuse(&mut tcp, Reply::GeneralFailure).await;
         return;
     }
-    let slot = match shared.circuit_for(target.port).await {
+    let slot = match shared.circuit_for(&key, target.port).await {
         Ok(slot) => slot,
         Err(why) => {
             let reply = match why {
@@ -813,4 +954,4 @@ async fn pump(tcp: TcpStream, stream: ScallionStream, meter: Option<Arc<Meter>>,
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

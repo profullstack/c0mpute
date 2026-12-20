@@ -13,7 +13,7 @@ use crate::scallion_link::tests::{ALL_ROLES, GUARD_MIDDLE, TIMEOUT, TestRelay, m
 use crate::scallion_stream::{ExitConnector, ExitIo, ExitService};
 
 /// A public-looking name only the exit's resolver knows.
-const ECHO_HOST: &str = "echo.scallion-socks.example";
+pub(crate) const ECHO_HOST: &str = "echo.scallion-socks.example";
 /// A name the exit's resolver answers with a loopback address.
 const LOOPBACK_HOST: &str = "loopback.scallion-socks.example";
 /// A name the exit's resolver cannot resolve.
@@ -69,23 +69,23 @@ async fn echo_server() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, accepted)
 }
 
-struct World {
-    client: Arc<Libp2pNetwork>,
+pub(crate) struct World {
+    pub(crate) client: Arc<Libp2pNetwork>,
     _nets: Vec<Arc<Libp2pNetwork>>,
-    relays: Vec<TestRelay>,
-    echo: SocketAddr,
-    echo_accepted: Arc<AtomicUsize>,
-    resolved: Arc<Mutex<Vec<String>>>,
-    connects: Arc<AtomicUsize>,
+    pub(crate) relays: Vec<TestRelay>,
+    pub(crate) echo: SocketAddr,
+    pub(crate) echo_accepted: Arc<AtomicUsize>,
+    pub(crate) resolved: Arc<Mutex<Vec<String>>>,
+    pub(crate) connects: Arc<AtomicUsize>,
 }
 
 impl World {
-    fn source(&self) -> RelaySource {
+    pub(crate) fn source(&self) -> RelaySource {
         let relays: Vec<VerifiedRelay> = self.relays.iter().map(|r| r.verified.clone()).collect();
         Arc::new(move || relays.clone())
     }
 
-    async fn socks(&self, limits: SocksLimits) -> SocksHandle {
+    pub(crate) async fn socks(&self, limits: SocksLimits) -> SocksHandle {
         socks_with(&self.client, limits, self.source()).await
     }
 }
@@ -102,7 +102,7 @@ async fn socks_paths(net: &Arc<Libp2pNetwork>, limits: SocksLimits, relays: Rela
 /// A client and three relays, meshed. With `exit`, the third is an exit
 /// allowing only the echo server's port; without, all three are guard and
 /// middle only.
-async fn world(name: &str, exit: bool) -> World {
+pub(crate) async fn world(name: &str, exit: bool) -> World {
     let (echo, echo_accepted) = echo_server().await;
     let client = node(&format!("socks-{name}-client")).await;
     let guard = node(&format!("socks-{name}-guard")).await;
@@ -138,11 +138,35 @@ enum Dest<'a> {
 
 /// Greet, send one request, return the connection and the reply code.
 async fn socks_request(proxy: SocketAddr, cmd: u8, dest: Dest<'_>, port: u16) -> (TcpStream, u8) {
+    socks_request_as(proxy, None, cmd, dest, port).await
+}
+
+/// [`socks_request`], with a username and password (RFC 1929) when `creds`
+/// is given: the app's stream isolation key.
+async fn socks_request_as(proxy: SocketAddr, creds: Option<(&str, &str)>, cmd: u8, dest: Dest<'_>, port: u16) -> (TcpStream, u8) {
     let mut s = TcpStream::connect(proxy).await.unwrap();
-    s.write_all(&[5, 1, 0]).await.unwrap();
     let mut method = [0u8; 2];
-    s.read_exact(&mut method).await.unwrap();
-    assert_eq!(method, [5, 0]);
+    match creds {
+        None => {
+            s.write_all(&[5, 1, 0]).await.unwrap();
+            s.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 0]);
+        }
+        Some((user, pass)) => {
+            // Offer both: username/password is preferred when offered.
+            s.write_all(&[5, 2, 0, 2]).await.unwrap();
+            s.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 2]);
+            let mut auth = vec![1, user.len() as u8];
+            auth.extend_from_slice(user.as_bytes());
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass.as_bytes());
+            s.write_all(&auth).await.unwrap();
+            let mut ok = [0u8; 2];
+            s.read_exact(&mut ok).await.unwrap();
+            assert_eq!(ok, [1, 0], "any credentials are accepted: they are a key, not a login");
+        }
+    }
     let mut req = vec![5, cmd, 0];
     match dest {
         Dest::Name(n) => {
@@ -171,6 +195,10 @@ async fn connect(proxy: SocketAddr, dest: Dest<'_>, port: u16) -> (TcpStream, u8
     socks_request(proxy, 1, dest, port).await
 }
 
+async fn connect_as(proxy: SocketAddr, user: &str, pass: &str, dest: Dest<'_>, port: u16) -> (TcpStream, u8) {
+    socks_request_as(proxy, Some((user, pass)), 1, dest, port).await
+}
+
 async fn echoes(s: &mut TcpStream, payload: &[u8]) {
     s.write_all(payload).await.unwrap();
     let mut back = vec![0u8; payload.len()];
@@ -178,7 +206,7 @@ async fn echoes(s: &mut TcpStream, payload: &[u8]) {
     assert_eq!(back, payload);
 }
 
-async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+pub(crate) async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
     for _ in 0..100 {
         if ok() {
             return;
@@ -307,7 +335,8 @@ async fn non_loopback_binds_are_refused() {
 
 /// UDP ASSOCIATE, BIND, unknown commands and address types are refused
 /// before any path is chosen; an app without the no-auth method is turned
-/// away at the greeting.
+/// away at the greeting (username/password is accepted since stream
+/// isolation, so the method offered here is one this client does not speak).
 #[tokio::test]
 async fn udp_associate_and_bind_are_refused() {
     let net = node("socks-cmds").await;
@@ -332,14 +361,18 @@ async fn udp_associate_and_bind_are_refused() {
     let mut reply = [0u8; 10];
     s.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply[1], Reply::AddressTypeNotSupported.code());
-    // Username/password only: no acceptable method.
+    // Neither no-auth nor username/password (GSSAPI only): no acceptable
+    // method.
     let mut s = TcpStream::connect(proxy).await.unwrap();
-    s.write_all(&[5, 1, 2]).await.unwrap();
+    s.write_all(&[5, 1, 1]).await.unwrap();
     s.read_exact(&mut m).await.unwrap();
     assert_eq!(m, [5, 0xFF]);
+    // A refused command is refused the same way after credentials.
+    let (_s, code) = socks_request_as(proxy, Some(("app", "x")), 3, Dest::Name(ECHO_HOST), 443).await;
+    assert_eq!(code, Reply::CommandNotSupported.code());
 
     let status = socks.status();
-    assert_eq!(status.commands_refused, 4, "{status:?}");
+    assert_eq!(status.commands_refused, 5, "{status:?}");
     assert_eq!((status.no_path, status.circuits_built), (0, 0));
     assert_eq!(picked.load(Ordering::SeqCst), 0, "a refused command reached path selection");
 }
@@ -774,6 +807,157 @@ async fn the_meter_gates_streams_and_counts_bytes_to_their_path() {
     let (_t, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
     assert_eq!(code, Reply::GeneralFailure.code(), "the grant is spent");
     assert_eq!(socks.status().over_allowance, 2);
+}
+
+/// Stream isolation: streams with different SOCKS credentials never share a
+/// circuit, streams with the same credentials do, and apps that send none
+/// share one key of their own. Every circuit still starts at the one
+/// pinned guard.
+#[tokio::test]
+async fn different_socks_credentials_never_share_a_circuit() {
+    let w = world("isolate", true).await;
+    let socks = w.socks(SocksLimits::default()).await;
+    let proxy = socks.local_addr();
+    let port = w.echo.port();
+    let by_id = |id: u64| socks.status().circuits.into_iter().find(|c| c.id == id).unwrap();
+    let newest = || socks.status().circuits.into_iter().max_by_key(|c| c.id).unwrap();
+
+    let (mut a1, code) = connect_as(proxy, "alice", "one", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let alice = newest().id;
+    let (mut b1, code) = connect_as(proxy, "bob", "one", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let bob = newest().id;
+    assert_ne!(alice, bob, "a different username is a different circuit");
+    // Same username, different password: a different key too.
+    let (mut a_other, code) = connect_as(proxy, "alice", "two", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let alice_two = newest().id;
+    assert!(alice_two != alice && alice_two != bob);
+    // No credentials: the shared key, a circuit of its own.
+    let (mut plain1, code) = connect(proxy, Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let shared = newest().id;
+    assert!(![alice, bob, alice_two].contains(&shared));
+    assert_eq!(socks.status().circuits_built, 4);
+
+    // The same key again: the circuit it already has, nothing new built.
+    let (mut a2, code) = connect_as(proxy, "alice", "one", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let (mut plain2, code) = connect(proxy, Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let status = socks.status();
+    assert_eq!(status.circuits_built, 4, "{status:?}");
+    assert_eq!(status.isolation_keys, 4);
+    assert_eq!((by_id(alice).streams, by_id(bob).streams, by_id(alice_two).streams, by_id(shared).streams), (2, 1, 1, 2));
+    assert!(by_id(alice).isolated && by_id(bob).isolated && !by_id(shared).isolated);
+    // Guard pinning is shared by every key.
+    let guards: std::collections::HashSet<String> = status.circuits.iter().map(|c| c.path[0].clone()).collect();
+    assert_eq!(guards.len(), 1, "{guards:?}");
+    for s in [&mut a1, &mut b1, &mut a_other, &mut plain1, &mut a2, &mut plain2] {
+        echoes(s, b"isolated").await;
+    }
+    // The credentials are in no status field and no debug output.
+    let json = serde_json::to_string(&status).unwrap();
+    for secret in ["alice", "bob", "\"one\"", "\"two\""] {
+        assert!(!json.contains(secret), "{json}");
+    }
+    let key = Isolation::from_credentials(b"alice", b"one");
+    assert_eq!(format!("{key:?}"), "Isolation::Key(..)");
+    assert_ne!(Isolation::from_credentials(b"ab", b"c"), Isolation::from_credentials(b"a", b"bc"));
+    assert_ne!(Isolation::from_credentials(b"", b""), Isolation::Shared);
+}
+
+/// The circuit limits with isolation keys: a key at its own limit is
+/// refused rather than put on another key's circuit that has room, the
+/// total holds however many keys are presented, and an idle circuit makes
+/// way for a key that has none.
+#[tokio::test]
+async fn circuit_limits_hold_per_key_and_in_total_and_fail_closed() {
+    let w = world("isocap", true).await;
+    let limits = SocksLimits { max_circuits: 2, max_circuits_per_key: 1, streams_per_circuit: 2, ..SocksLimits::default() };
+    let socks = w.socks(limits).await;
+    let proxy = socks.local_addr();
+    let port = w.echo.port();
+    let general_failure = Reply::GeneralFailure.code();
+
+    // k1 fills its one circuit; k2 has a circuit with a free slot.
+    let (mut k1a, code) = connect_as(proxy, "k1", "", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let (mut k1b, code) = connect_as(proxy, "k1", "", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let (mut k2a, code) = connect_as(proxy, "k2", "", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0);
+    let status = socks.status();
+    assert_eq!((status.circuits_built, status.circuits.len()), (2, 2), "{status:?}");
+    let mut loads: Vec<usize> = status.circuits.iter().map(|c| c.streams).collect();
+    loads.sort();
+    assert_eq!(loads, [1, 2]);
+
+    // k1 is at its limit with no idle circuit: refused, although k2's
+    // circuit has room. Nothing is built, nothing reaches the destination.
+    let accepted = w.echo_accepted.load(Ordering::SeqCst);
+    let (_s, code) = connect_as(proxy, "k1", "", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, general_failure, "over the per-key limit");
+    // A third and a fourth key, and the shared key: the pool is full and
+    // every circuit is busy, so each is refused.
+    for user in ["k3", "k4"] {
+        let (_s, code) = connect_as(proxy, user, "", Dest::Name(ECHO_HOST), port).await;
+        assert_eq!(code, general_failure, "{user}: over the total");
+    }
+    let (_s, code) = connect(proxy, Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, general_failure, "the shared key gets no slot on a keyed circuit");
+    let status = socks.status();
+    assert_eq!((status.circuits_built, status.circuits.len()), (2, 2), "{status:?}");
+    assert_eq!(status.streams_refused, 4);
+    let mut loads: Vec<usize> = status.circuits.iter().map(|c| c.streams).collect();
+    loads.sort();
+    assert_eq!(loads, [1, 2], "no refused stream landed on another key's circuit");
+    assert_eq!(w.echo_accepted.load(Ordering::SeqCst), accepted, "a refused stream reached the destination");
+    for r in &w.relays {
+        assert_eq!(r.handle.stats().circuits_built, 2, "many keys built no more circuits at a relay");
+    }
+
+    // k2 goes idle: its circuit makes way for k3.
+    echoes(&mut k2a, b"k2").await;
+    drop(k2a);
+    eventually("k2's stream ended", || socks.status().streams == 2).await;
+    let (mut k3, code) = connect_as(proxy, "k3", "", Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, 0, "an idle circuit of another key is replaced");
+    let status = socks.status();
+    assert_eq!((status.circuits_built, status.circuits.len()), (3, 2), "{status:?}");
+    echoes(&mut k3, b"k3").await;
+    echoes(&mut k1a, b"k1a").await;
+    echoes(&mut k1b, b"k1b").await;
+}
+
+#[test]
+fn default_circuit_limits_fit_what_one_guard_allows_a_peer() {
+    // Every circuit of a client starts at its pinned guard, whatever the
+    // isolation key, so the total must fit the guard's per-peer limit.
+    let l = SocksLimits::default();
+    assert!(l.max_circuits_per_key >= 1 && l.max_circuits_per_key <= l.max_circuits);
+    assert!(l.max_circuits <= LinkLimits::default().max_circuits_per_peer);
+}
+
+/// A username/password exchange with a bad version byte is refused and
+/// nothing is carried.
+#[tokio::test]
+async fn a_malformed_credentials_exchange_is_refused() {
+    let net = node("socks-badauth").await;
+    let socks = socks_with(&net, SocksLimits::default(), Arc::new(Vec::<VerifiedRelay>::new)).await;
+    let mut s = TcpStream::connect(socks.local_addr()).await.unwrap();
+    s.write_all(&[5, 1, 2]).await.unwrap();
+    let mut m = [0u8; 2];
+    s.read_exact(&mut m).await.unwrap();
+    assert_eq!(m, [5, 2]);
+    s.write_all(&[5, 1, b'a', 1, b'b']).await.unwrap();
+    s.read_exact(&mut m).await.unwrap();
+    assert_eq!(m, [1, 1], "failure status");
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(TIMEOUT, s.read_to_end(&mut rest)).await.expect("closed");
+    assert!(rest.is_empty());
+    assert_eq!(socks.status().no_path, 0, "never reached path selection");
 }
 
 // ---------------------------------------------------------------------------

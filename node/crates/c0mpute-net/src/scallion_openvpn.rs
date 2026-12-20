@@ -11,6 +11,13 @@
 //!   flow is closed. There is no other path: this module never opens a
 //!   socket to anything but the loopback SOCKS5 address, checked when the
 //!   shim is built (fail closed, no direct fallback).
+//! - **Each device has its own circuits.** The gateway presents the
+//!   device's tunnel address to the SOCKS5 client as the SOCKS username
+//!   (RFC 1929), which that client treats as a stream isolation key: two
+//!   tunnel addresses never share a circuit. The gateway offers no other
+//!   SOCKS method, so a SOCKS5 client that cannot isolate refuses the flow
+//!   instead of carrying it on a shared circuit. The address never leaves
+//!   this host.
 //! - **DNS** (UDP or TCP port 53, to any address) is answered here, never by
 //!   the host resolver. A name gets a synthetic address from a reserved
 //!   pool ([`FAKE_POOL`]); a TCP connection to that address is sent to the
@@ -45,7 +52,8 @@ use tokio::sync::Semaphore;
 
 use crate::scallion_clients::OpenVpnTransport;
 use crate::scallion_exit::public_ip;
-use crate::scallion_socks::{Target, require_loopback};
+use crate::scallion_link::LinkLimits;
+use crate::scallion_socks::{SocksLimits, Target, require_loopback};
 
 /// The address the gateway pushes as the clients' DNS server. Inside the
 /// synthetic pool, so a client routes it into the tunnel; never allocated
@@ -547,27 +555,105 @@ pub fn decide_udp(dst: SocketAddr) -> UdpAction {
 // SOCKS5 connect (the only way out)
 // ---------------------------------------------------------------------------
 
+/// The SOCKS password the gateway sends next to a device's tunnel address.
+/// It is not a secret and authenticates nothing: the Scallion SOCKS5
+/// client hashes username and password together into an isolation key.
+pub const ISOLATION_PASSWORD: &str = "scallion-openvpn-device";
+
+/// The most circuits a gateway's own SOCKS5 client holds at once, all
+/// devices together. Every circuit of one client starts at the same pinned
+/// guard, and a relay lets one previous hop hold
+/// [`LinkLimits::max_circuits_per_peer`] circuits, so this must not be
+/// larger than that.
+pub const GATEWAY_MAX_CIRCUITS: usize = 16;
+
+/// The limits the gateway starts its own Scallion SOCKS5 client with, sized
+/// for `max_clients` devices.
+///
+/// Each device (isolation key) may hold `GATEWAY_MAX_CIRCUITS / max_clients`
+/// circuits, at least 1 and at most 4, and the total is that times
+/// `max_clients`, at most [`GATEWAY_MAX_CIRCUITS`]. With the default of 8
+/// devices that is 2 circuits a device and 16 in total, so no device can
+/// take a circuit another device is entitled to. With more than 16 devices
+/// the total stays 16 and each device may hold 1: when every circuit is
+/// busy a further device's flows are refused until one is idle. A refused
+/// flow is closed. It is never put on another device's circuit and never
+/// connected directly. The stream limit follows the circuit total.
+pub fn gateway_socks_limits(max_clients: u16) -> SocksLimits {
+    let defaults = SocksLimits::default();
+    let devices = (max_clients as usize).max(1);
+    let total_cap = GATEWAY_MAX_CIRCUITS.min(LinkLimits::default().max_circuits_per_peer);
+    let per_key = (total_cap / devices).clamp(1, 4);
+    let max_circuits = (per_key * devices).min(total_cap);
+    SocksLimits {
+        max_streams: max_circuits * defaults.streams_per_circuit,
+        max_circuits,
+        max_circuits_per_key: per_key,
+        ..defaults
+    }
+}
+
 /// SOCKS5 `CONNECT` through the loopback Scallion client. A name is sent as
-/// a name (ATYP 3), so the exit resolves it.
-pub async fn socks5_connect(proxy: SocketAddr, target: &Target) -> Result<TcpStream> {
+/// a name (ATYP 3), so the exit resolves it. `isolate`: see
+/// [`socks5_handshake`].
+pub async fn socks5_connect(
+    proxy: SocketAddr,
+    target: &Target,
+    isolate: Option<&str>,
+) -> Result<TcpStream> {
     require_loopback(&proxy)?;
     let mut s = TcpStream::connect(proxy)
         .await
         .with_context(|| format!("reach the Scallion SOCKS5 client at {proxy}"))?;
-    socks5_handshake(&mut s, target).await?;
+    socks5_handshake(&mut s, target, isolate).await?;
     Ok(s)
 }
 
-/// The client side of a SOCKS5 no-auth `CONNECT` on an open stream.
+/// The client side of a SOCKS5 `CONNECT` on an open stream.
+///
+/// With `isolate`, only the username/password method (RFC 1929) is offered
+/// and `isolate` is sent as the username with [`ISOLATION_PASSWORD`]: the
+/// Scallion SOCKS5 client uses the pair as a stream isolation key. A proxy
+/// that does not take that method refuses, and so does this function:
+/// there is no fallback to the no-auth method, which would share circuits.
+/// Without `isolate`, the no-auth method is used.
 pub async fn socks5_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     target: &Target,
+    isolate: Option<&str>,
 ) -> Result<()> {
     ensure!(target.port != 0, "port 0");
-    s.write_all(&[5, 1, 0]).await?;
     let mut method = [0u8; 2];
-    s.read_exact(&mut method).await?;
-    ensure!(method == [5, 0], "SOCKS5 proxy refused the no-auth method");
+    match isolate {
+        None => {
+            s.write_all(&[5, 1, 0]).await?;
+            s.read_exact(&mut method).await?;
+            ensure!(method == [5, 0], "SOCKS5 proxy refused the no-auth method");
+        }
+        Some(user) => {
+            let (user, pass) = (user.as_bytes(), ISOLATION_PASSWORD.as_bytes());
+            ensure!(
+                !user.is_empty() && user.len() <= 255,
+                "isolation name length"
+            );
+            s.write_all(&[5, 1, 2]).await?;
+            s.read_exact(&mut method).await?;
+            ensure!(
+                method == [5, 2],
+                "the SOCKS5 proxy does not take credentials, so it cannot isolate this device's streams; refused"
+            );
+            let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+            auth.push(1);
+            auth.push(user.len() as u8);
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            s.write_all(&auth).await?;
+            let mut ok = [0u8; 2];
+            s.read_exact(&mut ok).await?;
+            ensure!(ok == [1, 0], "the SOCKS5 proxy refused the isolation credentials");
+        }
+    }
     let mut req = vec![5, 1, 0];
     if let Ok(v4) = target.host.parse::<Ipv4Addr>() {
         req.push(1);
@@ -855,9 +941,13 @@ impl GatewayShim {
                     shutdown_retrying(&mut flow).await;
                     return;
                 };
+                // The device's tunnel address is its isolation key at the
+                // SOCKS5 client: this device's streams ride circuits no
+                // other device's streams are on.
+                let device = client.to_string();
                 let connected = tokio::time::timeout(
                     self.limits.connect_timeout,
-                    socks5_connect(self.socks, &target),
+                    socks5_connect(self.socks, &target, Some(&device)),
                 )
                 .await;
                 let upstream = match connected {
@@ -1038,6 +1128,10 @@ pub struct ServerConfigInput<'a> {
     /// The `tls-crypt` key: every control packet is authenticated and
     /// encrypted with it, so `openvpn` answers nothing without it.
     pub tls_crypt: &'a Path,
+    /// The certificate revocation list (`crl-verify`). `openvpn` reads it
+    /// again for each new connection, also after it dropped privileges, so
+    /// the file must stay readable by the user it runs as.
+    pub crl: &'a Path,
     /// Drop to this user and group after start-up (root mode).
     pub run_as: Option<RunAs>,
 }
@@ -1055,8 +1149,9 @@ fn quoted_path(p: &Path) -> Result<String> {
 }
 
 /// The `openvpn` server configuration. No scripts (`script-security 1`),
-/// no password checking, client certificates required, `tls-crypt` on the
-/// control channel, IPv6 blocked, every client's default route and DNS
+/// no password checking, client certificates required and checked against
+/// the revocation list (`crl-verify`), `tls-crypt` on the control channel,
+/// IPv6 blocked, every client's default route and DNS
 /// pushed into the tunnel, privileges dropped after start-up when root.
 pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
     ensure!(input.inner_port != 0, "inner port must be non-zero");
@@ -1105,6 +1200,7 @@ pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
          cert {cert}\n\
          key {key}\n\
          tls-crypt {tls_crypt}\n\
+         crl-verify {crl}\n\
          dh none\n\
          tls-version-min 1.2\n\
          data-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM\n\
@@ -1127,6 +1223,7 @@ pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
         cert = quoted_path(input.cert)?,
         key = quoted_path(input.key)?,
         tls_crypt = quoted_path(input.tls_crypt)?,
+        crl = quoted_path(input.crl)?,
     ))
 }
 
@@ -1367,19 +1464,57 @@ mod tests {
         }
     }
 
+    /// The mock proxy's side of the greeting the gateway sends: only the
+    /// username/password method, then the device's tunnel address as the
+    /// username. Returns that username.
+    async fn accept_isolation<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> String {
+        let mut g = [0u8; 3];
+        s.read_exact(&mut g).await.unwrap();
+        assert_eq!(g, [5, 1, 2], "the gateway offers only username/password");
+        s.write_all(&[5, 2]).await.unwrap();
+        let mut h = [0u8; 2];
+        s.read_exact(&mut h).await.unwrap();
+        assert_eq!(h[0], 1);
+        let mut user = vec![0u8; h[1] as usize];
+        s.read_exact(&mut user).await.unwrap();
+        let mut l = [0u8; 1];
+        s.read_exact(&mut l).await.unwrap();
+        let mut pass = vec![0u8; l[0] as usize];
+        s.read_exact(&mut pass).await.unwrap();
+        assert_eq!(pass, ISOLATION_PASSWORD.as_bytes());
+        s.write_all(&[1, 0]).await.unwrap();
+        String::from_utf8(user).unwrap()
+    }
+
+    /// The SOCKS usernames the mock proxy was given, in order.
+    type Users = Arc<Mutex<Vec<String>>>;
+
     /// A mock SOCKS5 server on loopback: records each request and answers
     /// with `reply`, then echoes if it granted the connection.
     async fn mock_socks(reply: u8) -> (SocketAddr, mpsc::UnboundedReceiver<(u8, Vec<u8>, u16)>) {
+        let (addr, rx, _users) = mock_socks_users(reply).await;
+        (addr, rx)
+    }
+
+    async fn mock_socks_users(
+        reply: u8,
+    ) -> (
+        SocketAddr,
+        mpsc::UnboundedReceiver<(u8, Vec<u8>, u16)>,
+        Users,
+    ) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
+        let users: Users = Default::default();
+        let seen_users = users.clone();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
                 let tx = tx.clone();
+                let users = seen_users.clone();
                 tokio::spawn(async move {
-                    let mut g = [0u8; 3];
-                    s.read_exact(&mut g).await.unwrap();
-                    s.write_all(&[5, 0]).await.unwrap();
+                    let user = accept_isolation(&mut s).await;
+                    users.lock().unwrap().push(user);
                     let mut h = [0u8; 4];
                     s.read_exact(&mut h).await.unwrap();
                     let host = match h[3] {
@@ -1410,7 +1545,120 @@ mod tests {
                 });
             }
         });
-        (addr, rx)
+        (addr, rx, users)
+    }
+
+    #[tokio::test]
+    async fn each_device_presents_its_tunnel_address_as_the_socks_username() {
+        let (socks, mut seen, users) = mock_socks_users(0).await;
+        let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
+        for device in [A, B, A] {
+            let (mut app, flow) = tokio::io::duplex(4096);
+            let s2 = shim.clone();
+            let task = tokio::spawn(async move {
+                s2.serve_tcp(flow, device, "93.184.216.34:80".parse().unwrap())
+                    .await
+            });
+            app.write_all(b"x").await.unwrap();
+            let mut one = [0u8; 1];
+            app.read_exact(&mut one).await.unwrap();
+            drop(app);
+            task.await.unwrap();
+            seen.recv().await.unwrap();
+        }
+        assert_eq!(
+            *users.lock().unwrap(),
+            ["10.89.0.2", "10.89.0.3", "10.89.0.2"],
+            "one isolation key per device, stable for that device"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_cannot_isolate_is_refused_not_shared() {
+        // A SOCKS5 proxy that only takes the no-auth method (an older
+        // Scallion client given with --socks, say) answers "no acceptable
+        // method". The flow is closed: no retry without credentials.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks = l.local_addr().unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut g = [0u8; 3];
+                s.read_exact(&mut g).await.unwrap();
+                assert_eq!(g, [5, 1, 2]);
+                s.write_all(&[5, 0xFF]).await.unwrap();
+            }
+        });
+        let shim = GatewayShim::new(socks, ShimLimits::default()).unwrap();
+        let (mut app, flow) = tokio::io::duplex(4096);
+        shim.serve_tcp(flow, A, "93.184.216.34:443".parse().unwrap())
+            .await;
+        let mut buf = [0u8; 1];
+        assert_eq!(app.read(&mut buf).await.unwrap(), 0, "flow closed");
+        assert_eq!(shim.status().tcp_socks_failed, 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "one attempt, no second try");
+        // A proxy that answers no-auth to a credentials-only greeting is
+        // refused the same way.
+        let (mut ours, mut theirs) = tokio::io::duplex(256);
+        let proxy = tokio::spawn(async move {
+            let mut g = [0u8; 3];
+            theirs.read_exact(&mut g).await.unwrap();
+            theirs.write_all(&[5, 0]).await.unwrap();
+            let mut rest = Vec::new();
+            let _ = theirs.read_to_end(&mut rest).await;
+            rest
+        });
+        let target = Target {
+            host: "example.com".into(),
+            port: 443,
+        };
+        let err = socks5_handshake(&mut ours, &target, Some("10.89.0.2"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot isolate"), "{err}");
+        drop(ours);
+        assert!(
+            proxy.await.unwrap().is_empty(),
+            "no credentials and no request were sent after the refusal"
+        );
+    }
+
+    #[test]
+    fn gateway_circuit_limits_give_each_device_its_own_share() {
+        let per_peer = LinkLimits::default().max_circuits_per_peer;
+        assert!(GATEWAY_MAX_CIRCUITS <= per_peer, "one guard carries them all");
+        let per_circuit = LinkLimits::default().max_streams_per_circuit;
+        for (clients, per_key, total) in [
+            (1u16, 4usize, 4usize),
+            (2, 4, 8),
+            (4, 4, 16),
+            (8, 2, 16),
+            (16, 1, 16),
+            (64, 1, 16),
+            (256, 1, 16),
+        ] {
+            let l = gateway_socks_limits(clients);
+            assert_eq!(
+                (l.max_circuits_per_key, l.max_circuits),
+                (per_key, total),
+                "{clients} devices"
+            );
+            assert!(l.max_circuits <= per_peer);
+            assert_eq!(l.max_streams, total * per_circuit);
+            assert!(l.streams_per_circuit <= per_circuit);
+            if clients as usize <= GATEWAY_MAX_CIRCUITS {
+                assert!(
+                    l.max_circuits >= clients as usize * l.max_circuits_per_key,
+                    "every device can hold its full share at once"
+                );
+            }
+        }
+        // The default device limit: 2 circuits each, none taken from another.
+        let d = gateway_socks_limits(8);
+        assert_eq!((d.max_circuits_per_key, d.max_circuits), (2, 16));
     }
 
     #[tokio::test]
@@ -1490,9 +1738,7 @@ mod tests {
         let socks = l.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut s, _) = l.accept().await.unwrap();
-            let mut g = [0u8; 3];
-            s.read_exact(&mut g).await.unwrap();
-            s.write_all(&[5, 0]).await.unwrap();
+            assert_eq!(accept_isolation(&mut s).await, "10.89.0.2");
             let mut req = [0u8; 10];
             s.read_exact(&mut req).await.unwrap();
             s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
@@ -1767,6 +2013,7 @@ mod tests {
             cert: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/server.crt"),
             key: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/server.key"),
             tls_crypt: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/tls-crypt.key"),
+            crl: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/crl.pem"),
             run_as: None,
         })
         .unwrap();
@@ -1783,6 +2030,7 @@ mod tests {
             "max-clients 8\n",
             "dev tun0\n",
             "tls-crypt \"/var/lib/c0mpute/scallion-openvpn/openvpn/tls-crypt.key\"\n",
+            "crl-verify \"/var/lib/c0mpute/scallion-openvpn/openvpn/crl.pem\"\n",
             "persist-key\n",
             "persist-tun\n",
         ] {
@@ -1813,6 +2061,7 @@ mod tests {
             cert: Path::new("/a/s.crt"),
             key: Path::new("/a/s.key"),
             tls_crypt: Path::new("/a/tc.key"),
+            crl: Path::new("/a/crl.pem"),
             run_as: Some(RunAs::nobody(|g| g == "nogroup")),
         })
         .unwrap();
@@ -1826,6 +2075,7 @@ mod tests {
             cert: Path::new("/a/s.crt"),
             key: Path::new("/a/s.key"),
             tls_crypt: Path::new("/a/tc.key"),
+            crl: Path::new("/a/crl.pem"),
             run_as: Some(RunAs {
                 user: "nobody\nup /bin/sh".into(),
                 group: "nogroup".into(),
@@ -1840,10 +2090,29 @@ mod tests {
             cert: Path::new("/a/s.crt"),
             key: Path::new("/a/s.key"),
             tls_crypt: Path::new("/a/tc.key"),
+            crl: Path::new("/a/crl.pem"),
             run_as: None,
         })
         .unwrap();
         assert!(tcp.contains("proto tcp-server\n") && !tcp.contains("explicit-exit-notify"));
+        // The revocation list path is checked like the others, and it is a
+        // file: never the `dir` form, never inline.
+        assert_eq!(tcp.matches("crl-verify ").count(), 1);
+        assert!(tcp.contains("crl-verify \"/a/crl.pem\"\n") && !tcp.contains("<crl-verify>"));
+        for bad in ["relative/crl.pem", "/a/crl\".pem", "/a/crl\n.pem"] {
+            let r = openvpn_server_config(&ServerConfigInput {
+                transport: OpenVpnTransport::Udp,
+                inner_port: 1194,
+                max_clients: 8,
+                ca: Path::new("/a/ca.crt"),
+                cert: Path::new("/a/s.crt"),
+                key: Path::new("/a/s.key"),
+                tls_crypt: Path::new("/a/tc.key"),
+                crl: Path::new(bad),
+                run_as: None,
+            });
+            assert!(r.is_err(), "{bad:?}");
+        }
         for bad in ["relative/ca.crt", "/a/ca\".crt", "/a/ca\n.crt"] {
             let r = openvpn_server_config(&ServerConfigInput {
                 transport: OpenVpnTransport::Udp,
@@ -1853,9 +2122,13 @@ mod tests {
                 cert: Path::new("/a/s.crt"),
                 key: Path::new("/a/s.key"),
                 tls_crypt: Path::new("/a/tc.key"),
+                crl: Path::new("/a/crl.pem"),
                 run_as: None,
             });
             assert!(r.is_err(), "{bad:?}");
         }
     }
 }
+
+#[cfg(test)]
+mod circuit_tests;

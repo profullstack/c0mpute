@@ -19,7 +19,9 @@ Scallion three-hop circuits.
 client connects to (it terminates the client's TCP connections before
 handing them to a circuit). Whoever runs the gateway can log both. Treat
 it as a convenience for your own devices, not as protection from the
-gateway's operator. All clients of one gateway share its circuits.
+gateway's operator. Each device's traffic rides circuits of its own (see
+"Per-device circuits" below); that keeps devices apart at the exit, not
+from the gateway.
 
 ## Turning it on (operator)
 
@@ -27,6 +29,8 @@ gateway's operator. All clients of one gateway share its circuits.
 c0mpute scallion openvpn on [--port 1194] [--proto udp|tcp]
 c0mpute scallion openvpn serve          # foreground; Ctrl-C or `openvpn stop`
 c0mpute scallion openvpn profile --host gw.example.org --name phone
+c0mpute scallion openvpn devices [--json]   # issued profiles: name, serial, expiry, revoked or not
+c0mpute scallion openvpn revoke --name phone   # cut one device off (new connections)
 c0mpute scallion openvpn status [--json]
 c0mpute scallion openvpn stop
 c0mpute scallion openvpn reset --yes    # new CA: every issued profile stops working
@@ -116,6 +120,46 @@ addresses is refused before a circuit is used. If the gateway's own SOCKS5
 client, the namespace helper or `openvpn` dies, `serve` stops. With
 `--socks`, flows fail closed while the external client is down.
 
+**Per-device circuits.** The gateway presents each device's tunnel address
+to the SOCKS5 client as the SOCKS username (RFC 1929, with a fixed
+password). The SOCKS5 client treats the pair as a stream isolation key,
+the way Tor does: streams with different keys never share a circuit (see
+[scallion-link.md](scallion-link.md), "Stream isolation"). So two devices
+behind one gateway are never on the same circuit, and all flows of one
+device share that device's circuits. The gateway offers the SOCKS5 client
+no other method: a SOCKS5 client that cannot isolate (an older one given
+with `--socks`) refuses the flow and it is closed, never carried on a
+shared circuit. The tunnel address stays on the gateway host. It is hashed
+into the key and is not logged, shown in `status` or sent to a relay.
+
+What this does and does not give:
+
+- An exit, or anyone watching one circuit, cannot tell from the circuit
+  that two devices of one gateway belong together. All circuits of one
+  gateway still start at the same pinned guards (guard pinning is shared
+  on purpose, as in Tor), come from one libp2p peer id, and may use the
+  same middle and exit: relays can see that they come from one client.
+- The key is the tunnel address, not the certificate. A device that
+  connects and is handed an address another device just gave up can be
+  put on circuits that address still holds, until they rotate.
+- It is not isolation by application or by destination inside one device:
+  all of a device's flows share its circuits.
+
+Circuit limits for the gateway's own SOCKS5 client (`gateway_socks_limits`
+in `c0mpute_net::scallion_openvpn`): 16 circuits in total, which is what
+one relay lets one previous hop hold, and each device may hold
+`16 / max-clients` of them, at least 1 and at most 4. With the default of
+8 devices that is 2 circuits (16 streams) a device, and no device can take
+a circuit another device is entitled to. With more than 16 devices the
+total stays 16 and each device may hold 1, so when every circuit is busy a
+further device is refused until one is idle. A device at its limit gives
+up one of its own idle circuits or is refused. A refused flow is closed:
+it is never put on another device's circuit and never connected directly.
+Only one circuit is built at a time, for all devices together, so one
+slow build delays the others. With `--socks`, the external client's own
+limits apply instead (by default 4 circuits in total for all devices; a
+circuit still belongs to one device only).
+
 **DNS: resolved at the exit, never by the host.** The server pushes
 `dhcp-option DNS 198.18.0.1` (and the profile sets it). Any DNS query a
 client sends, to that address or to any other resolver on port 53 (UDP or
@@ -165,8 +209,56 @@ a certificate for one device (default 30 days, at most 397), puts the
 device's private key in the profile file only (mode 0600, refuses to
 overwrite without `--force`) and records only the device name, serial and
 expiry. No private key is printed to the terminal or written to logs.
-There is no revocation list yet: certificates expire, and `reset` replaces
-the CA, which disconnects every device for good.
+
+**Revocation: cutting one device off.**
+`c0mpute scallion openvpn revoke --name <device>` revokes every
+certificate issued under that device name and has the gateway CA sign a
+new certificate revocation list (`pki/crl.pem`; the record of who is
+revoked is `pki/revoked.json`). The server configuration has `crl-verify`
+pointing at a staged copy of the list, so `openvpn` refuses a revoked
+certificate. Other devices are not affected. `devices` lists every issued
+certificate with its serial, expiry and state (active, revoked or
+expired), and `status --json` carries the same list.
+
+- **No restart.** `revoke` is a separate process and only writes the PKI
+  directory. A running `serve` compares the PKI's list with the staged
+  copy once a second and, when they differ, replaces the staged copy by
+  writing a temporary file and renaming it, so `openvpn` reads the old
+  list or the new one, never part of a file. `openvpn` reads the file
+  again for each new connection. `revoke` waits until the running
+  gateway's status reports the hash of the new list (up to 5 seconds) and
+  exits with an error if it does not. If `serve` cannot stage the list, it
+  stops (fail closed).
+- **A session that is already connected is not dropped.** OpenVPN checks
+  the list when a TLS handshake starts, not on an established session, and
+  the gateway does not use OpenVPN's management interface to kill
+  sessions. To end a revoked device's session at once, restart the gateway
+  (`stop`, then `serve`): every device reconnects and the revoked one is
+  refused. `revoke` prints this each time. We expect OpenVPN's periodic
+  renegotiation (`reneg-sec`, one hour by default) to refuse a revoked
+  certificate too, because it is a new TLS handshake, but that has not
+  been tested and nothing here relies on it.
+- **There is always a list.** A new PKI gets an empty signed list, a PKI
+  made before revocation existed gets one on the next `serve`, `profile`
+  or `revoke`, and `serve` signs the list again at every start from the
+  record, so `crl-verify` never points at a missing or stale file. The
+  list's "next update" date is ten years out; nothing but this gateway
+  ever reads it. A damaged `revoked.json` stops `serve` and `revoke` with
+  an error instead of being read as "nobody is revoked".
+- **Issuing again works.** A profile issued for a revoked name gets a new
+  serial, which the list does not name, so it connects. Revoking the name
+  again revokes that one too.
+- Run `revoke` as the user who runs the gateway. It refuses to run when
+  the PKI directory belongs to someone else, because the gateway could
+  then no longer read what `revoke` wrote.
+- `reset` still exists and still replaces the CA, which disconnects every
+  device for good.
+
+Not tested: revocation against a real `openvpn` server and a stock client.
+The tests check the list itself (signed by the stored CA, names the
+revoked serial, accepted and refused certificates verified with a TLS
+library's CRL check), the server configuration, the staging and its file
+modes.
 
 The PKI also holds a 2048-bit `tls-crypt` key (`pki/tls-crypt.key`, 0600).
 The server runs `tls-crypt` with it and every profile carries it in a
@@ -180,10 +272,19 @@ A PKI made before `tls-crypt` existed gets a key on the next `serve` or
 `profile`; profiles issued before that must be issued again.
 
 **What `openvpn` can read.** `serve` copies only `ca.crt`, `server.crt`,
-`server.key` and `tls-crypt.key` into `<data dir>/scallion-openvpn/openvpn`
-(mode 0700, files 0600) and points the server configuration there. The CA
-key (`pki/ca.key`, 0600) is never copied and the configuration never names
-the PKI directory. Run as root, the configuration adds `user nobody` and
+`server.key`, `tls-crypt.key` and the revocation list `crl.pem` into
+`<data dir>/scallion-openvpn/openvpn` (mode 0700, files 0600) and points
+the server configuration there. The CA key (`pki/ca.key`, 0600) is never
+copied and the configuration never names the PKI directory. Run as root,
+the revocation list is staged somewhere else, because `openvpn` reads it
+again for every new connection, by then as `nobody`, which cannot enter
+the gateway directory: it goes to
+`/run/c0mpute-scallion-openvpn/<hash of the gateway directory>/crl.pem`
+(directories 0755, file 0644, owned by root, removed when `serve` stops).
+The list holds serial numbers and the CA's name, nothing secret, and it is
+the only file staged there. `serve` refuses to start if that directory is
+a symlink or belongs to another user. The root case has unit tests for the
+paths and modes but has not been run with a real `openvpn`. Run as root, the configuration adds `user nobody` and
 `group nogroup` (or `group nobody` where there is no `nogroup` group,
 chosen at run time): `openvpn` reads its keys and opens `tun0` as root,
 then drops to `nobody`; `persist-key` and `persist-tun` keep it from
@@ -203,7 +304,9 @@ from many source addresses cannot lock real clients out (with `tls-crypt`,
 end after 120 s of silence. In the userspace stack: 512 TCP flows and 128
 DNS flows at once, and at most 128 TCP flows and 16 DNS flows per client
 tunnel address, so one device cannot take every slot. The SOCKS5 client's
-own stream and circuit limits apply on top.
+own stream and circuit limits apply on top: for the gateway's own client,
+16 circuits of 8 streams in total and the per-device share described under
+"Per-device circuits".
 
 ## The profile
 
@@ -278,8 +381,20 @@ to the circuits themselves.
 - Not yet tested end to end with stock OpenVPN Connect on phones across
   independent hosts; captive portals, roaming and UDP-blocked networks are
   untested.
-- No certificate revocation list; no per-client circuit isolation (all
-  devices share the gateway's circuits); no traffic-analysis defence.
+- Revocation exists (`revoke`) but does not drop a session that is
+  already connected, and has not been run against a real `openvpn` server
+  with a stock client. The root-mode staging of the list is untested with
+  a real `openvpn`.
+- Circuits are isolated per device (tunnel address), not per application
+  or destination, and all devices share the gateway's guards and peer id.
+  No traffic-analysis defence.
+- The gateway's traffic side is tested in one process against the real
+  Scallion SOCKS5 client over three-hop circuits built through three
+  in-process relays (`scallion_openvpn::circuit_tests` in `c0mpute-net`):
+  TCP by name to an echo server, separate circuits for two tunnel
+  addresses, refusal with no eligible exit. That test has no `openvpn`,
+  no namespace, no TUN device and no userspace TCP/IP stack in it, and
+  runs on loopback only.
 - `tls-crypt` uses one key per gateway, not per device (`tls-crypt-v2`).
 - Rootless `openvpn` cannot drop privileges (see above).
 - TCP connections are cut when the circuit they use fails; they are not

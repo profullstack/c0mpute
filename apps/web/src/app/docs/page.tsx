@@ -1300,6 +1300,8 @@ c0mpute scallion doctor --mode openvpn --json`}
 {`c0mpute scallion openvpn on                    # opt in (needs a stock openvpn 2.5+)
 c0mpute scallion openvpn serve                 # foreground gateway
 c0mpute scallion openvpn profile --host gw.example.org --name phone
+c0mpute scallion openvpn devices               # issued profiles, revoked or not
+c0mpute scallion openvpn revoke --name phone   # cut one device off (new connections)
 c0mpute scallion openvpn status | stop | off`}
         </Code>
         <P>

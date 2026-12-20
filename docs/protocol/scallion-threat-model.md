@@ -324,7 +324,9 @@ whole life.
 **Not done.** Path-bias detection (counting extends that fail behind a
 guard), ASN diversity, address separation for middle and exit (the client
 never connects to them), a cap per source network in the relay directory, stream isolation by
-destination or by application, and any review of the parameters above.
+destination (isolation by SOCKS credentials exists, see
+[scallion-link.md](scallion-link.md); applications that send no
+credentials still share circuits), and any review of the parameters above.
 
 ## Release gates that follow from this
 

@@ -151,8 +151,14 @@ Design:
   ([threat model](scallion-threat-model.md#relay-liveness-and-backoff)).
 - **Ranking leaks the guard's network neighbourhood** (measurements are
   edges from the pinned guard).
-- **No stream isolation** between applications on one client; all streams
-  of a period share circuits.
+- **Stream isolation is by SOCKS credentials only.** An application that
+  sends a username and password (RFC 1929) gets circuits no stream with
+  different credentials uses; the OpenVPN gateway sends each device's
+  tunnel address this way. Applications that send no credentials still
+  share circuits with each other. Isolated circuits still share the
+  client's pinned guards and peer id, and nothing isolates by destination.
+  The credentials are never checked: any local process can present any
+  key, including another application's.
 - **The carry flag is a claim in the capability ad**, authenticated as the
   sender's (gossipsub signs messages by peer id), not part of the signed
   descriptor; a node that lies about carrying only makes its own circuits

@@ -201,6 +201,19 @@ impl ClientRun {
     /// (a free allowance a month, then per GB from the balance). Nothing is
     /// carried until c0mpute.com grants an allowance.
     pub async fn start_billed(dir: &Path, listen: SocketAddr, paths: PathPolicy, source: UsageSource) -> Result<Self> {
+        Self::start_with_limits(dir, listen, paths, source, SocksLimits::default()).await
+    }
+
+    /// [`ClientRun::start_billed`] with the SOCKS5 client's limits chosen by
+    /// the caller (the OpenVPN gateway sizes the circuit limits for its
+    /// device limit, so each device can have circuits of its own).
+    pub async fn start_with_limits(
+        dir: &Path,
+        listen: SocketAddr,
+        paths: PathPolicy,
+        source: UsageSource,
+        limits: SocksLimits,
+    ) -> Result<Self> {
         c0mpute_net::scallion_socks::require_loopback(&listen)?;
         if let Some(running) = read_status(dir) {
             bail!(
@@ -253,7 +266,7 @@ impl ClientRun {
         // that see its address (see the threat model).
         let options = SocksOptions {
             listen,
-            limits: SocksLimits::default(),
+            limits,
             relays,
             meta: Some(meta),
             paths,
