@@ -20,6 +20,9 @@ export function pluginChatResponse(opts: {
   signal?: AbortSignal;
   /** moshscript runners for this person (lib/mosh); null: off. */
   mosh?: MoshDeps | null;
+  /** The router's fallbacks for req.model, and where to report a model that was given up on. */
+  fallbackModels?: string[];
+  modelFailed?: (model: string, ms: number, slow: boolean) => void;
   /** Tests only. */
   run?: typeof runPluginChat;
 }) {

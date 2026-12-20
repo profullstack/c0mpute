@@ -50,11 +50,22 @@ const CONTEXT: [RegExp, number][] = [
   [/mistral|mixtral/i, 32_768],
 ];
 
+/** Billions of parameters for ids that do not say (the default tag of a one-size model). */
+const UNSIZED_PARAMS_B: [RegExp, number][] = [
+  [/^devstral(:latest)?$/, 24],
+  [/^codestral(:latest)?$/, 22],
+  [/^mistral-small(:latest)?$/, 24],
+  [/^qwq(:latest)?$/, 32],
+];
+
 export function parseModel(id: string): Omit<ModelProfile, "priceIn" | "priceOut" | "live"> {
   const lower = id.toLowerCase();
   const name = lower.replace(/^hf\.co\/[^/]+\//, "").replace(/^[^/]+\//, "");
   const size = name.match(/[:\-_](\d+(?:\.\d+)?)b\b/) ?? name.match(/(\d+(?:\.\d+)?)b\b/);
-  const paramsB = size ? Number(size[1]) : null;
+  // A tag with no size in it (":latest") read as a 7B: "auto" took devstral,
+  // a 24B, for a fast general model (2026-12-20).
+  const hinted = UNSIZED_PARAMS_B.find(([re]) => re.test(name))?.[1];
+  const paramsB = size ? Number(size[1]) : (hinted ?? null);
   const family = name.split(/[:]/)[0].replace(/-?\d+(\.\d+)?b$/, "");
   const tags: ModelTag[] = [];
   let specialty: Category | undefined;

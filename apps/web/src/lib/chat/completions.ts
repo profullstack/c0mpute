@@ -217,6 +217,13 @@ export async function streamChatText(
     onRoute?: (json: string) => void;
     firstByteMs?: number;
     idleMs?: number;
+    /**
+     * Give up on a node that writes slower than this many tokens a second,
+     * measured from its first token and checked once slowAfterMs have passed.
+     * Off when unset: a caller with no other model to try keeps the slow answer.
+     */
+    minTokensPerSec?: number;
+    slowAfterMs?: number;
   } = {},
 ): Promise<StreamedText> {
   const idle = new AbortController();
@@ -232,6 +239,27 @@ export async function streamChatText(
     timer = setTimeout(() => idle.abort(new DOMException(why, "TimeoutError")), ms);
   };
   const reason = (e: unknown) => (idle.signal.aborted && idle.signal.reason instanceof Error ? idle.signal.reason : e);
+  // Keepalives and status lines re-arm the idle timer, so a node writing a
+  // token every 20 s held a turn for 12 minutes (2026-12-20, devstral on a
+  // 16 GB laptop at 0.05 tokens a second). The pace is checked on its own.
+  let slowTimer: ReturnType<typeof setInterval> | undefined;
+  let firstTokenAt = 0;
+  let written = 0; // tokens so far: SSE pieces, or a quarter of the characters when a node sends big pieces
+  const watchPace = () => {
+    const min = opts.minTokensPerSec;
+    if (!min || slowTimer) return;
+    const after = opts.slowAfterMs ?? SLOW_AFTER_MS;
+    firstTokenAt = Date.now();
+    slowTimer = setInterval(
+      () => {
+        const secs = (Date.now() - firstTokenAt) / 1000;
+        if (secs * 1000 < after) return;
+        const rate = written / secs;
+        if (rate < min) idle.abort(new SlowNodeError(rate));
+      },
+      Math.max(10, Math.min(2000, after / 4)),
+    );
+  };
   arm();
   try {
     const res = await forwardChat(upstream, { ...req, stream: true }, signal);
@@ -316,9 +344,11 @@ export async function streamChatText(
           if (!started) {
             started = true;
             arm();
+            watchPace();
           }
           text += piece;
           pieces++;
+          written = Math.max(pieces, Math.floor(text.length / 4));
           const t = Date.now();
           if (t - lastNote >= 1000) {
             lastNote = t;
@@ -332,7 +362,77 @@ export async function streamChatText(
     throw reason(e);
   } finally {
     clearTimeout(timer);
+    clearInterval(slowTimer);
   }
+}
+
+/** A node that started answering but writes too slowly to wait for. */
+export class SlowNodeError extends DOMException {
+  constructor(readonly tokensPerSec: number) {
+    super(`the node answering was too slow (${tokensPerSec.toFixed(2)} tokens a second)`, "TimeoutError");
+  }
+}
+
+/** How long a node may write before its pace is judged. */
+export const SLOW_AFTER_MS = 20_000;
+/** Slower than this (tokens a second) and another model is tried, when there is one. */
+export const MIN_TOKENS_PER_SEC = 2;
+/** How long a model with another behind it may take to write its first token. */
+export const CHAIN_FIRST_TOKEN_MS = 75_000;
+
+/** Worth trying another model: the network or the node failed, not the request. */
+function retryable(e: unknown): boolean {
+  if (e instanceof UpstreamError) return e.status >= 500 || e.status === 408 || e.status === 429;
+  return e instanceof DOMException && e.name === "TimeoutError";
+}
+
+/**
+ * streamChatText over a list of models: the first one that answers at a
+ * usable pace wins. Every model but the last gets a short first-token wait
+ * and the pace check; the last keeps the patient defaults, so a slow answer
+ * still beats none. Nothing reaches the person until a model finishes (the
+ * callers buffer the text), so dropping a half-written answer is safe.
+ */
+export async function streamChatTextChain(
+  upstream: Upstream,
+  req: ChatRequest,
+  models: string[],
+  opts: Parameters<typeof streamChatText>[2] & {
+    /** A model was given up on (slow: it was answering, but under the pace floor). */
+    onFailed?: (model: string, ms: number, slow: boolean) => void;
+  } = {},
+): Promise<StreamedText> {
+  const chain = [...new Set(models.filter(Boolean))];
+  if (chain.length < 2) return streamChatText(upstream, chain[0] ? { ...req, model: chain[0] } : req, opts);
+  let lastError: unknown;
+  for (let i = 0; i < chain.length; i++) {
+    const model = chain[i];
+    const last = i === chain.length - 1;
+    const t0 = Date.now();
+    try {
+      return await streamChatText(
+        upstream,
+        { ...req, model },
+        last
+          ? opts
+          : {
+              ...opts,
+              firstByteMs: Math.min(opts.firstByteMs ?? STEP_FIRST_BYTE_MS, CHAIN_FIRST_TOKEN_MS),
+              minTokensPerSec: opts.minTokensPerSec ?? MIN_TOKENS_PER_SEC,
+            },
+      );
+    } catch (e) {
+      if (opts.signal?.aborted || last || !retryable(e)) throw e;
+      lastError = e;
+      try {
+        opts.onFailed?.(model, Date.now() - t0, e instanceof SlowNodeError);
+      } catch {
+        /* learning never breaks a reply */
+      }
+      opts.onStatus?.(e instanceof SlowNodeError ? "that node was too slow; asking a faster one…" : "that model did not answer; asking another…");
+    }
+  }
+  throw lastError;
 }
 
 /** Most bytes of route info passed on (Infernet's own is far smaller). */

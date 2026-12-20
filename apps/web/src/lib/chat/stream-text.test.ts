@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { infernetRouteHeaders, routeJson, streamChatText, type Upstream } from "./completions";
+import { infernetRouteHeaders, routeJson, SlowNodeError, streamChatText, streamChatTextChain, type Upstream } from "./completions";
 
 const enc = new TextEncoder();
 
@@ -95,5 +95,71 @@ describe("streamChatText", () => {
   test("a JSON answer (no SSE) still works", async () => {
     const up: Upstream = async () => Response.json({ model: "j", choices: [{ message: { content: "hi" } }] });
     expect(await streamChatText(up, { messages: [{ role: "user", content: "x" }] })).toEqual({ text: "hi", model: "j" });
+  });
+});
+
+describe("a node that writes too slowly (2026-12-20: 12 minutes on a 0.05 tok/s node)", () => {
+  const ask = { messages: [{ role: "user" as const, content: "x" }] };
+  // One token, then keepalives: the idle timer is re-armed by every byte, so only the pace check ends it.
+  const crawl = () => sseUpstream([chunk("a"), ...Array.from({ length: 40 }, () => ": ping\n\n"), chunk("b"), "data: [DONE]\n\n"], 20);
+
+  test("streamChatText gives up once the pace is under the floor", async () => {
+    const e = await streamChatText(crawl(), ask, { idleMs: 5000, firstByteMs: 5000, minTokensPerSec: 50, slowAfterMs: 100 }).catch((x) => x);
+    expect(e).toBeInstanceOf(SlowNodeError);
+    expect((e as DOMException).name).toBe("TimeoutError");
+  });
+
+  test("with no floor set the slow answer is kept", async () => {
+    const r = await streamChatText(crawl(), ask, { idleMs: 5000, firstByteMs: 5000 });
+    expect(r.text).toBe("ab");
+  });
+
+  test("a fast node is not cut off", async () => {
+    const parts = Array.from({ length: 30 }, (_, i) => chunk(`t${i} `));
+    const r = await streamChatText(sseUpstream([...parts, "data: [DONE]\n\n"], 10), ask, { minTokensPerSec: 2, slowAfterMs: 100 });
+    expect(r.text.startsWith("t0 t1 ")).toBe(true);
+  });
+
+  test("the chain moves to the next model and reports the slow one", async () => {
+    const asked: string[] = [];
+    const up: Upstream = (path, init) => {
+      const model = JSON.parse(String(init?.body)).model as string;
+      asked.push(model);
+      return model === "slow" ? crawl()(path, init) : sseUpstream([chunk("fast answer"), "data: [DONE]\n\n"])(path, init);
+    };
+    const failed: [string, boolean][] = [];
+    const notes: string[] = [];
+    const r = await streamChatTextChain(up, ask, ["slow", "quick"], { minTokensPerSec: 50, slowAfterMs: 100, onFailed: (m, _ms, slow) => failed.push([m, slow]), onStatus: (m) => notes.push(m) });
+    expect(r.text).toBe("fast answer");
+    expect(asked).toEqual(["slow", "quick"]);
+    expect(failed).toEqual([["slow", true]]);
+    expect(notes.some((n) => /too slow/.test(n))).toBe(true);
+  });
+
+  test("a model with no first token in time is skipped", async () => {
+    const up: Upstream = (path, init) => {
+      const model = JSON.parse(String(init?.body)).model as string;
+      const silent = sseUpstream([...Array.from({ length: 10 }, () => ": ping\n\n"), chunk("late"), "data: [DONE]\n\n"], 20);
+      return model === "a" ? silent(path, init) : sseUpstream([chunk("from b"), "data: [DONE]\n\n"])(path, init);
+    };
+    const failed: string[] = [];
+    const r = await streamChatTextChain(up, ask, ["a", "b"], { firstByteMs: 60, onFailed: (m) => failed.push(m) });
+    expect(failed).toEqual(["a"]);
+    expect(r.text).toBe("from b");
+  });
+
+  test("a request the network refused (HTTP 402) is not retried on another model", async () => {
+    let calls = 0;
+    const up: Upstream = async () => {
+      calls++;
+      return new Response(JSON.stringify({ error: { message: "balance is empty" } }), { status: 402, headers: { "content-type": "application/json" } });
+    };
+    await expect(streamChatTextChain(up, ask, ["a", "b"])).rejects.toThrow(/balance is empty/);
+    expect(calls).toBe(1);
+  });
+
+  test("one model: plain streamChatText", async () => {
+    const r = await streamChatTextChain(sseUpstream([chunk("hi"), "data: [DONE]\n\n"]), ask, ["only"]);
+    expect(r.text).toBe("hi");
   });
 });

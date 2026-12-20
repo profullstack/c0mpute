@@ -306,3 +306,11 @@ describe("auto knows which models a GPU serves", () => {
     }
   });
 });
+
+describe("unsized tags (2026-12-20)", () => {
+  test("devstral:latest is a 24B, not the 7B default", () => {
+    expect(parseModel("devstral:latest").paramsB).toBe(24);
+    expect(parseModel("devstral:24b").paramsB).toBe(24);
+    expect(parseModel("qwen2.5-coder:7b").paramsB).toBe(7);
+  });
+});

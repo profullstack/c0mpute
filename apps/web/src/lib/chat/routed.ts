@@ -44,14 +44,37 @@ export function routeRequest(raw: Record<string, unknown> | null): RouteOptions 
  * "Network is busy" (2026-11-30). Give them the router's pick instead.
  */
 export async function pinRoutedModel(router: Router | null, req: ChatRequest, raw: Record<string, unknown> | null): Promise<ChatRequest> {
+  return (await pinRoutedChain(router, req, raw)).req;
+}
+
+/** The router's pick for a turn that calls the network itself, with the models to fall back on. */
+export type PinnedChain = {
+  req: ChatRequest;
+  /** Tried in order when the pinned model does not answer or writes too slowly; empty for a model the person chose. */
+  fallbacks: string[];
+  /** Tell the router a model was given up on, so the next turn does not pick it. */
+  failed: (model: string, ms: number, slow: boolean) => void;
+};
+
+/**
+ * pinRoutedModel plus the plan's fallbacks. The pinned model alone left a
+ * plugin turn on a node writing 0.05 tokens a second for 12 minutes
+ * (2026-12-20): these turns had no second model and no pace check.
+ */
+export async function pinRoutedChain(router: Router | null, req: ChatRequest, raw: Record<string, unknown> | null): Promise<PinnedChain> {
+  const none: PinnedChain = { req, fallbacks: [], failed: () => {} };
   const route = router ? routeRequest(raw) : null;
-  if (!router || !route) return req;
+  if (!router || !route) return none;
   try {
     const messages: Msg[] = req.messages.filter((m) => !isPoisonedTurn(m));
     const d = await router.route(messages, route);
-    return { ...req, model: d.plan.primary };
+    return {
+      req: { ...req, model: d.plan.primary },
+      fallbacks: d.plan.fallbacks.filter((m) => m !== d.plan.primary).slice(0, 2),
+      failed: (model, ms, slow) => (slow ? router.observeSlow(model) : router.observeFailure(model, ms)),
+    };
   } catch {
-    return req;
+    return none;
   }
 }
 

@@ -137,6 +137,12 @@ export class Router {
     this.scheduleSave();
   }
 
+  /** A call the router did not run itself was dropped for writing too slowly. */
+  observeSlow(model: string) {
+    this.stats.recordSlow(model, this.deps.now?.());
+    this.scheduleSave();
+  }
+
   /** Persist now (tests, shutdown). */
   async flush() {
     if (this.saveTimer) clearTimeout(this.saveTimer);

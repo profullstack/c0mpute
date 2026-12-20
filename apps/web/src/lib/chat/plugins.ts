@@ -8,7 +8,7 @@
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 import * as cp from "@profullstack/chat-plugins";
-import { streamChatText, type ChatRequest, type Upstream } from "./completions";
+import { streamChatTextChain, type ChatRequest, type Upstream } from "./completions";
 import { contextTokensFromEnv, promptBudget } from "./context-budget";
 import { CONTEXT_SLUG, ContextSession, contextPlugin, contextToolsEnabled, stripLabels } from "./context-tools";
 import { checkPluginUrl, pluginGuard, PluginUrlError } from "./plugin-net";
@@ -669,6 +669,10 @@ export async function runPluginChat(opts: {
   status?: (message: string) => void;
   /** Infernet's route info for each model step (`: route` lines), as JSON text. */
   route?: (json: string) => void;
+  /** Models to try, in order, when req.model does not answer or writes too slowly (the router's fallbacks). */
+  fallbackModels?: string[];
+  /** A model was given up on mid-turn (slow: it was answering under the pace floor). */
+  modelFailed?: (model: string, ms: number, slow: boolean) => void;
   /** Tests only: network options for a local MCP server. */
   net?: cp.NetOptions;
   /** Tests only: the money policy for a local URL. */
@@ -690,7 +694,7 @@ export async function runPluginChat(opts: {
   const plugins = await livePlugins(opts.userId, store, opts.emit, net, policy);
   if (!plugins.length && !opts.mosh) {
     opts.status?.("asking a node…");
-    const r = await streamChatText(opts.upstream, opts.req, { signal: opts.signal, onStatus: opts.status, onRoute: opts.route });
+    const r = await streamChatTextChain(opts.upstream, opts.req, modelChain(opts), { signal: opts.signal, onStatus: opts.status, onRoute: opts.route, onFailed: opts.modelFailed });
     return { text: r.text, model: r.model, stopped: "done" };
   }
   const budget = stepBudget(opts.userId);
@@ -724,6 +728,11 @@ export async function runPluginChat(opts: {
   }
 }
 
+/** The turn's model, then the router's fallbacks; empty when no model is pinned. */
+function modelChain(opts: { req: ChatRequest; fallbackModels?: string[] }): string[] {
+  return opts.req.model ? [opts.req.model, ...(opts.fallbackModels ?? [])] : [];
+}
+
 async function pluginTurn(
   opts: Parameters<typeof runPluginChat>[0],
   store: PluginStoreDb,
@@ -732,6 +741,7 @@ async function pluginTurn(
   plugins: cp.Plugin[],
 ): Promise<PluginChatResult> {
   let model = opts.req.model ?? "auto";
+  let chain = modelChain(opts);
   const outcomes: Promise<void>[] = [];
   // Model-driven context (lib/chat/context-tools.ts): context__collapse /
   // context__recall ride with the person's plugins unless one of theirs is
@@ -752,7 +762,16 @@ async function pluginTurn(
       .map((m) => ({ role: m.role as "system" | "user" | "assistant", content: typeof m.content === "string" ? m.content : "" }));
     const messages = ctx ? (ctx.view(plain) as typeof plain) : plain;
     opts.status?.("asking a node…");
-    const r = await streamChatText(opts.upstream, { ...opts.req, messages }, { signal: opts.signal, onStatus: opts.status, onRoute: opts.route });
+    const r = await streamChatTextChain(opts.upstream, { ...opts.req, messages }, chain, {
+      signal: opts.signal,
+      onStatus: opts.status,
+      onRoute: opts.route,
+      onFailed: (m, ms, slow) => {
+        // Later steps of this turn skip it too.
+        chain = chain.filter((x) => x !== m);
+        opts.modelFailed?.(m, ms, slow);
+      },
+    });
     model = r.model;
     // Each model step counts toward the account's daily spend cap, at the network's posted price.
     const inTokens = Number(r.usage?.prompt_tokens) || Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4);
