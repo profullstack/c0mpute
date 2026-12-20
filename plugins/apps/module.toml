@@ -45,7 +45,7 @@ mode = "container"
 cli = "c0mpute apps"
 
 [module.config.defaults]
-max_apps      = 4
-max_memory_mb = 2048
+max_apps      = 0
+max_memory_mb = 0
 replicas      = 3
 snapshot_secs = 30
