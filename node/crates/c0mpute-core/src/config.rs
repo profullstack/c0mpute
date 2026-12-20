@@ -293,9 +293,9 @@ pub struct GameserverConfig {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppsConfig {
-    /// Apps held at once (primary or standby).
+    /// Maximum held apps (primary or standby). Zero leaves the count uncapped.
     pub max_apps: usize,
-    /// Memory all held apps may reserve together, MiB.
+    /// Aggregate MiB ceiling. Zero sizes from host memory and current availability.
     pub max_memory_mb: u32,
     /// Run only apps signed by these owner keys (hex ed25519, as `c0mpute
     /// apps status` shows them). Empty = anyone's apps.
@@ -333,8 +333,8 @@ pub struct AppsConfig {
 impl Default for AppsConfig {
     fn default() -> Self {
         Self {
-            max_apps: 4,
-            max_memory_mb: 2048,
+            max_apps: 0,
+            max_memory_mb: 0,
             owners: Vec::new(),
             egress_guard: true,
             require_egress_guard: true,
@@ -1517,6 +1517,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_limits_are_opt_in() {
+        let a: AppsConfig = toml::from_str("").unwrap();
+        assert_eq!((a.max_apps, a.max_memory_mb, a.max_disk_mb), (0, 0, 0));
+        let a: AppsConfig = toml::from_str("max_apps = 4\nmax_memory_mb = 2048\nmax_disk_mb = 512").unwrap();
+        assert_eq!((a.max_apps, a.max_memory_mb, a.max_disk_mb), (4, 2048, 512));
+    }
 
     #[test]
     fn apps_fail_closed_without_an_egress_guard_by_default() {

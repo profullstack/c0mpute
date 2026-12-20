@@ -313,14 +313,25 @@ c0mpute worker start --roles ...,apps
 
 ```toml
 [apps]
-max_apps = 4          # held at once (primary or standby)
-max_memory_mb = 2048  # reserved by held apps together
+max_apps = 0          # no fixed app count
+max_memory_mb = 0     # use host RAM and current available memory
 owners = []           # owner keys whose apps this node runs; empty = anyone's
 egress_guard = true           # keep apps off your LAN, the host and metadata addresses
 require_egress_guard = true   # default: run no apps unless that guard is in place
 max_disk_mb = 0               # 0 means no per-app quota. Set a positive MiB limit to opt in.
 isolation = "auto"            # a VM per app when docker has a VM runtime (below)
 ```
+
+A worker checks available physical memory and its cgroup limits before taking new
+copies. Each primary and standby reserves the memory in its app record. When
+several apps arrive together, each new reservation reduces the available space
+for the rest of that pass. Memory pressure stops new placements without evicting
+existing apps. Per-container resource requests and disk reserves still apply.
+
+Positive values set lower operator ceilings. Existing configurations keep
+their saved values. To use automatic sizing on an older installation, upgrade
+to v0.3.202 or later first, then set the three limits above to zero and
+restart the worker.
 
 Every gateway routes to apps whether or not it runs any.
 

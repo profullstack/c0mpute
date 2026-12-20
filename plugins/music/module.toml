@@ -15,7 +15,7 @@
 [module]
 id          = "music"
 name        = "Music — song generation (ACE-Step 1.5)"
-version     = "0.3.201"
+version     = "0.3.202"
 kind        = "workload"
 category    = "ai"
 status      = "available"

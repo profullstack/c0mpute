@@ -26,6 +26,7 @@
 //!   other long-lived responses go over a libp2p stream ([`stream`]).
 
 pub mod archive;
+mod capacity;
 pub mod deploy;
 pub mod guard;
 pub mod owner;
@@ -416,8 +417,9 @@ impl Drop for Follower {
 pub struct Options {
     /// Runs apps for the network (the `apps` role, needs docker).
     pub hosts: bool,
+    /// Optional app count ceiling. Zero imposes no count limit.
     pub max_apps: usize,
-    /// Memory all apps on this node may reserve together.
+    /// Optional reservation ceiling in MiB. Zero uses physical capacity.
     pub max_memory_mb: u32,
     /// Where this node keeps its app state (records, secrets, X25519 key).
     pub dir: Option<PathBuf>,
@@ -452,8 +454,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             hosts: false,
-            max_apps: 4,
-            max_memory_mb: 2048,
+            max_apps: 0,
+            max_memory_mb: 0,
             dir: None,
             owner_dir: None,
             owners: Vec::new(),
@@ -909,7 +911,7 @@ impl Apps {
             store,
             me,
             hosts,
-            max_apps: opts.max_apps.max(1),
+            max_apps: opts.max_apps,
             max_memory_mb: opts.max_memory_mb,
             owners: opts.owners,
             egress_guard,
@@ -1217,17 +1219,31 @@ impl Apps {
         });
     }
 
+    fn capacity(&self) -> capacity::Capacity {
+        let mut system = sysinfo::System::new();
+        if self.0.hosts {
+            system.refresh_memory();
+        }
+        let mut total = system.total_memory();
+        let mut available = system.available_memory();
+        if total != 0 && let Some(limits) = system.cgroup_limits() {
+            total = total.min(limits.total_memory);
+            available = available.min(limits.free_memory);
+        }
+        capacity::Capacity {
+            total_mb: total >> 20,
+            available_mb: available >> 20,
+            max_apps: self.0.max_apps,
+            max_memory_mb: self.0.max_memory_mb,
+        }
+    }
+
     async fn my_view(&self) -> NodeView {
+        let capacity = self.capacity();
         let local = self.0.local.read().await;
-        let used: u32 = local.values().map(|l| l.rec.memory_mb).sum();
-        let room = local.len() < self.0.max_apps;
         let guard_down = self.guard_down();
         NodeView {
-            free_mb: if room {
-                self.0.max_memory_mb.saturating_sub(used)
-            } else {
-                0
-            },
+            free_mb: capacity.free_mb(local.values().map(|l| l.rec.memory_mb)),
             x25519: self.0.x25519.public_hex.clone(),
             apps: local
                 .iter()
@@ -1495,10 +1511,11 @@ impl Apps {
         self.load_owner_files().await;
         let records: Vec<AppRecord> = self.0.records.read().await.values().cloned().collect();
         let view = self.live_view().await;
+        let mut capacity = self.capacity();
         let mut changed = false;
         for rec in records {
             let v = scoped(&rec, &view);
-            changed |= self.step(&rec, &v).await;
+            changed |= self.step(&rec, &v, &mut capacity).await;
             self.seal_to_holders(&rec, &v).await;
             self.db_links_upkeep(&rec).await;
         }
@@ -1588,7 +1605,7 @@ impl Apps {
 
     /// Bring this node's part of one app in line with the view. True when
     /// this node's own state changed.
-    async fn step(&self, rec: &AppRecord, view: &HashMap<String, NodeView>) -> bool {
+    async fn step(&self, rec: &AppRecord, view: &HashMap<String, NodeView>, capacity: &mut capacity::Capacity) -> bool {
         let id = rec.app_id.clone();
         let holding = self.0.local.read().await.contains_key(&id);
         if holding && !rec.deleted && !rec.allows(&self.0.me) {
@@ -1615,12 +1632,13 @@ impl Apps {
             }
             let fill = placement::fill(&id, &rec.owner, rec.replicas as usize, rec.memory_mb, view);
             if fill.iter().any(|p| *p == self.0.me) {
+                let mut local = self.0.local.write().await;
+                if local.contains_key(&id) || !capacity.reserve(local.values().map(|l| l.rec.memory_mb), rec.memory_mb) {
+                    return false;
+                }
                 info!(app = %id, name = %rec.name, "apps: taking a copy");
-                self.0
-                    .local
-                    .write()
-                    .await
-                    .insert(id.clone(), Local::new(rec.clone()));
+                local.insert(id.clone(), Local::new(rec.clone()));
+                drop(local);
                 self.spawn_prepare(id);
                 return true;
             }
