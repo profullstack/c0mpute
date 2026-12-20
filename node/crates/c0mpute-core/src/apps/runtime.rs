@@ -701,7 +701,22 @@ pub async fn snapshot_state(
         std::fs::write(file, &name).context("save snapshot pause owner")?;
     }
     if let Err(e) = docker(&["pause".into(), name.clone()], None, control).await {
-        if let Some(file) = marker { let _ = std::fs::remove_file(file); }
+        // A pause that timed out here can still land in the daemon. Look before
+        // forgetting it: resume the container if it is paused, and keep the
+        // marker when that cannot be established, so the next pass recovers it.
+        match pause_state(&name).await {
+            Ok((_, false)) => {
+                if let Some(file) = marker { let _ = std::fs::remove_file(file); }
+            }
+            Ok((id, true)) => {
+                if docker(&["unpause".into(), id], None, control).await.is_ok()
+                    && let Some(file) = marker
+                {
+                    let _ = std::fs::remove_file(file);
+                }
+            }
+            Err(_) => {}
+        }
         return Err(e);
     }
     let mut batch = snapshot::WriteBatch::default();
