@@ -21,7 +21,7 @@
 [module]
 id          = "tts"
 name        = "TTS — text-to-speech"
-version     = "0.3.205"
+version     = "0.3.206"
 kind        = "workload"
 category    = "ai"
 status      = "available"
