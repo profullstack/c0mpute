@@ -788,8 +788,7 @@ const EXIT_ONLY: RelayRoles = RelayRoles { guard: false, middle: false, exit: tr
 /// exit-only relays (each an exit to the echo server), all meshed. Every
 /// relay has one role, so a test knows which position a relay takes.
 /// `relays` and `_nets` are in that order: guards, the middle, exits.
-/// `limits` applies to the guards and the middle.
-async fn role_world(name: &str, guards: usize, exits: usize, limits: LinkLimits) -> World {
+async fn role_world(name: &str, guards: usize, exits: usize) -> World {
     let (echo, echo_accepted) = echo_server().await;
     let client = node(&format!("socks-{name}-client")).await;
     let mut nets = Vec::new();
@@ -804,9 +803,9 @@ async fn role_world(name: &str, guards: usize, exits: usize, limits: LinkLimits)
     let mut relays = Vec::new();
     for (i, net) in nets.iter().enumerate() {
         relays.push(if i < guards {
-            start_with_ports(net, GUARD_ONLY, vec![], None, limits.clone())
+            start_with_ports(net, GUARD_ONLY, vec![], None, LinkLimits::default())
         } else if i == guards {
-            start_with_ports(net, MIDDLE_ONLY, vec![], None, limits.clone())
+            start_with_ports(net, MIDDLE_ONLY, vec![], None, LinkLimits::default())
         } else {
             let connector = LocalEcho { echo, resolved: resolved.clone(), connects: connects.clone() };
             let service = ExitService {
@@ -832,7 +831,7 @@ async fn a_hostile_middle_ends_the_socks_stream_without_corrupt_data_or_a_direct
     use crate::scallion_link::tests::{Misbehaviour::*, pattern};
     for mode in [DropForward, DropBackward, ReorderForward, ReorderBackward, AlterForward, AlterBackward] {
         let case = format!("{mode:?}");
-        let w = role_world(&format!("hostile-{mode:?}"), 1, 1, LinkLimits::default()).await;
+        let w = role_world(&format!("hostile-{mode:?}"), 1, 1).await;
         let socks = w.socks(SocksLimits::default()).await;
         let proxy = socks.local_addr();
         let (mut s, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
@@ -886,8 +885,7 @@ async fn a_hostile_middle_ends_the_socks_stream_without_corrupt_data_or_a_direct
 async fn a_hostile_guard_that_breaks_extends_gets_no_stream_and_nothing_goes_direct() {
     use crate::scallion_link::tests::Misbehaviour;
     for case in ["ignore", "redirect", "forge"] {
-        let relay_limits = LinkLimits { handshake_timeout: Duration::from_secs(2), ..LinkLimits::default() };
-        let w = role_world(&format!("extend-{case}"), 1, 1, relay_limits).await;
+        let w = role_world(&format!("extend-{case}"), 1, 1).await;
         let exit_peer: libp2p::PeerId = w.relays[2].verified.peer_id().parse().unwrap();
         let mode = match case {
             "ignore" => Misbehaviour::IgnoreExtend,
@@ -896,6 +894,8 @@ async fn a_hostile_guard_that_breaks_extends_gets_no_stream_and_nothing_goes_dir
         };
         let hostile = w.relays[0].handle.hostile.clone();
         hostile.set(mode, 0);
+        // The client's build timeout ends each attempt; the relays keep
+        // their default timeouts.
         let limits = SocksLimits { build_timeout: Duration::from_secs(6), ..SocksLimits::default() };
         let socks = w.socks(limits).await;
         let proxy = socks.local_addr();
@@ -933,11 +933,11 @@ async fn a_hostile_guard_that_breaks_extends_gets_no_stream_and_nothing_goes_dir
 /// about half of them would fail.
 #[tokio::test]
 async fn when_the_exit_in_use_dies_new_streams_use_the_other_exit_behind_the_same_guard() {
-    // A relay asked to extend to a dead peer gives up after this.
-    let relay_limits = LinkLimits { handshake_timeout: Duration::from_secs(3), ..LinkLimits::default() };
-    let mut w = role_world("two-exits", 2, 2, relay_limits).await;
+    let mut w = role_world("two-exits", 2, 2).await;
     let paths = PathPolicy { ranking: false, circuit_lifetime: Duration::from_millis(1), ..PathPolicy::default() };
-    let limits = SocksLimits { build_timeout: Duration::from_secs(10), ..SocksLimits::default() };
+    // A build that walks into the dead exit ends at this timeout: the
+    // middle keeps trying to reach the dead peer for longer.
+    let limits = SocksLimits { build_timeout: Duration::from_secs(8), ..SocksLimits::default() };
     let socks = socks_paths(&w.client, limits, w.source(), paths).await;
     let proxy = socks.local_addr();
     let port = w.echo.port();

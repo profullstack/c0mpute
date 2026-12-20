@@ -852,10 +852,12 @@ async fn a_hostile_relay_that_never_answers_an_extend_fails_the_build() {
 /// descriptor. Neither gives the client a circuit.
 #[tokio::test]
 async fn a_hostile_guard_cannot_substitute_the_next_hop() {
+    // The relays keep their default timeouts (a short one would also cut
+    // honest steps on a loaded machine): the client's own timeout ends each
+    // build.
     let short = Duration::from_secs(6);
-    let limits = LinkLimits { handshake_timeout: Duration::from_secs(2), ..LinkLimits::default() };
 
-    let w = world("redirect", limits.clone()).await;
+    let w = world("redirect", LinkLimits::default()).await;
     let other = w.nets[2].peer_id();
     w.relays[0].handle.hostile.set(Misbehaviour::RedirectExtend(other), 0);
     let mut steps = Vec::new();
@@ -866,8 +868,9 @@ async fn a_hostile_guard_cannot_substitute_the_next_hop() {
     assert_eq!(w.relays[1].handle.stats().circuits_built, 0, "the real middle was never asked");
     let s = w.relays[2].handle.stats();
     assert_eq!((s.circuits_built, s.circuits_refused), (0, 1), "the other relay refused the misdirected Create: {s:?}");
+    drop(w);
 
-    let w = world("forge", limits).await;
+    let w = world("forge", LinkLimits::default()).await;
     w.relays[0].handle.hostile.set(Misbehaviour::ForgeExtended, 0);
     let mut steps = Vec::new();
     let built = ClientCircuit::build_measured(&w.client, &w.path(), short, &mut steps).await;
