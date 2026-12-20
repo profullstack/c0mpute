@@ -1,0 +1,108 @@
+# Team rooms: group chat with ChatGPT and Claude, by text or on a call
+
+A team room is one conversation shared by several people and several AI
+models. Each model is a named participant ("ChatGPT", "Claude") that answers
+under its own name and reads what the people and the other models said. The
+room can go onto a phone call where the models speak.
+
+Page: `https://c0mpute.com/chat/rooms`. Code: `apps/web/src/lib/rooms/`,
+`apps/web/src/lib/grid/invites.ts`.
+
+## How it works
+
+- **A room belongs to a team.** Teams are the Grid teams (`grid_orgs`, DIP
+  0054). Your first room makes your team, named after you ("John's Org").
+- **Invite by email.** A team owner or admin enters an address
+  (`POST /api/v1/rooms/<id>/invite { email }`). We mail a one-time link
+  (`/invite/<token>`). Whoever opens it while signed in joins the team and the
+  room. A c0mpute account has no email of its own, so the address is only where
+  the link goes: nothing is ever linked or granted by matching an email. The
+  link is 32 random bytes, stored hashed, single use, and expires in 7 days.
+- **AI participants** are pinned to a provider and model: `chatgpt` (OpenAI
+  GPT-5), `claude` (Claude Sonnet 5.5), `claude-opus`, `chatgpt-mini`, and
+  `c0mpute` (an open model on the network). A room has up to four; the default
+  is ChatGPT and Claude. A participant whose provider has no key on the server
+  (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) is listed as unavailable and cannot be
+  seated; new rooms default to the ones that can answer. This is the one place a paid provider is called first
+  rather than as a fallback, because pinning those two is the feature.
+- **Who answers.** `@claude` or `@chatgpt` asks only that one; `@all` asks every
+  model. With no mention, every model answers in "always" mode and none in
+  "mention" mode (the person who made the room switches it). Models answer in
+  room order, each seeing the answers before it.
+- **Updates.** Every insert and edit raises a per-room `rev`. A client asks
+  `GET /api/v1/rooms/<id>/messages?after=<rev>` every 2 s and gets new
+  messages, answers that filled in, and lines said on the call.
+- **Storage.** `chat_rooms`, `chat_room_members`, `chat_room_messages` in the
+  site database, created on first use. Message text is sealed at rest
+  (AES-256-GCM bound to its row) with the same key as account conversations.
+- **Access.** A person reads a room only while they are in it and on its team.
+  Removing someone from the team ends their access to its rooms at once.
+
+## The call
+
+The call runs on [group.call](https://group.call.pit.world): a phone party
+line with a four-digit code. `POST /api/v1/rooms/<id>/call` opens a group.call
+room, dials the room's AI participants in as ElevenLabs voice agents over SIP
+(one per model, so ChatGPT and Claude are two voices), rings any phone numbers
+given, and posts the number and code in the room. People dial the number and
+key the code. What is said is mirrored into the room as text. Anyone in the
+room can end the call; it also ends when everyone hangs up, when the person
+who started it runs out of balance, or after `C0MPUTE_ROOM_CALL_MAX_MINUTES`.
+
+The voice agents get the room's name, who is in it and the last few chat lines
+as SIP headers (`X-C0-*`), so they join knowing what the team was discussing.
+
+Setup, once per deployment:
+
+1. `ELEVENLABS_API_KEY=... bun apps/web/scripts/deploy-call-agents.ts` creates or
+   updates the two agents and prints `C0MPUTE_CALL_AGENT_SIP=...`.
+2. An operator account on the group.call instance (its CoinPay sub in
+   `GROUPCALL_AGENT_OPERATORS`) makes an API key: `GROUPCALL_API_KEY=gc_...`.
+3. Set both in the site's environment. Optional `GROUPCALL_URL`.
+
+Without them the page says calls are not set up; text rooms work regardless.
+
+## Price
+
+A paid feature with no free tier, charged to the c0mpute balance:
+
+| What | Charged to | Price |
+| --- | --- | --- |
+| A ChatGPT or Claude answer | whoever's message asked for it | provider list price x 1.25 x team multiplier |
+| An open-model (`c0mpute`) answer | whoever asked | the network's own price |
+| A call | whoever started it | $0.15 per AI participant per started minute x team multiplier |
+| People talking to each other | nobody | free |
+
+The team multiplier is 1 for a team of one and rises 15% for each further
+member: 1.15 for two, 1.30 for three. Opening a room or starting a call needs
+a balance of at least $1 (HTTP 402 with `top_up_url` otherwise). An answer is
+charged before it is shown; if the charge fails the answer is not revealed.
+
+Settings: `C0MPUTE_ROOM_MEMBER_SURCHARGE` (0.15), `C0MPUTE_ROOM_MIN_BALANCE_USD`
+(1), `C0MPUTE_ROOM_CALL_AGENT_USD_PER_MIN` (0.15),
+`C0MPUTE_ROOM_CALL_MAX_MINUTES` (120).
+
+## API
+
+All under `https://c0mpute.com/api/v1`, with a session or an API key
+(`Authorization: Bearer c0k_...`). App (OAuth) keys are refused.
+
+| Call | Does |
+| --- | --- |
+| `GET /rooms` | your rooms, team rooms you could join, your teams |
+| `POST /rooms { name?, org_id?, agents?, reply_mode? }` | open a room |
+| `GET /rooms/agents` | the AI participants a room can have |
+| `GET /rooms/<id>` · `PATCH` · `DELETE` | read, change, delete |
+| `GET /rooms/<id>/messages?after=<rev>` | what changed |
+| `POST /rooms/<id>/messages { content }` | say something |
+| `POST /rooms/<id>/join` · `/leave` | join a team room, leave |
+| `POST /rooms/<id>/invite { email }` | invite by email |
+| `POST /rooms/<id>/call { phones? }` · `DELETE` | start, end the call |
+| `POST /invites { email }` | invite to your own team, no room |
+| `GET /grid/orgs/<id>/invites` · `POST` · `DELETE ?invite=` | a team's invites |
+| `GET /invites/<token>` · `POST` | what a link is for, accept it |
+
+MCP (`/api/mcp`): `rooms_list`, `room_create`, `room_read`, `room_post`,
+`room_invite`, `room_call`.
+
+Not built yet: the `c0mpute` CLI and TUI commands for rooms.

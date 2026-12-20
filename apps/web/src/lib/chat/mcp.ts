@@ -22,6 +22,8 @@ import { WORKSPACE_TOOL_NAMES, WORKSPACE_TOOLS, workspaceTool, type WorkspaceMcp
 import { SANDBOX_TOOL_NAMES, SANDBOX_TOOLS, sandboxTool } from "../sandbox/mcp";
 import type { SandboxExtras } from "../sandbox/mcp";
 import { GRID_TOOL_NAMES, GRID_TOOLS, gridTool } from "../grid/mcp";
+import { ROOM_TOOL_NAMES, ROOM_TOOLS, roomTool } from "../rooms/mcp";
+import type { RoomService } from "../rooms/service";
 import type { GridService } from "../grid/service";
 import type { SandboxService } from "../sandbox/service";
 import { EXPERTS_TOOL_NAMES, EXPERTS_TOOLS, expertsTool, type ExpertsMcpDeps } from "../experts/mcp";
@@ -160,6 +162,8 @@ export type McpCtx = {
   sandboxExtras?: SandboxExtras;
   /** Grid gateway: capped API keys, teams, usage (grid_*), when wired. */
   grid?: GridService;
+  /** Group chat rooms (rooms_list, room_create, room_read, room_post, room_invite, room_call), when wired. */
+  rooms?: RoomService;
   /** The Experts store (list_experts, ask_expert, experts_status), when wired. */
   experts?: ExpertsMcpDeps;
   /** Typed decisions (decide), when wired: the text call and an idempotency-key maker. */
@@ -243,7 +247,7 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
       return null;
     }
     case "tools/list":
-      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.sandboxes ? SANDBOX_TOOLS : []), ...(ctx.grid ? GRID_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.decide ? DECIDE_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.train ? TRAIN_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
+      return ok(id, { tools: [...TOOLS, ...REFERRAL_TOOLS, ...(ctx.convos ? CONVO_TOOLS : []), ...(ctx.push ? HOSTING_TOOLS : []), ...(ctx.plugins ? PLUGIN_TOOLS : []), ...(ctx.gallery ? GALLERY_TOOLS : []), ...(ctx.fleet ? FLEET_TOOLS : []), ...(ctx.network ? NETWORK_TOOLS : []), ...(ctx.workspace ? WORKSPACE_TOOLS : []), ...(ctx.sandboxes ? SANDBOX_TOOLS : []), ...(ctx.grid ? GRID_TOOLS : []), ...(ctx.rooms ? ROOM_TOOLS : []), ...(ctx.live ? LIVE_TOOLS : []), ...(ctx.experts ? EXPERTS_TOOLS : []), ...(ctx.decide ? DECIDE_TOOLS : []), ...(ctx.rentals ? RENTAL_TOOLS : []), ...(ctx.gpus ? GPU_TOOLS : []), ...(ctx.train ? TRAIN_TOOLS : []), ...(ctx.marketers ? MARKETER_TOOLS : []), ...(ctx.builders ? BUILDER_TOOLS : []), ...(ctx.doofbox ? DOOFBOX_TOOLS : []), ...(ctx.dbadmins ? DBADMIN_TOOLS : []), ...(ctx.dbml ? DBML_TOOLS : []), ...(ctx.tools ? TOOLS_ADMIN_MCP : []), ...(ctx.store ? STORE_TOOLS : [])] });
     case "tools/call": {
       const name = params.name as string;
       const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -355,6 +359,11 @@ export async function handleRpc(msg: Rpc, ctx: McpCtx): Promise<object | null> {
         if (GRID_TOOL_NAMES.has(name)) {
           if (!ctx.grid) return fail(id, -32602, `unknown tool: ${name}`);
           const r = await gridTool(name, args, ctx.user.id, ctx.grid);
+          return ok(id, text(r.text, r.isError));
+        }
+        if (ROOM_TOOL_NAMES.has(name)) {
+          if (!ctx.rooms) return fail(id, -32602, `unknown tool: ${name}`);
+          const r = await roomTool(name, args, { id: ctx.user.id, name: ctx.user.name, coinpay_sub: ctx.user.coinpay_sub ?? null }, ctx.rooms, { signal: ctx.signal });
           return ok(id, text(r.text, r.isError));
         }
         if (SANDBOX_TOOL_NAMES.has(name)) {
