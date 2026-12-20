@@ -90,7 +90,7 @@ function networkDeps(user: { id: string; name: string | null; did: string | null
 }
 
 /** Fleet tools for this caller: the same actions as POST /api/v1/fleet/actions, audit-logged as "mcp". */
-function fleetDeps(user: { coinpay_sub: string | null; did: string | null; name: string | null }) {
+function fleetDeps(user: { id: string; coinpay_sub: string | null; did: string | null; name: string | null }) {
   return {
     site: siteUrl(),
     fleet: (userId: string) => fleetFor(userId),

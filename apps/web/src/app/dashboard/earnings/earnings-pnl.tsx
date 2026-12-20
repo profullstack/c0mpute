@@ -131,10 +131,10 @@ function Operator({ doc, onSaved }: { doc: EarningsDoc; onSaved: () => void }) {
         <Tile k="Cost" v={p.cost_usd === null ? "cost not set" : usd(p.cost_usd)} sub={p.cost_usd === null ? "Enter what each node costs in the table below." : `What you entered, for the whole window, busy or not. ${p.nodes_counted.length} node(s).`} />
         <Tile k="Customer revenue" v={usd(p.customer_revenue_usd)} sub="Jobs charged to another account's balance. Before the fee." tone={p.customer_revenue_usd > 0 ? "good" : "plain"} />
         <Tile k="Own and house usage (not revenue)" v={usd(p.own_house_usage_usd)} sub="Bought by your own account or a c0mpute house account. Money between your own pockets." />
-        <Tile k={`Fee (${op.fee.pct}%)`} v={op.fee.status === "charged" ? usd(p.fee_usd) : "not charged yet"} sub={op.fee.live ? "Taken from customer revenue when a job settles." : "Market settlement is off on this deployment, so no job is charged and no fee is taken."} />
+        <Tile k={`Fee (${op.fee.pct}%)`} v={op.fee.status === "charged" ? usd(p.fee_usd) : "not charged yet"} sub={op.fee.status !== "charged" ? "Market settlement is off on this deployment, so no job is charged and no fee is taken." : op.fee.live ? "Taken from customer revenue when a job settles." : "Taken on the jobs that were charged. Market settlement is off now, so new jobs are not being charged."} />
         <Tile
           k={netLabel}
-          v={p.net_usd === null ? "cost not set" : usd(p.net_usd)}
+          v={p.net_usd === null ? "cost not set" : usd(Math.abs(p.net_usd))}
           sub={p.net_usd === null ? "Profit or loss needs a cost." : p.result === "loss" ? "Customer revenue after the fee does not cover the cost." : "Customer revenue after the fee, minus cost."}
           tone={p.result === "loss" ? "loss" : p.result === "profit" ? "good" : "plain"}
         />
@@ -414,7 +414,7 @@ function Both({ doc }: { doc: EarningsDoc }) {
         <b className={c.net_usd !== null && c.net_usd < 0 ? "text-[var(--color-warn)]" : ""}>{c.net_usd === null ? "not known until a node cost is set" : c.net_usd < 0 ? `loss ${usd(-c.net_usd)}` : usd(c.net_usd)}</b>
       </p>
       <p className="text-xs">
-        Operator profit or loss ({usd(c.operator_net_usd)}) minus what you spent with others ({usd(c.external_spend_usd)}). The {usd(c.own_node_spend_usd)} you paid your own nodes is not counted as
+        Operator {c.operator_net_usd !== null && c.operator_net_usd < 0 ? `loss (${usd(-c.operator_net_usd)})` : `profit (${usd(c.operator_net_usd)})`} minus what you spent with others ({usd(c.external_spend_usd)}). The {usd(c.own_node_spend_usd)} you paid your own nodes is not counted as
         revenue or as spend. Only the fee on it ({usd(c.own_node_fee_usd)}) is gone.{c.spend_complete ? "" : " Spend here covers only charges recorded by service."}
       </p>
     </section>

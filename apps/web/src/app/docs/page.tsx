@@ -71,7 +71,7 @@ c0mpute chat login   # the same thing, kept for scripts that use it`}
           API and MCP take <code>Authorization: Bearer c0k_...</code> (a key from <code>c0mpute login</code> or the account page). MCP clients
           (Claude, ChatGPT) can instead connect to <code>https://c0mpute.com/api/mcp</code> and sign in through OAuth; tools include{" "}
           <code>whoami</code>, <code>list_my_nodes</code>, <code>my_earnings</code>, <code>fleet_list</code>, <code>fleet_plan</code>, <code>fleet_action</code>,{" "}
-          <code>fleet_earnings</code>, <code>fleet_alerts_get</code>, <code>fleet_alerts_set</code> and <code>link_node</code>.
+          <code>fleet_earnings</code>, <code>earnings_pnl</code>, <code>fleet_alerts_get</code>, <code>fleet_alerts_set</code> and <code>link_node</code>.
         </P>
         <Code>
 {`curl -H "authorization: Bearer $C0MPUTE_API_KEY" https://c0mpute.com/api/v1/me?nodes=1
@@ -198,6 +198,35 @@ c0mpute fleet storage on|off|default <node...|--tag T|--all>
 c0mpute fleet alerts get [--json]
 c0mpute fleet alerts test
 # API: GET|PUT /api/v1/fleet/alerts, POST {"test":true}   MCP: fleet_alerts_get, fleet_alerts_set`}
+        </Code>
+      </Section>
+
+      <Section h="earnings" title="[ earnings: cost, revenue, profit or loss ]">
+        <P>
+          <Link href="/dashboard/earnings">/dashboard/earnings</Link> (also <code>/earnings</code>) shows, for the signed-in account, what its nodes cost,
+          what other buyers paid them, and the profit or loss that leaves, plus what the account itself spent. The same document comes from{" "}
+          <code>GET /api/v1/earnings?window=24h|7d|30d|all</code> (session or <code>c0k_</code> key; default 30d) and the MCP tool{" "}
+          <code>earnings_pnl</code>, which the browser extension shows.
+        </P>
+        <P>
+          Revenue is only what another account was charged. A job bought by your own account, or by a c0mpute house account, is listed as own or
+          house usage and is never revenue. A credited job with no proven buyer is unattributed, and so are settled credits whose payer Infernet does
+          not report. The amount <code>c0mpute fleet earnings</code> prints is what the public job ledger credited at agreed prices, before the 5% fee;
+          it includes all of the above, so it is not revenue. Only nodes linked with <code>c0mpute node link</code> are classified.
+        </P>
+        <P>
+          Cost is what you enter per node: a monthly figure in USD (rent, power, hardware amortisation), an optional hourly rate on top, and a note.
+          It is prorated over the whole window, busy or not. A node with no cost entered shows &quot;cost not set&quot; and is left out of profit and loss.
+        </P>
+        <Code>
+{`# the document: operator (per node and totals, pnl, fee, payout, break_even), buyer (spend by service, balance), combined, notes
+curl -sS https://c0mpute.com/api/v1/earnings?window=30d -H "authorization: Bearer $C0MPUTE_API_KEY"
+
+# what each node costs (null clears a field; both null = cost not set)
+curl -sS https://c0mpute.com/api/v1/earnings/costs -H "authorization: Bearer $C0MPUTE_API_KEY"
+curl -sS -X PUT https://c0mpute.com/api/v1/earnings/costs -H "authorization: Bearer $C0MPUTE_API_KEY" \
+  -d '{"nodes":[{"node":"ffig7P4J","monthly_usd":63,"hourly_usd":null,"note":"rented GPU"}]}'
+# MCP: earnings_pnl {"window":"30d"}  (detail: true for the full document)`}
         </Code>
       </Section>
 

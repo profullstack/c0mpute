@@ -200,6 +200,31 @@ describe("tenant isolation", () => {
   });
 });
 
+describe("migration", () => {
+  test("an existing database gains the new columns once, keeps its rows, and a second start is a no-op", async () => {
+    const sql = memSql();
+    // The tables as they were before this change.
+    await sql.run(`CREATE TABLE node_jobs (job_id TEXT PRIMARY KEY, node TEXT NOT NULL, type TEXT NOT NULL, completed_at INTEGER NOT NULL, busy_s REAL NOT NULL DEFAULT 0, paid_usd REAL NOT NULL DEFAULT 0)`);
+    await sql.run(`CREATE TABLE operator_nodes (user_id TEXT NOT NULL, node TEXT NOT NULL, peer_id TEXT, label TEXT, class TEXT, cost_usd_per_hour REAL, via TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (user_id, node))`);
+    await sql.run(`INSERT INTO node_jobs (job_id, node, type, completed_at, busy_s, paid_usd) VALUES ('old', ?, 't', 1, 1, 2)`, [NA]);
+    await sql.run(`INSERT INTO operator_nodes (user_id, node, peer_id, cost_usd_per_hour, via, created_at) VALUES ('u_alice', ?, ?, 0.087, 'signed', '2026-11-01T00:00:00Z')`, [NA, PA]);
+    for (let start = 0; start < 2; start++) {
+      const store = createEarningsStore(sql);
+      await store.init();
+      await store.recordJobs([job(`new${start}`, NA, 1, PC)]);
+    }
+    const rows = await sql.all(`SELECT job_id, buyer_peer, billed_elsewhere FROM node_jobs ORDER BY job_id`);
+    expect(rows).toEqual([
+      { job_id: "new0", buyer_peer: PC, billed_elsewhere: 0 },
+      { job_id: "new1", buyer_peer: PC, billed_elsewhere: 0 },
+      { job_id: "old", buyer_peer: null, billed_elsewhere: null },
+    ]);
+    // A cost entered before the change is kept, as the hourly rate.
+    const [c] = await createEarningsStore(sql).claims("u_alice");
+    expect(c).toMatchObject({ cost_usd_per_hour: 0.087, cost_usd_per_month: null, cost_note: null });
+  });
+});
+
 describe("the document, end to end", () => {
   test("customer, own, house, pending and unattributed jobs land where they belong", async () => {
     const w = await world();
