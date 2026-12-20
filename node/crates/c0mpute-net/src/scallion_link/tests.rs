@@ -594,3 +594,285 @@ async fn inbound_links_cannot_take_the_slots_needed_to_extend() {
     assert!(circuit.client.is_complete());
     drop(held);
 }
+
+// ---------------------------------------------------------------------------
+// A hostile relay in a real swarm (issue #386)
+// ---------------------------------------------------------------------------
+//
+// Everything below exists in test builds only (this file is compiled under
+// `cfg(test)`, and so are the two places in the relay that call into it).
+// A test turns one relay of a real multi-swarm circuit hostile through its
+// handle and checks what the client and the honest relays do about it.
+
+/// What a hostile relay does to the traffic it carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Misbehaviour {
+    /// Drop one cell on its way to the exit.
+    DropForward,
+    /// Drop one cell on its way back to the client.
+    DropBackward,
+    /// Send two cells toward the exit in the wrong order.
+    ReorderForward,
+    /// Send two cells toward the client in the wrong order.
+    ReorderBackward,
+    /// Flip one bit of a cell on its way to the exit.
+    AlterForward,
+    /// Flip one bit of a cell on its way back to the client.
+    AlterBackward,
+    /// Never answer an extend: the `Create` for the next hop is swallowed.
+    IgnoreExtend,
+    /// Send the `Create` for the next hop to another relay instead.
+    RedirectExtend(PeerId),
+    /// Never contact the next hop: answer the extend itself, with a reply
+    /// it made up.
+    ForgeExtended,
+}
+
+#[derive(Default)]
+struct HostileState {
+    mode: Option<Misbehaviour>,
+    /// Cells to pass untouched before a cell mode acts.
+    skip: u32,
+    /// A cell held back for reordering.
+    held: Option<LinkMsg>,
+    /// Times the relay has misbehaved.
+    acted: u32,
+}
+
+/// A relay's misbehaviour switch. Honest until a test sets a mode. Cell
+/// modes act once, on the first cell after `skip` cells passed, and then the
+/// relay is honest again; extend modes stay on until cleared.
+#[derive(Clone, Default)]
+pub(crate) struct Hostile(Arc<Mutex<HostileState>>);
+
+fn flip_a_bit(msg: &mut LinkMsg) {
+    if let LinkMsg::Cell { ciphertext, .. } = msg {
+        let mid = ciphertext.len() / 2;
+        ciphertext[mid] ^= 0x01;
+    }
+}
+
+impl Hostile {
+    /// Misbehave as `mode`, after letting `skip` more cells through.
+    pub(crate) fn set(&self, mode: Misbehaviour, skip: u32) {
+        let mut s = self.0.lock().unwrap();
+        s.mode = Some(mode);
+        s.skip = skip;
+        s.held = None;
+    }
+
+    /// Back to honest.
+    pub(crate) fn clear(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.mode = None;
+        s.held = None;
+    }
+
+    /// How often the relay actually misbehaved.
+    pub(crate) fn acted(&self) -> u32 {
+        self.0.lock().unwrap().acted
+    }
+
+    fn mode(&self) -> Option<Misbehaviour> {
+        self.0.lock().unwrap().mode
+    }
+
+    /// One cell passing in the direction `drop`/`reorder`/`alter` name.
+    /// Returns what the relay passes on, in order.
+    fn cell(&self, mut msg: LinkMsg, drop: Misbehaviour, reorder: Misbehaviour, alter: Misbehaviour) -> Vec<LinkMsg> {
+        let mut s = self.0.lock().unwrap();
+        let Some(mode) = s.mode else { return vec![msg] };
+        if !matches!(msg, LinkMsg::Cell { .. }) || ![drop, reorder, alter].contains(&mode) {
+            return vec![msg];
+        }
+        if let Some(held) = s.held.take() {
+            // The second cell of a reordered pair: it goes first.
+            s.mode = None;
+            s.acted += 1;
+            return vec![msg, held];
+        }
+        if s.skip > 0 {
+            s.skip -= 1;
+            return vec![msg];
+        }
+        if mode == reorder {
+            s.held = Some(msg);
+            return Vec::new();
+        }
+        s.mode = None;
+        s.acted += 1;
+        if mode == drop {
+            return Vec::new();
+        }
+        flip_a_bit(&mut msg);
+        vec![msg]
+    }
+
+    /// A message that arrived from the next hop, before the relay handles it.
+    pub(super) fn backward(&self, msg: LinkMsg) -> Vec<LinkMsg> {
+        self.cell(msg, Misbehaviour::DropBackward, Misbehaviour::ReorderBackward, Misbehaviour::AlterBackward)
+    }
+}
+
+impl Relay {
+    /// A message this relay is about to send away from the client: what a
+    /// hostile relay sends instead, and to whom.
+    pub(super) fn hostile_forward(&mut self, key: CircuitKey, peer_id: String, msg: LinkMsg) -> Vec<(String, LinkMsg)> {
+        if let LinkMsg::Create { link, handshake } = &msg {
+            let acted = |h: &Hostile| h.0.lock().unwrap().acted += 1;
+            match self.hostile.mode() {
+                Some(Misbehaviour::IgnoreExtend) => {
+                    acted(&self.hostile);
+                    return Vec::new();
+                }
+                Some(Misbehaviour::RedirectExtend(other)) => {
+                    acted(&self.hostile);
+                    return vec![(other.to_string(), msg)];
+                }
+                Some(Misbehaviour::ForgeExtended) => {
+                    acted(&self.hostile);
+                    // Pretend the next hop answered: feed our own circuit a
+                    // made-up `Created`, which it wraps as `Extended`.
+                    let forged = LinkMsg::Created { link: *link, handshake: vec![0x5a; handshake.len()] };
+                    let actions = self.circuits.get_mut(&key).and_then(|c| c.circuit.handle_next(&peer_id, &forged).ok());
+                    if let Some(actions) = actions {
+                        self.apply(key, actions);
+                    }
+                    return Vec::new();
+                }
+                _ => return vec![(peer_id, msg)],
+            }
+        }
+        self.hostile
+            .cell(msg, Misbehaviour::DropForward, Misbehaviour::ReorderForward, Misbehaviour::AlterForward)
+            .into_iter()
+            .map(|m| (peer_id.clone(), m))
+            .collect()
+    }
+}
+
+/// Bytes that differ from position to position, so a missing, repeated or
+/// altered stretch cannot compare equal to a prefix.
+pub(crate) fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 24) as u8).collect()
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !ok() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// One relay (the guard or the middle) of a live three-hop circuit drops,
+/// reorders or alters one cell in one direction, after the stream has
+/// carried data honestly. In every case: the stream ends, what the
+/// application received is an exact prefix of what it sent (nothing
+/// missing in the middle, nothing altered, nothing out of order), the
+/// circuit is closed and opens no further stream.
+#[tokio::test]
+async fn a_hostile_relay_tampering_with_cells_ends_the_stream_and_delivers_nothing_corrupted() {
+    use Misbehaviour::*;
+    for position in [0usize, 1] {
+        for mode in [DropForward, DropBackward, ReorderForward, ReorderBackward, AlterForward, AlterBackward] {
+            let case = format!("relay {position} {mode:?}");
+            let w = world(&format!("hostile-{position}-{mode:?}"), LinkLimits::default()).await;
+            let session = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session();
+            let stream = session.open_stream("example.com", 443, TIMEOUT).await.unwrap();
+            let (mut reader, mut writer) = stream.split();
+            // Honest so far: the echo answers.
+            writer.write(b"before").await.unwrap();
+            let mut warm = Vec::new();
+            while warm.len() < 6 {
+                warm.extend(tokio::time::timeout(TIMEOUT, reader.read()).await.unwrap().expect(&case));
+            }
+            assert_eq!(warm, b"before", "{case}");
+
+            let hostile = w.relays[position].handle.hostile.clone();
+            hostile.set(mode, 2);
+            let payload = pattern(6 * MAX_STREAM_DATA);
+            let sending = payload.clone();
+            // The writer may fail or wait for window once the circuit is
+            // gone; it runs on its own and is dropped with the test.
+            let writing = tokio::spawn(async move {
+                let _ = writer.write(&sending).await;
+                writer
+            });
+            let mut got = Vec::new();
+            let ended = tokio::time::timeout(TIMEOUT, async {
+                while let Some(data) = reader.read().await {
+                    got.extend(data);
+                }
+            })
+            .await;
+            assert!(ended.is_ok(), "{case}: the stream stayed open after the relay misbehaved");
+            assert_eq!(hostile.acted(), 1, "{case}: the relay never misbehaved, the test proves nothing");
+            assert!(got.len() < payload.len(), "{case}: the whole payload arrived");
+            assert!(got == payload[..got.len()], "{case}: the application received bytes it did not send in that order");
+            until(&format!("{case}: the circuit stayed open"), || !session.is_open()).await;
+            assert!(session.open_stream("example.com", 443, TIMEOUT).await.is_err(), "{case}");
+            // The honest relays dropped the circuit too.
+            for (i, r) in w.relays.iter().enumerate() {
+                until(&format!("{case}: relay {i} kept the circuit"), || r.handle.stats().circuits == 0).await;
+            }
+            writing.abort();
+        }
+    }
+}
+
+/// A relay that never answers an extend: the build fails at that hop
+/// within the client's timeout, the hop after it is never contacted, and no
+/// circuit exists afterwards.
+#[tokio::test]
+async fn a_hostile_relay_that_never_answers_an_extend_fails_the_build() {
+    let short = Duration::from_secs(2);
+    for position in [0usize, 1] {
+        let w = world(&format!("ignore-{position}"), LinkLimits::default()).await;
+        w.relays[position].handle.hostile.set(Misbehaviour::IgnoreExtend, 0);
+        let mut steps = Vec::new();
+        let started = Instant::now();
+        let built = ClientCircuit::build_measured(&w.client, &w.path(), short, &mut steps).await;
+        let err = built.err().expect("a circuit was built through a relay that never extended").to_string();
+        assert!(err.contains("timed out"), "relay {position}: {err}");
+        assert!(started.elapsed() < short * 3, "relay {position}: took {:?}", started.elapsed());
+        assert_eq!(steps.len(), position + 1, "the hop after the hostile relay is the one that did not answer");
+        assert_eq!(w.relays[position].handle.hostile.acted(), 1);
+        assert_eq!(w.relays[position + 1].handle.stats().circuits_built, 0, "the next hop was contacted");
+    }
+}
+
+/// A guard that sends the `Create` meant for the middle to another relay:
+/// that relay cannot answer a handshake made for the middle's key and peer
+/// id, so it refuses, and the client's build fails. A guard that answers
+/// the extend itself with a made-up reply fails the same way: the client
+/// does not accept a hop that cannot prove it holds the key in the
+/// descriptor. Neither gives the client a circuit.
+#[tokio::test]
+async fn a_hostile_guard_cannot_substitute_the_next_hop() {
+    let short = Duration::from_secs(3);
+    let limits = LinkLimits { handshake_timeout: Duration::from_secs(1), ..LinkLimits::default() };
+
+    let w = world("redirect", limits.clone()).await;
+    let other = w.nets[2].peer_id();
+    w.relays[0].handle.hostile.set(Misbehaviour::RedirectExtend(other), 0);
+    let mut steps = Vec::new();
+    let built = ClientCircuit::build_measured(&w.client, &w.path(), short, &mut steps).await;
+    assert!(built.is_err(), "a circuit was built through the wrong middle");
+    assert_eq!(steps.len(), 1, "only the guard answered");
+    assert_eq!(w.relays[0].handle.hostile.acted(), 1);
+    assert_eq!(w.relays[1].handle.stats().circuits_built, 0, "the real middle was never asked");
+    let s = w.relays[2].handle.stats();
+    assert_eq!((s.circuits_built, s.circuits_refused), (0, 1), "the other relay refused the misdirected Create: {s:?}");
+
+    let w = world("forge", limits).await;
+    w.relays[0].handle.hostile.set(Misbehaviour::ForgeExtended, 0);
+    let mut steps = Vec::new();
+    let built = ClientCircuit::build_measured(&w.client, &w.path(), short, &mut steps).await;
+    assert!(built.is_err(), "the client accepted a hop the guard made up");
+    assert_eq!(steps.len(), 1, "only the guard answered");
+    assert_eq!(w.relays[0].handle.hostile.acted(), 1);
+    for r in &w.relays[1..] {
+        assert_eq!(r.handle.stats().circuits_built, 0);
+    }
+}

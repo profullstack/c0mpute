@@ -564,3 +564,196 @@ fn default_policy_is_conservative() {
     assert!(g.set_size <= 3 && g.max_sampled <= 2 * g.set_size);
     assert!(g.lifetime_min >= Duration::from_millis(30 * DAY_MS));
 }
+
+// ---------------------------------------------------------------------------
+// Backoff for a middle or exit that just failed (issue #386)
+// ---------------------------------------------------------------------------
+
+/// One guard, `middles` middles and `exits` exits for port 443, each relay
+/// with one role, and a planner that picks uniformly.
+fn backoff_world(middles: usize, exits: usize) -> (PathPlanner, VerifiedRelay, Vec<VerifiedRelay>, Vec<VerifiedRelay>) {
+    let g = relay(GUARD, vec![], "");
+    let m: Vec<VerifiedRelay> = (0..middles).map(|_| relay(MIDDLE, vec![], "")).collect();
+    let e: Vec<VerifiedRelay> = (0..exits).map(|_| relay(EXIT, vec![443], "")).collect();
+    let planner = PathPlanner::new(PathPolicy { ranking: false, ..PathPolicy::default() }, None);
+    (planner, g, m, e)
+}
+
+fn all(g: &VerifiedRelay, m: &[VerifiedRelay], e: &[VerifiedRelay]) -> Vec<VerifiedRelay> {
+    std::iter::once(g.clone()).chain(m.iter().cloned()).chain(e.iter().cloned()).collect()
+}
+
+/// The middles and exits chosen over `n` choices.
+fn chosen(planner: &mut PathPlanner, relays: &[VerifiedRelay], now: u64, n: usize) -> (HashSet<String>, HashSet<String>) {
+    let (mut middles, mut exits) = (HashSet::new(), HashSet::new());
+    for _ in 0..n {
+        let p = planner.choose(relays, "me", 443, now).expect("a path exists");
+        middles.insert(p.relays[1].peer_id().to_string());
+        exits.insert(p.relays[2].peer_id().to_string());
+    }
+    (middles, exits)
+}
+
+const RETRY: u64 = HOP_RETRY_AFTER.as_millis() as u64;
+
+#[test]
+fn an_exit_that_did_not_answer_is_skipped_until_the_retry_window_ends() {
+    let (mut planner, g, m, e) = backoff_world(4, 2);
+    let relays = all(&g, &m, &e);
+    let (_, exits) = chosen(&mut planner, &relays, T0, 200);
+    assert_eq!(exits.len(), 2, "both exits are used before anything failed");
+
+    // The extend to e[0] through m[0] never answered.
+    planner.record_build(&[g.clone(), m[0].clone(), e[0].clone()], &[d(10), d(20)], false, T0);
+    assert_eq!(planner.status(T0).hops_backed_off, 2, "the exit and the middle that reported it");
+    let (middles, exits) = chosen(&mut planner, &relays, T0 + 1, 300);
+    assert!(!exits.contains(e[0].peer_id()), "the next builds walked into the exit that just failed");
+    assert!(!middles.contains(m[0].peer_id()), "the middle that reported the failure sits out too");
+    assert_eq!(middles.len(), 3, "every other middle is still used");
+
+    // Still in force just before the window ends, over once it has.
+    let (_, exits) = chosen(&mut planner, &relays, T0 + RETRY - 1, 200);
+    assert!(!exits.contains(e[0].peer_id()));
+    let (middles, exits) = chosen(&mut planner, &relays, T0 + RETRY, 400);
+    assert!(exits.contains(e[0].peer_id()), "the exit is tried again after the window");
+    assert!(middles.contains(m[0].peer_id()));
+    assert_eq!(planner.status(T0 + RETRY).hops_backed_off, 0);
+}
+
+#[test]
+fn a_middle_that_did_not_answer_is_skipped_and_the_guard_is_not_blamed() {
+    let (mut planner, g, m, e) = backoff_world(4, 2);
+    let relays = all(&g, &m, &e);
+    planner.record_build(&[g.clone(), m[1].clone(), e[0].clone()], &[d(10)], false, T0);
+    assert_eq!(planner.status(T0).hops_backed_off, 1, "only the middle: the exit was never asked");
+    let (middles, exits) = chosen(&mut planner, &relays, T0 + 1, 300);
+    assert!(!middles.contains(m[1].peer_id()));
+    assert_eq!((middles.len(), exits.len()), (3, 2));
+    // The guard answered its Create, so it stays usable and pinned.
+    let status = planner.status(T0 + 1);
+    assert!(status.guards.iter().all(|s| s.usable), "{status:?}");
+    assert_eq!(planner.choose(&relays, "me", 443, T0 + 1).unwrap().relays[0].peer_id(), g.peer_id());
+}
+
+/// The steering bound. A guard (or middle) that fails extends toward honest
+/// relays can make them look dead; at most half of the candidates for a role
+/// are ever left out, the latest failures first.
+#[test]
+fn failures_never_leave_out_more_than_half_of_the_exits_or_middles() {
+    let (mut planner, g, m, e) = backoff_world(5, 4);
+    let relays = all(&g, &m, &e);
+    // Every exit and every middle fails in turn, one millisecond apart.
+    for (i, exit) in e.iter().enumerate() {
+        planner.record_build(&[g.clone(), m[i].clone(), exit.clone()], &[d(10), d(20)], false, T0 + i as u64);
+    }
+    planner.record_build(&[g.clone(), m[4].clone(), e[0].clone()], &[d(10)], false, T0 + 10);
+    let (middles, exits) = chosen(&mut planner, &relays, T0 + 11, 600);
+    assert_eq!(exits.len(), 2, "half of four exits stay selectable: {exits:?}");
+    assert!(exits.contains(e[0].peer_id()) && exits.contains(e[1].peer_id()), "the oldest failures are the ones forgiven");
+    assert_eq!(middles.len(), 3, "five middles: at most two left out: {middles:?}");
+    assert!(!middles.contains(m[4].peer_id()), "the latest failure is honoured first");
+}
+
+#[test]
+fn a_backoff_never_removes_the_only_candidate_or_the_only_path() {
+    // One exit, one middle: the failure is recorded and the same path is
+    // still offered, since refusing would help nobody.
+    let (mut planner, g, m, e) = backoff_world(1, 1);
+    let relays = all(&g, &m, &e);
+    planner.record_build(&[g.clone(), m[0].clone(), e[0].clone()], &[d(10), d(20)], false, T0);
+    let p = planner.choose(&relays, "me", 443, T0 + 1).expect("the only path is still offered");
+    assert_eq!(p.relays[2].peer_id(), e[0].peer_id());
+
+    // Two exits, but the one not in backoff shares a family with the only
+    // middle: leaving the failed exit out would leave no path, so it is
+    // used after all. The separation rule itself is never relaxed.
+    let (mut planner, g, m, e) = backoff_world(1, 2);
+    let relays = all(&g, &m, &e);
+    let mut meta = RelayMeta::default();
+    meta.declare_family(m[0].peer_id(), [e[1].peer_id().to_string()]);
+    meta.declare_family(e[1].peer_id(), [m[0].peer_id().to_string()]);
+    planner.set_relay_meta(meta);
+    planner.record_build(&[g.clone(), m[0].clone(), e[0].clone()], &[d(10), d(20)], false, T0);
+    for _ in 0..50 {
+        let p = planner.choose(&relays, "me", 443, T0 + 1).expect("a path exists");
+        assert_eq!(p.relays[2].peer_id(), e[0].peer_id(), "the family member was put on the path");
+    }
+    // No exit for the port at all: still no path, whatever is in backoff.
+    assert!(planner.choose(&relays, "me", 80, T0 + 1).is_none());
+}
+
+/// A failure seen through one guard says nothing about paths through
+/// another: a hostile guard cannot spoil a relay for the client's other
+/// guards.
+#[test]
+fn a_failure_seen_through_one_guard_does_not_exclude_the_relay_behind_another() {
+    let g1 = relay(GUARD, vec![], "");
+    let g2 = relay(GUARD, vec![], "");
+    let m: Vec<VerifiedRelay> = (0..3).map(|_| relay(MIDDLE, vec![], "")).collect();
+    let e: Vec<VerifiedRelay> = (0..2).map(|_| relay(EXIT, vec![443], "")).collect();
+    let mut relays = vec![g1, g2];
+    relays.extend(m.iter().cloned());
+    relays.extend(e.iter().cloned());
+    let mut planner = PathPlanner::new(PathPolicy { ranking: false, ..PathPolicy::default() }, None);
+    let first = planner.choose(&relays, "me", 443, T0).unwrap().relays[0].clone();
+    planner.record_build(&[first.clone(), m[0].clone(), e[0].clone()], &[d(10), d(20)], false, T0);
+    let (_, exits) = chosen(&mut planner, &relays, T0 + 1, 200);
+    assert!(!exits.contains(e[0].peer_id()), "skipped behind the guard that saw the failure");
+
+    // That guard stops answering: circuits move to the other pinned guard.
+    planner.record_build(&[first.clone(), m[1].clone(), e[1].clone()], &[], false, T0 + 2);
+    let mut exits = HashSet::new();
+    for _ in 0..200 {
+        let p = planner.choose(&relays, "me", 443, T0 + 3).unwrap();
+        assert_ne!(p.relays[0].peer_id(), first.peer_id());
+        exits.insert(p.relays[2].peer_id().to_string());
+    }
+    assert!(exits.contains(e[0].peer_id()), "the other guard's circuits were steered by the first guard's failures");
+}
+
+#[test]
+fn a_completed_build_clears_the_backoff_and_the_table_stays_bounded() {
+    let (mut planner, g, m, e) = backoff_world(4, 2);
+    let relays = all(&g, &m, &e);
+    planner.record_build(&[g.clone(), m[0].clone(), e[0].clone()], &[d(10), d(20)], false, T0);
+    assert_eq!(planner.status(T0).hops_backed_off, 2);
+    planner.record_build(&[g.clone(), m[0].clone(), e[0].clone()], &[d(10), d(20), d(30)], true, T0 + 1);
+    assert_eq!(planner.status(T0 + 1).hops_backed_off, 0);
+    let (_, exits) = chosen(&mut planner, &relays, T0 + 2, 200);
+    assert!(exits.contains(e[0].peer_id()));
+
+    // More failing relays than the table holds: the oldest are forgotten.
+    let many: Vec<VerifiedRelay> = (0..MAX_HOP_BACKOFFS + 20).map(|_| relay(MIDDLE, vec![], "")).collect();
+    for (i, relay) in many.iter().enumerate() {
+        planner.record_build(&[g.clone(), relay.clone(), e[0].clone()], &[d(10)], false, T0 + 10 + i as u64);
+    }
+    let now = T0 + 10 + many.len() as u64;
+    assert_eq!(planner.status(now).hops_backed_off, MAX_HOP_BACKOFFS);
+    assert!(planner.backoff().behind(g.peer_id(), now).contains(&many.last().unwrap().peer_id()));
+    assert!(!planner.backoff().behind(g.peer_id(), now).contains(&many[0].peer_id()));
+}
+
+/// The ranked choice leaves out a relay in backoff as well, whatever its
+/// measurements say.
+#[test]
+fn the_ranked_choice_skips_a_relay_in_backoff() {
+    let policy = PathPolicy { explore_percent: 0, slack_percent: 0, ..PathPolicy::default() };
+    let (mut planner, r, now) = measured(policy);
+    // g -> m1 -> e1 is the fastest path. One failed extend to e1 does not
+    // outweigh its good history in the ranking; the backoff still applies.
+    planner.record_build(&[r[0].clone(), r[1].clone(), r[3].clone()], &[d(10), d(20)], false, now);
+    for _ in 0..50 {
+        let p = planner.choose(&r, "me", 443, now + 1).unwrap();
+        assert_ne!(p.relays[2].peer_id(), r[3].peer_id(), "the exit that just failed was chosen");
+    }
+}
+
+#[test]
+fn the_liveness_and_backoff_windows_are_short_and_fit_the_directory_rule() {
+    // Between two and three default advertise intervals (60 s each), and
+    // below the five minutes after which the directory forgets a relay.
+    assert!(RELAY_QUIET_AFTER >= Duration::from_secs(120) && RELAY_QUIET_AFTER <= Duration::from_secs(180));
+    assert!(RELAY_QUIET_AFTER < Duration::from_secs(300));
+    assert!(HOP_RETRY_AFTER <= RELAY_QUIET_AFTER, "a backoff does not outlast the liveness window");
+    assert!(MAX_HOP_BACKOFFS <= 256);
+}
