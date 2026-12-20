@@ -113,6 +113,7 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
   });
   user.post('/inputs', async (c) => c.json(await core.createInput(P(c), await readBody(c)), 201));
   user.get('/inputs/:id', async (c) => c.json(await core.getInput(P(c), c.req.param('id'))));
+  user.post('/inputs/:id/upload-url', async (c) => c.json(await core.inputUploadUrl(P(c), c.req.param('id'))));
   user.post('/inputs/:id/finalize', async (c) => c.json(await core.finalizeInput(P(c), c.req.param('id'))));
   /** The Idempotency-Key header, or `idempotency_key` in the body for clients that cannot set one. */
   const idem = (c: Context<Env>, body: any) => {
@@ -221,7 +222,20 @@ export function createApp(ctx: Ctx, opts: { footer?: string; fetch?: typeof fetc
       const key = keyOf(c);
       const q = new URL(c.req.url).searchParams;
       storage.verify('PUT', key, q);
-      const meta = await storage.put(key, c.req.raw.body, key.startsWith('inputs/') ? cfg.maxInputBytes : cfg.maxInputBytes * 4);
+      const max = key.startsWith('inputs/') ? cfg.maxInputBytes : cfg.maxInputBytes * 4;
+      // In parts: `Content-Range: bytes <start>-<end>/<total>` appends where the kept bytes end,
+      // and `bytes */<total>` with no body asks where that is. 202 until the last byte is here.
+      const range = c.req.header('content-range');
+      if (range != null) {
+        const ask = /^bytes \*\/(\d+)$/.exec(range);
+        if (ask) return c.json({ complete: false, offset: await storage.received(key) }, 202);
+        const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range);
+        if (!m || Number(m[2]) < Number(m[1]) || Number(m[2]) >= Number(m[3])) throw new HttpError(400, 'bad_range', 'bad Content-Range');
+        const r = await storage.putPart(key, c.req.raw.body, Number(m[1]), Number(m[2]), Number(m[3]), max);
+        if (!r.complete) return c.json(r, 202);
+        return c.json({ size: r.size, md5: r.md5 }, 200, { ETag: `"${r.md5}"` });
+      }
+      const meta = await storage.put(key, c.req.raw.body, max);
       return c.json(meta, 200, { ETag: `"${meta.md5}"` });
     });
     app.get('/blob/*', async (c) => {

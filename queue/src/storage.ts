@@ -1,4 +1,4 @@
-import { mkdir, rename, rm, stat as fsStat, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, open, rename, rm, stat as fsStat, readFile, truncate, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { Config } from './config.ts';
 import { HttpError, hmac, rand, safeEqual } from './util.ts';
@@ -16,6 +16,13 @@ export interface ObjectStat {
  */
 export interface Storage {
   driver: string;
+  /**
+   * True when an upload URL also takes the object in parts (`Content-Range`), so an upload that
+   * loses its connection continues from the last byte the store kept instead of starting over.
+   */
+  resumable: boolean;
+  /** Bytes of a partial upload kept for this object; always 0 where uploads are not resumable. */
+  received(key: string): Promise<number>;
   presignPut(key: string, expiresIn: number): Promise<string>;
   presignGet(key: string, expiresIn: number, filename?: string): Promise<string>;
   stat(key: string): Promise<ObjectStat | null>;
@@ -34,7 +41,10 @@ function checkKey(key: string) {
 /** Coordinator-hosted storage: objects on local disk behind HMAC-signed URLs. */
 export class LocalStorage implements Storage {
   driver = 'local';
+  resumable = true;
   root: string;
+  /** Keys with a part being written. One writer per object: a second one is refused. */
+  private writing = new Set<string>();
   constructor(private cfg: Pick<Config, 'localDir' | 'publicUrl' | 'blobSecret' | 'maxInputBytes'>) {
     this.root = resolve(cfg.localDir);
   }
@@ -79,15 +89,82 @@ export class LocalStorage implements Storage {
   }
   async delete(key: string) {
     const p = this.path(key);
-    await Promise.all([rm(p, { force: true }), rm(p + '.meta', { force: true }), rm(p + '.sealed', { force: true })]);
+    await Promise.all([
+      rm(p, { force: true }), rm(p + '.meta', { force: true }), rm(p + '.sealed', { force: true }), rm(p + '.resume', { force: true }),
+    ]);
+  }
+  private async sealed(p: string) {
+    return fsStat(p + '.sealed').then(() => true, () => false);
+  }
+  /** Bytes of a partial upload the store holds for this object (0 when there is none). */
+  async received(key: string): Promise<number> {
+    return fsStat(this.path(key) + '.resume').then((s) => s.size, () => 0);
+  }
+  /**
+   * One part of an object sent in pieces: bytes from `start` of an object that will be `total`
+   * bytes long. A part is taken only where the bytes already kept end, so parts cannot overlap
+   * or leave a hole; a part that starts at 0 starts the upload again. What arrives before a
+   * connection drops is kept, and the sender asks `received` where to continue. The object
+   * exists, with its size and MD5, only once every byte is here.
+   */
+  async putPart(
+    key: string, body: ReadableStream<Uint8Array> | null, start: number, end: number, total: number, maxBytes: number,
+  ): Promise<{ complete: false; offset: number } | ({ complete: true } & ObjectStat)> {
+    const p = this.path(key);
+    if (await this.sealed(p)) throw new HttpError(409, 'object_sealed', 'object is immutable');
+    if (!Number.isSafeInteger(total) || total <= 0 || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end >= total) {
+      throw new HttpError(400, 'bad_range', 'bad Content-Range');
+    }
+    if (total > maxBytes) throw new HttpError(413, 'too_large', 'object exceeds the size limit');
+    if (!body) throw new HttpError(400, 'empty_body', 'empty body');
+    if (this.writing.has(key)) throw new HttpError(409, 'upload_in_progress', 'another part of this object is being written');
+    this.writing.add(key);
+    const part = p + '.resume';
+    try {
+      await mkdir(dirname(p), { recursive: true });
+      const have = await this.received(key);
+      if (start === 0 && have > 0) await truncate(part, 0);
+      else if (start !== have) {
+        throw new HttpError(409, 'offset_mismatch', `this object continues at byte ${have}`, { offset: have });
+      }
+      let size = start;
+      const fh = await open(part, 'a');
+      try {
+        for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
+          if (size + chunk.byteLength > end + 1) {
+            throw new HttpError(400, 'part_too_long', 'more bytes were sent than the part declared');
+          }
+          await fh.write(chunk);
+          size += chunk.byteLength;
+        }
+      } catch (e) {
+        // A part longer than it said is dropped whole. A part cut short by a lost connection
+        // keeps what arrived: that is what the sender continues from.
+        if (e instanceof HttpError) {
+          await fh.close();
+          await truncate(part, start);
+        }
+        throw e;
+      } finally {
+        await fh.close().catch(() => {});
+      }
+      if (size < total) return { complete: false, offset: size };
+      const hasher = new Bun.CryptoHasher('md5');
+      for await (const chunk of Bun.file(part).stream() as unknown as AsyncIterable<Uint8Array>) hasher.update(chunk);
+      const meta = { size, md5: hasher.digest('hex') };
+      await rename(part, p);
+      await writeFile(p + '.meta', JSON.stringify(meta));
+      return { complete: true, ...meta };
+    } finally {
+      this.writing.delete(key);
+    }
   }
   /** Stream an upload to disk, hashing as it goes. */
   async put(key: string, body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<ObjectStat> {
     const p = this.path(key);
-    if (await fsStat(p + '.sealed').then(() => true, () => false)) {
-      throw new HttpError(409, 'object_sealed', 'object is immutable');
-    }
+    if (await this.sealed(p)) throw new HttpError(409, 'object_sealed', 'object is immutable');
     if (!body) throw new HttpError(400, 'empty_body', 'empty body');
+    if (this.writing.has(key)) throw new HttpError(409, 'upload_in_progress', 'another part of this object is being written');
     await mkdir(dirname(p), { recursive: true });
     const tmp = `${p}.part-${rand(8)}`;
     const writer = Bun.file(tmp).writer();
@@ -105,6 +182,8 @@ export class LocalStorage implements Storage {
       const meta = { size, md5: hasher.digest('hex') };
       await rename(tmp, p);
       await writeFile(p + '.meta', JSON.stringify(meta));
+      // A whole object replaces whatever parts of an earlier attempt were kept.
+      await rm(p + '.resume', { force: true });
       return meta;
     } catch (e) {
       try {
@@ -122,6 +201,11 @@ export class LocalStorage implements Storage {
 /** Cloudflare R2 (or any S3-compatible store) through Bun's S3 client. Buckets stay private. */
 export class S3Storage implements Storage {
   driver = 's3';
+  /** A presigned PUT takes the whole object in one request. */
+  resumable = false;
+  async received() {
+    return 0;
+  }
   private client: Bun.S3Client;
   constructor(s3: Config['s3']) {
     this.client = new Bun.S3Client({

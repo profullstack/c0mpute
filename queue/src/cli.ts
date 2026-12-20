@@ -114,6 +114,61 @@ async function md5File(path: string): Promise<string> {
   return h.digest('hex');
 }
 
+/**
+ * Send a file to its upload URL. Where the store takes parts, the file goes up a part at a
+ * time and a lost connection continues from the byte the store holds, also in a later run
+ * of the same command. `from` is what the store already has.
+ */
+async function uploadFile(path: string, size: number, inputId: string, upload: any, from = 0): Promise<void> {
+  const name = basename(path);
+  if (!upload.resumable) {
+    const put = await fetch(upload.url, { method: 'PUT', body: Bun.file(path) });
+    if (!put.ok) die(`upload of ${name} failed: storage answered ${put.status}`);
+    return;
+  }
+  const part = Number(upload.part_bytes) || 16 * 1024 * 1024;
+  let url: string = upload.url;
+  let offset = from;
+  let failures = 0;
+  while (offset < size) {
+    const end = Math.min(offset + part, size);
+    let why = 'connection lost';
+    try {
+      const r = await fetch(url, {
+        method: 'PUT', headers: { 'content-range': `bytes ${offset}-${end - 1}/${size}` }, body: Bun.file(path).slice(offset, end),
+      });
+      const j: any = await r.json().catch(() => ({}));
+      if (r.status === 200) return;
+      if (r.status === 202 && Number.isSafeInteger(j.offset)) {
+        offset = j.offset;
+        failures = 0;
+        continue;
+      }
+      // Anything the store will never take is final; the rest is worth asking again.
+      if (r.status >= 400 && r.status < 500 && ![403, 408, 409, 429].includes(r.status)) {
+        die(`upload of ${name} failed: ${j?.error?.code ?? r.status}: ${j?.error?.message ?? 'storage refused it'}`);
+      }
+      // The store says where it is: nothing was lost, so this is not a failure to wait out.
+      if (j?.error?.code === 'offset_mismatch' && Number.isSafeInteger(j.error.details?.offset) && ++failures <= 8) {
+        offset = j.error.details.offset;
+        continue;
+      }
+      why = `storage answered ${j?.error?.code ?? r.status}`;
+    } catch {}
+    if (++failures > 8) die(`upload of ${name} stopped at ${mb(offset)} of ${mb(size)} (${why}); run the same command again to continue it`);
+    if (!JSON_OUT) console.error(`upload of ${name} interrupted at ${mb(offset)} (${why}); continuing`);
+    await sleep(Math.min(30_000, 500 * 2 ** failures));
+    try {
+      const u = await req('POST', `/v1/inputs/${inputId}/upload-url`);
+      url = u.upload.url;
+      offset = u.received_bytes;
+    } catch (e) {
+      if (e instanceof ReqError && e.body?.error?.code === 'input_finalized') return;
+      if (e instanceof ReqError && e.status < 500) throw e;
+    }
+  }
+}
+
 // ------------------------------------------------------------------ views
 
 function jobLine(j: any): string {
@@ -184,15 +239,16 @@ async function submit() {
   if (!entries.length) die('nothing to submit; pass files or --manifest');
   for (const e of entries) if (!existsSync(e.path)) die(`no such file: ${e.path}`);
 
-  // The idempotency key and finished uploads survive a crash or a network failure: running the
-  // same submission again continues it instead of creating a second group.
+  // The idempotency key, finished uploads and the upload in flight survive a crash or a network
+  // failure: running the same submission again continues it, mid-file where the store takes
+  // parts, instead of creating a second group.
   const maxCost = flags['max-cost'] == null ? undefined : String(flags['max-cost']);
   // A cap is part of the request: the old signature is kept when there is none, so a submission
   // started before an upgrade of this CLI still continues.
   const sig = sha256(JSON.stringify([URL_BASE, sha256(KEY), flags.name ?? null, ...(maxCost ? [`max-cost ${maxCost}`] : []), entries.map((e) => [e.path, statSync(e.path).size, statSync(e.path).mtimeMs, e.preset])]));
   mkdirSync(STATE_DIR, { recursive: true });
   const stateFile = join(STATE_DIR, `submit-${sig.slice(0, 24)}.json`);
-  const state: { key: string; inputs: Record<string, string> } = existsSync(stateFile)
+  const state: { key: string; inputs: Record<string, string>; pending?: Record<string, string> } = existsSync(stateFile)
     ? JSON.parse(readFileSync(stateFile, 'utf8'))
     : { key: String(flags['idempotency-key'] ?? `c0q-${rand(24)}`), inputs: {} };
   const save = () => writeFileSync(stateFile, JSON.stringify(state));
@@ -207,12 +263,34 @@ async function submit() {
       if (!path) return;
       if (!state.inputs[path]) {
         const size = statSync(path).size;
-        const md5 = await md5File(path);
-        const inp = await req('POST', '/v1/inputs', { filename: basename(path), size_bytes: size, md5 });
-        const put = await fetch(inp.upload.url, { method: 'PUT', body: Bun.file(path) });
-        if (!put.ok) die(`upload of ${basename(path)} failed: storage answered ${put.status}`);
-        await req('POST', `/v1/inputs/${inp.input_id}/finalize`);
+        state.pending ??= {};
+        // An input registered by an earlier run that did not finish: continue it where it stopped.
+        let inp: any = null;
+        let from = 0;
+        if (state.pending[path]) {
+          try {
+            const u = await req('POST', `/v1/inputs/${state.pending[path]}/upload-url`);
+            if (u.size_bytes === size) {
+              inp = u;
+              from = u.upload.resumable ? u.received_bytes : 0;
+              if (from > 0 && !JSON_OUT) console.error(`continuing ${basename(path)} at ${mb(from)} of ${mb(size)}`);
+            }
+          } catch (e) {
+            if (!(e instanceof ReqError) || (e.status !== 404 && e.status !== 409)) throw e;
+            if (e.body?.error?.code === 'input_finalized') inp = { input_id: state.pending[path], done: true };
+          }
+        }
+        if (!inp) {
+          inp = await req('POST', '/v1/inputs', { filename: basename(path), size_bytes: size, md5: await md5File(path) });
+          state.pending[path] = inp.input_id;
+          save();
+        }
+        if (!inp.done) {
+          await uploadFile(path, size, inp.input_id, inp.upload, from);
+          await req('POST', `/v1/inputs/${inp.input_id}/finalize`);
+        }
         state.inputs[path] = inp.input_id;
+        delete state.pending[path];
         save();
       }
       uploaded++;

@@ -254,7 +254,7 @@ async function upload(files) {
     try {
       const md5 = await md5File(f, (p) => say(i, `checking ${Math.round(p * 100)}%`, p * 0.2));
       const inp = await api('POST', '/v1/inputs', { filename: f.name, size_bytes: f.size, md5, content_type: f.type || undefined });
-      await put(inp.upload.url, f, (p) => say(i, `uploading ${Math.round(p * 100)}%`, 0.2 + p * 0.8));
+      await put(inp, f, (p) => say(i, `uploading ${Math.round(p * 100)}%`, 0.2 + p * 0.8));
       await api('POST', `/v1/inputs/${inp.input_id}/finalize`);
       jobs.push({ input_id: inp.input_id, preset: chosenFor[TOOL_ID] });
       say(i, 'uploaded', 1);
@@ -308,16 +308,66 @@ function ask(text, yes, no) {
   });
 }
 
-/** PUT with upload progress (fetch cannot report it). */
-function put(url, file, onProgress) {
+/** One PUT with upload progress (fetch cannot report it). Resolves with the status and the JSON answer. */
+function putOnce(url, body, range, onLoaded) {
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
     x.open('PUT', url);
-    x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
-    x.onload = () => (x.status < 300 ? resolve() : reject(new Error(`upload failed (${x.status})`)));
+    if (range) x.setRequestHeader('content-range', range);
+    x.upload.onprogress = (e) => onLoaded(e.loaded);
+    x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText); } catch {} resolve({ status: x.status, body: j }); };
     x.onerror = () => reject(new Error('upload failed: connection lost'));
-    x.send(file);
+    x.send(body);
   });
+}
+
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Upload a file to its input. Where the store takes parts the file goes up a part at a time,
+ * and a lost connection continues from the byte the store holds instead of starting over.
+ */
+async function put(inp, file, onProgress) {
+  const up = inp.upload;
+  if (!up.resumable) {
+    const r = await putOnce(up.url, file, null, (n) => onProgress(n / file.size));
+    if (r.status >= 300) throw new Error(`upload failed (${r.status})`);
+    return;
+  }
+  const part = up.part_bytes || 16 * 1024 * 1024;
+  let url = up.url;
+  let offset = 0;
+  let failures = 0;
+  while (offset < file.size) {
+    const end = Math.min(offset + part, file.size);
+    let why = 'connection lost';
+    try {
+      const at = offset;
+      const r = await putOnce(url, file.slice(at, end), `bytes ${at}-${end - 1}/${file.size}`, (n) => onProgress((at + n) / file.size));
+      if (r.status === 200) return;
+      if (r.status === 202 && Number.isSafeInteger(r.body.offset)) { offset = r.body.offset; failures = 0; continue; }
+      if (r.status >= 400 && r.status < 500 && ![403, 408, 409, 429].includes(r.status)) {
+        throw Object.assign(new Error(r.body?.error?.message || `upload failed (${r.status})`), { final: true });
+      }
+      if (r.body?.error?.code === 'offset_mismatch' && Number.isSafeInteger(r.body.error.details?.offset) && ++failures <= 8) {
+        offset = r.body.error.details.offset;
+        continue;
+      }
+      why = `storage answered ${r.body?.error?.code || r.status}`;
+    } catch (e) {
+      if (e.final) throw e;
+    }
+    if (++failures > 8) throw new Error(`upload stopped at ${Math.round((offset / file.size) * 100)}% (${why})`);
+    await pause(Math.min(30000, 500 * 2 ** failures));
+    try {
+      const u = await api('POST', `/v1/inputs/${inp.input_id}/upload-url`);
+      url = u.upload.url;
+      offset = u.received_bytes;
+    } catch (e) {
+      if (e.code === 'input_finalized') return;
+      if (e.code && e.code !== 'database_unavailable') throw e;
+    }
+  }
 }
 
 function jobCard(j) {

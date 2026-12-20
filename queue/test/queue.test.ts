@@ -416,6 +416,93 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     expect((await http('POST', '/v1/inputs', key, { size_bytes: 1e12, md5: md5('x') })).body.error.code).toBe('input_too_large');
   });
 
+  test('an upload sent in parts continues from the byte the store holds', async () => {
+    const key = await tenant();
+    const other = await tenant();
+    const data = crypto.getRandomValues(new Uint8Array(300_000));
+    const total = data.byteLength;
+    const i = await ok('POST', '/v1/inputs', key, { filename: 'big.mov', size_bytes: total, md5: md5(data) });
+    expect(i.upload).toMatchObject({ method: 'PUT', resumable: true, part_bytes: 16 * 1024 * 1024 });
+    const part = async (url: string, start: number, end: number, body: BodyInit | null = data.slice(start, end) as any, init: object = {}) => {
+      const r = await fetch(url, { method: 'PUT', headers: { 'content-range': `bytes ${start}-${end - 1}/${total}` }, body, ...init });
+      return { status: r.status, body: (await r.json().catch(() => ({}))) as any };
+    };
+    const where = async (url: string) => {
+      const r = await fetch(url, { method: 'PUT', headers: { 'content-range': `bytes */${total}` } });
+      return { status: r.status, body: (await r.json()) as any };
+    };
+    expect(await where(i.upload.url)).toEqual({ status: 202, body: { complete: false, offset: 0 } });
+    expect(await part(i.upload.url, 0, 100_000)).toEqual({ status: 202, body: { complete: false, offset: 100_000 } });
+    expect(await where(i.upload.url)).toEqual({ status: 202, body: { complete: false, offset: 100_000 } });
+    // Parts are taken only where the kept bytes end: no hole, no overlap, nothing past the total.
+    const hole = await part(i.upload.url, 150_000, 200_000);
+    expect(hole.status).toBe(409);
+    expect(hole.body.error).toMatchObject({ code: 'offset_mismatch', details: { offset: 100_000 } });
+    expect((await part(i.upload.url, 50_000, 100_000)).body.error.code).toBe('offset_mismatch');
+    for (const bad of ['bytes 5-4/10', 'bytes 0-10/10', 'bytes 0-9/*', 'items 0-9/10']) {
+      const r = await fetch(i.upload.url, { method: 'PUT', headers: { 'content-range': bad }, body: 'x' });
+      expect(((await r.json()) as any).error.code, bad).toBe('bad_range');
+    }
+    const long = await fetch(i.upload.url, { method: 'PUT', headers: { 'content-range': `bytes 100000-100009/${total}` }, body: data.slice(100_000, 100_050) as any });
+    expect(((await long.json()) as any).error.code).toBe('part_too_long');
+    expect((await where(i.upload.url)).body.offset).toBe(100_000);
+    const big = await fetch(i.upload.url, { method: 'PUT', headers: { 'content-range': `bytes 0-9/${65 * 1024 * 1024}` }, body: 'x'.repeat(10) });
+    expect(big.status).toBe(413);
+    // A partial object is not an object: nothing to finalize, nothing to submit.
+    expect((await http('POST', `/v1/inputs/${i.input_id}/finalize`, key)).body.error.code).toBe('not_uploaded');
+
+    // A connection that drops in the middle of a part: what arrived is kept.
+    let cut!: (e: Error) => void;
+    const dropped = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(data.slice(100_000, 130_000));
+        cut = (e) => c.error(e);
+      },
+    });
+    const sending = part(i.upload.url, 100_000, 200_000, dropped, { duplex: 'half' }).catch(() => null);
+    for (let t = 0; t < 200 && (await where(i.upload.url).catch(() => ({ body: { offset: 0 } }))).body.offset < 130_000; t++) await sleep(25);
+    // One writer per object: a second sender is refused while a part is being written.
+    expect((await part(i.upload.url, 130_000, 140_000)).body.error.code).toBe('upload_in_progress');
+    cut(new Error('connection lost'));
+    await sending;
+    let kept = 0;
+    for (let t = 0; t < 200; t++) {
+      const w = await where(i.upload.url).catch(() => null);
+      if (w?.status === 202) { kept = w.body.offset; break; }
+      await sleep(25);
+    }
+    expect(kept).toBe(130_000);
+
+    // The owner asks where to continue and gets a fresh URL; nobody else learns the input exists.
+    const again = await ok('POST', `/v1/inputs/${i.input_id}/upload-url`, key);
+    expect(again).toMatchObject({ input_id: i.input_id, status: 'pending', size_bytes: total, received_bytes: 130_000, upload: { resumable: true } });
+    expect((await http('POST', `/v1/inputs/${i.input_id}/upload-url`, other)).status).toBe(404);
+    const viaMcp = (await mcpCall('queue_upload_url', { input_id: i.input_id }, key)).structuredContent;
+    expect(viaMcp).toMatchObject({ input_id: i.input_id, received_bytes: 130_000 });
+    expect((await mcpCall('queue_upload_url', { input_id: i.input_id }, other)).structuredContent.error.code).toBe('input_not_found');
+
+    expect(await part(again.upload.url, 130_000, 250_000)).toEqual({ status: 202, body: { complete: false, offset: 250_000 } });
+    const last = await part(again.upload.url, 250_000, total);
+    expect(last).toEqual({ status: 200, body: { size: total, md5: md5(data) } });
+    // Every byte is here and only the answer could have been lost: the owner is told so.
+    expect((await ok('POST', `/v1/inputs/${i.input_id}/upload-url`, key)).received_bytes).toBe(total);
+    expect((await ok('POST', `/v1/inputs/${i.input_id}/finalize`, key)).status).toBe('ready');
+    expect((await http('POST', `/v1/inputs/${i.input_id}/upload-url`, key)).body.error.code).toBe('input_finalized');
+    expect((await part(again.upload.url, 0, 10)).body.error.code).toBe('object_sealed');
+
+    // A part that starts at 0 starts over, and a whole-object PUT still works and clears the parts.
+    const j = await ok('POST', '/v1/inputs', key, { size_bytes: total, md5: md5(data) });
+    expect((await part(j.upload.url, 0, 1000, new Uint8Array(1000).fill(7) as any)).body.offset).toBe(1000);
+    expect((await part(j.upload.url, 0, 2000)).body.offset).toBe(2000);
+    expect((await fetch(j.upload.url, { method: 'PUT', body: data as any })).status).toBe(200);
+    expect((await where(j.upload.url)).body.offset).toBe(0);
+    expect((await ok('POST', `/v1/inputs/${j.input_id}/finalize`, key)).md5).toBe(md5(data));
+    const k = await ok('POST', '/v1/inputs', key, { size_bytes: total, md5: md5(data) });
+    await part(k.upload.url, 0, 1000, new Uint8Array(1000).fill(7) as any);
+    expect((await part(k.upload.url, 0, total)).status).toBe(200);
+    expect((await ok('POST', `/v1/inputs/${k.input_id}/finalize`, key)).status).toBe('ready');
+  });
+
   test('100 jobs submitted twice with one idempotency key are 100 logical jobs', async () => {
     const key = await tenant();
     const id = await input(key);
@@ -1075,7 +1162,7 @@ run(`c0mpute queue (${VIA_HTTP ? 'c0mpute db driver' : 'postgres driver'})`, () 
     const tools = (await ok('POST', '/mcp', '', { jsonrpc: '2.0', id: 2, method: 'tools/list' })).result.tools as any[];
     expect(tools.map((t) => t.name).sort()).toEqual([
       'queue_account', 'queue_cancel', 'queue_create_input', 'queue_finalize_input', 'queue_limits', 'queue_list_groups', 'queue_preview',
-      'queue_quote', 'queue_receipt', 'queue_result', 'queue_retry', 'queue_status', 'queue_submit', 'queue_tools',
+      'queue_quote', 'queue_receipt', 'queue_result', 'queue_retry', 'queue_status', 'queue_submit', 'queue_tools', 'queue_upload_url',
     ]);
     for (const t of tools) expect(t.inputSchema.additionalProperties, t.name).toBe(false);
     await priced(async () => {

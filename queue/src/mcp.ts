@@ -21,8 +21,13 @@ export const TOOLS = [
   { name: 'queue_limits', description: 'Published limits, presets (codec, size, kind, required encoders), price list, retention and who runs the jobs.', inputSchema: obj({}) },
   {
     name: 'queue_create_input',
-    description: 'Register a media file to upload. Returns input_id and a time-limited PUT url. PUT the bytes there, then call queue_finalize_input.',
+    description: 'Register a media file to upload. Returns input_id and a time-limited PUT url. PUT the bytes there, then call queue_finalize_input. When upload.resumable is true the same url also takes the file in parts of upload.part_bytes, each with a "Content-Range: bytes <start>-<end>/<total>" header (202 until the last part, then 200); after a dropped connection call queue_upload_url and continue from received_bytes.',
     inputSchema: obj({ filename: str('Original file name'), size_bytes: { type: 'integer' }, md5: str('MD5 of the file, hex') }, ['size_bytes', 'md5']),
+  },
+  {
+    name: 'queue_upload_url',
+    description: 'For an input that is not finalized yet: a fresh PUT url and received_bytes, the number of bytes already stored. Continue a resumable upload from that byte, or start again from 0.',
+    inputSchema: obj({ input_id: str('Input ID') }, ['input_id']),
   },
   {
     name: 'queue_finalize_input',
@@ -87,6 +92,7 @@ async function call(core: Core, limits: () => unknown, p: Principal, name: strin
     case 'queue_tools': return { tools: await core.tools() };
     case 'queue_account': return core.account(p);
     case 'queue_create_input': return core.createInput(p, a);
+    case 'queue_upload_url': return core.inputUploadUrl(p, String(a.input_id));
     case 'queue_finalize_input': return core.finalizeInput(p, String(a.input_id));
     case 'queue_quote': return core.quote(p, String(a.idempotency_key ?? '') || null, a);
     case 'queue_submit': return core.submitGroup(p, String(a.idempotency_key ?? '') || null, a);
