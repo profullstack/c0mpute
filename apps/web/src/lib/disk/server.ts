@@ -111,7 +111,7 @@ export async function diskDashboardFor(user: { id: string }, range: RangeKey, no
   const claimedIds = claims.filter((c) => c.kind === "site").map((c) => c.value);
   const appIds = [...new Set([...claimedIds, ...apps.filter((a) => owners.includes(a.owner)).map((a) => a.app_id)])];
   const [rows, appRows] = await Promise.all([
-    store.dues({ sinceMs: from - 3_600_000, nodes: nodes.map((n) => n.node), sites: siteIds, owners }),
+    store.dashboardDues({ from, to: now, nodes: nodes.map((n) => n.node), sites: siteIds, owners }),
     appUsageStore()
       .usage({ sinceMs: from - 3_600_000, nodes: nodes.map((n) => n.node), apps: appIds, owners })
       .catch(() => []),

@@ -255,3 +255,57 @@ describe("apps usage", () => {
     expect(r.nodes[0].app_cpu_hours).toBeCloseTo(0.5, 9);
   });
 });
+
+describe("dashboard storage rollups", () => {
+  const boundary = 500_000 * H;
+  const now = boundary + H / 2;
+  const claimed = "f".repeat(20);
+  const transferred = "a".repeat(20);
+  const node = MINE.slice(-8);
+
+  test("collapses historical third-party sites by node/hour, keeps the latest snapshot and every ownership split", async () => {
+    const store = createDiskStore(memSql());
+    const others = Array.from({ length: 120 }, (_, i) => due({ site_id: i.toString(16).padStart(20, "0"), amount_micros: i + 1 }));
+    const mine = [
+      due({ site_id: claimed, holder: THEIRS }),
+      due({ site_id: claimed }),
+      due({ site_id: transferred, name: "quoted \"site\" 🏠", owner: OWNER_ME, holder: THEIRS }),
+    ];
+    await store.recordHour(boundary - 720 * H, others);
+    await store.recordHour(boundary - 12 * H, [...others, ...mine, due({ site_id: transferred, owner: "" })]);
+    await store.recordHour(boundary - 2 * H, [...others, ...mine]);
+    await store.recordHour(boundary - H, [...others, ...mine]);
+    await store.recordHour(boundary, [...others.slice(0, 2), ...mine]);
+    await store.recordHour(boundary + H, others);
+    const filters = { nodes: [node], sites: [claimed], owners: [OWNER_ME] };
+    const all = await store.dues({ ...filters, sinceMs: 0 });
+    for (const [range, hours] of [["1h", 1], ["3h", 3], ["24h", 24], ["7d", 168], ["30d", 720]] as const) {
+      const from = now - hours * H;
+      const rows = await store.dashboardDues({ ...filters, from, to: now });
+      expect(rows.length).toBeLessThan(30);
+      expect(rows.every((r) => r.hour + H > from && r.hour < now)).toBe(true);
+      const input = { range, now, nodes: [{ node, label: null, online: true }], sites: [{ site_id: claimed, via: "claim" as const }], owners: [OWNER_ME], live: [] };
+      const raw = buildDiskReport({ ...input, rows: all.filter((r) => r.hour + H > from && r.hour < now) });
+      const rolled = buildDiskReport({ ...input, rows });
+      // Grouping integer microdollars before conversion can change the last floating-point bit.
+      const rounded = (r: typeof rolled) => JSON.parse(JSON.stringify(r, (_, v) => typeof v === "number" ? Number(v.toFixed(11)) : v));
+      expect(rounded(rolled)).toEqual(rounded(raw));
+    }
+  });
+
+  test("empty scopes stay empty and another account's newer hour does not replace the operator's snapshot", async () => {
+    const store = createDiskStore(memSql());
+    const scope = { from: boundary - 3 * H, to: boundary, nodes: [], sites: [], owners: [] };
+    await store.recordHour(boundary - 4 * H, [due({})]);
+    await store.recordHour(boundary - 2 * H, [due({ site_id: claimed, owner: OWNER_ME })]);
+    await store.recordHour(boundary - H, [due({ holder: THEIRS })]);
+    await store.recordHour(boundary, [due({})]);
+    expect(await store.dashboardDues(scope)).toEqual([]);
+    expect(await store.dashboardDues({ ...scope, sites: [transferred] })).toEqual([]);
+    for (const filter of [{ owners: [OWNER_ME] }, { sites: [claimed] }, { nodes: [node] }]) {
+      const rows = await store.dashboardDues({ ...scope, ...filter });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ hour: boundary - 2 * H, holder: MINE, bytes: GIB });
+    }
+  });
+});
