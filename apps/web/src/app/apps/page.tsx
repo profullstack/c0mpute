@@ -79,7 +79,7 @@ domains = ["api.example.org"]`}</Code>
           <li><span className="accent">placement</span>: every apps node gossips what it holds, and every node computes the same three holders by rendezvous hashing. No leader.</li>
           <li><span className="accent">primary</span>: one holder runs the container. Its claim is sticky and fenced by an epoch number.</li>
           <li><span className="accent">state</span>: every 30 s (configurable) the primary takes a crash-consistent copy of the state directory, encrypted under the app key in 1 MiB pieces that dedupe, and the standbys pull only what changed.</li>
-          <li><span className="accent">failover</span>: when the primary goes quiet for 35 s, the standby with the newest snapshot promotes itself at the next epoch and restores. You lose at most one snapshot interval of writes.</li>
+          <li><span className="accent">failover</span>: a standby can take over using its replicated PostgreSQL log or the latest available snapshot. Writes that never reached another holder can be lost. Check replication with <code>c0mpute db status &lt;name&gt;</code>.</li>
           <li><span className="accent">secrets</span>: sealed to each holder&apos;s own key, from your machine and then holder to holder, so you can go offline.</li>
         </ul>
       </section>
@@ -88,10 +88,20 @@ domains = ["api.example.org"]`}</Code>
         <h2 className="font-semibold text-[var(--color-fg)]">[ run apps for the network ]</h2>
         <Code>{`c0mpute worker start --roles ...,apps      # opt-in; needs docker
 
-# config.toml
+# config.toml on c0mpute 0.3.202 or later
 [apps]
-max_apps = 4
-max_memory_mb = 2048`}</Code>
+max_apps = 0
+max_memory_mb = 0
+max_disk_mb = 0`}</Code>
+        <p>
+          With these defaults the worker accepts as many copies as its available memory and existing reservations allow.
+          App data can grow until the disk reaches its free space reserve. To set a lower limit, use a positive
+          app count, total memory budget in MiB or per-app disk quota in MiB.
+        </p>
+        <p>
+          Upgrade older workers before setting these values to zero. Restart the worker after editing the file.
+          Existing positive limits stay in effect until you change them.
+        </p>
         <p>
           Containers run with all capabilities dropped except a few basics, no-new-privileges, memory, CPU and pid
           limits, and a loopback-only port. <Link href="/nodes">See who is online.</Link>
