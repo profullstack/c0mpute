@@ -22,6 +22,7 @@
 // chat (chat_pushes.site_id), or claimed its id or its owner key here.
 
 import type { Row, Sql } from "../chat/store";
+import { dashboardDues, type DueWindow } from "./dashboard-dues";
 
 export const DISK_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS disk_dues (
@@ -214,6 +215,11 @@ export function createDiskStore(sql: Sql) {
     async setCursor(source: string, untilS: number): Promise<void> {
       await init();
       await sql.run(`INSERT OR REPLACE INTO disk_dues_cursor (source, until_s) VALUES (?, ?)`, [source, untilS]);
+    },
+
+    async dashboardDues(window: DueWindow) {
+      await init();
+      return dashboardDues(sql, window);
     },
 
     /**
