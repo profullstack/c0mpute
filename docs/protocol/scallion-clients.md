@@ -49,7 +49,9 @@ client's TCP goes through the Scallion SOCKS5 client over three-hop
 circuits, DNS is answered by the gateway and resolved at the exit, other
 UDP is dropped, IPv6 is blocked, and there is no direct fallback.
 `c0mpute scallion openvpn profile --host <public name>` issues a per-device
-certificate profile built by `create_openvpn_gateway_profile`. **The
+certificate profile built by `create_openvpn_gateway_profile`, and
+`c0mpute scallion openvpn revoke --name <device>` cuts one device off for
+new connections. Each device's TCP rides circuits of its own. **The
 gateway sees each client's IP address.** `doctor --mode openvpn` adds a
 line that the experimental gateway is available and checks its
 prerequisites, but still reports the mode not ready. Details, leak and

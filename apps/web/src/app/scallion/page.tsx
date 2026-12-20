@@ -170,14 +170,15 @@ c0mpute scallion openvpn status`}</CodeBlock>
             />
             <Row
               k="devices"
-              v="each device gets its own certificate from the gateway's own CA (30 days by default); the server runs no scripts and checks no passwords. No revocation list yet: openvpn reset replaces the CA and cuts every device off."
+              v="each device gets its own certificate from the gateway's own CA (30 days by default); the server runs no scripts and checks no passwords. openvpn revoke --name phone cuts one device off: the CA signs a revocation list and a running gateway uses it for new connections within about a second, without a restart. A session that is already connected is not dropped by it (restart the gateway for that). Each device's traffic rides circuits of its own, never shared with another device of the gateway; all devices still share the gateway's guards."
             />
           </tbody>
         </table>
         <p className="text-[var(--color-dim)]">
           Not done: tests with stock clients across independent hosts, leak
-          and chaos tests, the independent security review, revocation and
-          per-device circuit isolation. Until those exist{" "}
+          and chaos tests and the independent security review. Revocation
+          and per-device circuits are tested in process only, not against a
+          real OpenVPN server and client. Until those exist{" "}
           <code>doctor --mode openvpn</code> says not ready. Details:{" "}
           <a href={`${DOCS}/scallion-openvpn-gateway.md`}>scallion-openvpn-gateway</a>.
         </p>

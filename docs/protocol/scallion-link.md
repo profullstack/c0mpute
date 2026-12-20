@@ -230,13 +230,29 @@ Behaviour:
 
 - Binds loopback only. `--bind 0.0.0.0`, `::` or any other non-loopback
   address is refused before anything is bound.
-- SOCKS5 (RFC 1928), no authentication, `CONNECT` only, to a domain name, an
-  IPv4 or an IPv6 address. A domain name goes to the exit as is; the client
+- SOCKS5 (RFC 1928), `CONNECT` only, to a domain name, an IPv4 or an IPv6
+  address. Methods: no authentication, or username/password (RFC 1929)
+  used only for stream isolation (below). A domain name goes to the exit as is; the client
   never resolves it. Apps must use remote DNS (`socks5h://`, `curl
   --socks5-hostname`): `curl --socks5` resolves locally before it ever talks
   to the proxy, and nothing on the proxy side can prevent that.
 - `BIND`, `UDP ASSOCIATE` and unknown commands get reply 7, unknown address
-  types reply 8, an app without the no-auth method gets 0xFF.
+  types reply 8, an app that offers neither method gets 0xFF.
+- **Stream isolation.** When an app offers the username/password method it
+  is chosen (also when no-auth is offered too, as Tor does), and any
+  username and password are accepted, empty ones included. They are not
+  authentication: nothing is compared with them and they give no access
+  an app without them lacks. They name an isolation key. Streams with
+  different keys never share a circuit; streams with the same key share
+  that key's circuits; apps that use no authentication all share one key
+  of their own. The client hashes the pair (SHA-256) on arrival and keeps
+  only the hash. The key is never logged, never shown in `status` (which
+  shows only whether a circuit is isolated and how many keys have
+  circuits) and never sent to a relay: it only picks a circuit inside the
+  client. Guard pinning is shared by all keys, so every circuit of one
+  client still starts at the same guards and comes from one peer id.
+  Because the credentials are not checked, any local process that knows
+  another app's pair can use that app's circuits.
 - Each connection is a stream on a three-hop circuit: three distinct peer
   ids, never the client itself, the exit advertising the destination port,
   and no two hops declaring the same operator label (self-declared, not
@@ -261,7 +277,18 @@ Bounds (`SocksLimits`, defaults): 32 open streams, 64 connections still in
 the SOCKS handshake (more are closed at once), 4 circuits of at most 8
 streams (the relay's per-circuit cap), a 10 s handshake timeout, 20 s per
 circuit build step, 30 s for the exit to answer. A stream over the limit gets
-reply 1. Buffers: one 16 KiB read buffer and one window of 16 cells per
+reply 1. The 4 circuits are a total for all isolation keys together
+(`max_circuits`), and one key may hold at most `max_circuits_per_key` of
+them (default 4, so an app without credentials behaves as before). The
+total is what bounds the load on relays, however many keys local apps
+present. A key at its own limit gives up one of its own idle circuits.
+When the total is reached, an idle circuit is dropped to make room, taken
+from the key that holds the most. If no circuit is idle the stream gets
+reply 1: it is never put on another key's circuit and never connected
+directly. So with the defaults, apps with different keys compete for the
+same 4 circuits, and a key can be refused while other keys keep all 4
+busy. The OpenVPN gateway starts its client with larger limits sized for
+its device count ([scallion-openvpn-gateway.md](scallion-openvpn-gateway.md)). Buffers: one 16 KiB read buffer and one window of 16 cells per
 stream, at most about 8.5 MiB for all streams together.
 
 ## Paths, guards and rotation
@@ -386,6 +413,7 @@ denied". Results: [scallion-multihost-results.md](scallion-multihost-results.md)
 
 Leak and chaos tests across independent operators (ours used three hosts
 of one operator), path-bias detection, verified family or
-ASN diversity, stream isolation, padding or any traffic-analysis defence, a
+ASN diversity, stream isolation by destination (isolation exists only by
+SOCKS credentials), padding or any traffic-analysis defence, a
 native TUN client, and an independent security assessment, which gates any
 anonymity claim.
