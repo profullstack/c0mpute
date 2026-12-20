@@ -19,6 +19,7 @@ import { renderInviteMail } from "../grid/invite-mail";
 import {
   ANSWER_MAX_TOKENS,
   CONTEXT_MESSAGES,
+  DEFAULT_AGENT_IDS,
   DEFAULT_CALL_AGENT_USD_PER_MIN,
   DEFAULT_MEMBER_SURCHARGE,
   DEFAULT_MIN_BALANCE_USD,
@@ -57,6 +58,8 @@ export type RoomServiceDeps = {
   /** The person's spendable balance in USD, or null when it cannot be read. */
   balance: (user: RoomUser) => Promise<number | null>;
   charge: (user: RoomUser, body: { idem_key: string; kind: string; cost_usd: number; meta: Record<string, unknown> }) => Promise<ChargeOutcome>;
+  /** Can this participant answer on this server (its provider has a key)? */
+  available: (agent: RoomAgent) => boolean;
   mail: Mailer;
   mailConfigured: () => boolean;
   call: () => CallClient | null;
@@ -129,6 +132,23 @@ export function createRoomService(d: RoomServiceDeps) {
     }
   }
 
+  /** A new room's participants when none are named: ChatGPT and Claude where they can answer, else whatever can. */
+  function defaultAgents(): string[] {
+    const ok = (id: string) => ROOM_AGENTS.some((a) => a.id === id && d.available(a));
+    const picked = DEFAULT_AGENT_IDS.filter(ok);
+    if (picked.length) return picked;
+    const any = ROOM_AGENTS.find((a) => d.available(a));
+    return any ? [any.id] : [];
+  }
+
+  /** Refuse a participant that could only ever answer with an error. */
+  function checkAgents(ids: string[]) {
+    for (const id of ids) {
+      const a = ROOM_AGENTS.find((x) => x.id === id);
+      if (a && !d.available(a)) throw new RoomError(409, "agent_unavailable", `${a.name} is not available on this server yet; pick another AI participant`);
+    }
+  }
+
   async function view(room: Room & { role?: "owner" | "member" }) {
     const [members, org, size] = await Promise.all([d.store.members(room.id), d.grid.org(room.org_id), teamSize(room.org_id)]);
     const voices = d.call()?.voices() ?? [];
@@ -138,7 +158,7 @@ export function createRoomService(d: RoomServiceDeps) {
       org: { id: room.org_id, name: org?.name ?? "" },
       role: room.role ?? null,
       reply_mode: room.reply_mode,
-      agents: room.agents.map((a) => ({ id: a.id, name: a.name, about: a.about, on_call: voices.includes(a.id) })),
+      agents: room.agents.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: voices.includes(a.id) })),
       members: members.map((m) => ({ user_id: m.user_id, name: m.name, role: m.role })),
       call: room.call ? { code: room.call.code, dial_in: room.call.dial_in, started_at: room.call.started_at, started_by: room.call.started_by, agents: room.call.agents } : null,
       pricing: { team_members: size, multiplier: teamMultiplier(size, cfg.memberSurcharge), member_surcharge: cfg.memberSurcharge, markup: cfg.markup, call_agent_usd_per_min: cfg.callAgentUsdPerMin },
@@ -251,7 +271,7 @@ export function createRoomService(d: RoomServiceDeps) {
     /** The participants a room can have, and which have a voice for calls here. */
     catalog() {
       const voices = d.call()?.voices() ?? [];
-      return ROOM_AGENTS.map((a) => ({ id: a.id, name: a.name, about: a.about, on_call: voices.includes(a.id) }));
+      return ROOM_AGENTS.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: voices.includes(a.id), default: defaultAgents().includes(a.id) }));
     },
 
     async list(user: RoomUser) {
@@ -271,13 +291,15 @@ export function createRoomService(d: RoomServiceDeps) {
       const name = cleanName(b.name) || "Team room";
       if (b.agents !== undefined && (!Array.isArray(b.agents) || b.agents.some((x) => typeof x !== "string"))) throw bad("agents: a list of participant ids (see GET /api/v1/rooms/agents)");
       if (b.reply_mode !== undefined && b.reply_mode !== "always" && b.reply_mode !== "mention") throw bad('reply_mode: "always" or "mention"');
+      const agents = (b.agents as string[] | undefined) ?? defaultAgents();
+      checkAgents(agents);
       await requireFunds(user, "Group chat");
       let orgId: string;
       if (typeof b.org_id === "string" && b.org_id) {
         if (!(await d.grid.role(b.org_id, user.id))) throw new RoomError(404, "not_found", "no such team");
         orgId = b.org_id;
       } else orgId = (await d.invites.defaultOrg(user.id, user.name)).id;
-      const room = await d.store.create(user.id, { org_id: orgId, name, agents: b.agents as string[] | undefined, reply_mode: b.reply_mode as ReplyMode | undefined });
+      const room = await d.store.create(user.id, { org_id: orgId, name, agents, reply_mode: b.reply_mode as ReplyMode | undefined });
       const who = room.agents.map((a) => a.name);
       await d.store.post(room.id, {
         kind: "system",
@@ -295,7 +317,9 @@ export function createRoomService(d: RoomServiceDeps) {
       if (b.agents !== undefined && (!Array.isArray(b.agents) || b.agents.some((x) => typeof x !== "string"))) throw bad("agents: a list of participant ids");
       if (b.reply_mode !== undefined && b.reply_mode !== "always" && b.reply_mode !== "mention") throw bad('reply_mode: "always" or "mention"');
       if (b.name !== undefined && typeof b.name !== "string") throw bad("name: a string");
-      await member(user, roomId);
+      const cur = await member(user, roomId);
+      // Only what is being added is checked, so a room keeps a participant that went away later.
+      if (Array.isArray(b.agents)) checkAgents((b.agents as string[]).filter((x) => !cur.agents.some((a) => a.id === x)));
       const room = await d.store.update(user.id, roomId, { name: b.name as string | undefined, reply_mode: b.reply_mode as ReplyMode | undefined, agents: b.agents as string[] | undefined });
       return view({ ...room, role: "owner" });
     },

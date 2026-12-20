@@ -84,6 +84,7 @@ export const roomService = (): RoomService =>
       grid: gridStore(),
       invites: inviteStore(),
       generate,
+      available: (a) => a.provider === "c0mpute" || !!env(a.provider === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"),
       balance: async (u) => (u.coinpay_sub ? text.balance(u.coinpay_sub) : null),
       charge: async (u, body) => (u.coinpay_sub ? text.charge(u.coinpay_sub, body) : { charged: false as const, reason: "no_billing_account", balance_usd: null }),
       mail: (m) => inviteMailer()(m),

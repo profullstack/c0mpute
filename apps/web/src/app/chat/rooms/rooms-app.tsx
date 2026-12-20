@@ -9,7 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Markdown } from "../markdown";
 
 type Me = { id: string; name: string | null; coinpay: boolean; balance: { spendable_usd: string } | null };
-type Agent = { id: string; name: string; about: string; on_call: boolean };
+type Agent = { id: string; name: string; about: string; on_call: boolean; available?: boolean; default?: boolean };
 type RoomRow = { id: string; name: string; org: { id: string; name: string }; role: string; agents: string[]; on_call: boolean; updated_at: string };
 type Joinable = { id: string; name: string; org: { id: string; name: string } };
 type Call = { code: string; dial_in: string; started_at?: string; agents?: string[] };
@@ -440,15 +440,17 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
 
 function NewRoom({ catalog, onMade, onCancel, onError }: { catalog: Agent[]; onMade: (r: Room) => void; onCancel: () => void; onError: (e: unknown) => void }) {
   const [name, setName] = useState("");
-  const [picked, setPicked] = useState<string[]>(["chatgpt", "claude"]);
+  const [picked, setPicked] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
+  // Until the person touches a box, the server's defaults (the ones that can answer here).
+  const chosen = picked ?? catalog.filter((a) => a.default).map((a) => a.id);
   return (
     <form
       className="space-y-3 border border-[var(--color-rule)] p-4"
       onSubmit={(e) => {
         e.preventDefault();
         setBusy(true);
-        api<Room>("/api/v1/rooms", { method: "POST", body: JSON.stringify({ name: name.trim() || "Team room", agents: picked }) })
+        api<Room>("/api/v1/rooms", { method: "POST", body: JSON.stringify({ name: name.trim() || "Team room", agents: chosen }) })
           .then(onMade)
           .catch(onError)
           .finally(() => setBusy(false));
@@ -466,12 +468,12 @@ function NewRoom({ catalog, onMade, onCancel, onError }: { catalog: Agent[]; onM
             <input
               type="checkbox"
               className="mt-1"
-              checked={picked.includes(a.id)}
-              disabled={!picked.includes(a.id) && picked.length >= 4}
-              onChange={(e) => setPicked((p) => (e.target.checked ? [...p, a.id] : p.filter((x) => x !== a.id)))}
+              checked={chosen.includes(a.id)}
+              disabled={a.available === false || (!chosen.includes(a.id) && chosen.length >= 4)}
+              onChange={(e) => setPicked(e.target.checked ? [...chosen, a.id] : chosen.filter((x) => x !== a.id))}
             />
             <span>
-              <b>{a.name}</b> <span className="comment">{a.about}{a.on_call ? " · can join calls" : ""}</span>
+              <b>{a.name}</b> <span className="comment">{a.about}{a.available === false ? " · not available here yet" : a.on_call ? " · can join calls" : ""}</span>
             </span>
           </label>
         ))}

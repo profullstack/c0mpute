@@ -30,7 +30,7 @@ const raj = U("u3", "Raj");
 const outsider = U("u4", "Outsider");
 const T0 = Date.parse("2026-12-20T12:00:00Z");
 
-function setup(o: { balance?: number; call?: boolean; failAgent?: string } = {}) {
+function setup(o: { balance?: number; call?: boolean; failAgent?: string; noOpenAI?: boolean } = {}) {
   const sql = memSql();
   let t = T0;
   const now = () => t;
@@ -65,6 +65,7 @@ function setup(o: { balance?: number; call?: boolean; failAgent?: string } = {})
       if (agent.id === "claude-opus") throw new Error("overloaded");
       return { text: `${agent.name} says hi`, model: agent.model, prompt_tokens: 100, completion_tokens: 50, cost_usd: agent.provider === "c0mpute" ? 0 : 0.01, billed_by_network: agent.provider === "c0mpute" };
     },
+    available: (a) => !(o.noOpenAI && a.provider === "openai"),
     balance: async (u) => balances.get(u.id) ?? null,
     charge: async (u, body) => {
       const bal = balances.get(u.id) ?? 0;
@@ -485,5 +486,18 @@ describe("hardening", () => {
     expect(ok.org.name).toBe("John's Org");
     expect(mails.length).toBe(1);
     expect(mails[0].text).not.toContain("group chat on c0mpute, in the team");
+  });
+});
+
+describe("a server without an OpenAI key", () => {
+  test("new rooms default to the participants that can answer, and ChatGPT cannot be seated", async () => {
+    const { svc } = setup({ noOpenAI: true });
+    expect(svc.catalog().filter((a) => !a.available).map((a) => a.id)).toEqual(["chatgpt", "chatgpt-mini"]);
+    expect(svc.catalog().filter((a) => a.default).map((a) => a.id)).toEqual(["claude"]);
+    const room = await svc.create(john, { name: "Launch" });
+    expect(room.agents.map((a) => a.id)).toEqual(["claude"]);
+    expect(await fails(svc.create(john, { name: "x", agents: ["chatgpt", "claude"] }))).toBe("409 agent_unavailable");
+    expect(await fails(svc.update(john, room.id, { agents: ["claude", "chatgpt"] }))).toBe("409 agent_unavailable");
+    expect((await svc.update(john, room.id, { agents: ["claude", "c0mpute"] })).agents.map((a) => a.id)).toEqual(["claude", "c0mpute"]);
   });
 });
