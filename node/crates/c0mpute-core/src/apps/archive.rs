@@ -189,6 +189,20 @@ pub fn total_bytes(vol: &Volume) -> u64 {
     vol.index.files.iter().filter(|(p, _)| parse_path(p).is_some()).map(|(_, f)| f.size).sum()
 }
 
+/// The container can truncate a file while it is being read. Signal
+/// unexpected EOF to the encoder before a short backup can be published.
+struct BackupInput<R>(std::io::Take<R>);
+
+impl<R: std::io::Read> std::io::Read for BackupInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if n == 0 && !buf.is_empty() && self.0.limit() != 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(n)
+    }
+}
+
 /// Move what the container left in `arch` into the archive volume, then apply
 /// retention. Returns (files moved, archive bytes after).
 pub async fn pass(store: Arc<dyn BlobStore>, secret: Arc<StorageSecret>, app_id: &str, arch: &Path, keep_days: u64, now: u64) -> Result<(usize, u64)> {
@@ -204,7 +218,7 @@ pub async fn pass(store: Arc<dyn BlobStore>, secret: Arc<StorageSecret>, app_id:
     let mut vol = Volume::open(store, secret, &label(app_id)).await?;
     let mut moved = 0;
     for (name, p) in &names {
-        let mut file = match super::sock::open_contained(arch, name) {
+        let file = match super::sock::open_contained(arch, name) {
             Ok(file) => file,
             Err(e) => {
                 // Only discard planted links or non-files. Keep real backups for retry.
@@ -216,9 +230,8 @@ pub async fn pass(store: Arc<dyn BlobStore>, secret: Arc<StorageSecret>, app_id:
                 return Err(e).with_context(|| format!("open archive {name}"));
             }
         };
-        let gz = flate2::read::GzEncoder::new(&mut file, flate2::Compression::fast());
+        let gz = flate2::read::GzEncoder::new(BackupInput(file), flate2::Compression::fast());
         vol.write_reader(&p.path(now), gz).await.with_context(|| format!("archive {name}"))?;
-        if file.limit() != 0 { bail!("archive file shrank while reading {name}"); }
         std::fs::remove_file(arch.join(name)).with_context(|| format!("remove {name}"))?;
         moved += 1;
     }
@@ -282,6 +295,14 @@ mod tests {
             "wal/999-garbage.gz".into(),
             "notes.txt".into(),
         ]
+    }
+
+    #[test]
+    fn short_backup_does_not_finish_compression() {
+        use std::io::Read;
+        let input = BackupInput(b"short".as_slice().take(6));
+        let mut gz = flate2::read::GzEncoder::new(input, flate2::Compression::fast());
+        assert_eq!(gz.read_to_end(&mut Vec::new()).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
