@@ -2,14 +2,14 @@
 // ("ChatGPT" and "Claude", apps/web/src/lib/rooms/voice-agents.ts) and print
 // the line for the site's environment.
 //
-//   ELEVENLABS_API_KEY=... bun scripts/deploy-call-agents.ts
+//   ELEVENLABS_API_KEY=... bun apps/web/scripts/deploy-call-agents.ts
 //
 // Agents are found by name and updated, so run it again after changing a
 // prompt. Optional: C0MPUTE_CALL_CHATGPT_LLM, C0MPUTE_CALL_CLAUDE_LLM (the
 // model id ElevenLabs runs each on) and C0MPUTE_CALL_<ID>_VOICE.
 // --dry prints the specs and deploys nothing.
 import { deploy } from "@profullstack/voice-agent";
-import { CALL_VOICES, callAgentSpecs } from "../apps/web/src/lib/rooms/voice-agents";
+import { CALL_VOICES, callAgentSpecs } from "../src/lib/rooms/voice-agents";
 
 const specs = callAgentSpecs(process.env);
 if (process.argv.includes("--dry")) {

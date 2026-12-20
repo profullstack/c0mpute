@@ -52,7 +52,7 @@ as SIP headers (`X-C0-*`), so they join knowing what the team was discussing.
 
 Setup, once per deployment:
 
-1. `ELEVENLABS_API_KEY=... bun scripts/deploy-call-agents.ts` creates or
+1. `ELEVENLABS_API_KEY=... bun apps/web/scripts/deploy-call-agents.ts` creates or
    updates the two agents and prints `C0MPUTE_CALL_AGENT_SIP=...`.
 2. An operator account on the group.call instance (its CoinPay sub in
    `GROUPCALL_AGENT_OPERATORS`) makes an API key: `GROUPCALL_API_KEY=gc_...`.
