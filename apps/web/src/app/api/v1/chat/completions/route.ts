@@ -8,7 +8,7 @@ import { RunLimitError, SSE_HEADERS } from "@/lib/chat/runs";
 import { pinRoutedModel, routeRequest, routedChat, routerEnabled } from "@/lib/chat/routed";
 import { toolChatResponse } from "@/lib/chat/tools-http";
 import { houseLaneChat, wantsHouseLane } from "@/lib/chat/house-lane";
-import { balanceFor, bearer, currentUser, env, infernetFor, json, modelRouter, rateLimit, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
+import { balanceFor, bearer, currentUser, env, infernetFor, json, manualRateLimit, modelRouter, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
 import { recordUsage } from "@/lib/leaderboard/server";
 import { expertSlugOf } from "@/lib/experts/chat";
 import { expertChatResponse } from "@/lib/experts/server";
@@ -79,7 +79,8 @@ async function handle(req: Request): Promise<Response> {
   const user = await currentUser(req, { scope: "inference" });
   if (!user) return unauthorized();
   if (!sameOrigin(req)) return err(403, "cross-site request refused");
-  const rl = rateLimit(user.id);
+  // No automatic hourly cap: only an account someone restricted by hand is limited.
+  const rl = manualRateLimit("chat", user.id);
   if (!rl.ok) return err(429, "rate limit: too many chats this hour", { "retry-after": String(rl.retryAfter) });
 
   let raw = (await req.json().catch(() => null)) as Record<string, unknown> | null;

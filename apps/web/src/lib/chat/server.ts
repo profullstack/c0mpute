@@ -451,7 +451,7 @@ function sweepWindows(t: number, hour: number) {
 /** Tests: how many windows are held. */
 export const rateWindows = () => windows.size;
 export function rateLimit(userId: string, perHour?: number, at = Date.now()): { ok: boolean; retryAfter: number } {
-  const max = perHour ?? (Number(env("C0MPUTE_CHAT_RPH")) > 0 ? Number(env("C0MPUTE_CHAT_RPH")) : 120);
+  const max = perHour ?? 120;
   const hour = 3_600_000;
   const t = at;
   sweepWindows(t, hour);
@@ -464,6 +464,42 @@ export function rateLimit(userId: string, perHour?: number, at = Date.now()): { 
   if (w.n >= max) return { ok: false, retryAfter: Math.ceil((w.start + hour - t) / 1000) };
   w.n++;
   return { ok: true, retryAfter: 0 };
+}
+
+/**
+ * Chats and MCP tool calls have no automatic hourly cap: what a person pays
+ * for is limited by their balance, and a blanket 120 an hour locked paying
+ * API users and people's own agents out (one bucket was shared by web chat,
+ * the chat API and every MCP `tools/call`). A cap is a manual restriction:
+ *
+ *   C0MPUTE_RATE_RESTRICT="<user id>=<per hour>,<user id>=0"   one account (0 blocks it)
+ *   C0MPUTE_CHAT_RPH / C0MPUTE_MCP_RPH                          everyone, when set above 0
+ *
+ * The account's own figure wins over the global one. Chats and tool calls
+ * are counted in separate buckets.
+ */
+export function manualRateLimit(kind: "chat" | "mcp", userId: string, at = Date.now()): { ok: boolean; retryAfter: number } {
+  const own = rateRestrictions().get(userId);
+  const global = Number(env(kind === "chat" ? "C0MPUTE_CHAT_RPH" : "C0MPUTE_MCP_RPH"));
+  const max = own ?? (global > 0 ? global : null);
+  if (max === null) return { ok: true, retryAfter: 0 };
+  if (max <= 0) return { ok: false, retryAfter: 3600 };
+  return rateLimit(`${kind}:${userId}`, max, at);
+}
+let restrictRaw = "";
+let restrictMap = new Map<string, number>();
+function rateRestrictions(): Map<string, number> {
+  const raw = env("C0MPUTE_RATE_RESTRICT");
+  if (raw === restrictRaw) return restrictMap;
+  restrictRaw = raw;
+  restrictMap = new Map();
+  for (const part of raw.split(",")) {
+    const i = part.lastIndexOf("=");
+    if (i <= 0) continue;
+    const n = Number(part.slice(i + 1).trim());
+    if (Number.isFinite(n) && n >= 0) restrictMap.set(part.slice(0, i).trim(), Math.floor(n));
+  }
+  return restrictMap;
 }
 
 /**

@@ -130,7 +130,8 @@ export async function roomCaller(req: Request, opts: { write?: boolean; limit?: 
   if (user.token_kind === "oauth") return json({ error: { message: "app (OAuth) keys cannot use group chat rooms", type: "c0mpute_error", code: "forbidden", status: 403 } }, 403);
   if (opts.write && !sameOrigin(req)) return json({ error: { message: "cross-site request refused", type: "c0mpute_error", code: "forbidden", status: 403 } }, 403);
   if (opts.limit) {
-    const r = rateLimit(user.id);
+    // A bucket of its own, so room messages and web chats do not use up each other's hour.
+    const r = rateLimit(`rooms:${user.id}`);
     if (!r.ok) return json({ error: { message: "too many messages; slow down", type: "c0mpute_error", code: "rate_limited", status: 429 } }, 429, { "retry-after": String(r.retryAfter) });
   }
   return { id: user.id, name: user.name, coinpay_sub: user.coinpay_sub };

@@ -13,7 +13,7 @@ import { parseAlbumRequest } from "./album";
 import { parsePublicPromoRequest } from "./promo-guard";
 import { handleRpc } from "./mcp";
 import { serverIsNewer } from "./sync-merge";
-import { headerTimeout, ipBucket, rateLimit, rateWindows, RATE_WINDOWS_MAX, safeToRetry, sameOrigin, scopedUser } from "./server";
+import { headerTimeout, ipBucket, manualRateLimit, rateLimit, rateWindows, RATE_WINDOWS_MAX, safeToRetry, sameOrigin, scopedUser } from "./server";
 import type { Upstream } from "./completions";
 
 function memSql(): Sql {
@@ -248,6 +248,39 @@ describe("server helpers", () => {
     const t1 = t0 + 3 * 3_600_000;
     for (let i = 0; i < 5; i++) expect(rateLimit("sweep-test:cap", 5, t1).ok).toBe(true);
     expect(rateLimit("sweep-test:cap", 5, t1).ok).toBe(false);
+  });
+
+  test("chats and tool calls are capped only by a manual restriction", () => {
+    const e = process.env as Record<string, string | undefined>;
+    const prev = { r: e.C0MPUTE_RATE_RESTRICT, c: e.C0MPUTE_CHAT_RPH, m: e.C0MPUTE_MCP_RPH };
+    const t = Date.now() + 50 * 3_600_000;
+    try {
+      delete e.C0MPUTE_RATE_RESTRICT;
+      delete e.C0MPUTE_CHAT_RPH;
+      delete e.C0MPUTE_MCP_RPH;
+      // Nothing set: no cap, far past the old 120 an hour.
+      for (let i = 0; i < 500; i++) expect(manualRateLimit("chat", "u_free", t).ok).toBe(true);
+      for (let i = 0; i < 500; i++) expect(manualRateLimit("mcp", "u_free", t).ok).toBe(true);
+      // One account restricted by hand; another blocked outright.
+      e.C0MPUTE_RATE_RESTRICT = "u_slow=2, u_off=0";
+      expect(manualRateLimit("chat", "u_slow", t).ok).toBe(true);
+      expect(manualRateLimit("chat", "u_slow", t).ok).toBe(true);
+      expect(manualRateLimit("chat", "u_slow", t).ok).toBe(false);
+      // Tool calls are a bucket of their own: the chats above did not use it up.
+      expect(manualRateLimit("mcp", "u_slow", t).ok).toBe(true);
+      expect(manualRateLimit("chat", "u_off", t).ok).toBe(false);
+      expect(manualRateLimit("chat", "u_free", t).ok).toBe(true);
+      // A global figure applies to everyone without one of their own.
+      e.C0MPUTE_CHAT_RPH = "1";
+      expect(manualRateLimit("chat", "u_global", t).ok).toBe(true);
+      expect(manualRateLimit("chat", "u_global", t).ok).toBe(false);
+      expect(manualRateLimit("mcp", "u_global", t).ok).toBe(true);
+    } finally {
+      for (const [k, v] of [["C0MPUTE_RATE_RESTRICT", prev.r], ["C0MPUTE_CHAT_RPH", prev.c], ["C0MPUTE_MCP_RPH", prev.m]] as const) {
+        if (v === undefined) delete e[k];
+        else e[k] = v;
+      }
+    }
   });
 
   test("a cookie write is same-origin only from the site itself", () => {
