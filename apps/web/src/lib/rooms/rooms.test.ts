@@ -537,3 +537,22 @@ describe("our own accounts are unmetered", () => {
     expect(charges.map((c) => c.user)).toEqual(["u2"]);
   });
 });
+
+describe("the call roster", () => {
+  test("without an OpenAI key the text room has Claude only, but the call still brings ChatGPT and Claude", async () => {
+    const { svc, gc } = setup({ noOpenAI: true });
+    const room = await svc.create(john, { name: "Launch" });
+    expect(room.agents.map((a) => a.id)).toEqual(["claude"]);
+    expect(room.call_agents.map((a) => a.name)).toEqual(["ChatGPT", "Claude"]);
+    const call = await svc.startCall(john, room.id, {});
+    expect(call.agents).toEqual(["chatgpt", "claude"]);
+    expect(gc.dialled.map((x) => x.agent)).toEqual(["chatgpt", "claude"]);
+  });
+
+  test("with every key present the call is exactly the room's participants that have a voice", async () => {
+    const { svc } = setup();
+    const room = await svc.create(john, { name: "Launch", agents: ["claude", "c0mpute"] });
+    expect(room.call_agents.map((a) => a.id)).toEqual(["claude"]);
+    expect((await svc.startCall(john, room.id, {})).agents).toEqual(["claude"]);
+  });
+});

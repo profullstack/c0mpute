@@ -52,6 +52,10 @@ who started it runs out of balance, or after `C0MPUTE_ROOM_CALL_MAX_MINUTES`.
 The voice agents get the room's name, who is in it and the last few chat lines
 as SIP headers (`X-C0-*`), so they join knowing what the team was discussing.
 
+On a call the voice service runs each model itself, so ChatGPT and Claude are
+both dialled in even on a server with no OpenAI key, where ChatGPT cannot be
+seated for text.
+
 Setup, once per deployment:
 
 1. `ELEVENLABS_API_KEY=... bun apps/web/scripts/deploy-call-agents.ts` creates or

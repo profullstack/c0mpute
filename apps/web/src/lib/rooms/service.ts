@@ -154,6 +154,16 @@ export function createRoomService(d: RoomServiceDeps) {
     }
   }
 
+  /**
+   * Who is dialled onto a room's call: its AI participants that have a voice,
+   * plus ChatGPT or Claude when they have a voice but cannot be seated for text
+   * here (no provider key on this server). On a call the voice service runs
+   * the model itself, so the phone can have both even when the text room cannot.
+   */
+  function callRoster(room: Room, voices: string[]): RoomAgent[] {
+    return ROOM_AGENTS.filter((a) => voices.includes(a.id) && (room.agents.some((r) => r.id === a.id) || (DEFAULT_AGENT_IDS.includes(a.id) && !d.available(a))));
+  }
+
   async function view(room: Room & { role?: "owner" | "member" }) {
     const [members, org, size] = await Promise.all([d.store.members(room.id), d.grid.org(room.org_id), teamSize(room.org_id)]);
     const voices = d.call()?.voices() ?? [];
@@ -165,6 +175,7 @@ export function createRoomService(d: RoomServiceDeps) {
       reply_mode: room.reply_mode,
       agents: room.agents.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: voices.includes(a.id) })),
       members: members.map((m) => ({ user_id: m.user_id, name: m.name, role: m.role })),
+      call_agents: callRoster(room, voices).map((a) => ({ id: a.id, name: a.name })),
       call: room.call ? { code: room.call.code, dial_in: room.call.dial_in, started_at: room.call.started_at, started_by: room.call.started_by, agents: room.call.agents } : null,
       pricing: { team_members: size, multiplier: teamMultiplier(size, cfg.memberSurcharge), member_surcharge: cfg.memberSurcharge, markup: cfg.markup, call_agent_usd_per_min: cfg.callAgentUsdPerMin },
       created_at: room.created_at,
@@ -523,7 +534,7 @@ export function createRoomService(d: RoomServiceDeps) {
       const client = d.call();
       if (!client) throw new RoomError(503, "calls_unavailable", "calls are not set up on this server yet");
       const voices = client.voices();
-      const agents = room.agents.filter((a) => voices.includes(a.id));
+      const agents = callRoster(room, voices);
       if (!agents.length) throw new RoomError(409, "no_voices", "none of this room's AI participants has a voice for calls yet");
       const phones = Array.isArray(b.phones) ? b.phones.filter((p): p is string => typeof p === "string" && /^\+?[0-9 ().-]{7,20}$/.test(p)).slice(0, 5) : [];
       await requireFunds(user, "A call");

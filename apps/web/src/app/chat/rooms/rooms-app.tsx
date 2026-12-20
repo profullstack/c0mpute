@@ -21,6 +21,7 @@ type Room = {
   reply_mode: "always" | "mention";
   agents: Agent[];
   members: { user_id: string; name: string | null; role: string }[];
+  call_agents?: { id: string; name: string }[];
   call: Call | null;
   pricing: { team_members: number; multiplier: number; member_surcharge: number; markup: number; call_agent_usd_per_min: number };
 };
@@ -332,7 +333,7 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
                   <a className="underline" href={telHref(room.call)}>
                     {room.call.dial_in}
                   </a>{" "}
-                  and key <b>{room.call.code}#</b>. On the line: {(room.call.agents ?? []).map((id) => room.agents.find((a) => a.id === id)?.name ?? id).join(" and ")}.
+                  and key <b>{room.call.code}#</b>. On the line: {(room.call.agents ?? []).map((id) => (room.call_agents ?? room.agents).find((a) => a.id === id)?.name ?? id).join(" and ")}.
                 </p>
               )}
             </header>
@@ -527,7 +528,7 @@ function Invite({ room, onDone, onError }: { room: Room; onDone: (text: string) 
 function StartCall({ room, onStarted, onError }: { room: Room; onStarted: () => void; onError: (e: unknown) => void }) {
   const [phone, setPhone] = useState("");
   const [busy, setBusy] = useState(false);
-  const voices = room.agents.filter((a) => a.on_call);
+  const voices = room.call_agents ?? room.agents.filter((a) => a.on_call);
   const perMin = voices.length * room.pricing.call_agent_usd_per_min * room.pricing.multiplier;
   return (
     <form
