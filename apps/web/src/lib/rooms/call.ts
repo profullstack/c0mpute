@@ -57,7 +57,7 @@ export function parseSipMap(raw: string | undefined): Record<string, string> {
     });
   }
   const out: Record<string, string> = {};
-  for (const [k, v] of pairs) if (k && typeof v === "string" && /^sips?:[^\s@]+@[^\s;:@]+$/i.test(v)) out[k.toLowerCase()] = v;
+  for (const [k, v] of pairs) if (k && typeof v === "string" && /^sips?:[^\s@,]+@[^\s;:@,]+(;[a-z0-9-]+=[a-z0-9.-]+)*$/i.test(v)) out[k.toLowerCase()] = v;
   return out;
 }
 

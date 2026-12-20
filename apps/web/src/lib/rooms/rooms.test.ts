@@ -413,6 +413,12 @@ describe("the call", () => {
     expect(parseSipMap("chatgpt=sip:a1@sip.rtc.elevenlabs.io, Claude=sip:b2@sip.rtc.elevenlabs.io,bad=http://x")).toEqual({ chatgpt: "sip:a1@sip.rtc.elevenlabs.io", claude: "sip:b2@sip.rtc.elevenlabs.io" });
     expect(parseSipMap('{"claude":"sip:b2@sip.rtc.elevenlabs.io"}')).toEqual({ claude: "sip:b2@sip.rtc.elevenlabs.io" });
     expect(parseSipMap("")).toEqual({});
+    // What the deploy script prints: E.164 user parts and a transport parameter.
+    expect(parseSipMap("chatgpt=sip:+16505550151@sip.rtc.elevenlabs.io;transport=tcp,claude=sip:+16505550152@sip.rtc.elevenlabs.io;transport=tcp")).toEqual({
+      chatgpt: "sip:+16505550151@sip.rtc.elevenlabs.io;transport=tcp",
+      claude: "sip:+16505550152@sip.rtc.elevenlabs.io;transport=tcp",
+    });
+    expect(parseSipMap("x=sip:a@evil.example;transport=tcp\r\nInjected: 1")).toEqual({});
     expect(headerValue("Café\r\nX-Evil: 1  ok")).toBe("Cafe X-Evil: 1 ok");
     const seen: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
     const c = createCallClient({
