@@ -63,6 +63,7 @@ rml_rtmp = "0.8"
 sysinfo = { workspace = true }
 zip = { workspace = true }
 flate2 = "1"
+tempfile = { workspace = true }
 unicode-normalization = "0.1"
 
 # Pure-Rust zstd decoder: the official Ollama Linux release is .tar.zst and
@@ -84,6 +85,5 @@ ipstack = "1"
 [dev-dependencies]
 libp2p = { workspace = true }
 tower = { workspace = true, features = ["util"] }
-tempfile = { workspace = true }
 rustls-webpki = { version = "0.103", features = ["ring"] }
 rustls-pki-types = "1"

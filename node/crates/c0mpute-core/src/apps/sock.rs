@@ -370,25 +370,33 @@ fn fstat(fd: &OwnedFd) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-/// Read `name` in `dir` (a directory the container can write) as a regular
-/// file of at most `max` bytes, never following a link.
+/// Open a regular file in a container-writable directory without following
+/// links. Limit reads to the initial size even if the writer keeps appending.
 #[cfg(not(unix))]
-pub fn read_contained(_dir: &Path, _name: &str, _max: u64) -> io::Result<Vec<u8>> {
+pub fn open_contained(_dir: &Path, _name: &str) -> io::Result<std::io::Take<std::fs::File>> {
     Err(unsupported())
 }
 
-/// [`read_contained`] (Unix).
 #[cfg(unix)]
-pub fn read_contained(dir: &Path, name: &str, max: u64) -> io::Result<Vec<u8>> {
+pub fn open_contained(dir: &Path, name: &str) -> io::Result<std::io::Take<std::fs::File>> {
     use std::io::Read;
     let d = open_dir_nofollow(dir)?;
     let fd = openat(&d, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
     let st = fstat(&fd)?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_size as u64 > max {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a small regular file"));
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_size < 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
     }
-    let mut out = Vec::with_capacity(st.st_size as usize);
-    std::fs::File::from(fd).take(max).read_to_end(&mut out)?;
+    Ok(std::fs::File::from(fd).take(st.st_size as u64))
+}
+
+pub fn read_contained(dir: &Path, name: &str, max: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_contained(dir, name)?;
+    if file.limit() > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+    }
+    let mut out = Vec::new();
+    file.read_to_end(&mut out)?;
     Ok(out)
 }
 

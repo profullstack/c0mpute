@@ -131,7 +131,7 @@ NODE_ENV = "production"
 | Image | `docker build`, then `docker save` and gzip, published as a hosting site signed by the owner (three copies, no registry). Or a digest-pinned registry image (`--pull`). Max 1 GiB gzipped. |
 | Placement | Every `apps` node gossips what it holds every 10 s on `c0mpute/apps/v1`. Every node computes the same holders by rendezvous hashing over the live nodes with room. Holders keep their copy, the shortfall is filled, and the surplus lowest-ranked standby lets go. |
 | Primary | **Stateful app** (`state` set): one holder runs the container. A live holder claiming primary keeps it (sticky). When two claim it, the higher `(epoch, rank)` wins and the other stops. With no claimant for 35 s, the ready holder with the newest snapshot promotes itself at `epoch + 1`. **Stateless app** (no `state`): there is nothing to diverge, so every holder that has the image, the secrets and the egress guard runs it at once (all `replicas` copies serve). Every held copy already reserves its `memory_mb`, so this needs no extra room. |
-| State | Every `snapshot_secs` the primary pauses the container, copies the state directory out (crash-consistent), unpauses, and stores it as AES-256-GCM pieces of 1 MiB under the app key. Pieces are convergent, so unchanged pieces are the same chunks and standbys pull only what changed. On failover the new primary restores the newest snapshot. **Recovery point = one snapshot interval.** |
+| State | Every `snapshot_secs` the primary pauses the container for a crash-consistent copy, streams the tar into 1 MiB pieces encrypted with the app key using AES-256-GCM, then unpauses it. Pieces are convergent, so unchanged pieces are the same chunks and standbys pull only what changed. On failover the new primary restores the newest snapshot. **Recovery point = one snapshot interval.** |
 | Secrets | Secret env plus the app key travel sealed to each holder's X25519 key, as `Seal` gossip and straight to the holder over the `apps.seal` RPC (a holder outside the sender's gossip mesh still gets them). Every holder announces whether it has the secrets its record names; whoever has them seals them to every holder that says it lacks them, new or old: the owner's CLI while it runs, every holder that has them, and the c0mpute worker on the machine the app was deployed from (it reads `<data_dir>/apps/owner/*.json`), so a holder that missed them heals without a redeploy and the owner's CLI can exit. A holder takes a seal from anyone, because what opens must hash to the record's signed `secrets_hash`, which covers the 32-byte app key: only someone who already has the secrets can produce it. The record carries only their blake3. `c0mpute apps reseal <app>` (owner) pushes them to every holder now. |
 | Updates | A worker that re-executes (an update or a restart) within the node TTL keeps the apps it ran as primary: their containers are adopted, not killed, so a release does not restart every app on every node. A redeploy whose image or secrets have not reached a holder yet leaves the old version running there, probed and snapshotted, until the new one can start. |
 | Health | A primary that passed a health probe and then fails 6 in a row (about 30 s) hands over when a standby could run the current version now (image loaded, secrets in hand): it stops, says it is not ready for a few TTLs, and the standby is elected at `epoch + 1` with the usual fencing. An app that never comes up healthy (a broken version) is not moved around. |
@@ -139,7 +139,7 @@ NODE_ENV = "production"
 | Serving | Gateways forward over the `apps.http` libp2p RPC, so NAT'd holders work. A stateful app's requests go to its primary. A stateless app's requests are spread over every holder running the current version and passing its health probe, the others kept as failover. It is **sticky per visitor**, since an app with no `state` may still keep sessions in memory: the first request picks a holder by rendezvous hash of the visitor's address, the gateway sets a `c0mpute_app_aff` cookie (HttpOnly, SameSite=Lax, scoped to the app's path, one day) naming it, and later requests stay there while it serves the app. If it stops, the visitor moves once and the cookie is reset. The app never sees that cookie. Different visitors land on different holders. Failover: a holder that no longer runs the app is skipped, and one that cannot be reached is skipped for idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE), never for POST or PATCH, which may already have reached the app. Requests up to 700 KiB, responses up to 5 MiB, 15 s upstream timeout. WebSockets and streamed responses go another way: see [WebSockets and streamed responses](#websockets-and-streamed-responses). The app sees `X-Forwarded-For/Host/Proto` and `X-Forwarded-Prefix: /a/<id>`. |
 | Sandbox | `--cap-drop ALL` (plus CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER, NET_BIND_SERVICE), `no-new-privileges`, memory/CPU/pid limits, 64 MiB tmpfs `/tmp`, published on loopback only, no restart policy (the supervisor decides what runs). |
 | Network | On a root worker the container joins the `c0mpute-apps` network behind an egress guard: it reaches the public internet but not private, loopback, link-local (cloud metadata) or CGNAT addresses, and not the host. A non-root worker uses the same guard only when root installed it and attests it (see *Non-root workers* below); otherwise it runs no apps. |
-| Disk | State up to 1 GiB, and by default 2 GiB for state plus everything written inside the container. An app over the limit is stopped and restarts from its last snapshot. |
+| Disk | No fixed per-app cap by default. Available disk, host reserves and explicit operator quotas apply. |
 
 ## WebSockets and streamed responses
 
@@ -318,7 +318,7 @@ max_memory_mb = 2048  # reserved by held apps together
 owners = []           # owner keys whose apps this node runs; empty = anyone's
 egress_guard = true           # keep apps off your LAN, the host and metadata addresses
 require_egress_guard = true   # default: run no apps unless that guard is in place
-max_disk_mb = 2048            # per app: state volume plus writes inside the container
+max_disk_mb = 0               # 0 means no per-app quota. Set a positive MiB limit to opt in.
 isolation = "auto"            # a VM per app when docker has a VM runtime (below)
 ```
 
@@ -449,7 +449,7 @@ guard is IPv4 only.
 
 **Disk.** Every minute the node asks docker how much a running app has written
 inside its container and adds the size of its last state snapshot. Over
-`max_disk_mb` (0 = no per-app limit), or with state over 1 GiB, the app is
+a positive `max_disk_mb` (default 0 for no per-app limit), the app is
 stopped, the reason is recorded (`error` in `GET /apps/v1/apps/<id>` on that
 node, and its log), and another holder takes over from the last snapshot. The
 stopped app's state volume is left on the node: what it holds past the last
@@ -458,6 +458,14 @@ none started, while the docker disk has less free than the smaller of 20 GiB
 and 10% (the floor `container.run` keeps). Where docker can enforce a quota
 itself (overlay2 on xfs with project quotas) the container is also created
 with `--storage-opt size=`.
+
+A state snapshot can span multiple index pages. Each page names up to 4,096
+pieces of 1 MiB each. The first page uses the original manifest format. Later
+pages link to the preceding page. Upgrade every holder before a database grows
+past the size an old worker accepts. A standby needs room for both the encrypted
+snapshot and the restored state. Check the timestamp of the last successful
+snapshot separately from app health. A full chunk store can delay backups while
+the database still accepts writes.
 
 ## Limits, honestly
 

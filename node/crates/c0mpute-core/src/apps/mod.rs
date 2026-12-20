@@ -86,10 +86,8 @@ pub const HEALTH_FAILOVER_PROBES: u32 = 3;
 pub const FAIL_FAST_PROBES: u32 = 2;
 /// Apps per announcement, so one message stays well under gossipsub's limit.
 const APPS_PER_MESSAGE: usize = 100;
-/// `[apps] max_disk_mb` when the operator sets none: the 1 GiB of state an
-/// app may keep ([`snapshot::MAX_STATE_BYTES`]) plus as much again written
-/// inside its container.
-pub const DEFAULT_MAX_DISK_MB: u64 = 2048;
+/// No fixed per-app quota by default. The disk reserve still applies.
+pub const DEFAULT_MAX_DISK_MB: u64 = 0;
 /// How often a non-root worker re-checks the root-installed egress guard.
 const GUARD_CHECK_EVERY: Duration = Duration::from_secs(30);
 /// How often a running app's disk use is measured (docker walks the
@@ -199,8 +197,8 @@ struct Local {
     last_snap: Option<Instant>,
     #[serde(skip)]
     failures: u32,
-    /// Size of the state directory at the last snapshot (its tar), or one
-    /// byte over the cap when a snapshot was refused for size.
+    /// Size of the last state tar, or the observed lower bound when a
+    /// positive operator quota interrupted the copy.
     #[serde(skip)]
     state_bytes: u64,
     #[serde(skip)]
@@ -2688,16 +2686,25 @@ impl Apps {
             if !keep_volume {
                 // Fresh volume, the snapshot unpacked into it, then the app
                 // container on top (see `runtime::restore_state`).
-                let _ = runtime::remove_volume(id).await;
                 if let Some(s) = newest {
                     let have = mine.as_ref().map(|m| m.order()) == Some(s.order());
                     if !have {
                         anyhow::bail!("newest snapshot is not here yet; fetching first");
                     }
                     let m = self.snap_manifest(&s.manifest).await?;
-                    let tar = snapshot::load(&self.0.store, &key, &m).await?;
-                    runtime::restore_state(id, &tar).await?;
-                    info!(app = %id, epoch = s.epoch, n = s.n, bytes = tar.len(), path = %state_path, "apps: state restored");
+                    m.check_limit(self.0.max_disk_bytes)?;
+                    if m.app_id != id || (m.epoch, m.n) != (s.epoch, s.n) {
+                        anyhow::bail!("snapshot identity does not match the requested app");
+                    }
+                    if m.size > free.saturating_sub(floor) {
+                        anyhow::bail!("insufficient Docker disk space to restore {} bytes", m.size);
+                    }
+                    let index = self.local_index(m).await?;
+                    let _ = runtime::remove_volume(id).await;
+                    runtime::restore_state(id, &self.0.store, &key, &index).await?;
+                    info!(app = %id, epoch = s.epoch, n = s.n, bytes = index.size, path = %state_path, "apps: state restored");
+                } else {
+                    let _ = runtime::remove_volume(id).await;
                 }
                 runtime::create(&rec, &secret_env, &create).await?;
             } else {
@@ -2763,8 +2770,7 @@ impl Apps {
 
     /// Stop an app this node runs for the disk it uses: record why, give the
     /// primary role up so another holder can take over from the last
-    /// snapshot, and remove the container (and the state volume when the
-    /// state itself is over the cap).
+    /// snapshot, and remove the container while retaining its state.
     async fn stop_for_disk(&self, id: &str, stop: runtime::DiskStop) {
         {
             let mut local = self.0.local.write().await;
@@ -2800,6 +2806,10 @@ impl Apps {
         SnapManifest::from_bytes(&self.0.store.get(&h).await?)
     }
 
+    async fn local_index(&self, m: SnapManifest) -> Result<snapshot::Index> {
+        snapshot::Index::resolve(m, |hash| async move { self.0.store.get(&hash).await }).await
+    }
+
     fn spawn_snapshot(&self, id: String) {
         let a = self.clone();
         tokio::spawn(async move {
@@ -2824,10 +2834,8 @@ impl Apps {
                     Ok(None) => {}
                     Err(e) => {
                         warn!(app = %id, err = %e, "apps: snapshot failed");
-                        if runtime::over_state_cap(&e) {
-                            // More state than an app may keep: the disk
-                            // check on the next pass stops it.
-                            l.state_bytes = snapshot::MAX_STATE_BYTES as u64 + 1;
+                        if let Some(over) = e.downcast_ref::<snapshot::OverQuota>() {
+                            l.state_bytes = over.0;
                             l.disk_checked = None;
                         }
                     }
@@ -2850,19 +2858,20 @@ impl Apps {
         let (Some(path), Some(secrets)) = (rec.state_path.as_ref(), secrets) else {
             return Ok(None);
         };
-        let tar = runtime::snapshot_state(id, path).await?;
-        if let Some(l) = self.0.local.write().await.get_mut(id) {
-            l.state_bytes = tar.len() as u64;
-        }
         let n = match &prev {
             Some(p) if p.epoch == epoch => p.n + 1,
             _ => 1,
         };
         let taken_at = now_secs();
-        let (h, _) =
-            snapshot::store(&self.0.store, &secrets.key()?, id, epoch, n, taken_at, &tar).await?;
+        let meta = SnapManifest::new(id, epoch, n, taken_at);
+        let (manifest, bytes) = runtime::snapshot_state(
+            path, &self.0.store, &secrets.key()?, meta, self.0.max_disk_bytes,
+        ).await?;
+        if let Some(l) = self.0.local.write().await.get_mut(id) {
+            l.state_bytes = bytes;
+        }
         let s = SnapRef {
-            manifest: h.to_hex(),
+            manifest,
             epoch,
             n,
             taken_at,
@@ -2882,18 +2891,14 @@ impl Apps {
         let Ok(m) = self.snap_manifest(&old.manifest).await else {
             return;
         };
-        let keep_pieces: HashSet<String> = match keep {
-            Some(k) => self
-                .snap_manifest(&k.manifest)
-                .await
-                .map(|m| m.pieces.into_iter().collect())
-                .unwrap_or_default(),
-            None => HashSet::new(),
-        };
-        if keep_pieces.is_empty() && keep.is_some() {
-            return; // could not read the new manifest: keep everything
+        let Ok(index) = self.local_index(m).await else { return };
+        let mut keep_pieces = HashSet::new();
+        if let Some(k) = keep {
+            let Ok(m) = self.snap_manifest(&k.manifest).await else { return };
+            let Ok(new) = self.local_index(m).await else { return };
+            keep_pieces.extend(new.hashes().cloned());
         }
-        for p in m.pieces.iter().filter(|p| !keep_pieces.contains(*p)) {
+        for p in index.hashes().filter(|p| !keep_pieces.contains(*p)) {
             if let Ok(h) = Hash::from_hex(p) {
                 let _ = self.0.store.delete(&h).await;
             }
@@ -2959,7 +2964,7 @@ impl Apps {
             if !a.set_busy(&id, true).await {
                 return;
             }
-            let res = a.fetch_snapshot(&peer, &others, &s).await;
+            let res = a.fetch_snapshot(&id, &peer, &others, &s).await;
             let mut local = a.0.local.write().await;
             if let Some(l) = local.get_mut(&id) {
                 l.busy = false;
@@ -3009,13 +3014,23 @@ impl Apps {
         anyhow::bail!("chunk {}: {last}", hash.to_hex())
     }
 
-    async fn fetch_snapshot(&self, peer: &str, others: &[String], s: &SnapRef) -> Result<()> {
+    async fn fetch_snapshot(&self, id: &str, peer: &str, others: &[String], s: &SnapRef) -> Result<()> {
         let mut peers = vec![peer.to_string()];
         peers.extend(others.iter().cloned());
         let mh = Hash::from_hex(&s.manifest)?;
         let m = SnapManifest::from_bytes(&self.fetch_chunk(&mh, &peers).await?)?;
-        for p in &m.pieces {
-            self.fetch_chunk(&Hash::from_hex(p)?, &peers).await?;
+        if m.app_id != id || (m.epoch, m.n) != (s.epoch, s.n) {
+            anyhow::bail!("snapshot identity mismatch");
+        }
+        m.check_limit(self.0.max_disk_bytes)?;
+        let (free, floor) = runtime::host_free().await;
+        if m.size > free.saturating_sub(floor) {
+            anyhow::bail!("not enough room to restore this snapshot");
+        }
+        let peers = &peers;
+        let index = snapshot::Index::resolve(m, |h| async move { self.fetch_chunk(&h, peers).await }).await?;
+        for p in &index.pieces {
+            self.fetch_chunk(&Hash::from_hex(p)?, peers).await?;
         }
         Ok(())
     }

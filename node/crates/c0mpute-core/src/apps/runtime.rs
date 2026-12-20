@@ -13,6 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use super::record::AppRecord;
+use super::snapshot::{self, SnapManifest};
+use c0mpute_store::ChunkStore;
 
 /// Label every app container and volume carries (value: the app id).
 pub const LABEL: &str = "c0mpute.app";
@@ -549,18 +551,9 @@ pub struct DiskStop {
 
 /// The disk rule for one running app. `layer` is what it wrote inside its
 /// container, `state` the size of its state directory (the last snapshot's
-/// tar; anything over [`super::snapshot::MAX_STATE_BYTES`] when a snapshot
-/// was refused for size). `limit` 0 means no per-app limit. `None`: fine.
+/// tar). A zero limit leaves only the host free-space floor.
 pub fn disk_verdict(layer: u64, state: u64, limit: u64, free: u64, floor: u64) -> Option<DiskStop> {
     let mib = |b: u64| b >> 20;
-    let state_cap = super::snapshot::MAX_STATE_BYTES as u64;
-    let state_limit = if limit > 0 { limit.min(state_cap) } else { state_cap };
-    if state > state_limit {
-        return Some(DiskStop {
-            reason: format!("its state directory is over {} MiB, the most an app may keep here; the data is kept on this node", mib(state_limit)),
-            drop_state: false,
-        });
-    }
     if limit > 0 && layer.saturating_add(state) > limit {
         return Some(DiskStop {
             reason: format!(
@@ -580,12 +573,6 @@ pub fn disk_verdict(layer: u64, state: u64, limit: u64, free: u64, floor: u64) -
         });
     }
     None
-}
-
-/// Did a snapshot fail because the state is over the size cap (and not
-/// because docker did)?
-pub fn over_state_cap(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("byte limit")
 }
 
 pub async fn start(app_id: &str) -> Result<()> {
@@ -668,77 +655,33 @@ pub fn parse_host_port(out: &str) -> Option<u16> {
         .find_map(|(_, p)| p.trim().parse().ok())
 }
 
-/// A tar of the state directory, taken with the container paused so the
-/// copy is crash-consistent (as if the power went out at that instant).
-pub async fn snapshot_state(app_id: &str, state_path: &str) -> Result<Vec<u8>> {
-    let name = container_name(app_id);
-    let paused = docker(
-        &["pause".into(), name.clone()],
-        None,
-        Duration::from_secs(30),
-    )
-    .await
-    .is_ok();
-    // Read through a cap: the app decides how much it writes to its state
-    // path, and the whole tar used to be buffered before anyone looked at
-    // its size (a 50 GiB state directory was 50 GiB of node memory).
-    let out = docker_capped(
-        &["cp".into(), format!("{name}:{state_path}"), "-".into()],
-        Duration::from_secs(300),
-        super::snapshot::MAX_STATE_BYTES,
-    )
-    .await;
-    if paused {
-        let _ = docker(&["unpause".into(), name], None, Duration::from_secs(30)).await;
+/// Stream the paused container's state to the encrypted chunk store. Do not
+/// publish the result unless both the pipe and docker cp finished successfully.
+pub async fn snapshot_state(
+    path: &str, store: &ChunkStore, key: &[u8; 32], manifest: SnapManifest, limit: u64,
+) -> Result<(String, u64)> {
+    use std::process::Stdio;
+    let name = container_name(&manifest.app_id);
+    let control = Duration::from_secs(30);
+    docker(&["pause".into(), name.clone()], None, control).await?;
+    let mut batch = snapshot::WriteBatch::default();
+    let result = async {
+        let mut child = crate::container::command()
+            .args(["cp", &format!("{name}:{path}"), "-"])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn().context("run docker cp")?;
+        let stdout = child.stdout.take().context("docker cp stdout")?;
+        let saved = batch.save(store, key, manifest, stdout, limit).await?;
+        let status = tokio::time::timeout(control, child.wait()).await.context("finish docker cp")??;
+        if !status.success() { bail!("docker cp exited with {status}"); }
+        Ok(saved)
+    }.await;
+    let resume = docker(&["unpause".into(), name], None, control).await;
+    if result.is_err() || resume.is_err() {
+        batch.rollback(store).await;
     }
-    out
-}
-
-/// Everything `reader` yields, or an error as soon as it has yielded more
-/// than `max` bytes (never holding more than `max` plus one read buffer).
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max: usize) -> Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let mut out = Vec::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(out);
-        }
-        if out.len() + n > max {
-            bail!("output is over the {max} byte limit");
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-}
-
-/// [`docker`] for output of a size the caller does not control: stdout is
-/// read through [`read_capped`] and the command is killed when it runs over.
-async fn docker_capped(args: &[String], timeout: Duration, max: usize) -> Result<Vec<u8>> {
-    let what = args.first().map(String::as_str).unwrap_or("").to_string();
-    let mut cmd = crate::container::command();
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().context("run the container CLI")?;
-    let stdout = child.stdout.take().context("container CLI stdout")?;
-    let run = async {
-        let bytes = read_capped(stdout, max).await;
-        if bytes.is_err() {
-            let _ = child.kill().await;
-        }
-        let status = child.wait().await?;
-        let bytes = bytes.with_context(|| format!("docker {what}"))?;
-        if !status.success() {
-            bail!("docker {what} exited with {status}");
-        }
-        Ok(bytes)
-    };
-    tokio::time::timeout(timeout, run)
-        .await
-        .with_context(|| format!("docker {what} timed out"))?
+    resume.context("unpause after snapshot")?;
+    result
 }
 
 /// The image that unpacks a snapshot into an app's state volume: busybox
@@ -777,15 +720,23 @@ pub fn restore_args(app_id: &str) -> Vec<String> {
 /// filesystem to copy into ("destination must be a directory"). Docker
 /// leaves a non-empty named volume alone when the app container mounts it,
 /// so the app starts on exactly this state.
-pub async fn restore_state(app_id: &str, tar: &[u8]) -> Result<()> {
+pub async fn restore_state(
+    app_id: &str, store: &ChunkStore, key: &[u8; 32], index: &snapshot::Index,
+) -> Result<()> {
+    use std::process::Stdio;
     if !image_present(RESTORE_HELPER).await {
-        pull(RESTORE_HELPER)
-            .await
-            .context("pull the restore helper image")?;
+        pull(RESTORE_HELPER).await.context("pull the restore helper image")?;
     }
-    docker(&restore_args(app_id), Some(tar), Duration::from_secs(300))
-        .await
-        .map(|_| ())
+    let mut child = crate::container::command()
+        .args(restore_args(app_id))
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn().context("start snapshot restore")?;
+    let stdin = child.stdin.take().context("snapshot restore stdin")?;
+    snapshot::load_into(store, key, index, stdin).await?;
+    let status = tokio::time::timeout(Duration::from_secs(300), child.wait()).await
+        .context("finish snapshot restore")??;
+    if !status.success() { bail!("snapshot restore exited with {status}"); }
+    Ok(())
 }
 
 pub async fn logs(app_id: &str, tail: u32) -> Result<String> {
@@ -853,17 +804,6 @@ pub async fn healthy(host_port: u16, path: &str) -> bool {
 mod tests {
     use super::*;
     use crate::apps::record::{AppRecord, tests::spec};
-
-    #[tokio::test]
-    async fn capped_read_stops_at_the_limit_instead_of_buffering_everything() {
-        let small = read_capped(&b"state tar"[..], 1024).await.unwrap();
-        assert_eq!(small, b"state tar");
-        assert_eq!(read_capped(&[7u8; 1024][..], 1024).await.unwrap().len(), 1024, "exactly the limit is fine");
-        // An endless stream is refused after `max` bytes, not read to the end.
-        let endless = tokio::io::repeat(0u8);
-        let err = read_capped(endless, 256 * 1024).await.unwrap_err();
-        assert!(err.to_string().contains("over the 262144 byte limit"), "{err}");
-    }
 
     #[test]
     fn create_args_are_locked_down() {
@@ -1065,18 +1005,13 @@ mod tests {
         let stop = disk_verdict(1500 * MIB, 600 * MIB, limit, free, floor).unwrap();
         assert!(!stop.drop_state);
         assert!(stop.reason.contains("2100 MiB") && stop.reason.contains("2048 MiB limit"), "{}", stop.reason);
-        // A state directory over what an app may keep (a snapshot refused
-        // for size reports one byte more than the cap): stopped, and the
-        // volume is kept, since what it holds past the last snapshot is the
-        // only copy.
-        let cap = crate::apps::snapshot::MAX_STATE_BYTES as u64;
-        let stop = disk_verdict(0, cap + 1, limit, free, floor).unwrap();
-        assert!(!stop.drop_state && stop.reason.contains("1024 MiB"), "{}", stop.reason);
-        // An operator limit below the state cap caps the state too.
+        // State larger than the old ceiling is valid, up to any operator quota.
+        assert_eq!(disk_verdict(0, 2 * GIB, limit, free, floor), None);
+        assert!(!disk_verdict(0, limit + 1, limit, free, floor).unwrap().drop_state);
         assert!(!disk_verdict(0, 300 * MIB, 256 * MIB, free, floor).unwrap().drop_state);
-        // No per-app limit (0): the state cap and the host floor still hold.
-        assert_eq!(disk_verdict(50 * GIB, 0, 0, free, floor), None);
-        assert!(disk_verdict(0, cap + 1, 0, free, floor).is_some());
+        assert_eq!(crate::apps::DEFAULT_MAX_DISK_MB, 0);
+        assert_eq!(disk_verdict(5 * GIB, 60 * GIB, 0, free, floor), None);
+        assert!(disk_verdict(0, 2 * GIB, 0, floor - 1, floor).is_some());
         // The host under the floor container.run keeps: stopped, state kept.
         let stop = disk_verdict(MIB, MIB, limit, 19 * GIB, floor).unwrap();
         assert!(!stop.drop_state && stop.reason.contains("19 GiB free"), "{}", stop.reason);
@@ -1084,13 +1019,6 @@ mod tests {
         assert!(disk_verdict(u64::MAX, 1, limit, free, floor).is_some());
         // An unknown docker disk (free MAX, floor 0) never stops an app by itself.
         assert_eq!(disk_verdict(0, 0, limit, u64::MAX, 0), None);
-    }
-
-    #[test]
-    fn a_snapshot_over_the_cap_is_told_from_a_docker_failure() {
-        let over = anyhow::anyhow!("output is over the 1073741824 byte limit").context("docker cp");
-        assert!(over_state_cap(&over));
-        assert!(!over_state_cap(&anyhow::anyhow!("docker cp exited with exit status: 1")));
     }
 
     #[test]

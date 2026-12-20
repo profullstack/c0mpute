@@ -943,6 +943,66 @@ impl Volume {
         Ok(get(self.store.as_ref(), &r, None).await?.opened.content)
     }
 
+    /// Bounded-memory reads for backup files, including the existing multipart format.
+    pub async fn copy_to(&self, path: &str, mut out: impl std::io::Write) -> Result<()> {
+        let f = self.index.files.get(path).with_context(|| format!("no file {path}"))?;
+        let blob = self.store.get(&f.site_id).await?;
+        let key = DataKey::from_link_secret(&f.key)?;
+        let opened = c0mpute_sealed::open(&blob, &key, Some(&f.site_id))?;
+        check_fresh(&f.site_id, opened.meta.version)?;
+        let mut len = 0u64;
+        if opened.meta.kind == Kind::Multipart {
+            for part in &opened.meta.parts {
+                let bytes = self.store.get(&part.site_id).await?;
+                let key = DataKey::from_link_secret(&part.key)?;
+                let piece = c0mpute_sealed::open(&bytes, &key, Some(&part.site_id))?;
+                if piece.meta.kind != Kind::Part || piece.content.len() as u64 != part.len {
+                    bail!("part {} does not match its root", part.site_id);
+                }
+                out.write_all(&piece.content)?;
+                len = len.checked_add(part.len).context("file size overflow")?;
+            }
+        } else {
+            out.write_all(&opened.content)?;
+            len = opened.content.len() as u64;
+        }
+        if len != f.size { bail!("volume file size mismatch"); }
+        Ok(())
+    }
+
+    /// Publish a compressed backup in parts using the normal sealed file format.
+    /// Only publish the directory entry once all parts are in the store.
+    pub async fn write_reader(&mut self, path: &str, mut input: impl std::io::Read) -> Result<()> {
+        use std::io::Read;
+        if !volume_path_ok(path) || path.is_empty() { bail!("invalid volume path"); }
+        const BLOCK: usize = 16 * 1024 * 1024;
+        let created = now_secs();
+        let mut published = Vec::new();
+        let mut stored = 0;
+        let mut parts = Vec::new();
+        let mut size = 0u64;
+        let mut buffer = Zeroizing::new(Vec::new());
+        loop {
+            buffer.clear();
+            input.by_ref().take(BLOCK as u64).read_to_end(&mut buffer)?;
+            if parts.is_empty() && buffer.len() < BLOCK {
+                return self.write(path, &buffer).await;
+            }
+            if buffer.is_empty() { break; }
+            size = size.checked_add(buffer.len() as u64).context("backup size overflow")?;
+            parts.extend(put_parts(self.store.as_ref(), &self.owner, &buffer, BLOCK, created,
+                &mut published, &mut stored).await?);
+        }
+        let name = c0mpute_sealed::random_name();
+        let root = c0mpute_sealed::seal(&[], &SealParams {
+            kind: Kind::Multipart, name: &name, owner: &self.owner, file_name: None,
+            content_type: None, files: BTreeMap::new(), parts,
+            recipients: &[self.owner.public()], created, version: 0,
+        })?;
+        let id = self.store.put(&self.owner, &name, root.blob).await?;
+        self.commit_file(path, id, root.dek, size).await
+    }
+
     /// Write a whole file: a new object under a fresh key, then the index.
     /// The previous version's object is tombstoned afterwards.
     pub async fn write(&mut self, path: &str, content: &[u8]) -> Result<()> {
@@ -950,14 +1010,13 @@ impl Volume {
             bail!("invalid path {path:?}");
         }
         let put = put_bytes(self.store.as_ref(), &self.owner, content, PutOptions::default()).await?;
+        self.commit_file(path, put.site_id, put.dek, content.len() as u64).await
+    }
+
+    async fn commit_file(&mut self, path: &str, site_id: String, dek: DataKey, size: u64) -> Result<()> {
         let old = self.index.files.insert(
             path.to_string(),
-            VolFile {
-                site_id: put.site_id,
-                key: put.dek.to_link_secret().to_string(),
-                size: content.len() as u64,
-                mtime: now_secs(),
-            },
+            VolFile { site_id, key: dek.to_link_secret().to_string(), size, mtime: now_secs() },
         );
         self.save().await?;
         if let Some(old) = old {

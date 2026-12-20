@@ -268,8 +268,10 @@ are also the failover targets) and keeps the read-replica surface.
    the time plus all WAL after it (`archive::plan_restore`), creates the new database and stages
    the files through `/v1/restore/{begin,file,finish}` (empty databases only); `entrypoint.sh`
    replaces the data directory and recovers with `recovery_target_time`, then promotes.
-6. **Snapshot ceiling**: the runtime caps a state tar at 1 GiB, so phase 1
-   databases are small. Incremental base backups via WAL (item 2) lift it.
+6. **Storage capacity.** Workers stream state snapshots in encrypted pieces and
+   store large compressed base backups in parts. The host disk reserve and
+   any operator-configured app quota determine available capacity. Point-in-time
+   restore needs local temporary space for the compressed base backup.
 7. **Multi-statement transactions over HTTP.** **Shipped 2026-12-07 (#782, `plugins/postgres/app/tx.ts`).**
    `POST /v1/sql {statements: [...]}` runs up to 100 parameterized statements in one transaction
    (`db.begin`), the first error rolling back all and naming the statement. `POST /v1/tx` opens a

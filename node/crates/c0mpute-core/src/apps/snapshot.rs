@@ -24,9 +24,26 @@ use serde::{Deserialize, Serialize};
 
 /// Plaintext bytes per snapshot piece.
 pub const PIECE_BYTES: usize = 1024 * 1024;
-/// Largest state an app may keep (the tar), so a snapshot stays something a
-/// standby can pull in a minute or two.
-pub const MAX_STATE_BYTES: usize = 1024 * 1024 * 1024;
+/// One index page covers 4 GiB and fits comfortably in a chunk RPC.
+/// Each subsequent page links to the previous page by its content hash.
+const PAGE_PIECES: usize = 4096;
+const PAGE_BYTES: u64 = PAGE_PIECES as u64 * PIECE_BYTES as u64;
+const IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Debug)]
+pub struct OverQuota(pub u64);
+
+impl std::fmt::Display for OverQuota {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "state exceeds operator quota (at least {} bytes)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for OverQuota {}
 
 /// What the owner hands every holder, sealed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +99,9 @@ pub struct SnapManifest {
     pub size: u64,
     /// Chunk hashes (hex) of the encrypted pieces, in order.
     pub pieces: Vec<String>,
+    /// Absent on v1. Size is cumulative through the end of this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
 }
 
 impl SnapManifest {
@@ -90,12 +110,20 @@ impl SnapManifest {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
+        if b.len() > PAGE_PIECES * 68 + 1024 {
+            bail!("snapshot manifest page too large");
+        }
         let m: SnapManifest = serde_json::from_slice(b).context("snapshot manifest")?;
-        if m.v != 1
-            || m.size as usize > MAX_STATE_BYTES
-            || m.pieces.len() > MAX_STATE_BYTES / PIECE_BYTES + 1
+        let prefix = m.size.saturating_sub(1) / PAGE_BYTES * PAGE_BYTES;
+        let count = (m.size - prefix).div_ceil(PIECE_BYTES as u64);
+        if m.pieces.len() as u64 != count
+            || m.v != if prefix == 0 { 1 } else { 2 }
+            || m.previous.is_some() != (prefix != 0)
         {
-            bail!("snapshot manifest out of bounds");
+            bail!("snapshot manifest page does not match size");
+        }
+        if let Some(hash) = &m.previous {
+            Hash::from_hex(hash).context("previous snapshot page")?;
         }
         for p in &m.pieces {
             Hash::from_hex(p).context("snapshot piece hash")?;
@@ -139,66 +167,196 @@ pub fn open_piece(app_key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>> {
     Ok(plain)
 }
 
-/// Encrypt `tar` into the store; returns the manifest hash and manifest.
-pub async fn store(
-    store: &ChunkStore,
-    app_key: &[u8; 32],
-    app_id: &str,
-    epoch: u64,
-    n: u64,
-    taken_at: u64,
-    tar: &[u8],
-) -> Result<(Hash, SnapManifest)> {
-    if tar.len() > MAX_STATE_BYTES {
-        bail!(
-            "state is {} bytes, over the {} byte limit",
-            tar.len(),
-            MAX_STATE_BYTES
-        );
+impl SnapManifest {
+    pub fn new(app_id: &str, epoch: u64, n: u64, taken_at: u64) -> Self {
+        Self {
+            v: 1,
+            app_id: app_id.into(),
+            epoch,
+            n,
+            taken_at,
+            size: 0,
+            pieces: vec![],
+            previous: None,
+        }
     }
-    let mut pieces = Vec::with_capacity(tar.len() / PIECE_BYTES + 1);
-    for piece in tar.chunks(PIECE_BYTES) {
-        let sealed = seal_piece(app_key, piece)?;
-        pieces.push(store.put(&sealed).await?.to_hex());
+
+    pub fn check_limit(&self, limit: u64) -> Result<()> {
+        if limit != 0 && self.size > limit {
+            return Err(OverQuota(self.size).into());
+        }
+        Ok(())
     }
-    let m = SnapManifest {
-        v: 1,
-        app_id: app_id.to_string(),
-        epoch,
-        n,
-        taken_at,
-        size: tar.len() as u64,
-        pieces,
-    };
-    let h = store.put(&m.to_bytes()).await?;
-    Ok((h, m))
 }
 
-/// Reassemble a snapshot whose chunks are all in the local store.
-pub async fn load(
+/// Read an index backwards. Each link must reduce the remaining size by
+/// exactly one page. No allocation is based on a peer's claimed tar size.
+pub struct Index {
+    pub size: u64,
+    pub pages: Vec<String>,
+    pub pieces: Vec<String>,
+}
+
+impl Index {
+    pub async fn resolve<F, Fut>(mut m: SnapManifest, mut fetch: F) -> Result<Self>
+    where
+        F: FnMut(Hash) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>>>,
+    {
+        let mut index = Self {
+            size: m.size,
+            pages: vec![],
+            pieces: vec![],
+        };
+        loop {
+            index.pieces.extend(m.pieces.into_iter().rev());
+            let Some(prev) = m.previous else { break };
+            let hash = Hash::from_hex(&prev)?;
+            let bytes = fetch(hash).await?;
+            if Hash::of(&bytes) != hash {
+                bail!("snapshot index hash mismatch");
+            }
+            let page = SnapManifest::from_bytes(&bytes)?;
+            if page.size != (m.size - 1) / PAGE_BYTES * PAGE_BYTES
+                || (page.epoch, page.n, page.taken_at) != (m.epoch, m.n, m.taken_at)
+                || page.app_id != m.app_id
+            {
+                bail!("inconsistent snapshot pages");
+            }
+            index.pages.push(prev);
+            m = page;
+        }
+        index.pieces.reverse();
+        Ok(index)
+    }
+
+    pub fn hashes(&self) -> impl Iterator<Item = &String> {
+        self.pages.iter().chain(self.pieces.iter())
+    }
+}
+
+/// Only roll back blocks this attempt actually created. Old snapshots
+/// can share practically every data block with the new snapshot.
+#[derive(Default)]
+pub struct WriteBatch(Vec<Hash>);
+
+impl WriteBatch {
+    async fn put(&mut self, store: &ChunkStore, bytes: &[u8]) -> Result<String> {
+        let (hash, created) = store.put_new(bytes).await?;
+        if created {
+            self.0.push(hash);
+        }
+        Ok(hash.to_hex())
+    }
+
+    pub async fn rollback(self, store: &ChunkStore) {
+        for h in self.0 {
+            let _ = store.delete(&h).await;
+        }
+    }
+
+    /// Stream docker cp. Short pipe reads must not change the piece boundaries.
+    /// The timeout covers lack of progress, not the size of the database.
+    pub async fn save<R: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        store: &ChunkStore,
+        app_key: &[u8; 32],
+        mut m: SnapManifest,
+        mut reader: R,
+        limit: u64,
+    ) -> Result<(String, u64)> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; PIECE_BYTES];
+        loop {
+            let mut used = 0;
+            while used < buf.len() {
+                let n = tokio::time::timeout(IDLE, reader.read(&mut buf[used..]))
+                    .await
+                    .context("snapshot source stalled")??;
+                if n == 0 {
+                    break;
+                }
+                used += n;
+                let total = m
+                    .size
+                    .checked_add(used as u64)
+                    .context("snapshot size overflow")?;
+                if limit != 0 && total > limit {
+                    return Err(OverQuota(total).into());
+                }
+            }
+            if used == 0 {
+                break;
+            }
+            if m.pieces.len() == PAGE_PIECES {
+                m.previous = Some(self.put(store, &m.to_bytes()).await?);
+                m.v = 2;
+                m.pieces.clear();
+            }
+            let sealed = seal_piece(app_key, &buf[..used])?;
+            m.pieces.push(self.put(store, &sealed).await?);
+            m.size += used as u64;
+            if used < PIECE_BYTES {
+                break;
+            }
+        }
+        Ok((self.put(store, &m.to_bytes()).await?, m.size))
+    }
+}
+
+pub async fn load_into<W: tokio::io::AsyncWrite + Unpin>(
     store: &ChunkStore,
     app_key: &[u8; 32],
-    manifest: &SnapManifest,
-) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(manifest.size as usize);
-    for p in &manifest.pieces {
+    index: &Index,
+    mut out: W,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut left = index.size;
+    for p in &index.pieces {
         let h = Hash::from_hex(p)?;
         let sealed = store.get(&h).await?;
-        out.extend(open_piece(app_key, &sealed)?);
+        let len = left.min(PIECE_BYTES as u64) as usize;
+        if sealed.len() != len + 28 || Hash::of(&sealed) != h {
+            bail!("invalid snapshot piece length or hash");
+        }
+        let plain = open_piece(app_key, &sealed)?;
+        tokio::time::timeout(IDLE, out.write_all(&plain))
+            .await
+            .context("snapshot restore stalled")??;
+        left -= len as u64;
     }
-    if out.len() as u64 != manifest.size {
-        bail!(
-            "snapshot is {} bytes, manifest says {}",
-            out.len(),
-            manifest.size
-        );
+    if left != 0 {
+        bail!("truncated snapshot");
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn store(
+        st: &ChunkStore,
+        k: &[u8; 32],
+        id: &str,
+        epoch: u64,
+        n: u64,
+        t: u64,
+        tar: &[u8],
+    ) -> Result<(Hash, SnapManifest)> {
+        let (h, _) = WriteBatch::default()
+            .save(st, k, SnapManifest::new(id, epoch, n, t), tar, 0)
+            .await?;
+        let h = Hash::from_hex(&h)?;
+        Ok((h, SnapManifest::from_bytes(&st.get(&h).await?)?))
+    }
+
+    async fn load(st: &ChunkStore, k: &[u8; 32], m: &SnapManifest) -> Result<Vec<u8>> {
+        let index = Index::resolve(m.clone(), |h| async move { st.get(&h).await }).await?;
+        let mut out = Vec::new();
+        load_into(st, k, &index, &mut out).await?;
+        Ok(out)
+    }
 
     #[test]
     fn pieces_are_deterministic_and_bound_to_the_key() {
@@ -219,7 +377,7 @@ mod tests {
     #[tokio::test]
     async fn store_and_load_share_unchanged_pieces() {
         let dir = std::env::temp_dir().join(format!("c0mpute-snap-{}", rand::random::<u64>()));
-        let st = ChunkStore::open(&dir).await.unwrap();
+        let st = ChunkStore::open(&dir).await.unwrap().with_min_free_bytes(0);
         let k = AppSecrets::generate(BTreeMap::new()).key().unwrap();
         let mut tar = vec![7u8; PIECE_BYTES * 2 + 100];
         let (h1, m1) = store(&st, &k, "app", 1, 1, 0, &tar).await.unwrap();
@@ -235,6 +393,111 @@ mod tests {
         let back = SnapManifest::from_bytes(&st.get(&h2).await.unwrap()).unwrap();
         assert_eq!(load(&st, &k, &back).await.unwrap(), tar);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn linked_pages_are_bounded_and_validate_the_chain() {
+        let hash = Hash::of(b"piece").to_hex();
+        let mut first = SnapManifest::new("large", 3, 1, 42);
+        first.size = PAGE_BYTES;
+        first.pieces = vec![hash.clone(); PAGE_PIECES];
+        let bytes = first.to_bytes();
+        assert!(bytes.len() < PIECE_BYTES);
+        assert_eq!(SnapManifest::from_bytes(&bytes).unwrap(), first);
+        let mut last = SnapManifest::new("large", 3, 1, 42);
+        last.v = 2;
+        last.previous = Some(Hash::of(&bytes).to_hex());
+        last.size = PAGE_BYTES + 1;
+        last.pieces.push(Hash::of(b"end").to_hex());
+        let page = SnapManifest::from_bytes(&last.to_bytes()).unwrap();
+        let idx = Index::resolve(page, |_| async { Ok(bytes.clone()) })
+            .await
+            .unwrap();
+        assert_eq!(idx.pieces.len(), PAGE_PIECES + 1);
+        assert_eq!(idx.pieces[0], hash);
+        assert_eq!(idx.pieces[PAGE_PIECES], last.pieces[0]);
+        assert_eq!(idx.hashes().count(), PAGE_PIECES + 2);
+        assert!(last.check_limit(0).is_ok());
+        assert!(last.check_limit(PAGE_BYTES).is_err());
+        last.epoch += 1;
+        assert!(
+            Index::resolve(last.clone(), |_| async { Ok(bytes.clone()) })
+                .await
+                .is_err()
+        );
+        last.size = u64::MAX;
+        assert!(SnapManifest::from_bytes(&last.to_bytes()).is_err());
+        last.size = PAGE_BYTES;
+        assert!(SnapManifest::from_bytes(&last.to_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_quota_stops_an_endless_stream_and_keeps_shared_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = ChunkStore::open(dir.path())
+            .await
+            .unwrap()
+            .with_min_free_bytes(0);
+        let k = [4u8; 32];
+        let first = vec![8u8; PIECE_BYTES];
+        let (_, m) = store(&st, &k, "db", 1, 1, 1, &first).await.unwrap();
+        let mut batch = WriteBatch::default();
+        let limit = 2 * PIECE_BYTES as u64;
+        let mut data = first.clone();
+        data.resize(PIECE_BYTES * 2, 9);
+        batch
+            .save(&st, &k, SnapManifest::new("db", 1, 2, 2), &data[..], limit)
+            .await
+            .unwrap();
+        let err = batch
+            .save(
+                &st,
+                &k,
+                SnapManifest::new("db", 1, 3, 3),
+                tokio::io::repeat(7),
+                limit,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<OverQuota>().is_some());
+        batch.rollback(&st).await;
+        assert_eq!(load(&st, &k, &m).await.unwrap(), first);
+        assert!(
+            !st.has(&Hash::of(&seal_piece(&k, &data[PIECE_BYTES..]).unwrap()))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "explicit multi-gigabyte streaming verification"]
+    async fn stream_over_one_gib() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let st = ChunkStore::open(dir.path())
+            .await
+            .unwrap()
+            .with_min_free_bytes(0);
+        let key = [8u8; 32];
+        let len = (1_u64 << 30) + 513;
+        let (hash, size) = WriteBatch::default()
+            .save(
+                &st,
+                &key,
+                SnapManifest::new("big", 1, 1, 1),
+                tokio::io::repeat(9).take(len),
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(size, len);
+        let manifest =
+            SnapManifest::from_bytes(&st.get(&Hash::from_hex(&hash).unwrap()).await.unwrap())
+                .unwrap();
+        let idx = Index::resolve(manifest, |_| async { bail!("unexpected overflow page") })
+            .await
+            .unwrap();
+        assert_eq!(idx.pieces.len(), 1025);
+        load_into(&st, &key, &idx, tokio::io::sink()).await.unwrap();
     }
 
     #[test]

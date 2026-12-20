@@ -35,8 +35,6 @@ pub const ARCHIVE_ENV: &str = "C0MPUTE_WAL_ARCHIVE";
 pub const DAYS_ENV: &str = "C0MPUTE_ARCHIVE_DAYS";
 pub const DEFAULT_DAYS: u64 = 7;
 pub const MAX_DAYS: u64 = 35;
-/// Largest file moved in one piece (a base backup of the 1 GiB data cap).
-pub const MAX_FILE: u64 = 1536 * 1024 * 1024;
 /// Most files moved per pass (the rest wait for the next one).
 pub const PER_PASS: usize = 32;
 
@@ -194,7 +192,6 @@ pub fn total_bytes(vol: &Volume) -> u64 {
 /// Move what the container left in `arch` into the archive volume, then apply
 /// retention. Returns (files moved, archive bytes after).
 pub async fn pass(store: Arc<dyn BlobStore>, secret: Arc<StorageSecret>, app_id: &str, arch: &Path, keep_days: u64, now: u64) -> Result<(usize, u64)> {
-    use std::io::Write;
     let mut names: Vec<(String, Pending)> = std::fs::read_dir(arch)
         .with_context(|| format!("read {}", arch.display()))?
         .filter_map(|e| e.ok())
@@ -207,20 +204,21 @@ pub async fn pass(store: Arc<dyn BlobStore>, secret: Arc<StorageSecret>, app_id:
     let mut vol = Volume::open(store, secret, &label(app_id)).await?;
     let mut moved = 0;
     for (name, p) in &names {
-        let bytes = match super::sock::read_contained(arch, name, MAX_FILE) {
-            Ok(b) => b,
+        let mut file = match super::sock::open_contained(arch, name) {
+            Ok(file) => file,
             Err(e) => {
-                // Not a small regular file (a link the container planted, or
-                // too big): it never will be, so it goes, unread.
-                tracing::warn!(app = %app_id, file = %name, err = %e, "apps: archive skips a file it cannot take");
-                let _ = std::fs::remove_file(arch.join(name));
-                continue;
+                // Only discard planted links or non-files. Keep real backups for retry.
+                if e.kind() == std::io::ErrorKind::InvalidData ||
+                    std::fs::symlink_metadata(arch.join(name)).is_ok_and(|m| !m.is_file()) {
+                    let _ = std::fs::remove_file(arch.join(name));
+                    continue;
+                }
+                return Err(e).with_context(|| format!("open archive {name}"));
             }
         };
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(&bytes)?;
-        let gz = gz.finish()?;
-        vol.write(&p.path(now), &gz).await.with_context(|| format!("archive {name}"))?;
+        let gz = flate2::read::GzEncoder::new(&mut file, flate2::Compression::fast());
+        vol.write_reader(&p.path(now), gz).await.with_context(|| format!("archive {name}"))?;
+        if file.limit() != 0 { bail!("archive file shrank while reading {name}"); }
         std::fs::remove_file(arch.join(name)).with_context(|| format!("remove {name}"))?;
         moved += 1;
     }
@@ -238,6 +236,16 @@ pub async fn open(store: Arc<dyn BlobStore>, app_key: &[u8; 32], app_id: &str) -
         bail!("the archive of {app_id} is empty (C0MPUTE_WAL_ARCHIVE on, and the first base backup taken?)");
     }
     Ok(v)
+}
+
+/// Fetch to a private, anonymous temporary file. The CLI decompresses
+/// into gateway-sized requests without buffering a database in memory.
+pub async fn reader(vol: &Volume, path: &str) -> Result<impl std::io::Read + Send + use<>> {
+    use std::io::Seek;
+    let mut file = tempfile::tempfile()?;
+    vol.copy_to(path, &mut file).await?;
+    file.rewind()?;
+    Ok(flate2::read::GzDecoder::new(file))
 }
 
 /// Read and gunzip one archived file.
@@ -389,6 +397,17 @@ mod tests {
         let plan = plan_restore(&paths, 2000).unwrap();
         assert_eq!(read(&vol, &plan.base.path).await.unwrap(), b"tarball");
         assert_eq!(read(&vol, &plan.wal[0].path).await.unwrap(), vec![1u8; 4096]);
+        let mut input = reader(&vol, &plan.base.path).await.unwrap();
+        let mut restored = Vec::new();
+        std::io::Read::read_to_end(&mut input, &mut restored).unwrap();
+        assert_eq!(restored, b"tarball");
+        let mut vol = vol;
+        let len = (16 << 20) + 73;
+        vol.write_reader("large", std::io::Read::take(std::io::repeat(23), len)).await.unwrap();
+        let mut output = Vec::new();
+        vol.copy_to("large", &mut output).await.unwrap();
+        assert_eq!(output.len() as u64, len);
+        assert!(output.iter().all(|b| *b == 23));
         // Another app key opens nothing.
         assert!(open(store.clone(), &[1u8; 32], "0123456789abcdef0123").await.is_err());
     }
