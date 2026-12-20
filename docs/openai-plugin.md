@@ -48,6 +48,15 @@ The script has no dependencies and nothing specific to c0mpute, so another
 product can copy it with its own `plugin.json`, `mcp.json` and icon. CI runs it
 on every change and keeps the ZIP for a day.
 
+When a change to the plugin lands on master, the same ZIP is also attached to a GitHub release
+tagged `openai-plugin-v<version>` (the `version` in `plugin.json`), so the exact file that was
+uploaded can be fetched again later. Raise `version` in `plugin.json` for a new submission;
+without that the asset of the current version is replaced.
+
+Every review case, positive and negative, must say which tools it may trigger and what a
+correct answer does; the packager refuses a case without them. The cases still need observed
+results recorded from the reviewer account before submission.
+
 ## Submit it
 
 These need someone with owner or Apps Management write access at OpenAI:
