@@ -27,7 +27,7 @@ import { sandboxProcesses, sandboxService, sandboxTokens } from "@/lib/sandbox/s
 import { gridService } from "@/lib/grid/server";
 import { roomService } from "@/lib/rooms/server";
 import { recordUsage } from "@/lib/leaderboard/server";
-import { clientIp, convoStore, env, infernetFor, json, liveStore, ownsJob, pluginStore, pushStore, rateLimit, recordJob, siteUrl } from "@/lib/chat/server";
+import { clientIp, convoStore, env, infernetFor, json, liveStore, manualRateLimit, ownsJob, pluginStore, pushStore, recordJob, siteUrl } from "@/lib/chat/server";
 import { billingSubject } from "@/lib/chat/billed-subject";
 import { callerFor, toolDeps } from "@/lib/tools/server";
 import { moshEnabled } from "@/lib/mosh/chat";
@@ -51,8 +51,9 @@ export async function handleFullMcp(req: Request, user: AuthorizedUser, plugin =
   }
   const calls = batch.filter((m) => m?.method === "tools/call").length;
   for (let i = 0; i < calls; i++) {
-    if (!rateLimit(user.id).ok) {
-      return json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "rate limit: too many chats this hour" } }, 429, CORS);
+    // No automatic cap; a manual restriction only (lib/chat/server.ts manualRateLimit).
+    if (!manualRateLimit("mcp", user.id).ok) {
+      return json({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "rate limit: too many tool calls this hour" } }, 429, CORS);
     }
   }
   // One count per tool call for the public leaderboard: the tool name, never its arguments.
