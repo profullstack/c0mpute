@@ -37,7 +37,12 @@ case "$1" in
   info) echo 27.0 ;;
   image) echo sha256:feed ;;
   port) echo "127.0.0.1:$(cat "$FAKE_DIR/port")" ;;
-  inspect) echo true ;;
+  inspect)
+    case "$3" in
+      *State.Paused*) printf '%064d %s\n' 1 "$(test -f "$FAKE_DIR/paused" && echo true || echo false)" ;;
+      *) echo true ;;
+    esac ;;
+  unpause) rm -f "$FAKE_DIR/paused" ;;
   logs) echo "app log line" ;;
   ps) ;;
   cp) cat "$FAKE_DIR/state.tar" ;;

@@ -34,7 +34,12 @@ case "$1" in
   info) echo 27.0 ;;
   image) echo sha256:feed ;;
   port) echo "127.0.0.1:$(cat "$FAKE_DIR/port")" ;;
-  inspect) echo true ;;
+  inspect)
+    case "$3" in
+      *State.Paused*) printf '%064d %s\n' 1 "$(test -f "$FAKE_DIR/paused" && echo true || echo false)" ;;
+      *) echo true ;;
+    esac ;;
+  unpause) rm -f "$FAKE_DIR/paused" ;;
   logs) echo "app log line" ;;
   ps) ;;
   cp) cat "$FAKE_DIR/state.tar" ;;
@@ -150,6 +155,21 @@ async fn apps_place_three_copies_serve_snapshot_and_fail_over() {
         std::env::set_var(c0mpute_core::container::ENV, &bin);
         std::env::set_var("FAKE_DIR", &fake);
     }
+    // A worker can disappear between docker pause and docker unpause.
+    // Reusing a container name must never resume an unrelated pause.
+    let paused = fake.join("paused");
+    let marker = fake.join("snapshot-pause");
+    std::fs::write(&paused, "").unwrap();
+    use c0mpute_core::apps::runtime::recover_pause;
+    recover_pause("test", &marker).await.unwrap();
+    assert!(paused.exists());
+    std::fs::write(&marker, "0".repeat(64)).unwrap();
+    recover_pause("test", &marker).await.unwrap();
+    assert!(paused.exists() && !marker.exists());
+    std::fs::write(&marker, format!("{:064}", 1)).unwrap();
+    recover_pause("test", &marker).await.unwrap();
+    assert!(!paused.exists() && !marker.exists());
+
     let app = axum::Router::new()
         .route("/ping", axum::routing::get(|| async { "pong" }))
         .route("/healthz", axum::routing::get(|| async { "ok" }));
