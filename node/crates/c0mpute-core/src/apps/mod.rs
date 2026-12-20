@@ -1693,6 +1693,11 @@ impl Apps {
             )
         };
         if busy {
+            // A snapshot can take minutes to transfer. Continue reporting the
+            // running standby's WAL position while it is in progress.
+            if role == AppRole::Standby && rec.streams() {
+                self.refresh_wal(&id).await;
+            }
             return changed;
         }
         // Running an older version while the new one cannot start here yet
@@ -1761,12 +1766,17 @@ impl Apps {
             Primary::Running { peer, epoch } => {
                 // Someone else runs it. If this node thought it did, step down.
                 changed |= self.step_down(&id, epoch).await;
-                self.maybe_fetch_snapshot(rec, view).await;
+                // Follower startup and snapshot transfer share the busy flag.
+                // A fresh snapshot on every tick must not starve a standby
+                // that can bootstrap directly from the primary.
                 if self.can_stream(rec).await {
-                    changed |= self.follow(rec, &peer, epoch).await;
+                    if self.follow(rec, &peer, epoch).await {
+                        return true;
+                    }
                 } else {
                     self.stop_follower(&id).await;
                 }
+                self.maybe_fetch_snapshot(rec, view).await;
             }
             Primary::Elect { peer, epoch } if peer == self.0.me => {
                 if self.0.started.elapsed() >= self.0.timing.warmup || role == AppRole::Primary {
@@ -2076,6 +2086,7 @@ impl Apps {
 
     /// Standby of a streaming app: keep a follower container running here,
     /// its socket tunnelled to the primary `peer` at `epoch`.
+    /// True reserves this tick for a start or restart, deferring snapshots.
     async fn follow(&self, rec: &AppRecord, peer: &str, epoch: u64) -> bool {
         let id = &rec.app_id;
         let Some(ctl) = self.ctl(id) else { return false };
@@ -2104,6 +2115,7 @@ impl Apps {
         }
         if start {
             self.spawn_follower_start(id.clone(), epoch);
+            return true;
         }
         false
     }
