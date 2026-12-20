@@ -1,4 +1,4 @@
-# Scallion Network: threat model (v0.3, draft for review)
+# Scallion Network: threat model (v0.4, draft for review)
 
 **Status:** draft. Written before the data plane exists, so the design can be
 checked against it. It has not been reviewed by anyone outside the project.
@@ -19,6 +19,13 @@ libp2p connections), records what the multi-host leak and chaos runs showed
 drops a stale weakness (streams and flow control now exist). No goal,
 non-goal or adversary changed. Review entry point:
 [review packet](scallion-review-packet.md).
+
+v0.4 (issue #386, relay liveness) adds one adversary, liveness steering: a
+relay that makes honest relays look dead so that the client stops choosing
+them. It became worth naming when the client started to skip a middle or
+exit that just failed a build. See
+[Relay liveness and backoff](#relay-liveness-and-backoff). No goal or
+non-goal changed.
 
 ## What Scallion is for
 
@@ -84,6 +91,7 @@ one link, can tell both who the client is and what they are talking to.
 | Colluding guard and exit | compare timing and volume | guard pinning limits how often a client meets a hostile guard; path selection requires distinct peers and distinct declared operators | guard pinning wired into the SOCKS5 client; operator claims are unverified and ASN is not checked |
 | Sybil operator | runs many relays under different labels | not solved. The operator label is display only; mutual signed families only let honest operators keep their own relays apart. Needs measured diversity, stake or reputation | open |
 | Label or family capture | copies another operator's label, or names honest relays as its family, to exclude them from paths behind its guard | labels are never used for separation; a family counts only when both relays declare it | fixed (#386 internal review) |
+| Liveness steering | a guard or middle fails extends toward honest relays, or an attacker knocks them offline, so the client avoids them and picks the attacker's | the backoff is short (150 s), keyed by guard, never leaves out more than half of the exits or middles behind a guard, puts the reporting middle in backoff with the exit it reported, and never removes the last path; guards have tombstones | wired into the SOCKS5 client; bounded, not prevented: selective denial needs no backoff to work, and there is no path-bias detection |
 | Lying relay | advertises speed or roles it does not have, or claims to carry when it does not | routes ranked from the client's own passive measurements, never self-report; exit role only via signed descriptor | wired into the SOCKS5 client; earlier hops can still bias later ones (below) |
 | Malicious exit | reads or alters plaintext, attacks the destination | application TLS is the only defence for content; exit policy limits where an exit will connect | exit service enforces the policy (opt-in only) |
 | Malicious client | uses relays to attack third parties or the relay | exit policy (ports, public addresses only, no rebinding), per-circuit and per-peer quotas, relay-enforced path length (early cells), abuse handling | policy enforced at the exit; circuit, link and stream caps; loops through honest relays refused; byte quotas and abuse handling open |
@@ -227,6 +235,83 @@ the guard's own network off the middle and exit.
   at the guard. A guard sees the address anyway; what pinning protects is
   how many relays ever do. Anyone who can read the file learns which guards
   this machine uses.
+
+### Relay liveness and backoff
+
+Two rules keep the client from choosing relays that are gone. Both use
+only what the client already sees (ads it hears, its own failed builds),
+and both give a hostile relay a small lever, described here.
+
+*Quiet relays.* A relay not heard advertising for 150 s is left out of
+path choice (the directory keeps it for five minutes). Whoever can keep a
+relay's ads from reaching the client (the relay's own outage, a gossip
+partition around the client, an attacker flooding or eclipsing the
+client's gossip mesh) removes that relay from the client's paths 150 s
+later instead of 300 s later. That lever existed before with a longer
+delay; the window does not create it. The time is measured on the client's
+clock from when it heard the ad, so a relay cannot stay listed by
+post-dating ads. If all relays go quiet the client has no path and
+refuses requests (reply 3); it never falls back to a direct connection.
+
+*Backoff after a failed extend.* A middle or exit that did not answer its
+extend is skipped behind that guard for 150 s. The client cannot tell why
+an extend failed. The hop may be dead; or the hop before it (the guard for
+a middle, the guard or the middle for an exit) may have refused to extend,
+or sent the extend nowhere. So a hostile guard can make honest middles and
+exits look dead, and a hostile middle can do it to honest exits. Without
+bounds, each such failure would remove one honest relay from the client's
+next choices and steer it toward the attacker's relays faster than chance.
+
+What bounds it:
+
+- **Per guard.** A failure seen through one guard only affects circuits
+  through that guard. A hostile guard cannot spoil a relay for the
+  client's other guards, and a relay cannot be excluded network-wide: no
+  client tells any other what it saw.
+- **A floor.** Behind a guard, at most half of the relays that could be the
+  exit for the port, and at most half of those that could be the middle,
+  are left out at once (rounded down; the latest failures first). The
+  attacker can at most double the share of its own relays among the
+  candidates for a role, for 150 s at a time, however many extends it
+  fails. With one or two honest candidates and the floor at zero or one,
+  the backoff does little or nothing.
+- **The reporter sits out too.** When an exit did not answer, the middle
+  that was asked to extend to it goes in backoff with it. A hostile middle
+  that fails an extend toward an honest exit removes itself from the next
+  choices along with that exit (when the floor for middles allows, that
+  is, with at least two middles behind the guard), so one hostile middle
+  can then frame one exit per window, not one per circuit.
+- **Never the last path, never another guard.** If the relays left out are
+  needed to make any path behind the guard, they are used. The backoff
+  never makes the client leave its guard and never turns a possible path
+  into a refusal.
+- **Short and bounded.** 150 s, 64 entries, in memory only, cleared by a
+  completed build.
+- **Separation unchanged.** Distinct relays, mutual families and the /16
+  and /32 rule are applied to whatever is left, exactly as before.
+
+What is left, honestly:
+
+- A hostile **guard** can already fail every circuit that does not use
+  relays it likes (selective denial, in "Steering by an earlier hop"
+  above), with or without the backoff: the client stays on its pinned
+  guard and builds again. The backoff makes that attack converge faster by
+  at most the factor two above. It does not make it possible, and it does
+  not stop it. Only path-bias detection (noticing a guard behind which too
+  many builds fail, and leaving it) would, and it is not implemented.
+- The floor is counted over relays, not operators. An attacker who already
+  runs half of the exits gains nothing; one who runs a few among many
+  honest ones can, through a hostile guard, roughly double its share of
+  that guard's circuits for as long as it keeps failing extends, at the
+  cost of visible failed requests (reply 1, counted in `circuit_failures`).
+- An attacker who can knock honest relays offline for real does not need
+  any of this. The backoff then helps the attacker and the user alike: the
+  client stops walking into the dead relay.
+- The numbers (150 s, one half, 64) are judgment, not analysis, and have
+  not been reviewed.
+
+In-process tests cover the bounds (link spec, Tests). A hostile relay that
+fails extends has been tested in one process, not across hosts.
 
 **Circuit rotation.** A circuit takes new streams for 10 minutes after it is
 built (Tor's `MaxCircuitDirtiness`); later streams go on a fresh circuit,

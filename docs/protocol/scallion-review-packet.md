@@ -47,7 +47,7 @@ Questions we most want answered:
 
 ## Threat model
 
-[scallion-threat-model.md](scallion-threat-model.md) (v0.3). Goals, non-goals
+[scallion-threat-model.md](scallion-threat-model.md) (v0.4). Goals, non-goals
 (a global passive adversary is explicitly out of scope; so is hiding that
 you use Scallion), adversaries with the current state of each answer, and
 what path measurement and guards reveal.
@@ -101,7 +101,10 @@ results of our own runs are in
 
 ## What has been tested, and by whom
 
-- In-process tests in CI (above).
+- In-process tests in CI (above), including a relay that misbehaves on the
+  wire in a real libp2p swarm (drops, reorders or alters a cell, never
+  answers an extend, misdirects it, forges the answer). One process, one
+  machine, behaviours the authors thought of.
 - Multi-host runs on three hosts, two networks:
   [scallion-multihost-results.md](scallion-multihost-results.md). **All
   hosts there belong to one operator** (the project), so these runs say
@@ -139,6 +142,13 @@ Design:
   external addresses libp2p reports for it.
 - **Path bias**: an earlier hop can delay or fail extends to steer which
   later hops the client ranks well; no path-bias detection.
+- **Backoff after a failed extend can be fed by a hostile hop.** The client
+  skips a middle or exit that did not answer its extend for 150 s behind
+  that guard, and it cannot tell a dead relay from a guard or middle that
+  refused to extend. Bounded (per guard, at most half of a role's
+  candidates, the reporting middle sits out with the exit, never the last
+  path), not prevented; the numbers are unreviewed
+  ([threat model](scallion-threat-model.md#relay-liveness-and-backoff)).
 - **Ranking leaks the guard's network neighbourhood** (measurements are
   edges from the pinned guard).
 - **No stream isolation** between applications on one client; all streams
@@ -150,9 +160,18 @@ Design:
 
 Implementation and operations:
 
-- **A dead relay stays listed** for up to about five minutes after its last
-  ad (the registry's max ad age); in that window a client keeps choosing it
-  and fails closed (reply 1) when no other path exists.
+- **A dead relay stays a candidate for up to 150 s** after its last ad (it
+  stays in the directory for five minutes, but a relay quiet for 150 s is
+  not chosen). In that window a build that picks it fails closed (reply
+  1); after one such failure a dead middle or exit is skipped behind that
+  guard when another relay can take its place. The request that hit the
+  dead relay is not retried on another path. Tested in one process, not
+  across hosts.
+- **No circuit-level keepalive.** A hop that vanishes without closing its
+  connections (power loss, a network partition) is noticed only when a
+  neighbour writes to it and the write fails or times out, or when TCP
+  gives up. A download with nothing left to acknowledge can wait a long
+  time. Fixing it needs a new cell type, so a link protocol version.
 - **Bandwidth and byte quotas per peer** are not implemented; circuits,
   links, streams, queues and timeouts are bounded.
 - **UDP is not carried** (`UDP ASSOCIATE` is refused), so apps that need
@@ -169,8 +188,12 @@ network lists many relays that advertise guard, middle and even exit but
 carry nothing, so a client picked dead hops; the client reserved a slot on
 a public circuit relay, making it reachable at a public address; and an app
 connection stayed open about 20 s after its circuit died. Still open: how fast a
-hop's death reaches the app varies across hosts, up to about 20 s (fails
-closed every time; cause not found yet).
+hop's death reaches the app across hosts. The numbers measured so far (up
+to about 20 s, failing closed every time) included time the test's own
+downloader spent reading data that had already arrived; the harness now
+records the last byte and the end of the connection separately, and has
+not been run across hosts since
+([results, Still open](scallion-multihost-results.md#still-open)).
 
 ## Contact
 

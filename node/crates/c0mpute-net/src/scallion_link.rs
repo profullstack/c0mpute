@@ -180,6 +180,11 @@ pub struct RelayHandle {
     task: JoinHandle<()>,
     stats: Arc<Mutex<RelayStats>>,
     exit: bool,
+    /// Test builds only: makes this relay misbehave on the wire
+    /// ([`tests::Misbehaviour`]). The field does not exist in any other
+    /// build, so no shipped relay can be switched to it.
+    #[cfg(test)]
+    pub(crate) hostile: tests::Hostile,
 }
 
 impl RelayHandle {
@@ -388,6 +393,9 @@ struct Relay {
     exit_tx: mpsc::Sender<ExitEvent>,
     stats: Arc<Mutex<RelayStats>>,
     tap: Option<Tap>,
+    /// Test builds only, see [`RelayHandle::hostile`].
+    #[cfg(test)]
+    hostile: tests::Hostile,
 }
 
 /// Start carrying Scallion circuits on this node: accept link streams,
@@ -406,6 +414,8 @@ fn spawn_relay(net: Arc<Libp2pNetwork>, options: RelayOptions, tap: Option<Tap>)
     let (exit_tx, exit_rx) = mpsc::channel(1024);
     let stats = Arc::new(Mutex::new(RelayStats::default()));
     let exit = options.exit.is_some();
+    #[cfg(test)]
+    let hostile = tests::Hostile::default();
     let relay = Relay {
         local: net.peer_id().to_string(),
         net,
@@ -423,10 +433,18 @@ fn spawn_relay(net: Arc<Libp2pNetwork>, options: RelayOptions, tap: Option<Tap>)
         exit_tx,
         stats: stats.clone(),
         tap,
+        #[cfg(test)]
+        hostile: hostile.clone(),
     };
     info!(exit, "scallion: relay carrying circuits on {LINK_PROTOCOL} (experimental, not reviewed)");
     let task = tokio::spawn(relay.run(incoming, events_rx, exit_rx));
-    Ok(RelayHandle { task, stats, exit })
+    Ok(RelayHandle {
+        task,
+        stats,
+        exit,
+        #[cfg(test)]
+        hostile,
+    })
 }
 
 impl Relay {
@@ -753,6 +771,18 @@ impl Relay {
     }
 
     fn from_next(&mut self, conn: ConnId, peer: PeerId, msg: LinkMsg) {
+        // A test relay may drop, reorder or alter what the next hop sent
+        // before handling it. Every other build handles exactly `msg`.
+        #[cfg(test)]
+        let arrived = self.hostile.backward(msg);
+        #[cfg(not(test))]
+        let arrived = [msg];
+        for msg in arrived {
+            self.handle_from_next(conn, peer, msg);
+        }
+    }
+
+    fn handle_from_next(&mut self, conn: ConnId, peer: PeerId, msg: LinkMsg) {
         if matches!(msg, LinkMsg::Create { .. }) {
             // A Create belongs on a stream the peer opens, never on ours.
             self.stat(|s| s.cells_rejected += 1);
@@ -799,38 +829,15 @@ impl Relay {
                     }
                 }
                 RelayAction::ToNext { peer_id, msg } => {
-                    self.record(&msg.encode());
-                    if let LinkMsg::Create { link, .. } = &msg {
-                        let link = *link;
-                        let Ok(peer) = peer_id.parse::<PeerId>() else {
-                            self.fail_extend(key);
-                            continue;
-                        };
-                        // A link id another circuit already uses toward
-                        // this peer would let one circuit capture the
-                        // other's answers.
-                        if self.by_next.contains_key(&(peer, link)) {
-                            self.fail_extend(key);
-                            continue;
-                        }
-                        let Some(conn) = self.out_link(peer) else {
-                            self.fail_extend(key);
-                            continue;
-                        };
-                        let circ = self.circuits.get_mut(&key).expect("checked above");
-                        circ.next = Some((peer, link, conn));
-                        circ.extend_started = Some(Instant::now());
-                        self.by_next.insert((peer, link), key);
-                        if !self.send(conn, msg, Some(key)) {
-                            self.fail_extend(key);
-                        }
-                    } else {
-                        let Some((_, _, conn)) = self.circuits[&key].next else {
-                            continue;
-                        };
-                        if !self.send(conn, msg, Some(key)) {
-                            self.stat(|s| s.circuits_dropped_full += 1);
-                            self.kill(key, true);
+                    // A test relay may drop, reorder, alter or misdirect
+                    // what it forwards. Every other build forwards exactly
+                    // this one message.
+                    #[cfg(test)]
+                    let forwarded = self.hostile_forward(key, peer_id, msg);
+                    #[cfg(not(test))]
+                    let forwarded = [(peer_id, msg)];
+                    for (peer_id, msg) in forwarded {
+                        if !self.to_next(key, peer_id, msg) {
                             return;
                         }
                     }
@@ -842,6 +849,50 @@ impl Relay {
                 RelayAction::Closed => self.remove(key),
             }
         }
+    }
+
+    /// Send `msg` away from the client on circuit `key`: a `Create` opens
+    /// (or reuses) the link to `peer_id` first. False when the circuit was
+    /// destroyed on the way and nothing more may be applied to it.
+    fn to_next(&mut self, key: CircuitKey, peer_id: String, msg: LinkMsg) -> bool {
+        if !self.circuits.contains_key(&key) {
+            return false;
+        }
+        self.record(&msg.encode());
+        if let LinkMsg::Create { link, .. } = &msg {
+            let link = *link;
+            let Ok(peer) = peer_id.parse::<PeerId>() else {
+                self.fail_extend(key);
+                return true;
+            };
+            // A link id another circuit already uses toward this peer would
+            // let one circuit capture the other's answers.
+            if self.by_next.contains_key(&(peer, link)) {
+                self.fail_extend(key);
+                return true;
+            }
+            let Some(conn) = self.out_link(peer) else {
+                self.fail_extend(key);
+                return true;
+            };
+            let circ = self.circuits.get_mut(&key).expect("checked above");
+            circ.next = Some((peer, link, conn));
+            circ.extend_started = Some(Instant::now());
+            self.by_next.insert((peer, link), key);
+            if !self.send(conn, msg, Some(key)) {
+                self.fail_extend(key);
+            }
+        } else {
+            let Some((_, _, conn)) = self.circuits[&key].next else {
+                return true;
+            };
+            if !self.send(conn, msg, Some(key)) {
+                self.stat(|s| s.circuits_dropped_full += 1);
+                self.kill(key, true);
+                return false;
+            }
+        }
+        true
     }
 
     /// The pending extend failed: tell the client, keep the circuit.
@@ -1511,21 +1562,24 @@ impl Driver {
         mut frames: mpsc::Receiver<LinkMsg>,
         reader_task: JoinHandle<()>,
     ) {
-        loop {
-            let keep_going = tokio::select! {
+        // Why the session ended, for the debug log only: when a hop dies the
+        // interesting question is which of these the client saw, and when.
+        let why = loop {
+            let (keep_going, why) = tokio::select! {
                 cmd = cmds.recv() => match cmd {
-                    Some(cmd) => self.on_cmd(cmd).await,
-                    None => false,
+                    Some(cmd) => (self.on_cmd(cmd).await, "closed here, or a write to the guard failed or timed out"),
+                    None => (false, "the session was dropped"),
                 },
                 frame = frames.recv() => match frame {
-                    Some(msg) => self.on_frame(msg).await,
-                    None => false,
+                    Some(msg) => (self.on_frame(msg).await, "a Destroy arrived, or a cell failed its checks"),
+                    None => (false, "the guard link closed (end of stream or error)"),
                 },
             };
             if !keep_going {
-                break;
+                break why;
             }
-        }
+        };
+        debug!(why, streams = self.streams.len(), failed = self.failed, "scallion: client circuit ended");
         reader_task.abort();
         // Tell the streams first. Dropping each one's sender ends the app's
         // connection now; the goodbye to the guard below can take up to two

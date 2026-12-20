@@ -14,6 +14,52 @@ and these builds only. It is not a security review
 Script: `scripts/scallion-multihost-test.sh` (configuration at the top).
 Procedure: [link spec, Leak check](scallion-link.md#leak-check-for-multi-host-testing).
 
+## Changes since the last run (2026-12-20): not run across hosts
+
+**No multi-host run has been made with what this section describes.** The
+runs below are the latest evidence across hosts, and they predate all of
+it. What changed was tested in one process (real libp2p swarms on
+loopback), and the harness changes were checked with shellcheck, the
+script's `plan` mode (prints what it would do, starts nothing) and the
+probe's self-test against a fake proxy. None of that is a result for real
+hosts or real networks.
+
+Client and relay code:
+
+- A relay not heard advertising for 150 s is left out of path choice (the
+  directory still forgets it after five minutes).
+- A middle or exit that did not answer its extend is skipped behind that
+  guard for 150 s, within bounds
+  ([link spec](scallion-link.md#paths-guards-and-rotation),
+  [threat model](scallion-threat-model.md#relay-liveness-and-backoff)).
+- The client logs at debug level why a circuit ended (the guard link
+  closed, a Destroy or a failed cell arrived, a write failed or timed out).
+  No behaviour change.
+
+Harness (`scripts/scallion-multihost-test.sh`):
+
+- `SC_RELAYS` may list several exits. With two or more, the exit kill test
+  adds `chaos.kill_exit_other_exit_takes_over`: after the exit in use is
+  killed, at most one request may fail, then a stream must go out through
+  another exit behind the same guard.
+- The kill tests no longer time a rate-limited curl. A probe
+  (`scripts/scallion-kill-probe.py`) downloads at full speed, so nothing
+  waits in a buffer on the client host, and records two times separately:
+  when the last byte arrived on the application's connection, and when the
+  application saw the connection end. The relay is killed once the probe
+  has 1 MB. `chaos.kill_<role>_timing` reports both against the kill time,
+  and the new `chaos.kill_<role>_app_is_told` fails when the connection
+  only ended because the probe gave up after 90 s.
+- The kill time is read from the killed relay's host clock and the other
+  two times from the client host's clock. Clock skew between the hosts is
+  inside the difference and is not measured.
+- The client runs with `RUST_LOG` set to debug for the Scallion link and
+  SOCKS layers and for libp2p's swarm, and what it logged from the kill on
+  is saved as `kill-<role>.client.log`: circuit end reasons and connection
+  events for the time in question.
+- The client needs a signed-in account since bandwidth billing was added:
+  export `C0MPUTE_API_KEY` before a run. The script does not set it.
+
 ## Run 2026-12-08: v0.3.188, link protocol `/c0mpute/scallion/link/2`
 
 What changed since the 2026-12-07 runs: v0.3.188 carries the link wire
@@ -238,23 +284,64 @@ matches the remote shell running it.
 
 ## Still open
 
-- **How fast a hop's death reaches the app varies** (guard: 21 s in one
-  run, 1 s in the next; middle: 5 s and 12 s). The stream always failed
-  closed and nothing leaked, but an app can wait up to about 20 s. The cause
-  of the spread is not found yet: the in-process test of the same case (guard relay stopped,
-  its swarm dropped) ends the app connection in seconds, so the difference
-  is likely in how a killed process's libp2p connection closes on a real
-  host; needs connection-level logging on the client. The 2026-12-08 run
-  showed that the harness number includes time curl spends reading data
-  that arrived before the kill (point 2 there), so part of this spread may
-  be buffering, not detection; the kill test needs a last-byte timestamp.
-- **A dead relay stays listed** for up to about five minutes, so requests
-  in that window time out (reply 1) instead of being refused at once.
+- **How fast a hop's death reaches the app is still not measured.** The
+  numbers above (guard: 21 s in one run, 1 s in the next; middle: 5 s and
+  12 s; 19 to 24 s on 2026-12-08) timed a rate-limited curl, which kept
+  reading data that had arrived before the kill, so they mix detection with
+  buffering. The stream always failed closed and nothing leaked. The
+  harness now has the last-byte timestamp and the client-side logging this
+  list asked for (section "Changes since the last run"), but **it has not
+  been run across hosts**, so there is no new number and the cause of the
+  spread is not established. What reading the code says, to be checked
+  against that run:
+  - The client learns that a circuit is dead in three ways only: its link
+    to the guard ends (end of stream or error), a `Destroy` arrives from a
+    relay that is still alive, or one of its own writes to the guard fails
+    or times out (20 s). Each ends the application's streams at once: the
+    client tells the streams before it says goodbye to the guard (fix 3
+    above).
+  - A relay learns that a neighbour is gone when the link to it ends, and
+    then destroys the circuits on that link and sends `Destroy` the other
+    way at once. A relay process that is killed has its TCP connections
+    closed by its kernel, so both neighbours should see the link end within
+    a network round trip. If that is what happens on real hosts, the
+    probe's two times will be close to each other and to the kill.
+  - A hop that vanishes without closing its connections (power loss, a
+    partition, a firewall dropping packets) is different. There is no
+    circuit-level keepalive, libp2p's ping results are not acted on, and
+    yamux and TCP run with defaults. A neighbour notices only when it
+    writes to the dead hop (relay write timeout 30 s, client 20 s) or when
+    TCP gives up. During a download the client writes only acknowledgements
+    for data it received, so when the data stops it writes nothing and can
+    wait for as long as TCP does. The kill tests do not cover this case
+    (they kill a process); the netem test covers total loss only for new
+    requests.
+  - **Not fixed.** Closing that gap needs either a keepalive cell on
+    circuits (each end sends one when idle and treats silence as a dead
+    circuit), which is a new cell type and so a new link protocol version
+    after `/c0mpute/scallion/link/2`, or acting on ping failures and
+    shorter transport timeouts in the swarm, which would change behaviour
+    for every protocol on the node, not only Scallion. Neither was done.
+- **A dead relay stays a candidate for up to 150 s** after its last ad (it
+  was about five minutes), and a middle or exit that failed one build is
+  then skipped behind that guard when another relay can take its place. A
+  request that picks the dead relay still fails with reply 1 (it is not
+  retried on another path), and with only three relays, as in the runs
+  above, there is no other path to take. In-process tests only; not run
+  across hosts.
+- **More than one exit** and **a hostile relay** are now tested in one
+  process (link spec, Tests): the exit in use dies and new streams go out
+  through the other exit behind the same guard; a relay that drops,
+  reorders or alters a cell, never answers an extend, misdirects it or
+  forges the answer. The script accepts several exits. **Neither has been
+  run across hosts**, and there is no hostile relay in the multi-host
+  harness.
 - **The independent-operator bar**: relays run by unrelated operators, on
   networks and hosts we do not control, with someone other than the authors
   running the client and the captures. Also not covered here: a
   browser-based client (DoH, WebRTC), Windows and macOS clients, UDP, a
-  hostile relay, long-running soak tests, and more than one exit.
+  hostile relay or several exits across hosts, a hop that vanishes without
+  closing its connections mid-stream, and long-running soak tests.
 - **Item 6**, an independent security assessment, gates any anonymity
   claim ([review packet](scallion-review-packet.md)).
 
