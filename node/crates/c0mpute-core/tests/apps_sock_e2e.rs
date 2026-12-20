@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use c0mpute_core::apps::placement::AppRole;
@@ -48,9 +49,14 @@ exit 0
 
 struct StoreSource(ChunkStore);
 
+// This test binary has a single cluster. Make the existing snapshot
+// unavailable until both followers have actually started.
+static SERVE_SNAPSHOTS: AtomicBool = AtomicBool::new(false);
+
 #[async_trait::async_trait]
 impl ChunkSource for StoreSource {
     async fn read_chunk(&self, hash: &Hash) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(SERVE_SNAPSHOTS.load(Ordering::Relaxed), "snapshot temporarily unavailable");
         self.0.get(hash).await
     }
 }
@@ -170,10 +176,8 @@ async fn a_streaming_app_tunnels_its_followers_and_fails_over_to_the_most_wal() 
     let (hub_net, hub_store) = node(&dirs[0], vec![]).await;
     let hub_addr = listen_addr(&hub_net).await;
     let mut hosts: Vec<Apps> = vec![Apps::start(hub_net, hub_store, opts(&dirs[0], true)).await.unwrap()];
-    for d in &dirs[1..] {
-        let (n, s) = node(d, vec![hub_addr.clone()]).await;
-        hosts.push(Apps::start(n, s, opts(d, true)).await.unwrap());
-    }
+    let (n, s) = node(&dirs[1], vec![hub_addr.clone()]).await;
+    hosts.push(Apps::start(n, s, opts(&dirs[1], true)).await.unwrap());
     let od = tmp.path().join("owner");
     let (on, os) = node(&od, vec![hub_addr.clone()]).await;
     let owner_key = c0mpute_net::identity::load_or_create(&od.join("id")).unwrap();
@@ -204,6 +208,23 @@ async fn a_streaming_app_tunnels_its_followers_and_fails_over_to_the_most_wal() 
     tokio::time::sleep(Duration::from_secs(2)).await;
     owner.own_secrets(&id, secrets.clone()).await;
     owner.publish_record(rec.clone()).await.unwrap();
+
+    // A late joiner must start streaming with a pending snapshot, even
+    // when every attempt to retrieve that snapshot fails.
+    wait_for("the primary's first snapshot", 60, || {
+        let (hosts, id) = (hosts.clone(), id.clone());
+        async move {
+            for h in hosts {
+                if h.held(&id).await.is_some_and(|a| a.snapshot.is_some()) {
+                    return true;
+                }
+            }
+            false
+        }
+    })
+    .await;
+    let (n, s) = node(&dirs[2], vec![hub_addr.clone()]).await;
+    hosts.push(Apps::start(n, s, opts(&dirs[2], true)).await.unwrap());
 
     let roles = |hosts: Vec<Apps>, id: String| async move {
         let mut v = Vec::new();
@@ -328,6 +349,20 @@ async fn a_streaming_app_tunnels_its_followers_and_fails_over_to_the_most_wal() 
         assert!(got.is_empty(), "another owner's app not on the client list is refused (closed or reset): {got:?}");
     }
 
+    wait_for("both followers started without the snapshot", 60, || async {
+        let log = std::fs::read_to_string(fake.join("log")).unwrap_or_default();
+        standbys.iter().all(|&s| {
+            let mount = ctl(&dirs[s], &id).join("up").display().to_string();
+            log.lines().any(|l| l.starts_with("create ") && l.contains(&mount) && l.contains("C0MPUTE_ROLE=standby"))
+        })
+    })
+    .await;
+    SERVE_SNAPSHOTS.store(true, Ordering::Relaxed);
+    wait_for("late joiner fetches snapshots after startup", 60, || {
+        let (h, id) = (hosts[2].clone(), id.clone());
+        async move { h.held(&id).await.and_then(|a| a.snapshot).is_some() }
+    })
+    .await;
     // Containers: the primary's and both followers', with roles and mounts.
     let log = std::fs::read_to_string(fake.join("log")).unwrap();
     let creates: Vec<&str> = log.lines().filter(|l| l.starts_with("create ")).collect();
