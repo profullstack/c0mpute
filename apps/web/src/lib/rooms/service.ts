@@ -541,7 +541,7 @@ export function createRoomService(d: RoomServiceDeps) {
 
       const members = await d.store.members(roomId);
       const recent = (await d.store.context(roomId, 12)).filter((l) => l.kind !== "system");
-      const brief = recent.length ? `Recent chat: ${recent.slice(-6).map((l) => `${l.author_name}: ${l.content.replace(/\s+/g, " ").slice(0, 110)}`).join(" | ")}` : "";
+      const brief = recent.length ? `Recent chat: ${recent.slice(-6).map((l) => `${l.author_name}: ${l.content.replace(/\s+/g, " ").slice(0, 110)}`).join(". ")}` : "";
       let opened;
       try {
         opened = await client.open(room.name);

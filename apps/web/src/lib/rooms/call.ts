@@ -61,15 +61,22 @@ export function parseSipMap(raw: string | undefined): Record<string, string> {
   return out;
 }
 
-/** SIP header values: one line of printable ASCII, cut to a length carriers pass. */
+/**
+ * SIP header values: one line, cut to a length carriers pass, and only letters,
+ * digits, spaces, periods, colons and hyphens. The carrier refuses a call whose
+ * custom header carries other punctuation (measured 2026-12-20: a pipe or an
+ * apostrophe gets HTTP 422 and no call), so everything else becomes a space and
+ * apostrophes are dropped ("what's" reads "whats").
+ */
 export function headerValue(v: string, max = 180): string {
   return v
     .normalize("NFKD")
-    .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ")
-    .replace(/[^\x20-\x7e]/g, "")
+    .replace(/['\u2019`]/g, "")
+    .replace(/[^A-Za-z0-9 .:-]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, max);
+    .slice(0, max)
+    .trim();
 }
 
 /** The X-C0-* headers a voice agent's prompt reads as {{sip_c0_*}}. */
@@ -78,7 +85,7 @@ export function callHeaders(agent: RoomAgent, ctx: CallContext): Record<string, 
     "X-C0-Agent": headerValue(agent.name, 40),
     "X-C0-Room-Name": headerValue(ctx.room_name, 80) || "a team room",
     "X-C0-Asked-By": headerValue(ctx.asked_by, 60) || "someone on the team",
-    "X-C0-People": headerValue(ctx.people.join(", "), 160) || "the team",
+    "X-C0-People": headerValue(ctx.people.join(" and "), 160) || "the team",
     "X-C0-Brief": headerValue(ctx.brief, 400) || "The team wants to talk something through.",
   };
   return h;
