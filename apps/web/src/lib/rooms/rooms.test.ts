@@ -334,7 +334,7 @@ describe("the call", () => {
     expect(gc.dialled.map((x) => x.agent)).toEqual(["chatgpt", "claude"]);
     expect(gc.dialled[1].headers["X-C0-Agent"]).toBe("Claude");
     expect(gc.dialled[1].headers["X-C0-Room-Name"]).toBe("Launch");
-    expect(gc.dialled[1].headers["X-C0-Brief"]).toContain("Should we ship Friday?");
+    expect(gc.dialled[1].headers["X-C0-Brief"]).toContain("Should we ship Friday");
     const last = (await svc.messages(john, room.id)).messages.at(-1)!;
     expect(last.content).toContain("key 4821#");
     // Starting again returns the same call.
@@ -421,6 +421,9 @@ describe("the call", () => {
     });
     expect(parseSipMap("x=sip:a@evil.example;transport=tcp\r\nInjected: 1")).toEqual({});
     expect(headerValue("Café\r\nX-Evil: 1  ok")).toBe("Cafe X-Evil: 1 ok");
+    // The carrier refuses pipes and apostrophes outright; nothing but the safe set gets through.
+    expect(headerValue(`Ann: what's the "plan" | really? (a, b) @claude <x> 50%`)).toBe("Ann: whats the plan really a b claude x 50");
+    expect(/^[A-Za-z0-9 .:-]*$/.test(headerValue("日本語 — naïve ‘q’ \u0000 a|b;c=d"))).toBe(true);
     const seen: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
     const c = createCallClient({
       url: "https://gc.example/",
