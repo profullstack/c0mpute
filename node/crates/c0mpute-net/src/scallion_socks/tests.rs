@@ -958,6 +958,7 @@ async fn a_malformed_credentials_exchange_is_refused() {
     let _ = tokio::time::timeout(TIMEOUT, s.read_to_end(&mut rest)).await.expect("closed");
     assert!(rest.is_empty());
     assert_eq!(socks.status().no_path, 0, "never reached path selection");
+}
 
 // ---------------------------------------------------------------------------
 // Issue #386: a hostile relay in a real swarm, and more than one exit
