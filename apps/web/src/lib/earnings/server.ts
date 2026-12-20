@@ -4,7 +4,7 @@ import "server-only";
 import { infernet } from "../chat/server";
 import { getNodesPayload, type NodeRow } from "../nodes";
 import { buildReport, RANGES, type InfernetHour, type InfernetInput, type RangeKey, type Report, type ReportNode } from "./report";
-import type { OperatorNode } from "./store";
+import { costPerHour, type OperatorNode } from "./store";
 import { earningsStore } from "./recorder";
 import { buildObserved, type ObservedWindow } from "./network-by-class";
 
@@ -51,6 +51,7 @@ export async function infernetHours(subject: string, since: number, c0mputeNodes
         at,
         jobs: num(b.jobs),
         earned_usd: earned,
+        fee_usd: num(b.fee_usd),
         own_jobs: num(b.own_jobs),
         own_usd: Math.min(earned, num(b.own_usd)),
       });
@@ -100,7 +101,8 @@ export async function dashboardFor(user: { id: string; coinpay_sub: string | nul
     node: c.node,
     label: c.label ?? online.get(c.node)?.name ?? null,
     class: online.get(c.node)?.class ?? c.class ?? "cpu",
-    cost_usd_per_hour: c.cost_usd_per_hour,
+    // All in: the monthly figure from the earnings page plus the hourly rate.
+    cost_usd_per_hour: costPerHour(c),
     online: online.has(c.node),
     via: c.via,
   }));

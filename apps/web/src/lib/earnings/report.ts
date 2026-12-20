@@ -52,6 +52,8 @@ export interface InfernetHour {
   at: number;
   jobs: number;
   earned_usd: number;
+  /** The house fee taken on top of earned_usd, when Infernet reports it. */
+  fee_usd?: number;
   /** The part paid by the operator's own account (or the platform's). */
   own_jobs: number;
   own_usd: number;

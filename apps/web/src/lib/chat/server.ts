@@ -9,6 +9,7 @@ export const env = (name: string): string => (process.env as Record<string, stri
 
 import { createStore, type Sql, type Store, type User } from "./store";
 import { billedSubjectHeaders } from "./billed-subject";
+import { createSpendStore, spendFromCharge, USAGE_CHARGE_PATH, type SpendStore } from "../earnings/spend";
 import { createPushStore, type PushStore } from "./push";
 import { createOAuthStore, type OAuthStore } from "./oauth";
 import { createStorageStore, type StorageStore } from "./storage";
@@ -305,8 +306,34 @@ export function coinpayScopes(): string[] {
 // ── Infernet upstream ────────────────────────────────────────────────────────
 const infernetBase = () => (env("INFERNET_URL") || "https://infernetprotocol.com").replace(/\/$/, "");
 
+let _spendStore: SpendStore | null = null;
+/** Charges this site made, by kind, for the earnings page (lib/earnings/spend.ts). A copy for reporting only. */
+export const spendStore = () => (_spendStore ??= createSpendStore(cloudSql));
+
+/**
+ * Note a confirmed usage charge for the earnings page. Every usage charge on
+ * the site passes through infernet() below, so this is the one place that
+ * sees them all. It reads a copy of the answer and never throws: a charge
+ * must not fail, slow down or change because a report row could not be written.
+ */
+function noteUsageCharge(subject: string, requestBody: unknown, res: Response) {
+  res
+    .json()
+    .then((answer) => {
+      const row = spendFromCharge(subject, requestBody, answer);
+      return row ? spendStore().record(row) : undefined;
+    })
+    .catch(() => {});
+}
+
 export async function infernet(path: string, init: RequestInit = {}, opts: { subject?: string | null } = {}) {
   const key = env("INFERNET_CLIENT_KEY");
+  const res = await infernetFetch(path, init, opts, key);
+  if (path === USAGE_CHARGE_PATH && opts.subject && res.ok) noteUsageCharge(opts.subject, init.body, res.clone());
+  return res;
+}
+
+function infernetFetch(path: string, init: RequestInit, opts: { subject?: string | null }, key: string) {
   return fetch(`${infernetBase()}${path}`, {
     ...init,
     headers: {

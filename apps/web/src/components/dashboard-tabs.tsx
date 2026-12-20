@@ -3,6 +3,7 @@ import Link from "next/link";
 const TABS = [
   { href: "/dashboard/disk", label: "hosting: sites, apps, disk" },
   { href: "/dashboard/nodes", label: "nodes: compute" },
+  { href: "/dashboard/earnings", label: "earnings: profit and loss" },
   { href: "/dashboard/live", label: "live streams" },
   { href: "/dashboard/scallion", label: "scallion" },
   { href: "/dashboard/refer", label: "refer" },

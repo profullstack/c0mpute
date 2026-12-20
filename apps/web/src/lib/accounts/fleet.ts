@@ -15,7 +15,7 @@
 
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign as edSign, type KeyObject } from "node:crypto";
 import type { Row, Sql } from "../chat/store";
-import { nodeKey, type OperatorNode } from "../earnings/store";
+import { costPerHour, nodeKey, type OperatorNode } from "../earnings/store";
 import type { NodeRow } from "../nodes";
 import type { AccountStore, NodeMeta } from "./store";
 import { cleanTags } from "./store";
@@ -333,7 +333,7 @@ export function buildFleet(o: {
       info: m?.info ?? null,
       jobs_24h: jobs24,
       earned_usd: { h24: round(o.t24.get(c.node)?.paid_usd ?? 0), d30: round(o.t30.get(c.node)?.paid_usd ?? 0), all: round(o.tAll.get(c.node)?.paid_usd ?? 0) },
-      cost_usd_per_hour: c.cost_usd_per_hour,
+      cost_usd_per_hour: costPerHour(c),
       // The node's own word beats the last pause/resume command we saw finish.
       paused: o.states?.get(c.node)?.state.paused ?? o.paused?.get(c.node) ?? null,
       pending_commands: o.pending?.get(c.node) ?? 0,
