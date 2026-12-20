@@ -201,6 +201,18 @@ pub struct AppSpec {
 }
 
 impl AppRecord {
+    /// Only allowlist, replica count and signing metadata may change
+    /// without replacing the running container. Compare every other field
+    /// so that future settings default to requiring a restart.
+    pub(super) fn same_container(&self, next: &Self) -> bool {
+        let mut normalized = self.clone();
+        normalized.hosts.clone_from(&next.hosts);
+        normalized.replicas = next.replicas;
+        normalized.seq = next.seq;
+        normalized.sig.clone_from(&next.sig);
+        normalized == *next
+    }
+
     /// The bytes the owner signs: the record as JSON with an empty `sig`
     /// (struct order and `BTreeMap` keep it canonical).
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -547,6 +559,14 @@ pub(crate) mod tests {
             "empty list stays off the wire"
         );
         assert!(open.allows("anyone"));
+        let mut updated = open.clone();
+        updated.seq += 1;
+        updated.hosts.push("new-holder".into());
+        updated.replicas = 2;
+        updated.sig.clear();
+        assert!(open.same_container(&updated));
+        updated.env.insert("NEW".into(), "value".into());
+        assert!(!open.same_container(&updated));
         let peer = c0mpute_net::libp2p::identity::Keypair::generate_ed25519()
             .public()
             .to_peer_id()

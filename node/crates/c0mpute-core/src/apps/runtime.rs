@@ -655,15 +655,55 @@ pub fn parse_host_port(out: &str) -> Option<u16> {
         .find_map(|(_, p)| p.trim().parse().ok())
 }
 
+/// The name is reusable. Pin a snapshot pause to the exact container so a
+/// later worker never resumes a replacement or an operator's existing pause.
+async fn pause_state(name: &str) -> Result<(String, bool)> {
+    let out = docker(
+        &["inspect".into(), "--format".into(), "{{.Id}} {{.State.Paused}}".into(), name.into()],
+        None, Duration::from_secs(10),
+    ).await?;
+    let text = String::from_utf8(out)?;
+    let (id, paused) = text.trim().split_once(' ').context("bad container pause state")?;
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid container id");
+    }
+    Ok((id.into(), paused.parse()?))
+}
+
+/// Only called outside an active snapshot, after a worker restart or a
+/// failed unpause. A missing marker leaves external pauses alone.
+pub async fn recover_pause(app_id: &str, marker: &Path) -> Result<()> {
+    let expected = match std::fs::read_to_string(marker) {
+        Ok(id) => id,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let (id, paused) = pause_state(&container_name(app_id)).await?;
+    if paused && id == expected {
+        docker(&["unpause".into(), id], None, Duration::from_secs(30)).await?;
+        tracing::warn!(app = %app_id, "apps: resumed an interrupted snapshot");
+    }
+    std::fs::remove_file(marker)?;
+    Ok(())
+}
+
 /// Stream the paused container's state to the encrypted chunk store. Do not
 /// publish the result unless both the pipe and docker cp finished successfully.
 pub async fn snapshot_state(
     path: &str, store: &ChunkStore, key: &[u8; 32], manifest: SnapManifest, limit: u64,
+    marker: Option<&Path>,
 ) -> Result<(String, u64)> {
     use std::process::Stdio;
-    let name = container_name(&manifest.app_id);
+    let (name, paused) = pause_state(&container_name(&manifest.app_id)).await?;
+    if paused { bail!("container was already paused"); }
     let control = Duration::from_secs(30);
-    docker(&["pause".into(), name.clone()], None, control).await?;
+    if let Some(file) = marker {
+        std::fs::write(file, &name).context("save snapshot pause owner")?;
+    }
+    if let Err(e) = docker(&["pause".into(), name.clone()], None, control).await {
+        if let Some(file) = marker { let _ = std::fs::remove_file(file); }
+        return Err(e);
+    }
     let mut batch = snapshot::WriteBatch::default();
     let result = async {
         let mut child = crate::container::command()
@@ -681,6 +721,7 @@ pub async fn snapshot_state(
         batch.rollback(store).await;
     }
     resume.context("unpause after snapshot")?;
+    if let Some(file) = marker { let _ = std::fs::remove_file(file); }
     result
 }
 

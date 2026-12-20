@@ -15,7 +15,7 @@
 [module]
 id          = "devvm"
 name        = "devvm: a VM per project"
-version     = "0.3.203"
+version     = "0.3.204"
 kind        = "service"
 category    = "infrastructure"
 status      = "available"

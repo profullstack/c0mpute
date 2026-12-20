@@ -12,7 +12,7 @@
 [module]
 id          = "devagents-build"
 name        = "dev.agents Build — prompt to deployed app"
-version     = "0.3.203"
+version     = "0.3.204"
 kind        = "service"
 category    = "applications"
 status      = "available"

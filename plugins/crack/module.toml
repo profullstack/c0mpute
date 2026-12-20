@@ -35,7 +35,7 @@
 [module]
 id          = "crack"
 name        = "Crack — password recovery & hash auditing (hashcat / John)"
-version     = "0.3.203"
+version     = "0.3.204"
 kind        = "workload"
 category    = "security"
 status      = "available"

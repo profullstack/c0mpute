@@ -147,9 +147,9 @@ pub fn elect_by_wal<'a>(
         .iter()
         .filter(|(_, a)| {
             a.wal.as_ref().is_some_and(|w| {
-                w.epoch == last_epoch
+                w.epoch == last_epoch && w.lsn > 0
                     && w.streamed_at > 0
-                    && w.streamed_at + STREAM_CLOCK_SLACK_SECS >= newest_snapshot_at
+                    && w.streamed_at.saturating_add(STREAM_CLOCK_SLACK_SECS) >= newest_snapshot_at
             })
         })
         .max_by(|a, b| {

@@ -231,6 +231,8 @@ pub fn wal_pos(role: AppRole, epoch: u64, st: Option<&ContainerStatus>, followed
         AppRole::Standby => {
             // A follower that never streamed has nothing to offer a failover.
             let (fepoch, fat) = followed?;
+            // A former primary's status can still be on disk during bootstrap.
+            let st = st.filter(|s| s.role == "standby");
             let lsn = st.and_then(|s| parse_lsn(&s.lsn)).unwrap_or(0);
             Some(WalPos {
                 epoch: fepoch,
@@ -723,6 +725,9 @@ mod tests {
         assert_eq!(wal_pos(AppRole::Standby, 0, Some(&st), None, 2_000_000), None);
         let w = wal_pos(AppRole::Standby, 0, Some(&st), Some((4, 1999)), 2_000_000).unwrap();
         assert_eq!((w.epoch, w.lsn, w.streaming, w.streamed_at), (4, 0x4FFF000, true, 1999));
+        let old_primary = status("primary", "5/FFFF", 2_000_000);
+        let old = wal_pos(AppRole::Standby, 0, Some(&old_primary), Some((4, 1999)), 2_000_000).unwrap();
+        assert_eq!((old.lsn, old.streaming), (0, false));
         // Status gone stale (container down): still the epoch and time it last streamed, LSN unknown.
         let w = wal_pos(AppRole::Standby, 0, Some(&st), Some((4, 1999)), 9_000_000).unwrap();
         assert_eq!((w.lsn, w.streaming), (0, false));
