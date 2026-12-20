@@ -673,15 +673,19 @@ fn iso(secs: u64) -> String {
 
 /// Stage one file in a database being restored, in parts small enough for
 /// the gateway.
-async fn stage(conn: &DbConn, name: &str, bytes: &[u8]) -> Result<()> {
+async fn stage(conn: &DbConn, name: &str, mut input: impl std::io::Read) -> Result<u64> {
+    use std::io::Read;
     const PART: usize = 512 * 1024;
-    let mut off = 0;
+    let mut off = 0u64;
+    let mut bytes = Vec::with_capacity(PART);
     loop {
-        let end = (off + PART).min(bytes.len());
+        bytes.clear();
+        input.by_ref().take(PART as u64).read_to_end(&mut bytes)?;
+        if bytes.is_empty() && off > 0 { return Ok(off); }
         let path = format!("/v1/restore/file?name={}&offset={off}", name.replace('/', "%2F"));
         let mut last = None;
         for _ in 0..4 {
-            match conn.post_raw(&path, bytes[off..end].to_vec()).await {
+            match conn.post_raw(&path, bytes.clone()).await {
                 Ok(_) => {
                     last = None;
                     break;
@@ -695,10 +699,8 @@ async fn stage(conn: &DbConn, name: &str, bytes: &[u8]) -> Result<()> {
         if let Some(e) = last {
             return Err(e.context(format!("staging {name} at {off}")));
         }
-        off = end;
-        if off >= bytes.len() {
-            return Ok(());
-        }
+        off += bytes.len() as u64;
+        if bytes.len() < PART { return Ok(off); }
     }
 }
 
@@ -1382,11 +1384,7 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                 iso(plan.base.at),
                 plan.wal.len()
             );
-            let base = c0mpute_core::apps::archive::read(&vol, &plan.base.path).await?;
-            let mut wal = Vec::new();
-            for w in &plan.wal {
-                wal.push((format!("wal/{}", w.name), c0mpute_core::apps::archive::read(&vol, &w.path).await?));
-            }
+            let base = c0mpute_core::apps::archive::reader(&vol, &plan.base.path).await?;
             let res = Resources {
                 memory_mb: rec.memory_mb,
                 millicpus: rec.millicpus,
@@ -1403,11 +1401,13 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
             let conn = DbConn::open(&as_name, &gateway)?;
             conn.post("/v1/restore/begin", &json!({ "target": target })).await?;
             let mut files = serde_json::Map::new();
-            stage(&conn, "base.tar", &base).await?;
-            files.insert("base.tar".into(), json!(base.len()));
-            for (n, b) in &wal {
-                stage(&conn, n, b).await?;
-                files.insert(n.clone(), json!(b.len()));
+            let size = stage(&conn, "base.tar", base).await?;
+            files.insert("base.tar".into(), json!(size));
+            for w in &plan.wal {
+                let name = format!("wal/{}", w.name);
+                let input = c0mpute_core::apps::archive::reader(&vol, &w.path).await?;
+                let size = stage(&conn, &name, input).await?;
+                files.insert(name, json!(size));
             }
             conn.post("/v1/restore/finish", &json!({ "files": files })).await?;
             eprintln!("{as_name}: staged; recovering");

@@ -318,7 +318,7 @@ pub struct AppsConfig {
     /// blank = the first Kata runtime docker has.
     pub vm_runtime: String,
     /// Most disk one app may use, MiB: its state volume plus what it writes
-    /// inside its container. An app over it is stopped.
+    /// inside its container. Zero (the default) leaves only the host reserve.
     pub max_disk_mb: u64,
     /// What this node charges for the apps it runs, USD (blank = the house
     /// default): per CPU-hour ("0.01"), per GiB-hour of RAM ("0.002"), per
