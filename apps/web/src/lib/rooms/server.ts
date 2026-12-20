@@ -19,7 +19,7 @@ import { callClientFromEnv, type CallClient } from "./call";
 import { createRoomService, type ModelAnswer, type RoomService, type RoomUser } from "./service";
 import { createRoomStore, RoomError, type RoomStore } from "./store";
 
-const G = globalThis as typeof globalThis & { __c0RoomStore?: RoomStore; __c0InviteStore?: InviteStore; __c0RoomService?: RoomService; __c0RoomCall?: { at: number; client: CallClient | null } };
+const G = globalThis as typeof globalThis & { __c0RoomStore?: RoomStore; __c0InviteStore?: InviteStore; __c0RoomService?: RoomService; __c0RoomCall?: { at: number; client: CallClient | null }; __c0RoomSweep?: ReturnType<typeof setInterval> };
 
 export const inviteStore = () => (G.__c0InviteStore ??= createInviteStore(cloudSql, gridStore()));
 export const roomStore = () =>
@@ -69,10 +69,17 @@ async function generate(agent: RoomAgent, messages: PromptMessage[], user: RoomU
   return { text: r.text ?? "", model, prompt_tokens: input, completion_tokens: output, cost_usd: paidCostUsd(agent.model, input, output), billed_by_network: false };
 }
 
+/** One timer per process: calls are billed and closed whether or not anyone is looking at the room. */
+function startSweep(svc: RoomService) {
+  if (G.__c0RoomSweep || env("NODE_ENV") === "test") return;
+  G.__c0RoomSweep = setInterval(() => void svc.sweepCalls().catch((e) => console.error("room call sweep", e instanceof Error ? e.message : e)), 30_000);
+  (G.__c0RoomSweep as { unref?: () => void }).unref?.();
+}
+
 export const roomService = (): RoomService =>
   (G.__c0RoomService ??= (() => {
     const text = aiTextDeps();
-    return createRoomService({
+    const svc = createRoomService({
       store: roomStore(),
       grid: gridStore(),
       invites: inviteStore(),
@@ -99,6 +106,8 @@ export const roomService = (): RoomService =>
         callMaxMinutes: num("C0MPUTE_ROOM_CALL_MAX_MINUTES", 120, 1, 720),
       },
     });
+    startSweep(svc);
+    return svc;
   })());
 
 /** A RoomError or GridError as its HTTP answer. */

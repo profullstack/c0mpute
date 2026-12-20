@@ -418,6 +418,8 @@ export function createRoomService(d: RoomServiceDeps) {
       if (!d.mailConfigured()) throw new RoomError(503, "mail_unavailable", "email is not set up on this server, so invites cannot be sent");
       const role = b.role === undefined ? "member" : b.role;
       if (role !== "member" && role !== "admin") throw bad('role: "member" or "admin"');
+      // Invites are mail we send in someone's name: only a paying account sends them.
+      await requireFunds(user, "Inviting people to a team");
       try {
         const org = orgId ? await d.grid.org(orgId) : await d.invites.defaultOrg(user.id, user.name);
         if (!org || !(await d.grid.role(org.id, user.id))) throw new RoomError(404, "not_found", "no such team");
@@ -551,7 +553,21 @@ export function createRoomService(d: RoomServiceDeps) {
     },
 
     /**
-     * Housekeeping for a live call, run when someone reads the room: charge the
+     * Every call that is running: mirror its transcript, charge its minutes and
+     * close it when it is over. Run on a timer by the server, so a call is
+     * billed and ended even when nobody has the room open in a browser.
+     */
+    async sweepCalls(): Promise<number> {
+      const ids = await d.store.onCall();
+      for (const id of ids) {
+        await pullCall(id).catch(() => {});
+        await this.tickCall(id).catch(() => {});
+      }
+      return ids.length;
+    },
+
+    /**
+     * Housekeeping for a live call, run when someone reads the room and by the sweeper: charge the
      * minutes that have passed, and end the call when the starter cannot pay,
      * when everyone has hung up, or when it has run too long.
      */

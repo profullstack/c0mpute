@@ -457,3 +457,33 @@ describe("MCP tools", () => {
     expect(denied).toEqual({ text: "no such room", isError: true });
   });
 });
+
+describe("hardening", () => {
+  test("a call nobody is watching is still billed and closed by the sweeper", async () => {
+    const { svc, gc, charges, advance } = setup();
+    const room = await svc.create(john, { name: "Launch" });
+    await svc.startCall(john, room.id, {});
+    gc.lines.push({ id: 1, who: "John", kind: "person", text: "hello", at: "" });
+    advance(5 * 60_000 + 1000);
+    expect(await svc.sweepCalls()).toBe(1);
+    expect(charges.filter((c) => c.kind === CALL_KIND).map((c) => c.cost_usd)).toEqual([1.5]);
+    gc.onLine = 0;
+    advance(60_000);
+    await svc.sweepCalls();
+    expect(gc.closed).toEqual(["4821"]);
+    expect(await svc.sweepCalls()).toBe(0);
+    const m = (await svc.messages(john, room.id)).messages;
+    expect(m.some((x) => x.content === "hello" && x.meta?.on_call)).toBe(true);
+  });
+
+  test("an unfunded account cannot send team invite emails", async () => {
+    const { svc, mails, balances } = setup();
+    balances.set("u4", 0);
+    expect(await fails(svc.inviteToTeam(outsider, null, { email: "x@example.com" }))).toBe("402 insufficient_balance");
+    expect(mails.length).toBe(0);
+    const ok = await svc.inviteToTeam(john, null, { email: "x@example.com" });
+    expect(ok.org.name).toBe("John's Org");
+    expect(mails.length).toBe(1);
+    expect(mails[0].text).not.toContain("group chat on c0mpute, in the team");
+  });
+});

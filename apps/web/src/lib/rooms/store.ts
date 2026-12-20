@@ -408,6 +408,12 @@ export function createRoomStore(sql: Sql, opts: { key: Buffer | null; now?: () =
     },
 
     // ── the call ────────────────────────────────────────────────────────────
+    /** Rooms with a call running, for the sweeper that bills and closes calls nobody is watching. */
+    async onCall(): Promise<string[]> {
+      await init();
+      return (await sql.all(`SELECT id FROM chat_rooms WHERE call IS NOT NULL LIMIT 500`)).map((r) => String(r.id));
+    },
+
     async setCall(roomId: string, call: RoomCall | null): Promise<void> {
       await init();
       await sql.run(`UPDATE chat_rooms SET call = ?, updated_at = ? WHERE id = ?`, [call ? JSON.stringify(call) : null, iso(), roomId]);
