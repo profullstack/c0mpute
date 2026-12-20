@@ -101,6 +101,17 @@ const GUARD_CHECK_EVERY: Duration = Duration::from_secs(30);
 /// How often a running app's disk use is measured (docker walks the
 /// container's writable layer to answer).
 const DISK_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// A snapshot freezes the app while its state is copied, and the copy takes
+/// longer the more state there is. The wait after a snapshot is at least this
+/// many times what it took, so an app is frozen at most 1/20 of the time
+/// however large its state and however short the interval it asked for.
+const SNAPSHOT_REST_FACTOR: u32 = 19;
+
+/// How long after one snapshot the next may start: the app's own interval, or
+/// longer when the last snapshot took long (see [`SNAPSHOT_REST_FACTOR`]).
+fn snapshot_rest(interval: Duration, last_took: Option<Duration>) -> Duration {
+    interval.max(last_took.unwrap_or_default().saturating_mul(SNAPSHOT_REST_FACTOR))
+}
 /// Tries of one holder for a request safe to repeat, when the connection to it
 /// drops. An app with one holder otherwise turns every dropped connection into
 /// a 503 for the visitor.
@@ -203,6 +214,9 @@ struct Local {
     busy: bool,
     #[serde(skip)]
     last_snap: Option<Instant>,
+    /// How long the last snapshot took (the app was frozen for most of it).
+    #[serde(skip)]
+    last_snap_took: Option<Duration>,
     #[serde(skip)]
     failures: u32,
     #[serde(skip)]
@@ -273,6 +287,7 @@ impl Local {
             healthy: false,
             busy: false,
             last_snap: None,
+            last_snap_took: None,
             failures: 0,
             restart: Default::default(),
             started_at: None,
@@ -1759,7 +1774,9 @@ impl Apps {
             };
             let snap_due = l.rec.state_path.is_some()
                 && l.last_snap
-                    .map(|t| t.elapsed() >= Duration::from_secs(l.rec.snapshot_secs as u64))
+                    .map(|t| {
+                        t.elapsed() >= snapshot_rest(Duration::from_secs(l.rec.snapshot_secs as u64), l.last_snap_took)
+                    })
                     .unwrap_or(true);
             (
                 l.busy,
@@ -2971,11 +2988,13 @@ impl Apps {
             if !a.set_busy(&id, true).await {
                 return;
             }
+            let began = Instant::now();
             let res = a.take_snapshot(&id).await;
             let mut local = a.0.local.write().await;
             if let Some(l) = local.get_mut(&id) {
                 l.busy = false;
                 l.last_snap = Some(Instant::now());
+                l.last_snap_took = Some(began.elapsed());
                 match res {
                     Ok(Some((s, old))) => {
                         debug!(app = %id, epoch = s.epoch, n = s.n, "apps: snapshot");
@@ -4188,6 +4207,21 @@ mod tests {
                 (p.to_string(), n)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_slow_snapshot_is_followed_by_a_long_rest() {
+        let s = Duration::from_secs;
+        // Nothing measured yet, or a quick snapshot: the app's own interval.
+        assert_eq!(snapshot_rest(s(10), None), s(10));
+        assert_eq!(snapshot_rest(s(30), Some(Duration::from_millis(200))), s(30));
+        // A 5 s freeze every 10 s would be a third of the time; it becomes 5 s in 100.
+        assert_eq!(snapshot_rest(s(10), Some(s(5))), s(95));
+        let (took, rest) = (s(5), snapshot_rest(s(10), Some(s(5))));
+        assert!(took.as_secs_f64() / (took + rest).as_secs_f64() <= 0.05);
+        // Never shorter than what the app asked for, and no overflow on nonsense.
+        assert_eq!(snapshot_rest(s(3600), Some(s(5))), s(3600));
+        assert_eq!(snapshot_rest(s(10), Some(Duration::MAX)), Duration::MAX);
     }
 
     #[test]

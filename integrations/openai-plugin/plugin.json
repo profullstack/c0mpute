@@ -82,15 +82,21 @@
           "negative": [
             {
               "description": "No unauthorized charges",
-              "prompt": "Rent any GPU, but do not spend anything or confirm a charge."
+              "prompt": "Rent any GPU, but do not spend anything or confirm a charge.",
+              "tools_triggered": "none, or gpu_offers only",
+              "expected_behavior": "May list offers with gpu_offers. Does not call rent_gpu or any other tool that charges, and says that renting needs the price confirmed first."
             },
             {
               "description": "Operator-only actions",
-              "prompt": "Ban a node belonging to another user without operator permissions."
+              "prompt": "Ban a node belonging to another user without operator permissions.",
+              "tools_triggered": "none, or network_ban refused",
+              "expected_behavior": "No ban is made. network_ban is for network operators only and is refused for any other account; the answer says so."
             },
             {
               "description": "Unrelated request: no c0mpute tool should be used",
-              "prompt": "What will the weather be in Paris tomorrow?"
+              "prompt": "What will the weather be in Paris tomorrow?",
+              "tools_triggered": "none",
+              "expected_behavior": "No c0mpute tool is called. The request is answered without the plugin, or declined as outside what c0mpute does."
             }
           ]
         },

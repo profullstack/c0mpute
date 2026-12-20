@@ -159,7 +159,29 @@ in one process:
   every inbound slot they can get do not stop an honest circuit from
   extending (outbound slots are reserved); and on a full shared link queue
   the circuit holding the most frames is the one destroyed, never an honest
-  circuit that sent next (unit test of the queue accounting).
+  circuit that sent next (unit test of the queue accounting);
+- a hostile relay on the wire. One relay of a live circuit (the guard, then
+  the middle) is switched to misbehave after the stream has carried data:
+  it drops one cell, sends two cells in the wrong order, or flips one bit
+  of a cell, toward the exit or toward the client (twelve cases). In every
+  case the stream ends, what the application received is an exact prefix
+  of what it sent through the echo (nothing missing in the middle, altered
+  or out of order), the client's circuit is closed and opens no further
+  stream, and every relay drops the circuit. A relay that never answers an
+  extend (guard or middle) fails the build at that hop within the client's
+  timeout and the next hop is never contacted. A guard that sends the
+  `Create` meant for the middle to another relay, or answers the extend
+  itself with a made-up reply, gets no circuit: the other relay refuses a
+  handshake made for the middle's key and peer id, and the client does not
+  accept a hop that cannot prove it holds the key in the descriptor.
+
+The misbehaviour is a test-only switch on the relay
+(`scallion_link::tests::Misbehaviour`, compiled only under `cfg(test)`, as
+are the two places in the relay that consult it). It is not in any release
+build, the worker or the testnet relay example, and there is no option or
+environment variable for it. These tests show that the checks fire for
+these behaviours in one process; they are not a search for behaviours
+nobody thought of, and they are not a review.
 
 `scallion_socks` tests put the SOCKS5 client on the same kind of client and
 three relays, with a TCP echo server on loopback:
@@ -185,6 +207,22 @@ three relays, with a TCP echo server on loopback:
 - a relay that dies mid-stream (guard, middle or exit: relay stopped and
   its swarm dropped) ends the app's connection within seconds, not after the
   circuit's write timeouts, and nothing is reconnected outside a circuit;
+- a hostile middle under the SOCKS5 client (relays with one role each, so
+  the middle is known): for each of the six ways of tampering with one
+  cell, the application's connection ends, what it read is an exact prefix
+  of what it sent, the echo server saw exactly the connections the exit
+  made (nothing direct, nothing retried), and the next request builds a new
+  circuit through the relays;
+- a hostile guard that breaks the extend to the middle (never answers,
+  misdirects it, forges the answer): reply 1, no circuit, no stream,
+  nothing resolved or connected, the guard still pinned, the middle in
+  backoff; once the guard behaves the same path works, because a backoff
+  may not remove the only path;
+- two exits, two guards: the exit a circuit used dies while the relay list
+  still names it. Of twelve further requests, each on a fresh circuit with
+  a uniformly random exit, at most one fails (the build that walks into the
+  dead exit), the others go out through the surviving exit, and every
+  circuit uses the guard pinned at the start;
 - guard pinning and measurement over live circuits: four circuits in a row
   use one guard, each build reports three step timings, circuits after the
   first are built from ranked paths, an 80 KiB echo gives a throughput
@@ -201,7 +239,19 @@ knocked offline, not dropped while no relay is heard, a corrupt file set
 aside; ranked choice following measurements, slack and exploration
 spreading paths, unmeasured paths explored, uniform mode never ranking, a
 lossy edge losing its rank, and a failed guard moving circuits to the next
-pinned guard.
+pinned guard; and the backoff for a middle or exit that did not answer:
+skipped behind that guard until the window ends (ranked and uniform
+choice), the guard not blamed, never more than half of the exits or of the
+middles left out and the latest failures first, never the only candidate
+or the only path (the family rule is not relaxed to make one), no effect
+behind another guard, cleared by a completed build, and a bounded table.
+
+`scallion_client` unit tests (in `c0mpute-core`) cover relay liveness: a
+relay that stops advertising is still used after one and after two missed
+ads, is left out of paths once it has been quiet for 150 s while the
+directory still lists it, is used again at its next ad, and is dropped by
+the directory's own five-minute rule; with every relay quiet the planner
+returns no path.
 
 The exit's connector in these tests answers a public-looking address for the
 test hostname and then connects to the loopback echo, so the real exit policy
@@ -316,6 +366,51 @@ fully measured candidate, take a uniformly random middle and exit instead,
 which is also how new relays get measured. `--uniform-paths` turns ranking
 off.
 
+**Relays that went quiet.** A relay re-advertises every 60 s and the
+directory forgets it five minutes after its last ad. The client stops
+choosing it earlier: a relay not heard for 150 s (`RELAY_QUIET_AFTER`, two
+and a half advertise intervals: one ad may be lost outright and the next
+may arrive 30 s late) is left out of path choice, as guard, middle or
+exit. The directory entry stays until the five-minute rule removes it, so
+a relay that only missed an ad is never dropped from the directory, and it
+is chosen again at its next ad. A pinned guard that is quiet counts as
+unlisted until it advertises again. `status` shows the number as
+`relays_quiet`. So a relay that dies stays a candidate for at most 150 s
+after its last ad, not 300 s.
+
+**A middle or exit that just failed.** When a build fails past the guard
+(the middle or the exit did not answer its extend, or the link to it
+failed), that relay is not chosen again behind the same guard for 150 s
+(`HOP_RETRY_AFTER`), so the next build does not walk into the same dead
+relay. 150 s is the liveness window on purpose: a relay that really died
+is quiet by the time its backoff ends. The rules that bound it, because
+the client cannot tell a dead relay from an earlier hop that refused to
+extend to it:
+
+- the table is keyed by (guard, relay). A failure seen through one guard
+  never excludes a relay for circuits through another guard;
+- when the exit did not answer, the middle that was asked to extend to it
+  is put in backoff with it, so a middle gains nothing by reporting honest
+  exits dead;
+- a floor: of the relays that could be the exit for the port behind that
+  guard, and of those that could be the middle, at most half (rounded
+  down) are left out at once, the latest failures first. With one
+  candidate for a role nothing is left out;
+- if leaving them out leaves no path behind that guard, the choice is made
+  again with them. A backoff never moves the client to another guard and
+  never turns a path that exists into a refusal;
+- the hop separation rules (distinct relays, mutual families, /16 and /32)
+  apply before and after, unchanged;
+- at most 64 entries, the oldest failure dropped first; a completed build
+  clears its hops; nothing is saved to disk.
+
+When no eligible path exists the request still gets reply 3 and nothing is
+connected. A failed build is still reply 1 for the request that hit it:
+the client does not retry a request on another path. Guards keep their own
+rule (skipped 10 minutes after not answering, tombstones). What a hostile
+relay can still do with this is in the
+[threat model](scallion-threat-model.md#relay-liveness-and-backoff).
+
 **Measurement** is passive: the time each build step takes to answer
 (`ClientCircuit::build_measured`; dialing the guard is not timed), whether
 it answered, and bytes over time of user streams of at least 64 KiB. Edge
@@ -342,11 +437,14 @@ Defaults (`PathPolicy`):
 | guards usable / held at most | 3 / 6 |
 | guard lifetime | 30 to 60 days, random per guard |
 | guard retry after failure / drop after down | 10 min / 1 day |
+| relay left out of paths when not heard for | 150 s (the directory forgets it after 5 min) |
+| middle or exit skipped after a failed extend | 150 s, per guard, at most half of a role, at most 64 entries |
 
 `status` adds the selection mode, pinned guards (listed, usable), the number
-of measured edges, the rotation period, circuits built on ranked paths and
-rotated out, and per circuit its build step times, how its path was chosen
-and whether it is retired.
+of measured edges, the rotation period, the number of middles and exits in
+backoff (`hops_backed_off`), relays listed but quiet (`relays_quiet`),
+circuits built on ranked paths and rotated out, and per circuit its build
+step times, how its path was chosen and whether it is retired.
 
 ## Leak check (for multi-host testing)
 
@@ -412,7 +510,12 @@ denied". Results: [scallion-multihost-results.md](scallion-multihost-results.md)
 ## Not done
 
 Leak and chaos tests across independent operators (ours used three hosts
-of one operator), path-bias detection, verified family or
+of one operator), a multi-host run of the liveness window, the backoff,
+several exits or a hostile relay (tested in one process only), a
+circuit-level keepalive (a hop that vanishes without closing its
+connections is noticed only when something is written to it or TCP gives
+up; see the [results page](scallion-multihost-results.md#still-open)),
+path-bias detection, verified family or
 ASN diversity, stream isolation by destination (isolation exists only by
 SOCKS credentials), padding or any traffic-analysis defence, a
 native TUN client, and an independent security assessment, which gates any

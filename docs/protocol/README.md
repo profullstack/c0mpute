@@ -87,7 +87,7 @@ from a provider that claimed the capabilities relied on.
 | [scallion-clients.md](scallion-clients.md) | Independent native and OpenVPN Connect client modes, profile security requirements and rollout gates |
 | [scallion-openvpn-gateway.md](scallion-openvpn-gateway.md) | Experimental opt-in OpenVPN entry gateway: isolated namespace, TCP over three-hop circuits, DNS resolved at the exit, UDP dropped, IPv6 blocked, per-device certificate profiles, leak and kill-switch behaviour. The gateway sees clients' IPs; not ready |
 | [scallion-frames.md](scallion-frames.md) | Experimental X25519/HKDF/AES-GCM hop frames, replay tests and unimplemented security boundaries |
-| [scallion-threat-model.md](scallion-threat-model.md) | Threat model v0.1 (draft): goals, non-goals, adversaries, known weaknesses, release gates |
+| [scallion-threat-model.md](scallion-threat-model.md) | Threat model v0.4 (draft): goals, non-goals, adversaries, known weaknesses, release gates |
 | [scallion-handshake.md](scallion-handshake.md) | Experimental circuit handshake: signed relay descriptors, Noise NK per hop with forward secrecy, telescoped three-hop build, sliding replay window |
 | [scallion-participation.md](scallion-participation.md) | Relay participation, advertise only: guard and middle on by default, exit opt-in, the `[scallion]` config, environment switches, `c0mpute scallion relay/exit/status/relays`, and the verified relay directory. Nothing is relayed yet |
 | [scallion-bootstrap.md](scallion-bootstrap.md) | Independent bootstrap: public, community and offline modes, and every environment variable |

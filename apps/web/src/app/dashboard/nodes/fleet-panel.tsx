@@ -162,7 +162,7 @@ export function FleetPanel() {
           fleet
         </h2>
         <p className="text-[var(--color-dim)]">
-          {fleet.totals.nodes} nodes · {fleet.totals.online} online · {fleet.totals.verified} verified · {fleet.totals.jobs_24h} jobs 24h · earned 24h {usd(fleet.totals.earned_usd.h24)} · 30d{" "}
+          {fleet.totals.nodes} nodes · {fleet.totals.online} online · {fleet.totals.verified} verified · {fleet.totals.jobs_24h} jobs 24h · credited 24h {usd(fleet.totals.earned_usd.h24)} · 30d{" "}
           {usd(fleet.totals.earned_usd.d30)} · all {usd(fleet.totals.earned_usd.all)}
           {fleet.totals.archived ? (
             <>
@@ -320,7 +320,7 @@ export function FleetPanel() {
                   {th("version", "version")}
                   <th className="text-left font-normal px-2">hardware</th>
                   {th("jobs_24h", "jobs 24h")}
-                  {th("h24", "24h")}
+                  {th("h24", "credited 24h")}
                   {th("d30", "30d")}
                   {th("all", "all")}
                   <th className="text-left font-normal px-2">tags</th>
@@ -384,7 +384,8 @@ export function FleetPanel() {
             </table>
           </div>
           <p className="text-xs text-[var(--color-dim)]">
-            Earnings are buyer-agreed amounts before the 5% fee. Pause stops a node bidding on new jobs (running jobs finish); update installs the latest release; restart re-executes the worker. Node settings are signed commands the node applies to its own fleet-settings.json: models and the house/uncensored switches take effect at once, hosting, storage and the disk share after the worker restarts (it waits for running jobs). The disk share is the most each node keeps for the network, everything together; on the node itself it is <code>c0mpute disk share 500GiB</code>. Alerts for these nodes: <a className="underline" href="/account#alerts">account</a>.{" "}
+            The 24h, 30d and all columns are what the public job ledger credited each node: buyer-agreed prices before the 5% fee. They include jobs your own account and c0mpute house accounts
+            bought, so they are not revenue. Cost, revenue and profit or loss are on <a className="underline" href="/dashboard/earnings">earnings</a>. Pause stops a node bidding on new jobs (running jobs finish); update installs the latest release; restart re-executes the worker. Node settings are signed commands the node applies to its own fleet-settings.json: models and the house/uncensored switches take effect at once, hosting, storage and the disk share after the worker restarts (it waits for running jobs). The disk share is the most each node keeps for the network, everything together; on the node itself it is <code>c0mpute disk share 500GiB</code>. Alerts for these nodes: <a className="underline" href="/account#alerts">account</a>.{" "}
             <button
               className="underline"
               onClick={async () => {

@@ -57,6 +57,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/estimates", label: "earnings estimates", desc: "what your hardware makes" },
       { href: "/book", label: "free book", desc: "run a node + hardware rental arbitrage" },
       { href: "/dashboard/nodes", label: "my fleet", desc: "your nodes, actions, earnings" },
+      { href: "/dashboard/earnings", label: "my earnings", desc: "cost, revenue, profit or loss" },
       { href: "/account", label: "account", desc: "sign-in, keys, payouts, link nodes" },
       { href: "/nodes", label: "nodes online", desc: "the live network" },
       { href: "/leaderboard", label: "leaderboard", desc: "top nodes, earners, referrers" },

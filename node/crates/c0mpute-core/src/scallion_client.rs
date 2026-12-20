@@ -27,7 +27,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use c0mpute_net::libp2p::identity::Keypair;
 use c0mpute_net::scallion_participation::RelayRecord;
-use c0mpute_net::scallion_paths::{PathPolicy, RelayMeta, multiaddr_ips};
+use c0mpute_net::scallion_paths::{PathPolicy, RELAY_QUIET_AFTER, RelayMeta, multiaddr_ips};
 use c0mpute_net::scallion_socks::{SocksHandle, SocksLimits, SocksOptions, start_socks};
 use c0mpute_net::{Libp2pNetwork, NetworkConfig, bootstrap};
 use serde_json::{Value, json};
@@ -90,9 +90,41 @@ pub fn request_stop(dir: &Path) -> Result<bool> {
 /// worker advertises guard and middle (and some exit) by default without
 /// carrying anything; picking one of those as a hop fails every circuit,
 /// and with guard pinning it burns through the whole guard set.
+///
+/// And only those heard recently: a relay whose last ad is older than
+/// [`RELAY_QUIET_AFTER`] is left out ([`usable_relays_at`]).
 pub fn usable_relays(records: Vec<c0mpute_net::scallion_participation::RelayRecord>) -> Vec<c0mpute_net::scallion_handshake::VerifiedRelay> {
-    records.into_iter().filter(|r| r.carries).map(|r| r.relay).collect()
+    usable_relays_at(records, unix_now_ms())
 }
+
+/// [`usable_relays`] at a given time. A relay is used for paths when its
+/// latest ad says it carries and that ad was heard within
+/// [`RELAY_QUIET_AFTER`] of `now_ms` (this node's own clock both times, so
+/// the relay's clock does not matter). The directory keeps a quiet relay
+/// until its own rule drops it ([`crate::capabilities::MAX_AD_AGE`]); here
+/// it is only not chosen, and it is chosen again as soon as it is heard.
+/// A quiet relay is exactly as usable as one that is not listed: a pinned
+/// guard that goes quiet counts as unlisted until it advertises again.
+pub fn usable_relays_at(
+    records: Vec<c0mpute_net::scallion_participation::RelayRecord>,
+    now_ms: u64,
+) -> Vec<c0mpute_net::scallion_handshake::VerifiedRelay> {
+    records.into_iter().filter(|r| r.carries && heard_recently(r, now_ms)).map(|r| r.relay).collect()
+}
+
+/// Whether `record` was heard within [`RELAY_QUIET_AFTER`] of `now_ms`.
+pub fn heard_recently(record: &RelayRecord, now_ms: u64) -> bool {
+    now_ms.saturating_sub(record.last_seen_ms) <= RELAY_QUIET_AFTER.as_millis() as u64
+}
+
+// The window only means something between the advertise interval and the
+// directory's own expiry: at least two ads fit in it, and it ends before
+// the directory would drop the relay anyway.
+const _: () = {
+    use crate::capabilities::{DEFAULT_ADVERTISE_INTERVAL, MAX_AD_AGE};
+    assert!(RELAY_QUIET_AFTER.as_secs() >= 2 * DEFAULT_ADVERTISE_INTERVAL.as_secs());
+    assert!(RELAY_QUIET_AFTER.as_secs() < MAX_AD_AGE.as_secs());
+};
 
 /// Per relay peer id, the IPs where this client has had a direct
 /// connection to it.
@@ -258,6 +290,10 @@ impl ClientRun {
         let relays = self.registry.scallion_relays();
         let carrying = relays.iter().filter(|r| r.carries).count();
         let exits = relays.iter().filter(|r| r.carries && r.relay.roles().exit).count();
+        // Listed and carrying, but not heard for RELAY_QUIET_AFTER: not
+        // used for paths until they advertise again.
+        let now = unix_now_ms();
+        let quiet = relays.iter().filter(|r| r.carries && !heard_recently(r, now)).count();
         json!({
             "running": true,
             "pid": std::process::id(),
@@ -268,6 +304,7 @@ impl ClientRun {
             "relays_known": relays.len(),
             "relays_carrying": carrying,
             "exits_known": exits,
+            "relays_quiet": quiet,
             "socks": self.socks.status(),
             "billing": self.biller.status_json(),
             "experimental": true,
@@ -363,6 +400,97 @@ mod tests {
         for (peer, carries) in ids {
             assert_eq!(usable.contains(&peer), carries, "{peer}");
         }
+    }
+
+    /// A relay that stopped advertising is left out of paths after
+    /// RELAY_QUIET_AFTER, while the directory still lists it until its own
+    /// five-minute rule; one missed ad changes nothing; an ad brings it back.
+    #[test]
+    fn a_relay_that_went_quiet_is_not_used_but_stays_listed_until_pruned() {
+        use crate::capabilities::{DEFAULT_ADVERTISE_INTERVAL, MAX_AD_AGE};
+        use c0mpute_net::libp2p::identity::Keypair;
+        use c0mpute_net::scallion_handshake::RelayStaticKey;
+        use c0mpute_net::scallion_participation::{Participation, RelayDirectory};
+        let t0 = unix_now_ms();
+        let interval = DEFAULT_ADVERTISE_INTERVAL.as_millis() as u64;
+        let quiet = RELAY_QUIET_AFTER.as_millis() as u64;
+        let max_age = MAX_AD_AGE.as_millis() as u64;
+        let mut dir = RelayDirectory::new();
+        let mut ads = Vec::new();
+        for _ in 0..2 {
+            let id = Keypair::generate_ed25519();
+            let peer = id.public().to_peer_id().to_string();
+            let wire = Participation::with_exit([443])
+                .unwrap()
+                .descriptor(&peer, RelayStaticKey::generate().public(), "", t0)
+                .unwrap()
+                .sign(&id)
+                .unwrap()
+                .encode();
+            dir.accept(&peer, &wire, t0, true).unwrap();
+            ads.push((peer, wire));
+        }
+        let (alive, dead) = (ads[0].clone(), ads[1].clone());
+        let used = |dir: &RelayDirectory, now: u64| -> Vec<String> {
+            usable_relays_at(dir.list(now), now).iter().map(|r| r.peer_id().to_string()).collect()
+        };
+        let listed = |dir: &RelayDirectory, now: u64| -> Vec<String> {
+            dir.list(now).iter().map(|r| r.relay.peer_id().to_string()).collect()
+        };
+        // `alive` keeps advertising every interval; `dead` never does again.
+        let mut now = t0;
+        while now + interval <= t0 + quiet {
+            now += interval;
+            dir.accept(&alive.0, &alive.1, now, true).unwrap();
+            dir.prune(now, max_age);
+            // One, then two missed ads: still used.
+            assert!(used(&dir, now).contains(&dead.0), "set aside after {} s", (now - t0) / 1000);
+        }
+        // Exactly at the window it is still used; one millisecond later not.
+        assert!(used(&dir, t0 + quiet).contains(&dead.0));
+        let now = t0 + quiet + 1;
+        dir.accept(&alive.0, &alive.1, now, true).unwrap();
+        dir.prune(now, max_age);
+        assert_eq!(used(&dir, now), vec![alive.0.clone()], "the quiet relay is not offered for paths");
+        assert_eq!(listed(&dir, now).len(), 2, "the directory still lists it");
+        // It advertises again: used again at once, never relisted.
+        dir.accept(&dead.0, &dead.1, now + 1_000, true).unwrap();
+        assert!(used(&dir, now + 1_000).contains(&dead.0));
+        // Quiet for the directory's own limit: the existing prune rule drops it.
+        let later = now + 1_000 + max_age + 1;
+        dir.accept(&alive.0, &alive.1, later, true).unwrap();
+        dir.prune(later, max_age);
+        assert_eq!(listed(&dir, later), vec![alive.0.clone()]);
+    }
+
+    /// With every relay quiet there is no path: the planner returns none
+    /// (the SOCKS client answers "network unreachable"), not a stale path.
+    #[test]
+    fn when_every_relay_is_quiet_there_is_no_path() {
+        use c0mpute_net::libp2p::identity::Keypair;
+        use c0mpute_net::scallion_handshake::RelayStaticKey;
+        use c0mpute_net::scallion_participation::{Participation, RelayDirectory};
+        use c0mpute_net::scallion_paths::PathPlanner;
+        let t0 = unix_now_ms();
+        let mut dir = RelayDirectory::new();
+        for _ in 0..4 {
+            let id = Keypair::generate_ed25519();
+            let peer = id.public().to_peer_id().to_string();
+            let wire = Participation::with_exit([443])
+                .unwrap()
+                .descriptor(&peer, RelayStaticKey::generate().public(), "", t0)
+                .unwrap()
+                .sign(&id)
+                .unwrap()
+                .encode();
+            dir.accept(&peer, &wire, t0, true).unwrap();
+        }
+        let mut planner = PathPlanner::new(PathPolicy::default(), None);
+        assert!(planner.choose(&usable_relays_at(dir.list(t0), t0), "me", 443, t0).is_some());
+        let later = t0 + RELAY_QUIET_AFTER.as_millis() as u64 + 1;
+        let relays = usable_relays_at(dir.list(later), later);
+        assert!(relays.is_empty());
+        assert!(planner.choose(&relays, "me", 443, later).is_none(), "a path through relays that went quiet");
     }
 
     #[test]

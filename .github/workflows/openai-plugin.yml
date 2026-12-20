@@ -31,3 +31,33 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 1
+
+  # The CI artifact above lasts a day. On master the same ZIP is also kept as a release asset
+  # under a tag of its own (openai-plugin-v<version of plugin.json>), so the file that was
+  # uploaded to OpenAI can always be fetched again. Not marked as the latest c0mpute release.
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: node scripts/openai-plugin.mjs integrations/openai-plugin dist
+      - name: Publish the ZIP as a release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./integrations/openai-plugin/plugin.json').version")
+          tag="openai-plugin-v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.zip --clobber
+          else
+            gh release create "$tag" dist/*.zip --target "$GITHUB_SHA" --latest=false \
+              --title "ChatGPT and Codex plugin $version" \
+              --notes "The submission ZIP for the c0mpute ChatGPT and Codex plugin, version $version, built by scripts/openai-plugin.mjs. Not a c0mpute node release. See docs/openai-plugin.md."
+          fi

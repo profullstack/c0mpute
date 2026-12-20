@@ -47,6 +47,18 @@
 //! client -> guard edge is the same on every candidate route and the
 //! ranking depends only on guard -> middle -> exit.
 //!
+//! **Relays that went quiet or just failed.** The directory keeps a relay
+//! for five minutes after its last ad; the client leaves it out of path
+//! choice sooner, once it has not been heard for [`RELAY_QUIET_AFTER`] (the
+//! caller filters the relay list by that). A middle or exit that did not
+//! answer its extend is not picked again behind the same guard for
+//! [`HOP_RETRY_AFTER`] ([`HopBackoff`]). A relay cannot use this to steer
+//! paths far: the table is keyed by guard, at least half of the middles and
+//! half of the exits behind a guard always stay selectable, the relay that
+//! reported the failure sits out with the one it reported, and a backoff
+//! never leaves the client without a path it would otherwise have. What is
+//! left of the risk is in the threat model ("Relay liveness and backoff").
+//!
 //! Relays are told nothing new by any of this. What the choice itself
 //! reveals is in docs/protocol/scallion-threat-model.md ("Path measurement
 //! and guards"). EXPERIMENTAL: unreviewed, not a VPN, no anonymity claim.
@@ -80,6 +92,31 @@ pub const UNMEASURED_CAPACITY_KBPS: u64 = 10_000;
 pub const MAX_EDGES: usize = 4096;
 /// Relays with a throughput estimate remembered at most.
 pub const MAX_CAPACITIES: usize = 1024;
+
+/// A relay not heard advertising for this long is left out of path choice
+/// (the caller filters on [`crate::scallion_participation::RelayRecord::last_seen_ms`]).
+/// The directory still keeps the entry until its own prune rule (five
+/// minutes without an ad) removes it, so a relay heard again in between is
+/// used again at once and never had to be listed anew.
+///
+/// Why 150 s: relays advertise every 60 s. Two and a half intervals lets a
+/// relay miss one ad outright (gossip is best effort) and deliver the next
+/// one up to 30 s late before it is set aside, and still halves the time a
+/// dead relay stays a candidate (300 s before). Shorter than two intervals
+/// would set aside healthy relays on a single lost ad.
+pub const RELAY_QUIET_AFTER: Duration = Duration::from_secs(150);
+
+/// A middle or exit that did not answer its extend is not picked again
+/// behind the same guard for this long. Equal to [`RELAY_QUIET_AFTER`] on
+/// purpose: a relay that really died stopped advertising before the build
+/// failed, so by the time its backoff ends it has also gone quiet and is
+/// filtered for that reason. A relay that was only unreachable for a moment
+/// is tried again after two and a half minutes. Not persisted.
+pub const HOP_RETRY_AFTER: Duration = RELAY_QUIET_AFTER;
+
+/// Backoff entries remembered at most, all guards together; the oldest
+/// failure goes first.
+pub const MAX_HOP_BACKOFFS: usize = 64;
 
 /// Version of the guard file format.
 const GUARD_FILE_VERSION: u32 = 1;
@@ -707,6 +744,82 @@ impl RelayMeta {
 }
 
 // ---------------------------------------------------------------------------
+// Backoff for a middle or exit that just failed
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct HopFailure {
+    failed_at_ms: u64,
+    until_ms: u64,
+    /// This relay is the hop that did not answer. False for the relay
+    /// before it on the failed edge, which only reported the failure.
+    unanswered: bool,
+}
+
+/// Middles and exits that recently failed a circuit build, per guard.
+///
+/// A failed extend is one observation made through one guard, and any relay
+/// on the way can cause it: the hop that did not answer may be dead, or the
+/// relay before it may have refused to extend to it. So an entry is keyed by
+/// (guard, relay) and only affects paths behind that guard, it lasts
+/// [`HOP_RETRY_AFTER`], the table holds at most [`MAX_HOP_BACKOFFS`]
+/// entries, and [`PathPlanner::choose`] honours it only within the floor
+/// described there. In memory only.
+#[derive(Default)]
+pub struct HopBackoff {
+    entries: HashMap<(String, String), HopFailure>,
+}
+
+impl HopBackoff {
+    fn prune(&mut self, now_ms: u64) {
+        self.entries.retain(|_, f| f.until_ms > now_ms);
+    }
+
+    fn fail(&mut self, guard: &str, relay: &str, unanswered: bool, now_ms: u64) {
+        self.prune(now_ms);
+        let failure =
+            HopFailure { failed_at_ms: now_ms, until_ms: now_ms.saturating_add(ms(HOP_RETRY_AFTER)), unanswered };
+        self.entries.insert((guard.to_string(), relay.to_string()), failure);
+        while self.entries.len() > MAX_HOP_BACKOFFS {
+            let Some(oldest) = self.entries.iter().min_by_key(|(k, f)| (f.failed_at_ms, (*k).clone())).map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn clear(&mut self, guard: &str, relay: &str) {
+        self.entries.remove(&(guard.to_string(), relay.to_string()));
+    }
+
+    /// Relays in backoff behind `guard` at `now_ms`, the ones to honour
+    /// first in front: the latest failure first, and at equal times the hop
+    /// that did not answer before the relay that reported it.
+    fn behind(&self, guard: &str, now_ms: u64) -> Vec<&str> {
+        let mut out: Vec<(&str, &HopFailure)> = self
+            .entries
+            .iter()
+            .filter(|((g, _), f)| g == guard && f.until_ms > now_ms)
+            .map(|((_, relay), f)| (relay.as_str(), f))
+            .collect();
+        out.sort_by(|(ra, a), (rb, b)| {
+            (b.failed_at_ms, b.unanswered).cmp(&(a.failed_at_ms, a.unanswered)).then_with(|| ra.cmp(rb))
+        });
+        out.into_iter().map(|(relay, _)| relay).collect()
+    }
+
+    /// Entries still running at `now_ms`, all guards together.
+    pub fn len(&self, now_ms: u64) -> usize {
+        self.entries.values().filter(|f| f.until_ms > now_ms).count()
+    }
+
+    pub fn is_empty(&self, now_ms: u64) -> bool {
+        self.len(now_ms) == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Path choice
 // ---------------------------------------------------------------------------
 
@@ -734,6 +847,7 @@ pub struct PathPlanner {
     guards: GuardSet,
     measurements: Measurements,
     meta: RelayMeta,
+    backoff: HopBackoff,
 }
 
 /// The path state `c0mpute scallion status` shows. No measurements leave
@@ -745,12 +859,21 @@ pub struct PathStatus {
     pub guards: Vec<GuardStatus>,
     pub edges_measured: usize,
     pub circuit_lifetime_secs: u64,
+    /// Middle and exit relays waiting out a failed build, counted per
+    /// guard ([`HopBackoff`]).
+    pub hops_backed_off: usize,
 }
 
 impl PathPlanner {
     pub fn new(policy: PathPolicy, guard_file: Option<PathBuf>) -> Self {
         let guards = GuardSet::load(guard_file, policy.guards.clone());
-        Self { policy, guards, measurements: Measurements::default(), meta: RelayMeta::default() }
+        Self {
+            policy,
+            guards,
+            measurements: Measurements::default(),
+            meta: RelayMeta::default(),
+            backoff: HopBackoff::default(),
+        }
     }
 
     pub fn policy(&self) -> &PathPolicy {
@@ -779,27 +902,86 @@ impl PathPlanner {
         ms(self.policy.sample_max_age)
     }
 
+    pub fn backoff(&self) -> &HopBackoff {
+        &self.backoff
+    }
+
     /// Choose a three-hop path whose exit advertises `port`, never through
     /// `local`. The guard is the first usable pinned guard that can make a
     /// path for the port. `None` when there is none: the caller must fail
     /// closed.
+    ///
+    /// Middles and exits in backoff behind the guard ([`HopBackoff`]) are
+    /// left out, within [`Self::backed_off`]'s floor. When that leaves no
+    /// path behind this guard, the choice is made again with them: a backoff
+    /// never moves the client to another guard and never turns a path that
+    /// exists into a refusal.
     pub fn choose(&mut self, relays: &[VerifiedRelay], local: &str, port: u16, now_ms: u64) -> Option<ChosenPath> {
         let guards = self.guards.usable(relays, local, now_ms);
         let mut rng = rand::thread_rng();
         for guard_id in guards {
             let Some(guard) = relays.iter().find(|r| r.peer_id() == guard_id) else { continue };
             let explore = rng.gen_range(0..100u8) < self.policy.explore_percent;
-            if self.policy.ranking && !explore {
-                if let Some(path) = self.ranked(relays, local, port, guard, now_ms) {
-                    return Some(ChosenPath { relays: path, how: Choice::Ranked });
-                }
+            let skip = self.backed_off(relays, local, port, guard, now_ms);
+            let without: Vec<VerifiedRelay> = relays.iter().filter(|r| !skip.contains(r.peer_id())).cloned().collect();
+            let mut pools: Vec<&[VerifiedRelay]> = Vec::with_capacity(2);
+            if !skip.is_empty() {
+                pools.push(&without);
             }
-            if let Some(path) = pick_with_guard(relays, local, port, guard, &self.meta) {
-                let how = if self.policy.ranking { Choice::Explored } else { Choice::Uniform };
-                return Some(ChosenPath { relays: path, how });
+            pools.push(relays);
+            for pool in pools {
+                if self.policy.ranking && !explore {
+                    if let Some(path) = self.ranked(pool, local, port, guard, now_ms) {
+                        return Some(ChosenPath { relays: path, how: Choice::Ranked });
+                    }
+                }
+                if let Some(path) = pick_with_guard(pool, local, port, guard, &self.meta) {
+                    let how = if self.policy.ranking { Choice::Explored } else { Choice::Uniform };
+                    return Some(ChosenPath { relays: path, how });
+                }
             }
         }
         None
+    }
+
+    /// The relays to leave out behind `guard` because a build through this
+    /// guard just failed at them.
+    ///
+    /// The floor: of the relays that could be the exit for `port` behind
+    /// this guard, and of those that could be the middle, at most half
+    /// (rounded down) are left out at once, the latest failures first. With
+    /// one candidate for a role nothing is left out. So whoever causes the
+    /// failures (a dead relay, or a guard or middle that refuses extends to
+    /// honest relays) can at most halve the set the client picks from, and
+    /// only for circuits through the guard that saw them.
+    fn backed_off(
+        &self,
+        relays: &[VerifiedRelay],
+        local: &str,
+        port: u16,
+        guard: &VerifiedRelay,
+        now_ms: u64,
+    ) -> HashSet<String> {
+        let mut skip = HashSet::new();
+        let failed = self.backoff.behind(guard.peer_id(), now_ms);
+        if failed.is_empty() {
+            return skip;
+        }
+        let candidate = |r: &&VerifiedRelay| r.peer_id() != local && self.meta.separate(r.peer_id(), guard.peer_id());
+        let exits_for_port = |r: &VerifiedRelay| r.roles().exit && r.exit_ports().contains(&port);
+        let mut exits_left = relays.iter().filter(candidate).filter(|r| exits_for_port(r)).count() / 2;
+        let mut middles_left = relays.iter().filter(candidate).filter(|r| r.roles().middle).count() / 2;
+        for peer in failed {
+            let Some(r) = relays.iter().filter(candidate).find(|r| r.peer_id() == peer) else { continue };
+            let (as_exit, as_middle) = (exits_for_port(r), r.roles().middle);
+            if !(as_exit || as_middle) || (as_exit && exits_left == 0) || (as_middle && middles_left == 0) {
+                continue;
+            }
+            exits_left -= usize::from(as_exit);
+            middles_left -= usize::from(as_middle);
+            skip.insert(peer.to_string());
+        }
+        skip
     }
 
     fn ranked(
@@ -857,11 +1039,32 @@ impl PathPlanner {
 
     /// Record a circuit build through `path` ([`Measurements::record_build`]),
     /// and whether its guard answered.
+    ///
+    /// A build that failed past the guard (`steps.len()` is 1 or 2: the
+    /// middle or the exit did not answer its extend, or the link to it
+    /// failed) puts that hop in backoff behind this guard ([`HopBackoff`]).
+    /// When the exit did not answer, the middle that was asked to extend to
+    /// it goes in backoff too: the client cannot tell a dead exit from a
+    /// middle that refused, so a middle gains nothing by reporting honest
+    /// exits dead. A failed step toward the middle is not charged to the
+    /// guard here; the guard is pinned, and its own failures are handled by
+    /// [`GuardSet::record`]. A build that completes clears its hops.
     pub fn record_build(&mut self, path: &[VerifiedRelay; HOPS], steps: &[Duration], ok: bool, now_ms: u64) {
         let ids: Vec<&str> = path.iter().map(|r| r.peer_id()).collect();
         let max_age = self.max_age_ms();
         self.measurements.record_build(&ids, steps, ok, now_ms, max_age);
         self.guards.record(ids[0], !steps.is_empty(), now_ms);
+        let failed_hop = steps.len();
+        if ok {
+            for relay in &ids[1..] {
+                self.backoff.clear(ids[0], relay);
+            }
+        } else if (1..HOPS).contains(&failed_hop) {
+            if failed_hop > 1 {
+                self.backoff.fail(ids[0], ids[failed_hop - 1], false, now_ms);
+            }
+            self.backoff.fail(ids[0], ids[failed_hop], true, now_ms);
+        }
     }
 
     /// Record a finished stream ([`Measurements::record_throughput`]).
@@ -877,6 +1080,7 @@ impl PathPlanner {
             guards: self.guards.status(now_ms),
             edges_measured: self.measurements.edges_measured(now_ms, self.max_age_ms()),
             circuit_lifetime_secs: self.policy.circuit_lifetime.as_secs(),
+            hops_backed_off: self.backoff.len(now_ms),
         }
     }
 }

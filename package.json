@@ -1,6 +1,6 @@
 {
   "name": "c0mpute-monorepo",
-  "version": "0.3.204",
+  "version": "0.3.205",
   "private": true,
   "workspaces": [
     "apps/*",
@@ -19,6 +19,7 @@
     "export:cloud": "$HOME/.bun/bin/bun bin/export-from-cloud.ts"
   },
   "devDependencies": {
+    "@profullstack/voice-agent": "^0.1.1",
     "drizzle-kit": "^0.31.11",
     "typescript": "^7.0.2"
   },

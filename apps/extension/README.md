@@ -4,10 +4,19 @@ The c0mpute network in your browser's side panel (click the toolbar icon), for T
 browser. Two modes:
 
 - **user**: ask models on the c0mpute network, see your remote browser sessions
-  (open them in c0mpute.com/browse) and your earnings.
-- **operator**: your node fleet. Online/offline, version, jobs and earnings per
-  node; pause, resume, update or restart the nodes you tick (signed, run on each
-  node's next poll); fleet earnings.
+  (open them in c0mpute.com/browse) and your cost, revenue and profit or loss.
+- **operator**: your node fleet. Online/offline, version, jobs and credited
+  amounts per node; pause, resume, update or restart the nodes you tick (signed,
+  run on each node's next poll); cost, revenue and profit or loss.
+
+Both modes show the same profit and loss summary as
+c0mpute.com/dashboard/earnings (the `earnings_pnl` tool, which returns the
+`GET /api/v1/earnings` document): a window switcher (24h, 7d, 30d, all), cost,
+customer revenue, own and house usage (not revenue), fee, net, and a link to
+the full page. Revenue is only what another account was charged; what your own
+account bought from your own nodes is usage. A node with no cost entered shows
+"cost not set". The figures a node was credited on the public job ledger are
+labelled as credited, not as earnings.
 
 ## Sign in
 
@@ -21,7 +30,7 @@ browser. Two modes:
 
 Everything runs as tool calls on `https://c0mpute.com/api/mcp` (the same tools
 Claude, ChatGPT and the CLI use): `whoami`, `chat`, `list_models`,
-`list_rentals`, `my_earnings`, `fleet_list`, `fleet_action`, `fleet_earnings`.
+`list_rentals`, `earnings_pnl`, `fleet_list`, `fleet_action`, `fleet_earnings`.
 
 ## Install
 

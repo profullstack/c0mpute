@@ -8,7 +8,7 @@
 // its own wallet (or, with [payments] off, only logs it).
 
 import { RANGES, type RangeKey } from "../earnings/report";
-import type { DueRow } from "./store";
+import type { DashboardDue } from "./dashboard-dues";
 import { priceParts, type UsageRow } from "./apps";
 
 const HOUR = 3_600_000;
@@ -146,7 +146,7 @@ const zero = (): DiskTotals => ({ earned_usd: 0, spend_usd: 0, own_usd: 0, net_u
 export function buildDiskReport(input: {
   range: RangeKey;
   now: number;
-  rows: DueRow[];
+  rows: DashboardDue[];
   nodes: { node: string; label: string | null; online: boolean; offer?: NodeDiskOut["offer"] }[];
   sites: MySite[];
   owners: string[];
@@ -346,7 +346,8 @@ export function buildDiskReport(input: {
   finish(storage);
   finish(appsTotals);
 
-  const nameFromRows = new Map(rows.map((r) => [r.site_id, r.name]));
+  const nameFromRows = new Map<string, string>();
+  for (const r of rows) if (mine.has(r.site_id)) nameFromRows.set(r.site_id, r.name);
   const sites: SiteOut[] = [...mine.values()].map((s) => {
     const l = live.get(s.site_id);
     const asked = l?.price_per_gib_month != null ? Number(l.price_per_gib_month) : NaN;

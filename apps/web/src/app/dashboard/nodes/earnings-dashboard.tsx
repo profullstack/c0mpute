@@ -195,13 +195,13 @@ function Summary({ data }: { data: Dashboard }) {
   const t = data.totals;
   const c0 = data.nodes.filter((n) => n.kind === "c0mpute");
   const tiles: { k: string; v: string; sub: string; warn?: boolean; dim?: boolean }[] = [
-    { k: "earned from others", v: usd(t.earned_usd), sub: `${t.paid_jobs.toLocaleString()} paid jobs, settled` },
+    { k: "settled credits, not paid by you", v: usd(t.earned_usd), sub: `${t.paid_jobs.toLocaleString()} jobs. Payer not reported: not all of it is revenue` },
     {
       k: "spend",
       v: usd(t.spend_usd),
       sub: c0.some((n) => n.spend_basis === "fixed") ? "your hosting costs" : "no hosting cost set",
     },
-    { k: "net", v: usd(t.net_usd), sub: t.net_usd >= 0 ? "in profit" : "running at a loss", warn: t.net_usd < 0 },
+    { k: "credits minus spend", v: usd(t.net_usd), sub: t.net_usd >= 0 ? "not profit: see earnings" : "credits do not cover spend", warn: t.net_usd < 0 },
     { k: "your own jobs", v: usd(t.own_usd), sub: `${t.own_jobs.toLocaleString()} jobs you paid for: not profit`, dim: true },
   ];
   return (
@@ -244,7 +244,7 @@ function Chart({ data }: { data: Dashboard }) {
     <section className="space-y-2" aria-label="earned vs spend over time">
       <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--color-dim)]">
         <span className="flex items-center gap-1">
-          <span className="inline-block w-3 h-3 rounded-sm" style={{ background: EARNED }} /> earned from others
+          <span className="inline-block w-3 h-3 rounded-sm" style={{ background: EARNED }} /> settled credits, not paid by you
         </span>
         <span className="flex items-center gap-1">
           <span className="inline-block w-3 h-3 rounded-sm" style={{ background: SPEND }} /> spend
@@ -291,7 +291,7 @@ function Chart({ data }: { data: Dashboard }) {
         {h && (
           <div className="absolute top-1 right-1 border border-[var(--color-rule)] bg-[var(--color-panel)] px-3 py-2 text-xs space-y-0.5 pointer-events-none">
             <div className="text-[var(--color-dim)]">{new Date(h.t).toLocaleString()}</div>
-            <div>earned from others {usd(h.earned_usd)} · {h.paid_jobs} jobs</div>
+            <div>settled credits, not paid by you {usd(h.earned_usd)} · {h.paid_jobs} jobs</div>
             {h.own_usd > 0 && <div className="text-[var(--color-dim)]">your own jobs {usd(h.own_usd)} · {h.own_jobs}</div>}
             <div>spend {usd(h.spend_usd)}</div>
             <div className={h.net_usd < 0 ? "text-[var(--color-warn)]" : "accent"}>net {usd(h.net_usd)}</div>
@@ -311,7 +311,7 @@ function Chart({ data }: { data: Dashboard }) {
               <tr>
                 <th className="text-left font-normal py-1">from</th>
                 <th className="text-right font-normal">paid jobs</th>
-                <th className="text-right font-normal">earned from others</th>
+                <th className="text-right font-normal">settled credits, not paid by you</th>
                 <th className="text-right font-normal">your own jobs</th>
                 <th className="text-right font-normal">spend</th>
                 <th className="text-right font-normal">net</th>
@@ -406,7 +406,7 @@ function NodesTable({ data, onChange, hosting }: { data: Dashboard; onChange: ()
               <th className="text-left font-normal py-1">node</th>
               <th className="text-right font-normal">jobs</th>
               <th className="text-right font-normal">busy</th>
-              <th className="text-right font-normal">earned from others</th>
+              <th className="text-right font-normal">settled credits, not paid by you</th>
               <th className="text-right font-normal">your own jobs</th>
               <th className="text-right font-normal">auction (unsettled)</th>
               <th className="text-right font-normal">spend</th>
@@ -620,9 +620,11 @@ function Notes({ data }: { data: Dashboard }) {
   return (
     <section className="text-xs text-[var(--color-dim)] leading-6 space-y-1">
       <p>
-        <b>earned from others</b> is settled pay: the credits in the Infernet ledger for your nodes (a c0mpute node that serves chat
-        is paid through the provider Infernet opened for it), after the 5% house fee, minus anything you paid yourself. It is
-        reported per hour and spread evenly across shorter bars.
+        <b>settled credits, not paid by you</b> are the credits in the Infernet ledger for your nodes (a c0mpute node that serves chat
+        is paid through the provider Infernet opened for it), after the 5% house fee, minus anything your own account paid. Infernet
+        does not report who paid them, and they include house subsidies for free jobs and credits not yet confirmed, so they are not
+        all revenue. Revenue from other buyers, cost and profit or loss are on <a className="underline" href="/dashboard/earnings">earnings</a>.
+        Credits are reported per hour and spread evenly across shorter bars.
       </p>
       <p>
         <b>your own jobs</b> are settled credits for jobs your own account paid for (for the platform, any admin account): money that

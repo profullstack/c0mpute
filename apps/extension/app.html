@@ -43,8 +43,11 @@
         <a class="btn" href="https://c0mpute.com/browse" target="_blank">open c0mpute browse</a>
         <a class="btn quiet" href="https://c0mpute.com/browse#bw-plugins" target="_blank">plugins</a>
       </div>
-      <h2>earnings</h2>
-      <pre id="earn" class="card dim">…</pre>
+      <h2>cost, revenue, profit or loss</h2>
+      <div class="card pnl">
+        <div class="row wrap pnl-windows" role="group" aria-label="time window"></div>
+        <div class="pnl-rows"><p class="dim">…</p></div>
+      </div>
     </main>
 
     <main id="operator" hidden>
@@ -61,7 +64,12 @@
         <button data-act="update">update</button>
         <button data-act="restart">restart</button>
       </div>
-      <h2>earnings</h2>
+      <h2>cost, revenue, profit or loss</h2>
+      <div class="card pnl">
+        <div class="row wrap pnl-windows" role="group" aria-label="time window"></div>
+        <div class="pnl-rows"><p class="dim">…</p></div>
+      </div>
+      <h2>credited on the public ledger (not revenue)</h2>
       <pre id="fleetEarn" class="card dim">…</pre>
       <p class="dim">Node-side actions run on each node's next poll (about a minute). Add a node: <code>c0mpute node link</code>.</p>
     </main>

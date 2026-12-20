@@ -25,6 +25,7 @@ import { isNetworkOperator, opBan, opBans, opKick, opUnban } from "@/lib/network
 import { connectList, startRun, workspaceService } from "@/lib/workspace/server";
 import { sandboxProcesses, sandboxService, sandboxTokens } from "@/lib/sandbox/server";
 import { gridService } from "@/lib/grid/server";
+import { roomService } from "@/lib/rooms/server";
 import { recordUsage } from "@/lib/leaderboard/server";
 import { clientIp, convoStore, env, infernetFor, json, liveStore, ownsJob, pluginStore, pushStore, rateLimit, recordJob, siteUrl } from "@/lib/chat/server";
 import { billingSubject } from "@/lib/chat/billed-subject";
@@ -34,6 +35,8 @@ import { chatMosh } from "@/lib/mosh/server";
 
 import type { currentUser } from "@/lib/chat/server";
 import { withMcpOAuthMetadata } from "@/lib/plugin/full-mcp";
+import { earningsService } from "@/lib/earnings/pnl-server";
+import { parseWindow, summarize } from "@/lib/earnings/pnl";
 
 type AuthorizedUser = NonNullable<Awaited<ReturnType<typeof currentUser>>>;
 
@@ -67,7 +70,7 @@ export async function handleFullMcp(req: Request, user: AuthorizedUser, plugin =
     run: runPluginChat,
   };
   const out = (await Promise.all(batch.map(async (m) => {
-    const result = await handleRpc(m, { user, upstream, push: pushStore(), plugins, signal: req.signal, convos: convoStore(), jobs: { record: (u, k, j) => recordJob(u, k, j), owns: ownsJob }, gallery: gallery(), decide: { ask: (b) => aiText(aiTextDeps(), { id: user.id, coinpay_sub: user.coinpay_sub ?? null }, b), newIdem: () => randomBytes(12).toString("base64url") }, experts: { list: () => experts(), price: (m) => expertPriceUsd(m.pricing.monthly_usd, expertsConfig()), ask: expertAnswer, status: (u) => expertsService().status(u), startTrial: (u) => expertsService().startTrial(u) }, fleet: fleetDeps(user), network: networkDeps(user), workspace: { connectList, start: startRun, view: (u, i, a) => workspaceService().view(u, i, a) }, sandboxes: sandboxService(), sandboxExtras: { processes: sandboxProcesses(), tokens: sandboxTokens() }, grid: gridService(), live: { store: liveStore(), site: siteUrl() }, rentals: rentalsService(), ip: clientIp(req), gpus: gpuService(), train: trainService(), marketers: marketerService(), builders: builderService(), doofbox: doofboxService(), dbadmins: dbadminService(), dbml: { service: dbmlService(), rules: () => staticAnswer("rules"), syntax: () => String(staticAnswer("syntax")) }, tools: { caller: callerFor(user, { mcp: true }), deps: toolDeps() }, store: serviceCtx(user), mosh: moshEnabled(env) ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }) : null });
+    const result = await handleRpc(m, { user, upstream, push: pushStore(), plugins, signal: req.signal, convos: convoStore(), jobs: { record: (u, k, j) => recordJob(u, k, j), owns: ownsJob }, gallery: gallery(), decide: { ask: (b) => aiText(aiTextDeps(), { id: user.id, coinpay_sub: user.coinpay_sub ?? null }, b), newIdem: () => randomBytes(12).toString("base64url") }, experts: { list: () => experts(), price: (m) => expertPriceUsd(m.pricing.monthly_usd, expertsConfig()), ask: expertAnswer, status: (u) => expertsService().status(u), startTrial: (u) => expertsService().startTrial(u) }, fleet: fleetDeps(user), network: networkDeps(user), workspace: { connectList, start: startRun, view: (u, i, a) => workspaceService().view(u, i, a) }, sandboxes: sandboxService(), sandboxExtras: { processes: sandboxProcesses(), tokens: sandboxTokens() }, grid: gridService(), rooms: roomService(), live: { store: liveStore(), site: siteUrl() }, rentals: rentalsService(), ip: clientIp(req), gpus: gpuService(), train: trainService(), marketers: marketerService(), builders: builderService(), doofbox: doofboxService(), dbadmins: dbadminService(), dbml: { service: dbmlService(), rules: () => staticAnswer("rules"), syntax: () => String(staticAnswer("syntax")) }, tools: { caller: callerFor(user, { mcp: true }), deps: toolDeps() }, store: serviceCtx(user), mosh: moshEnabled(env) ? chatMosh({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }) : null });
     return plugin && m.method === "tools/list" ? withMcpOAuthMetadata(result) : result;
   }))).filter(Boolean);
   if (out.length === 0) return new Response(null, { status: 202, headers: CORS });
@@ -88,11 +91,15 @@ function networkDeps(user: { id: string; name: string | null; did: string | null
 }
 
 /** Fleet tools for this caller: the same actions as POST /api/v1/fleet/actions, audit-logged as "mcp". */
-function fleetDeps(user: { coinpay_sub: string | null; did: string | null; name: string | null }) {
+function fleetDeps(user: { id: string; coinpay_sub: string | null; did: string | null; name: string | null }) {
   return {
     site: siteUrl(),
     fleet: (userId: string) => fleetFor(userId),
     account: async () => ({ coinpay: !!user.coinpay_sub, did: user.did, name: user.name, sign_in: null }),
+    earnings: async (window: unknown, detail: boolean) => {
+      const doc = await earningsService().doc({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }, parseWindow(typeof window === "string" ? window : null));
+      return detail ? doc : summarize(doc);
+    },
     action: async (userId: string, body: { action: string; nodes?: unknown; tag?: unknown; all?: unknown; args?: Record<string, unknown> }) => {
       if (!isFleetAction(body.action)) return { error: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, name, rename, tag, untag, set-tags, cost or unlink" };
       const f = await fleetFor(userId);

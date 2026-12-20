@@ -2101,6 +2101,13 @@ export function ChatApp({ error }: { error: string | null }) {
         >
           + new chat
         </button>
+        <a
+          href="/chat/rooms"
+          className="block w-full border border-[var(--color-rule)] px-3 py-2 text-center hover:border-[var(--color-accent)] hover:text-[var(--color-accent)]"
+          title="Group chat with your team, ChatGPT and Claude, by text or on a call"
+        >
+          team rooms
+        </a>
         <nav className="space-y-1 max-h-[50vh] overflow-y-auto">
           {convos.map((c) => (
             <div key={c.id} className="group flex items-center gap-1">

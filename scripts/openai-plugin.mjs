@@ -77,7 +77,8 @@ export function check(dir) {
   need(positive.length === 5, `review: needs exactly 5 positive cases, has ${positive.length}`);
   need(negative.length === 3, `review: needs exactly 3 negative cases, has ${negative.length}`);
   positive.forEach((c, i) => ["description", "prompt", "tools_triggered", "expected_behavior"].forEach((k) => text(c[k], `positive case ${i + 1} ${k}`, 4000)));
-  negative.forEach((c, i) => ["description", "prompt"].forEach((k) => text(c[k], `negative case ${i + 1} ${k}`, 4000)));
+  // A reviewer has to know what "passing" a negative case looks like, so it is required too.
+  negative.forEach((c, i) => ["description", "prompt", "tools_triggered", "expected_behavior"].forEach((k) => text(c[k], `negative case ${i + 1} ${k}`, 4000)));
 
   const files = new Map();
   for (const f of ["plugin.json", "mcp.json"]) {

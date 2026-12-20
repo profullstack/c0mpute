@@ -958,4 +958,209 @@ async fn a_malformed_credentials_exchange_is_refused() {
     let _ = tokio::time::timeout(TIMEOUT, s.read_to_end(&mut rest)).await.expect("closed");
     assert!(rest.is_empty());
     assert_eq!(socks.status().no_path, 0, "never reached path selection");
+
+// ---------------------------------------------------------------------------
+// Issue #386: a hostile relay in a real swarm, and more than one exit
+// ---------------------------------------------------------------------------
+
+const GUARD_ONLY: RelayRoles = RelayRoles { guard: true, middle: false, exit: false };
+const MIDDLE_ONLY: RelayRoles = RelayRoles { guard: false, middle: true, exit: false };
+const EXIT_ONLY: RelayRoles = RelayRoles { guard: false, middle: false, exit: true };
+
+/// A client, `guards` guard-only relays, one middle-only relay and `exits`
+/// exit-only relays (each an exit to the echo server), all meshed. Every
+/// relay has one role, so a test knows which position a relay takes.
+/// `relays` and `_nets` are in that order: guards, the middle, exits.
+async fn role_world(name: &str, guards: usize, exits: usize) -> World {
+    let (echo, echo_accepted) = echo_server().await;
+    let client = node(&format!("socks-{name}-client")).await;
+    let mut nets = Vec::new();
+    for i in 0..guards + 1 + exits {
+        nets.push(node(&format!("socks-{name}-relay{i}")).await);
+    }
+    let mut all: Vec<&Arc<Libp2pNetwork>> = vec![&client];
+    all.extend(nets.iter());
+    mesh(&all).await;
+    let resolved = Arc::new(Mutex::new(Vec::new()));
+    let connects = Arc::new(AtomicUsize::new(0));
+    let mut relays = Vec::new();
+    for (i, net) in nets.iter().enumerate() {
+        relays.push(if i < guards {
+            start_with_ports(net, GUARD_ONLY, vec![], None, LinkLimits::default())
+        } else if i == guards {
+            start_with_ports(net, MIDDLE_ONLY, vec![], None, LinkLimits::default())
+        } else {
+            let connector = LocalEcho { echo, resolved: resolved.clone(), connects: connects.clone() };
+            let service = ExitService {
+                policy: ExitPolicy::opt_in([echo.port()]).unwrap(),
+                connector: Arc::new(connector),
+                open_timeout: Duration::from_secs(5),
+            };
+            start_with_ports(net, EXIT_ONLY, vec![echo.port()], Some(service), LinkLimits::default())
+        });
+    }
+    World { client, _nets: nets, relays, echo, echo_accepted, resolved, connects }
+}
+
+/// The SOCKS5 client with a hostile middle in a real three-relay circuit.
+/// For each way of tampering with one cell (drop, reorder, alter; toward
+/// the exit or toward the client), after the stream has carried data: the
+/// application's connection ends, what it received is an exact prefix of
+/// what it sent through the echo, the destination saw no connection that
+/// did not come from the exit (nothing went direct, nothing was retried
+/// outside a circuit), and the next request builds a new circuit.
+#[tokio::test]
+async fn a_hostile_middle_ends_the_socks_stream_without_corrupt_data_or_a_direct_connection() {
+    use crate::scallion_link::tests::{Misbehaviour::*, pattern};
+    for mode in [DropForward, DropBackward, ReorderForward, ReorderBackward, AlterForward, AlterBackward] {
+        let case = format!("{mode:?}");
+        let w = role_world(&format!("hostile-{mode:?}"), 1, 1).await;
+        let socks = w.socks(SocksLimits::default()).await;
+        let proxy = socks.local_addr();
+        let (mut s, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
+        assert_eq!(code, Reply::Succeeded.code(), "{case}");
+        echoes(&mut s, b"before the relay turns hostile").await;
+        let middle = w.relays[1].verified.peer_id().to_string();
+        assert_eq!(socks.status().circuits[0].path[1], middle, "{case}: the hostile relay is the middle");
+
+        let hostile = w.relays[1].handle.hostile.clone();
+        hostile.set(mode, 2);
+        let payload = pattern(6 * MAX_STREAM_DATA);
+        let (mut rd, mut wr) = s.into_split();
+        let sending = payload.clone();
+        // Keeps the sending half open: the stream must end because the
+        // circuit failed, not because the application closed.
+        let writing = tokio::spawn(async move {
+            let _ = wr.write_all(&sending).await;
+            wr
+        });
+        let mut got = Vec::new();
+        let ended = tokio::time::timeout(TIMEOUT, rd.read_to_end(&mut got)).await;
+        assert!(ended.is_ok(), "{case}: the application's connection stayed open");
+        assert_eq!(hostile.acted(), 1, "{case}: the relay never misbehaved, the test proves nothing");
+        assert!(got.len() < payload.len(), "{case}: the whole payload arrived");
+        assert!(got == payload[..got.len()], "{case}: the application received bytes it did not send in that order");
+        assert_eq!(w.echo_accepted.load(Ordering::SeqCst), 1, "{case}: something else connected to the destination");
+        assert_eq!(w.connects.load(Ordering::SeqCst), 1, "{case}: the stream was retried");
+
+        // The relay is honest again (a cell mode acts once): a new request
+        // gets a new circuit, still through the relays.
+        eventually("the failed circuit was dropped", || socks.status().circuits.is_empty()).await;
+        let (mut again, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
+        assert_eq!(code, Reply::Succeeded.code(), "{case}");
+        echoes(&mut again, b"a new circuit").await;
+        let status = socks.status();
+        assert_eq!(status.circuits_built, 2, "{case}: {status:?}");
+        let accepted = w.echo_accepted.load(Ordering::SeqCst);
+        assert_eq!((accepted, w.connects.load(Ordering::SeqCst)), (2, 2), "{case}: a connection not made by the exit");
+        writing.abort();
+    }
+}
+
+/// The SOCKS5 client behind a hostile guard that breaks the extend to the
+/// middle: it never answers, it sends the `Create` to another relay, or it
+/// answers with a reply it made up. Each time the request is refused with a
+/// general failure, no circuit and no stream exist, nothing is resolved or
+/// connected anywhere, and the guard stays pinned. Once the guard behaves,
+/// the same path works (the backoff on the only middle is not allowed to
+/// leave the client without a path).
+#[tokio::test]
+async fn a_hostile_guard_that_breaks_extends_gets_no_stream_and_nothing_goes_direct() {
+    use crate::scallion_link::tests::Misbehaviour;
+    for case in ["ignore", "redirect", "forge"] {
+        let w = role_world(&format!("extend-{case}"), 1, 1).await;
+        let exit_peer: libp2p::PeerId = w.relays[2].verified.peer_id().parse().unwrap();
+        let mode = match case {
+            "ignore" => Misbehaviour::IgnoreExtend,
+            "redirect" => Misbehaviour::RedirectExtend(exit_peer),
+            _ => Misbehaviour::ForgeExtended,
+        };
+        let hostile = w.relays[0].handle.hostile.clone();
+        hostile.set(mode, 0);
+        // The client's build timeout ends each attempt; the relays keep
+        // their default timeouts.
+        let limits = SocksLimits { build_timeout: Duration::from_secs(6), ..SocksLimits::default() };
+        let socks = w.socks(limits).await;
+        let proxy = socks.local_addr();
+        let (_s, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
+        assert_eq!(code, Reply::GeneralFailure.code(), "{case}");
+        assert_eq!(hostile.acted(), 1, "{case}: the guard never misbehaved");
+        let status = socks.status();
+        assert_eq!((status.circuits_built, status.circuit_failures, status.streams_opened), (0, 1, 0), "{case}: {status:?}");
+        assert!(status.circuits.is_empty(), "{case}: {status:?}");
+        assert_eq!(status.paths.hops_backed_off, 1, "{case}: the middle that did not answer, behind this guard");
+        assert_eq!(w.echo_accepted.load(Ordering::SeqCst), 0, "{case}: something connected to the destination");
+        assert_eq!(w.connects.load(Ordering::SeqCst), 0, "{case}");
+        assert!(w.resolved.lock().unwrap().is_empty(), "{case}: a name was resolved");
+        assert_eq!(w.relays[1].handle.stats().circuits_built, 0, "{case}: the middle was reached");
+        let guard = w.relays[0].verified.peer_id();
+        assert!(status.paths.guards.iter().any(|g| g.peer_id == guard && g.usable), "{case}: {status:?}");
+
+        hostile.clear();
+        let (mut ok, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
+        assert_eq!(code, Reply::Succeeded.code(), "{case}: the only path was withheld");
+        echoes(&mut ok, b"honest again").await;
+        let status = socks.status();
+        assert_eq!(status.paths.hops_backed_off, 0, "{case}: a completed build clears the backoff");
+        assert_eq!((w.echo_accepted.load(Ordering::SeqCst), w.connects.load(Ordering::SeqCst)), (1, 1), "{case}");
+    }
+}
+
+/// More than one exit. The exit a circuit used dies (relay stopped, swarm
+/// dropped) while the relay list still names it, as the directory does for
+/// a while after a relay's last ad. Twelve further requests, each on a
+/// fresh circuit with a uniformly random exit: at most one of them fails
+/// (the first build that walks into the dead exit, which puts it in
+/// backoff), every other one succeeds through the surviving exit, and every
+/// circuit before and after uses the same pinned guard. Without the backoff
+/// about half of them would fail.
+#[tokio::test]
+async fn when_the_exit_in_use_dies_new_streams_use_the_other_exit_behind_the_same_guard() {
+    let mut w = role_world("two-exits", 2, 2).await;
+    let paths = PathPolicy { ranking: false, circuit_lifetime: Duration::from_millis(1), ..PathPolicy::default() };
+    // A build that walks into the dead exit ends at this timeout: the
+    // middle keeps trying to reach the dead peer for longer.
+    let limits = SocksLimits { build_timeout: Duration::from_secs(8), ..SocksLimits::default() };
+    let socks = socks_paths(&w.client, limits, w.source(), paths).await;
+    let proxy = socks.local_addr();
+    let port = w.echo.port();
+
+    let (mut s, code) = connect(proxy, Dest::Name(ECHO_HOST), port).await;
+    assert_eq!(code, Reply::Succeeded.code());
+    echoes(&mut s, b"through the first exit").await;
+    let first = socks.status().circuits[0].path.clone();
+    let (guard, dead_exit) = (first[0].clone(), first[2].clone());
+    drop(s);
+    eventually("the first stream ended", || socks.status().streams == 0).await;
+
+    // The exit dies. `w.source()` was taken before, so it still lists it.
+    let i = w.relays.iter().position(|r| r.verified.peer_id() == dead_exit).unwrap();
+    drop(w.relays.remove(i));
+    drop(w._nets.remove(i));
+
+    let mut failures = 0;
+    for n in 0..12 {
+        let (mut s, code) = connect(proxy, Dest::Name(ECHO_HOST), port).await;
+        if code == Reply::Succeeded.code() {
+            echoes(&mut s, b"through the other exit").await;
+            let status = socks.status();
+            let c = status.circuits.iter().max_by_key(|c| c.id).unwrap();
+            assert_eq!(c.path[0], guard, "request {n}: the guard changed");
+            assert_ne!(c.path[2], dead_exit, "request {n}");
+        } else {
+            assert_eq!(code, Reply::GeneralFailure.code(), "request {n}: a failed build is a general failure");
+            failures += 1;
+        }
+        drop(s);
+        eventually("the stream ended", || socks.status().streams == 0).await;
+    }
+    let status = socks.status();
+    assert!(failures <= 1, "{failures} requests walked into the dead exit: {status:?}");
+    assert_eq!(status.circuit_failures, failures, "{status:?}");
+    assert_eq!(status.no_path, 0, "a path through the other exit always existed: {status:?}");
+    assert_eq!(status.streams_opened, 13 - failures, "{status:?}");
+    assert!(status.paths.guards.iter().any(|g| g.peer_id == guard && g.usable), "{status:?}");
+    // Every connection the destination saw was made by an exit.
+    assert_eq!(w.echo_accepted.load(Ordering::SeqCst), w.connects.load(Ordering::SeqCst));
+    assert_eq!(w.connects.load(Ordering::SeqCst), (13 - failures) as usize);
 }

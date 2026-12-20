@@ -61,3 +61,9 @@ pre.card { white-space: pre-wrap; word-break: break-word; margin: 0.4rem 0; max-
 .code { font-size: 1.4rem; letter-spacing: 0.15em; color: var(--accent); }
 .status { min-height: 1.2em; color: var(--dim); font-size: 0.8rem; }
 .status.err { color: var(--err); }
+.pnl-windows button { padding: 0.15rem 0.5rem; }
+.pnl-windows button[aria-pressed="true"] { background: var(--accent-dim); border-color: var(--accent); }
+.kv { display: grid; grid-template-columns: 1fr auto; gap: 0.15rem 0.75rem; margin: 0.4rem 0; }
+.kv dt { color: var(--fg); }
+.kv dd { margin: 0; text-align: right; font-weight: 600; }
+.kv dd.loss { color: var(--err); }
