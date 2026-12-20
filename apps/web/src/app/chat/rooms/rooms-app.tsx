@@ -1,0 +1,560 @@
+"use client";
+
+// Team rooms: one conversation shared by several people and several AI models.
+// The page polls the room for what changed since the last rev it saw (every
+// 2 s while the tab is visible), so new messages, answers filling in and lines
+// said on the call all arrive the same way.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Markdown } from "../markdown";
+
+type Me = { id: string; name: string | null; coinpay: boolean; balance: { spendable_usd: string } | null };
+type Agent = { id: string; name: string; about: string; on_call: boolean };
+type RoomRow = { id: string; name: string; org: { id: string; name: string }; role: string; agents: string[]; on_call: boolean; updated_at: string };
+type Joinable = { id: string; name: string; org: { id: string; name: string } };
+type Call = { code: string; dial_in: string; started_at?: string; agents?: string[] };
+type Room = {
+  id: string;
+  name: string;
+  org: { id: string; name: string };
+  role: "owner" | "member" | null;
+  reply_mode: "always" | "mention";
+  agents: Agent[];
+  members: { user_id: string; name: string | null; role: string }[];
+  call: Call | null;
+  pricing: { team_members: number; multiplier: number; member_surcharge: number; markup: number; call_agent_usd_per_min: number };
+};
+type Msg = { id: string; seq: number; rev: number; kind: "user" | "agent" | "system" | "call"; author_id: string; author_name: string; status: "done" | "pending" | "error"; content: string; meta: Record<string, unknown> | null; created_at: string };
+type ApiError = { error?: { message?: string; code?: string; top_up_url?: string } };
+
+async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, { ...init, headers: { ...(init?.body ? { "content-type": "application/json" } : {}), ...init?.headers } });
+  const data = (await res.json().catch(() => ({}))) as T & ApiError;
+  if (!res.ok) {
+    const e = new Error(data.error?.message ?? `request failed (${res.status})`) as Error & { status: number; topUp?: string };
+    e.status = res.status;
+    e.topUp = data.error?.top_up_url;
+    throw e;
+  }
+  return data;
+}
+
+const telHref = (c: Call) => `tel:${c.dial_in.replace(/[^+\d]/g, "")},,${c.code}%23`;
+const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const btn = "border border-[var(--color-rule)] px-3 py-1.5 hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] disabled:opacity-50 disabled:hover:border-[var(--color-rule)] disabled:hover:text-inherit";
+const primary = "border border-[var(--color-accent)] px-3 py-1.5 accent hover:bg-[var(--color-accent-dim)] disabled:opacity-50";
+const field = "w-full bg-[var(--color-card)] border border-[var(--color-rule)] px-3 py-2 focus:border-[var(--color-accent)] outline-none";
+
+export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
+  const [me, setMe] = useState<Me | null | undefined>(undefined);
+  const [rooms, setRooms] = useState<RoomRow[]>([]);
+  const [joinable, setJoinable] = useState<Joinable[]>([]);
+  const [catalog, setCatalog] = useState<Agent[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(initialRoom);
+  const [room, setRoom] = useState<Room | null>(null);
+  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [note, setNote] = useState<{ text: string; topUp?: string; ok?: boolean } | null>(null);
+  const [panel, setPanel] = useState<"none" | "new" | "invite" | "call">("none");
+  const rev = useRef(0);
+  const bottom = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+
+  const fail = useCallback((e: unknown) => {
+    const err = e as Error & { topUp?: string };
+    setNote({ text: err.message || "something went wrong", topUp: err.topUp });
+  }, []);
+
+  const refreshList = useCallback(async () => {
+    const r = await api<{ rooms: RoomRow[]; joinable: Joinable[] }>("/api/v1/rooms");
+    setRooms(r.rooms);
+    setJoinable(r.joinable);
+    return r;
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/v1/me")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: Me | null) => setMe(j))
+      .catch(() => setMe(null));
+  }, []);
+
+  useEffect(() => {
+    if (!me) return;
+    refreshList()
+      .then((r) => setActiveId((cur) => cur ?? r.rooms[0]?.id ?? null))
+      .catch(fail);
+    api<{ agents: Agent[] }>("/api/v1/rooms/agents")
+      .then((r) => setCatalog(r.agents))
+      .catch(() => {});
+  }, [me, refreshList, fail]);
+
+  // Opening a room: its details and the latest page.
+  useEffect(() => {
+    if (!me || !activeId) {
+      setRoom(null);
+      setMsgs([]);
+      return;
+    }
+    let gone = false;
+    rev.current = 0;
+    stick.current = true;
+    setMsgs([]);
+    setRoom(null);
+    api<Room>(`/api/v1/rooms/${activeId}`)
+      .then((r) => !gone && setRoom(r))
+      .catch((e) => {
+        if (gone) return;
+        fail(e);
+        setActiveId(null);
+      });
+    const url = new URL(window.location.href);
+    url.searchParams.set("room", activeId);
+    window.history.replaceState(null, "", url);
+    return () => {
+      gone = true;
+    };
+  }, [me, activeId, fail]);
+
+  // Pull what changed. Messages are merged by id: an edit replaces the old copy.
+  const pull = useCallback(async (id: string) => {
+    const r = await api<{ messages: Msg[]; rev: number; call: Call | null }>(`/api/v1/rooms/${id}/messages${rev.current ? `?after=${rev.current}` : ""}`);
+    if (r.messages.length) {
+      rev.current = Math.max(rev.current, r.rev);
+      setMsgs((old) => {
+        const by = new Map(old.map((m) => [m.id, m]));
+        for (const m of r.messages) by.set(m.id, m);
+        return [...by.values()].sort((a, b) => a.seq - b.seq);
+      });
+    }
+    setRoom((cur) => (cur && cur.id === id && (cur.call?.code ?? null) !== (r.call?.code ?? null) ? { ...cur, call: r.call } : cur));
+  }, []);
+
+  useEffect(() => {
+    if (!me || !activeId) return;
+    let stop = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      if (stop) return;
+      if (document.visibilityState === "visible") await pull(activeId).catch(() => {});
+      if (!stop) timer = setTimeout(tick, 2000);
+    };
+    void tick();
+    const onShow = () => document.visibilityState === "visible" && void pull(activeId).catch(() => {});
+    document.addEventListener("visibilitychange", onShow);
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onShow);
+    };
+  }, [me, activeId, pull]);
+
+  useEffect(() => {
+    if (stick.current) bottom.current?.scrollIntoView({ block: "end" });
+  }, [msgs]);
+
+  const send = async () => {
+    const text = input.trim();
+    if (!text || !activeId || sending) return;
+    setSending(true);
+    setNote(null);
+    try {
+      await api(`/api/v1/rooms/${activeId}/messages`, { method: "POST", body: JSON.stringify({ content: text }) });
+      setInput("");
+      stick.current = true;
+      await pull(activeId);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const waiting = useMemo(() => msgs.filter((m) => m.status === "pending").map((m) => m.author_name), [msgs]);
+
+  if (me === undefined) return <div className="max-w-5xl mx-auto px-4 py-16 comment">loading…</div>;
+  if (!me)
+    return (
+      <div className="max-w-xl mx-auto px-4 sm:px-6 py-16 space-y-4 text-sm leading-7">
+        <h1 className="text-2xl font-bold accent">team rooms</h1>
+        <p>Your team, ChatGPT and Claude in one conversation. Invite people by email, ask one model or all of them, then take the room onto a call where the models speak.</p>
+        <p>
+          <a className={primary} href={`/signin?next=${encodeURIComponent(`/chat/rooms${activeId ? `?room=${activeId}` : ""}`)}`}>
+            sign in to open a room
+          </a>
+        </p>
+        <p className="comment">// a paid feature: answers and call minutes come out of your c0mpute balance</p>
+      </div>
+    );
+
+  return (
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 grid gap-6 md:grid-cols-[14rem_minmax(0,1fr)] text-sm">
+      <aside className="space-y-3 min-w-0">
+        <button className={`${primary} w-full`} onClick={() => setPanel(panel === "new" ? "none" : "new")}>
+          + new room
+        </button>
+        <nav className="space-y-1" aria-label="Your rooms">
+          {rooms.map((r) => (
+            <button
+              key={r.id}
+              onClick={() => {
+                setActiveId(r.id);
+                setPanel("none");
+              }}
+              aria-current={r.id === activeId ? "page" : undefined}
+              className={`block w-full text-left px-2 py-1.5 border-l-2 ${r.id === activeId ? "border-[var(--color-accent)] accent" : "border-transparent hover:border-[var(--color-rule)]"}`}
+            >
+              <span className="block truncate">
+                {r.on_call ? "● " : ""}
+                {r.name}
+              </span>
+              <span className="block truncate comment text-xs">{r.org.name}</span>
+            </button>
+          ))}
+          {!rooms.length && <p className="comment">// no rooms yet</p>}
+        </nav>
+        {joinable.length > 0 && (
+          <div className="space-y-1">
+            <p className="comment">// your team&apos;s other rooms</p>
+            {joinable.map((r) => (
+              <button
+                key={r.id}
+                className="block w-full text-left px-2 py-1.5 hover:text-[var(--color-accent)]"
+                onClick={() =>
+                  api(`/api/v1/rooms/${r.id}/join`, { method: "POST" })
+                    .then(() => refreshList())
+                    .then(() => setActiveId(r.id))
+                    .catch(fail)
+                }
+              >
+                + join {r.name}
+              </button>
+            ))}
+          </div>
+        )}
+        <p className="comment text-xs leading-5">
+          balance: ${Number(me.balance?.spendable_usd ?? 0).toFixed(2)} ·{" "}
+          <a href="/checkout" className="underline">
+            top up
+          </a>
+          <br />
+          <a href="/chat" className="underline">
+            back to chat
+          </a>
+        </p>
+      </aside>
+
+      <main className="min-w-0 space-y-4">
+        {note && (
+          <p role="alert" className={`border p-3 ${note.ok ? "border-[var(--color-accent-dim)]" : "border-[var(--color-warn)] text-[var(--color-warn)]"}`}>
+            {note.text}{" "}
+            {note.topUp && (
+              <a href={note.topUp} className="underline">
+                Top up
+              </a>
+            )}{" "}
+            <button className="underline" onClick={() => setNote(null)}>
+              dismiss
+            </button>
+          </p>
+        )}
+
+        {panel === "new" && (
+          <NewRoom
+            catalog={catalog}
+            onCancel={() => setPanel("none")}
+            onError={fail}
+            onMade={async (r) => {
+              await refreshList().catch(() => {});
+              setActiveId(r.id);
+              setPanel("none");
+            }}
+          />
+        )}
+
+        {!room && panel !== "new" && (
+          <section className="space-y-3 leading-7">
+            <h1 className="text-2xl font-bold accent">team rooms</h1>
+            <p>One conversation for your team with ChatGPT and Claude in it. Everyone sees the same thread; each model answers under its own name, and they read each other.</p>
+            <ul className="list-disc pl-5 space-y-1">
+              <li>Invite teammates by email. They join your team when they accept.</li>
+              <li>
+                Ask one model with <code>@claude</code> or <code>@chatgpt</code>, or everyone with <code>@all</code>.
+              </li>
+              <li>Start a call: the models dial in as voices, and what is said lands in the room.</li>
+            </ul>
+            <p className="comment">// paid from your c0mpute balance: model answers at list price + 25%, calls per minute; each team member adds 15%</p>
+          </section>
+        )}
+
+        {room && (
+          <>
+            <header className="space-y-2 border-b border-[var(--color-rule)] pb-3">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h1 className="text-xl font-bold accent">{room.name}</h1>
+                <span className="comment">{room.org.name}</span>
+              </div>
+              <p className="comment text-xs leading-5">
+                {room.members.map((m) => m.name || "someone").join(", ")} · {room.agents.map((a) => a.name).join(", ") || "no AI participants"} ·{" "}
+                {room.reply_mode === "always" ? "the models answer every message" : "the models answer when @mentioned"}
+                {room.pricing.multiplier > 1 ? ` · team of ${room.pricing.team_members}: usage costs ${room.pricing.multiplier}x` : ""}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button className={btn} onClick={() => setPanel(panel === "invite" ? "none" : "invite")}>
+                  invite by email
+                </button>
+                {room.call ? (
+                  <button className={btn} onClick={() => api(`/api/v1/rooms/${room.id}/call`, { method: "DELETE" }).then(() => pull(room.id)).catch(fail)}>
+                    end call
+                  </button>
+                ) : (
+                  <button className={btn} onClick={() => setPanel(panel === "call" ? "none" : "call")}>
+                    start a call
+                  </button>
+                )}
+                {room.role === "owner" && (
+                  <button
+                    className={btn}
+                    onClick={() =>
+                      api<Room>(`/api/v1/rooms/${room.id}`, { method: "PATCH", body: JSON.stringify({ reply_mode: room.reply_mode === "always" ? "mention" : "always" }) })
+                        .then(setRoom)
+                        .catch(fail)
+                    }
+                  >
+                    {room.reply_mode === "always" ? "answer only when @mentioned" : "answer every message"}
+                  </button>
+                )}
+              </div>
+              {room.call && (
+                <p className="border border-[var(--color-accent-dim)] p-3 leading-6">
+                  <b className="accent">● on a call.</b> Dial{" "}
+                  <a className="underline" href={telHref(room.call)}>
+                    {room.call.dial_in}
+                  </a>{" "}
+                  and key <b>{room.call.code}#</b>. On the line: {(room.call.agents ?? []).map((id) => room.agents.find((a) => a.id === id)?.name ?? id).join(" and ")}.
+                </p>
+              )}
+            </header>
+
+            {panel === "invite" && <Invite room={room} onDone={(t) => (setNote({ text: t, ok: true }), setPanel("none"))} onError={fail} />}
+            {panel === "call" && (
+              <StartCall
+                room={room}
+                onError={fail}
+                onStarted={async () => {
+                  setPanel("none");
+                  setRoom(await api<Room>(`/api/v1/rooms/${room.id}`));
+                  await pull(room.id).catch(() => {});
+                }}
+              />
+            )}
+
+            <section
+              aria-label="Messages"
+              aria-live="polite"
+              className="space-y-4 max-h-[60vh] min-h-[16rem] overflow-y-auto pr-1"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+              }}
+            >
+              {msgs.map((m) =>
+                m.kind === "system" ? (
+                  <p key={m.id} className="comment text-xs leading-5">
+                    // {m.content}
+                  </p>
+                ) : (
+                  <article key={m.id} className="space-y-1">
+                    <p className="text-xs">
+                      <b className={m.kind === "agent" ? "accent" : ""}>{m.author_name}</b>
+                      {m.kind === "agent" ? <span className="comment"> · AI</span> : null}
+                      {m.meta?.on_call ? <span className="comment"> · on the call</span> : null}
+                      <span className="comment"> · {clock(m.created_at)}</span>
+                    </p>
+                    {m.status === "pending" ? (
+                      <p className="comment">thinking…</p>
+                    ) : m.status === "error" ? (
+                      <p className="text-[var(--color-warn)]">{m.content}</p>
+                    ) : m.kind === "agent" ? (
+                      <div className="prose max-w-none">
+                        <Markdown text={m.content} />
+                      </div>
+                    ) : (
+                      <p className="whitespace-pre-wrap break-words leading-6">{m.content}</p>
+                    )}
+                  </article>
+                ),
+              )}
+              <div ref={bottom} />
+            </section>
+
+            <form
+              className="space-y-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void send();
+              }}
+            >
+              <label htmlFor="room-input" className="sr-only">
+                Message
+              </label>
+              <textarea
+                id="room-input"
+                className={field}
+                rows={3}
+                value={input}
+                maxLength={16000}
+                placeholder={room.reply_mode === "always" ? "Message the room. Everyone and every model sees it." : "Message the room. @mention a model to ask it."}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void send();
+                  }
+                }}
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="submit" className={primary} disabled={sending || !input.trim()}>
+                  {sending ? "sending…" : "send"}
+                </button>
+                {room.agents.map((a) => (
+                  <button key={a.id} type="button" className={btn} title={`Ask only ${a.name}`} onClick={() => setInput((v) => `@${a.id} ${v}`)}>
+                    @{a.id}
+                  </button>
+                ))}
+                {room.agents.length > 1 && (
+                  <button type="button" className={btn} title="Ask every model" onClick={() => setInput((v) => `@all ${v}`)}>
+                    @all
+                  </button>
+                )}
+                {waiting.length > 0 && <span className="comment">{waiting.join(" and ")} answering…</span>}
+              </div>
+            </form>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function NewRoom({ catalog, onMade, onCancel, onError }: { catalog: Agent[]; onMade: (r: Room) => void; onCancel: () => void; onError: (e: unknown) => void }) {
+  const [name, setName] = useState("");
+  const [picked, setPicked] = useState<string[]>(["chatgpt", "claude"]);
+  const [busy, setBusy] = useState(false);
+  return (
+    <form
+      className="space-y-3 border border-[var(--color-rule)] p-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setBusy(true);
+        api<Room>("/api/v1/rooms", { method: "POST", body: JSON.stringify({ name: name.trim() || "Team room", agents: picked }) })
+          .then(onMade)
+          .catch(onError)
+          .finally(() => setBusy(false));
+      }}
+    >
+      <h2 className="font-bold">new room</h2>
+      <label className="block space-y-1">
+        <span>Name</span>
+        <input className={field} value={name} maxLength={80} placeholder="Launch plan" onChange={(e) => setName(e.target.value)} />
+      </label>
+      <fieldset className="space-y-1">
+        <legend>AI participants (up to 4)</legend>
+        {catalog.map((a) => (
+          <label key={a.id} className="flex items-start gap-2">
+            <input
+              type="checkbox"
+              className="mt-1"
+              checked={picked.includes(a.id)}
+              disabled={!picked.includes(a.id) && picked.length >= 4}
+              onChange={(e) => setPicked((p) => (e.target.checked ? [...p, a.id] : p.filter((x) => x !== a.id)))}
+            />
+            <span>
+              <b>{a.name}</b> <span className="comment">{a.about}{a.on_call ? " · can join calls" : ""}</span>
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      <p className="comment text-xs leading-5">// a paid feature: needs a funded balance. Your first room also makes your team, named after you.</p>
+      <div className="flex gap-2">
+        <button type="submit" className={primary} disabled={busy}>
+          {busy ? "opening…" : "open room"}
+        </button>
+        <button type="button" className={btn} onClick={onCancel}>
+          cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function Invite({ room, onDone, onError }: { room: Room; onDone: (text: string) => void; onError: (e: unknown) => void }) {
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
+  const next = room.pricing.team_members + 1;
+  return (
+    <form
+      className="space-y-3 border border-[var(--color-rule)] p-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setBusy(true);
+        api<{ invited: string; org: { name: string }; resent: boolean }>(`/api/v1/rooms/${room.id}/invite`, { method: "POST", body: JSON.stringify({ email }) })
+          .then((r) => onDone(`${r.resent ? "Sent again" : "Invite sent"} to ${r.invited}. They join ${r.org.name} and this room when they accept.`))
+          .catch(onError)
+          .finally(() => setBusy(false));
+      }}
+    >
+      <h2 className="font-bold">invite someone to {room.name}</h2>
+      <label className="block space-y-1">
+        <span>Their email</span>
+        <input className={field} type="email" required autoComplete="off" value={email} placeholder="teammate@example.com" onChange={(e) => setEmail(e.target.value)} />
+      </label>
+      <p className="comment text-xs leading-5">
+        // we email them a one-time link. Accepting adds them to {room.org.name} and this room. Each team member adds{" "}
+        {Math.round(room.pricing.member_surcharge * 100)}% to what room usage costs: with {next} on the team it is{" "}
+        {(1 + (next - 1) * room.pricing.member_surcharge).toFixed(2)}x.
+      </p>
+      <button type="submit" className={primary} disabled={busy || !email.trim()}>
+        {busy ? "sending…" : "send invite"}
+      </button>
+    </form>
+  );
+}
+
+function StartCall({ room, onStarted, onError }: { room: Room; onStarted: () => void; onError: (e: unknown) => void }) {
+  const [phone, setPhone] = useState("");
+  const [busy, setBusy] = useState(false);
+  const voices = room.agents.filter((a) => a.on_call);
+  const perMin = voices.length * room.pricing.call_agent_usd_per_min * room.pricing.multiplier;
+  return (
+    <form
+      className="space-y-3 border border-[var(--color-rule)] p-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setBusy(true);
+        api(`/api/v1/rooms/${room.id}/call`, { method: "POST", body: JSON.stringify({ phones: phone.trim() ? [phone.trim()] : [] }) })
+          .then(onStarted)
+          .catch(onError)
+          .finally(() => setBusy(false));
+      }}
+    >
+      <h2 className="font-bold">start a call</h2>
+      {voices.length ? (
+        <p className="leading-6">
+          {voices.map((a) => a.name).join(" and ")} will dial in and talk with your team. Everyone else gets a number and a code in the room. What is said shows up here as text.
+        </p>
+      ) : (
+        <p className="text-[var(--color-warn)]">None of this room&apos;s AI participants has a voice for calls on this server yet.</p>
+      )}
+      <label className="block space-y-1">
+        <span>Ring a phone too (optional)</span>
+        <input className={field} type="tel" value={phone} placeholder="+1 408 555 0101" onChange={(e) => setPhone(e.target.value)} />
+      </label>
+      <p className="comment text-xs leading-5">// about ${perMin.toFixed(2)} a minute from your balance while it runs, charged to whoever starts it</p>
+      <button type="submit" className={primary} disabled={busy || !voices.length}>
+        {busy ? "calling…" : "start the call"}
+      </button>
+    </form>
+  );
+}
