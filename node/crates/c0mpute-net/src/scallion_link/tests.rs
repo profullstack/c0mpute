@@ -860,8 +860,8 @@ async fn a_hostile_guard_cannot_substitute_the_next_hop() {
     w.relays[0].handle.hostile.set(Misbehaviour::RedirectExtend(other), 0);
     let mut steps = Vec::new();
     let built = ClientCircuit::build_measured(&w.client, &w.path(), short, &mut steps).await;
-    assert!(built.is_err(), "a circuit was built through the wrong middle");
-    assert_eq!(steps.len(), 1, "only the guard answered");
+    let err = built.err().expect("a circuit was built through the wrong middle").to_string();
+    assert_eq!(steps.len(), 1, "only the guard answered: {err}");
     assert_eq!(w.relays[0].handle.hostile.acted(), 1);
     assert_eq!(w.relays[1].handle.stats().circuits_built, 0, "the real middle was never asked");
     let s = w.relays[2].handle.stats();
@@ -871,8 +871,8 @@ async fn a_hostile_guard_cannot_substitute_the_next_hop() {
     w.relays[0].handle.hostile.set(Misbehaviour::ForgeExtended, 0);
     let mut steps = Vec::new();
     let built = ClientCircuit::build_measured(&w.client, &w.path(), short, &mut steps).await;
-    assert!(built.is_err(), "the client accepted a hop the guard made up");
-    assert_eq!(steps.len(), 1, "only the guard answered");
+    let err = built.err().expect("the client accepted a hop the guard made up").to_string();
+    assert_eq!(steps.len(), 1, "only the guard answered: {err}");
     assert_eq!(w.relays[0].handle.hostile.acted(), 1);
     for r in &w.relays[1..] {
         assert_eq!(r.handle.stats().circuits_built, 0);
