@@ -14,6 +14,8 @@ export type FleetMcpDeps = {
     set(userId: string, patch: Record<string, unknown>): Promise<unknown>;
     test(userId: string): Promise<{ ok: boolean; detail: string }>;
   };
+  /** Cost, revenue and profit or loss for the signed-in account (lib/earnings/pnl.ts), when wired. */
+  earnings?: (window: unknown, detail: boolean) => Promise<unknown>;
 };
 
 const sel = {
@@ -36,14 +38,21 @@ export const FLEET_TOOLS = [
     annotations: { title: "Fleet", readOnlyHint: true, openWorldHint: false },
   },
   {
+    name: "earnings_pnl",
+    description:
+      "Cost, revenue and profit or loss for the signed-in account over a window (24h, 7d, 30d, all; default 30d), as a node operator and as a buyer. Revenue is only what another account was charged. What your own account or a c0mpute house account bought from your nodes is own/house usage, never revenue. Credits with no proven buyer are unattributed. Cost is what you entered per node, prorated over the whole window; nodes with no cost set are left out of profit and loss. Returns a summary; detail: true returns the full document (same as GET /api/v1/earnings).",
+    inputSchema: { type: "object", properties: { window: { type: "string", enum: ["24h", "7d", "30d", "all"] }, detail: { type: "boolean" } } },
+    annotations: { title: "Earnings: cost, revenue, profit or loss", readOnlyHint: true, openWorldHint: false },
+  },
+  {
     name: "my_earnings",
-    description: "What the account's nodes earned (buyer-agreed, before the 5% fee) in the last 24h, 30d and all time, per node and in total, and whether payouts are set up (needs CoinPay connected).",
+    description: "What the account's nodes were credited on the public job ledger (buyer-agreed prices, before the 5% fee) in the last 24h, 30d and all time, per node and in total, and whether payouts are set up (needs CoinPay connected). These credits include jobs your own account and house accounts bought, so they are not revenue: use earnings_pnl for revenue and profit or loss.",
     inputSchema: { type: "object", properties: {} },
     annotations: { title: "My earnings", readOnlyHint: true, openWorldHint: false },
   },
   {
     name: "fleet_earnings",
-    description: "Per-node earnings breakdown across the fleet (24h, 30d, all) with totals. Same data as my_earnings.",
+    description: "Per-node credited amounts across the fleet (24h, 30d, all) with totals. Same data as my_earnings: credits at agreed prices, not revenue. Use earnings_pnl for revenue and profit or loss.",
     inputSchema: { type: "object", properties: { tag: { type: "string" } } },
     annotations: { title: "Fleet earnings", readOnlyHint: true, openWorldHint: false },
   },
@@ -140,6 +149,10 @@ export async function fleetTool(name: string, args: Record<string, unknown>, use
     const err = r && typeof r === "object" && "error" in r ? String((r as { error: unknown }).error) : null;
     return err ? { text: err, isError: true } : { text: JSON.stringify(r) };
   }
+  if (name === "earnings_pnl") {
+    if (!deps.earnings) return { text: "earnings are not available here", isError: true };
+    return { text: JSON.stringify(await deps.earnings(args.window, args.detail === true)) };
+  }
   const f = await deps.fleet(userId);
   if (name === "fleet_plan") {
     const plan = fleetPlan(f.nodes, args);
@@ -181,6 +194,7 @@ export async function fleetTool(name: string, args: Record<string, unknown>, use
   return {
     text: [
       `fleet total: 24h ${usd(f.totals.earned_usd.h24)}  30d ${usd(f.totals.earned_usd.d30)}  all ${usd(f.totals.earned_usd.all)} (buyer-agreed, before the 5% fee)`,
+      "credited on the public job ledger, including jobs your own account and house accounts bought: not revenue. Cost, revenue and profit or loss: " + deps.site + "/dashboard/earnings (MCP: earnings_pnl)",
       acct.coinpay ? "payouts: to your CoinPay account" : "payouts: not set up. Connect CoinPay at " + deps.site + "/account to get paid.",
       ...lines,
     ].join("\n"),

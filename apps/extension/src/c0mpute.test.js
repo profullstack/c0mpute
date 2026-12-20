@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { authorizeUrl, b64url, codeFromRedirect, parseRpc, pkce, toolJson, toolText } from "./c0mpute.js";
+import { authorizeUrl, b64url, codeFromRedirect, money, parseRpc, pkce, pnlRows, toolJson, toolText } from "./c0mpute.js";
 
 describe("c0mpute extension helpers", () => {
   test("PKCE S256 challenge is the base64url sha256 of the verifier", async () => {
@@ -42,5 +42,33 @@ describe("c0mpute extension helpers", () => {
   test("tool and protocol errors throw", () => {
     expect(() => toolText({ result: { isError: true, content: [{ type: "text", text: "no such node" }] } })).toThrow("no such node");
     expect(() => toolText({ error: { code: -32001, message: "Sign in" } })).toThrow("Sign in");
+  });
+
+  test("profit and loss rows: own usage is never revenue, a loss is called a loss", () => {
+    const rows = pnlRows({
+      operator: { cost_usd: 63, customer_revenue_usd: 0.8, own_house_usage_usd: 390, fee_usd: 0.04, fee_status: "charged", net_usd: -62.24, unattributed_usd: 12 },
+      buyer: { total_spend_usd: 4, recorded_spend_usd: 1, to_own_nodes_usd: 1, balance_usd: 9.5 },
+      combined_net_usd: -65.29,
+    });
+    const by = Object.fromEntries(rows.map((r) => [r.label, r]));
+    expect(by.cost.value).toBe("$63.00");
+    expect(by["customer revenue"].value).toBe("$0.80");
+    expect(by["own and house usage (not revenue)"].value).toBe("$390.00");
+    expect(by.loss).toEqual({ label: "loss", value: "$62.24", tone: "loss" });
+    expect(by["unattributed credits (not revenue)"].value).toBe("$12.00");
+    expect(by.spent.value).toBe("$4.00");
+    expect(by["operator and buyer together: loss"].tone).toBe("loss");
+    expect(rows.some((r) => /earn/i.test(r.label))).toBe(false);
+  });
+
+  test("a missing cost is 'cost not set', and an uncharged fee says so", () => {
+    const rows = pnlRows({ operator: { cost_usd: null, customer_revenue_usd: 0, own_house_usage_usd: 5, fee_usd: 0, fee_status: "not charged yet", net_usd: null, unattributed_usd: 0 }, buyer: null });
+    const by = Object.fromEntries(rows.map((r) => [r.label, r.value]));
+    expect(by.cost).toBe("cost not set");
+    expect(by.net).toBe("cost not set");
+    expect(by.fee).toBe("not charged yet");
+    expect(pnlRows({ operator: null, buyer: null })).toEqual([]);
+    expect(money(null)).toBe("not known");
+    expect(money(-0.004)).toBe("-$0.0040");
   });
 });

@@ -1,4 +1,4 @@
-import { callTool, getAuth, getMode, setMode, signOut, toolJson } from "./c0mpute.js";
+import { callTool, EARNINGS_PAGE, getAuth, getMode, PNL_WINDOWS, pnlRows, setMode, signOut, toolJson } from "./c0mpute.js";
 
 const $ = (id) => document.getElementById(id);
 const status = (text, err = false) => {
@@ -52,6 +52,39 @@ chrome.runtime.onMessage.addListener((m) => {
   if (m?.type === "signed-in") render();
 });
 
+// ── earnings: cost, revenue, profit or loss ──────────────────────────────
+
+let pnlWindow = "30d";
+/** Draw the summary into the P&L card of whichever mode is showing (both share the classes). */
+async function loadPnl() {
+  for (const box of document.querySelectorAll(".pnl")) {
+    box.querySelector(".pnl-windows").innerHTML = PNL_WINDOWS.map((w) => `<button data-window="${w}" aria-pressed="${w === pnlWindow}">${w === "all" ? "all" : w}</button>`).join("");
+    for (const b of box.querySelectorAll("[data-window]")) {
+      b.onclick = () => {
+        pnlWindow = b.dataset.window;
+        loadPnl();
+      };
+    }
+  }
+  const draw = (html) => {
+    for (const el of document.querySelectorAll(".pnl-rows")) el.innerHTML = html;
+  };
+  try {
+    const s = toolJson(await tool("earnings_pnl", { window: pnlWindow }));
+    if (s.text) return draw(`<p class="dim">${esc(s.text)}</p>`);
+    const rows = pnlRows(s);
+    draw(
+      (rows.length
+        ? `<dl class="kv">${rows.map((r) => `<dt>${esc(r.label)}</dt><dd class="${r.tone === "loss" ? "loss" : ""}">${esc(r.value)}</dd>`).join("")}</dl>`
+        : `<p class="dim">No nodes and no spend on this account yet.</p>`) +
+        (s.notes?.length ? `<p class="dim">${s.notes.map(esc).join(" ")}</p>` : "") +
+        `<p><a class="btn" target="_blank" href="${EARNINGS_PAGE}">open the full earnings page</a></p>`,
+    );
+  } catch (e) {
+    draw(`<p class="status err">${esc(e.message)}</p>`);
+  }
+}
+
 // ── modes ────────────────────────────────────────────────────────────────
 
 for (const b of document.querySelectorAll(".modes button")) {
@@ -80,7 +113,7 @@ async function loadUser() {
       ? rs.map((r) => `<div class="card row between"><span>${esc(r.kind)} · ${esc(r.status)}${r.expires_at ? ` · until ${esc(r.expires_at.slice(11, 16))} UTC` : ""}</span>${r.connect ? `<a class="btn" target="_blank" href="${esc(r.connect)}">open</a>` : ""}</div>`).join("")
       : `<p class="dim">No running sessions.</p>`;
   }).catch((e) => ($("rentals").innerHTML = `<p class="dim">${esc(e.message)}</p>`));
-  tool("my_earnings").then((t) => ($("earn").textContent = t)).catch((e) => ($("earn").textContent = e.message));
+  loadPnl();
 }
 
 $("ask").onsubmit = async (e) => {
@@ -113,14 +146,14 @@ async function loadOperator() {
       $("totals").textContent = "";
     } else {
       const on = f.nodes.filter((n) => n.online).length;
-      $("totals").textContent = `${f.nodes.length} nodes · ${on} online · 24h ${usd(f.totals?.earned_usd?.h24)} · 30d ${usd(f.totals?.earned_usd?.d30)}`;
+      $("totals").textContent = `${f.nodes.length} nodes · ${on} online · credited 24h ${usd(f.totals?.earned_usd?.h24)} · 30d ${usd(f.totals?.earned_usd?.d30)}`;
       $("nodes").innerHTML = f.nodes
         .map(
           (n) => `<label class="card node">
             <input type="checkbox" data-node="${esc(n.node)}" ${selected.has(n.node) ? "checked" : ""} />
             <span><span class="dot ${n.online ? "on" : ""}"></span> ${esc(n.label || n.node)}${n.paused ? " · paused" : ""}</span>
             <span class="dim">${esc(n.version ?? "")}</span>
-            <span class="meta">${esc(n.class ?? "")} ${n.cores ? `${n.cores} cores` : ""} ${n.ram_gb ? `${n.ram_gb} GB` : ""} · ${n.jobs_24h ?? 0} jobs 24h · ${usd(n.earned_usd?.h24)} 24h${n.tags?.length ? ` · ${esc(n.tags.join(", "))}` : ""}${n.pending_commands ? ` · ${n.pending_commands} pending` : ""}</span>
+            <span class="meta">${esc(n.class ?? "")} ${n.cores ? `${n.cores} cores` : ""} ${n.ram_gb ? `${n.ram_gb} GB` : ""} · ${n.jobs_24h ?? 0} jobs 24h · ${usd(n.earned_usd?.h24)} credited 24h${n.tags?.length ? ` · ${esc(n.tags.join(", "))}` : ""}${n.pending_commands ? ` · ${n.pending_commands} pending` : ""}</span>
           </label>`,
         )
         .join("");
@@ -130,6 +163,7 @@ async function loadOperator() {
     $("nodes").innerHTML = `<p class="status err">${esc(e.message)}</p>`;
   }
   tool("fleet_earnings").then((t) => ($("fleetEarn").textContent = t)).catch((e) => ($("fleetEarn").textContent = e.message));
+  loadPnl();
 }
 
 for (const b of document.querySelectorAll("#bulk [data-act]")) {

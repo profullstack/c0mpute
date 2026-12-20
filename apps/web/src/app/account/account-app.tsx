@@ -235,8 +235,8 @@ export function AccountApp({ connected }: { secure: boolean; connected: string |
         )}
         {acct.nodes && (
           <p>
-            Nodes earned (buyer-agreed, before the 5% fee): 24h <b>{usd(acct.nodes.totals.earned_usd.h24)}</b> · 30 days <b>{usd(acct.nodes.totals.earned_usd.d30)}</b> · all{" "}
-            <b>{usd(acct.nodes.totals.earned_usd.all)}</b>. Details on <a href="/dashboard/nodes">your node dashboard</a>.
+            Nodes were credited (buyer-agreed prices, before the 5% fee, including jobs you bought yourself): 24h <b>{usd(acct.nodes.totals.earned_usd.h24)}</b> · 30 days <b>{usd(acct.nodes.totals.earned_usd.d30)}</b> · all{" "}
+            <b>{usd(acct.nodes.totals.earned_usd.all)}</b>. Details on <a href="/dashboard/nodes">your node dashboard</a>; revenue and profit or loss on <a href="/dashboard/earnings">earnings</a>.
           </p>
         )}
         <p>

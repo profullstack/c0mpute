@@ -88,6 +88,55 @@ export function toolJson(text) {
   }
 }
 
+// ── earnings: cost, revenue, profit or loss ──────────────────────────────
+
+export const PNL_WINDOWS = ["24h", "7d", "30d", "all"];
+export const EARNINGS_PAGE = `${SITE}/dashboard/earnings`;
+
+/** Dollars as the panel shows them; null means the server could not establish the figure. */
+export function money(n) {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "not known";
+  if (n === 0) return "$0";
+  const a = Math.abs(n);
+  return `${n < 0 ? "-" : ""}$${a < 0.01 ? a.toPrecision(2) : a.toFixed(2)}`;
+}
+
+/**
+ * The rows the panel shows for the `earnings_pnl` tool's summary (the same
+ * document as GET /api/v1/earnings and c0mpute.com/dashboard/earnings).
+ * Each row: { label, value, tone } with tone "loss" for a negative net.
+ * Own and house usage is always labelled "not revenue"; a missing cost is
+ * "cost not set", never $0.
+ */
+export function pnlRows(summary) {
+  const rows = [];
+  const op = summary?.operator;
+  if (op) {
+    const net = op.net_usd;
+    rows.push(
+      { label: "cost", value: op.cost_usd === null || op.cost_usd === undefined ? "cost not set" : money(op.cost_usd) },
+      { label: "customer revenue", value: money(op.customer_revenue_usd) },
+      { label: "own and house usage (not revenue)", value: money(op.own_house_usage_usd) },
+      { label: "fee", value: op.fee_status === "charged" ? money(op.fee_usd) : "not charged yet" },
+      typeof net === "number"
+        ? { label: net < 0 ? "loss" : "net", value: money(net < 0 ? -net : net), tone: net < 0 ? "loss" : "net" }
+        : { label: "net", value: "cost not set" },
+    );
+    if (op.unattributed_usd > 0) rows.push({ label: "unattributed credits (not revenue)", value: money(op.unattributed_usd) });
+  }
+  const b = summary?.buyer;
+  if (b) {
+    rows.push({ label: "spent", value: money(typeof b.total_spend_usd === "number" ? b.total_spend_usd : b.recorded_spend_usd) });
+    if (b.to_own_nodes_usd > 0) rows.push({ label: "of which to your own nodes", value: money(b.to_own_nodes_usd) });
+    if (typeof b.balance_usd === "number") rows.push({ label: "balance", value: money(b.balance_usd) });
+  }
+  if (op && b && typeof summary.combined_net_usd === "number") {
+    const c = summary.combined_net_usd;
+    rows.push({ label: c < 0 ? "operator and buyer together: loss" : "operator and buyer together: net", value: money(Math.abs(c)), tone: c < 0 ? "loss" : "net" });
+  }
+  return rows;
+}
+
 // ── storage ──────────────────────────────────────────────────────────────
 
 const store = () => globalThis.chrome?.storage?.local;

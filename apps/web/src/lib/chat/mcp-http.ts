@@ -34,6 +34,8 @@ import { chatMosh } from "@/lib/mosh/server";
 
 import type { currentUser } from "@/lib/chat/server";
 import { withMcpOAuthMetadata } from "@/lib/plugin/full-mcp";
+import { earningsService } from "@/lib/earnings/pnl-server";
+import { parseWindow, summarize } from "@/lib/earnings/pnl";
 
 type AuthorizedUser = NonNullable<Awaited<ReturnType<typeof currentUser>>>;
 
@@ -88,11 +90,15 @@ function networkDeps(user: { id: string; name: string | null; did: string | null
 }
 
 /** Fleet tools for this caller: the same actions as POST /api/v1/fleet/actions, audit-logged as "mcp". */
-function fleetDeps(user: { coinpay_sub: string | null; did: string | null; name: string | null }) {
+function fleetDeps(user: { id: string; coinpay_sub: string | null; did: string | null; name: string | null }) {
   return {
     site: siteUrl(),
     fleet: (userId: string) => fleetFor(userId),
     account: async () => ({ coinpay: !!user.coinpay_sub, did: user.did, name: user.name, sign_in: null }),
+    earnings: async (window: unknown, detail: boolean) => {
+      const doc = await earningsService().doc({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }, parseWindow(typeof window === "string" ? window : null));
+      return detail ? doc : summarize(doc);
+    },
     action: async (userId: string, body: { action: string; nodes?: unknown; tag?: unknown; all?: unknown; args?: Record<string, unknown> }) => {
       if (!isFleetAction(body.action)) return { error: "action: pause, resume, update, restart, models, house-models, uncensored, hosting, storage, name, rename, tag, untag, set-tags, cost or unlink" };
       const f = await fleetFor(userId);

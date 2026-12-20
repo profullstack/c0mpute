@@ -41,6 +41,28 @@ export const EARNINGS_SCHEMA = [
   `CREATE INDEX IF NOT EXISTS idx_operator_nodes_node ON operator_nodes(node)`,
 ];
 
+/**
+ * Columns added after the tables shipped (earnings page, /dashboard/earnings).
+ * Each runs at the store's first use after a deploy; "duplicate column" means
+ * it already ran.
+ *
+ * node_jobs.buyer_peer / billed_elsewhere: who the aggregator says bought the
+ * job (only sent when the accept was signed by that peer) and whether another
+ * system bills it. Rows filed before these columns keep NULL: their buyer was
+ * never stored, so they stay unattributed.
+ *
+ * operator_nodes.cost_usd_per_month / cost_note / cost_updated_at: what the
+ * operator says the node costs. cost_usd_per_hour (already there) is the
+ * optional hourly rate on top of the monthly figure.
+ */
+export const EARNINGS_MIGRATIONS = [
+  `ALTER TABLE node_jobs ADD COLUMN buyer_peer TEXT`,
+  `ALTER TABLE node_jobs ADD COLUMN billed_elsewhere INTEGER`,
+  `ALTER TABLE operator_nodes ADD COLUMN cost_usd_per_month REAL`,
+  `ALTER TABLE operator_nodes ADD COLUMN cost_note TEXT`,
+  `ALTER TABLE operator_nodes ADD COLUMN cost_updated_at TEXT`,
+];
+
 /** One credited job as an aggregator's `GET /jobs` lists it. */
 export interface AggregatorJob {
   job_id: string;
@@ -74,8 +96,25 @@ export interface OperatorNode {
   label: string | null;
   class: string | null;
   cost_usd_per_hour: number | null;
+  /** Monthly cost in USD (rent, power, hardware amortisation). Null or absent: not set. */
+  cost_usd_per_month?: number | null;
+  cost_note?: string | null;
   via: ClaimVia;
   created_at: string;
+}
+
+/** A month as cloud providers bill it, for $/month -> $/hour. */
+export const COST_HOURS_PER_MONTH = 730;
+
+/**
+ * What a node costs per hour, all in: the monthly figure spread over a month
+ * plus the hourly rate. Null when neither is set (cost not set, never $0).
+ */
+export function costPerHour(c: { cost_usd_per_hour?: number | null; cost_usd_per_month?: number | null }): number | null {
+  const month = c.cost_usd_per_month ?? null;
+  const hour = c.cost_usd_per_hour ?? null;
+  if (month === null && hour === null) return null;
+  return (month ?? 0) / COST_HOURS_PER_MONTH + (hour ?? 0);
 }
 
 /** Sums for one node, workload type and time bucket. */
@@ -92,6 +131,8 @@ export interface JobBucketRow {
 export const MAX_CLAIMS = 500;
 /** Highest running cost we accept for one node ($/hour): an H100 rents for a few. */
 export const MAX_COST_PER_HOUR = 1_000;
+/** Highest monthly cost we accept for one node. */
+export const MAX_COST_PER_MONTH = MAX_COST_PER_HOUR * COST_HOURS_PER_MONTH;
 
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]+$/;
 
@@ -140,6 +181,13 @@ export function createEarningsStore(sql: Sql) {
   const init = () =>
     (ready ??= (async () => {
       for (const q of EARNINGS_SCHEMA) await sql.run(q);
+      for (const q of EARNINGS_MIGRATIONS) {
+        try {
+          await sql.run(q);
+        } catch (e) {
+          if (!/duplicate column/i.test(String((e as Error).message))) throw e;
+        }
+      }
     })().catch((e) => {
       ready = null;
       throw e;
@@ -151,6 +199,8 @@ export function createEarningsStore(sql: Sql) {
     label: (r.label as string) ?? null,
     class: (r.class as string) ?? null,
     cost_usd_per_hour: r.cost_usd_per_hour == null ? null : Number(r.cost_usd_per_hour),
+    cost_usd_per_month: r.cost_usd_per_month == null ? null : Number(r.cost_usd_per_month),
+    cost_note: r.cost_note == null ? null : String(r.cost_note),
     via: String(r.via) as ClaimVia,
     created_at: String(r.created_at),
   });
@@ -162,14 +212,15 @@ export function createEarningsStore(sql: Sql) {
     /** File jobs; ones already filed (by id) are left as they are. */
     async recordJobs(jobs: AggregatorJob[]): Promise<void> {
       await init();
-      // 6 params a row; stay far under SQLite's bound-parameter limit.
+      // 8 params a row; stay far under SQLite's bound-parameter limit.
       for (let i = 0; i < jobs.length; i += 100) {
         const chunk = jobs.slice(i, i + 100);
         await sql.run(
-          `INSERT OR IGNORE INTO node_jobs (job_id, node, type, completed_at, busy_s, paid_usd) VALUES ${chunk
-            .map(() => "(?, ?, ?, ?, ?, ?)")
+          `INSERT OR IGNORE INTO node_jobs (job_id, node, type, completed_at, busy_s, paid_usd, buyer_peer, billed_elsewhere) VALUES ${chunk
+            .map(() => "(?, ?, ?, ?, ?, ?, ?, ?)")
             .join(", ")}`,
-          chunk.flatMap((j) => [j.job_id, j.node, j.type, j.completed_at_ms, j.busy_s, j.paid_usd]),
+          // The buyer is kept so each earning can be classed by who bought it (./pnl.ts).
+          chunk.flatMap((j) => [j.job_id, j.node, j.type, j.completed_at_ms, j.busy_s, j.paid_usd, j.buyer ?? null, j.billed_elsewhere === true ? 1 : 0]),
         );
       }
     },
@@ -323,9 +374,32 @@ export function createEarningsStore(sql: Sql) {
           params.push(patch[k] ?? null);
         }
       }
+      // This older call states the whole cost as one hourly figure, so a monthly
+      // figure set on the earnings page must not be added on top of it.
+      if ("cost_usd_per_hour" in patch) sets.push(`cost_usd_per_month = NULL`, `cost_updated_at = '${now()}'`);
       const found = (await sql.all(`SELECT node FROM operator_nodes WHERE user_id = ? AND node = ?`, [userId, node])).length > 0;
       if (!found) return false;
       if (sets.length) await sql.run(`UPDATE operator_nodes SET ${sets.join(", ")} WHERE user_id = ? AND node = ?`, [...params, userId, node]);
+      return true;
+    },
+
+    /**
+     * Set what a node costs: a monthly figure, an optional hourly rate on top
+     * and an optional note. Null clears a field. False when the node is not on
+     * this account (the caller checks that first; nothing is written).
+     */
+    async setCost(userId: string, node: string, cost: { monthly_usd: number | null; hourly_usd: number | null; note: string | null }): Promise<boolean> {
+      await init();
+      const found = (await sql.all(`SELECT node FROM operator_nodes WHERE user_id = ? AND node = ?`, [userId, node])).length > 0;
+      if (!found) return false;
+      await sql.run(`UPDATE operator_nodes SET cost_usd_per_month = ?, cost_usd_per_hour = ?, cost_note = ?, cost_updated_at = ? WHERE user_id = ? AND node = ?`, [
+        cost.monthly_usd,
+        cost.hourly_usd,
+        cost.note,
+        now(),
+        userId,
+        node,
+      ]);
       return true;
     },
 
