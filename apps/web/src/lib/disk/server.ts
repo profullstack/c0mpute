@@ -7,6 +7,7 @@ import { RANGES, type RangeKey } from "../earnings/report";
 import { getNodesPayload, type NodeRow } from "../nodes";
 import { buildDiskReport, type DiskReport, type LiveApp, type LiveSite, type MySite } from "./report";
 import { appUsageStore, diskStore, gatewayUrls } from "./recorder";
+import { createFlight } from "./flight";
 import type { SiteClaim } from "./store";
 
 export { diskStore };
@@ -77,7 +78,18 @@ export interface DiskDashboard extends DiskReport {
   claims: SiteClaim[];
 }
 
-export async function diskDashboardFor(user: { id: string }, range: RangeKey, now = Date.now()): Promise<DiskDashboard> {
+const flight = createFlight<DiskDashboard>();
+
+/**
+ * The disk report for one account and range. Polls that overlap (two tabs, or a
+ * build slower than the poll) share one build, and only a couple of accounts'
+ * reports are built at once: see ./flight.
+ */
+export function diskDashboardFor(user: { id: string }, range: RangeKey, now = Date.now()): Promise<DiskDashboard> {
+  return flight(`${user.id}:${range}`, () => buildDiskDashboard(user, range, now));
+}
+
+async function buildDiskDashboard(user: { id: string }, range: RangeKey, now: number): Promise<DiskDashboard> {
   const store = diskStore();
   const from = now - RANGES[range].ms;
   const [claims, pushes, nodes, board, live, apps, historyFrom] = await Promise.all([
