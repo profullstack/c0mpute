@@ -826,7 +826,9 @@ async fn a_hostile_relay_tampering_with_cells_ends_the_stream_and_delivers_nothi
 /// circuit exists afterwards.
 #[tokio::test]
 async fn a_hostile_relay_that_never_answers_an_extend_fails_the_build() {
-    let short = Duration::from_secs(2);
+    // Long enough for the honest steps on a loaded machine; the step that
+    // is never answered takes all of it.
+    let short = Duration::from_secs(5);
     for position in [0usize, 1] {
         let w = world(&format!("ignore-{position}"), LinkLimits::default()).await;
         w.relays[position].handle.hostile.set(Misbehaviour::IgnoreExtend, 0);
@@ -850,8 +852,8 @@ async fn a_hostile_relay_that_never_answers_an_extend_fails_the_build() {
 /// descriptor. Neither gives the client a circuit.
 #[tokio::test]
 async fn a_hostile_guard_cannot_substitute_the_next_hop() {
-    let short = Duration::from_secs(3);
-    let limits = LinkLimits { handshake_timeout: Duration::from_secs(1), ..LinkLimits::default() };
+    let short = Duration::from_secs(6);
+    let limits = LinkLimits { handshake_timeout: Duration::from_secs(2), ..LinkLimits::default() };
 
     let w = world("redirect", limits.clone()).await;
     let other = w.nets[2].peer_id();

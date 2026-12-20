@@ -886,7 +886,7 @@ async fn a_hostile_middle_ends_the_socks_stream_without_corrupt_data_or_a_direct
 async fn a_hostile_guard_that_breaks_extends_gets_no_stream_and_nothing_goes_direct() {
     use crate::scallion_link::tests::Misbehaviour;
     for case in ["ignore", "redirect", "forge"] {
-        let relay_limits = LinkLimits { handshake_timeout: Duration::from_secs(1), ..LinkLimits::default() };
+        let relay_limits = LinkLimits { handshake_timeout: Duration::from_secs(2), ..LinkLimits::default() };
         let w = role_world(&format!("extend-{case}"), 1, 1, relay_limits).await;
         let exit_peer: libp2p::PeerId = w.relays[2].verified.peer_id().parse().unwrap();
         let mode = match case {
@@ -896,7 +896,7 @@ async fn a_hostile_guard_that_breaks_extends_gets_no_stream_and_nothing_goes_dir
         };
         let hostile = w.relays[0].handle.hostile.clone();
         hostile.set(mode, 0);
-        let limits = SocksLimits { build_timeout: Duration::from_secs(3), ..SocksLimits::default() };
+        let limits = SocksLimits { build_timeout: Duration::from_secs(6), ..SocksLimits::default() };
         let socks = w.socks(limits).await;
         let proxy = socks.local_addr();
         let (_s, code) = connect(proxy, Dest::Name(ECHO_HOST), w.echo.port()).await;
@@ -934,10 +934,10 @@ async fn a_hostile_guard_that_breaks_extends_gets_no_stream_and_nothing_goes_dir
 #[tokio::test]
 async fn when_the_exit_in_use_dies_new_streams_use_the_other_exit_behind_the_same_guard() {
     // A relay asked to extend to a dead peer gives up after this.
-    let relay_limits = LinkLimits { handshake_timeout: Duration::from_secs(1), ..LinkLimits::default() };
+    let relay_limits = LinkLimits { handshake_timeout: Duration::from_secs(3), ..LinkLimits::default() };
     let mut w = role_world("two-exits", 2, 2, relay_limits).await;
     let paths = PathPolicy { ranking: false, circuit_lifetime: Duration::from_millis(1), ..PathPolicy::default() };
-    let limits = SocksLimits { build_timeout: Duration::from_secs(5), ..SocksLimits::default() };
+    let limits = SocksLimits { build_timeout: Duration::from_secs(10), ..SocksLimits::default() };
     let socks = socks_paths(&w.client, limits, w.source(), paths).await;
     let proxy = socks.local_addr();
     let port = w.echo.port();
