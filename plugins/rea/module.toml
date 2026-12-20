@@ -27,7 +27,7 @@
 [module]
 id          = "rea"
 name        = "REA — reverse engineer anything (binaries, APKs, .NET, Electron, sites)"
-version     = "0.3.201"
+version     = "0.3.202"
 kind        = "workload"
 category    = "security"
 status      = "available"

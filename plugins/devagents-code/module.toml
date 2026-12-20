@@ -12,7 +12,7 @@
 [module]
 id          = "devagents-code"
 name        = "dev.agents Code — planner + parallel coder agents"
-version     = "0.3.201"
+version     = "0.3.202"
 kind        = "service"
 category    = "applications"
 status      = "available"
