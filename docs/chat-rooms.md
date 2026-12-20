@@ -78,6 +78,10 @@ member: 1.15 for two, 1.30 for three. Opening a room or starting a call needs
 a balance of at least $1 (HTTP 402 with `top_up_url` otherwise). An answer is
 charged before it is shown; if the charge fails the answer is not revealed.
 
+Our own accounts (`C0MPUTE_ADMIN_SUBS`, or an Infernet admin) are unmetered,
+as everywhere else on the site: no balance check and no charge. Their
+teammates still pay for what they ask.
+
 Settings: `C0MPUTE_ROOM_MEMBER_SURCHARGE` (0.15), `C0MPUTE_ROOM_MIN_BALANCE_USD`
 (1), `C0MPUTE_ROOM_CALL_AGENT_USD_PER_MIN` (0.15),
 `C0MPUTE_ROOM_CALL_MAX_MINUTES` (120).

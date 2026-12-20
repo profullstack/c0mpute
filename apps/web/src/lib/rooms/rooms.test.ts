@@ -30,7 +30,7 @@ const raj = U("u3", "Raj");
 const outsider = U("u4", "Outsider");
 const T0 = Date.parse("2026-12-20T12:00:00Z");
 
-function setup(o: { balance?: number; call?: boolean; failAgent?: string; noOpenAI?: boolean } = {}) {
+function setup(o: { balance?: number; call?: boolean; failAgent?: string; noOpenAI?: boolean; admins?: string[] } = {}) {
   const sql = memSql();
   let t = T0;
   const now = () => t;
@@ -66,6 +66,7 @@ function setup(o: { balance?: number; call?: boolean; failAgent?: string; noOpen
       return { text: `${agent.name} says hi`, model: agent.model, prompt_tokens: 100, completion_tokens: 50, cost_usd: agent.provider === "c0mpute" ? 0 : 0.01, billed_by_network: agent.provider === "c0mpute" };
     },
     available: (a) => !(o.noOpenAI && a.provider === "openai"),
+    isAdmin: async (u) => (o.admins ?? []).includes(u.id),
     balance: async (u) => balances.get(u.id) ?? null,
     charge: async (u, body) => {
       const bal = balances.get(u.id) ?? 0;
@@ -505,5 +506,34 @@ describe("a server without an OpenAI key", () => {
     expect(await fails(svc.create(john, { name: "x", agents: ["chatgpt", "claude"] }))).toBe("409 agent_unavailable");
     expect(await fails(svc.update(john, room.id, { agents: ["claude", "chatgpt"] }))).toBe("409 agent_unavailable");
     expect((await svc.update(john, room.id, { agents: ["claude", "c0mpute"] })).agents.map((a) => a.id)).toEqual(["claude", "c0mpute"]);
+  });
+});
+
+describe("our own accounts are unmetered", () => {
+  test("an admin with an empty balance opens a room, gets answers and runs a call, and is charged nothing", async () => {
+    const { svc, drain, charges, advance, gc } = setup({ balance: 0, admins: ["u1"] });
+    const room = await svc.create(john, { name: "Launch" });
+    const r = await svc.post(john, room.id, { content: "hello" });
+    expect(r.notice).toBeNull();
+    expect(r.pending.length).toBe(2);
+    await drain();
+    expect((await svc.messages(john, room.id)).messages.slice(-2).map((m) => m.status)).toEqual(["done", "done"]);
+    await svc.startCall(john, room.id, {});
+    advance(3 * 60_000 + 1000);
+    await svc.sweepCalls();
+    expect((await svc.get(john, room.id)).call).not.toBeNull();
+    await svc.stopCall(john, room.id);
+    expect(gc.closed).toEqual(["4821"]);
+    expect(charges).toEqual([]);
+  });
+
+  test("a teammate of an admin still pays for what they ask", async () => {
+    const { svc, drain, charges, grid } = setup({ balance: 0, admins: ["u1"] });
+    const room = await svc.create(john, { name: "Launch" });
+    await grid.addMember("u1", room.org.id, "u2", "member");
+    await svc.join(ann, room.id);
+    await svc.post(ann, room.id, { content: "@claude hi" });
+    await drain();
+    expect(charges.map((c) => c.user)).toEqual(["u2"]);
   });
 });

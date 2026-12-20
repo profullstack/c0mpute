@@ -58,6 +58,8 @@ export type RoomServiceDeps = {
   /** The person's spendable balance in USD, or null when it cannot be read. */
   balance: (user: RoomUser) => Promise<number | null>;
   charge: (user: RoomUser, body: { idem_key: string; kind: string; cost_usd: number; meta: Record<string, unknown> }) => Promise<ChargeOutcome>;
+  /** One of our own accounts (C0MPUTE_ADMIN_SUBS or an Infernet admin): unmetered, as in the rest of the site. */
+  isAdmin?: (user: RoomUser) => Promise<boolean>;
   /** Can this participant answer on this server (its provider has a key)? */
   available: (agent: RoomAgent) => boolean;
   mail: Mailer;
@@ -99,8 +101,11 @@ export function createRoomService(d: RoomServiceDeps) {
 
   const paymentRequired = (message: string) => new RoomError(402, "insufficient_balance", message, { top_up_url: d.topUpUrl });
 
-  /** Rooms are paid: the person must be billable and funded. */
+  const admin = async (user: RoomUser) => (user.coinpay_sub && d.isAdmin ? await d.isAdmin(user).catch(() => false) : false);
+
+  /** Rooms are paid: the person must be billable and funded. Our own accounts are unmetered. */
   async function requireFunds(user: RoomUser, what: string): Promise<number> {
+    if (await admin(user)) return Number.POSITIVE_INFINITY;
     if (!user.coinpay_sub) throw new RoomError(402, "no_billing_account", `${what} is a paid feature: sign in with CoinPay so it can be charged to your balance`, { top_up_url: d.topUpUrl });
     const bal = await d.balance(user).catch(() => null);
     if (bal == null) throw new RoomError(503, "billing_unavailable", "your balance could not be read; try again in a moment");
@@ -176,7 +181,7 @@ export function createRoomService(d: RoomServiceDeps) {
       const text = out.text.trim();
       if (!text) throw new Error("the model returned nothing");
       let charged = 0;
-      if (!out.billed_by_network) {
+      if (!out.billed_by_network && !(await admin(asker))) {
         charged = answerChargeUsd(out.cost_usd, { markup: cfg.markup, members: size, surcharge: cfg.memberSurcharge });
         const c = await d.charge(asker, {
           idem_key: `room:${room.id}:${pendingId}`.slice(0, 200),
@@ -242,7 +247,7 @@ export function createRoomService(d: RoomServiceDeps) {
     const size = await teamSize(room.org_id);
     const cost = callChargeUsd(minutes, call.agents.length, { perAgentMinute: cfg.callAgentUsdPerMin, members: size, surcharge: cfg.memberSurcharge });
     const next = { ...call, billed_minutes: due };
-    if (cost <= 0) return { call: next, ok: true };
+    if (cost <= 0 || (await admin(starter))) return { call: next, ok: true };
     const c = await d.charge(starter, {
       idem_key: `roomcall:${room.id}:${call.code}:${call.started_at}:${due}`.slice(0, 200),
       kind: CALL_KIND,
@@ -380,7 +385,7 @@ export function createRoomService(d: RoomServiceDeps) {
       if (who.length) {
         let reason = "";
         if (!user.coinpay_sub) reason = `${display(user)} has no billing account, so the AI participants did not answer. Sign in with CoinPay to ask them.`;
-        else {
+        else if (!(await admin(user))) {
           const bal = await d.balance(user).catch(() => null);
           if (bal != null && bal <= 0.01) reason = `${display(user)}'s balance is empty, so the AI participants did not answer. Top it up: ${d.topUpUrl}`;
         }

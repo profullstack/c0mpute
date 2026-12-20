@@ -9,7 +9,7 @@ import { billingSubject } from "../chat/billed-subject";
 import { streamChatText } from "../chat/completions";
 import { convoKey } from "../chat/convo-store";
 import { pluginKey } from "../chat/plugin-store";
-import { cloudSql, currentUser, env, infernetFor, json, rateLimit, sameOrigin, siteUrl, store, unauthorized } from "../chat/server";
+import { balanceFor, cloudSql, currentUser, env, infernetFor, json, rateLimit, sameOrigin, siteUrl, store, unauthorized } from "../chat/server";
 import { gridStore } from "../grid/server";
 import { createInviteStore, type InviteStore } from "../grid/invites";
 import { inviteMailer } from "../grid/invite-mail";
@@ -85,6 +85,13 @@ export const roomService = (): RoomService =>
       invites: inviteStore(),
       generate,
       available: (a) => a.provider === "c0mpute" || !!env(a.provider === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"),
+      // Our own accounts, as rentals and the marketer define them: C0MPUTE_ADMIN_SUBS or an Infernet admin.
+      isAdmin: async (u) => {
+        if (!u.coinpay_sub) return false;
+        if (env("C0MPUTE_ADMIN_SUBS").split(",").map((x) => x.trim()).includes(u.coinpay_sub)) return true;
+        const b = (await balanceFor(u.coinpay_sub)) as { admin?: unknown } | null;
+        return b?.admin === true;
+      },
       balance: async (u) => (u.coinpay_sub ? text.balance(u.coinpay_sub) : null),
       charge: async (u, body) => (u.coinpay_sub ? text.charge(u.coinpay_sub, body) : { charged: false as const, reason: "no_billing_account", balance_usd: null }),
       mail: (m) => inviteMailer()(m),
