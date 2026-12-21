@@ -192,13 +192,16 @@ export class Stats {
   }
 
   /** Learned wait for the first token (queue, auction, model load), ms. */
-  waitMs(model: string, now = Date.now()): number | undefined {
+  waitMs(model: string, now = Date.now(), rest = DEFAULT_WAIT_MS): number | undefined {
     const h = this.health.get(model);
     if (h?.waitMs === undefined) return undefined;
-    // A queue seen a while ago is a guess: it fades back to the default, so a
-    // model that waited once is tried again instead of being avoided for good.
+    // A queue seen a while ago is a guess: it fades back to `rest`, what the
+    // caller would assume for a model nobody has timed, so a model that waited
+    // once is tried again instead of being avoided for good. Fading to the
+    // bare default made a model that had waited 31 s look instant two hours
+    // later, ahead of ones never timed (2026-12-21).
     if (!h.lastAt || now <= h.lastAt) return h.waitMs;
-    return DEFAULT_WAIT_MS + (h.waitMs - DEFAULT_WAIT_MS) * Math.pow(0.5, (now - h.lastAt) / WAIT_HALF_LIFE_MS);
+    return rest + (h.waitMs - rest) * Math.pow(0.5, (now - h.lastAt) / WAIT_HALF_LIFE_MS);
   }
 }
 

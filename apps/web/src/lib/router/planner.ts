@@ -143,7 +143,7 @@ export function viewModels(models: ModelProfile[], f: Features, stats: Stats, op
       const thinks = m.tags.includes("reasoning") && f.category !== "math" && f.category !== "reasoning";
       const mOut = thinks ? out * 3 : out;
       const costUsd = (f.promptTokens * m.priceIn + mOut * m.priceOut) / 1e6;
-      const latencyMs = (stats.waitMs(m.id, now) ?? untimedWaitMs(m)) + mOut * speedMsPerToken(m, stats) + f.promptTokens * 0.15;
+      const latencyMs = (stats.waitMs(m.id, now, untimedWaitMs(m)) ?? untimedWaitMs(m)) + mOut * speedMsPerToken(m, stats) + f.promptTokens * 0.15;
       return { m, p, costUsd, latencyMs };
     })
     .sort((a, b) => b.p - a.p || a.costUsd - b.costUsd || a.m.id.localeCompare(b.m.id));

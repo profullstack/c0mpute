@@ -233,6 +233,11 @@ export async function streamChatText(
      */
     minTokensPerSec?: number;
     slowAfterMs?: number;
+    /**
+     * Give up before the first token when the network says the node needs
+     * longer than this ("running on a node (about 64 s)"). Off when unset.
+     */
+    maxEtaSec?: number;
   } = {},
 ): Promise<StreamedText> {
   const idle = new AbortController();
@@ -304,6 +309,7 @@ export async function streamChatText(
     let finishReason: string | undefined;
     let usage: StreamedText["usage"];
     let firstPieceAt = 0;
+    let tooLong: LongEtaError | null = null;
     const result = (): StreamedText => ({ text, model, finishReason, usage, ...(firstPieceAt ? { genMs: Date.now() - firstPieceAt, firstTokenMs: firstPieceAt - sentAt } : {}) });
     for (;;) {
       const { done, value } = await reader.read();
@@ -320,8 +326,16 @@ export async function streamChatText(
         if (line.startsWith(": status")) {
           try {
             const s = JSON.parse(line.slice(8).trim()) as { message?: unknown };
-            if (typeof s.message === "string" && s.message) opts.onStatus?.(s.message);
+            if (typeof s.message === "string" && s.message) {
+              const eta = !started && opts.maxEtaSec ? quotedEtaSec(s.message) : null;
+              if (eta !== null && eta > opts.maxEtaSec!) tooLong = new LongEtaError(eta);
+              else opts.onStatus?.(s.message);
+            }
           } catch {}
+          if (tooLong) {
+            idle.abort(tooLong);
+            throw tooLong;
+          }
           continue;
         }
         if (line.startsWith(": route ")) {
@@ -385,12 +399,33 @@ export class SlowNodeError extends DOMException {
   }
 }
 
+/** The node that took the job quoted a longer run than the caller will wait for. */
+export class LongEtaError extends DOMException {
+  constructor(readonly etaSec: number) {
+    super(`the node that took this quoted about ${etaSec} s`, "TimeoutError");
+  }
+}
+
+/** Seconds in the network's "running on a node (about 64 s)" / "(about 1:05 left)" status, or null. */
+export function quotedEtaSec(message: string): number | null {
+  if (!/running on a node/i.test(message)) return null;
+  const clock = message.match(/about (\d+):(\d{2})/);
+  if (clock) return Number(clock[1]) * 60 + Number(clock[2]);
+  const secs = message.match(/about (\d+) ?s\b/);
+  if (secs) return Number(secs[1]);
+  const mins = message.match(/about (\d+) ?min/);
+  return mins ? Number(mins[1]) * 60 : null;
+}
+
+/** A quoted run longer than this sends the turn to the next model at once, when there is one. */
+export const CHAIN_MAX_ETA_SEC = 25;
+
 /** How long a node may write before its pace is judged. */
 export const SLOW_AFTER_MS = 20_000;
 /** Slower than this (tokens a second) and another model is tried, when there is one. */
 export const MIN_TOKENS_PER_SEC = 2;
 /** How long a model with another behind it may take to write its first token. */
-export const CHAIN_FIRST_TOKEN_MS = 75_000;
+export const CHAIN_FIRST_TOKEN_MS = 40_000;
 
 /** Worth trying another model: the network or the node failed, not the request. */
 function retryable(e: unknown): boolean {
@@ -432,17 +467,25 @@ export async function streamChatTextChain(
               ...opts,
               firstByteMs: Math.min(opts.firstByteMs ?? STEP_FIRST_BYTE_MS, CHAIN_FIRST_TOKEN_MS),
               minTokensPerSec: opts.minTokensPerSec ?? MIN_TOKENS_PER_SEC,
+              maxEtaSec: opts.maxEtaSec ?? CHAIN_MAX_ETA_SEC,
             },
       );
     } catch (e) {
       if (opts.signal?.aborted || last || !retryable(e)) throw e;
       lastError = e;
       try {
-        opts.onFailed?.(model, Date.now() - t0, e instanceof SlowNodeError);
+        // A quoted run counts as that long a wait, not the second it took to hear it.
+        opts.onFailed?.(model, e instanceof LongEtaError ? e.etaSec * 1000 : Date.now() - t0, e instanceof SlowNodeError);
       } catch {
         /* learning never breaks a reply */
       }
-      opts.onStatus?.(e instanceof SlowNodeError ? "that node was too slow; asking a faster one…" : "that model did not answer; asking another…");
+      opts.onStatus?.(
+        e instanceof SlowNodeError
+          ? "that node was too slow; asking a faster one…"
+          : e instanceof LongEtaError
+            ? `that node needs about ${e.etaSec} s; asking a faster one…`
+            : "that model did not answer; asking another…",
+      );
     }
   }
   throw lastError;

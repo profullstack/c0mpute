@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { infernetRouteHeaders, routeJson, SlowNodeError, streamChatText, streamChatTextChain, type Upstream } from "./completions";
+import { infernetRouteHeaders, LongEtaError, quotedEtaSec, routeJson, SlowNodeError, streamChatText, streamChatTextChain, type Upstream } from "./completions";
 
 const enc = new TextEncoder();
 
@@ -179,5 +179,42 @@ describe("genMs: the writing time without the queue", () => {
     expect(r.text).toBe("abc");
     expect(r.genMs).toBeGreaterThanOrEqual(50);
     expect(r.genMs!).toBeLessThan(total - 60);
+  });
+});
+
+describe("a node that quotes a long run (2026-12-21: \"running on a node (about 64 s)\")", () => {
+  const ask = { messages: [{ role: "user" as const, content: "x" }] };
+  const quoting = (secs: string) => sseUpstream([`: status ${JSON.stringify({ message: `running on a node (about ${secs})` })}\n\n`, ...Array.from({ length: 20 }, () => ": ping\n\n"), chunk("slow answer"), "data: [DONE]\n\n"], 15);
+
+  test("the quote is read in seconds, clock and minutes forms", () => {
+    expect(quotedEtaSec("running on a node (about 64 s)")).toBe(64);
+    expect(quotedEtaSec("running on a node (about 0:38 left)")).toBe(38);
+    expect(quotedEtaSec("running on a node (about 2 min)")).toBe(120);
+    expect(quotedEtaSec("waiting for a free inference slot (position 1 of 1)")).toBeNull();
+    expect(quotedEtaSec("a node is writing… 12 tokens")).toBeNull();
+  });
+
+  test("with a limit set the call ends at once; without one it waits", async () => {
+    const t0 = Date.now();
+    const e = await streamChatText(quoting("64 s"), ask, { maxEtaSec: 25 }).catch((x) => x);
+    expect(e).toBeInstanceOf(LongEtaError);
+    expect(Date.now() - t0).toBeLessThan(200);
+    expect((await streamChatText(quoting("64 s"), ask)).text).toBe("slow answer");
+    expect((await streamChatText(quoting("12 s"), ask, { maxEtaSec: 25 })).text).toBe("slow answer");
+  });
+
+  test("the chain moves on at once and reports the quoted time as the wait", async () => {
+    const up: Upstream = (path, init) => (JSON.parse(String(init?.body)).model === "queued" ? quoting("64 s")(path, init) : sseUpstream([chunk("quick"), "data: [DONE]\n\n"])(path, init));
+    const failed: [string, number, boolean][] = [];
+    const notes: string[] = [];
+    const t0 = Date.now();
+    const r = await streamChatTextChain(up, ask, ["queued", "warm"], { onFailed: (m, ms, slow) => failed.push([m, ms, slow]), onStatus: (m) => notes.push(m) });
+    expect(r.text).toBe("quick");
+    expect(Date.now() - t0).toBeLessThan(300);
+    expect(failed).toEqual([["queued", 64_000, false]]);
+    expect(notes.some((n) => /about 64 s; asking a faster one/.test(n))).toBe(true);
+    // The last model in the list is waited for, whatever it quotes.
+    expect((await streamChatTextChain(up, ask, ["queued"])).text).toBe("slow answer");
+    expect((await streamChatTextChain((p, i) => quoting("64 s")(p, i), ask, ["a", "b"])).text).toBe("slow answer");
   });
 });
