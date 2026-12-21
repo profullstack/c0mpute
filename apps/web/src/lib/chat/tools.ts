@@ -45,6 +45,8 @@ const TOOL_FAMILIES: RegExp[] = [
   /^eriktonon\/qwen3\.\d+-uncensored:/,
   /^nemotron-3-nano:/,
   /^devstral:/,
+  // Mistral 5 (NemoChonk): Ollama ships it with the tools capability.
+  /^mistral-5-(nano|flash):/,
   /^mistral-nemo/,
   /^mistral-small/,
   /^llama3\.(1|2|3)(:|$)/,

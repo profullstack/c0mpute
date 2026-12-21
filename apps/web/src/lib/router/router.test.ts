@@ -67,6 +67,8 @@ describe("registry", () => {
   test("parses family, size, tags and specialists from ids", () => {
     expect(parseModel("qwen2.5-coder:14b")).toMatchObject({ paramsB: 14, tags: ["coder"] });
     expect(parseModel("qwen4:35b-a3b-q4_K_M")).toMatchObject({ paramsB: 35, context: 1_048_576, tags: ["reasoning"] });
+    expect(parseModel("mistral-5-nano:latest")).toMatchObject({ paramsB: 95, context: 1_048_576 });
+    expect(parseModel("mistral-5-flash:latest")).toMatchObject({ paramsB: 422, context: 1_048_576 });
     expect(parseModel("hf.co/profullstack/Qwen4-35B-A3B-Coder-Distill-GGUF:Q4_K_M")).toMatchObject({ paramsB: 35, context: 1_048_576, tags: ["coder", "reasoning"], specialty: undefined });
     expect(parseModel("huihui_ai/qwen3.5-abliterated:9b").tags).toContain("uncensored");
     expect(parseModel("hf.co/profullstack/tax-guy-agent-GGUF:latest").specialty).toBe("tax");
