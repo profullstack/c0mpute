@@ -20,7 +20,7 @@ export const metadata: Metadata = {
 export const dynamic = "force-dynamic";
 
 const usd = (n: number) => `$${n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
-const priceOf = (t: { free: boolean; price_usd: number; tags: string[] }) => (t.free ? "free" : t.tags.includes("billed-as-chat") ? "as chat" : usd(t.price_usd));
+const priceOf = (t: { free: boolean; price_usd: number; tags: string[] }) => (t.free ? "free" : t.tags.includes("billed-as-chat") ? "as chat" : t.tags.includes("pass-through") ? `2x cost, max ${usd(t.price_usd)}` : usd(t.price_usd));
 const NETWORK = new Set<string>(TOOLKITS.map((k) => k.id));
 
 export default function ToolsPage() {
@@ -108,6 +108,7 @@ c0mpute tools run github.list_repos`}</CodeBlock>
         <h2 className="text-lg font-bold accent">pricing</h2>
         <ul className="list-disc pl-6 text-sm leading-6">
           <li>The c0mpute and Profullstack network tools are free (c0mpute.ask is billed like a chat turn) and do not count against the daily free calls.</li>
+          <li>twocaptcha.solve (reCAPTCHA, hCaptcha, Turnstile and hard image captchas, solved by 2Captcha) is paid only: twice what 2Captcha charges for that solve, no free calls, and it is not included by <code>c0mpute_tools: true</code>; name it to use it.</li>
           <li>The first {FREE_CALLS_PER_DAY} successful tool calls each UTC day are free per c0mpute account, shared across that account&apos;s API keys and MCP sessions.</li>
           <li>A linked-account call (any linked provider, or http.request): {usd(CONNECTION_PRICE_USD)}.</li>
           <li>Instant tools: our cost plus 20% (prices below).</li>

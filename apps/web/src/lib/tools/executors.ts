@@ -12,6 +12,7 @@ import type { NetworkDeps, NetworkUser } from "./toolkits/network";
 
 import { ToolError } from "./errors";
 import { moduleExecutor } from "./providers/run";
+import { solveWith2Captcha } from "./twocaptcha";
 export { ToolError };
 
 export type ExecCtx = {
@@ -29,6 +30,8 @@ export type ExecCtx = {
   network?: NetworkDeps;
   /** The signed-in person a billed network tool (c0mpute.ask) charges; absent for keyless, x402 and app-held keys. */
   user?: NetworkUser;
+  /** A pass-through tool (paid_only) reports what this call actually costs the caller. */
+  setPrice?: (usd: number) => void;
 };
 
 type Args = Record<string, unknown>;
@@ -433,6 +436,13 @@ const instant: Record<string, Exec> = {
     const facts = pick(r, ["url", "final_url", "status", "title", "format", "mime", "width", "height", "full_page", "size", "sha256", "load_event", "timing", "bytes_transferred", "duration_ms", "job_id", "worker_peer_id"]);
     // The image last, so a model reading a cut result still sees the facts.
     return a.include_image === false ? facts : { ...facts, image_base64: r.image_base64 };
+  },
+  async "twocaptcha.solve"(a, ctx) {
+    const apiKey = ctx.env("TWOCAPTCHA_API_KEY");
+    if (!apiKey) throw new ToolError("2Captcha solving is not configured on this server", 503, "unavailable");
+    const r = await solveWith2Captcha(a, { apiKey, net: ctx.net, signal: ctx.signal });
+    ctx.setPrice?.(r.price_usd);
+    return r;
   },
   async "captcha.solve"(a, ctx) {
     const base = ctx.env("C0MPUTE_CAPTCHA_URL").replace(/\/$/, "");

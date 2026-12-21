@@ -11,8 +11,9 @@
 import { oauthEnabled, PROVIDERS, type Provider, type ProviderId } from "./providers";
 import { moduleToolDefs } from "./providers/run";
 import { NETWORK_TOOLS, TOOLKIT_RANK } from "./toolkits/specs";
+import { CAPTCHA_KINDS, TWOCAPTCHA_MAX_USD } from "./twocaptcha";
 
-export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh" | "crawl" | "c0mpute" | "profullstack";
+export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh" | "crawl" | "c0mpute" | "profullstack" | "twocaptcha";
 export type JsonSchema = Record<string, unknown>;
 
 export type ToolSpec = {
@@ -29,6 +30,8 @@ export type ToolSpec = {
   mutating: boolean;
   /** Free: $0, never counts against the daily free calls, needs no account (rate-limited per key or IP). */
   free?: boolean;
+  /** Pass-through: costs us real money per call, so it never uses the daily free calls; price_usd is the most one call costs (the executor sets the actual price). */
+  paid_only?: boolean;
 };
 
 export const CONNECTION_PRICE_USD = 0.001;
@@ -158,6 +161,30 @@ const BASE_TOOLS: ToolSpec[] = [
   }, ["url"]), INSTANT_COST_USD.screenshot, ["web", "screenshot"]),
   // ── third-party providers in lib/tools/providers/ (gitlab, jira, shopify, ... and more github/slack/notion/google) ──
   ...moduleToolDefs().map((d) => conn(d.provider as ProviderId, d.action.action, d.action.description, d.action.params, d.action.write, d.tags)),
+  {
+    name: "twocaptcha.solve",
+    provider: "twocaptcha",
+    description:
+      "Solve a token captcha (reCAPTCHA v2/v3, hCaptcha, Cloudflare Turnstile) for a page, or a hard image captcha, through 2Captcha. Returns the token to submit (g-recaptcha-response, h-captcha-response or cf-turnstile-response) or the image text. Takes 10-120 s. Paid only: twice 2Captcha's price per solve (at most $" + TWOCAPTCHA_MAX_USD + "), no free daily calls; a solve that fails is not charged.",
+    parameters: obj({
+      kind: str("What to solve.", { enum: CAPTCHA_KINDS }),
+      website_url: str("The page the captcha is on (token kinds)."),
+      site_key: str("The captcha's site key: data-sitekey on the widget, or the k= / sitekey= parameter (token kinds)."),
+      invisible: { type: "boolean", description: "reCAPTCHA v2 / hCaptcha: the widget is invisible." },
+      action: str("reCAPTCHA v3 action, or Turnstile data-action."),
+      min_score: { type: "number", description: "reCAPTCHA v3 minimum score, 0.3-0.9 (default 0.3)." },
+      cdata: str("Turnstile data-cdata."),
+      image_base64: str("kind=image: the captcha image as base64."),
+      hint: str("kind=image: a hint for the human solver, e.g. `type the red characters`."),
+      case_sensitive: { type: "boolean", description: "kind=image: the answer is case sensitive." },
+      numeric: str("kind=image: digits or letters only.", { enum: ["digits", "letters"] }),
+    }, ["kind"]),
+    needs_connection: false,
+    price_usd: TWOCAPTCHA_MAX_USD,
+    tags: ["read", "captcha", "pass-through"],
+    mutating: false,
+    paid_only: true,
+  },
   instant("captcha", "solve", "Read an image captcha (text, with an optional charset) or answer a math captcha question on the c0mpute network. Token captchas (reCAPTCHA, hCaptcha, Turnstile) are not solved.", obj({ image_url: str("Public URL of the captcha image."), image_base64: str("Or: the image as base64."), question: str("Or: a math question such as `What is 3 + 4?`."), charset: str("digits, letters, alnum (optional).") }), INSTANT_COST_USD.captcha, ["captcha"]),
 ];
 
@@ -183,6 +210,7 @@ export function toolEnabled(t: ToolSpec, env: Env): boolean {
   const p = (PROVIDERS as Record<string, Provider | undefined>)[t.provider];
   if (p && t.needs_connection && !p.token && p.oauth) return oauthEnabled(p, env);
   if (t.provider === "captcha") return !!env("C0MPUTE_CAPTCHA_URL");
+  if (t.provider === "twocaptcha") return !!env("TWOCAPTCHA_API_KEY");
   if (t.provider === "crawl") return !!(env("C0MPUTE_SCREENSHOT_URL") || env("C0MPUTE_CAPTCHA_URL"));
   return true;
 }
@@ -212,7 +240,8 @@ export function listParam(v: unknown): string[] {
 export function filterTools(tools: ToolSpec[], f: ToolFilter): ToolSpec[] {
   return tools.filter(
     (t) =>
-      (!f.patterns?.length || f.patterns.some((p) => matchesPattern(t.name, p))) &&
+      // A paid-only (pass-through) tool is never picked up by a bare "*": name it ("twocaptcha.*") to opt in.
+      (!f.patterns?.length || f.patterns.some((p) => matchesPattern(t.name, p) && !(t.paid_only && p.trim() === "*"))) &&
       (!f.providers?.length || f.providers.includes(t.provider)) &&
       (!f.tags?.length || f.tags.every((g) => t.tags.includes(g))),
   );
@@ -230,6 +259,7 @@ export function publicTool(t: ToolSpec, env: Env) {
     tags: t.tags,
     mutating: t.mutating,
     free: !!t.free,
+    paid_only: !!t.paid_only,
     status: toolEnabled(t, env) ? "available" : "coming soon",
   };
 }
