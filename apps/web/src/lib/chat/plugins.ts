@@ -8,7 +8,7 @@
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 import * as cp from "@profullstack/chat-plugins";
-import { streamChatTextChain, type ChatRequest, type Upstream } from "./completions";
+import { streamChatTextChain, type ChatRequest, type StreamedText, type Upstream } from "./completions";
 import { contextTokensFromEnv, promptBudget } from "./context-budget";
 import { CONTEXT_SLUG, ContextSession, contextPlugin, contextToolsEnabled, stripLabels } from "./context-tools";
 import { checkPluginUrl, pluginGuard, PluginUrlError } from "./plugin-net";
@@ -673,6 +673,8 @@ export async function runPluginChat(opts: {
   fallbackModels?: string[];
   /** A model was given up on mid-turn (slow: it was answering under the pace floor). */
   modelFailed?: (model: string, ms: number, slow: boolean) => void;
+  /** A model step answered: how long it took and how fast it wrote (the router learns speeds from it). */
+  modelAnswered?: (model: string, call: { ms: number; outTokens: number; genMs?: number; firstTokenMs?: number }) => void;
   /** Tests only: network options for a local MCP server. */
   net?: cp.NetOptions;
   /** Tests only: the money policy for a local URL. */
@@ -694,7 +696,9 @@ export async function runPluginChat(opts: {
   const plugins = await livePlugins(opts.userId, store, opts.emit, net, policy);
   if (!plugins.length && !opts.mosh) {
     opts.status?.("asking a node…");
+    const t0 = Date.now();
     const r = await streamChatTextChain(opts.upstream, opts.req, modelChain(opts), { signal: opts.signal, onStatus: opts.status, onRoute: opts.route, onFailed: opts.modelFailed });
+    answered(opts, r, Date.now() - t0);
     return { text: r.text, model: r.model, stopped: "done" };
   }
   const budget = stepBudget(opts.userId);
@@ -733,6 +737,15 @@ function modelChain(opts: { req: ChatRequest; fallbackModels?: string[] }): stri
   return opts.req.model ? [opts.req.model, ...(opts.fallbackModels ?? [])] : [];
 }
 
+/** Report an answered step; the time covers a failed-over model's wait too, so only the writing speed is exact. */
+function answered(opts: { modelAnswered?: (model: string, call: { ms: number; outTokens: number; genMs?: number; firstTokenMs?: number }) => void }, r: StreamedText, ms: number) {
+  try {
+    opts.modelAnswered?.(r.model, { ms, outTokens: Number(r.usage?.completion_tokens) || Math.ceil(r.text.length / 4), genMs: r.genMs, firstTokenMs: r.firstTokenMs });
+  } catch {
+    /* learning never breaks a reply */
+  }
+}
+
 async function pluginTurn(
   opts: Parameters<typeof runPluginChat>[0],
   store: PluginStoreDb,
@@ -762,6 +775,7 @@ async function pluginTurn(
       .map((m) => ({ role: m.role as "system" | "user" | "assistant", content: typeof m.content === "string" ? m.content : "" }));
     const messages = ctx ? (ctx.view(plain) as typeof plain) : plain;
     opts.status?.("asking a node…");
+    const t0 = Date.now();
     const r = await streamChatTextChain(opts.upstream, { ...opts.req, messages }, chain, {
       signal: opts.signal,
       onStatus: opts.status,
@@ -772,6 +786,7 @@ async function pluginTurn(
         opts.modelFailed?.(m, ms, slow);
       },
     });
+    answered(opts, r, Date.now() - t0);
     model = r.model;
     // Each model step counts toward the account's daily spend cap, at the network's posted price.
     const inTokens = Number(r.usage?.prompt_tokens) || Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4);

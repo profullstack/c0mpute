@@ -23,6 +23,7 @@ export function pluginChatResponse(opts: {
   /** The router's fallbacks for req.model, and where to report a model that was given up on. */
   fallbackModels?: string[];
   modelFailed?: (model: string, ms: number, slow: boolean) => void;
+  modelAnswered?: (model: string, call: { ms: number; outTokens: number; genMs?: number; firstTokenMs?: number }) => void;
   /** Tests only. */
   run?: typeof runPluginChat;
 }) {

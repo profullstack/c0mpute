@@ -123,7 +123,7 @@ export class Router {
    * Learn from an answer the router did not run itself (a streamed
    * single-model reply passed straight through): verify it and count it.
    */
-  observe(model: string, features: Features, text: string, finishReason?: string, call?: { ms: number; outTokens: number }) {
+  observe(model: string, features: Features, text: string, finishReason?: string, call?: { ms: number; outTokens: number; genMs?: number; firstTokenMs?: number }) {
     const v = verify(features, text, finishReason);
     this.stats.recordOutcome(model, features.category, v.pass);
     if (call) this.stats.recordCall(model, { ok: true, ...call });
@@ -134,6 +134,12 @@ export class Router {
   /** A call the router did not run itself failed (streamed pass-through). */
   observeFailure(model: string, ms: number) {
     this.stats.recordCall(model, { ok: false, ms, outTokens: 0 });
+    this.scheduleSave();
+  }
+
+  /** A call the router did not run itself answered: its speed and health count, its quality is not judged. */
+  observeCall(model: string, call: { ms: number; outTokens: number; genMs?: number; firstTokenMs?: number }) {
+    this.stats.recordCall(model, { ok: true, ...call }, this.deps.now?.());
     this.scheduleSave();
   }
 

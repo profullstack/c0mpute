@@ -139,4 +139,4 @@ export type CallFn = (
   model: string,
   messages: Msg[],
   opts: { maxTokens?: number; temperature?: number; signal?: AbortSignal },
-) => Promise<{ text: string; model?: string; finishReason?: string; inTokens?: number; outTokens?: number }>;
+) => Promise<{ text: string; model?: string; finishReason?: string; inTokens?: number; outTokens?: number; /** First token to last, ms. */ genMs?: number; /** Request to first token, ms. */ firstTokenMs?: number }>;

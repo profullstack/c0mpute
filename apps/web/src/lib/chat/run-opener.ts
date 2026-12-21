@@ -81,7 +81,7 @@ export function chatRunOpener(upstreamFor: (subject: string | null) => Upstream,
         const g = await ground(asked, { signal, onStatus: () => {}, namedOnly: true }).catch(() => null);
         if (g) pinned = { ...pinned, messages: groundedMessages(pinned.messages, g) };
       }
-      const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal, mosh: pluginMosh(moshFor(opts, req, cont)), fallbackModels: pin.fallbacks, modelFailed: pin.failed });
+      const res = await pluginChatResponse({ userId: req.userId, upstream, req: pinned, approvals, events: req.body.plugin_events === true, signal, mosh: pluginMosh(moshFor(opts, req, cont)), fallbackModels: pin.fallbacks, modelFailed: pin.failed, modelAnswered: pin.answered });
       return res.body;
     }
     const messages = cont ? continuationMessages(parsed.messages, cont.partial) : parsed.messages;
