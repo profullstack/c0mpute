@@ -47,6 +47,7 @@ const CONTEXT: [RegExp, number][] = [
   [/llama3\.[1-3]/i, 128_000],
   [/gemma3/i, 128_000],
   [/nemotron/i, 128_000],
+  [/mistral-5-/i, 1_048_576],
   [/mistral|mixtral/i, 32_768],
 ];
 
@@ -55,6 +56,8 @@ const UNSIZED_PARAMS_B: [RegExp, number][] = [
   [/^devstral(:latest)?$/, 24],
   [/^codestral(:latest)?$/, 22],
   [/^mistral-small(:latest)?$/, 24],
+  [/^mistral-5-nano(:latest)?$/, 95],
+  [/^mistral-5-flash(:latest)?$/, 422],
   [/^qwq(:latest)?$/, 32],
 ];
 
