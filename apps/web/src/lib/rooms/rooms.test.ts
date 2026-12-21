@@ -702,3 +702,20 @@ describe("teams and the member list", () => {
     expect(p[0].content).toContain("People in the room: John, Ann. That is the room's actual member list right now");
   });
 });
+
+describe("a model speaks only for itself", () => {
+  const { ownWords } = require("./agents") as typeof import("./agents");
+  const c0 = agentById("c0mpute")!;
+  const claude = agentById("claude")!;
+  const names = ["c0mpute", "Claude", "Anthony Ettinger"];
+  test("lines written under another speaker's name are cut, and its own label is dropped", () => {
+    expect(ownWords(c0, "[Claude] The members are Anthony and me. [c0mpute] This room contains you, Claude and myself.", names)).toBe("This room contains you, Claude and myself.");
+    expect(ownWords(claude, "[Claude] Ship Monday.", names)).toBe("Ship Monday.");
+    expect(ownWords(c0, "Ship Monday.\n\n[Anthony Ettinger] ok thanks\n[Claude, on the call] agreed", names)).toBe("Ship Monday.");
+    expect(ownWords(c0, "[Claude] only this", names)).toBe("only this");
+  });
+  test("ordinary answers, brackets included, are left alone", () => {
+    expect(ownWords(claude, "Use `arr[0]` and see [the docs](https://x.y). [1] is a citation.", names)).toBe("Use `arr[0]` and see [the docs](https://x.y). [1] is a citation.");
+    expect(ownWords(claude, "  plain answer  ", names)).toBe("plain answer");
+  });
+});
