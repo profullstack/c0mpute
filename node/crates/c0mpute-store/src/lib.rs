@@ -5,8 +5,11 @@
 //! re-hashes by default; callers can opt out with `read_unchecked` when they
 //! already trust the source (e.g. just-written file).
 //!
-//! Default `<root>` is `~/data/c0mpute` so operators can find and migrate
-//! their bulk shard data without spelunking dotfiles.
+//! A store can keep its chunks in the slab engine instead ([`slab`],
+//! DIP-0059): a few large files under `<root>/slab/` with an index, synced
+//! writes and a scrub. `C0MPUTE_STORAGE_ENGINE=slab` turns it on, and a root
+//! that already has one keeps using it. Chunks written before the switch stay
+//! under `shards/` and are still read from there.
 //!
 //! Two layers in this crate:
 //!
@@ -15,6 +18,7 @@
 //!      storage plugin (DIP-0012). Built on top of `ChunkStore`.
 
 pub mod erasure;
+pub mod slab;
 pub mod storage;
 pub mod tier;
 
@@ -63,6 +67,9 @@ pub struct ChunkStore {
     watches: Arc<Mutex<Vec<(Hash, Arc<AtomicBool>)>>>,
     /// How many watches are open, so a read with none pays one atomic load.
     watching: Arc<AtomicUsize>,
+    /// The slab engine, when this root uses it. New chunks go there; chunks
+    /// already under `shards/` are still found.
+    slab: Option<Arc<slab::SlabStore>>,
 }
 
 /// An open watch on reads of one chunk (see [`ChunkStore::watch_reads`]).
@@ -95,6 +102,7 @@ impl std::fmt::Debug for ChunkStore {
         f.debug_struct("ChunkStore")
             .field("root", &self.root)
             .field("min_free", &self.min_free)
+            .field("slab", &self.slab.is_some())
             .finish()
     }
 }
@@ -174,12 +182,38 @@ fn min_free_from_env() -> Option<u64> {
 }
 
 impl ChunkStore {
+    /// Open the store under `root`. It uses the slab engine when the root
+    /// already has one or `C0MPUTE_STORAGE_ENGINE=slab` asks for it
+    /// ([`slab::wanted`]); otherwise one file per chunk under `shards/`.
     pub async fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root.as_ref().to_path_buf();
+        let engine = slab::wanted(root.as_ref()).then(slab::options_from_env);
+        Self::open_with(root.as_ref(), engine).await
+    }
+
+    /// Open the store under `root` with the slab engine, whatever the
+    /// environment says.
+    pub async fn open_slab(root: impl AsRef<Path>, opts: slab::Options) -> Result<Self> {
+        Self::open_with(root.as_ref(), Some(opts)).await
+    }
+
+    async fn open_with(root: &Path, engine: Option<slab::Options>) -> Result<Self> {
+        let root = root.to_path_buf();
         fs::create_dir_all(root.join("shards"))
             .await
             .with_context(|| format!("create_dir_all {}", root.display()))?;
+        let slab = match engine {
+            Some(opts) => {
+                let dir = root.join("slab");
+                let store =
+                    tokio::task::spawn_blocking(move || slab::SlabStore::open(&dir, opts))
+                        .await
+                        .context("slab open task panicked")??;
+                Some(store)
+            }
+            None => None,
+        };
         Ok(Self {
+            slab,
             root,
             min_free: min_free_from_env(),
             probe: Arc::new(free_space_at),
@@ -299,10 +333,18 @@ impl ChunkStore {
     pub async fn put(&self, bytes: &[u8]) -> Result<Hash> {
         let hash = Hash::of(bytes);
         let path = self.chunk_path(&hash);
-        if fs::metadata(&path).await.is_ok() {
+        if self.has(&hash).await {
             return Ok(hash);
         }
         self.reserve(bytes.len() as u64)?;
+        if let Some(slab) = self.slab_writer() {
+            let (key, owned) = (hash.0, bytes.to_vec());
+            tokio::task::spawn_blocking(move || slab.put(key, &owned))
+                .await
+                .context("slab write task panicked")??;
+            debug!(hash = %hash, bytes = bytes.len(), "stored chunk in the slab");
+            return Ok(hash);
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
         }
@@ -338,6 +380,14 @@ impl ChunkStore {
         }
         let len = fs::metadata(src).await.map(|m| m.len()).unwrap_or(0);
         self.reserve(len)?;
+        if let Some(slab) = self.slab_writer() {
+            let (key, from) = (hash.0, src.to_path_buf());
+            tokio::task::spawn_blocking(move || slab.put_file(key, &from))
+                .await
+                .context("slab write task panicked")??;
+            debug!(hash = %hash, "stored file chunk in the slab");
+            return Ok(hash);
+        }
         let path = self.chunk_path(&hash);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
@@ -371,6 +421,16 @@ impl ChunkStore {
 
     pub async fn read_unchecked(&self, hash: &Hash) -> Result<Vec<u8>> {
         self.note_read(hash);
+        if let Some(slab) = self.slab.clone() {
+            let key = hash.0;
+            let found = tokio::task::spawn_blocking(move || slab.get(&key))
+                .await
+                .context("slab read task panicked")?
+                .with_context(|| format!("read chunk {}", hash))?;
+            if let Some(bytes) = found {
+                return Ok(bytes);
+            }
+        }
         let path = self.chunk_path(hash);
         fs::read(&path)
             .await
@@ -378,10 +438,47 @@ impl ChunkStore {
     }
 
     pub async fn has(&self, hash: &Hash) -> bool {
+        if self.slab.as_ref().is_some_and(|s| s.has(&hash.0)) {
+            return true;
+        }
         fs::metadata(self.chunk_path(hash)).await.is_ok()
     }
 
+    /// The slab engine when this process may write to it. A second process
+    /// on the same root (the CLI beside a running worker) reads the slab but
+    /// writes one file per chunk, which the worker reads too.
+    fn slab_writer(&self) -> Option<Arc<slab::SlabStore>> {
+        self.slab.clone().filter(|s| s.is_writer())
+    }
+
+    /// The slab engine this store uses, if any (scrub, usage, listing).
+    pub fn slab(&self) -> Option<&Arc<slab::SlabStore>> {
+        self.slab.as_ref()
+    }
+
+    /// Remove a chunk from a blocking context, wherever it is kept. `true`
+    /// when there was one to remove.
+    pub fn delete_blocking(&self, hash: &Hash) -> std::io::Result<bool> {
+        let mut gone = false;
+        if let Some(slab) = &self.slab {
+            gone = slab
+                .delete(&hash.0)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        match std::fs::remove_file(self.chunk_path(hash)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(gone),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn delete(&self, hash: &Hash) -> Result<()> {
+        if let Some(slab) = self.slab.clone() {
+            let key = hash.0;
+            tokio::task::spawn_blocking(move || slab.delete(&key))
+                .await
+                .context("slab delete task panicked")??;
+        }
         let path = self.chunk_path(hash);
         if fs::metadata(&path).await.is_ok() {
             fs::remove_file(&path).await?;
@@ -393,6 +490,13 @@ impl ChunkStore {
     /// `None` when it is not here. A sweep uses the age to leave alone
     /// anything written recently.
     pub async fn stat(&self, hash: &Hash) -> Option<(u64, Duration)> {
+        if let Some((len, written)) = self.slab.as_ref().and_then(|s| s.stat(&hash.0)) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(written);
+            return Some((len, Duration::from_secs(now.saturating_sub(written))));
+        }
         let md = fs::metadata(self.chunk_path(hash)).await.ok()?;
         let age = md
             .modified()
@@ -435,6 +539,77 @@ mod tests {
         // A disk that cannot be read.
         assert_eq!(default_cap(3 * G, u64::MAX, u64::MAX, 0), 13 * G);
         assert_eq!(default_cap(0, 0, 0, 0), 10 * G);
+    }
+
+    #[tokio::test]
+    async fn a_slab_store_does_everything_a_file_store_does() {
+        let dir = tempdir();
+        let store = ChunkStore::open_slab(&dir, slab::Options::default())
+            .await
+            .unwrap();
+        let h = store.put(b"hello slab").await.unwrap();
+        assert!(store.has(&h).await);
+        assert_eq!(store.get(&h).await.unwrap(), b"hello slab");
+        assert_eq!(store.put_new(b"hello slab").await.unwrap(), (h, false));
+        assert_eq!(store.stat(&h).await.unwrap().0, 10);
+        // Nothing was written as a file of its own.
+        assert!(!store.chunk_path(&h).exists());
+        assert_eq!(store.slab().unwrap().len(), 1);
+
+        let src = dir.join("upload.bin");
+        std::fs::write(&src, vec![5u8; 300_000]).unwrap();
+        let f = store.put_file(&src).await.unwrap();
+        assert!(!src.exists());
+        assert_eq!(store.get(&f).await.unwrap(), vec![5u8; 300_000]);
+
+        let watch = store.watch_reads(&h);
+        store.clone().get(&h).await.unwrap();
+        assert!(watch.seen());
+
+        store.delete(&h).await.unwrap();
+        assert!(!store.has(&h).await);
+        assert!(store.get(&h).await.is_err());
+        assert!(store.delete_blocking(&f).unwrap());
+        assert!(!store.delete_blocking(&f).unwrap());
+    }
+
+    #[tokio::test]
+    async fn switching_to_the_slab_keeps_chunks_written_as_files() {
+        let dir = tempdir();
+        let old = {
+            let store = ChunkStore::open(&dir).await.unwrap();
+            assert!(store.slab().is_none());
+            store.put(b"written before the switch").await.unwrap()
+        };
+        let new = {
+            let store = ChunkStore::open_slab(&dir, slab::Options::default())
+                .await
+                .unwrap();
+            assert_eq!(store.get(&old).await.unwrap(), b"written before the switch");
+            // Already here as a file: not copied into the slab.
+            store.put(b"written before the switch").await.unwrap();
+            assert_eq!(store.slab().unwrap().len(), 0);
+            store.put(b"written after").await.unwrap()
+        };
+        // A root that has a slab keeps using it, with nothing set.
+        let store = ChunkStore::open(&dir).await.unwrap();
+        assert!(store.slab().is_some());
+        assert_eq!(store.get(&new).await.unwrap(), b"written after");
+        assert_eq!(store.get(&old).await.unwrap(), b"written before the switch");
+        store.delete(&old).await.unwrap();
+        assert!(!store.has(&old).await);
+    }
+
+    #[tokio::test]
+    async fn the_floor_holds_for_a_slab_store_too() {
+        let dir = tempdir();
+        let store = ChunkStore::open_slab(&dir, slab::Options::default())
+            .await
+            .unwrap()
+            .with_min_free_bytes(1 << 30)
+            .with_free_space_probe(|_| (1 << 20, 100 << 30));
+        let err = store.put(b"no room").await.unwrap_err().to_string();
+        assert!(err.contains("storage full"), "{err}");
     }
 
     #[tokio::test]
