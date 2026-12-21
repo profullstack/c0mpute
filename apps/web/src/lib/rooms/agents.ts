@@ -77,6 +77,35 @@ export function spokenResponders(agents: RoomAgent[], text: string): RoomAgent[]
   return hit;
 }
 
+/**
+ * Only this participant's own words. The room is shown to a model as lines
+ * that start with "[Speaker]", and a small model sometimes answers in that
+ * format, writing a line for itself and lines for the others ("[Claude] ...
+ * [c0mpute] ..."). Its own label is dropped, and anything it wrote under
+ * another speaker's name is cut: nobody speaks for anyone else in a room.
+ */
+export function ownWords(agent: RoomAgent, text: string, speakers: string[]): string {
+  const names = [...new Set([agent.name, ...speakers])].filter(Boolean).sort((a, b) => b.length - a.length);
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const label = new RegExp(`\\[\\s*(${names.map(esc).join("|")})(?:,[^\\]]{0,40})?\\s*\\]:?`, "gi");
+  const parts: Array<{ who: string | null; text: string }> = [];
+  let last = 0;
+  let who: string | null = null;
+  for (const m of text.matchAll(label)) {
+    parts.push({ who, text: text.slice(last, m.index) });
+    who = m[1].toLowerCase();
+    last = m.index! + m[0].length;
+  }
+  parts.push({ who, text: text.slice(last) });
+  if (parts.length === 1) return text.trim();
+  const me = agent.name.toLowerCase();
+  const mine = parts.filter((p) => p.who === me && p.text.trim());
+  // No line under its own name: what it said before it started speaking for someone else.
+  const keep = mine.length ? mine : parts.filter((p) => p.who === null && p.text.trim());
+  const out = keep.map((p) => p.text.trim()).join("\n\n").trim();
+  return out || text.replace(label, " ").replace(/[ \t]+/g, " ").trim();
+}
+
 /** An answer as it should be read aloud: no markup, no links, one short paragraph, at most `max` characters cut at a sentence. */
 export function speakable(text: string, max = 480): string {
   let t = text

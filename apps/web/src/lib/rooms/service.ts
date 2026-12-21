@@ -28,6 +28,7 @@ import {
   answerChargeUsd,
   callChargeUsd,
   isEcho,
+  ownWords,
   promptFor,
   responders,
   speakable,
@@ -230,7 +231,8 @@ export function createRoomService(d: RoomServiceDeps) {
       const people = members.map((m) => cleanName(m.name, 60)).filter(Boolean);
       const opened_by = cleanName(members.find((m) => m.user_id === room.created_by)?.name, 60) || null;
       const out = await d.generate(agent, promptFor(agent, { name: room.name, people, agents: room.agents, spoken: o.spoken, opened_by }, lines), asker, { maxTokens: ANSWER_MAX_TOKENS });
-      const text = out.text.trim();
+      // Its own words only: a model that also wrote lines for the others does not get to speak for them.
+      const text = ownWords(agent, out.text, [...room.agents.map((a) => a.name), ...people]);
       if (!text) throw new Error("the model returned nothing");
       let charged = 0;
       if (!out.billed_by_network && !(await admin(asker))) {
