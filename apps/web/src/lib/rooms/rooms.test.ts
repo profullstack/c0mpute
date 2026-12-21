@@ -29,6 +29,8 @@ const ann = U("u2", "Ann");
 const raj = U("u3", "Raj");
 const outsider = U("u4", "Outsider");
 const T0 = Date.parse("2026-12-20T12:00:00Z");
+/** The two-model room most tests use; a room made with no agents named gets the defaults (c0mpute first). */
+const PAIR = ["chatgpt", "claude"];
 
 function setup(o: { balance?: number; call?: boolean; failAgent?: string; noOpenAI?: boolean; admins?: string[]; mode?: "say" | "sip" } = {}) {
   const sql = memSql();
@@ -104,7 +106,7 @@ const fails = async (p: Promise<unknown>) => {
 };
 
 describe("who answers", () => {
-  const agents = DEFAULT_AGENT_IDS.map((id) => agentById(id)!);
+  const agents = ["chatgpt", "claude"].map((id) => agentById(id)!);
   test("mentions are found at word starts only", () => {
     expect(mentions("@Claude what do you think, @chatgpt? mail me@claude.ai (@claude)")).toEqual(["claude", "chatgpt"]);
     expect(mentions("no handles here")).toEqual([]);
@@ -129,6 +131,12 @@ describe("who answers", () => {
     expect(p[0].role).toBe("system");
     expect(p[0].content).toContain("You are Claude");
     expect(p[0].content).toContain("Other AI participants: ChatGPT");
+    // It can say what it is and how it got here instead of guessing.
+    expect(p[0].content).toContain("Anthropic Claude Sonnet 5.5, reached through c0mpute (model id claude-sonnet-5-5)");
+    expect(p[0].content).toContain("the person who opened this room chose you as an AI participant");
+    const open = promptFor(agentById("c0mpute")!, { name: "r", people: [], agents, opened_by: "John Smith" }, []);
+    expect(open[0].content).toContain("served by a node on the c0mpute peer-to-peer network");
+    expect(open[0].content).toContain("John Smith chose you as an AI participant");
     expect(p[0].content).not.toContain('"v2"');
     expect(p.slice(1).map((m) => m.role)).toEqual(["user", "assistant", "user"]);
     expect(p[1].content).toBe("[John] Ship Friday?\n\n[ChatGPT] Yes.");
@@ -158,7 +166,8 @@ describe("rooms", () => {
     const { svc, grid } = setup();
     const room = await svc.create(john, { name: "Launch" });
     expect(room.org.name).toBe("John's Org");
-    expect(room.agents.map((a) => a.name)).toEqual(["ChatGPT", "Claude"]);
+    // c0mpute first, then the two paid models.
+    expect(room.agents.map((a) => a.name)).toEqual(["c0mpute", "ChatGPT", "Claude"]);
     expect(room.members.map((m) => m.name)).toEqual(["John Smith"]);
     expect(room.pricing.multiplier).toBe(1);
     expect((await grid.orgsFor("u1")).length).toBe(1);
@@ -174,7 +183,7 @@ describe("rooms", () => {
 
   test("a message is answered by both models, each charged to the asker, the second seeing the first", async () => {
     const { svc, drain, charges, prompts, sql } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     const r = await svc.post(john, room.id, { content: "Ship Friday or Monday?" });
     expect(r.pending.map((p) => p.agent)).toEqual(["chatgpt", "claude"]);
     let m = (await svc.messages(john, room.id)).messages;
@@ -190,6 +199,8 @@ describe("rooms", () => {
     expect(m[3].content).toBe("Claude says hi");
     // Claude was shown ChatGPT's answer.
     expect(JSON.stringify(prompts[1].messages)).toContain("[ChatGPT] ChatGPT says hi");
+    // Each model is told who seated it.
+    expect(prompts[0].messages[0].content).toContain("John Smith chose you as an AI participant");
     expect(charges.map((c) => [c.user, c.kind, c.cost_usd])).toEqual([
       ["u1", ANSWER_KIND, 0.0125],
       ["u1", ANSWER_KIND, 0.0125],
@@ -202,7 +213,7 @@ describe("rooms", () => {
 
   test("clients pull only what changed: new messages and filled-in answers raise the rev", async () => {
     const { svc, drain } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     const first = await svc.messages(john, room.id);
     await svc.post(john, room.id, { content: "@claude hello" });
     const second = await svc.messages(john, room.id, { after: first.rev });
@@ -224,7 +235,7 @@ describe("rooms", () => {
 
   test("an empty balance posts the message but no model answers; a failed charge hides the answer", async () => {
     const a = setup({ balance: 20 });
-    const room = await a.svc.create(john, { name: "Launch" });
+    const room = await a.svc.create(john, { name: "Launch", agents: PAIR });
     a.balances.set("u1", 0);
     const r = await a.svc.post(john, room.id, { content: "hello" });
     expect(r.pending).toEqual([]);
@@ -252,7 +263,7 @@ describe("rooms", () => {
 
   test("outsiders cannot read, post, join or invite", async () => {
     const { svc } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     expect(await fails(svc.get(outsider, room.id))).toBe("404 not_found");
     expect(await fails(svc.messages(outsider, room.id))).toBe("404 not_found");
     expect(await fails(svc.post(outsider, room.id, { content: "hi" }))).toBe("404 not_found");
@@ -266,7 +277,7 @@ describe("rooms", () => {
 describe("invite by email", () => {
   test("the invite mails a link; accepting adds them to John's Org and the room, and raises the price 15%", async () => {
     const { svc, mails, tokenFrom, grid, drain, charges } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     const inv = await svc.invite(john, room.id, { email: "Ann@Example.com" });
     expect(inv.invited).toBe("ann@example.com");
     expect(inv.org.name).toBe("John's Org");
@@ -305,7 +316,7 @@ describe("invite by email", () => {
 
   test("only a team owner or admin invites; a removed member loses the room at once", async () => {
     const { svc, mails, tokenFrom, grid } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     await svc.invite(john, room.id, { email: "ann@example.com" });
     await svc.accept(ann, tokenFrom(mails[0]));
     expect(await fails(svc.invite(ann, room.id, { email: "raj@example.com" }))).toBe("403 forbidden");
@@ -317,7 +328,7 @@ describe("invite by email", () => {
 
   test("a teammate can join a team room without an invite to it", async () => {
     const { svc, grid } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     await grid.addMember("u1", room.org.id, "u3", "member");
     expect((await svc.list(raj)).joinable.map((r) => r.name)).toEqual(["Launch"]);
     expect((await svc.join(raj, room.id)).members.length).toBe(2);
@@ -328,7 +339,7 @@ describe("invite by email", () => {
 describe("the call", () => {
   test("starting a call opens a group.call room, dials ChatGPT and Claude in with the chat as their brief, and rings phones", async () => {
     const { svc, gc, drain } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     await svc.post(john, room.id, { content: "Should we ship Friday?" });
     await drain();
     const call = await svc.startCall(john, room.id, { phones: ["+1 408 555 0101", "not a phone"] });
@@ -346,7 +357,7 @@ describe("the call", () => {
 
   test("what is said on the call lands in the room once, however many people are watching", async () => {
     const { svc, gc, advance } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     await svc.startCall(john, room.id, {});
     gc.lines.push({ id: 1, who: "John", kind: "person", text: "Claude, your view?", at: "" }, { id: 2, who: "Claude", kind: "agent", text: "Ship Monday.", at: "" });
     advance(4000);
@@ -358,7 +369,7 @@ describe("the call", () => {
 
   test("the starter pays per agent-minute at the team price, and ending the call closes the line", async () => {
     const { svc, gc, charges, advance, mails, tokenFrom } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     await svc.invite(john, room.id, { email: "ann@example.com" });
     await svc.accept(ann, tokenFrom(mails[0]));
     await svc.startCall(john, room.id, {});
@@ -377,7 +388,7 @@ describe("the call", () => {
 
   test("a call ends itself when the starter runs dry or everyone hangs up", async () => {
     const a = setup();
-    const room = await a.svc.create(john, { name: "Launch" });
+    const room = await a.svc.create(john, { name: "Launch", agents: PAIR });
     await a.svc.startCall(john, room.id, {});
     a.balances.set("u1", 0.1);
     a.advance(61_000);
@@ -386,7 +397,7 @@ describe("the call", () => {
     expect((await a.svc.messages(john, room.id)).messages.at(-1)!.content).toContain("ran out");
 
     const b = setup();
-    const r2 = await b.svc.create(john, { name: "Launch" });
+    const r2 = await b.svc.create(john, { name: "Launch", agents: PAIR });
     await b.svc.startCall(john, r2.id, {});
     b.gc.onLine = 0;
     b.advance(2 * 60_000 + 1000);
@@ -396,17 +407,17 @@ describe("the call", () => {
 
   test("no funds, no call service, or no agent reachable: no call and nothing left open", async () => {
     const poor = setup();
-    const room = await poor.svc.create(john, { name: "Launch" });
+    const room = await poor.svc.create(john, { name: "Launch", agents: PAIR });
     poor.balances.set("u1", 0.2);
     expect(await fails(poor.svc.startCall(john, room.id, {}))).toBe("402 insufficient_balance");
     expect(poor.gc.rooms).toEqual([]);
 
     const off = setup({ call: false });
-    const r2 = await off.svc.create(john, { name: "Launch" });
+    const r2 = await off.svc.create(john, { name: "Launch", agents: PAIR });
     expect(await fails(off.svc.startCall(john, r2.id, {}))).toBe("503 calls_unavailable");
 
     const busy = setup({ failAgent: "all" });
-    const r3 = await busy.svc.create(john, { name: "Launch" });
+    const r3 = await busy.svc.create(john, { name: "Launch", agents: PAIR });
     expect(await fails(busy.svc.startCall(john, r3.id, {}))).toBe("502 call_failed");
     expect(busy.gc.closed).toEqual(["4821"]);
     expect((await busy.svc.get(john, r3.id)).call).toBeNull();
@@ -458,7 +469,7 @@ describe("MCP tools", () => {
     const { roomTool, ROOM_TOOLS } = await import("./mcp");
     expect(ROOM_TOOLS.map((t) => t.name)).toEqual(["rooms_list", "room_create", "room_read", "room_post", "room_invite", "room_call"]);
     expect((await roomTool("rooms_list", {}, john, svc)).text).toContain("no rooms yet");
-    const made = await roomTool("room_create", { name: "Launch" }, john, svc);
+    const made = await roomTool("room_create", { name: "Launch", agents: PAIR }, john, svc);
     const id = /room_[0-9a-f]{18}/.exec(made.text)![0];
     const posted = await roomTool("room_post", { room: id, content: "Friday or Monday?" }, john, svc, { sleep: drain });
     expect(posted.text).toBe("ChatGPT (AI): ChatGPT says hi\n\nClaude (AI): Claude says hi");
@@ -474,7 +485,7 @@ describe("MCP tools", () => {
 describe("hardening", () => {
   test("a call nobody is watching is still billed and closed by the sweeper", async () => {
     const { svc, gc, charges, advance } = setup();
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     await svc.startCall(john, room.id, {});
     gc.lines.push({ id: 1, who: "John", kind: "person", text: "hello", at: "" });
     advance(5 * 60_000 + 1000);
@@ -505,9 +516,9 @@ describe("a server without an OpenAI key", () => {
   test("new rooms default to the participants that can answer, and ChatGPT cannot be seated", async () => {
     const { svc } = setup({ noOpenAI: true });
     expect(svc.catalog().filter((a) => !a.available).map((a) => a.id)).toEqual(["chatgpt", "chatgpt-mini"]);
-    expect(svc.catalog().filter((a) => a.default).map((a) => a.id)).toEqual(["claude"]);
+    expect(svc.catalog().filter((a) => a.default).map((a) => a.id)).toEqual(["claude", "c0mpute"]);
     const room = await svc.create(john, { name: "Launch" });
-    expect(room.agents.map((a) => a.id)).toEqual(["claude"]);
+    expect(room.agents.map((a) => a.id)).toEqual(["c0mpute", "claude"]);
     expect(await fails(svc.create(john, { name: "x", agents: ["chatgpt", "claude"] }))).toBe("409 agent_unavailable");
     expect(await fails(svc.update(john, room.id, { agents: ["claude", "chatgpt"] }))).toBe("409 agent_unavailable");
     expect((await svc.update(john, room.id, { agents: ["claude", "c0mpute"] })).agents.map((a) => a.id)).toEqual(["claude", "c0mpute"]);
@@ -517,7 +528,7 @@ describe("a server without an OpenAI key", () => {
 describe("our own accounts are unmetered", () => {
   test("an admin with an empty balance opens a room, gets answers and runs a call, and is charged nothing", async () => {
     const { svc, drain, charges, advance, gc } = setup({ balance: 0, admins: ["u1"] });
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     const r = await svc.post(john, room.id, { content: "hello" });
     expect(r.notice).toBeNull();
     expect(r.pending.length).toBe(2);
@@ -534,7 +545,7 @@ describe("our own accounts are unmetered", () => {
 
   test("a teammate of an admin still pays for what they ask", async () => {
     const { svc, drain, charges, grid } = setup({ balance: 0, admins: ["u1"] });
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     await grid.addMember("u1", room.org.id, "u2", "member");
     await svc.join(ann, room.id);
     await svc.post(ann, room.id, { content: "@claude hi" });
@@ -547,7 +558,7 @@ describe("the call roster", () => {
   test("without an OpenAI key the text room has Claude only, but the call still brings ChatGPT and Claude", async () => {
     const { svc, gc } = setup({ noOpenAI: true });
     const room = await svc.create(john, { name: "Launch" });
-    expect(room.agents.map((a) => a.id)).toEqual(["claude"]);
+    expect(room.agents.map((a) => a.id)).toEqual(["c0mpute", "claude"]);
     expect(room.call_agents.map((a) => a.name)).toEqual(["ChatGPT", "Claude"]);
     const call = await svc.startCall(john, room.id, {});
     expect(call.agents).toEqual(["chatgpt", "claude"]);
@@ -586,7 +597,7 @@ describe("calls where the models answer through the line's own voice", () => {
 
   test("someone says a model's name on the call: it answers, the answer is spoken on the line, and the starter pays for it", async () => {
     const { svc, gc, drain, charges, advance, prompts } = setup({ mode: "say" });
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     expect(room.call_mode).toBe("say");
     expect(room.call_usd_per_min).toBe(0.03);
     const call = await svc.startCall(john, room.id, {});
@@ -623,7 +634,7 @@ describe("calls where the models answer through the line's own voice", () => {
 
   test("a spoken call costs a flat rate per minute instead of per dialled agent", async () => {
     const { svc, charges, advance } = setup({ mode: "say" });
-    const room = await svc.create(john, { name: "Launch" });
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
     await svc.startCall(john, room.id, {});
     advance(10 * 60_000 + 1000);
     await svc.sweepCalls();
@@ -633,7 +644,7 @@ describe("calls where the models answer through the line's own voice", () => {
   test("without an OpenAI key a spoken call has the models that can answer", async () => {
     const { svc } = setup({ mode: "say", noOpenAI: true });
     const room = await svc.create(john, { name: "Launch" });
-    expect(room.call_agents.map((a) => a.id)).toEqual(["claude"]);
-    expect((await svc.startCall(john, room.id, {})).agents).toEqual(["claude"]);
+    expect(room.call_agents.map((a) => a.id)).toEqual(["c0mpute", "claude"]);
+    expect((await svc.startCall(john, room.id, {})).agents).toEqual(["c0mpute", "claude"]);
   });
 });
