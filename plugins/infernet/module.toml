@@ -22,7 +22,7 @@
 [module]
 id          = "infernet"
 name        = "Infernet Protocol — AI inference"
-version     = "0.3.207"
+version     = "0.3.208"
 kind        = "workload"
 category    = "ai"
 status      = "available"

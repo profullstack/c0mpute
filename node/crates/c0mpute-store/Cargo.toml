@@ -19,3 +19,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 thiserror = { workspace = true }
 sysinfo = { workspace = true }
+
+# free_space_at asks the kernel about one path instead of listing every disk.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

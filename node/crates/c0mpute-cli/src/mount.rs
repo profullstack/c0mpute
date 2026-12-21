@@ -978,4 +978,54 @@ mod tests {
         let names: Vec<&str> = v.index.files.keys().map(String::as_str).collect();
         assert_eq!(names, vec!["kept.txt", "theirs.txt"]);
     }
+    /// A store that checks free disk space before every write, as the
+    /// network store's chunk store does.
+    struct ProbingStore(DirStore);
+
+    #[async_trait::async_trait]
+    impl BlobStore for ProbingStore {
+        async fn put_signed(&self, seed: Zeroizing<[u8; 32]>, name: &str, blob: Vec<u8>) -> Result<String> {
+            let (_, total) = c0mpute_store::free_space_at(&self.0.0);
+            assert!(total > 0);
+            self.0.put_signed(seed, name, blob).await
+        }
+        async fn try_get(&self, site_id: &str) -> Result<Option<Vec<u8>>> {
+            self.0.try_get(site_id).await
+        }
+    }
+
+    /// Storing a file checks free disk space on the thread that serves the
+    /// mount. That check used to stat every mounted filesystem, this mount
+    /// included, so the thread waited for its own answer and every write
+    /// through a real mount hung forever (found live on 2026-12-21; the
+    /// other tests here use a store that never checks).
+    #[test]
+    fn fuse_write_does_not_wait_on_its_own_mount() {
+        if !require_fuse() {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mnt = tmp.path().join("mnt");
+        std::fs::create_dir_all(&mnt).unwrap();
+        let secret = Arc::new(StorageSecret::generate());
+        let store: Arc<dyn BlobStore> = Arc::new(ProbingStore(DirStore(tmp.path().join("blobs"))));
+        let vol = rt.block_on(Volume::open(store.clone(), secret.clone(), "test")).unwrap();
+        let session = mount_with(rt.handle().clone(), vol, &mnt, Extras::default()).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = mnt.join("report.txt");
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::write(&file, b"stored").and_then(|()| std::fs::read(&file)));
+        });
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(res) => assert_eq!(res.unwrap(), b"stored"),
+            Err(_) => {
+                // Let the test process end instead of hanging on the mount.
+                let _ = std::process::Command::new("fusermount3").args(["-u", "-z"]).arg(&mnt).status();
+                panic!("a write through the mount did not finish in 30 s: the mount is waiting on itself");
+            }
+        }
+        session.umount_and_join().unwrap();
+    }
 }

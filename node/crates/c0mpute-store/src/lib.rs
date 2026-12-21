@@ -107,24 +107,59 @@ impl std::fmt::Debug for ChunkStore {
     }
 }
 
-/// (free, total) bytes of the filesystem holding `root` (the deepest mount
-/// containing it, after resolving symlinks). `(u64::MAX, u64::MAX)` when no
-/// disk can be found, so a platform sysinfo cannot read never blocks writes.
+/// (free, total) bytes of the filesystem holding `root`. `(u64::MAX,
+/// u64::MAX)` when it cannot be read, so that never blocks writes.
+///
+/// On Unix this asks the kernel about that one path (`statvfs`, on the
+/// nearest ancestor that exists). It used to list every disk, which stats
+/// every mounted filesystem: when the caller is the thread serving a FUSE
+/// mount (`c0mpute storage mount` storing a file) that includes the mount
+/// itself, and the thread waited on its own answer forever.
 pub fn free_space_at(root: &Path) -> (u64, u64) {
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let mut best: Option<(usize, u64, u64)> = None;
-    for disk in disks.list() {
-        let mount = disk.mount_point();
-        if root.starts_with(mount) {
-            let depth = mount.components().count();
-            if best.is_none_or(|(d, _, _)| depth > d) {
-                best = Some((depth, disk.available_space(), disk.total_space()));
+    #[cfg(unix)]
+    {
+        statvfs_at(root).unwrap_or((u64::MAX, u64::MAX))
+    }
+    #[cfg(not(unix))]
+    {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        let mut best: Option<(usize, u64, u64)> = None;
+        for disk in disks.list() {
+            let mount = disk.mount_point();
+            if root.starts_with(mount) {
+                let depth = mount.components().count();
+                if best.is_none_or(|(d, _, _)| depth > d) {
+                    best = Some((depth, disk.available_space(), disk.total_space()));
+                }
             }
         }
+        best.map(|(_, free, total)| (free, total))
+            .unwrap_or((u64::MAX, u64::MAX))
     }
-    best.map(|(_, free, total)| (free, total))
-        .unwrap_or((u64::MAX, u64::MAX))
+}
+
+/// `statvfs` of `root`, or of its nearest ancestor that exists (a root that
+/// has not been created yet is on its parent's filesystem).
+#[cfg(unix)]
+fn statvfs_at(root: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut path = root;
+    loop {
+        let here = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+        if let Ok(c) = std::ffi::CString::new(here.as_os_str().as_bytes()) {
+            let mut s = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+            // SAFETY: `c` is a NUL-terminated path that outlives the call,
+            // and `s` is writable memory of the size statvfs fills in.
+            if unsafe { libc::statvfs(c.as_ptr(), s.as_mut_ptr()) } == 0 {
+                // SAFETY: statvfs returned 0, so it initialised `s`.
+                let s = unsafe { s.assume_init() };
+                let unit = if s.f_frsize > 0 { s.f_frsize as u64 } else { s.f_bsize as u64 };
+                return Some(((s.f_bavail as u64).saturating_mul(unit), (s.f_blocks as u64).saturating_mul(unit)));
+            }
+        }
+        path = path.parent()?;
+    }
 }
 
 /// The free-disk floor for a disk of `total` bytes: `C0MPUTE_STORAGE_MIN_FREE_GB`
@@ -514,6 +549,21 @@ impl ChunkStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn free_space_is_read_from_the_path_itself() {
+        let dir = std::env::temp_dir().join(format!("c0mpute-free-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (free, total) = free_space_at(&dir);
+        assert!(total > 0 && total != u64::MAX && free <= total, "free {free} total {total}");
+        // A root that does not exist yet is on its parent's filesystem.
+        let (_, later) = free_space_at(&dir.join("not/made/yet"));
+        assert_eq!(later, total);
+        // A relative path that does not exist still answers.
+        assert!(free_space_at(Path::new("relative-and-missing")).1 != u64::MAX);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_reserve_is_20_gib_on_every_disk() {
