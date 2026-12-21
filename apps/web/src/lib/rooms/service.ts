@@ -180,11 +180,28 @@ export function createRoomService(d: RoomServiceDeps) {
   /** What a minute of this room's call costs before the team multiplier. */
   const callRate = (mode: "say" | "sip", agents: number) => (mode === "say" ? cfg.callSpokenUsdPerMin : cfg.callAgentUsdPerMin * agents);
 
+  /** Addresses invited to a team and not yet accepted; with a room, only the invites sent from it. Read as the team owner: the caller is already known to be in the room. */
+  async function pendingInvites(orgId: string, ownerId: string | null, roomId?: string): Promise<Array<{ id: string; email: string; expires_at: string }>> {
+    if (!ownerId) return [];
+    try {
+      return (await d.invites.list(ownerId, orgId)).filter((i) => i.state === "pending" && (!roomId || i.room_id === roomId)).map((i) => ({ id: i.id, email: i.email, expires_at: i.expires_at }));
+    } catch {
+      return [];
+    }
+  }
+
   async function view(room: Room & { role?: "owner" | "member" }) {
     const [members, org, size] = await Promise.all([d.store.members(room.id), d.grid.org(room.org_id), teamSize(room.org_id)]);
     const client = d.call();
     const mode = client?.mode ?? null;
     const roster = callRoster(room, client);
+    // Who is on the team but not in the room yet, and who has been invited: the sidebar shows both.
+    const teamRole = org ? await d.grid.members(org.owner_id, room.org_id).catch(() => []) : [];
+    const inRoom = new Set(members.map((m) => m.user_id));
+    const outside = teamRole.filter((m) => !inRoom.has(m.user_id));
+    // Everyone in the room sees that someone was invited; the full address stays with the team's owner and admins (GET /api/v1/rooms/teams).
+    const mask = (e: string) => e.replace(/^(.).*(@.*)$/, "$1…$2");
+    const invited = (await pendingInvites(room.org_id, org?.owner_id ?? null, room.id)).map((i) => ({ id: i.id, email: mask(i.email), expires_at: i.expires_at }));
     const onCall = (a: RoomAgent) => roster.some((r) => r.id === a.id);
     return {
       id: room.id,
@@ -194,6 +211,8 @@ export function createRoomService(d: RoomServiceDeps) {
       reply_mode: room.reply_mode,
       agents: room.agents.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: onCall(a) })),
       members: members.map((m) => ({ user_id: m.user_id, name: m.name, role: m.role })),
+      team: { id: room.org_id, name: org?.name ?? "", members: teamRole.length, not_in_room: outside.map((m) => ({ user_id: m.user_id, name: m.name })) },
+      invited,
       call_agents: roster.map((a) => ({ id: a.id, name: a.name })),
       call_mode: mode,
       call_usd_per_min: mode ? Math.round(callRate(mode, roster.length) * teamMultiplier(size, cfg.memberSurcharge) * 1e4) / 1e4 : null,
@@ -403,6 +422,59 @@ export function createRoomService(d: RoomServiceDeps) {
       if (!room || !(await d.grid.role(room.org_id, user.id))) throw new RoomError(404, "not_found", "no such room");
       if (await d.store.addMember(roomId, user.id)) await d.store.post(roomId, { kind: "system", author_id: "system", author_name: "c0mpute", content: `${display(user)} joined.` });
       return view(await member(user, roomId));
+    },
+
+    /**
+     * Bring the room's whole team in: everyone on the team who is not in the
+     * room yet is added. A team owner or admin, or the person who made the room.
+     */
+    async addTeam(user: RoomUser, roomId: string) {
+      const room = await member(user, roomId);
+      const role = await d.grid.role(room.org_id, user.id);
+      if (room.role !== "owner" && role === "member") throw new RoomError(403, "forbidden", "only the person who made the room, or a team owner or admin, can add the whole team");
+      const org = await d.grid.org(room.org_id);
+      if (!org) throw new RoomError(404, "not_found", "this room's team no longer exists");
+      const team = await d.grid.members(org.owner_id, room.org_id);
+      const added: string[] = [];
+      for (const m of team) {
+        try {
+          if (await d.store.addMember(roomId, m.user_id)) added.push(cleanName(m.name, 60) || "someone");
+        } catch (e) {
+          if (e instanceof RoomError && e.code === "room_full") break;
+          throw e;
+        }
+      }
+      if (added.length) await d.store.post(roomId, { kind: "system", author_id: "system", author_name: "c0mpute", content: `${display(user)} added the team ${org.name}: ${added.join(", ")} joined.` });
+      return { added: added.length, room: await view(await member(user, roomId)) };
+    },
+
+    /** Your teams, with who is on each and who has been invited (invites only for owners and admins). */
+    async teams(user: RoomUser) {
+      const orgs = await d.grid.orgsFor(user.id);
+      return {
+        teams: await Promise.all(
+          orgs.map(async (o) => ({
+            id: o.id,
+            name: o.name,
+            role: o.role,
+            members: (await d.grid.members(user.id, o.id).catch(() => [])).map((m) => ({ user_id: m.user_id, name: m.name, role: m.role })),
+            invited: o.role === "member" ? [] : await pendingInvites(o.id, user.id),
+          })),
+        ),
+      };
+    },
+
+    /** Make a team you own. Invite people (or your agents) into it by email, then open rooms on it. */
+    async createTeam(user: RoomUser, raw: unknown) {
+      const name = cleanName(obj(raw).name);
+      if (!name) throw bad("name: 1 to 80 characters");
+      try {
+        const org = await d.grid.createOrg(user.id, name, null);
+        return { id: org.id, name: org.name, role: "owner" as const, members: [{ user_id: user.id, name: user.name, role: "owner" as const }], invited: [] };
+      } catch (e) {
+        if (e instanceof GridError) throw new RoomError(e.status, e.code, e.message);
+        throw e;
+      }
     },
 
     async leave(user: RoomUser, roomId: string, target?: string) {

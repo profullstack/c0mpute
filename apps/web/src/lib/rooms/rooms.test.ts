@@ -467,7 +467,11 @@ describe("MCP tools", () => {
   test("an agent can open a room, post, read the answers and start a call", async () => {
     const { svc, drain } = setup();
     const { roomTool, ROOM_TOOLS } = await import("./mcp");
-    expect(ROOM_TOOLS.map((t) => t.name)).toEqual(["rooms_list", "room_create", "room_read", "room_post", "room_invite", "room_call"]);
+    expect(ROOM_TOOLS.map((t) => t.name)).toEqual(["rooms_list", "room_create", "room_read", "room_post", "room_invite", "room_call", "room_add_team", "teams_list", "team_create", "team_invite"]);
+    const t = await roomTool("team_create", { name: "Agents" }, john, svc);
+    expect(t.text).toContain('"Agents" created');
+    expect((await roomTool("teams_list", {}, john, svc)).text).toContain('"Agents" (owner): John Smith [owner]');
+    expect((await roomTool("team_invite", { team: /org_[0-9a-f]+/.exec(t.text)![0], email: "ann@example.com" }, john, svc)).text).toBe("invite sent to ann@example.com for team Agents (member).");
     expect((await roomTool("rooms_list", {}, john, svc)).text).toContain("no rooms yet");
     const made = await roomTool("room_create", { name: "Launch", agents: PAIR }, john, svc);
     const id = /room_[0-9a-f]{18}/.exec(made.text)![0];
@@ -646,5 +650,55 @@ describe("calls where the models answer through the line's own voice", () => {
     const room = await svc.create(john, { name: "Launch" });
     expect(room.call_agents.map((a) => a.id)).toEqual(["c0mpute", "claude"]);
     expect((await svc.startCall(john, room.id, {})).agents).toEqual(["c0mpute", "claude"]);
+  });
+});
+
+describe("teams and the member list", () => {
+  test("make a team, invite into it by email, open a room on it and add the whole team at once", async () => {
+    const { svc, mails, tokenFrom } = setup();
+    const team = await svc.createTeam(john, { name: "Agents" });
+    expect(team).toMatchObject({ name: "Agents", role: "owner" });
+    await svc.inviteToTeam(john, team.id, { email: "ann@example.com" });
+    await svc.inviteToTeam(john, team.id, { email: "raj@example.com" });
+    // The owner sees who is on the team and who is still invited, with full addresses.
+    let mine = (await svc.teams(john)).teams.find((t) => t.id === team.id)!;
+    expect(mine.members.map((m) => m.name)).toEqual(["John Smith"]);
+    expect(mine.invited.map((i) => i.email).sort()).toEqual(["ann@example.com", "raj@example.com"]);
+    await svc.accept(ann, tokenFrom(mails[0]));
+    await svc.accept(raj, tokenFrom(mails[1]));
+    mine = (await svc.teams(john)).teams.find((t) => t.id === team.id)!;
+    expect(mine.members.map((m) => m.name)).toEqual(["John Smith", "Ann", "Raj"]);
+    expect(mine.invited).toEqual([]);
+    // A plain member sees the team but not its pending invites.
+    await svc.inviteToTeam(john, team.id, { email: "late@example.com" });
+    expect((await svc.teams(ann)).teams.find((t) => t.id === team.id)!.invited).toEqual([]);
+
+    const room = await svc.create(john, { name: "Standup", org_id: team.id, agents: PAIR });
+    expect(room.team).toMatchObject({ name: "Agents", members: 3 });
+    expect(room.team.not_in_room.map((m) => m.name)).toEqual(["Ann", "Raj"]);
+    const r = await svc.addTeam(john, room.id);
+    expect(r.added).toBe(2);
+    expect(r.room.members.map((m) => m.name)).toEqual(["John Smith", "Ann", "Raj"]);
+    expect(r.room.team.not_in_room).toEqual([]);
+    expect((await svc.messages(john, room.id)).messages.at(-1)!.content).toBe("John Smith added the team Agents: Ann, Raj joined.");
+    // Again is a no-op, and a plain member cannot do it.
+    expect((await svc.addTeam(john, room.id)).added).toBe(0);
+    expect(await fails(svc.addTeam(ann, room.id))).toBe("403 forbidden");
+    expect(await fails(svc.addTeam(outsider, room.id))).toBe("404 not_found");
+    expect(await fails(svc.createTeam(john, { name: "  " }))).toBe("400 invalid_request");
+  });
+
+  test("the room shows who was invited from it, with the address masked", async () => {
+    const { svc } = setup();
+    const room = await svc.create(john, { name: "Launch", agents: PAIR });
+    await svc.invite(john, room.id, { email: "ann@example.com" });
+    const v = await svc.get(john, room.id);
+    expect(v.invited.map((i) => i.email)).toEqual(["a…@example.com"]);
+    expect(JSON.stringify(v)).not.toContain("ann@example.com");
+  });
+
+  test("a model is told the member list is the real one", () => {
+    const p = promptFor(agentById("claude")!, { name: "r", people: ["John", "Ann"], agents: [agentById("claude")!] }, []);
+    expect(p[0].content).toContain("People in the room: John, Ann. That is the room's actual member list right now");
   });
 });
