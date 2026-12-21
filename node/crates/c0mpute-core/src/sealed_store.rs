@@ -862,6 +862,17 @@ impl std::fmt::Debug for VolFile {
 pub struct VolumeIndex {
     pub files: BTreeMap<String, VolFile>,
     pub dirs: std::collections::BTreeSet<String>,
+    /// Shared mounts: the lease epoch this directory was written under
+    /// (0 when it was written by a mount that holds no lease).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub epoch: u64,
+    /// Shared mounts: the mount that wrote this directory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub writer: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// An encrypted volume (`c0mpute storage mount`): files are private
@@ -875,6 +886,18 @@ pub struct Volume {
     name: String,
     version: u64,
     pub index: VolumeIndex,
+    access: Access,
+}
+
+/// How this process holds the volume.
+enum Access {
+    /// One mount, no coordination: what every mount was before shared
+    /// mounts, and still the default.
+    Solo,
+    /// Read and write, holding the volume's write lease.
+    Writer(std::sync::Arc<LeaseHandle>),
+    /// Read only, following whoever writes.
+    Reader,
 }
 
 fn volume_path_ok(p: &str) -> bool {
@@ -886,6 +909,38 @@ impl Volume {
     /// but cannot be fetched or opened is an error, never silently empty, so
     /// a network blip cannot make the next write overwrite a real volume.
     pub async fn open(store: std::sync::Arc<dyn BlobStore>, owner: std::sync::Arc<StorageSecret>, label: &str) -> Result<Self> {
+        Self::load(store, owner, label, Access::Solo).await
+    }
+
+    /// Open the volume for a shared mount (experimental, off by default).
+    ///
+    /// A writer first takes the volume's write lease and fails, naming the
+    /// holder, when another mount has it. A reader takes nothing and follows
+    /// the writer (see [`Volume::follower`] and [`Volume::adopt`]).
+    pub async fn open_shared(
+        store: std::sync::Arc<dyn BlobStore>,
+        owner: std::sync::Arc<StorageSecret>,
+        label: &str,
+        mode: SharedMode,
+    ) -> Result<Self> {
+        match mode {
+            SharedMode::Reader => Self::load(store, owner, label, Access::Reader).await,
+            SharedMode::Writer(opts) => {
+                // The lease comes first, so the directory read below is the
+                // one the last writer left.
+                let lease = LeaseHandle::acquire(store.clone(), owner.clone(), label, opts).await?;
+                match Self::load(store, owner, label, Access::Writer(lease.clone())).await {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        let _ = lease.release().await;
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn load(store: std::sync::Arc<dyn BlobStore>, owner: std::sync::Arc<StorageSecret>, label: &str, access: Access) -> Result<Self> {
         let name = owner.named_object(&format!("volume:{label}"));
         let site_id = site::site_id_for(&hex::encode(owner.object_signing_key(&name).verifying_key().as_bytes()), &name);
         let mut version = 0;
@@ -902,14 +957,90 @@ impl Volume {
                 serde_json::from_slice(&opened.content).context("volume directory is malformed")?
             }
         };
-        Ok(Self { store, owner, name, version, index })
+        Ok(Self { store, owner, name, version, index, access })
     }
 
     pub fn site_id(&self) -> String {
         site::site_id_for(&hex::encode(self.owner.object_signing_key(&self.name).verifying_key().as_bytes()), &self.name)
     }
 
+    /// The version of the directory this mount has.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Whether this mount refuses writes (a shared reader).
+    pub fn read_only(&self) -> bool {
+        matches!(self.access, Access::Reader)
+    }
+
+    /// The write lease this mount holds (a shared writer).
+    pub fn lease(&self) -> Option<std::sync::Arc<LeaseHandle>> {
+        match &self.access {
+            Access::Writer(l) => Some(l.clone()),
+            _ => None,
+        }
+    }
+
+    /// A handle that reads the volume's current directory from the store
+    /// without borrowing the volume: a shared reader polls it in the
+    /// background and passes what it finds to [`Volume::adopt`].
+    pub fn follower(&self) -> VolumeFollower {
+        VolumeFollower {
+            store: self.store.clone(),
+            owner: self.owner.clone(),
+            site_id: self.site_id(),
+        }
+    }
+
+    /// Take a newer directory (a shared reader following the writer).
+    /// Returns whether anything changed. Never moves backwards, and does
+    /// nothing on a mount that writes.
+    pub fn adopt(&mut self, version: u64, index: VolumeIndex) -> bool {
+        if !self.read_only() || version <= self.version {
+            return false;
+        }
+        note_version(&self.site_id(), version);
+        self.version = version;
+        self.index = index;
+        true
+    }
+
+    /// Refuse a change this mount may not make: a shared reader never
+    /// writes, and a shared writer only while it holds the lease.
+    fn guard_write(&self) -> Result<()> {
+        match &self.access {
+            Access::Solo => Ok(()),
+            Access::Reader => Err(VolumeError::ReadOnly.into()),
+            Access::Writer(l) => l.check(),
+        }
+    }
+
     async fn save(&mut self) -> Result<()> {
+        if let Some(lease) = self.lease() {
+            // The fence. The lease says who may write; this is what stops a
+            // mount that lost it (asleep, partitioned) from publishing its
+            // stale directory over the new writer's: the directory on the
+            // network must still be the one this mount last read or wrote.
+            lease.check()?;
+            let site_id = self.site_id();
+            let remote = fetch_index(self.store.as_ref(), &self.owner, &site_id).await?;
+            if let Some((version, index)) = remote
+                && version > self.version
+            {
+                let by = if index.writer.is_empty() { "another mount".to_string() } else { format!("mount {}", index.writer) };
+                lease.fence(&format!("{by} wrote to the volume"));
+                // Show what is really there, not the change that was refused.
+                note_version(&site_id, version);
+                self.version = version;
+                self.index = index;
+                return Err(VolumeError::Fenced(lease.fenced_reason()).into());
+            }
+            self.index.epoch = lease.epoch();
+            self.index.writer = lease.holder();
+        } else if self.read_only() {
+            return Err(VolumeError::ReadOnly.into());
+        }
         self.version = next_version(self.version);
         let content = Zeroizing::new(serde_json::to_vec(&self.index)?);
         let sealed = c0mpute_sealed::seal(
@@ -973,6 +1104,7 @@ impl Volume {
     /// Publish a compressed backup in parts using the normal sealed file format.
     /// Only publish the directory entry once all parts are in the store.
     pub async fn write_reader(&mut self, path: &str, mut input: impl std::io::Read) -> Result<()> {
+        self.guard_write()?;
         use std::io::Read;
         if !volume_path_ok(path) || path.is_empty() { bail!("invalid volume path"); }
         const BLOCK: usize = 16 * 1024 * 1024;
@@ -1006,6 +1138,7 @@ impl Volume {
     /// Write a whole file: a new object under a fresh key, then the index.
     /// The previous version's object is tombstoned afterwards.
     pub async fn write(&mut self, path: &str, content: &[u8]) -> Result<()> {
+        self.guard_write()?;
         if !volume_path_ok(path) || path.is_empty() {
             bail!("invalid path {path:?}");
         }
@@ -1026,6 +1159,7 @@ impl Volume {
     }
 
     pub async fn remove(&mut self, path: &str) -> Result<()> {
+        self.guard_write()?;
         let old = self.index.files.remove(path).with_context(|| format!("no file {path}"))?;
         self.save().await?;
         let _ = delete(self.store.as_ref(), &self.owner, &old.site_id).await;
@@ -1033,6 +1167,7 @@ impl Volume {
     }
 
     pub async fn mkdir(&mut self, path: &str) -> Result<()> {
+        self.guard_write()?;
         if !volume_path_ok(path) || path.is_empty() {
             bail!("invalid path {path:?}");
         }
@@ -1041,6 +1176,7 @@ impl Volume {
     }
 
     pub async fn rmdir(&mut self, path: &str) -> Result<()> {
+        self.guard_write()?;
         if self.children(path).next().is_some() {
             bail!("directory not empty");
         }
@@ -1050,6 +1186,7 @@ impl Volume {
 
     /// Rename a file or directory (index only: no data moves).
     pub async fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.guard_write()?;
         if !volume_path_ok(to) || to.is_empty() {
             bail!("invalid path {to:?}");
         }
@@ -1105,6 +1242,408 @@ impl Volume {
             }
         }
         out.into_iter()
+    }
+}
+
+// ─────────────────────────────────── shared mounts (experimental, opt-in)
+//
+// One volume mounted in several places: one writer, many readers.
+//
+// A volume's directory is a single object, and every mount keeps its own
+// copy in memory, so two mounts that both write publish their copy over the
+// other's and files vanish. Shared mounts stop that with two things:
+//
+// * A write lease: a small sealed object next to the directory naming the
+//   mount that may write and until when. It is renewed while the mount
+//   lives, released when it unmounts, and free for the taking once it has
+//   expired (a crashed machine).
+// * A fence: before every directory write the writer reads the directory
+//   back and refuses when it is no longer the one it last saw. A mount that
+//   lost its lease without noticing (asleep, partitioned) therefore cannot
+//   overwrite the new writer; it stops writing and says so.
+//
+// There is no central lock service and no compare-and-set: the network
+// keeps the newest signed version of an object and that is all. A lease
+// taken by two mounts in the same instant is settled by reading it back
+// after `settle`: the one whose lease survived keeps it. That and the fence
+// make a lost update unlikely, not impossible, which is why this is opt-in
+// until it has been proven on real networks.
+
+/// The default lease term. Renewed at a third of it.
+pub const LEASE_TERM: Duration = Duration::from_secs(60);
+/// How long a new holder waits before reading its lease back.
+pub const LEASE_SETTLE: Duration = Duration::from_secs(4);
+
+/// What a shared mount is refused for. Wrapped in the `anyhow` errors the
+/// volume returns, so a caller can tell these from a network failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VolumeError {
+    /// The mount is read-only.
+    ReadOnly,
+    /// Another mount holds the write lease.
+    Held { host: String, expires_in_secs: u64 },
+    /// This mount's lease ran out before it could be renewed. Writes are
+    /// refused until a renewal goes through.
+    Lapsed,
+    /// Another mount took over. This mount will not write again.
+    Fenced(String),
+}
+
+impl std::fmt::Display for VolumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VolumeError::ReadOnly => write!(f, "the volume is mounted read-only here"),
+            VolumeError::Held { host, expires_in_secs } => write!(
+                f,
+                "the volume is mounted read-write by {host} (its lease runs {expires_in_secs}s more, and is renewed while that mount lives); \
+                 mount read-only with --read-only, or unmount it there first"
+            ),
+            VolumeError::Lapsed => write!(f, "this mount's write lease lapsed (the network was unreachable); writes resume when it is renewed"),
+            VolumeError::Fenced(why) => write!(f, "this mount lost the volume's write lease: {why}; it is read-only until remounted"),
+        }
+    }
+}
+
+impl std::error::Error for VolumeError {}
+
+/// How to open a volume for a shared mount.
+#[derive(Clone, Debug)]
+pub enum SharedMode {
+    Writer(LeaseOptions),
+    Reader,
+}
+
+#[derive(Clone, Debug)]
+pub struct LeaseOptions {
+    /// How long a lease lasts without renewal.
+    pub term: Duration,
+    /// How long to wait before reading a newly written lease back.
+    pub settle: Duration,
+    /// Who this is, for the message another mount gets: `host:/mount/point`.
+    pub host: String,
+}
+
+impl Default for LeaseOptions {
+    fn default() -> Self {
+        Self { term: LEASE_TERM, settle: LEASE_SETTLE, host: String::new() }
+    }
+}
+
+/// A volume's write lease: the content of its lease object.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VolumeLease {
+    pub v: u8,
+    /// A random id for the mount (not an identity: every mount of a volume
+    /// has the same owner).
+    pub holder: String,
+    pub host: String,
+    /// Goes up by one each time the lease changes hands.
+    pub epoch: u64,
+    pub acquired_ms: u64,
+    pub expires_ms: u64,
+    /// Set by a clean unmount, so the next mount need not wait.
+    #[serde(default)]
+    pub released: bool,
+}
+
+impl VolumeLease {
+    /// Whether some mount holds this lease at `now_ms`.
+    pub fn live(&self, now_ms: u64) -> bool {
+        !self.released && self.expires_ms > now_ms
+    }
+}
+
+fn lease_name(owner: &StorageSecret, label: &str) -> String {
+    owner.named_object(&format!("volume-lease:{label}"))
+}
+
+fn lease_site_id(owner: &StorageSecret, name: &str) -> String {
+    site::site_id_for(&hex::encode(owner.object_signing_key(name).verifying_key().as_bytes()), name)
+}
+
+/// The lease object as the store has it now, with its version. `None` when
+/// there is none (or it does not parse: a lease nobody can read binds nobody).
+async fn read_lease(store: &dyn BlobStore, owner: &StorageSecret, name: &str) -> Result<Option<(VolumeLease, u64)>> {
+    let site_id = lease_site_id(owner, name);
+    let Some(blob) = store.try_get(&site_id).await? else { return Ok(None) };
+    if !is_sealed(&blob) {
+        return Ok(None);
+    }
+    let (opened, _) = c0mpute_sealed::open_with_secret(&blob, owner, Some(&site_id)).context("volume lease does not open with this identity")?;
+    match serde_json::from_slice::<VolumeLease>(&opened.content) {
+        Ok(lease) => Ok(Some((lease, opened.meta.version))),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn write_lease(store: &dyn BlobStore, owner: &StorageSecret, name: &str, lease: &VolumeLease, prev_version: u64) -> Result<u64> {
+    let version = next_version(prev_version);
+    let content = serde_json::to_vec(lease)?;
+    let sealed = c0mpute_sealed::seal(
+        &content,
+        &SealParams {
+            kind: Kind::File,
+            name,
+            owner,
+            file_name: None,
+            content_type: None,
+            files: BTreeMap::new(),
+            parts: Vec::new(),
+            recipients: &[owner.public()],
+            created: now_secs(),
+            version,
+        },
+    )?;
+    store.put(owner, name, sealed.blob).await?;
+    Ok(version)
+}
+
+/// The volume directory as the store has it now. Unlike opening a volume
+/// this never fails on an older version being served: the caller compares
+/// versions itself.
+async fn fetch_index(store: &dyn BlobStore, owner: &StorageSecret, site_id: &str) -> Result<Option<(u64, VolumeIndex)>> {
+    let Some(blob) = store.try_get(site_id).await? else { return Ok(None) };
+    let (opened, _) = c0mpute_sealed::open_with_secret(&blob, owner, Some(site_id)).context("volume directory does not open with this identity")?;
+    if opened.meta.kind != Kind::Volume {
+        bail!("volume directory object is a {:?}", opened.meta.kind);
+    }
+    let index = serde_json::from_slice(&opened.content).context("volume directory is malformed")?;
+    Ok(Some((opened.meta.version, index)))
+}
+
+/// Reads a volume's current directory without borrowing the [`Volume`].
+#[derive(Clone)]
+pub struct VolumeFollower {
+    store: std::sync::Arc<dyn BlobStore>,
+    owner: std::sync::Arc<StorageSecret>,
+    site_id: String,
+}
+
+impl VolumeFollower {
+    /// The directory on the network now, with its version.
+    pub async fn latest(&self) -> Result<Option<(u64, VolumeIndex)>> {
+        fetch_index(self.store.as_ref(), &self.owner, &self.site_id).await
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseStatus {
+    Held,
+    Lapsed,
+    Fenced(String),
+}
+
+struct LeaseState {
+    lease: VolumeLease,
+    version: u64,
+    status: LeaseStatus,
+}
+
+/// A write lease this process holds. The mount renews it in the background
+/// ([`LeaseHandle::renew`]) and the volume checks it before every write.
+pub struct LeaseHandle {
+    store: std::sync::Arc<dyn BlobStore>,
+    owner: std::sync::Arc<StorageSecret>,
+    name: String,
+    term: Duration,
+    state: std::sync::Mutex<LeaseState>,
+}
+
+impl LeaseHandle {
+    /// Take the write lease of volume `label`, or fail with
+    /// [`VolumeError::Held`] naming the mount that has it.
+    pub async fn acquire(
+        store: std::sync::Arc<dyn BlobStore>,
+        owner: std::sync::Arc<StorageSecret>,
+        label: &str,
+        opts: LeaseOptions,
+    ) -> Result<std::sync::Arc<Self>> {
+        let name = lease_name(&owner, label);
+        let mut id = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
+        let holder = hex::encode(id);
+        let now = now_millis();
+        let current = read_lease(store.as_ref(), &owner, &name).await?;
+        let (epoch, prev_version) = match &current {
+            Some((cur, _)) if cur.live(now) => {
+                return Err(VolumeError::Held {
+                    host: cur.host.clone(),
+                    expires_in_secs: (cur.expires_ms - now).div_ceil(1000),
+                }
+                .into());
+            }
+            Some((cur, version)) => (cur.epoch.saturating_add(1), *version),
+            None => (1, 0),
+        };
+        let term_ms = opts.term.as_millis() as u64;
+        let lease = VolumeLease {
+            v: 1,
+            holder: holder.clone(),
+            host: opts.host.clone(),
+            epoch,
+            acquired_ms: now,
+            expires_ms: now.saturating_add(term_ms),
+            released: false,
+        };
+        let version = write_lease(store.as_ref(), &owner, &name, &lease, prev_version).await?;
+        // Two mounts can both find the lease free and both write one. The
+        // store keeps the newer; wait for that to settle and read it back.
+        if !opts.settle.is_zero() {
+            tokio::time::sleep(opts.settle).await;
+        }
+        if let Some((seen, _)) = read_lease(store.as_ref(), &owner, &name).await?
+            && seen.holder != holder
+        {
+            let now = now_millis();
+            return Err(VolumeError::Held {
+                host: seen.host.clone(),
+                expires_in_secs: seen.expires_ms.saturating_sub(now).div_ceil(1000),
+            }
+            .into());
+        }
+        Ok(std::sync::Arc::new(Self {
+            store,
+            owner,
+            name,
+            term: opts.term,
+            state: std::sync::Mutex::new(LeaseState { lease, version, status: LeaseStatus::Held }),
+        }))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LeaseState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn term(&self) -> Duration {
+        self.term
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.state().lease.epoch
+    }
+
+    pub fn holder(&self) -> String {
+        self.state().lease.holder.clone()
+    }
+
+    pub fn status(&self) -> LeaseStatus {
+        self.state().status.clone()
+    }
+
+    fn fenced_reason(&self) -> String {
+        match &self.state().status {
+            LeaseStatus::Fenced(why) => why.clone(),
+            _ => "another mount took over".to_string(),
+        }
+    }
+
+    /// Stop writing for good: another mount has the volume.
+    fn fence(&self, why: &str) {
+        let mut st = self.state();
+        if !matches!(st.status, LeaseStatus::Fenced(_)) {
+            st.status = LeaseStatus::Fenced(why.to_string());
+        }
+    }
+
+    /// Whether this mount may write right now. Never touches the network.
+    pub fn check(&self) -> Result<()> {
+        let mut st = self.state();
+        match &st.status {
+            LeaseStatus::Fenced(why) => return Err(VolumeError::Fenced(why.clone()).into()),
+            LeaseStatus::Lapsed => return Err(VolumeError::Lapsed.into()),
+            LeaseStatus::Held => {}
+        }
+        if now_millis() >= st.lease.expires_ms {
+            // Not renewed in time: another mount may take it at any moment.
+            st.status = LeaseStatus::Lapsed;
+            return Err(VolumeError::Lapsed.into());
+        }
+        Ok(())
+    }
+
+    /// Extend the lease by a term. Called on a timer at a third of the term.
+    ///
+    /// A lease that was taken by another mount in the meantime fences this
+    /// one for good. One that merely lapsed (the network was away) and that
+    /// nobody took is picked up again.
+    pub async fn renew(&self) -> Result<()> {
+        let (mine, version) = {
+            let st = self.state();
+            if let LeaseStatus::Fenced(why) = &st.status {
+                return Err(VolumeError::Fenced(why.clone()).into());
+            }
+            (st.lease.clone(), st.version)
+        };
+        let lapse = |this: &Self| {
+            let mut st = this.state();
+            if st.status == LeaseStatus::Held && now_millis() >= st.lease.expires_ms {
+                st.status = LeaseStatus::Lapsed;
+            }
+        };
+        match read_lease(self.store.as_ref(), &self.owner, &self.name).await {
+            Err(e) => {
+                lapse(self);
+                return Err(e);
+            }
+            // An older version than the one this mount wrote is a stale
+            // copy being served, not a new holder.
+            Ok(Some((cur, v))) if v >= version && (cur.holder != mine.holder || cur.epoch != mine.epoch) => {
+                let why = format!("{} took the lease (epoch {})", if cur.host.is_empty() { "another mount" } else { cur.host.as_str() }, cur.epoch);
+                self.fence(&why);
+                return Err(VolumeError::Fenced(why).into());
+            }
+            Ok(_) => {}
+        }
+        let mut next = mine.clone();
+        next.expires_ms = now_millis().saturating_add(self.term.as_millis() as u64);
+        match write_lease(self.store.as_ref(), &self.owner, &self.name, &next, version).await {
+            Ok(v) => {
+                let mut st = self.state();
+                if !matches!(st.status, LeaseStatus::Fenced(_)) {
+                    st.lease = next;
+                    st.version = v;
+                    st.status = LeaseStatus::Held;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                lapse(self);
+                Err(e)
+            }
+        }
+    }
+
+    /// Give the lease up (a clean unmount), so the next mount need not wait
+    /// for it to expire. Does nothing when another mount already has it.
+    pub async fn release(&self) -> Result<()> {
+        let (mut mine, version) = {
+            let mut st = self.state();
+            if matches!(st.status, LeaseStatus::Fenced(_)) {
+                return Ok(());
+            }
+            st.status = LeaseStatus::Fenced("this mount released the lease".to_string());
+            (st.lease.clone(), st.version)
+        };
+        if let Some((cur, v)) = read_lease(self.store.as_ref(), &self.owner, &self.name).await?
+            && v >= version
+            && (cur.holder != mine.holder || cur.epoch != mine.epoch)
+        {
+            return Ok(());
+        }
+        mine.released = true;
+        mine.expires_ms = now_millis();
+        write_lease(self.store.as_ref(), &self.owner, &self.name, &mine, version).await?;
+        Ok(())
+    }
+}
+
+impl Volume {
+    /// The write lease on volume `label`, when a shared mount holds one now.
+    /// A mount that takes no lease asks this first, so it does not write
+    /// under a shared mount that does.
+    pub async fn live_lease(store: &dyn BlobStore, owner: &StorageSecret, label: &str) -> Result<Option<VolumeLease>> {
+        let name = lease_name(owner, label);
+        Ok(read_lease(store, owner, &name).await?.map(|(l, _)| l).filter(|l| l.live(now_millis())))
     }
 }
 
@@ -1539,6 +2078,189 @@ mod tests {
                 assert!(!b.windows(needle.len()).any(|w| w == needle));
             }
         }
+    }
+
+    fn shared(term_ms: u64, host: &str) -> SharedMode {
+        SharedMode::Writer(LeaseOptions {
+            term: Duration::from_millis(term_ms),
+            settle: Duration::ZERO,
+            host: host.to_string(),
+        })
+    }
+
+    fn volume_error(e: &anyhow::Error) -> Option<VolumeError> {
+        e.downcast_ref::<VolumeError>().cloned()
+    }
+
+    #[tokio::test]
+    async fn a_second_writer_is_refused_and_named() {
+        let (_d, s) = store();
+        let s: std::sync::Arc<dyn BlobStore> = std::sync::Arc::new(s);
+        let alice = std::sync::Arc::new(StorageSecret::generate());
+        let mut a = Volume::open_shared(s.clone(), alice.clone(), "team", shared(60_000, "laptop:/mnt/a")).await.unwrap();
+        a.write("notes.txt", b"from a").await.unwrap();
+        let err = Volume::open_shared(s.clone(), alice.clone(), "team", shared(60_000, "server:/mnt/b")).await.err().expect("second writer refused");
+        match volume_error(&err) {
+            Some(VolumeError::Held { host, expires_in_secs }) => {
+                assert_eq!(host, "laptop:/mnt/a");
+                assert!(expires_in_secs > 0 && expires_in_secs <= 60);
+            }
+            other => panic!("expected Held, got {other:?}: {err:#}"),
+        }
+        // A mount that takes no lease can see that one is held.
+        let live = Volume::live_lease(s.as_ref(), &alice, "team").await.unwrap().expect("a live lease");
+        assert_eq!(live.host, "laptop:/mnt/a");
+        assert!(Volume::live_lease(s.as_ref(), &alice, "other").await.unwrap().is_none());
+        // Other volumes of the same owner are not affected.
+        Volume::open_shared(s.clone(), alice.clone(), "other", shared(60_000, "server:/mnt/b")).await.unwrap();
+        // A clean unmount frees the lease at once, and the epoch goes up.
+        let first = a.lease().unwrap();
+        assert_eq!(first.epoch(), 1);
+        first.release().await.unwrap();
+        assert!(Volume::live_lease(s.as_ref(), &alice, "team").await.unwrap().is_none());
+        let b = Volume::open_shared(s.clone(), alice.clone(), "team", shared(60_000, "server:/mnt/b")).await.unwrap();
+        assert_eq!(b.lease().unwrap().epoch(), 2);
+        assert_eq!(&*b.read("notes.txt").await.unwrap(), b"from a");
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_lost_its_lease_cannot_overwrite_the_new_one() {
+        let (_d, s) = store();
+        let s: std::sync::Arc<dyn BlobStore> = std::sync::Arc::new(s);
+        let alice = std::sync::Arc::new(StorageSecret::generate());
+        // A takes a short lease and never renews it: a laptop that went to sleep.
+        let mut a = Volume::open_shared(s.clone(), alice.clone(), "team", shared(400, "laptop:/mnt/a")).await.unwrap();
+        a.write("a.txt", b"written by a").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        // B finds the lease expired and takes over.
+        let mut b = Volume::open_shared(s.clone(), alice.clone(), "team", shared(60_000, "server:/mnt/b")).await.unwrap();
+        assert_eq!(b.lease().unwrap().epoch(), 2);
+        b.write("b.txt", b"written by b").await.unwrap();
+        // A wakes up. Its lease has run out, so it may not write...
+        let err = a.write("late.txt", b"stale").await.err().expect("a is refused");
+        assert_eq!(volume_error(&err), Some(VolumeError::Lapsed));
+        // ...and when it tries to renew it learns B has the volume: fenced for good.
+        let err = a.lease().unwrap().renew().await.err().expect("renewal refused");
+        assert!(matches!(volume_error(&err), Some(VolumeError::Fenced(_))), "{err:#}");
+        assert!(matches!(a.lease().unwrap().status(), LeaseStatus::Fenced(_)));
+        let err = a.mkdir("dir").await.err().expect("a stays refused");
+        assert!(matches!(volume_error(&err), Some(VolumeError::Fenced(_))));
+        // Nothing B wrote was lost, and nothing A tried got in.
+        let v = Volume::open_shared(s.clone(), alice.clone(), "team", SharedMode::Reader).await.unwrap();
+        assert_eq!(&*v.read("a.txt").await.unwrap(), b"written by a");
+        assert_eq!(&*v.read("b.txt").await.unwrap(), b"written by b");
+        assert!(!v.index.files.contains_key("late.txt"));
+        assert_eq!(v.index.epoch, 2);
+    }
+
+    #[tokio::test]
+    async fn the_fence_stops_a_writer_whose_clock_says_it_still_holds_the_lease() {
+        let (_d, s) = store();
+        let s: std::sync::Arc<dyn BlobStore> = std::sync::Arc::new(s);
+        let alice = std::sync::Arc::new(StorageSecret::generate());
+        let mut a = Volume::open_shared(s.clone(), alice.clone(), "team", shared(60_000, "laptop:/mnt/a")).await.unwrap();
+        a.write("a.txt", b"one").await.unwrap();
+        // A mount that takes no lease (an older client) writes underneath A.
+        let mut old = Volume::open(s.clone(), alice.clone(), "team").await.unwrap();
+        old.write("old.txt", b"from an old client").await.unwrap();
+        // A's lease is still good by its own clock, but the directory moved:
+        // its next write is refused instead of dropping old.txt.
+        let err = a.write("a2.txt", b"two").await.err().expect("fenced");
+        assert!(matches!(volume_error(&err), Some(VolumeError::Fenced(_))), "{err:#}");
+        // A now shows what is really there.
+        assert!(a.index.files.contains_key("old.txt") && !a.index.files.contains_key("a2.txt"));
+        let v = Volume::open(s.clone(), alice.clone(), "team").await.unwrap();
+        assert!(v.index.files.contains_key("old.txt") && v.index.files.contains_key("a.txt"));
+    }
+
+    #[tokio::test]
+    async fn readers_follow_the_writer_and_never_write() {
+        let (_d, s) = store();
+        let s: std::sync::Arc<dyn BlobStore> = std::sync::Arc::new(s);
+        let alice = std::sync::Arc::new(StorageSecret::generate());
+        let mut w = Volume::open_shared(s.clone(), alice.clone(), "team", shared(60_000, "laptop:/mnt/a")).await.unwrap();
+        w.write("one.txt", b"1").await.unwrap();
+        // Any number of readers, with a writer active, and no lease taken.
+        let mut r1 = Volume::open_shared(s.clone(), alice.clone(), "team", SharedMode::Reader).await.unwrap();
+        let mut r2 = Volume::open_shared(s.clone(), alice.clone(), "team", SharedMode::Reader).await.unwrap();
+        assert!(r1.read_only() && r1.lease().is_none());
+        assert_eq!(&*r1.read("one.txt").await.unwrap(), b"1");
+        for res in [r1.write("x", b"x").await, r1.mkdir("d").await, r1.remove("one.txt").await, r1.rename("one.txt", "two.txt").await, r1.rmdir("d").await] {
+            assert_eq!(volume_error(&res.err().expect("readers do not write")), Some(VolumeError::ReadOnly));
+        }
+        // Nothing new: nothing to adopt.
+        let follower = r1.follower();
+        let (version, index) = follower.latest().await.unwrap().unwrap();
+        assert!(!r1.adopt(version, index));
+        // The writer changes things; the readers see whole new directories.
+        w.write("two.txt", b"2").await.unwrap();
+        w.remove("one.txt").await.unwrap();
+        let (version, index) = follower.latest().await.unwrap().unwrap();
+        assert!(r1.adopt(version, index.clone()));
+        assert!(!r1.adopt(version, index), "the same version twice changes nothing");
+        assert_eq!(&*r1.read("two.txt").await.unwrap(), b"2");
+        assert!(!r1.index.files.contains_key("one.txt"));
+        let (version, index) = r2.follower().latest().await.unwrap().unwrap();
+        assert!(r2.adopt(version, index));
+        // A reader never moves backwards.
+        assert!(!r2.adopt(version - 1, VolumeIndex::default()));
+        assert!(r2.index.files.contains_key("two.txt"));
+        // A writer does not adopt: its own directory is the truth.
+        let (version, _) = w.follower().latest().await.unwrap().unwrap();
+        assert!(!w.adopt(version + 1, VolumeIndex::default()));
+        assert!(w.index.files.contains_key("two.txt"));
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_lease_nobody_took_is_picked_up_again() {
+        let (_d, s) = store();
+        let s: std::sync::Arc<dyn BlobStore> = std::sync::Arc::new(s);
+        let alice = std::sync::Arc::new(StorageSecret::generate());
+        let mut a = Volume::open_shared(s.clone(), alice.clone(), "team", shared(600, "laptop:/mnt/a")).await.unwrap();
+        a.write("a.txt", b"one").await.unwrap();
+        let lease = a.lease().unwrap();
+        // Renewals keep it alive past its first term.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            lease.renew().await.unwrap();
+        }
+        a.write("b.txt", b"two").await.unwrap();
+        // The network goes away for longer than a term: writes stop...
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(volume_error(&a.write("c.txt", b"three").await.err().unwrap()), Some(VolumeError::Lapsed));
+        assert_eq!(lease.status(), LeaseStatus::Lapsed);
+        // ...and come back with the next renewal, since nobody took the lease.
+        lease.renew().await.unwrap();
+        assert_eq!(lease.status(), LeaseStatus::Held);
+        assert_eq!(lease.epoch(), 1);
+        a.write("c.txt", b"three").await.unwrap();
+        // A released lease is not renewed back to life.
+        lease.release().await.unwrap();
+        assert!(lease.renew().await.is_err());
+        assert!(a.write("d.txt", b"four").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn volumes_written_before_shared_mounts_open_unchanged() {
+        let (_d, s) = store();
+        let s: std::sync::Arc<dyn BlobStore> = std::sync::Arc::new(s);
+        let alice = std::sync::Arc::new(StorageSecret::generate());
+        // The directory format only gains optional fields.
+        let old: VolumeIndex = serde_json::from_str(r#"{"files":{},"dirs":["docs"]}"#).unwrap();
+        assert_eq!((old.epoch, old.writer.as_str()), (0, ""));
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"files":{},"dirs":["docs"]}"#);
+        // A plain mount writes no lease and no epoch.
+        let mut v = Volume::open(s.clone(), alice.clone(), "plain").await.unwrap();
+        v.write("f.txt", b"x").await.unwrap();
+        assert!(Volume::live_lease(s.as_ref(), &alice, "plain").await.unwrap().is_none());
+        assert_eq!(v.index.epoch, 0);
+        assert!(!v.read_only() && v.lease().is_none());
+        // A shared writer can pick the same volume up, and stamps it.
+        let mut w = Volume::open_shared(s.clone(), alice.clone(), "plain", shared(60_000, "host:/mnt")).await.unwrap();
+        assert_eq!(&*w.read("f.txt").await.unwrap(), b"x");
+        w.write("g.txt", b"y").await.unwrap();
+        assert_eq!(w.index.epoch, 1);
+        assert_eq!(w.index.writer, w.lease().unwrap().holder());
     }
 
     #[test]

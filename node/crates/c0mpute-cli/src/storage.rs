@@ -142,6 +142,16 @@ pub enum StorageCmd {
         volume: String,
         #[arg(long, default_value = c0mpute_core::sealed_store::DEFAULT_GATEWAY)]
         gateway: String,
+        /// Experimental: take the volume's write lease, so it can be mounted
+        /// on other machines too (they mount with --read-only) and two
+        /// writers can never overwrite each other. Also on with
+        /// `[storage] shared_mounts = true` or C0MPUTE_SHARED_MOUNTS=1.
+        #[arg(long)]
+        shared: bool,
+        /// Experimental: mount without writing, and follow the changes
+        /// another mount of the same volume makes.
+        #[arg(long, conflicts_with = "shared")]
+        read_only: bool,
     },
     /// List objects held on this node.
     Ls {
@@ -295,7 +305,12 @@ pub async fn run(cmd: StorageCmd, config_path: &std::path::Path) -> Result<()> {
         StorageCmd::Link { reference, gateway } => private_storage::link(&reference, &gateway).await,
         StorageCmd::Key { cmd } => private_storage::key(cmd).await,
         #[cfg(all(target_os = "linux", feature = "fuse"))]
-        StorageCmd::Mount { dir, volume, gateway } => crate::mount::run(&dir, &volume, &gateway).await,
+        StorageCmd::Mount { dir, volume, gateway, shared, read_only } => {
+            let cfg = config::Config::load_or_default(config_path)?;
+            let env = std::env::var("C0MPUTE_SHARED_MOUNTS").ok();
+            let shared = !read_only && crate::mount::shared_enabled(shared, env.as_deref(), cfg.storage.shared_mounts);
+            crate::mount::run(&dir, &volume, &gateway, crate::mount::MountOpts { shared, read_only }).await
+        }
         StorageCmd::Ls { quiet, private } => {
             if private {
                 private_storage::ls()

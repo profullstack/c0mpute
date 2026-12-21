@@ -8,15 +8,23 @@
 //! Whole-file semantics: a file is fetched and decrypted into memory when
 //! opened and sealed and published when closed (or fsynced). Good for
 //! documents, photos and backup archives; not a database volume.
+//!
+//! Shared mounts (experimental, `--shared` / `--read-only`): one volume
+//! mounted in several places. One mount writes, holding the volume's write
+//! lease and renewing it in the background; any number of read-only mounts
+//! follow it, picking up each new directory a few seconds after it is
+//! written. A writer that loses the lease stops writing (`EROFS`) and keeps
+//! what could not be stored in a local rescue directory. Without either
+//! flag a mount behaves as it always has: it assumes it is the only one.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use c0mpute_core::sealed_store::{BlobStore, NetworkStore, Volume};
+use c0mpute_core::sealed_store::{BlobStore, LeaseHandle, LeaseOptions, LeaseStatus, NetworkStore, SharedMode, Volume, VolumeError, VolumeFollower, VolumeIndex};
 use c0mpute_sealed::StorageSecret;
 use fuser::{
     BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
@@ -33,6 +41,27 @@ struct Open {
     path: String,
     data: Zeroizing<Vec<u8>>,
     dirty: bool,
+    /// The unsaved content is already in the rescue directory.
+    rescued: bool,
+}
+
+/// `EROFS` for a write a shared mount may not make (read-only, lease lost),
+/// `EIO` for everything else.
+fn errno_for(e: &anyhow::Error) -> Errno {
+    if e.downcast_ref::<VolumeError>().is_some() { Errno::EROFS } else { Errno::EIO }
+}
+
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.write_all(data)?;
+    f.sync_all()
 }
 
 /// State behind the FUSE callbacks (fuser 0.18 calls `&self`).
@@ -46,6 +75,9 @@ struct Inner {
     next_fh: u64,
     uid: u32,
     gid: u32,
+    /// Where a shared writer keeps what it could not store after losing
+    /// its lease. `None`: nothing is kept (a mount that holds no lease).
+    rescue_dir: Option<PathBuf>,
 }
 
 fn join(parent: &str, name: &OsStr) -> Option<String> {
@@ -72,6 +104,7 @@ impl Inner {
             next_fh: 1,
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
+            rescue_dir: None,
         };
         fs.inodes.insert(ROOT, String::new());
         fs.paths.insert(String::new(), ROOT);
@@ -145,27 +178,47 @@ impl Inner {
             }
             Err(e) => {
                 eprintln!("c0mpute mount: could not store {path}: {e:#}");
-                Err(Errno::EIO)
+                if e.downcast_ref::<VolumeError>().is_some() {
+                    self.rescue(fh);
+                }
+                Err(errno_for(&e))
             }
+        }
+    }
+
+    /// A shared writer that may no longer write keeps the unsaved file on
+    /// this machine, so losing the lease never loses work.
+    fn rescue(&mut self, fh: u64) {
+        let Some(dir) = self.rescue_dir.clone() else { return };
+        let Some(h) = self.handles.get_mut(&fh) else { return };
+        if h.rescued || h.path.is_empty() {
+            return;
+        }
+        let out = dir.join(&h.path);
+        let res = match out.parent() {
+            Some(parent) => private_dir(parent),
+            None => Ok(()),
+        }
+        .and_then(|()| write_private(&out, &h.data));
+        match res {
+            Ok(()) => {
+                h.rescued = true;
+                eprintln!("c0mpute mount: kept the unsaved {} at {} (plain, on this machine only)", h.path, out.display());
+            }
+            Err(e) => eprintln!("c0mpute mount: could not keep the unsaved {} at {}: {e}", h.path, out.display()),
         }
     }
 
     fn open_handle(&mut self, path: String, data: Zeroizing<Vec<u8>>, dirty: bool) -> u64 {
         let fh = self.next_fh;
         self.next_fh += 1;
-        self.handles.insert(fh, Open { path, data, dirty });
+        self.handles.insert(fh, Open { path, data, dirty, rescued: false });
         fh
     }
 }
 
 /// The FUSE side of a [`Volume`].
-pub struct VolumeFs(Mutex<Inner>);
-
-impl VolumeFs {
-    pub fn new(rt: Handle, vol: Volume) -> Self {
-        Self(Mutex::new(Inner::new(rt, vol)))
-    }
-}
+pub struct VolumeFs(Arc<Mutex<Inner>>);
 
 impl Filesystem for VolumeFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -214,6 +267,9 @@ impl Filesystem for VolumeFs {
         let ino = ino.0;
         let fh = fh.map(|f| f.0);
         let Some(p) = s.path(ino) else { return reply.error(Errno::ENOENT) };
+        if size.is_some() && s.vol.read_only() {
+            return reply.error(Errno::EROFS);
+        }
         if let Some(size) = size {
             let handle = fh.filter(|f| s.handles.contains_key(f)).or_else(|| s.handles.iter().find(|(_, h)| h.path == p).map(|(k, _)| *k));
             match handle {
@@ -221,6 +277,7 @@ impl Filesystem for VolumeFs {
                     let h = s.handles.get_mut(&f).expect("present");
                     h.data.resize(size as usize, 0);
                     h.dirty = true;
+                    h.rescued = false;
                 }
                 None => {
                     // Truncate a closed file: load, resize, store.
@@ -233,8 +290,8 @@ impl Filesystem for VolumeFs {
                         Zeroizing::new(Vec::new())
                     };
                     data.resize(size as usize, 0);
-                    if s.rt.block_on(s.vol.write(&p, &data)).is_err() {
-                        return reply.error(Errno::EIO);
+                    if let Err(e) = s.rt.block_on(s.vol.write(&p, &data)) {
+                        return reply.error(errno_for(&e));
                     }
                 }
             }
@@ -254,8 +311,8 @@ impl Filesystem for VolumeFs {
         if s.attr(&path).is_some() {
             return reply.error(Errno::EEXIST);
         }
-        if s.rt.block_on(s.vol.mkdir(&path)).is_err() {
-            return reply.error(Errno::EIO);
+        if let Err(e) = s.rt.block_on(s.vol.mkdir(&path)) {
+            return reply.error(errno_for(&e));
         }
         match s.attr(&path) {
             Some(a) => reply.entry(&TTL, &a, Generation(0)),
@@ -269,6 +326,9 @@ impl Filesystem for VolumeFs {
         let parent = parent.0;
         let Some(p) = s.path(parent) else { return reply.error(Errno::ENOENT) };
         let Some(path) = join(&p, name) else { return reply.error(Errno::ENOENT) };
+        if s.vol.read_only() {
+            return reply.error(Errno::EROFS);
+        }
         if !s.vol.index.files.contains_key(&path) {
             // Created but never stored (still open): just forget it.
             let pending: Vec<u64> = s.handles.iter().filter(|(_, h)| h.path == path).map(|(k, _)| *k).collect();
@@ -285,7 +345,7 @@ impl Filesystem for VolumeFs {
         }
         match s.rt.block_on(s.vol.remove(&path)) {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(Errno::EIO),
+            Err(e) => reply.error(errno_for(&e)),
         }
     }
 
@@ -303,7 +363,7 @@ impl Filesystem for VolumeFs {
         }
         match s.rt.block_on(s.vol.rmdir(&path)) {
             Ok(()) => reply.ok(),
-            Err(_) => reply.error(Errno::EIO),
+            Err(e) => reply.error(errno_for(&e)),
         }
     }
 
@@ -313,11 +373,14 @@ impl Filesystem for VolumeFs {
         let (parent, newparent) = (parent.0, newparent.0);
         let (Some(p), Some(np)) = (s.path(parent), s.path(newparent)) else { return reply.error(Errno::ENOENT) };
         let (Some(from), Some(to)) = (join(&p, name), join(&np, newname)) else { return reply.error(Errno::EINVAL) };
+        if s.vol.read_only() {
+            return reply.error(Errno::EROFS);
+        }
         // Flush unsaved writes first so the data moves with the name.
         let open: Vec<u64> = s.handles.iter().filter(|(_, h)| h.path == from).map(|(k, _)| *k).collect();
         for fh in &open {
-            if s.save(*fh).is_err() {
-                return reply.error(Errno::EIO);
+            if let Err(e) = s.save(*fh) {
+                return reply.error(e);
             }
         }
         match s.rt.block_on(s.vol.rename(&from, &to)) {
@@ -333,7 +396,7 @@ impl Filesystem for VolumeFs {
                 }
                 reply.ok()
             }
-            Err(_) => reply.error(Errno::EIO),
+            Err(e) => reply.error(errno_for(&e)),
         }
     }
 
@@ -347,6 +410,9 @@ impl Filesystem for VolumeFs {
             return reply.error(Errno::EISDIR);
         }
         let truncate = flags & libc::O_TRUNC != 0;
+        if s.vol.read_only() && (truncate || flags & libc::O_ACCMODE != libc::O_RDONLY) {
+            return reply.error(Errno::EROFS);
+        }
         let data = if truncate || !s.vol.index.files.contains_key(&p) {
             s.pending(&p).map(|h| h.data.clone()).unwrap_or_default()
         } else {
@@ -368,6 +434,9 @@ impl Filesystem for VolumeFs {
         let parent = parent.0;
         let Some(p) = s.path(parent) else { return reply.error(Errno::ENOENT) };
         let Some(path) = join(&p, name) else { return reply.error(Errno::EINVAL) };
+        if s.vol.read_only() {
+            return reply.error(Errno::EROFS);
+        }
         let fh = s.open_handle(path.clone(), Zeroizing::new(Vec::new()), true);
         match s.attr(&path) {
             Some(a) => reply.created(&TTL, &a, Generation(0), FileHandle(fh), FopenFlags::empty()),
@@ -389,6 +458,9 @@ impl Filesystem for VolumeFs {
         let mut g = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let s = &mut *g;
         let fh = fh.0;
+        if s.vol.read_only() {
+            return reply.error(Errno::EROFS);
+        }
         let Some(h) = s.handles.get_mut(&fh) else { return reply.error(Errno::EIO) };
         let start = offset as usize;
         if h.data.len() < start + data.len() {
@@ -396,6 +468,7 @@ impl Filesystem for VolumeFs {
         }
         h.data[start..start + data.len()].copy_from_slice(data);
         h.dirty = true;
+        h.rescued = false;
         reply.written(data.len() as u32);
     }
 
@@ -474,39 +547,218 @@ impl Filesystem for VolumeFs {
     }
 }
 
-fn options() -> Vec<MountOption> {
-    vec![
+fn options(read_only: bool) -> Vec<MountOption> {
+    let mut o = vec![
         MountOption::FSName("c0mpute".into()),
         MountOption::Subtype("c0mpute-private".into()),
         MountOption::NoAtime,
         MountOption::DefaultPermissions,
-    ]
+    ];
+    if read_only {
+        o.push(MountOption::RO);
+    }
+    o
 }
 
-/// Mount `vol` at `dir` until the returned session is dropped.
-pub fn mount_volume(rt: Handle, vol: Volume, dir: &Path) -> Result<fuser::BackgroundSession> {
+/// What a shared mount needs besides the volume.
+pub struct Extras {
+    /// How often a read-only mount looks for a newer directory.
+    pub poll: Duration,
+    /// Where a writer that lost its lease keeps what it could not store.
+    pub rescue_dir: Option<PathBuf>,
+}
+
+impl Default for Extras {
+    fn default() -> Self {
+        Self { poll: Duration::from_secs(5), rescue_dir: None }
+    }
+}
+
+/// Mount `vol` at `dir` until the returned session is dropped, and run the
+/// background work of a shared mount: a writer keeps its lease renewed, a
+/// reader keeps following the writer. Both stop when the filesystem is
+/// unmounted.
+pub fn mount_with(rt: Handle, vol: Volume, dir: &Path, extras: Extras) -> Result<fuser::BackgroundSession> {
+    let read_only = vol.read_only();
+    let follower = read_only.then(|| vol.follower());
+    let lease = vol.lease();
+    let mut inner = Inner::new(rt.clone(), vol);
+    inner.rescue_dir = extras.rescue_dir;
+    let fs = Arc::new(Mutex::new(inner));
+    if let Some(follower) = follower {
+        rt.spawn(follow(Arc::downgrade(&fs), follower, extras.poll));
+    }
+    if let Some(lease) = lease {
+        rt.spawn(keep_lease(Arc::downgrade(&fs), lease));
+    }
     let mut config = Config::default();
-    config.mount_options = options();
-    fuser::spawn_mount(VolumeFs::new(rt, vol), dir, &config)
+    config.mount_options = options(read_only);
+    fuser::spawn_mount(VolumeFs(fs), dir, &config)
         .with_context(|| format!("mount at {} (is FUSE installed? `fusermount3` must be on PATH)", dir.display()))
 }
 
+/// Hand a newer directory to the mount unless a file operation has it
+/// locked right now. Returns whether the mount was reached.
+fn try_adopt(fs: &Mutex<Inner>, version: u64, index: &mut Option<VolumeIndex>) -> bool {
+    match fs.try_lock() {
+        Ok(mut g) => {
+            if let Some(index) = index.take() {
+                g.vol.adopt(version, index);
+            }
+            true
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => true,
+        Err(std::sync::TryLockError::WouldBlock) => false,
+    }
+}
+
+/// A read-only mount: fetch the writer's directory every `poll` and switch
+/// to it whole. Files already open keep the content they were opened with.
+async fn follow(fs: Weak<Mutex<Inner>>, follower: VolumeFollower, poll: Duration) {
+    loop {
+        tokio::time::sleep(poll).await;
+        if fs.strong_count() == 0 {
+            return;
+        }
+        let Ok(Some((version, index))) = follower.latest().await else { continue };
+        let mut index = Some(index);
+        // Never block a runtime thread on the mount's lock: a file
+        // operation holding it may be waiting on this same runtime.
+        for _ in 0..50 {
+            let Some(fs) = fs.upgrade() else { return };
+            if try_adopt(&fs, version, &mut index) {
+                break;
+            }
+            drop(fs);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// A writing mount: renew the lease at a third of its term and say so when
+/// its state changes.
+async fn keep_lease(fs: Weak<Mutex<Inner>>, lease: Arc<LeaseHandle>) {
+    let every = (lease.term() / 3).max(Duration::from_millis(50));
+    let mut last = LeaseStatus::Held;
+    loop {
+        tokio::time::sleep(every).await;
+        if fs.strong_count() == 0 {
+            return;
+        }
+        let res = lease.renew().await;
+        let now = lease.status();
+        if now != last {
+            match &now {
+                LeaseStatus::Held => eprintln!("c0mpute mount: write lease renewed; writes work again"),
+                LeaseStatus::Lapsed => eprintln!(
+                    "c0mpute mount: write lease lapsed ({}); writes are refused until it is renewed",
+                    res.as_ref().err().map(|e| format!("{e:#}")).unwrap_or_else(|| "not renewed in time".into())
+                ),
+                LeaseStatus::Fenced(why) => eprintln!("c0mpute mount: {why}; this mount is read-only now, unmount and mount again to write"),
+            }
+            last = now.clone();
+        }
+        if matches!(now, LeaseStatus::Fenced(_)) {
+            return;
+        }
+    }
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "this machine".to_string())
+}
+
+/// How `c0mpute storage mount` was asked to mount.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MountOpts {
+    /// Take the write lease (one writer across all mounts of the volume).
+    pub shared: bool,
+    /// Do not write: follow whoever does.
+    pub read_only: bool,
+}
+
+/// Whether a read-write mount takes the write lease: `--shared`, else
+/// `C0MPUTE_SHARED_MOUNTS` (`0`/`false`/`no`/`off` turn it off, anything
+/// else on), else `[storage] shared_mounts`.
+pub fn shared_enabled(flag: bool, env: Option<&str>, config: bool) -> bool {
+    if flag {
+        return true;
+    }
+    match env.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "0" | "false" | "no" | "off") => false,
+        Some(v) if !v.is_empty() => true,
+        _ => config,
+    }
+}
+
+fn rescue_dir(label: &str) -> Option<PathBuf> {
+    let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    c0mpute_core::config::data_dir().map(|d| d.join("volume-rescue").join(format!("{safe}-{now}")))
+}
+
 /// `c0mpute storage mount DIR`.
-pub async fn run(dir: &Path, label: &str, gateway: &str) -> Result<()> {
+pub async fn run(dir: &Path, label: &str, gateway: &str, opts: MountOpts) -> Result<()> {
     let secret = Arc::new(crate::private_storage::load_identity(true, None)?);
     let net = Arc::new(NetworkStore::start(gateway).await?);
     let store: Arc<dyn BlobStore> = net.clone();
-    let vol = Volume::open(store, secret.clone(), label).await?;
+    let mut extras = Extras::default();
+    let vol = if opts.read_only {
+        Volume::open_shared(store, secret.clone(), label, SharedMode::Reader).await?
+    } else if opts.shared {
+        eprintln!("volume {label}: taking the write lease (shared mounts are experimental)...");
+        let lease = LeaseOptions {
+            host: format!("{}:{}", hostname(), dir.display()),
+            ..Default::default()
+        };
+        extras.rescue_dir = rescue_dir(label);
+        Volume::open_shared(store, secret.clone(), label, SharedMode::Writer(lease)).await?
+    } else {
+        // This mount takes no lease, so it must not write under one that does.
+        if let Ok(Some(held)) = Volume::live_lease(store.as_ref(), &secret, label).await {
+            anyhow::bail!(
+                "volume {label} is mounted read-write as a shared mount by {}; mount it here with --read-only, \
+                 or unmount it there first (or add --shared here to wait your turn for the write lease)",
+                held.host
+            );
+        }
+        Volume::open(store, secret.clone(), label).await?
+    };
+    let lease = vol.lease();
     eprintln!(
-        "volume {label}: {} file(s); mounting at {} (Ctrl-C to unmount)",
+        "volume {label}: {} file(s); mounting at {}{} (Ctrl-C to unmount)",
         vol.index.files.len(),
-        dir.display()
+        dir.display(),
+        if opts.read_only { " read-only" } else { "" }
     );
-    eprintln!("  files are encrypted on this machine when closed; the network holds only ciphertext");
-    let session = mount_volume(Handle::current(), vol, dir)?;
+    if opts.read_only {
+        eprintln!("  following the volume: changes written elsewhere show up here within a few seconds");
+    } else {
+        eprintln!("  files are encrypted on this machine when closed; the network holds only ciphertext");
+    }
+    if lease.is_some() {
+        eprintln!("  this mount holds the write lease; other machines can mount with --read-only meanwhile");
+        if let Some(d) = &extras.rescue_dir {
+            eprintln!("  if the lease is ever lost, unsaved files are kept under {}", d.display());
+        }
+    }
+    let session = mount_with(Handle::current(), vol, dir, extras)?;
     tokio::signal::ctrl_c().await?;
     if let Err(e) = session.umount_and_join() {
         eprintln!("unmount: {e}");
+    }
+    if let Some(lease) = &lease
+        && let Err(e) = lease.release().await
+    {
+        eprintln!("note: could not release the write lease ({e:#}); it expires by itself in about a minute");
+    }
+    if opts.read_only {
+        return Ok(());
     }
     eprintln!("unmounted; making sure the network has copies of what you wrote...");
     let counts = net
@@ -553,7 +805,7 @@ mod tests {
         let store: Arc<dyn BlobStore> = Arc::new(DirStore(blobs.clone()));
 
         let vol = rt.block_on(Volume::open(store.clone(), secret.clone(), "test")).unwrap();
-        let session = mount_volume(rt.handle().clone(), vol, &mnt).unwrap();
+        let session = mount_with(rt.handle().clone(), vol, &mnt, Extras::default()).unwrap();
         std::fs::create_dir(mnt.join("taxes")).unwrap();
         std::fs::write(mnt.join("taxes/return-2026.txt"), b"SECRET-INCOME-4242").unwrap();
         let big: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
@@ -567,7 +819,7 @@ mod tests {
 
         // Fresh mount, state comes only from the (ciphertext) store.
         let vol = rt.block_on(Volume::open(store.clone(), secret.clone(), "test")).unwrap();
-        let session = mount_volume(rt.handle().clone(), vol, &mnt).unwrap();
+        let session = mount_with(rt.handle().clone(), vol, &mnt, Extras::default()).unwrap();
         assert_eq!(std::fs::read(mnt.join("taxes/return-2026.txt")).unwrap(), b"SECRET-INCOME-4242");
         assert_eq!(std::fs::read(mnt.join("taxes/archive.bin")).unwrap(), big);
         std::fs::remove_file(mnt.join("taxes/archive.bin")).unwrap();
@@ -580,5 +832,150 @@ mod tests {
                 assert!(!b.windows(needle.len()).any(|w| w == needle), "plaintext in the store");
             }
         }
+    }
+    fn require_fuse() -> bool {
+        if fuse_available() {
+            return true;
+        }
+        if std::env::var_os("C0MPUTE_REQUIRE_FUSE").is_some() {
+            panic!("C0MPUTE_REQUIRE_FUSE is set but /dev/fuse or fusermount is missing");
+        }
+        eprintln!("skipping: no /dev/fuse or fusermount on this machine");
+        false
+    }
+
+    fn writer(host: &str) -> SharedMode {
+        SharedMode::Writer(LeaseOptions {
+            term: Duration::from_secs(60),
+            settle: Duration::ZERO,
+            host: host.to_string(),
+        })
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn shared_flag_env_and_config() {
+        assert!(!shared_enabled(false, None, false), "off by default");
+        assert!(shared_enabled(true, None, false));
+        assert!(shared_enabled(false, Some("1"), false));
+        assert!(shared_enabled(false, None, true));
+        // The environment can turn it off where the config has it on.
+        for off in ["0", "false", "No", " off "] {
+            assert!(!shared_enabled(false, Some(off), true), "{off:?}");
+        }
+        assert!(shared_enabled(true, Some("0"), false), "the flag wins");
+        assert!(shared_enabled(false, Some(""), true), "an empty variable is no opinion");
+    }
+
+    /// One volume, a writing mount and a read-only mount at once: the
+    /// reader sees what the writer does without remounting, cannot write,
+    /// and a second writer is turned away.
+    #[test]
+    fn fuse_shared_writer_and_reader() {
+        if !require_fuse() {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (mnt_w, mnt_r) = (tmp.path().join("w"), tmp.path().join("r"));
+        std::fs::create_dir_all(&mnt_w).unwrap();
+        std::fs::create_dir_all(&mnt_r).unwrap();
+        let secret = Arc::new(StorageSecret::generate());
+        let store: Arc<dyn BlobStore> = Arc::new(DirStore(tmp.path().join("blobs")));
+
+        let vol = rt.block_on(Volume::open_shared(store.clone(), secret.clone(), "team", writer("a:/w"))).unwrap();
+        let lease = vol.lease().unwrap();
+        let w = mount_with(rt.handle().clone(), vol, &mnt_w, Extras::default()).unwrap();
+        std::fs::write(mnt_w.join("first.txt"), b"one").unwrap();
+
+        let vol = rt.block_on(Volume::open_shared(store.clone(), secret.clone(), "team", SharedMode::Reader)).unwrap();
+        let fast = Extras { poll: Duration::from_millis(100), rescue_dir: None };
+        let r = mount_with(rt.handle().clone(), vol, &mnt_r, fast).unwrap();
+        assert_eq!(std::fs::read(mnt_r.join("first.txt")).unwrap(), b"one");
+
+        // New files, new directories, renames and deletes all arrive.
+        std::fs::create_dir(mnt_w.join("docs")).unwrap();
+        std::fs::write(mnt_w.join("docs/second.txt"), b"two").unwrap();
+        wait_for("the new file on the reader", || mnt_r.join("docs/second.txt").exists());
+        assert_eq!(std::fs::read(mnt_r.join("docs/second.txt")).unwrap(), b"two");
+        std::fs::rename(mnt_w.join("first.txt"), mnt_w.join("docs/first.txt")).unwrap();
+        std::fs::remove_file(mnt_w.join("docs/second.txt")).unwrap();
+        wait_for("the rename and the delete on the reader", || mnt_r.join("docs/first.txt").exists() && !mnt_r.join("docs/second.txt").exists() && !mnt_r.join("first.txt").exists());
+        assert_eq!(std::fs::read(mnt_r.join("docs/first.txt")).unwrap(), b"one");
+
+        // The reader cannot change anything.
+        for err in [
+            std::fs::write(mnt_r.join("nope.txt"), b"x").unwrap_err(),
+            std::fs::remove_file(mnt_r.join("docs/first.txt")).unwrap_err(),
+            std::fs::create_dir(mnt_r.join("nope")).unwrap_err(),
+        ] {
+            assert_eq!(err.raw_os_error(), Some(libc::EROFS), "{err}");
+        }
+
+        // A second writer is refused while the first is mounted...
+        let err = rt.block_on(Volume::open_shared(store.clone(), secret.clone(), "team", writer("b:/w"))).err().expect("refused");
+        assert!(matches!(err.downcast_ref::<VolumeError>(), Some(VolumeError::Held { host, .. }) if host == "a:/w"), "{err:#}");
+        // ...and welcome once it unmounted and released the lease.
+        w.umount_and_join().unwrap();
+        rt.block_on(lease.release()).unwrap();
+        let vol = rt.block_on(Volume::open_shared(store.clone(), secret.clone(), "team", writer("b:/w"))).unwrap();
+        assert_eq!(vol.lease().unwrap().epoch(), 2);
+        let w = mount_with(rt.handle().clone(), vol, &mnt_w, Extras::default()).unwrap();
+        std::fs::write(mnt_w.join("third.txt"), b"three").unwrap();
+        // The reader that was mounted all along follows the new writer too.
+        wait_for("the second writer's file on the reader", || mnt_r.join("third.txt").exists());
+        w.umount_and_join().unwrap();
+        r.umount_and_join().unwrap();
+    }
+
+    /// A writer whose volume was taken from under it stops writing and
+    /// keeps the file it could not store.
+    #[test]
+    fn fuse_fenced_writer_keeps_unsaved_files() {
+        use std::io::Write;
+        if !require_fuse() {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mnt = tmp.path().join("mnt");
+        let rescue = tmp.path().join("rescue");
+        std::fs::create_dir_all(&mnt).unwrap();
+        let secret = Arc::new(StorageSecret::generate());
+        let store: Arc<dyn BlobStore> = Arc::new(DirStore(tmp.path().join("blobs")));
+
+        let vol = rt.block_on(Volume::open_shared(store.clone(), secret.clone(), "team", writer("a:/mnt"))).unwrap();
+        let extras = Extras { poll: Duration::from_secs(5), rescue_dir: Some(rescue.clone()) };
+        let session = mount_with(rt.handle().clone(), vol, &mnt, extras).unwrap();
+        std::fs::write(mnt.join("kept.txt"), b"stored fine").unwrap();
+        assert!(!rescue.exists(), "nothing is kept locally while the lease holds");
+
+        // Another mount writes the volume's directory underneath this one.
+        let mut other = rt.block_on(Volume::open(store.clone(), secret.clone(), "team")).unwrap();
+        rt.block_on(other.write("theirs.txt", b"from the other mount")).unwrap();
+
+        let mut f = std::fs::File::create(mnt.join("docs.txt")).unwrap();
+        f.write_all(b"an hour of work").unwrap();
+        let err = f.sync_all().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EROFS), "{err}");
+        drop(f);
+        // The work is on this machine, private to the user, and not lost.
+        assert_eq!(std::fs::read(rescue.join("docs.txt")).unwrap(), b"an hour of work");
+        // The other mount's file is intact and this one's never got in.
+        assert_eq!(std::fs::read(mnt.join("theirs.txt")).unwrap(), b"from the other mount");
+        assert!(std::fs::create_dir(mnt.join("more")).is_err(), "a fenced mount stays read-only");
+        session.umount_and_join().unwrap();
+        let v = rt.block_on(Volume::open(store.clone(), secret.clone(), "team")).unwrap();
+        let names: Vec<&str> = v.index.files.keys().map(String::as_str).collect();
+        assert_eq!(names, vec!["kept.txt", "theirs.txt"]);
     }
 }
