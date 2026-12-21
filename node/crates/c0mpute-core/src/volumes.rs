@@ -46,7 +46,9 @@ pub const DIR_NAME: &str = "c0mpute";
 
 /// What a storage root holds, by name. A node with any file under these is
 /// a node that holds data.
-const HELD: &[&str] = &["shards", "hosting", "apps", "ads", "seeding", "swarm", "dm"];
+const HELD: &[&str] = &[
+    "shards", "slab", "hosting", "apps", "ads", "seeding", "swarm", "dm",
+];
 
 /// One mounted filesystem.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
