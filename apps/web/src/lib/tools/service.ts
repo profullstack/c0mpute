@@ -169,7 +169,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
       ? ({ kind: "x402" } as const)
       : t.price_usd === 0
         ? ({ kind: "self" } as const)
-        : await planPayment({ owner: caller.owner, subject: caller.subject, price: t.price_usd, free: deps.store, balance: deps.balance, now: now(), freePerDay: deps.freePerDay });
+        : await planPayment({ owner: caller.owner, subject: caller.subject, price: t.price_usd, free: deps.store, balance: deps.balance, now: now(), freePerDay: t.paid_only ? 0 : deps.freePerDay });
     if (plan.kind === "refused") return fail(402, "payment_required", plan.reason, { balance_usd: plan.balance_usd });
     if (plan.kind === "free") freeDay = plan.day;
 
@@ -192,7 +192,11 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
       if (red.args && typeof red.args === "object") runArgs = red.args as Record<string, unknown>;
     }
 
-    // Run it.
+    // Run it. A pass-through tool may report a lower actual price (never above its catalog price).
+    let price = t.price_usd;
+    const setPrice = (usd: number) => {
+      if (Number.isFinite(usd) && usd > 0) price = Math.min(t.price_usd, usd);
+    };
     let result: unknown;
     try {
       result = await exec(runArgs, {
@@ -205,6 +209,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
         // Only a person's full key or session (never an app-held OAuth key or an x402 payer) runs code on their balance.
         mosh: caller.user_id && caller.connections && !caller.prepaid && deps.mosh ? deps.mosh({ id: caller.user_id, coinpay_sub: caller.subject }) : undefined,
         network: deps.network?.(),
+        setPrice,
         user: caller.user_id && caller.connections && !caller.prepaid ? { id: caller.user_id, coinpay_sub: caller.subject } : undefined,
       });
     } catch (e) {
@@ -220,7 +225,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
     if (rv.via !== "off") verdict = rv.verdict === "allow" && verdict.verdict !== "allow" ? verdict : rv;
     if (rv.verdict === "block") {
       // It ran (a write already happened), so a paid call is still charged; a free one stays counted.
-      if (plan.kind === "paid" && caller.subject) await chargeCall(deps.charge, { subject: caller.subject, callId, tool: t.name, price: t.price_usd, owner: caller.owner });
+      if (plan.kind === "paid" && caller.subject) await chargeCall(deps.charge, { subject: caller.subject, callId, tool: t.name, price, owner: caller.owner });
       return fail(403, "blocked", blockedMessage(rv));
     }
     if (rv.verdict === "redact") result = (rv.redacted as { result?: unknown })?.result ?? rv.redacted;
@@ -229,8 +234,8 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
     let cost = 0;
     let note: string | undefined;
     if (plan.kind === "paid" && caller.subject) {
-      const c = await chargeCall(deps.charge, { subject: caller.subject, callId, tool: t.name, price: t.price_usd, owner: caller.owner });
-      if (c.charged) cost = t.price_usd;
+      const c = await chargeCall(deps.charge, { subject: caller.subject, callId, tool: t.name, price, owner: caller.owner });
+      if (c.charged) cost = price;
       else note = `not charged: ${c.note}`;
     } else if (plan.kind === "x402") cost = t.price_usd;
     const text = JSON.stringify(result ?? null);
