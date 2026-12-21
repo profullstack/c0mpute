@@ -28,7 +28,7 @@ describe("streamChatText", () => {
     const seen: string[] = [];
     const up = sseUpstream([`: status ${JSON.stringify({ message: "queued: 1 ahead" })}\n\n`, chunk("Pass"), chunk("keys "), chunk("win."), "data: [DONE]\n\n"]);
     const r = await streamChatText(up, { messages: [{ role: "user", content: "2FA vs passkeys?" }] }, { onStatus: (m) => seen.push(m) });
-    expect(r).toEqual({ text: "Passkeys win.", model: "m-9b" });
+    expect(r).toMatchObject({ text: "Passkeys win.", model: "m-9b" });
     expect(seen[0]).toBe("queued: 1 ahead");
     expect(seen.some((s) => s.startsWith("a node is writing"))).toBe(true);
   });
@@ -148,18 +148,36 @@ describe("a node that writes too slowly (2026-12-20: 12 minutes on a 0.05 tok/s 
     expect(r.text).toBe("from b");
   });
 
-  test("a request the network refused (HTTP 402) is not retried on another model", async () => {
-    let calls = 0;
-    const up: Upstream = async () => {
-      calls++;
-      return new Response(JSON.stringify({ error: { message: "balance is empty" } }), { status: 402, headers: { "content-type": "application/json" } });
+  test("a model that needs a balance (HTTP 402) gives way to the next; a bad request (400) does not", async () => {
+    const asked: string[] = [];
+    const up: Upstream = async (path, init) => {
+      const model = JSON.parse(String(init?.body)).model as string;
+      asked.push(model);
+      if (model === "paid") return new Response(JSON.stringify({ error: { message: "balance is empty" } }), { status: 402, headers: { "content-type": "application/json" } });
+      if (model === "bad") return new Response(JSON.stringify({ error: { message: "messages is required" } }), { status: 400, headers: { "content-type": "application/json" } });
+      return sseUpstream([chunk("free answer"), "data: [DONE]\n\n"])(path, init);
     };
-    await expect(streamChatTextChain(up, ask, ["a", "b"])).rejects.toThrow(/balance is empty/);
-    expect(calls).toBe(1);
+    expect((await streamChatTextChain(up, ask, ["paid", "free"])).text).toBe("free answer");
+    await expect(streamChatTextChain(up, ask, ["paid", "paid2"].map((m) => (m === "paid2" ? "paid" : m)).concat("paid"))).rejects.toThrow(/balance is empty/);
+    asked.length = 0;
+    await expect(streamChatTextChain(up, ask, ["bad", "free"])).rejects.toThrow(/messages is required/);
+    expect(asked).toEqual(["bad"]);
   });
 
   test("one model: plain streamChatText", async () => {
     const r = await streamChatTextChain(sseUpstream([chunk("hi"), "data: [DONE]\n\n"]), ask, ["only"]);
     expect(r.text).toBe("hi");
+  });
+});
+
+describe("genMs: the writing time without the queue", () => {
+  test("a streamed answer reports first token to last", async () => {
+    const parts = [": status {\"message\":\"waiting\"}\n\n", ": ping\n\n", ": ping\n\n", chunk("a"), chunk("b"), chunk("c"), "data: [DONE]\n\n"];
+    const t0 = Date.now();
+    const r = await streamChatText(sseUpstream(parts, 30), { messages: [{ role: "user", content: "x" }] });
+    const total = Date.now() - t0;
+    expect(r.text).toBe("abc");
+    expect(r.genMs).toBeGreaterThanOrEqual(50);
+    expect(r.genMs!).toBeLessThan(total - 60);
   });
 });

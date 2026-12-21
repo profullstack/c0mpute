@@ -71,7 +71,7 @@ export async function execute(args: {
       spent += costUsd;
       const ms = now() - t0;
       steps.push({ role, model, ok: true, ms, inTokens: inTok, outTokens: outTok, costUsd });
-      stats.recordCall(model, { ok: true, ms, outTokens: outTok });
+      stats.recordCall(model, { ok: true, ms, outTokens: outTok, genMs: r.genMs, firstTokenMs: r.firstTokenMs });
       return { text: r.text, finishReason: r.finishReason };
     } catch (e) {
       const ms = now() - t0;
@@ -133,7 +133,7 @@ export async function execute(args: {
       spent += costUsd;
       const ms = now() - t0;
       steps.push({ role, model, ok: true, ms, inTokens: inTok, outTokens: outTok, costUsd });
-      stats.recordCall(model, { ok: true, ms, outTokens: outTok });
+      stats.recordCall(model, { ok: true, ms, outTokens: outTok, genMs: r.genMs, firstTokenMs: r.firstTokenMs });
       return { text: r.text, finishReason: r.finishReason };
     } catch (e) {
       if (args.signal?.aborted) throw e;

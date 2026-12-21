@@ -91,6 +91,9 @@ export function parseModel(id: string): Omit<ModelProfile, "priceIn" | "priceOut
   return { id, family, paramsB, context, tags, specialty };
 }
 
+/** GPU nodes holding the house GPU model before it leads general work. */
+export const WARM_LANE_GPU_NODES = 2;
+
 export function buildProfiles(liveIds: string[], prices?: PriceTable, served?: { gpu: Record<string, number>; any: Record<string, number> } | null): ModelProfile[] {
   const def = prices?.default_model_price ?? { input_per_m_usd: 0.03, output_per_m_usd: 0.12 };
   const byId = new Map((prices?.models ?? []).map((r) => [r.model, r]));
@@ -139,6 +142,10 @@ export function prior(m: ModelProfile, category: Category): number {
   // Lead with the house default on general work; specialists and coders keep
   // their lanes (their own bonuses are larger).
   if (m.tags.includes("house")) q += 0.1;
+  // The house GPU model with two or more GPU nodes holding it is a lane kept
+  // warm: 16 s a job against 54 s to 14 min on the models one shared node or
+  // CPU nodes hold (2026-12-20). A 9B is also the better writer of the two.
+  if (m.id === HOUSE_GPU_MODEL && (m.gpuNodes ?? 0) >= WARM_LANE_GPU_NODES) q += 0.1;
   if (RETIRED_DEFAULTS.has(m.id)) q -= 0.15;
   return clamp(q);
 }

@@ -11,7 +11,7 @@
 // does not show it makes.
 
 import { prior } from "./registry";
-import { Stats } from "./stats";
+import { DEFAULT_WAIT_MS, Stats } from "./stats";
 import type { Category, Effort, Estimate, Features, ModelProfile, Plan, PlanOption, RouteOptions } from "./types";
 
 /** Typical answer length by task, tokens (scaled up by difficulty). */
@@ -83,6 +83,24 @@ function speedMsPerToken(m: ModelProfile, stats: Stats): number {
   return 6 + 3.4 * b;
 }
 
+/** How long a model nobody has timed is expected to wait for its first token, with fewer than two GPU nodes holding it. */
+export const COLD_WAIT_MS = 15_000;
+
+/**
+ * The wait to assume before a model has been timed. Two GPU nodes holding it
+ * is a lane kept warm. One GPU node lists a dozen models on a single slot, so
+ * most of them have to be loaded first, and CPU nodes queue: the house 4B took
+ * 25 to 54 s and qwen2.5-coder:7b 140 s while the board called both "on a
+ * GPU" (2026-12-20). Unknown board: no guess.
+ */
+function untimedWaitMs(m: ModelProfile): number {
+  if (m.gpuNodes === undefined) return DEFAULT_WAIT_MS;
+  return m.gpuNodes >= 2 ? DEFAULT_WAIT_MS : COLD_WAIT_MS;
+}
+
+/** Two or more GPU nodes hold it: it answers without a load or a long queue. */
+const warm = (m: ModelProfile): boolean => (m.gpuNodes ?? 0) >= 2;
+
 /** A GPU node serves it right now (false when not, or when nobody told us). */
 export const onGpu = (m: ModelProfile): boolean => (m.gpuNodes ?? 0) > 0;
 
@@ -110,7 +128,7 @@ export function viewModels(models: ModelProfile[], f: Features, stats: Stats, op
       // (q^0.4), hard ones punish weak models hardest (q^2).
       p = Math.pow(p, 0.4 + 1.6 * f.difficulty);
       // Recent errors and a saturated pool count against it.
-      p *= 1 - Math.min(0.5, stats.errorRate(m.id));
+      p *= 1 - Math.min(0.5, stats.errorRate(m.id, now));
       // Every node serving it is busy: the job queues behind them on CPU nodes and
       // often ends "Network is busy" (2026-11-30), so this weighs heavily.
       if (saturated(m)) p *= 0.6;
@@ -125,7 +143,7 @@ export function viewModels(models: ModelProfile[], f: Features, stats: Stats, op
       const thinks = m.tags.includes("reasoning") && f.category !== "math" && f.category !== "reasoning";
       const mOut = thinks ? out * 3 : out;
       const costUsd = (f.promptTokens * m.priceIn + mOut * m.priceOut) / 1e6;
-      const latencyMs = 400 + mOut * speedMsPerToken(m, stats) + f.promptTokens * 0.15;
+      const latencyMs = (stats.waitMs(m.id, now) ?? untimedWaitMs(m)) + mOut * speedMsPerToken(m, stats) + f.promptTokens * 0.15;
       return { m, p, costUsd, latencyMs };
     })
     .sort((a, b) => b.p - a.p || a.costUsd - b.costUsd || a.m.id.localeCompare(b.m.id));
@@ -245,11 +263,16 @@ export function plan(models: ModelProfile[], f: Features, stats: Stats, opts: Ro
   const rest = views.filter((v) => !used.has(v.m.id) && !v.m.specialty && !v.m.tags.includes("tiny"));
   // Most free providers first (one busy node cannot sink it), then speed.
   const freeSlots = (m: ModelProfile) => (m.providers === undefined || m.busy === undefined ? 0.5 : Math.max(0, m.providers - m.busy));
+  // "Good enough" is judged against what is left to fall back on, not the
+  // model already tried: a lead with a bonus must not push every GPU-served
+  // fallback under the bar.
+  const bar = Math.max(0, ...rest.map((v) => v.p)) * 0.7;
   const good = rest
-    .filter((v) => v.p >= bestSingle * 0.7)
+    .filter((v) => v.p >= bar)
     // Models a GPU node serves right now lead: the fallback exists to answer.
-    .sort((a, b) => Number(onGpu(b.m)) - Number(onGpu(a.m)) || Math.min(3, freeSlots(b.m)) - Math.min(3, freeSlots(a.m)) || a.latencyMs - b.latencyMs);
-  const others = rest.filter((v) => v.p < bestSingle * 0.7);
+    // A lane two GPU nodes keep warm goes before a model one shared node lists.
+    .sort((a, b) => Number(warm(b.m)) - Number(warm(a.m)) || Number(onGpu(b.m)) - Number(onGpu(a.m)) || Math.min(3, freeSlots(b.m)) - Math.min(3, freeSlots(a.m)) || a.latencyMs - b.latencyMs);
+  const others = rest.filter((v) => v.p < bar);
   const ordered = [...good, ...others];
   const fallbacks = [...ordered.filter((v) => !saturated(v.m)), ...ordered.filter((v) => saturated(v.m))].slice(0, 3).map((v) => v.m.id);
   const reasons = [

@@ -210,7 +210,7 @@ async function serve(req: Request, user: ChatUser, raw: Record<string, unknown> 
   if (withPlugins && !commandOnly) {
     const pin = await pinRoutedChain(routerEnabled(env) ? modelRouter() : null, parsed, raw);
     const pinned = pin.req;
-    return pluginChatResponse({ userId: user.id, upstream: infernetFor(billingSubject(user)), req: pinned, approvals, events: raw?.plugin_events === true, signal: req.signal, mosh: mosh?.modelRuns ? mosh.deps : null, fallbackModels: pin.fallbacks, modelFailed: pin.failed });
+    return pluginChatResponse({ userId: user.id, upstream: infernetFor(billingSubject(user)), req: pinned, approvals, events: raw?.plugin_events === true, signal: req.signal, mosh: mosh?.modelRuns ? mosh.deps : null, fallbackModels: pin.fallbacks, modelFailed: pin.failed, modelAnswered: pin.answered });
   }
 
   // moshscript on the plain API: opt in with `mosh: true` (c0mpute's own chat

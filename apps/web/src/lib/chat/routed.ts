@@ -54,6 +54,8 @@ export type PinnedChain = {
   fallbacks: string[];
   /** Tell the router a model was given up on, so the next turn does not pick it. */
   failed: (model: string, ms: number, slow: boolean) => void;
+  /** Tell the router a model answered and how fast it wrote, so "auto" learns real speeds from these turns too. */
+  answered: (model: string, call: { ms: number; outTokens: number; genMs?: number; firstTokenMs?: number }) => void;
 };
 
 /**
@@ -62,7 +64,7 @@ export type PinnedChain = {
  * (2026-12-20): these turns had no second model and no pace check.
  */
 export async function pinRoutedChain(router: Router | null, req: ChatRequest, raw: Record<string, unknown> | null): Promise<PinnedChain> {
-  const none: PinnedChain = { req, fallbacks: [], failed: () => {} };
+  const none: PinnedChain = { req, fallbacks: [], failed: () => {}, answered: () => {} };
   const route = router ? routeRequest(raw) : null;
   if (!router || !route) return none;
   try {
@@ -70,8 +72,10 @@ export async function pinRoutedChain(router: Router | null, req: ChatRequest, ra
     const d = await router.route(messages, route);
     return {
       req: { ...req, model: d.plan.primary },
-      fallbacks: d.plan.fallbacks.filter((m) => m !== d.plan.primary).slice(0, 2),
+      // The plan's escalation target is its own second opinion: it goes first.
+      fallbacks: [...new Set([d.plan.escalate, ...d.plan.fallbacks].filter((m): m is string => !!m && m !== d.plan.primary))].slice(0, 2),
       failed: (model, ms, slow) => (slow ? router.observeSlow(model) : router.observeFailure(model, ms)),
+      answered: (model, call) => router.observeCall(model, call),
     };
   } catch {
     return none;
@@ -166,6 +170,8 @@ export function infernetCall(upstream: Upstream): CallFn {
       finishReason: r.finishReason,
       inTokens: r.usage?.prompt_tokens,
       outTokens: r.usage?.completion_tokens,
+      genMs: r.genMs,
+      firstTokenMs: r.firstTokenMs,
     };
   };
 }
@@ -229,12 +235,13 @@ export function routedStream(work: Promise<{ text: string; model: string; receip
  * Pass an upstream SSE body through untouched while collecting the text, so
  * a streamed reply still teaches the router (verified once it ends).
  */
-export function teeForLearning(body: ReadableStream<Uint8Array>, done: (text: string, finishReason: string | undefined, ms: number) => void): ReadableStream<Uint8Array> {
+export function teeForLearning(body: ReadableStream<Uint8Array>, done: (text: string, finishReason: string | undefined, ms: number, genMs?: number) => void): ReadableStream<Uint8Array> {
   const dec = new TextDecoder();
   let buf = "";
   let text = "";
   let finish: string | undefined;
   const t0 = Date.now();
+  let firstAt = 0;
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
@@ -249,7 +256,9 @@ export function teeForLearning(body: ReadableStream<Uint8Array>, done: (text: st
           if (data === "[DONE]") continue;
           try {
             const j = JSON.parse(data) as { choices?: { delta?: { content?: string }; finish_reason?: string | null }[] };
-            text += j.choices?.[0]?.delta?.content ?? "";
+            const piece = j.choices?.[0]?.delta?.content ?? "";
+            if (piece && !firstAt) firstAt = Date.now();
+            text += piece;
             finish = j.choices?.[0]?.finish_reason ?? finish;
           } catch {
             /* not JSON: ignore */
@@ -258,7 +267,7 @@ export function teeForLearning(body: ReadableStream<Uint8Array>, done: (text: st
       },
       flush() {
         try {
-          done(text, finish, Date.now() - t0);
+          done(text, finish, Date.now() - t0, firstAt ? Date.now() - firstAt : undefined);
         } catch {
           /* learning never breaks a reply */
         }
@@ -295,7 +304,7 @@ export function failoverStream(
   open: (model: string) => Promise<Response>,
   on: {
     failed: (model: string, ms: number) => void;
-    done: (model: string, text: string, finishReason: string | undefined, ms: number) => void;
+    done: (model: string, text: string, finishReason: string | undefined, ms: number, genMs?: number, firstTokenMs?: number) => void;
   },
   firstDataMs = FAILOVER_FIRST_DATA_MS,
 ): ReadableStream<Uint8Array> {
@@ -333,13 +342,16 @@ export function failoverStream(
         let text = "";
         let finish: string | undefined;
         let failed = false;
+        let firstAt = 0;
         const learn = (line: string) => {
           if (!line.startsWith("data:")) return;
           const data = line.slice(5).trim();
           if (data === "[DONE]") return;
           try {
             const j = JSON.parse(data) as { choices?: { delta?: { content?: string }; finish_reason?: string | null }[] };
-            text += j.choices?.[0]?.delta?.content ?? "";
+            const piece = j.choices?.[0]?.delta?.content ?? "";
+            if (piece && !firstAt) firstAt = Date.now();
+            text += piece;
             finish = j.choices?.[0]?.finish_reason ?? finish;
           } catch {
             /* not JSON */
@@ -411,7 +423,7 @@ export function failoverStream(
         }
         if (held) controller.enqueue(enc.encode(held));
         try {
-          on.done(model, text, finish, Date.now() - t0);
+          on.done(model, text, finish, Date.now() - t0, firstAt ? Date.now() - firstAt : undefined, firstAt ? firstAt - t0 : undefined);
         } catch {
           /* learning never breaks a reply */
         }
@@ -469,7 +481,7 @@ export async function routedChat(a: RoutedChatArgs): Promise<Response> {
     if (chain.length === 1 && (!first.ok || !first.body || !type.includes("event-stream"))) return first;
     const body = failoverStream(chain, first, open, {
       failed: (model, ms) => a.router.observeFailure(model, ms),
-      done: (model, text, finish, ms) => a.router.observe(model, features, text, finish, { ms, outTokens: Math.ceil(text.length / 4) }),
+      done: (model, text, finish, ms, genMs, firstTokenMs) => a.router.observe(model, features, text, finish, { ms, outTokens: Math.ceil(text.length / 4), genMs, firstTokenMs }),
     });
     return new Response(body, {
       status: 200,

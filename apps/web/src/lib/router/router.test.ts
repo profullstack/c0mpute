@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Stats, ERROR_HALF_LIFE_MS, WAIT_HALF_LIFE_MS } from "./stats";
 import { HOUSE_DEFAULT_MODEL, HOUSE_GPU_MODEL, MemoryStore, Router, buildProfiles, classify, parseAutoModel, parseModel, verify, type CallFn, type Msg, type PriceTable } from "./index";
 
 // The live pool on 2026-11-12 (c0mpute.com/api/v1/models) and its prices.
@@ -312,5 +313,87 @@ describe("unsized tags (2026-12-20)", () => {
     expect(parseModel("devstral:latest").paramsB).toBe(24);
     expect(parseModel("devstral:24b").paramsB).toBe(24);
     expect(parseModel("qwen2.5-coder:7b").paramsB).toBe(7);
+  });
+});
+
+describe("what the router learns about speed and errors (2026-12-20)", () => {
+  test("speed comes from the writing time, not the queue wait", () => {
+    const st = new Stats();
+    // 60 tokens written in 2 s after a 30 s wait: 33 ms a token, not the 400 ms cap.
+    st.recordCall("gpu-9b", { ok: true, ms: 32_000, outTokens: 60, genMs: 2_000 });
+    expect(Math.round(st.msPerToken("gpu-9b")!)).toBe(33);
+    // No writing time known: the old whole-call guess, capped.
+    st.recordCall("old", { ok: true, ms: 32_000, outTokens: 60 });
+    expect(st.msPerToken("old")).toBe(400);
+    // An answer that arrived in one piece says nothing about speed.
+    st.recordCall("burst", { ok: true, ms: 5_400, outTokens: 50, genMs: 3 });
+    expect(st.msPerToken("burst")).toBe(100);
+  });
+
+  test("old errors fade; fresh ones count in full", () => {
+    const st = new Stats();
+    const t0 = 1_000_000;
+    for (let i = 0; i < 8; i++) st.recordCall("m", { ok: false, ms: 1000, outTokens: 0 }, t0);
+    const fresh = st.errorRate("m", t0);
+    expect(fresh).toBeGreaterThan(0.8);
+    expect(st.errorRate("m", t0 + ERROR_HALF_LIFE_MS)).toBeCloseTo(fresh / 2, 5);
+    expect(st.errorRate("m", t0 + 8 * ERROR_HALF_LIFE_MS)).toBeLessThan(0.01);
+    // A new failure after the fade starts from the faded rate, not the stale one.
+    st.recordCall("m", { ok: false, ms: 1000, outTokens: 0 }, t0 + 8 * ERROR_HALF_LIFE_MS);
+    expect(st.errorRate("m", t0 + 8 * ERROR_HALF_LIFE_MS)).toBeLessThan(0.25);
+  });
+
+  test("a snapshot from before lastAt existed still loads", () => {
+    const st = Stats.from({ v: 1, quality: {}, health: { m: { errorRate: 0.8, errorStreak: 0, calls: 5 } } });
+    expect(st.errorRate("m")).toBe(0.8);
+  });
+});
+
+describe("the wait for the first token is learned (2026-12-20)", () => {
+  test("a measured queue wait moves quickly, fades when the model is not called, and a timed-out call counts", () => {
+    const st = new Stats();
+    const t0 = 5_000_000;
+    st.recordCall("cpu-4b", { ok: true, ms: 30_000, outTokens: 60, genMs: 5_000, firstTokenMs: 25_000 }, t0);
+    expect(st.waitMs("cpu-4b", t0)).toBe(25_000);
+    st.recordCall("gpu-9b", { ok: true, ms: 8_000, outTokens: 60, genMs: 2_000, firstTokenMs: 6_000 }, t0);
+    expect(st.waitMs("gpu-9b", t0)).toBe(6_000);
+    expect(st.waitMs("cpu-4b", t0 + WAIT_HALF_LIFE_MS)).toBeCloseTo(400 + 24_600 / 2, 0);
+    expect(st.waitMs("never-called", t0)).toBeUndefined();
+    st.recordCall("dead", { ok: false, ms: 75_000, outTokens: 0 }, t0);
+    expect(st.waitMs("dead", t0)).toBe(75_000);
+  });
+
+  test("auto prefers the model that answers now over an equal one stuck in a queue", async () => {
+    const pool = buildProfiles(["nemotron-3-nano:4b", "qwen3:4b-instruct"], PRICES);
+    const router = new Router({ call: async (m) => ({ text: "hi", model: m }), models: async () => pool });
+    const first = (await router.route([{ role: "user", content: "hello there" }], { effort: "standard" })).plan.primary;
+    const other = pool.map((m) => m.id).find((m) => m !== first)!;
+    // The first pick turns out to wait a minute for a slot; the other answers in two seconds.
+    for (let i = 0; i < 4; i++) router.observeCall(first, { ms: 62_000, outTokens: 40, genMs: 2_000, firstTokenMs: 60_000 });
+    for (let i = 0; i < 4; i++) router.observeCall(other, { ms: 4_000, outTokens: 40, genMs: 2_000, firstTokenMs: 2_000 });
+    expect((await router.route([{ role: "user", content: "hello there" }], { effort: "standard" })).plan.primary).toBe(other);
+  });
+});
+
+describe("the warm GPU lane (2026-12-20)", () => {
+  const ids = [HOUSE_DEFAULT_MODEL, HOUSE_GPU_MODEL, "nemotron-3-nano:4b", "qwen3:4b", "deepseek-coder-v2:16b"];
+  // One outside GPU node lists every model on one slot; two rented GPUs keep the 9B loaded.
+  const board = { gpu: { [HOUSE_DEFAULT_MODEL]: 1, [HOUSE_GPU_MODEL]: 3, "nemotron-3-nano:4b": 1, "qwen3:4b": 1, "deepseek-coder-v2:16b": 1 }, any: Object.fromEntries(ids.map((m) => [m, 5])) };
+  const hello: Msg[] = [{ role: "user", content: "In two sentences, what is a LoRA adapter?" }];
+
+  test("the warm lane is the first fallback, and leads once the first pick has been seen to queue", async () => {
+    const router = new Router({ call: async (m) => ({ text: "hi", model: m }), models: async () => buildProfiles(ids, PRICES, board) });
+    const d = await router.route(hello, { effort: "standard" });
+    expect([d.plan.primary, d.plan.fallbacks[0]]).toContain(HOUSE_GPU_MODEL);
+    if (d.plan.primary !== HOUSE_GPU_MODEL) {
+      for (let i = 0; i < 2; i++) router.observeCall(d.plan.primary, { ms: 25_000, outTokens: 60, genMs: 3_000, firstTokenMs: 22_000 });
+      expect((await router.route(hello, { effort: "standard" })).plan.primary).toBe(HOUSE_GPU_MODEL);
+    }
+  });
+
+  test("with the GPUs down the 9B gets no lead", async () => {
+    const down = { gpu: { ...board.gpu, [HOUSE_GPU_MODEL]: 0 }, any: board.any };
+    const router = new Router({ call: async (m) => ({ text: "hi", model: m }), models: async () => buildProfiles(ids, PRICES, down) });
+    expect((await router.route(hello, { effort: "standard" })).plan.primary).not.toBe(HOUSE_GPU_MODEL);
   });
 });

@@ -196,7 +196,16 @@ export const STEP_FIRST_BYTE_MS = 600_000;
 /** How long a streamed step may go without a byte once the node is writing tokens. */
 export const STEP_IDLE_MS = 120_000;
 
-export type StreamedText = { text: string; model: string; finishReason?: string; usage?: { prompt_tokens?: number; completion_tokens?: number } };
+export type StreamedText = {
+  text: string;
+  model: string;
+  finishReason?: string;
+  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  /** From the first token to the end, ms: the node's writing speed without the queue (streamed answers only). */
+  genMs?: number;
+  /** From sending the request to the first token, ms: queue, auction and model load. */
+  firstTokenMs?: number;
+};
 
 /**
  * The answer text like chatText, but streamed from the node so the caller
@@ -261,6 +270,7 @@ export async function streamChatText(
     );
   };
   arm();
+  const sentAt = Date.now();
   try {
     const res = await forwardChat(upstream, { ...req, stream: true }, signal);
     const type = res.headers.get("content-type") ?? "";
@@ -293,7 +303,8 @@ export async function streamChatText(
     let lastNote = 0;
     let finishReason: string | undefined;
     let usage: StreamedText["usage"];
-    const result = (): StreamedText => ({ text, model, finishReason, usage });
+    let firstPieceAt = 0;
+    const result = (): StreamedText => ({ text, model, finishReason, usage, ...(firstPieceAt ? { genMs: Date.now() - firstPieceAt, firstTokenMs: firstPieceAt - sentAt } : {}) });
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -343,6 +354,7 @@ export async function streamChatText(
         if (typeof piece === "string" && piece) {
           if (!started) {
             started = true;
+            firstPieceAt = Date.now();
             arm();
             watchPace();
           }
@@ -382,7 +394,8 @@ export const CHAIN_FIRST_TOKEN_MS = 75_000;
 
 /** Worth trying another model: the network or the node failed, not the request. */
 function retryable(e: unknown): boolean {
-  if (e instanceof UpstreamError) return e.status >= 500 || e.status === 408 || e.status === 429;
+  // 402: this model needs a balance (GPU-class models are never free); a later one in the list may be free.
+  if (e instanceof UpstreamError) return e.status >= 500 || e.status === 408 || e.status === 429 || e.status === 402;
   return e instanceof DOMException && e.name === "TimeoutError";
 }
 
