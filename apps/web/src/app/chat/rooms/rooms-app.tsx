@@ -12,7 +12,7 @@ type Me = { id: string; name: string | null; coinpay: boolean; balance: { spenda
 type Agent = { id: string; name: string; about: string; on_call: boolean; available?: boolean; default?: boolean };
 type RoomRow = { id: string; name: string; org: { id: string; name: string }; role: string; agents: string[]; on_call: boolean; updated_at: string };
 type Joinable = { id: string; name: string; org: { id: string; name: string } };
-type Call = { code: string; dial_in: string; started_at?: string; agents?: string[] };
+type Call = { code: string; dial_in: string; started_at?: string; agents?: string[]; mode?: "say" | "sip" };
 type Room = {
   id: string;
   name: string;
@@ -22,6 +22,8 @@ type Room = {
   agents: Agent[];
   members: { user_id: string; name: string | null; role: string }[];
   call_agents?: { id: string; name: string }[];
+  call_mode?: "say" | "sip" | null;
+  call_usd_per_min?: number | null;
   call: Call | null;
   pricing: { team_members: number; multiplier: number; member_surcharge: number; markup: number; call_agent_usd_per_min: number };
 };
@@ -333,7 +335,9 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
                   <a className="underline" href={telHref(room.call)}>
                     {room.call.dial_in}
                   </a>{" "}
-                  and key <b>{room.call.code}#</b>. On the line: {(room.call.agents ?? []).map((id) => (room.call_agents ?? room.agents).find((a) => a.id === id)?.name ?? id).join(" and ")}.
+                  and key <b>{room.call.code}#</b>. {(room.call.mode ?? room.call_mode) === "say" ? "Listening" : "On the line"}:{" "}
+                  {(room.call.agents ?? []).map((id) => (room.call_agents ?? room.agents).find((a) => a.id === id)?.name ?? id).join(" and ")}.
+                  {(room.call.mode ?? room.call_mode) === "say" ? " Say a model's name and your question; it answers out loud and here." : ""}
                 </p>
               )}
             </header>
@@ -529,7 +533,8 @@ function StartCall({ room, onStarted, onError }: { room: Room; onStarted: () => 
   const [phone, setPhone] = useState("");
   const [busy, setBusy] = useState(false);
   const voices = room.call_agents ?? room.agents.filter((a) => a.on_call);
-  const perMin = voices.length * room.pricing.call_agent_usd_per_min * room.pricing.multiplier;
+  const say = room.call_mode === "say";
+  const perMin = room.call_usd_per_min ?? voices.length * room.pricing.call_agent_usd_per_min * room.pricing.multiplier;
   return (
     <form
       className="space-y-3 border border-[var(--color-rule)] p-4"
@@ -545,16 +550,18 @@ function StartCall({ room, onStarted, onError }: { room: Room; onStarted: () => 
       <h2 className="font-bold">start a call</h2>
       {voices.length ? (
         <p className="leading-6">
-          {voices.map((a) => a.name).join(" and ")} will dial in and talk with your team. Everyone else gets a number and a code in the room. What is said shows up here as text.
+          {say
+            ? `${voices.map((a) => a.name).join(" and ")} will listen to the call. Say a model's name and your question ("${voices[0].name}, what do you think?") and it answers out loud, a few seconds later. Everyone gets a number and a code in the room, and what is said shows up here as text.`
+            : `${voices.map((a) => a.name).join(" and ")} will dial in and talk with your team. Everyone else gets a number and a code in the room. What is said shows up here as text.`}
         </p>
       ) : (
-        <p className="text-[var(--color-warn)]">None of this room&apos;s AI participants has a voice for calls on this server yet.</p>
+        <p className="text-[var(--color-warn)]">None of this room&apos;s AI participants can join a call on this server yet.</p>
       )}
       <label className="block space-y-1">
         <span>Ring a phone too (optional)</span>
         <input className={field} type="tel" value={phone} placeholder="+1 408 555 0101" onChange={(e) => setPhone(e.target.value)} />
       </label>
-      <p className="comment text-xs leading-5">// about ${perMin.toFixed(2)} a minute from your balance while it runs, charged to whoever starts it</p>
+      <p className="comment text-xs leading-5">// about ${perMin.toFixed(2)} a minute from your balance while it runs{say ? ", plus each spoken answer at the usual answer price" : ""}, charged to whoever starts it</p>
       <button type="submit" className={primary} disabled={busy || !voices.length}>
         {busy ? "calling…" : "start the call"}
       </button>

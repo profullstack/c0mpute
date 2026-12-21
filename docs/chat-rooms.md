@@ -42,29 +42,43 @@ Page: `https://c0mpute.com/chat/rooms`. Code: `apps/web/src/lib/rooms/`,
 
 The call runs on [group.call](https://group.call.pit.world): a phone party
 line with a four-digit code. `POST /api/v1/rooms/<id>/call` opens a group.call
-room, dials the room's AI participants in as ElevenLabs voice agents over SIP
-(one per model, so ChatGPT and Claude are two voices), rings any phone numbers
-given, and posts the number and code in the room. People dial the number and
-key the code. What is said is mirrored into the room as text. Anyone in the
-room can end the call; it also ends when everyone hangs up, when the person
-who started it runs out of balance, or after `C0MPUTE_ROOM_CALL_MAX_MINUTES`.
+room, rings any phone numbers given, and posts the number and code in the
+room. People dial the number and key the code. What is said is mirrored into
+the room as text. Anyone in the room can end the call; it also ends when
+everyone hangs up, when the person who started it runs out of balance, or
+after `C0MPUTE_ROOM_CALL_MAX_MINUTES`.
 
-The voice agents get the room's name, who is in it and the last few chat lines
-as SIP headers (`X-C0-*`), so they join knowing what the team was discussing.
+There are two ways the models are heard (`C0MPUTE_CALL_VOICE`):
 
-On a call the voice service runs each model itself, so ChatGPT and Claude are
-both dialled in even on a server with no OpenAI key, where ChatGPT cannot be
-seated for text.
+- **`say` (default).** The model that answers in the text room answers the
+  call too. The server reads the line's transcript every few seconds, and when
+  someone says a model's name ("Claude, what do you think?", or "everyone")
+  it asks that model with the whole room as context and has group.call speak
+  the answer ("Claude says: ..."). Nobody answers unless named. It needs
+  nothing but group.call, the answer arrives a few seconds after the question,
+  and it is written into the room as that model's message. A speakerphone
+  playing an answer back is recognised and not treated as a new question.
+- **`sip`.** Each model is an ElevenLabs voice agent dialled in over SIP (one
+  per model), with natural turn-taking. They get the room's name, who is in it
+  and the last few chat lines as SIP headers (`X-C0-*`); the carrier refuses
+  header values with most punctuation, so those are reduced to letters,
+  digits, spaces, periods, colons and hyphens. The voice service runs each
+  model itself, so ChatGPT and Claude are both dialled in even on a server
+  with no OpenAI key. It needs credits on the ElevenLabs account: with none,
+  the call connects and the agent never joins ("The AI agent you are trying to
+  reach is not available").
 
 Setup, once per deployment:
 
-1. `ELEVENLABS_API_KEY=... bun apps/web/scripts/deploy-call-agents.ts` creates or
-   updates the two agents and prints `C0MPUTE_CALL_AGENT_SIP=...`.
-2. An operator account on the group.call instance (its CoinPay sub in
-   `GROUPCALL_AGENT_OPERATORS`) makes an API key: `GROUPCALL_API_KEY=gc_...`.
-3. Set both in the site's environment. Optional `GROUPCALL_URL`.
+1. A service account on the group.call instance
+   (`GROUPCALL_SERVICE_ACCOUNTS=c0mpute=<sha256 of its key>` there) and its key
+   here: `GROUPCALL_API_KEY=gc_...`. Optional `GROUPCALL_URL`. That is all
+   `say` mode needs.
+2. For `sip` mode: `ELEVENLABS_API_KEY=... bun apps/web/scripts/deploy-call-agents.ts`
+   creates or updates the two agents and prints `C0MPUTE_CALL_AGENT_SIP=...`;
+   set it and `C0MPUTE_CALL_VOICE=sip`.
 
-Without them the page says calls are not set up; text rooms work regardless.
+Without the key the page says calls are not set up; text rooms work regardless.
 
 ## Price
 
@@ -74,7 +88,8 @@ A paid feature with no free tier, charged to the c0mpute balance:
 | --- | --- | --- |
 | A ChatGPT or Claude answer | whoever's message asked for it | provider list price x 1.25 x team multiplier |
 | An open-model (`c0mpute`) answer | whoever asked | the network's own price |
-| A call | whoever started it | $0.15 per AI participant per started minute x team multiplier |
+| A call, `say` mode | whoever started it | $0.03 per started minute x team multiplier, plus each spoken answer at the answer price |
+| A call, `sip` mode | whoever started it | $0.15 per AI participant per started minute x team multiplier |
 | People talking to each other | nobody | free |
 
 The team multiplier is 1 for a team of one and rises 15% for each further
@@ -87,7 +102,7 @@ as everywhere else on the site: no balance check and no charge. Their
 teammates still pay for what they ask.
 
 Settings: `C0MPUTE_ROOM_MEMBER_SURCHARGE` (0.15), `C0MPUTE_ROOM_MIN_BALANCE_USD`
-(1), `C0MPUTE_ROOM_CALL_AGENT_USD_PER_MIN` (0.15),
+(1), `C0MPUTE_ROOM_CALL_SPOKEN_USD_PER_MIN` (0.03), `C0MPUTE_ROOM_CALL_AGENT_USD_PER_MIN` (0.15),
 `C0MPUTE_ROOM_CALL_MAX_MINUTES` (120).
 
 ## API

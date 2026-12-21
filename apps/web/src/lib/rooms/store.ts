@@ -72,8 +72,10 @@ export type RoomCall = {
   dial_in: string;
   started_by: string;
   started_at: string;
-  /** Agent ids dialled in. */
+  /** Agent ids on the call: dialled in ("sip") or answering through the line's voice ("say"). */
   agents: string[];
+  /** How the models are heard (lib/rooms/call.ts CallMode). Calls from before this field were "sip". */
+  mode?: "say" | "sip";
   /** The last transcript line id mirrored into the room. */
   cursor: number;
   /** When the transcript was last pulled (ms), so several open tabs pull it once. */

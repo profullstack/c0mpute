@@ -8,6 +8,7 @@
 // owns the conference and survives its own deploys; the room row only keeps the
 // code and a transcript cursor.
 //
+//   C0MPUTE_CALL_VOICE     "say" (default) or "sip": see CallMode below
 //   GROUPCALL_URL          default https://group.call.pit.world
 //   GROUPCALL_API_KEY      gc_... of an operator account on that instance
 //   C0MPUTE_CALL_AGENT_SIP chatgpt=sip:...@sip.rtc.elevenlabs.io,claude=sip:...
@@ -17,9 +18,24 @@ import type { RoomAgent } from "./agents";
 
 export type CallLine = { id: number; who: string; kind: "person" | "agent" | "typed"; text: string; at: string };
 
+/**
+ * How the models are heard on a call.
+ *  - "say" (default): the model that answers in the text room answers the
+ *    call too. c0mpute reads the line's transcript, and when someone says a
+ *    model's name it asks that model and has group.call speak the answer.
+ *    Needs nothing but group.call.
+ *  - "sip": each model is an ElevenLabs voice agent dialled in over SIP, with
+ *    natural turn-taking. Needs credits on the ElevenLabs account
+ *    (C0MPUTE_CALL_VOICE=sip and C0MPUTE_CALL_AGENT_SIP).
+ */
+export type CallMode = "say" | "sip";
+
 export type CallClient = {
-  /** Agent ids that have a voice on this server. */
+  mode: CallMode;
+  /** Agent ids that have a SIP voice agent on this server ("sip" mode). */
   voices: () => string[];
+  /** Speak a line into the room as `as` ("Claude says: ..."). False when nobody is on the line to hear it. */
+  say: (code: string, text: string, as: string) => Promise<boolean>;
   open: (name: string) => Promise<{ code: string; dial_in: string }>;
   dialAgent: (code: string, agent: RoomAgent, ctx: CallContext) => Promise<void>;
   ringPhone: (code: string, phone: string, name: string) => Promise<void>;
@@ -91,7 +107,7 @@ export function callHeaders(agent: RoomAgent, ctx: CallContext): Record<string, 
   return h;
 }
 
-export function createCallClient(o: { url: string; apiKey: string; sip: Record<string, string>; fetch?: typeof fetch; timeoutMs?: number }): CallClient {
+export function createCallClient(o: { url: string; apiKey: string; sip: Record<string, string>; mode?: CallMode; fetch?: typeof fetch; timeoutMs?: number }): CallClient {
   const base = o.url.replace(/\/+$/, "");
   const f = o.fetch ?? fetch;
   async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -116,7 +132,12 @@ export function createCallClient(o: { url: string; apiKey: string; sip: Record<s
   };
 
   return {
+    mode: o.mode ?? "say",
     voices: () => Object.keys(o.sip),
+    async say(c, text, as) {
+      const r = await api<{ said?: unknown }>("POST", `/rooms/${code(c)}/say`, { text: text.slice(0, 500), as: as.slice(0, 40) });
+      return r.said === true;
+    },
     async open(name) {
       const r = await api<{ code?: unknown; dial_in?: unknown }>("POST", "/rooms", { name: name.slice(0, 60) });
       if (typeof r.code !== "string" || !/^\d{3,8}$/.test(r.code)) throw new CallError(502, "the call service did not return a room code");
@@ -157,5 +178,6 @@ export function createCallClient(o: { url: string; apiKey: string; sip: Record<s
 export function callClientFromEnv(env: (name: string) => string): CallClient | null {
   const apiKey = env("GROUPCALL_API_KEY");
   if (!apiKey.startsWith("gc_")) return null;
-  return createCallClient({ url: env("GROUPCALL_URL") || "https://group.call.pit.world", apiKey, sip: parseSipMap(env("C0MPUTE_CALL_AGENT_SIP")) });
+  const sip = parseSipMap(env("C0MPUTE_CALL_AGENT_SIP"));
+  return createCallClient({ url: env("GROUPCALL_URL") || "https://group.call.pit.world", apiKey, sip, mode: env("C0MPUTE_CALL_VOICE") === "sip" && Object.keys(sip).length ? "sip" : "say" });
 }

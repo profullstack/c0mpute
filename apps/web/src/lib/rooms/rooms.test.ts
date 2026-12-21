@@ -30,7 +30,7 @@ const raj = U("u3", "Raj");
 const outsider = U("u4", "Outsider");
 const T0 = Date.parse("2026-12-20T12:00:00Z");
 
-function setup(o: { balance?: number; call?: boolean; failAgent?: string; noOpenAI?: boolean; admins?: string[] } = {}) {
+function setup(o: { balance?: number; call?: boolean; failAgent?: string; noOpenAI?: boolean; admins?: string[]; mode?: "say" | "sip" } = {}) {
   const sql = memSql();
   let t = T0;
   const now = () => t;
@@ -42,8 +42,10 @@ function setup(o: { balance?: number; call?: boolean; failAgent?: string; noOpen
   const prompts: Array<{ agent: string; messages: PromptMessage[] }> = [];
   const mails: GalleryMail[] = [];
   const jobs: Array<() => Promise<void>> = [];
-  const gc = { rooms: [] as string[], dialled: [] as Array<{ code: string; agent: string; headers: Record<string, string> }>, rang: [] as string[], closed: [] as string[], lines: [] as CallLine[], onLine: 3 };
+  const gc = { rooms: [] as string[], dialled: [] as Array<{ code: string; agent: string; headers: Record<string, string> }>, rang: [] as string[], closed: [] as string[], lines: [] as CallLine[], onLine: 3, said: [] as Array<{ code: string; text: string; as: string }> };
   const client: CallClient = {
+    mode: o.mode ?? "sip",
+    say: async (code, text, as) => (gc.said.push({ code, text, as }), true),
     voices: () => ["chatgpt", "claude"],
     open: async () => (gc.rooms.push("4821"), { code: "4821", dial_in: "+15106169327" }),
     dialAgent: async (code, agent, ctx) => {
@@ -555,6 +557,82 @@ describe("the call roster", () => {
   test("with every key present the call is exactly the room's participants that have a voice", async () => {
     const { svc } = setup();
     const room = await svc.create(john, { name: "Launch", agents: ["claude", "c0mpute"] });
+    expect(room.call_agents.map((a) => a.id)).toEqual(["claude"]);
+    expect((await svc.startCall(john, room.id, {})).agents).toEqual(["claude"]);
+  });
+});
+
+describe("calls where the models answer through the line's own voice", () => {
+  const { spokenResponders, speakable, isEcho, ROOM_AGENTS } = require("./agents") as typeof import("./agents");
+  const two = ROOM_AGENTS.filter((a) => a.id === "chatgpt" || a.id === "claude");
+
+  test("on a call a model answers only when its name is said", () => {
+    const ids = (t: string, list = two) => spokenResponders(list, t).map((a) => a.id);
+    expect(ids("hey Claude what do you think")).toEqual(["claude"]);
+    expect(ids("chat gpt what about you")).toEqual(["chatgpt"]);
+    expect(ids("ask chat GPT and Claude")).toEqual(["chatgpt", "claude"]);
+    expect(ids("everyone what is the risk")).toEqual(["chatgpt", "claude"]);
+    expect(ids("the cloud bill is high")).toEqual([]);
+    expect(ids("lunch at noon")).toEqual([]);
+    expect(ids("claude opus go deep", ROOM_AGENTS)).toEqual(["claude-opus"]);
+  });
+
+  test("answers are cleaned for reading aloud, and a speakerphone replay is not a new question", () => {
+    expect(speakable("**Ship Monday.** See [the plan](https://x.y/z) and `npm test`:\n- one\n- two")).toBe("Ship Monday. See the plan and npm test: one two");
+    expect(speakable("One. ".repeat(200)).length).toBeLessThanOrEqual(480);
+    expect(isEcho("claude says ship monday because the tests are not green yet", ["Ship Monday, because the tests are not green yet."])).toBe(true);
+    expect(isEcho("claude what do you think about monday", ["Ship Monday, because the tests are not green yet."])).toBe(false);
+  });
+
+  test("someone says a model's name on the call: it answers, the answer is spoken on the line, and the starter pays for it", async () => {
+    const { svc, gc, drain, charges, advance, prompts } = setup({ mode: "say" });
+    const room = await svc.create(john, { name: "Launch" });
+    expect(room.call_mode).toBe("say");
+    expect(room.call_usd_per_min).toBe(0.03);
+    const call = await svc.startCall(john, room.id, {});
+    expect(call).toMatchObject({ mode: "say", agents: ["chatgpt", "claude"] });
+    // Nobody is dialled: the models listen through the transcript.
+    expect(gc.dialled).toEqual([]);
+    expect((await svc.messages(john, room.id)).messages.at(-1)!.content).toContain("say its name and your question");
+
+    gc.lines.push({ id: 1, who: "Ann", kind: "person", text: "so are we shipping friday", at: "" }, { id: 2, who: "John", kind: "person", text: "claude what do you think", at: "" });
+    advance(2000);
+    expect(await svc.sweepCalls()).toBe(1);
+    await drain();
+    expect(gc.said).toEqual([{ code: "4821", text: "Claude says hi", as: "Claude" }]);
+    // The model was told it is on a call, and saw both spoken lines.
+    expect(prompts.at(-1)!.messages[0].content).toContain("read aloud");
+    expect(JSON.stringify(prompts.at(-1)!.messages)).toContain("[Ann, on the call] so are we shipping friday");
+    const m = (await svc.messages(john, room.id)).messages.filter((x) => x.meta?.on_call);
+    expect(m.map((x) => [x.kind, x.author_name, x.content])).toEqual([["call", "Ann", "so are we shipping friday"], ["call", "John", "claude what do you think"], ["agent", "Claude", "Claude says hi"]]);
+    expect(charges.filter((c) => c.kind === ANSWER_KIND).map((c) => [c.user, c.meta.agent])).toEqual([["u1", "claude"]]);
+
+    // What we said comes back in the transcript as Claude's line: not posted twice, not answered.
+    gc.lines.push({ id: 3, who: "Claude", kind: "typed", text: "Claude says hi", at: "" });
+    advance(2000);
+    await svc.sweepCalls();
+    await drain();
+    expect((await svc.messages(john, room.id)).messages.filter((x) => x.author_name === "Claude").length).toBe(1);
+    expect(gc.said.length).toBe(1);
+    // The same lines pulled again are not answered again.
+    advance(2000);
+    await svc.sweepCalls();
+    await drain();
+    expect(gc.said.length).toBe(1);
+  });
+
+  test("a spoken call costs a flat rate per minute instead of per dialled agent", async () => {
+    const { svc, charges, advance } = setup({ mode: "say" });
+    const room = await svc.create(john, { name: "Launch" });
+    await svc.startCall(john, room.id, {});
+    advance(10 * 60_000 + 1000);
+    await svc.sweepCalls();
+    expect(charges.filter((c) => c.kind === CALL_KIND).map((c) => c.cost_usd)).toEqual([0.3]);
+  });
+
+  test("without an OpenAI key a spoken call has the models that can answer", async () => {
+    const { svc } = setup({ mode: "say", noOpenAI: true });
+    const room = await svc.create(john, { name: "Launch" });
     expect(room.call_agents.map((a) => a.id)).toEqual(["claude"]);
     expect((await svc.startCall(john, room.id, {})).agents).toEqual(["claude"]);
   });
