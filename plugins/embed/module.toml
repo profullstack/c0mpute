@@ -19,7 +19,7 @@
 [module]
 id          = "embed"
 name        = "Embeddings — vector generation"
-version     = "0.3.208"
+version     = "0.3.209"
 kind        = "workload"
 category    = "ai"
 status      = "available"

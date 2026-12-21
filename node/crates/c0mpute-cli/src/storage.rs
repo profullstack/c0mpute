@@ -152,6 +152,12 @@ pub enum StorageCmd {
         /// another mount of the same volume makes.
         #[arg(long, conflicts_with = "shared")]
         read_only: bool,
+        /// With --shared: start the volume if the network has none by this
+        /// name. Without it a shared mount refuses a volume it cannot find,
+        /// because a volume the network is slow to serve looks the same as
+        /// one that does not exist, and starting it again would hide its files.
+        #[arg(long, conflicts_with = "read_only")]
+        create: bool,
     },
     /// List objects held on this node.
     Ls {
@@ -305,11 +311,11 @@ pub async fn run(cmd: StorageCmd, config_path: &std::path::Path) -> Result<()> {
         StorageCmd::Link { reference, gateway } => private_storage::link(&reference, &gateway).await,
         StorageCmd::Key { cmd } => private_storage::key(cmd).await,
         #[cfg(all(target_os = "linux", feature = "fuse"))]
-        StorageCmd::Mount { dir, volume, gateway, shared, read_only } => {
+        StorageCmd::Mount { dir, volume, gateway, shared, read_only, create } => {
             let cfg = config::Config::load_or_default(config_path)?;
             let env = std::env::var("C0MPUTE_SHARED_MOUNTS").ok();
             let shared = !read_only && crate::mount::shared_enabled(shared, env.as_deref(), cfg.storage.shared_mounts);
-            crate::mount::run(&dir, &volume, &gateway, crate::mount::MountOpts { shared, read_only }).await
+            crate::mount::run(&dir, &volume, &gateway, crate::mount::MountOpts { shared, read_only, create }).await
         }
         StorageCmd::Ls { quiet, private } => {
             if private {
