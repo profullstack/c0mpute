@@ -19,7 +19,7 @@ import { callClientFromEnv, type CallClient } from "./call";
 import { createRoomService, type ModelAnswer, type RoomService, type RoomUser } from "./service";
 import { createRoomStore, RoomError, type RoomStore } from "./store";
 
-const G = globalThis as typeof globalThis & { __c0RoomStore?: RoomStore; __c0InviteStore?: InviteStore; __c0RoomService?: RoomService; __c0RoomCall?: { at: number; client: CallClient | null }; __c0RoomSweep?: ReturnType<typeof setInterval> };
+const G = globalThis as typeof globalThis & { __c0RoomStore?: RoomStore; __c0InviteStore?: InviteStore; __c0RoomService?: RoomService; __c0RoomCall?: { at: number; client: CallClient | null }; __c0RoomSweep?: ReturnType<typeof setInterval>; __c0RoomKick?: () => void };
 
 export const inviteStore = () => (G.__c0InviteStore ??= createInviteStore(cloudSql, gridStore()));
 export const roomStore = () =>
@@ -69,11 +69,29 @@ async function generate(agent: RoomAgent, messages: PromptMessage[], user: RoomU
   return { text: r.text ?? "", model, prompt_tokens: input, completion_tokens: output, cost_usd: paidCostUsd(agent.model, input, output), billed_by_network: false };
 }
 
-/** One timer per process: calls are billed and closed whether or not anyone is looking at the room. */
+/**
+ * One sweep per process: calls are heard, billed and closed whether or not
+ * anyone is looking at the room. It idles at one check every 30 s, and while
+ * any call is running it loops every 3 s, because in "say" mode this loop is
+ * what hears a question on the line and has the model answer.
+ */
 function startSweep(svc: RoomService) {
   if (G.__c0RoomSweep || env("NODE_ENV") === "test") return;
-  G.__c0RoomSweep = setInterval(() => void svc.sweepCalls().catch((e) => console.error("room call sweep", e instanceof Error ? e.message : e)), 30_000);
+  let fast = false;
+  const log = (e: unknown) => console.error("room call sweep", e instanceof Error ? e.message : e);
+  const loop = async () => {
+    if (fast) return;
+    fast = true;
+    try {
+      while ((await svc.sweepCalls().catch((e) => (log(e), 0))) > 0) await new Promise((r) => setTimeout(r, 3000));
+    } finally {
+      fast = false;
+    }
+  };
+  G.__c0RoomKick = () => void loop();
+  G.__c0RoomSweep = setInterval(() => void loop(), 30_000);
   (G.__c0RoomSweep as { unref?: () => void }).unref?.();
+  void loop();
 }
 
 export const roomService = (): RoomService =>
@@ -97,6 +115,7 @@ export const roomService = (): RoomService =>
       mail: (m) => inviteMailer()(m),
       mailConfigured: () => !!env("RESEND_API_KEY"),
       call: callClient,
+      callStarted: () => G.__c0RoomKick?.(),
       user: async (id) => {
         const u = await store().userById(id);
         return u ? { id: u.id, name: u.name, coinpay_sub: u.coinpay_sub } : null;
@@ -111,6 +130,7 @@ export const roomService = (): RoomService =>
         memberSurcharge: num("C0MPUTE_ROOM_MEMBER_SURCHARGE", 0.15, 0, 5),
         minBalanceUsd: num("C0MPUTE_ROOM_MIN_BALANCE_USD", 1, 0, 1000),
         callAgentUsdPerMin: num("C0MPUTE_ROOM_CALL_AGENT_USD_PER_MIN", 0.15, 0, 100),
+        callSpokenUsdPerMin: num("C0MPUTE_ROOM_CALL_SPOKEN_USD_PER_MIN", 0.03, 0, 100),
         callMaxMinutes: num("C0MPUTE_ROOM_CALL_MAX_MINUTES", 120, 1, 720),
       },
     });

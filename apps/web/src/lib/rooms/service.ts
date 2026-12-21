@@ -21,13 +21,17 @@ import {
   CONTEXT_MESSAGES,
   DEFAULT_AGENT_IDS,
   DEFAULT_CALL_AGENT_USD_PER_MIN,
+  DEFAULT_CALL_SPOKEN_USD_PER_MIN,
   DEFAULT_MEMBER_SURCHARGE,
   DEFAULT_MIN_BALANCE_USD,
   ROOM_AGENTS,
   answerChargeUsd,
   callChargeUsd,
+  isEcho,
   promptFor,
   responders,
+  speakable,
+  spokenResponders,
   teamMultiplier,
   type PromptMessage,
   type RoomAgent,
@@ -69,6 +73,8 @@ export type RoomServiceDeps = {
   topUpUrl: string;
   /** Load a person by account id (to charge the starter of a call someone else ends). */
   user: (id: string) => Promise<RoomUser | null>;
+  /** A call just started: the server speeds up its sweep so spoken questions are heard within seconds. */
+  callStarted?: () => void;
   /** Run work after the response has gone out. Tests run it inline. */
   background: (work: () => Promise<void>) => void;
   now?: () => number;
@@ -82,6 +88,8 @@ export type RoomConfig = {
   memberSurcharge: number;
   minBalanceUsd: number;
   callAgentUsdPerMin: number;
+  /** Per started minute of a call where the models answer through the line's own voice. */
+  callSpokenUsdPerMin: number;
   /** A call nobody ended is closed after this long. */
   callMaxMinutes: number;
 };
@@ -95,7 +103,7 @@ const bad = (m: string) => new RoomError(400, "invalid_request", m);
 const obj = (raw: unknown) => (raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {});
 
 export function createRoomService(d: RoomServiceDeps) {
-  const cfg: RoomConfig = { markup: 1.25, memberSurcharge: DEFAULT_MEMBER_SURCHARGE, minBalanceUsd: DEFAULT_MIN_BALANCE_USD, callAgentUsdPerMin: DEFAULT_CALL_AGENT_USD_PER_MIN, callMaxMinutes: 120, ...d.config };
+  const cfg: RoomConfig = { markup: 1.25, memberSurcharge: DEFAULT_MEMBER_SURCHARGE, minBalanceUsd: DEFAULT_MIN_BALANCE_USD, callAgentUsdPerMin: DEFAULT_CALL_AGENT_USD_PER_MIN, callSpokenUsdPerMin: DEFAULT_CALL_SPOKEN_USD_PER_MIN, callMaxMinutes: 120, ...d.config };
   const ms = () => (d.now ?? Date.now)();
   const display = (u: RoomUser) => cleanName(u.name, 60) || "someone";
 
@@ -155,28 +163,41 @@ export function createRoomService(d: RoomServiceDeps) {
   }
 
   /**
-   * Who is dialled onto a room's call: its AI participants that have a voice,
-   * plus ChatGPT or Claude when they have a voice but cannot be seated for text
-   * here (no provider key on this server). On a call the voice service runs
-   * the model itself, so the phone can have both even when the text room cannot.
+   * Which AI participants are on a room's call.
+   *  - "say" mode: the room's own participants that can answer here; they are
+   *    the same models as in the text room, heard through the line's voice.
+   *  - "sip" mode: the room's participants that have a voice agent, plus
+   *    ChatGPT or Claude when they have one but cannot be seated for text here
+   *    (the voice service runs the model itself).
    */
-  function callRoster(room: Room, voices: string[]): RoomAgent[] {
+  function callRoster(room: Room, client: CallClient | null): RoomAgent[] {
+    if (!client) return [];
+    if (client.mode === "say") return room.agents.filter((a) => d.available(a));
+    const voices = client.voices();
     return ROOM_AGENTS.filter((a) => voices.includes(a.id) && (room.agents.some((r) => r.id === a.id) || (DEFAULT_AGENT_IDS.includes(a.id) && !d.available(a))));
   }
 
+  /** What a minute of this room's call costs before the team multiplier. */
+  const callRate = (mode: "say" | "sip", agents: number) => (mode === "say" ? cfg.callSpokenUsdPerMin : cfg.callAgentUsdPerMin * agents);
+
   async function view(room: Room & { role?: "owner" | "member" }) {
     const [members, org, size] = await Promise.all([d.store.members(room.id), d.grid.org(room.org_id), teamSize(room.org_id)]);
-    const voices = d.call()?.voices() ?? [];
+    const client = d.call();
+    const mode = client?.mode ?? null;
+    const roster = callRoster(room, client);
+    const onCall = (a: RoomAgent) => roster.some((r) => r.id === a.id);
     return {
       id: room.id,
       name: room.name,
       org: { id: room.org_id, name: org?.name ?? "" },
       role: room.role ?? null,
       reply_mode: room.reply_mode,
-      agents: room.agents.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: voices.includes(a.id) })),
+      agents: room.agents.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: onCall(a) })),
       members: members.map((m) => ({ user_id: m.user_id, name: m.name, role: m.role })),
-      call_agents: callRoster(room, voices).map((a) => ({ id: a.id, name: a.name })),
-      call: room.call ? { code: room.call.code, dial_in: room.call.dial_in, started_at: room.call.started_at, started_by: room.call.started_by, agents: room.call.agents } : null,
+      call_agents: roster.map((a) => ({ id: a.id, name: a.name })),
+      call_mode: mode,
+      call_usd_per_min: mode ? Math.round(callRate(mode, roster.length) * teamMultiplier(size, cfg.memberSurcharge) * 1e4) / 1e4 : null,
+      call: room.call ? { code: room.call.code, dial_in: room.call.dial_in, started_at: room.call.started_at, started_by: room.call.started_by, agents: room.call.agents, mode: room.call.mode ?? "sip" } : null,
       pricing: { team_members: size, multiplier: teamMultiplier(size, cfg.memberSurcharge), member_surcharge: cfg.memberSurcharge, markup: cfg.markup, call_agent_usd_per_min: cfg.callAgentUsdPerMin },
       created_at: room.created_at,
       updated_at: room.updated_at,
@@ -184,11 +205,11 @@ export function createRoomService(d: RoomServiceDeps) {
   }
 
   /** One participant's answer: generate, charge the asker, then reveal. */
-  async function answer(room: Room, agent: RoomAgent, pendingId: string, asker: RoomUser, askId: string): Promise<void> {
+  async function answer(room: Room, agent: RoomAgent, pendingId: string, asker: RoomUser, askId: string, o: { spoken?: boolean } = {}): Promise<string | null> {
     try {
       const [lines, members, size] = await Promise.all([d.store.context(room.id, CONTEXT_MESSAGES), d.store.members(room.id), teamSize(room.org_id)]);
       const people = members.map((m) => cleanName(m.name, 60)).filter(Boolean);
-      const out = await d.generate(agent, promptFor(agent, { name: room.name, people, agents: room.agents }, lines), asker, { maxTokens: ANSWER_MAX_TOKENS });
+      const out = await d.generate(agent, promptFor(agent, { name: room.name, people, agents: room.agents, spoken: o.spoken }, lines), asker, { maxTokens: ANSWER_MAX_TOKENS });
       const text = out.text.trim();
       if (!text) throw new Error("the model returned nothing");
       let charged = 0;
@@ -203,25 +224,27 @@ export function createRoomService(d: RoomServiceDeps) {
         if ("error" in c) throw new Error("the answer could not be charged; ask again");
         if (!c.charged) {
           await d.store.edit(room.id, pendingId, { content: `${display(asker)}'s balance cannot pay for this answer. Top it up: ${d.topUpUrl}`, status: "error", meta: { agent: agent.id, reason: "insufficient_balance", reply_to: askId } });
-          return;
+          return null;
         }
       }
       await d.store.edit(room.id, pendingId, {
         content: text,
         status: "done",
-        meta: { agent: agent.id, model: out.model, reply_to: askId, paid_by: asker.id, charged_usd: charged, tokens: out.prompt_tokens + out.completion_tokens },
+        meta: { agent: agent.id, model: out.model, reply_to: askId, paid_by: asker.id, charged_usd: charged, tokens: out.prompt_tokens + out.completion_tokens, ...(o.spoken ? { on_call: true } : {}) },
       });
+      return text;
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
       await d.store.edit(room.id, pendingId, { content: `${agent.name} could not answer (${why.slice(0, 200)}). Ask again.`, status: "error", meta: { agent: agent.id, reply_to: askId } }).catch(() => {});
+      return null;
     }
   }
 
   /** Mirror what was said on the call into the room, once, whoever is watching. */
-  async function pullCall(roomId: string, force = false): Promise<void> {
+  async function pullCall(roomId: string, force = false, everyMs = PULL_EVERY_MS): Promise<void> {
     const client = d.call();
     if (!client) return;
-    const call = force ? ((await d.store.raw(roomId))?.call ?? null) : await d.store.claimPull(roomId, PULL_EVERY_MS);
+    const call = force ? ((await d.store.raw(roomId))?.call ?? null) : await d.store.claimPull(roomId, everyMs);
     if (!call) return;
     let lines;
     try {
@@ -230,18 +253,42 @@ export function createRoomService(d: RoomServiceDeps) {
       return;
     }
     let cursor = call.cursor;
+    const spoken = (call.mode ?? "sip") === "say";
+    const room = spoken ? await d.store.raw(roomId) : null;
+    const roster = room ? callRoster(room, client) : [];
+    const asked: Array<{ agent: RoomAgent; pendingId: string; askId: string }> = [];
     for (const l of lines) {
       if (l.id <= cursor) continue;
-      const agent = l.kind === "agent" ? ROOM_AGENTS.find((a) => a.name.toLowerCase() === l.who.toLowerCase()) : null;
-      await d.store.post(roomId, {
-        id: `call_${call.code}_${l.id}`,
-        kind: agent ? "agent" : "call",
-        author_id: agent ? agent.id : `call:${l.who}`.slice(0, 80),
-        author_name: l.who,
-        content: l.text,
-        meta: { on_call: true },
-      }).catch(() => {});
       cursor = l.id;
+      const named = ROOM_AGENTS.find((a) => a.name.toLowerCase() === l.who.toLowerCase());
+      // Our own spoken answers come back as lines: they are already in the room as that model's message.
+      if (spoken && named && l.kind !== "person") continue;
+      const agent = l.kind === "agent" ? named : null;
+      const posted = await d.store
+        .post(roomId, { id: `call_${call.code}_${l.id}`, kind: agent ? "agent" : "call", author_id: agent ? agent.id : `call:${l.who}`.slice(0, 80), author_name: l.who, content: l.text, meta: { on_call: true } })
+        .catch(() => null);
+      // A line seen before (two servers, a retry) is not asked twice.
+      if (!posted || !spoken || !room || l.kind !== "person") continue;
+      const who = spokenResponders(roster, l.text);
+      if (!who.length) continue;
+      const recent = (await d.store.context(roomId, 8)).filter((m) => m.kind === "agent" && m.meta?.on_call).map((m) => m.content);
+      if (isEcho(l.text, recent)) continue;
+      for (const a of who) {
+        const p = await d.store.post(roomId, { kind: "agent", author_id: a.id, author_name: a.name, content: "", status: "pending", meta: { agent: a.id, reply_to: posted.id, on_call: true } }).catch(() => null);
+        if (p) asked.push({ agent: a, pendingId: p.id, askId: posted.id });
+      }
+    }
+    if (asked.length && room) {
+      const starter = await d.user(call.started_by);
+      if (starter)
+        d.background(async () => {
+          for (const q of asked) {
+            const text = await answer(room, q.agent, q.pendingId, starter, q.askId, { spoken: true });
+            // Still the same call? Then say it. A call that ended meanwhile keeps the written answer only.
+            const live = (await d.store.raw(roomId))?.call;
+            if (text && live && live.code === call.code) await client.say(call.code, speakable(text), q.agent.name).catch(() => false);
+          }
+        });
     }
     if (cursor !== call.cursor) {
       const now = (await d.store.raw(roomId))?.call;
@@ -256,7 +303,7 @@ export function createRoomService(d: RoomServiceDeps) {
     const minutes = due - call.billed_minutes;
     if (minutes <= 0) return { call, ok: true };
     const size = await teamSize(room.org_id);
-    const cost = callChargeUsd(minutes, call.agents.length, { perAgentMinute: cfg.callAgentUsdPerMin, members: size, surcharge: cfg.memberSurcharge });
+    const cost = callChargeUsd(minutes, 1, { perAgentMinute: callRate(call.mode ?? "sip", call.agents.length), members: size, surcharge: cfg.memberSurcharge });
     const next = { ...call, billed_minutes: due };
     if (cost <= 0 || (await admin(starter))) return { call: next, ok: true };
     const c = await d.charge(starter, {
@@ -286,8 +333,10 @@ export function createRoomService(d: RoomServiceDeps) {
 
     /** The participants a room can have, and which have a voice for calls here. */
     catalog() {
-      const voices = d.call()?.voices() ?? [];
-      return ROOM_AGENTS.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: voices.includes(a.id), default: defaultAgents().includes(a.id) }));
+      const client = d.call();
+      const voices = client?.voices() ?? [];
+      const onCall = (a: RoomAgent) => (client?.mode === "say" ? d.available(a) : voices.includes(a.id));
+      return ROOM_AGENTS.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: onCall(a), default: defaultAgents().includes(a.id) }));
     },
 
     async list(user: RoomUser) {
@@ -533,9 +582,8 @@ export function createRoomService(d: RoomServiceDeps) {
       if (room.call) return { ...(await view(room)).call!, already: true };
       const client = d.call();
       if (!client) throw new RoomError(503, "calls_unavailable", "calls are not set up on this server yet");
-      const voices = client.voices();
-      const agents = callRoster(room, voices);
-      if (!agents.length) throw new RoomError(409, "no_voices", "none of this room's AI participants has a voice for calls yet");
+      const agents = callRoster(room, client);
+      if (!agents.length) throw new RoomError(409, "no_voices", client.mode === "say" ? "this room has no AI participant that can answer on a call" : "none of this room's AI participants has a voice for calls yet");
       const phones = Array.isArray(b.phones) ? b.phones.filter((p): p is string => typeof p === "string" && /^\+?[0-9 ().-]{7,20}$/.test(p)).slice(0, 5) : [];
       await requireFunds(user, "A call");
 
@@ -548,19 +596,22 @@ export function createRoomService(d: RoomServiceDeps) {
       } catch (e) {
         throw new RoomError(e instanceof CallError ? e.status : 502, "call_failed", `the call could not be opened: ${e instanceof Error ? e.message : String(e)}`);
       }
-      const dialled: string[] = [];
+      let dialled: string[] = [];
       const failed: string[] = [];
-      for (const a of agents) {
-        try {
-          await client.dialAgent(opened.code, a, { room_name: room.name, asked_by: display(user), people: members.map((m) => cleanName(m.name, 40)).filter(Boolean), brief });
-          dialled.push(a.id);
-        } catch (e) {
-          failed.push(`${a.name} (${e instanceof Error ? e.message : String(e)})`.slice(0, 160));
+      if (client.mode === "say") dialled = agents.map((a) => a.id);
+      else {
+        for (const a of agents) {
+          try {
+            await client.dialAgent(opened.code, a, { room_name: room.name, asked_by: display(user), people: members.map((m) => cleanName(m.name, 40)).filter(Boolean), brief });
+            dialled.push(a.id);
+          } catch (e) {
+            failed.push(`${a.name} (${e instanceof Error ? e.message : String(e)})`.slice(0, 160));
+          }
         }
-      }
-      if (!dialled.length) {
-        await client.close(opened.code).catch(() => {});
-        throw new RoomError(502, "call_failed", `no AI participant could be brought onto the call: ${failed.join("; ")}`);
+        if (!dialled.length) {
+          await client.close(opened.code).catch(() => {});
+          throw new RoomError(502, "call_failed", `no AI participant could be brought onto the call: ${failed.join("; ")}`);
+        }
       }
       const rang: string[] = [];
       for (const p of phones) {
@@ -569,17 +620,18 @@ export function createRoomService(d: RoomServiceDeps) {
           rang.push(p);
         } catch {}
       }
-      const call: RoomCall = { code: opened.code, dial_in: opened.dial_in, started_by: user.id, started_at: new Date(ms()).toISOString(), agents: dialled, cursor: 0, pulled_at: 0, billed_minutes: 0 };
+      const call: RoomCall = { code: opened.code, dial_in: opened.dial_in, started_by: user.id, started_at: new Date(ms()).toISOString(), agents: dialled, mode: client.mode, cursor: 0, pulled_at: 0, billed_minutes: 0 };
       await d.store.setCall(roomId, call);
+      d.callStarted?.();
       const names = agents.filter((a) => dialled.includes(a.id)).map((a) => a.name);
       await d.store.post(roomId, {
         kind: "system",
         author_id: "system",
         author_name: "c0mpute",
-        content: `${display(user)} started a call with ${names.join(" and ")}. Dial ${opened.dial_in || "the group.call number"} and key ${opened.code}#.${rang.length ? ` Ringing ${rang.length} phone${rang.length === 1 ? "" : "s"}.` : ""}${failed.length ? ` Not on the line: ${failed.join("; ")}.` : ""} What is said appears here.`,
+        content: `${display(user)} started a call with ${names.join(" and ")}. Dial ${opened.dial_in || "the group.call number"} and key ${opened.code}#.${rang.length ? ` Ringing ${rang.length} phone${rang.length === 1 ? "" : "s"}.` : ""}${failed.length ? ` Not on the line: ${failed.join("; ")}.` : ""}${client.mode === "say" ? ` To ask a model, say its name and your question ("${names[0]}, what do you think?"); it answers out loud. Say "everyone" to ask them all.` : ""} What is said appears here.`,
         meta: { call: "started", code: opened.code, dial_in: opened.dial_in },
       });
-      return { code: call.code, dial_in: call.dial_in, started_at: call.started_at, started_by: call.started_by, agents: dialled, already: false, rang, failed };
+      return { code: call.code, dial_in: call.dial_in, started_at: call.started_at, started_by: call.started_by, agents: dialled, mode: client.mode, already: false, rang, failed };
     },
 
     /** Anyone in the room can end its call. */
@@ -600,7 +652,7 @@ export function createRoomService(d: RoomServiceDeps) {
     async sweepCalls(): Promise<number> {
       const ids = await d.store.onCall();
       for (const id of ids) {
-        await pullCall(id).catch(() => {});
+        await pullCall(id, false, 1500).catch(() => {});
         await this.tickCall(id).catch(() => {});
       }
       return ids.length;
