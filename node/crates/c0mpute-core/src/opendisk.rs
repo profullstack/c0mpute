@@ -63,6 +63,16 @@ pub struct Capacity {
 pub fn disk_for(root: &Path) -> (u64, u64) {
     let resolved = resolve_root(root);
     let root = resolved.as_path();
+    // Ask about this one path where the platform can. Listing every disk
+    // stats every mounted filesystem, including a FUSE mount this very
+    // thread may be serving (`c0mpute storage mount`): a deadlock.
+    #[cfg(unix)]
+    {
+        let (free, total) = c0mpute_store::free_space_at(root);
+        if total != u64::MAX {
+            return (free, total);
+        }
+    }
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut best: Option<(usize, u64, u64)> = None;
     let mut largest = (0u64, 0u64);

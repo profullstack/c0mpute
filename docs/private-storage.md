@@ -114,7 +114,7 @@ take a free lease in the same few seconds are settled by reading it back, and
 a writer checks before it writes rather than atomically with the write, so a
 lost update is very unlikely but not ruled out. That is why this is opt-in:
 it becomes the default once it has run clean on real networks. All machines
-must use c0mpute 0.3.207 or later; an older client ignores the lease (the
+must use c0mpute 0.3.208 or later; an older client ignores the lease (the
 shared writer notices and stops, the older client does not).
 
 ## Publish from apps
