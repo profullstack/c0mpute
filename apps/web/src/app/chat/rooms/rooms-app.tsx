@@ -11,6 +11,7 @@ import { Markdown } from "../markdown";
 type Me = { id: string; name: string | null; coinpay: boolean; balance: { spendable_usd: string } | null };
 type Agent = { id: string; name: string; about: string; on_call: boolean; available?: boolean; default?: boolean };
 type RoomRow = { id: string; name: string; org: { id: string; name: string }; role: string; agents: string[]; on_call: boolean; updated_at: string };
+type Team = { id: string; name: string; role: string; members: { user_id: string; name: string | null; role: string }[]; invited: { id: string; email: string }[] };
 type Joinable = { id: string; name: string; org: { id: string; name: string } };
 type Call = { code: string; dial_in: string; started_at?: string; agents?: string[]; mode?: "say" | "sip" };
 type Room = {
@@ -21,6 +22,8 @@ type Room = {
   reply_mode: "always" | "mention";
   agents: Agent[];
   members: { user_id: string; name: string | null; role: string }[];
+  team?: { id: string; name: string; members: number; not_in_room: { user_id: string; name: string | null }[] };
+  invited?: { id: string; email: string }[];
   call_agents?: { id: string; name: string }[];
   call_mode?: "say" | "sip" | null;
   call_usd_per_min?: number | null;
@@ -59,7 +62,9 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [note, setNote] = useState<{ text: string; topUp?: string; ok?: boolean } | null>(null);
-  const [panel, setPanel] = useState<"none" | "new" | "invite" | "call">("none");
+  const [panel, setPanel] = useState<"none" | "new" | "invite" | "call" | "teams">("none");
+  const [teams, setTeams] = useState<Team[]>([]);
+  const refreshTeams = useCallback(() => api<{ teams: Team[] }>("/api/v1/rooms/teams").then((r) => setTeams(r.teams)).catch(() => {}), []);
   const rev = useRef(0);
   const bottom = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -91,7 +96,8 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
     api<{ agents: Agent[] }>("/api/v1/rooms/agents")
       .then((r) => setCatalog(r.agents))
       .catch(() => {});
-  }, [me, refreshList, fail]);
+    void refreshTeams();
+  }, [me, refreshList, refreshTeams, fail]);
 
   // Opening a room: its details and the latest page.
   useEffect(() => {
@@ -236,6 +242,73 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
             ))}
           </div>
         )}
+        <button className={`${btn} w-full`} onClick={() => (setPanel(panel === "teams" ? "none" : "teams"), void refreshTeams())}>
+          teams
+        </button>
+        {room && (
+          <section aria-label="In this room" className="space-y-3 border-t border-[var(--color-rule)] pt-3">
+            <div className="space-y-1">
+              <h2 className="comment text-xs uppercase tracking-wide">people · {room.members.length}</h2>
+              <ul className="space-y-0.5">
+                {room.members.map((m) => (
+                  <li key={m.user_id} className="truncate" title={m.role === "owner" ? "opened this room" : undefined}>
+                    <span className="accent">●</span> {m.name || "someone"}
+                    {m.user_id === me.id ? <span className="comment"> (you)</span> : null}
+                    {m.role === "owner" ? <span className="comment"> · host</span> : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+            <div className="space-y-1">
+              <h2 className="comment text-xs uppercase tracking-wide">AI · {room.agents.length}</h2>
+              <ul className="space-y-0.5">
+                {room.agents.map((a) => (
+                  <li key={a.id} className="truncate" title={a.about}>
+                    <span className={a.available === false ? "comment" : "accent"}>◆</span> {a.name} <span className="comment">@{a.id}</span>
+                    {room.call?.agents?.includes(a.id) ? <span className="comment"> · on call</span> : null}
+                  </li>
+                ))}
+                {!room.agents.length && <li className="comment">none</li>}
+              </ul>
+            </div>
+            {(room.invited?.length ?? 0) > 0 && (
+              <div className="space-y-1">
+                <h2 className="comment text-xs uppercase tracking-wide">invited · {room.invited!.length}</h2>
+                <ul className="space-y-0.5">
+                  {room.invited!.map((i) => (
+                    <li key={i.id} className="truncate comment">
+                      ○ {i.email}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {(room.team?.not_in_room.length ?? 0) > 0 && (
+              <div className="space-y-1">
+                <h2 className="comment text-xs uppercase tracking-wide">
+                  on {room.team!.name}, not here · {room.team!.not_in_room.length}
+                </h2>
+                <ul className="space-y-0.5">
+                  {room.team!.not_in_room.map((m) => (
+                    <li key={m.user_id} className="truncate comment">
+                      ○ {m.name || "someone"}
+                    </li>
+                  ))}
+                </ul>
+                <button
+                  className={`${btn} w-full`}
+                  onClick={() =>
+                    api<{ added: number; room: Room }>(`/api/v1/rooms/${room.id}/team`, { method: "POST" })
+                      .then((r) => (setRoom(r.room), setNote({ text: `Added ${r.added} from ${room.team!.name}.`, ok: true })))
+                      .catch(fail)
+                  }
+                >
+                  add the whole team
+                </button>
+              </div>
+            )}
+          </section>
+        )}
         <p className="comment text-xs leading-5">
           balance: ${Number(me.balance?.spendable_usd ?? 0).toFixed(2)} ·{" "}
           <a href="/checkout" className="underline">
@@ -263,8 +336,11 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
           </p>
         )}
 
+        {panel === "teams" && <Teams teams={teams} onChange={refreshTeams} onError={fail} onNote={(t) => setNote({ text: t, ok: true })} />}
+
         {panel === "new" && (
           <NewRoom
+            teams={teams}
             catalog={catalog}
             onCancel={() => setPanel("none")}
             onError={fail}
@@ -276,7 +352,7 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
           />
         )}
 
-        {!room && panel !== "new" && (
+        {!room && panel !== "new" && panel !== "teams" && (
           <section className="space-y-3 leading-7">
             <h1 className="text-2xl font-bold accent">team rooms</h1>
             <p>One conversation for your team with ChatGPT and Claude in it. Everyone sees the same thread; each model answers under its own name, and they read each other.</p>
@@ -443,8 +519,9 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
   );
 }
 
-function NewRoom({ catalog, onMade, onCancel, onError }: { catalog: Agent[]; onMade: (r: Room) => void; onCancel: () => void; onError: (e: unknown) => void }) {
+function NewRoom({ teams, catalog, onMade, onCancel, onError }: { teams: Team[]; catalog: Agent[]; onMade: (r: Room) => void; onCancel: () => void; onError: (e: unknown) => void }) {
   const [name, setName] = useState("");
+  const [teamId, setTeamId] = useState("");
   const [picked, setPicked] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   // Until the person touches a box, the server's defaults (the ones that can answer here).
@@ -455,7 +532,7 @@ function NewRoom({ catalog, onMade, onCancel, onError }: { catalog: Agent[]; onM
       onSubmit={(e) => {
         e.preventDefault();
         setBusy(true);
-        api<Room>("/api/v1/rooms", { method: "POST", body: JSON.stringify({ name: name.trim() || "Team room", agents: chosen }) })
+        api<Room>("/api/v1/rooms", { method: "POST", body: JSON.stringify({ name: name.trim() || "Team room", agents: chosen, ...(teamId ? { org_id: teamId } : {}) }) })
           .then(onMade)
           .catch(onError)
           .finally(() => setBusy(false));
@@ -466,6 +543,19 @@ function NewRoom({ catalog, onMade, onCancel, onError }: { catalog: Agent[]; onM
         <span>Name</span>
         <input className={field} value={name} maxLength={80} placeholder="Launch plan" onChange={(e) => setName(e.target.value)} />
       </label>
+      {teams.length > 0 && (
+        <label className="block space-y-1">
+          <span>Team</span>
+          <select className={field} value={teamId} onChange={(e) => setTeamId(e.target.value)}>
+            <option value="">{teams.find((t) => t.role === "owner")?.name ?? "My own team"} (default)</option>
+            {teams.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name} · {t.members.length} {t.members.length === 1 ? "person" : "people"}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <fieldset className="space-y-1">
         <legend>AI participants (up to 4)</legend>
         {catalog.map((a) => (
@@ -566,5 +656,99 @@ function StartCall({ room, onStarted, onError }: { room: Room; onStarted: () => 
         {busy ? "calling…" : "start the call"}
       </button>
     </form>
+  );
+}
+
+function Teams({ teams, onChange, onError, onNote }: { teams: Team[]; onChange: () => void; onError: (e: unknown) => void; onNote: (text: string) => void }) {
+  const [name, setName] = useState("");
+  const [emails, setEmails] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  return (
+    <section className="space-y-4 border border-[var(--color-rule)] p-4">
+      <h2 className="font-bold">teams</h2>
+      <p className="comment text-xs leading-5">// a team is the group a room belongs to. Make one for your people, another for your agents; invite by email, then open a room on it or add the whole team to a room.</p>
+      {teams.map((t) => {
+        const admin = t.role !== "member";
+        return (
+          <div key={t.id} className="space-y-2 border-t border-[var(--color-rule)] pt-3">
+            <p>
+              <b className="accent">{t.name}</b> <span className="comment">· you are {t.role}</span>
+            </p>
+            <ul className="space-y-0.5">
+              {t.members.map((m) => (
+                <li key={m.user_id}>
+                  <span className="accent">●</span> {m.name || "someone"} <span className="comment">· {m.role}</span>
+                </li>
+              ))}
+              {t.invited.map((i) => (
+                <li key={i.id} className="comment">
+                  ○ {i.email} · invited
+                </li>
+              ))}
+            </ul>
+            {admin && (
+              <form
+                className="flex flex-wrap gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const email = (emails[t.id] ?? "").trim();
+                  if (!email) return;
+                  setBusy(true);
+                  api<{ invited: string }>(`/api/v1/grid/orgs/${t.id}/invites`, { method: "POST", body: JSON.stringify({ email }) })
+                    .then((r) => {
+                      onNote(`Invite sent to ${r.invited} for ${t.name}.`);
+                      setEmails((v) => ({ ...v, [t.id]: "" }));
+                      onChange();
+                    })
+                    .catch(onError)
+                    .finally(() => setBusy(false));
+                }}
+              >
+                <label className="sr-only" htmlFor={`invite-${t.id}`}>
+                  Email to invite to {t.name}
+                </label>
+                <input
+                  id={`invite-${t.id}`}
+                  className={`${field} flex-1 min-w-[12rem]`}
+                  type="email"
+                  autoComplete="off"
+                  placeholder="agent-or-teammate@example.com"
+                  value={emails[t.id] ?? ""}
+                  onChange={(e) => setEmails((v) => ({ ...v, [t.id]: e.target.value }))}
+                />
+                <button type="submit" className={btn} disabled={busy || !(emails[t.id] ?? "").trim()}>
+                  invite by email
+                </button>
+              </form>
+            )}
+          </div>
+        );
+      })}
+      {!teams.length && <p className="comment">// no teams yet</p>}
+      <form
+        className="flex flex-wrap gap-2 border-t border-[var(--color-rule)] pt-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!name.trim()) return;
+          setBusy(true);
+          api<Team>("/api/v1/rooms/teams", { method: "POST", body: JSON.stringify({ name: name.trim() }) })
+            .then((t) => {
+              onNote(`Team ${t.name} created. Invite people into it by email.`);
+              setName("");
+              onChange();
+            })
+            .catch(onError)
+            .finally(() => setBusy(false));
+        }}
+      >
+        <label className="sr-only" htmlFor="team-name">
+          New team name
+        </label>
+        <input id="team-name" className={`${field} flex-1 min-w-[12rem]`} value={name} maxLength={80} placeholder="New team name, e.g. Agents" onChange={(e) => setName(e.target.value)} />
+        <button type="submit" className={primary} disabled={busy || !name.trim()}>
+          create team
+        </button>
+      </form>
+    </section>
   );
 }

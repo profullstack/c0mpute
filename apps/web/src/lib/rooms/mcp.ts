@@ -44,6 +44,30 @@ export const ROOM_TOOLS = [
     inputSchema: { type: "object", properties: { room, action: { type: "string", enum: ["start", "end"] }, phones: { type: "array", items: { type: "string" } } }, required: ["room", "action"] },
     annotations: { title: "Start or end a room call", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   },
+  {
+    name: "room_add_team",
+    description: "Add everyone on the room's team who is not in the room yet (the person who made the room, or a team owner or admin).",
+    inputSchema: { type: "object", properties: { room }, required: ["room"] },
+    annotations: { title: "Add the whole team to a room", readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "teams_list",
+    description: "Your teams for group chat: who is on each, and (if you own or admin it) who has been invited and not yet accepted.",
+    inputSchema: { type: "object", properties: {} },
+    annotations: { title: "My teams and their members", readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "team_create",
+    description: "Make a team you own (for people, or for your agents). Invite into it with team_invite, open rooms on it with room_create org_id.",
+    inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+    annotations: { title: "Create a team", readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: "team_invite",
+    description: "Invite someone to a team by email (owner or admin). They are mailed a one-time link; accepting adds them to the team. With no team it is your own team, made on first use. Sends an email: confirm the address with the user first.",
+    inputSchema: { type: "object", properties: { team: { type: "string", description: "The team id (org_...) from teams_list" }, email: { type: "string" }, role: { type: "string", enum: ["member", "admin"] } }, required: ["email"] },
+    annotations: { title: "Invite to a team by email", readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  },
 ] as const;
 
 export const ROOM_TOOL_NAMES = new Set<string>(ROOM_TOOLS.map((t) => t.name));
@@ -92,6 +116,23 @@ export async function roomTool(name: string, args: Record<string, unknown>, user
     if (name === "room_invite") {
       const r = await svc.invite(user, id, { email: args.email });
       return { text: `${r.resent ? "sent again" : "invite sent"} to ${r.invited} for team ${r.org.name}. ${r.note}` };
+    }
+    if (name === "room_add_team") {
+      const r = await svc.addTeam(user, id);
+      return { text: r.added ? `added ${r.added} from ${r.room.team.name}. In the room now: ${r.room.members.map((m) => m.name || "someone").join(", ")}.` : `everyone on ${r.room.team.name} is already in the room` };
+    }
+    if (name === "teams_list") {
+      const r = await svc.teams(user);
+      if (!r.teams.length) return { text: "no teams yet (team_create, or open a room and one is made for you)" };
+      return { text: r.teams.map((t) => `${t.id} "${t.name}" (${t.role}): ${t.members.map((m) => `${m.name || "someone"} [${m.role}]`).join(", ")}${t.invited.length ? `; invited: ${t.invited.map((i) => i.email).join(", ")}` : ""}`).join("\n") };
+    }
+    if (name === "team_create") {
+      const t = await svc.createTeam(user, args);
+      return { text: `team ${t.id} "${t.name}" created; you own it. Invite into it with team_invite.` };
+    }
+    if (name === "team_invite") {
+      const r = await svc.inviteToTeam(user, typeof args.team === "string" && args.team ? args.team : null, { email: args.email, role: args.role });
+      return { text: `${r.resent ? "sent again" : "invite sent"} to ${r.invited} for team ${r.org.name} (${r.role}).` };
     }
     if (name === "room_call") {
       if (args.action === "end") return { text: (await svc.stopCall(user, id)).ok ? "call ended" : "no call was running" };
