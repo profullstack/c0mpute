@@ -23,7 +23,7 @@
 [module]
 id          = "x402"
 name        = "x402 — charge bots for hosted files"
-version     = "0.3.206"
+version     = "0.3.207"
 kind        = "service"
 category    = "applications"
 status      = "available"

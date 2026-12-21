@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.206"
+version = "0.3.207"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/profullstack/c0mpute"

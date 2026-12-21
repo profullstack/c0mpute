@@ -24,7 +24,7 @@
 [module]
 id          = "hoshin"
 name        = "hoshin.lean — Hoshin Kanri on a kanban board"
-version     = "0.3.206"
+version     = "0.3.207"
 kind        = "service"
 category    = "applications"
 status      = "available"
