@@ -87,7 +87,8 @@ impl DiskBudget {
         }
     }
 
-    /// Measure current usage by walking the store's shard directory.
+    /// Measure current usage by walking the store's shard directory, and
+    /// its slab directory when it has one (DIP-0059).
     pub fn scan(root: &std::path::Path) -> u64 {
         fn walk(dir: &std::path::Path, total: &mut u64) {
             let Ok(rd) = std::fs::read_dir(dir) else {
@@ -108,6 +109,7 @@ impl DiskBudget {
         }
         let mut total = 0;
         walk(&root.join("shards"), &mut total);
+        walk(&root.join("slab"), &mut total);
         total
     }
 

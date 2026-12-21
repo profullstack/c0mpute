@@ -538,9 +538,9 @@ impl Storage {
                 if writing.contains_key(&h) {
                     continue;
                 }
-                match std::fs::remove_file(store.chunk_path(&h)) {
-                    Ok(()) => gone.push(h),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                match store.delete_blocking(&h) {
+                    Ok(true) => gone.push(h),
+                    Ok(false) => {}
                     Err(e) => warn!(hash = %h, err = %e, "failed to remove chunk"),
                 }
             }
@@ -595,9 +595,8 @@ impl Storage {
                 if writing.contains_key(&h) {
                     continue;
                 }
-                match std::fs::remove_file(store.chunk_path(&h)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                match store.delete_blocking(&h) {
+                    Ok(_) => {}
                     Err(e) => warn!(hash = %h, err = %e, "failed to remove shard"),
                 }
             }
