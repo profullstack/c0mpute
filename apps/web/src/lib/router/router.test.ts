@@ -400,3 +400,15 @@ describe("the warm GPU lane (2026-12-20)", () => {
     expect((await router.route(hello, { effort: "standard" })).plan.primary).not.toBe(HOUSE_GPU_MODEL);
   });
 });
+
+describe("a learned wait fades to what an untimed model would get (2026-12-21)", () => {
+  test("not to the bare default", () => {
+    const st = new Stats();
+    const t0 = 9_000_000;
+    st.recordCall("m", { ok: true, ms: 33_000, outTokens: 40, genMs: 2_000, firstTokenMs: 31_000 }, t0);
+    const later = t0 + 10 * WAIT_HALF_LIFE_MS;
+    expect(st.waitMs("m", later, 15_000)).toBeGreaterThan(14_900);
+    expect(st.waitMs("m", later, 15_000)).toBeLessThan(15_100);
+    expect(st.waitMs("m", later)).toBeLessThan(500);
+  });
+});
