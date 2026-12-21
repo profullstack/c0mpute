@@ -680,6 +680,9 @@ pub struct MountOpts {
     pub shared: bool,
     /// Do not write: follow whoever does.
     pub read_only: bool,
+    /// With `shared`: start the volume when the network has none by this
+    /// name.
+    pub create: bool,
 }
 
 /// Whether a read-write mount takes the write lease: `--shared`, else
@@ -714,6 +717,7 @@ pub async fn run(dir: &Path, label: &str, gateway: &str, opts: MountOpts) -> Res
         eprintln!("volume {label}: taking the write lease (shared mounts are experimental)...");
         let lease = LeaseOptions {
             host: format!("{}:{}", hostname(), dir.display()),
+            create: opts.create,
             ..Default::default()
         };
         extras.rescue_dir = rescue_dir(label);
@@ -849,6 +853,7 @@ mod tests {
             term: Duration::from_secs(60),
             settle: Duration::ZERO,
             host: host.to_string(),
+            create: true,
         })
     }
 

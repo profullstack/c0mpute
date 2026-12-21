@@ -85,6 +85,11 @@ c0mpute storage mount ~/Private --volume backups --shared      # the one that wr
 c0mpute storage mount ~/Private --volume backups --read-only   # any other machine
 ```
 
+The first time, for a volume that does not exist yet, add `--create` to the
+`--shared` mount. Without it a shared mount refuses a volume it cannot find:
+a volume the network is slow to serve looks exactly like one that does not
+exist, and starting it again would hide every file in it.
+
 - `--shared` takes the volume's **write lease**: a small encrypted object next
   to the directory that names the mount that may write. It lasts 60 seconds,
   is renewed every 20 while the mount lives, and is given back on unmount. A
@@ -103,6 +108,17 @@ c0mpute storage mount ~/Private --volume backups --read-only   # any other machi
   `~/.local/share/c0mpute/volume-rescue/<volume>-<time>/` on that machine.
   Nothing is merged automatically.
 - A plain mount refuses to start while a shared mount holds the lease.
+- A read-only mount that learns of a new file before the network serves the
+  file itself asks again for a few seconds instead of failing the read.
+
+**It is only as good as the network's copies.** The lease and the directory
+are objects on the network like any other. Another machine sees them only
+once a host or gateway serves them, and a writer that has unmounted serves
+nothing. Tested live on 2026-12-21 (two mounts on one machine: lease,
+refusal, read-only follower, about 5 s for a change to arrive), and on that
+day new objects were getting one copy or none, so a second machine could not
+rely on seeing the lease. Do not depend on shared mounts across machines
+until objects reliably reach their copies (`c0mpute hosting ls` shows them).
 
 Turn it on for every mount of a machine with `[storage] shared_mounts = true`
 in the config or `C0MPUTE_SHARED_MOUNTS=1` (`=0` turns it off again).
@@ -114,7 +130,7 @@ take a free lease in the same few seconds are settled by reading it back, and
 a writer checks before it writes rather than atomically with the write, so a
 lost update is very unlikely but not ruled out. That is why this is opt-in:
 it becomes the default once it has run clean on real networks. All machines
-must use c0mpute 0.3.208 or later; an older client ignores the lease (the
+must use c0mpute 0.3.209 or later; an older client ignores the lease (the
 shared writer notices and stops, the older client does not).
 
 ## Publish from apps

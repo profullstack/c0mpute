@@ -192,6 +192,19 @@ pub fn sign_record_with_seed(mut seed: Zeroizing<[u8; 32]>, name: &str, built: &
 
 // ──────────────────────────────────────────────────────────── blob stores
 
+/// The store has no object by this id (as opposed to failing to reach it).
+/// A caller that knows the object should exist can wait and ask again.
+#[derive(Debug)]
+pub struct ObjectMissing(pub String);
+
+impl std::fmt::Display for ObjectMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no object {} on the network", self.0)
+    }
+}
+
+impl std::error::Error for ObjectMissing {}
+
 /// Where sealed blobs live. Everything passed in is already ciphertext.
 #[async_trait::async_trait]
 pub trait BlobStore: Send + Sync {
@@ -209,7 +222,7 @@ pub trait BlobStore: Send + Sync {
 
     /// Fetch the current blob of a site.
     async fn get(&self, site_id: &str) -> Result<Vec<u8>> {
-        self.try_get(site_id).await?.with_context(|| format!("no object {site_id} on the network"))
+        self.try_get(site_id).await?.ok_or_else(|| ObjectMissing(site_id.to_string()).into())
     }
 }
 
@@ -926,6 +939,18 @@ impl Volume {
         match mode {
             SharedMode::Reader => Self::load(store, owner, label, Access::Reader).await,
             SharedMode::Writer(opts) => {
+                // A volume that cannot be found is only started on request.
+                // "Not found" is also what a volume looks like whose objects
+                // the network has not got round to serving yet, and writing
+                // a fresh, empty directory over that one would hide every
+                // file in it.
+                if !opts.create {
+                    let name = owner.named_object(&format!("volume:{label}"));
+                    let site_id = site::site_id_for(&hex::encode(owner.object_signing_key(&name).verifying_key().as_bytes()), &name);
+                    if fetch_index(store.as_ref(), &owner, &site_id).await?.is_none() {
+                        return Err(VolumeError::NotFound.into());
+                    }
+                }
                 // The lease comes first, so the directory read below is the
                 // one the last writer left.
                 let lease = LeaseHandle::acquire(store.clone(), owner.clone(), label, opts).await?;
@@ -1064,6 +1089,11 @@ impl Volume {
     }
 
     /// Read a whole file.
+    ///
+    /// On a shared mount a file the directory lists but the store cannot
+    /// find yet is asked for again a few times: a reader learns of a new
+    /// file from the directory seconds after it was written, which can be
+    /// before the file's own object is reachable.
     pub async fn read(&self, path: &str) -> Result<Zeroizing<Vec<u8>>> {
         let f = self.index.files.get(path).with_context(|| format!("no file {path}"))?;
         let r = ObjectRef {
@@ -1071,7 +1101,22 @@ impl Volume {
             key: Some(DataKey::from_link_secret(&f.key)?),
             path: None,
         };
-        Ok(get(self.store.as_ref(), &r, None).await?.opened.content)
+        let mut wait = READ_RETRY_FIRST;
+        let mut tries = 0;
+        loop {
+            match get(self.store.as_ref(), &r, None).await {
+                Ok(found) => return Ok(found.opened.content),
+                Err(e) => {
+                    let shared = !matches!(self.access, Access::Solo);
+                    if !shared || tries >= READ_RETRIES || e.downcast_ref::<ObjectMissing>().is_none() {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait *= 2;
+                    tries += 1;
+                }
+            }
+        }
     }
 
     /// Bounded-memory reads for backup files, including the existing multipart format.
@@ -1274,6 +1319,11 @@ pub const LEASE_TERM: Duration = Duration::from_secs(60);
 /// How long a new holder waits before reading its lease back.
 pub const LEASE_SETTLE: Duration = Duration::from_secs(4);
 
+/// How often, and how long after the first miss, a shared mount asks again
+/// for a file its directory lists (0.3 s, doubling: about 4.5 s in all).
+const READ_RETRIES: u32 = 4;
+const READ_RETRY_FIRST: Duration = Duration::from_millis(300);
+
 /// What a shared mount is refused for. Wrapped in the `anyhow` errors the
 /// volume returns, so a caller can tell these from a network failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1287,6 +1337,9 @@ pub enum VolumeError {
     Lapsed,
     /// Another mount took over. This mount will not write again.
     Fenced(String),
+    /// The volume is not on the network, and the mount was not asked to
+    /// start it.
+    NotFound,
 }
 
 impl std::fmt::Display for VolumeError {
@@ -1300,6 +1353,11 @@ impl std::fmt::Display for VolumeError {
             ),
             VolumeError::Lapsed => write!(f, "this mount's write lease lapsed (the network was unreachable); writes resume when it is renewed"),
             VolumeError::Fenced(why) => write!(f, "this mount lost the volume's write lease: {why}; it is read-only until remounted"),
+            VolumeError::NotFound => write!(
+                f,
+                "the volume was not found on the network. If it is new, mount it with --create. If it exists, the network is not serving it \
+                 right now: try again shortly (starting it again would hide the files in it)"
+            ),
         }
     }
 }
@@ -1321,11 +1379,14 @@ pub struct LeaseOptions {
     pub settle: Duration,
     /// Who this is, for the message another mount gets: `host:/mount/point`.
     pub host: String,
+    /// Start the volume when the network has none by this name. Off by
+    /// default: see [`VolumeError::NotFound`].
+    pub create: bool,
 }
 
 impl Default for LeaseOptions {
     fn default() -> Self {
-        Self { term: LEASE_TERM, settle: LEASE_SETTLE, host: String::new() }
+        Self { term: LEASE_TERM, settle: LEASE_SETTLE, host: String::new(), create: false }
     }
 }
 
@@ -2085,6 +2146,7 @@ mod tests {
             term: Duration::from_millis(term_ms),
             settle: Duration::ZERO,
             host: host.to_string(),
+            create: true,
         })
     }
 
@@ -2261,6 +2323,81 @@ mod tests {
         w.write("g.txt", b"y").await.unwrap();
         assert_eq!(w.index.epoch, 1);
         assert_eq!(w.index.writer, w.lease().unwrap().holder());
+    }
+
+    /// Says "not there" a few times for one object before serving it: an
+    /// object the network has not got round to serving yet.
+    struct SlowToAppear {
+        inner: DirStore,
+        misses: std::sync::Mutex<BTreeMap<String, u32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for SlowToAppear {
+        async fn put_signed(&self, seed: Zeroizing<[u8; 32]>, name: &str, blob: Vec<u8>) -> Result<String> {
+            self.inner.put_signed(seed, name, blob).await
+        }
+        async fn try_get(&self, site_id: &str) -> Result<Option<Vec<u8>>> {
+            {
+                let mut m = self.misses.lock().unwrap();
+                if let Some(left) = m.get_mut(site_id)
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return Ok(None);
+                }
+            }
+            self.inner.try_get(site_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_writer_does_not_start_a_volume_it_cannot_find() {
+        let (d, s) = store();
+        let s: std::sync::Arc<dyn BlobStore> = std::sync::Arc::new(s);
+        let alice = std::sync::Arc::new(StorageSecret::generate());
+        let ask = |create: bool| {
+            SharedMode::Writer(LeaseOptions { term: Duration::from_secs(60), settle: Duration::ZERO, host: "h:/m".into(), create })
+        };
+        // Not found, not asked to create: refused, and nothing is written
+        // (no lease, no directory), so a volume that was only slow to
+        // appear is not touched.
+        let err = Volume::open_shared(s.clone(), alice.clone(), "team", ask(false)).await.err().expect("refused");
+        assert_eq!(volume_error(&err), Some(VolumeError::NotFound));
+        assert!(!d.path().join("blobs").exists() || std::fs::read_dir(d.path().join("blobs")).unwrap().next().is_none());
+        // Asked to create: it starts.
+        let mut v = Volume::open_shared(s.clone(), alice.clone(), "team", ask(true)).await.unwrap();
+        v.write("a.txt", b"one").await.unwrap();
+        v.lease().unwrap().release().await.unwrap();
+        // It exists now, so the next writer needs no flag.
+        let v = Volume::open_shared(s.clone(), alice.clone(), "team", ask(false)).await.unwrap();
+        assert_eq!(&*v.read("a.txt").await.unwrap(), b"one");
+        // A reader of a volume that is not there yet is simply empty.
+        assert!(Volume::open_shared(s.clone(), alice.clone(), "later", SharedMode::Reader).await.unwrap().index.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shared_mount_waits_for_a_file_its_directory_already_lists() {
+        let d = tempfile::tempdir().unwrap();
+        let slow = std::sync::Arc::new(SlowToAppear { inner: DirStore(d.path().join("blobs")), misses: Default::default() });
+        let s: std::sync::Arc<dyn BlobStore> = slow.clone();
+        let alice = std::sync::Arc::new(StorageSecret::generate());
+        let mut w = Volume::open_shared(s.clone(), alice.clone(), "team", shared(60_000, "w:/m")).await.unwrap();
+        w.write("new.txt", b"just written").await.unwrap();
+        let file = w.index.files["new.txt"].site_id.clone();
+        let r = Volume::open_shared(s.clone(), alice.clone(), "team", SharedMode::Reader).await.unwrap();
+        // The file's object is "not there" for the first few asks.
+        slow.misses.lock().unwrap().insert(file.clone(), 3);
+        assert_eq!(&*r.read("new.txt").await.unwrap(), b"just written");
+        // One that never appears is still an error, not a hang.
+        slow.misses.lock().unwrap().insert(file.clone(), 1000);
+        assert!(r.read("new.txt").await.is_err());
+        // A mount that is not shared does not wait: as before.
+        slow.misses.lock().unwrap().insert(file.clone(), 0);
+        w.lease().unwrap().release().await.unwrap();
+        let solo = Volume::open(s.clone(), alice.clone(), "team").await.unwrap();
+        slow.misses.lock().unwrap().insert(file, 1);
+        assert!(solo.read("new.txt").await.is_err());
     }
 
     #[test]
