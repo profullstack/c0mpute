@@ -209,7 +209,8 @@ export function createRoomService(d: RoomServiceDeps) {
     try {
       const [lines, members, size] = await Promise.all([d.store.context(room.id, CONTEXT_MESSAGES), d.store.members(room.id), teamSize(room.org_id)]);
       const people = members.map((m) => cleanName(m.name, 60)).filter(Boolean);
-      const out = await d.generate(agent, promptFor(agent, { name: room.name, people, agents: room.agents, spoken: o.spoken }, lines), asker, { maxTokens: ANSWER_MAX_TOKENS });
+      const opened_by = cleanName(members.find((m) => m.user_id === room.created_by)?.name, 60) || null;
+      const out = await d.generate(agent, promptFor(agent, { name: room.name, people, agents: room.agents, spoken: o.spoken, opened_by }, lines), asker, { maxTokens: ANSWER_MAX_TOKENS });
       const text = out.text.trim();
       if (!text) throw new Error("the model returned nothing");
       let charged = 0;

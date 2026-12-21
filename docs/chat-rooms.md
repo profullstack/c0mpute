@@ -21,7 +21,8 @@ Page: `https://c0mpute.com/chat/rooms`. Code: `apps/web/src/lib/rooms/`,
 - **AI participants** are pinned to a provider and model: `chatgpt` (OpenAI
   GPT-5), `claude` (Claude Sonnet 5.5), `claude-opus`, `chatgpt-mini`, and
   `c0mpute` (an open model on the network). A room has up to four; the default
-  is ChatGPT and Claude. A participant whose provider has no key on the server
+  is c0mpute first, then ChatGPT and Claude. Each one is told what it is and
+  who seated it, so it can answer "how did you get in here?" from facts. A participant whose provider has no key on the server
   (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) is listed as unavailable and cannot be
   seated; new rooms default to the ones that can answer. This is the one place a paid provider is called first
   rather than as a fallback, because pinning those two is the feature.
