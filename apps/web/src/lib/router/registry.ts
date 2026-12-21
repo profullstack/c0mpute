@@ -48,6 +48,8 @@ const CONTEXT: [RegExp, number][] = [
   [/gemma3/i, 128_000],
   [/nemotron/i, 128_000],
   [/mistral-5-/i, 1_048_576],
+  [/muse-glimmer-1\.5/i, 1_048_576],
+  [/muse-glimmer/i, 131_072],
   [/mistral|mixtral/i, 32_768],
 ];
 
