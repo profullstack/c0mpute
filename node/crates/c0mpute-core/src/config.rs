@@ -1169,6 +1169,13 @@ pub struct StorageConfig {
     /// capability); writes are signed so a stranger cannot fill the disk.
     #[serde(default)]
     pub trusted_writers: Vec<String>,
+    /// Experimental: `c0mpute storage mount` takes a write lease, so one
+    /// volume can be mounted in several places at once (one writer, any
+    /// number of `--read-only` mounts that follow it). Off by default until
+    /// it has been proven; `c0mpute storage mount --shared` or
+    /// `C0MPUTE_SHARED_MOUNTS=1` turn it on for one mount.
+    #[serde(default)]
+    pub shared_mounts: bool,
     /// Serve `/.well-known/opendisk.json` and list this disk on d1sks when
     /// the gateway announces a public https origin. On by default.
     #[serde(default = "default_true")]
@@ -1209,6 +1216,7 @@ impl Default for StorageConfig {
             cap_bytes: None,
             price_usd_per_gib_month: default_storage_price(),
             trusted_writers: Vec::new(),
+            shared_mounts: false,
             opendisk: true,
             d1sks_url: default_d1sks_url(),
             list_on_d1sks: true,

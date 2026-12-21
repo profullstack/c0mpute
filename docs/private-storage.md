@@ -73,6 +73,50 @@ the directory tree is one more private object. Whole-file semantics (a file
 is fetched into memory when opened), so it suits documents, photos and backup
 archives, not databases. Needs `fusermount3` (package `fuse3`).
 
+#### One volume on several machines (experimental, off by default)
+
+A plain mount assumes it is the only one. Mount the same volume read-write on
+two machines that way and each publishes its own copy of the directory over
+the other's: files disappear. Shared mounts fix that with one writer and any
+number of readers:
+
+```sh
+c0mpute storage mount ~/Private --volume backups --shared      # the one that writes
+c0mpute storage mount ~/Private --volume backups --read-only   # any other machine
+```
+
+- `--shared` takes the volume's **write lease**: a small encrypted object next
+  to the directory that names the mount that may write. It lasts 60 seconds,
+  is renewed every 20 while the mount lives, and is given back on unmount. A
+  second `--shared` mount is refused and told which machine holds the lease.
+  If that machine crashed, the lease runs out within a minute and the next
+  mount takes it.
+- `--read-only` mounts take no lease. They fetch the writer's directory every
+  5 seconds and switch to it whole, so a reader never sees half a change.
+  Files that are already open keep the content they were opened with (reopen
+  to get the new version), as on NFS.
+- A writer that lost its lease without noticing (a laptop that slept, a
+  network partition) cannot overwrite the new writer: before every change it
+  checks that the directory on the network is still the one it last saw. If
+  it is not, the mount turns read-only (`EROFS`), says so, and keeps the files
+  it could not store, unencrypted, under
+  `~/.local/share/c0mpute/volume-rescue/<volume>-<time>/` on that machine.
+  Nothing is merged automatically.
+- A plain mount refuses to start while a shared mount holds the lease.
+
+Turn it on for every mount of a machine with `[storage] shared_mounts = true`
+in the config or `C0MPUTE_SHARED_MOUNTS=1` (`=0` turns it off again).
+
+What it does not do: two writers at once, file locks across machines, or
+databases. There is no lock server; the network keeps the newest signed
+version of an object and the lease is built on that alone. Two mounts that
+take a free lease in the same few seconds are settled by reading it back, and
+a writer checks before it writes rather than atomically with the write, so a
+lost update is very unlikely but not ruled out. That is why this is opt-in:
+it becomes the default once it has run clean on real networks. All machines
+must use c0mpute 0.3.207 or later; an older client ignores the lease (the
+shared writer notices and stops, the older client does not).
+
 ## Publish from apps
 
 An app (PairUX, or anything else) can put a file into **your** private

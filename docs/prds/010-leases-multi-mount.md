@@ -1,7 +1,7 @@
 ---
 cip: 010
 title: "Single-writer leases and multi-mount coherence"
-status: Draft
+status: Partly implemented (opt-in)
 authors:
   - anthony@profullstack.com
 created: 2026-08-29
@@ -12,6 +12,23 @@ blocks: 013
 implementation:
 estimate: "3–4 weeks"
 ---
+
+## Implementation status (2026-12-21)
+
+The volume that shipped (DIP-0012 private tier) keeps its directory as one
+sealed object and has no registry with compare-and-set, so what is built is
+the part of this design that fits it, behind `c0mpute storage mount --shared`
+and `--read-only` (off by default; see `docs/private-storage.md`):
+
+- built: the write lease (a sealed object, 60 s term, renewed at a third,
+  released on unmount, epoch per holder), many read-only mounts that follow
+  the writer by whole directory versions, the fence (a writer reads the
+  directory back before every write and stops when it moved), self-fencing on
+  a lapsed lease, and a local rescue directory in place of `export-divergent`.
+- different: an expired lease is simply free, so there is no `--steal`; the
+  lease is settled by write-then-read-back, not compare-and-set.
+- not built: `statfs` reporting, `flock`, the HAMT diff (a reader swaps the
+  whole directory), journalled writes.
 
 ## Summary
 
