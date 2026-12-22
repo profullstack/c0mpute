@@ -983,6 +983,122 @@ pub fn issue_device_profile(
     Ok((text, record))
 }
 
+// ---------------------------------------------------------------------------
+// Ending a device's live session (OpenVPN's management interface)
+// ---------------------------------------------------------------------------
+
+/// The Unix socket a running gateway's `openvpn` listens on for management
+/// commands. It lives in the gateway's own directory (mode 0700), the file
+/// is set to 0600, and `openvpn` accepts only the user who started it.
+/// There is no TCP management port.
+pub fn management_socket(dir: &Path) -> PathBuf {
+    dir.join("openvpn-mgmt.sock")
+}
+
+/// The certificate common name of device `name`: the one thing a session
+/// is matched by when it is ended.
+pub fn device_common_name(name: &str) -> Result<String> {
+    check_device_name(name)?;
+    Ok(format!("scallion-device-{name}"))
+}
+
+/// What ending a device's sessions did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionsEnded {
+    /// This many live sessions of the device were ended.
+    Ended(u32),
+    /// The device had no live session.
+    None,
+}
+
+/// The management command that ends every live session of device `name`
+/// and nobody else's: `kill <common name>`. The name is checked first, so
+/// nothing but a device's certificate name can reach the command line.
+pub fn kill_command(name: &str) -> Result<String> {
+    let cn = device_common_name(name)?;
+    ensure!(
+        cn.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "device name has characters a management command cannot carry"
+    );
+    Ok(format!("kill {cn}\n"))
+}
+
+/// Read OpenVPN's answer to `kill <common name>` for device `name`.
+/// `Ok(None)`: not the answer yet (a greeting or a real-time notification,
+/// which start with `>`; an empty line). An answer that is neither of the
+/// two OpenVPN gives for this command is an error, never taken for success.
+pub fn parse_kill_reply(line: &str, name: &str) -> Result<Option<SessionsEnded>> {
+    let cn = device_common_name(name)?;
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('>') {
+        return Ok(None);
+    }
+    if let Some(rest) = line.strip_prefix("SUCCESS:") {
+        // SUCCESS: common name 'scallion-device-phone' found, 1 client(s) killed
+        ensure!(rest.contains(&format!("'{cn}'")), "OpenVPN answered about another name: {line}");
+        let killed = rest
+            .split("found,")
+            .nth(1)
+            .and_then(|t| t.trim().split(' ').next())
+            .and_then(|n| n.parse::<u32>().ok())
+            .ok_or_else(|| anyhow::anyhow!("OpenVPN's answer has no count: {line}"))?;
+        return Ok(Some(if killed == 0 { SessionsEnded::None } else { SessionsEnded::Ended(killed) }));
+    }
+    if let Some(rest) = line.strip_prefix("ERROR:") {
+        // ERROR: common name 'scallion-device-phone' not found
+        if rest.contains(&format!("'{cn}'")) && rest.contains("not found") {
+            return Ok(Some(SessionsEnded::None));
+        }
+        bail!("OpenVPN refused the command: {}", rest.trim());
+    }
+    bail!("unexpected answer from OpenVPN: {line}")
+}
+
+/// The one line `revoke` prints about live sessions.
+pub fn revoke_report(ended: &Result<SessionsEnded>) -> String {
+    match ended {
+        Ok(SessionsEnded::Ended(n)) => format!("revoked; {n} live session{} ended", if *n == 1 { "" } else { "s" }),
+        Ok(SessionsEnded::None) => "revoked; no live session".to_string(),
+        Err(e) => format!("revoked; could not end the live session: {e:#}, restart the gateway"),
+    }
+}
+
+/// End every live session of device `name` on the gateway running from
+/// `dir`, through its management socket. Other devices are not touched.
+/// Blocking; gives up after `timeout`.
+#[cfg(unix)]
+pub fn end_device_sessions(dir: &Path, name: &str, timeout: std::time::Duration) -> Result<SessionsEnded> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    let command = kill_command(name)?;
+    let path = management_socket(dir);
+    let mut stream = UnixStream::connect(&path).with_context(|| {
+        format!("connect to the gateway's management socket {} (a gateway started by an older version has none)", path.display())
+    })?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(command.as_bytes()).context("send the command to OpenVPN")?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    let outcome = loop {
+        ensure!(std::time::Instant::now() < deadline, "OpenVPN did not answer within {} s", timeout.as_secs());
+        line.clear();
+        let n = reader.read_line(&mut line).context("read OpenVPN's answer")?;
+        ensure!(n != 0, "OpenVPN closed the management socket without answering");
+        if let Some(outcome) = parse_kill_reply(&line, name)? {
+            break outcome;
+        }
+    };
+    let _ = stream.write_all(b"quit\n");
+    Ok(outcome)
+}
+
+#[cfg(not(unix))]
+pub fn end_device_sessions(_dir: &Path, _name: &str, _timeout: std::time::Duration) -> Result<SessionsEnded> {
+    bail!("the OpenVPN gateway runs on Linux only")
+}
+
 /// The profile text for one device. `host`/`port`/`proto` are what the
 /// device dials (the operator's public name or address for this gateway).
 /// It carries the gateway's `tls-crypt` key, so it only ever goes into this
@@ -2369,6 +2485,7 @@ mod linux {
             key: &files.key,
             tls_crypt: &files.tls_crypt,
             crl: &files.crl.path,
+            management: Some(&management_socket(&opts.dir)),
             run_as,
         })?;
         write_private(&conf, text.as_bytes())?;
@@ -2396,7 +2513,29 @@ mod linux {
             }
         };
 
+        // A socket left by a gateway that died is not this openvpn's.
+        let management = management_socket(&opts.dir);
+        let _ = std::fs::remove_file(&management);
         let (mut helper_child, helper_sock, tun) = spawn_helper(&bin, &conf, opts.proto)?;
+        // openvpn made the socket under its own umask; only the owner may use it.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut found = false;
+            for _ in 0..50 {
+                if management.exists() {
+                    found = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if found {
+                if let Err(e) = std::fs::set_permissions(&management, std::fs::Permissions::from_mode(0o600)) {
+                    warn!(err = %e, "scallion openvpn: could not set the management socket to 0600");
+                }
+            } else {
+                warn!("scallion openvpn: openvpn opened no management socket; `revoke` will not be able to end live sessions");
+            }
+        }
         let helper = Arc::new(Helper {
             sock: Mutex::new(helper_sock),
         });
@@ -2573,6 +2712,7 @@ mod linux {
         }
         let _ = std::fs::remove_file(opts.dir.join(STATUS_FILE));
         let _ = std::fs::remove_file(opts.dir.join(STOP_FILE));
+        let _ = std::fs::remove_file(management_socket(&opts.dir));
         if files.crl.public {
             // The list's directory outside the gateway directory (root mode).
             let _ = std::fs::remove_file(&files.crl.path);
@@ -3026,6 +3166,7 @@ mod tests {
             key: &files.key,
             tls_crypt: &files.tls_crypt,
             crl: &files.crl.path,
+            management: None,
             run_as: None,
         })
         .unwrap();
@@ -3101,6 +3242,88 @@ mod tests {
         let ca_key = std::fs::read_to_string(pki.dir.join(CA_KEY)).unwrap();
         let body: String = ca_key.lines().filter(|l| !l.starts_with("-----")).collect();
         assert!(!crl_pem(&pki).lines().collect::<String>().contains(&body));
+    }
+
+    #[test]
+    fn ending_a_session_names_one_device_and_nothing_else() {
+        assert_eq!(kill_command("phone").unwrap(), "kill scallion-device-phone\n");
+        assert_eq!(kill_command("work-laptop-2").unwrap(), "kill scallion-device-work-laptop-2\n");
+        // Nothing that is not a device name reaches the command line.
+        for bad in ["", "phone\nkill laptop", "phone laptop", "*", "Phone", "a/b", "phone\r", "signal SIGTERM"] {
+            assert!(kill_command(bad).is_err(), "{bad:?} was accepted");
+        }
+        assert_eq!(device_common_name("phone").unwrap(), "scallion-device-phone");
+        let dir = Path::new("/home/op/.local/share/c0mpute/scallion-openvpn");
+        assert_eq!(management_socket(dir), dir.join("openvpn-mgmt.sock"));
+    }
+
+    #[test]
+    fn revoke_says_plainly_what_happened_to_live_sessions() {
+        assert_eq!(revoke_report(&Ok(SessionsEnded::Ended(1))), "revoked; 1 live session ended");
+        assert_eq!(revoke_report(&Ok(SessionsEnded::Ended(2))), "revoked; 2 live sessions ended");
+        assert_eq!(revoke_report(&Ok(SessionsEnded::None)), "revoked; no live session");
+        assert_eq!(
+            revoke_report(&Err(anyhow::anyhow!("OpenVPN did not answer within 5 s"))),
+            "revoked; could not end the live session: OpenVPN did not answer within 5 s, restart the gateway"
+        );
+    }
+
+    #[test]
+    fn openvpns_answer_to_kill_is_read_exactly() {
+        use SessionsEnded::Ended;
+        let p = |l: &str| parse_kill_reply(l, "phone");
+        // The greeting, notifications and blank lines are not the answer.
+        assert_eq!(p(">INFO:OpenVPN Management Interface Version 5 -- type 'help' for more info").unwrap(), None);
+        assert_eq!(p(">CLIENT:ESTABLISHED,3").unwrap(), None);
+        assert_eq!(p("\r\n").unwrap(), None);
+        assert_eq!(p("SUCCESS: common name 'scallion-device-phone' found, 1 client(s) killed\r\n").unwrap(), Some(Ended(1)));
+        assert_eq!(p("SUCCESS: common name 'scallion-device-phone' found, 2 client(s) killed").unwrap(), Some(Ended(2)));
+        assert_eq!(p("SUCCESS: common name 'scallion-device-phone' found, 0 client(s) killed").unwrap(), Some(SessionsEnded::None));
+        assert_eq!(p("ERROR: common name 'scallion-device-phone' not found").unwrap(), Some(SessionsEnded::None));
+        // Anything else is an error, never read as done.
+        assert!(p("SUCCESS: common name 'scallion-device-laptop' found, 1 client(s) killed").is_err());
+        assert!(p("ERROR: common name 'scallion-device-laptop' not found").is_err());
+        assert!(p("ERROR: unknown command, enter 'help' for more options").is_err());
+        assert!(p("SUCCESS: common name 'scallion-device-phone' found").is_err());
+        assert!(p("SUCCESS: pid=1234").is_err());
+        assert!(p("garbage").is_err());
+    }
+
+    /// The whole exchange against a stand-in for OpenVPN on a real Unix socket.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_session_is_ended_over_the_management_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(management_socket(tmp.path())).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for answer in [
+                "SUCCESS: common name 'scallion-device-phone' found, 1 client(s) killed\r\n",
+                "ERROR: common name 'scallion-device-phone' not found\r\n",
+                "ERROR: unknown command, enter 'help' for more options\r\n",
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                s.write_all(b">INFO:OpenVPN Management Interface Version 5 -- type 'help' for more info\r\n").unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                seen.push(line);
+                s.write_all(answer.as_bytes()).unwrap();
+            }
+            seen
+        });
+        let t = Duration::from_secs(5);
+        assert_eq!(end_device_sessions(tmp.path(), "phone", t).unwrap(), SessionsEnded::Ended(1));
+        assert_eq!(end_device_sessions(tmp.path(), "phone", t).unwrap(), SessionsEnded::None);
+        assert!(end_device_sessions(tmp.path(), "phone", t).is_err());
+        assert_eq!(server.join().unwrap(), vec!["kill scallion-device-phone\n"; 3]);
+        // No gateway (no socket): an error that says so, not a hang.
+        let empty = tempfile::tempdir().unwrap();
+        let err = end_device_sessions(empty.path(), "phone", t).unwrap_err();
+        assert!(format!("{err:#}").contains("management socket"), "{err:#}");
+        assert!(end_device_sessions(tmp.path(), "phone\nkill x", t).is_err());
     }
 
     /// The namespace helper stops `openvpn` with this before it exits.

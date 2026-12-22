@@ -769,13 +769,24 @@ async fn run_openvpn(cmd: OpenvpnCmd, config_path: &Path) -> Result<()> {
                     done.crl.number
                 );
                 println!("  The running gateway now checks this list: a new connection with a revoked certificate is refused.");
+                // The list only stops new handshakes. End what is connected
+                // now, by the device's certificate name, after the list is
+                // in use so that the device cannot simply reconnect.
+                let (gw_dir, device) = (dir.clone(), name.clone());
+                let ended = tokio::task::spawn_blocking(move || {
+                    gateway::end_device_sessions(&gw_dir, &device, std::time::Duration::from_secs(5))
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+                .and_then(|r| r);
+                let report = gateway::revoke_report(&ended);
+                println!("  {report}");
+                println!("  Other devices stay connected. `c0mpute scallion openvpn profile --name {name} ...` issues a new certificate that works.");
+                ensure!(ended.is_ok(), "{report}");
             } else {
-                println!("  No gateway is running; the next `c0mpute scallion openvpn serve` starts with this list.");
+                println!("  revoked; no gateway is running, so there is no live session. The next `c0mpute scallion openvpn serve` starts with this list.");
+                println!("  `c0mpute scallion openvpn profile --name {name} ...` issues a new certificate that works.");
             }
-            println!("  A session that is already connected is NOT dropped by this: OpenVPN checks the list when a TLS");
-            println!("  handshake starts, not on an established session. To end such a session now, restart the gateway");
-            println!("  (`c0mpute scallion openvpn stop`, then `serve`); every device reconnects and the revoked one is refused.");
-            println!("  Other devices keep working. `c0mpute scallion openvpn profile --name {name} ...` issues a new certificate that works.");
         }
         OpenvpnCmd::Reset { yes } => {
             ensure!(yes, "this deletes the gateway's CA: every issued profile stops working. Pass --yes to confirm.");

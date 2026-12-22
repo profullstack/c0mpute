@@ -30,7 +30,7 @@ c0mpute scallion openvpn on [--port 1194] [--proto udp|tcp]
 c0mpute scallion openvpn serve          # foreground; Ctrl-C or `openvpn stop`
 c0mpute scallion openvpn profile --host gw.example.org --name phone
 c0mpute scallion openvpn devices [--json]   # issued profiles: name, serial, expiry, revoked or not
-c0mpute scallion openvpn revoke --name phone   # cut one device off (new connections)
+c0mpute scallion openvpn revoke --name phone   # cut one device off: no new connection, live session ended
 c0mpute scallion openvpn status [--json]
 c0mpute scallion openvpn stop
 c0mpute scallion openvpn reset --yes    # new CA: every issued profile stops working
@@ -229,15 +229,34 @@ expired), and `status --json` carries the same list.
   gateway's status reports the hash of the new list (up to 5 seconds) and
   exits with an error if it does not. If `serve` cannot stage the list, it
   stops (fail closed).
-- **A session that is already connected is not dropped.** OpenVPN checks
-  the list when a TLS handshake starts, not on an established session, and
-  the gateway does not use OpenVPN's management interface to kill
-  sessions. To end a revoked device's session at once, restart the gateway
-  (`stop`, then `serve`): every device reconnects and the revoked one is
-  refused. `revoke` prints this each time. We expect OpenVPN's periodic
-  renegotiation (`reneg-sec`, one hour by default) to refuse a revoked
-  certificate too, because it is a new TLS handshake, but that has not
-  been tested and nothing here relies on it.
+- **A session that is already connected is ended.** The list alone does
+  not do that: OpenVPN checks it when a TLS handshake starts, and an
+  established session keeps its last key (measured on 2026-12-22: still
+  carrying traffic 3 min 36 s after the revocation). So once the running
+  gateway reports the new list, `revoke` tells `openvpn` to end that
+  device's sessions, through OpenVPN's management interface: the command
+  `kill scallion-device-<name>`, which matches on the certificate's common
+  name and nothing else. Other devices are not touched and nothing
+  restarts. A client that reconnects by itself meets the new list and is
+  refused. `revoke` then prints exactly one of:
+  - `revoked; 1 live session ended` (or the number there were),
+  - `revoked; no live session`,
+  - `revoked; could not end the live session: <reason>, restart the
+    gateway`, and exits with an error. The certificate is revoked all the
+    same; only the session that was already open may still be up, and
+    `stop` then `serve` ends it.
+- **The management interface is a Unix socket, never a port.**
+  `openvpn-mgmt.sock` in the gateway's own directory (mode 0700), the file
+  set to 0600, and `management-client-user root` in the server
+  configuration, so `openvpn` itself refuses any other user. As root,
+  `openvpn` opens the socket before it switches to `nobody`, so the socket
+  belongs to root; rootless, the operator is root inside the gateway's
+  user namespace and owns it. Nothing listens on TCP for management, there
+  is no management password, and the gateway only ever sends `kill` with a
+  checked device name. Whoever can use that socket can do to `openvpn`
+  what its owner can (end sessions, stop it): it is the owner's.
+  A gateway started by an older version has no such socket; `revoke`
+  there reports that it could not end the session.
 - **There is always a list.** A new PKI gets an empty signed list, a PKI
   made before revocation existed gets one on the next `serve`, `profile`
   or `revoke`, and `serve` signs the list again at every start from the
@@ -439,6 +458,45 @@ traffic through real Scallion circuits behind a real `openvpn` (tested in
 one process only, without `openvpn`), rootless mode with a real `openvpn`,
 and leak tests on the device side.
 
+## Run of `revoke` ending a live session (2026-12-22, second run)
+
+**Read this first.** As the run above: one host (inference.vienna), one
+operator, run by the people who wrote the code. The gateway and two
+clients were in three network namespaces joined by veth pairs, not on
+separate machines and not over the internet; the gateway ran as root;
+nothing was behind its SOCKS5 side. Rootless mode was not run. Not a
+security review.
+
+Setup: `c0mpute` built by CI at commit `c08a531a` (static Linux x86_64),
+stock OpenVPN 2.6.14 as server and as both clients, UDP. Two devices,
+`phone` and `laptop`, each connected from its own namespace and pinged
+the gateway's tunnel address five times a second while `phone` was
+revoked.
+
+| Check | Result |
+|---|---|
+| The management interface | `management "<gateway dir>/openvpn-mgmt.sock" unix` and `management-client-user root` in the server configuration; the socket `root:root`, mode 0600, in the gateway's directory (0700); `openvpn` running as `nobody` |
+| Listeners | the tunnel port and, inside `openvpn`'s namespace, its own UDP port and the Unix socket. No TCP listener anywhere |
+| Another user (`nobody`) connecting to the socket | permission denied |
+| `revoke --name phone` with both devices connected | printed `revoked; 1 live session ended`, exit code 0, in 1.06 s |
+| The revoked device's tunnel | **last reply 1.05 s after `revoke` started; none after it returned** (28 pings lost from then on) |
+| The other device | **50 of 50 replies, none lost**; one connection in its log, no restart |
+| Server log | `MANAGEMENT: CMD 'kill scallion-device-phone'`, then that client instance exiting; nothing about any other client |
+| The cut client reconnecting | refused: `certificate revoked: CN=scallion-device-phone`; no tunnel |
+| `revoke --name phone` again | `revoked; no live session` |
+| After `stop` | no `openvpn` process, the socket file removed |
+
+One thing to know: `openvpn` ends the session on the server and does not
+tell the client. The device finds out when its own keepalive runs out (up
+to two minutes with the pushed settings) or when it next tries to send,
+then reconnects and is refused. Its traffic stops at once all the same:
+the server no longer has the session.
+
+Not covered: rootless mode, two machines, OpenVPN Connect on a phone, TCP
+mode, the "could not end the live session" answer against a real
+`openvpn` (unit tested with a stand-in on a Unix socket), and a gateway
+with many devices.
+
 ## Not done, and why it is not claimed
 
 - No independent security review (#386 item 6) and no tests among
@@ -447,17 +505,10 @@ and leak tests on the device side.
   Not yet tested with OpenVPN Connect on phones, across machines or over
   the internet; captive portals, roaming and UDP-blocked networks are
   untested.
-- Revocation (`revoke`) refuses a revoked device on every new connection
-  and on every renegotiation, but **does not end a session that is already
-  connected**: the session keeps its last data-channel key. With a real
-  `openvpn` 2.6.14 the tunnel of a revoked device still carried traffic
-  3 min 36 s after the revocation, across three refused renegotiations,
-  when the test ended it; how long it would have lasted was not measured
-  (the server's own key lifetime, `reneg-sec`, is OpenVPN's default of one
-  hour). Restarting the gateway is still the only way to cut a live
-  session. Ending it from `revoke` (OpenVPN's management interface can
-  kill one client) is not built. See
-  [the run against a real openvpn](#run-against-a-real-openvpn-2026-12-22).
+- Ending a revoked device's live session is tested with a real `openvpn`
+  on one host, as root only (below). Rootless mode with a real `openvpn`
+  is untested, for this as for everything else. Sessions are matched by
+  device name, so two profiles issued under one name are ended together.
 - Circuits are isolated per device (tunnel address), not per application
   or destination, and all devices share the gateway's guards and peer id.
   No traffic-analysis defence.

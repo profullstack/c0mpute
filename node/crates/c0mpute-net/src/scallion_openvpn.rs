@@ -1134,7 +1134,15 @@ pub struct ServerConfigInput<'a> {
     pub crl: &'a Path,
     /// Drop to this user and group after start-up (root mode).
     pub run_as: Option<RunAs>,
+    /// OpenVPN's management interface on a Unix socket at this path, so the
+    /// gateway's owner can end one device's session (`revoke`). Never a TCP
+    /// port. `None`: no management interface at all.
+    pub management: Option<&'a Path>,
 }
+
+/// Longest management socket path accepted: a Unix socket address holds 108
+/// bytes on Linux, with the terminator.
+pub const MANAGEMENT_PATH_MAX: usize = 100;
 
 fn quoted_path(p: &Path) -> Result<String> {
     let s = p
@@ -1176,6 +1184,23 @@ pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
         ),
         None => String::new(),
     };
+    // A Unix socket only, and only for the user who started openvpn: root
+    // in root mode (openvpn opens the socket before it switches to its
+    // unprivileged user), and in rootless mode the operator, who is root
+    // inside the gateway's user namespace. OpenVPN checks the connecting
+    // process's uid itself, on top of the file's mode.
+    let management = match input.management {
+        Some(path) => {
+            ensure!(
+                path.as_os_str().len() <= MANAGEMENT_PATH_MAX,
+                "the management socket path is too long for a Unix socket ({} bytes, at most {MANAGEMENT_PATH_MAX}): {}",
+                path.as_os_str().len(),
+                path.display()
+            );
+            format!("management {} unix\nmanagement-client-user root\n", quoted_path(path)?)
+        }
+        None => String::new(),
+    };
     Ok(format!(
         "# c0mpute Scallion OpenVPN entry gateway: generated, do not edit.\n\
          # EXPERIMENTAL. Runs inside an isolated network namespace whose only way out\n\
@@ -1215,6 +1240,7 @@ pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
          push \"block-outside-dns\"\n\
          persist-key\n\
          persist-tun\n\
+         {management}\
          {drop_privileges}\
          verb 3\n",
         port = input.inner_port,
@@ -1225,6 +1251,53 @@ pub fn openvpn_server_config(input: &ServerConfigInput<'_>) -> Result<String> {
         tls_crypt = quoted_path(input.tls_crypt)?,
         crl = quoted_path(input.crl)?,
     ))
+}
+
+#[cfg(test)]
+mod management_tests {
+    use super::*;
+
+    fn config(management: Option<&Path>, run_as: Option<RunAs>) -> Result<String> {
+        let p = Path::new("/gw/x");
+        openvpn_server_config(&ServerConfigInput {
+            transport: OpenVpnTransport::Udp,
+            inner_port: 1194,
+            max_clients: 8,
+            ca: p,
+            cert: p,
+            key: p,
+            tls_crypt: p,
+            crl: p,
+            management,
+            run_as,
+        })
+    }
+
+    #[test]
+    fn the_management_interface_is_a_unix_socket_for_the_owner_and_never_a_port() {
+        let off = config(None, None).unwrap();
+        assert!(!off.contains("management"), "no management interface unless asked for");
+        let sock = Path::new("/home/op/.local/share/c0mpute/scallion-openvpn/openvpn-mgmt.sock");
+        for run_as in [None, Some(RunAs::nobody(|g| g == "nogroup"))] {
+            let on = config(Some(sock), run_as).unwrap();
+            assert!(on.contains(&format!("management \"{}\" unix\n", sock.display())));
+            assert!(on.contains("management-client-user root\n"));
+            let lines: Vec<&str> = on.lines().filter(|l| l.starts_with("management")).collect();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            // No address-and-port form, no password file, no hold.
+            assert!(!on.contains("management-hold") && !on.contains("management-client-auth"));
+            assert!(!on.contains("127.0.0.1 7505") && !on.contains("management localhost"));
+        }
+    }
+
+    #[test]
+    fn a_management_path_openvpn_could_not_bind_or_would_misread_is_refused() {
+        let long = format!("/{}", "a".repeat(MANAGEMENT_PATH_MAX));
+        assert!(config(Some(Path::new(&long)), None).is_err(), "too long for a Unix socket");
+        assert!(config(Some(Path::new("relative/mgmt.sock")), None).is_err());
+        assert!(config(Some(Path::new("/gw/a\"b.sock")), None).is_err());
+        assert!(config(Some(Path::new("/gw/a\nmanagement 0.0.0.0 7505")), None).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2014,6 +2087,7 @@ mod tests {
             key: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/server.key"),
             tls_crypt: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/tls-crypt.key"),
             crl: Path::new("/var/lib/c0mpute/scallion-openvpn/openvpn/crl.pem"),
+            management: None,
             run_as: None,
         })
         .unwrap();
@@ -2062,6 +2136,7 @@ mod tests {
             key: Path::new("/a/s.key"),
             tls_crypt: Path::new("/a/tc.key"),
             crl: Path::new("/a/crl.pem"),
+            management: None,
             run_as: Some(RunAs::nobody(|g| g == "nogroup")),
         })
         .unwrap();
@@ -2076,6 +2151,7 @@ mod tests {
             key: Path::new("/a/s.key"),
             tls_crypt: Path::new("/a/tc.key"),
             crl: Path::new("/a/crl.pem"),
+            management: None,
             run_as: Some(RunAs {
                 user: "nobody\nup /bin/sh".into(),
                 group: "nogroup".into(),
@@ -2091,6 +2167,7 @@ mod tests {
             key: Path::new("/a/s.key"),
             tls_crypt: Path::new("/a/tc.key"),
             crl: Path::new("/a/crl.pem"),
+            management: None,
             run_as: None,
         })
         .unwrap();
@@ -2109,6 +2186,7 @@ mod tests {
                 key: Path::new("/a/s.key"),
                 tls_crypt: Path::new("/a/tc.key"),
                 crl: Path::new(bad),
+                management: None,
                 run_as: None,
             });
             assert!(r.is_err(), "{bad:?}");
@@ -2123,6 +2201,7 @@ mod tests {
                 key: Path::new("/a/s.key"),
                 tls_crypt: Path::new("/a/tc.key"),
                 crl: Path::new("/a/crl.pem"),
+                management: None,
                 run_as: None,
             });
             assert!(r.is_err(), "{bad:?}");
