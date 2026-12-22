@@ -1566,7 +1566,7 @@ impl Hosting {
                 }
             }
         }
-        let (take, drops) = split_round(whole, &|rec| held_seq.get(&rec.site_id).is_some_and(|seq| *seq < rec.seq));
+        let (take, drops) = split_round(whole, &|rec: &SiteRecord| held_seq.get(&rec.site_id).is_some_and(|seq| *seq < rec.seq));
         for rec in take {
             self.spawn_replicate(rec);
         }
@@ -5038,7 +5038,7 @@ mod tests {
         whole.push((rec("new", 1), Action::Replicate));
         whole.push((rec("held-old", 2), Action::Nothing));
         whole.push((rec("settled", 1), Action::Nothing));
-        let (take, drops) = split_round(whole, &|r| r.name == "held-old");
+        let (take, drops) = split_round(whole, &|r: &SiteRecord| r.name == "held-old");
         let mut names: Vec<&str> = take.iter().map(|r| r.name.as_str()).collect();
         names.sort();
         assert_eq!(names, vec!["held-old", "new"], "the new site and the newer version are both fetched");
