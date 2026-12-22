@@ -1341,6 +1341,8 @@ mod tests {
             lag_bytes: None,
             lag_ms: None,
             sync_state: None,
+            snapshot: None,
+            behind_secs: None,
             state_error: None,
         };
         // All good: holders have the secrets, the image lives elsewhere too.

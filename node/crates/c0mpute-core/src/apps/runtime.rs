@@ -670,8 +670,24 @@ async fn pause_state(name: &str) -> Result<(String, bool)> {
     Ok((id.into(), paused.parse()?))
 }
 
+/// What [`snapshot_state`] fails with when it finds the container paused
+/// before pausing it itself.
+pub const ALREADY_PAUSED: &str = "container was already paused";
+
+/// Is the app's container paused right now?
+pub async fn paused(app_id: &str) -> Result<bool> {
+    Ok(pause_state(&container_name(app_id)).await?.1)
+}
+
+/// Resume the app's container.
+pub async fn unpause(app_id: &str) -> Result<()> {
+    docker(&["unpause".into(), container_name(app_id)], None, Duration::from_secs(30)).await?;
+    Ok(())
+}
+
 /// Only called outside an active snapshot, after a worker restart or a
-/// failed unpause. A missing marker leaves external pauses alone.
+/// failed unpause. A missing marker is left to the supervisor, which resumes
+/// a container it finds paused while no snapshot of this node is running.
 pub async fn recover_pause(app_id: &str, marker: &Path) -> Result<()> {
     let expected = match std::fs::read_to_string(marker) {
         Ok(id) => id,
@@ -695,7 +711,7 @@ pub async fn snapshot_state(
 ) -> Result<(String, u64)> {
     use std::process::Stdio;
     let (name, paused) = pause_state(&container_name(&manifest.app_id)).await?;
-    if paused { bail!("container was already paused"); }
+    if paused { bail!("{ALREADY_PAUSED}"); }
     let control = Duration::from_secs(30);
     if let Some(file) = marker {
         std::fs::write(file, &name).context("save snapshot pause owner")?;

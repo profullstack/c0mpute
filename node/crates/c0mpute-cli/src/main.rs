@@ -5978,14 +5978,23 @@ fn app_status_text(a: &serde_json::Value) -> String {
     for h in a["holder_states"].as_array().into_iter().flatten() {
         let _ = writeln!(
             o,
-            "  holder {}  {:<7} epoch {:<4} {} image {}  secrets {}{}",
+            "  holder {}  {:<7} epoch {:<4} {} image {}  secrets {}{}{}{}",
             s(&h["peer"]),
             s(&h["role"]),
             h["epoch"],
             if yes(&h["current"]) { "current".to_string() } else { format!("OLD seq {}", h["seq"]) },
             if yes(&h["ready"]) { "loaded" } else { "NOT loaded" },
             if yes(&h["has_secrets"]) { "yes" } else { "NO" },
-            if yes(&h["healthy"]) && s(&h["role"]) == "primary" { "  healthy" } else { "" }
+            if yes(&h["healthy"]) && s(&h["role"]) == "primary" { "  healthy" } else { "" },
+            // The copy's own newest snapshot, and how far a standby is behind.
+            match h["snapshot"].as_array().map(|v| (v.first().and_then(|x| x.as_u64()), v.get(1).and_then(|x| x.as_u64()))) {
+                Some((Some(e), Some(n))) => format!("  snapshot {e}/{n}"),
+                _ => String::new(),
+            },
+            match h["behind_secs"].as_u64() {
+                Some(b) => format!("  BEHIND {b} s"),
+                None => String::new(),
+            }
         );
     }
     if let Some(snap) = a["snapshot"].as_object() {
