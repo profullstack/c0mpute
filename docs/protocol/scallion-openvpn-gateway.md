@@ -458,7 +458,44 @@ traffic through real Scallion circuits behind a real `openvpn` (tested in
 one process only, without `openvpn`), rootless mode with a real `openvpn`,
 and leak tests on the device side.
 
-RUN2_PLACEHOLDER
+## Run of `revoke` ending a live session (2026-12-22, second run)
+
+**Read this first.** As the run above: one host (inference.vienna), one
+operator, run by the people who wrote the code. The gateway and two
+clients were in three network namespaces joined by veth pairs, not on
+separate machines and not over the internet; the gateway ran as root;
+nothing was behind its SOCKS5 side. Rootless mode was not run. Not a
+security review.
+
+Setup: `c0mpute` built by CI at commit `c08a531a` (static Linux x86_64),
+stock OpenVPN 2.6.14 as server and as both clients, UDP. Two devices,
+`phone` and `laptop`, each connected from its own namespace and pinged
+the gateway's tunnel address five times a second while `phone` was
+revoked.
+
+| Check | Result |
+|---|---|
+| The management interface | `management "<gateway dir>/openvpn-mgmt.sock" unix` and `management-client-user root` in the server configuration; the socket `root:root`, mode 0600, in the gateway's directory (0700); `openvpn` running as `nobody` |
+| Listeners | the tunnel port and, inside `openvpn`'s namespace, its own UDP port and the Unix socket. No TCP listener anywhere |
+| Another user (`nobody`) connecting to the socket | permission denied |
+| `revoke --name phone` with both devices connected | printed `revoked; 1 live session ended`, exit code 0, in 1.06 s |
+| The revoked device's tunnel | **last reply 1.05 s after `revoke` started; none after it returned** (28 pings lost from then on) |
+| The other device | **50 of 50 replies, none lost**; one connection in its log, no restart |
+| Server log | `MANAGEMENT: CMD 'kill scallion-device-phone'`, then that client instance exiting; nothing about any other client |
+| The cut client reconnecting | refused: `certificate revoked: CN=scallion-device-phone`; no tunnel |
+| `revoke --name phone` again | `revoked; no live session` |
+| After `stop` | no `openvpn` process, the socket file removed |
+
+One thing to know: `openvpn` ends the session on the server and does not
+tell the client. The device finds out when its own keepalive runs out (up
+to two minutes with the pushed settings) or when it next tries to send,
+then reconnects and is refused. Its traffic stops at once all the same:
+the server no longer has the session.
+
+Not covered: rootless mode, two machines, OpenVPN Connect on a phone, TCP
+mode, the "could not end the live session" answer against a real
+`openvpn` (unit tested with a stand-in on a Unix socket), and a gateway
+with many devices.
 
 ## Not done, and why it is not claimed
 
