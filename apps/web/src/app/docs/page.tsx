@@ -1458,6 +1458,43 @@ const status = await document.modelContext.callTool("c0mpute_network_status", {}
         </ul>
       </Section>
 
+      <Section h="experimental" title="[ experimental features ]">
+        <P>
+          Off unless you turn them on, run on few machines so far, and may change between releases.
+        </P>
+        <P>
+          <b>Slab chunk store</b> (v0.3.207+). By default a node keeps each stored chunk as its own file under{" "}
+          <code>shards/</code>. The slab store packs new chunks into a few large files with an index, under{" "}
+          <code>slab/</code> in the same storage folder. It is still one ordinary folder: no formatting, no
+          partition, no mount, no root. Delete the folder and it is gone.
+        </P>
+        <Code>
+{`# set for the worker, then restart it
+C0MPUTE_STORAGE_ENGINE=slab        # use the slab store for new chunks
+C0MPUTE_SLAB_CAP_GB=200            # optional: never let slab/ grow past this
+C0MPUTE_SLAB_SYNC=0                # optional: skip the syncs (faster, less safe)`}
+        </Code>
+        <ul className="space-y-1 pl-5 text-sm leading-6 list-disc">
+          <li>Every write is synced before it counts, and a start after a crash repairs the index by itself.</li>
+          <li>
+            Chunks already under <code>shards/</code> stay there and are still served; nothing is moved.
+          </li>
+          <li>
+            Once a storage folder has a <code>slab/</code> index the node keeps using it. To go back, stop the
+            worker and delete <code>slab/</code>: what was in it is fetched again like any lost copy.
+          </li>
+          <li>
+            The 20 GiB kept free and <code>c0mpute disk share</code> apply as before.
+          </li>
+          <li>The index is in memory: about 100 MB per TiB of 1 MiB chunks.</li>
+        </ul>
+        <P>
+          Design:{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/dips/0059-slab-chunk-store.md">DIP-0059</a>
+          . The operator handbook has the full chapter: <Link href="/book">c0mpute.com/book</Link>.
+        </P>
+      </Section>
+
       <p className="text-xs text-[var(--color-dim)] rule pt-6">
         → <Link href="/getting-started">getting-started</Link> ·{" "}
         <Link href="/plugins">plugins</Link> ·{" "}

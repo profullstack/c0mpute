@@ -90,6 +90,10 @@ export const BOOKS: Book[] = [
           "A 30-day plan and a worksheet",
         ],
       },
+      {
+        title: "Experimental features",
+        chapters: ["The slab chunk store: stored chunks packed into a few large files, with synced writes"],
+      },
     ],
   },
   {
