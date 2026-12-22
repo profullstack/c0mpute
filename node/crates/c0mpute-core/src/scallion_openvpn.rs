@@ -963,6 +963,26 @@ pub fn reset_pki(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Issue a certificate for device `name` and build its profile. The host
+/// and port are checked first: a profile that cannot be written (a private
+/// address, a name that is not a public DNS name) must not leave an issued
+/// certificate behind with no file to go with it.
+pub fn issue_device_profile(
+    pki: &Pki,
+    name: &str,
+    days: u32,
+    host: &str,
+    port: u16,
+    proto: GatewayProto,
+) -> Result<(String, IssuedDevice)> {
+    c0mpute_net::scallion_clients::check_openvpn_gateway_target(host, port)
+        .context("the profile needs the gateway's public DNS name or public address")?;
+    let (device, record) = issue_device(pki, name, days)?;
+    let text = device_profile(pki, host, port, proto, &device)
+        .context("the profile needs the gateway's public DNS name or public address")?;
+    Ok((text, record))
+}
+
 /// The profile text for one device. `host`/`port`/`proto` are what the
 /// device dials (the operator's public name or address for this gateway).
 /// It carries the gateway's `tls-crypt` key, so it only ever goes into this
@@ -1694,12 +1714,59 @@ mod linux {
         Err(last.unwrap_or_else(|| io::Error::other("connect failed")))
     }
 
+    /// The signals that mean "stop": the helper takes them itself, so that
+    /// it can take `openvpn` down first.
+    const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+    fn stop_signal_set() -> libc::sigset_t {
+        let mut set = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            for sig in STOP_SIGNALS {
+                libc::sigaddset(&mut set, sig);
+            }
+        }
+        set
+    }
+
+    fn process_exists(pid: libc::pid_t) -> bool {
+        // A zombie still "exists" for kill(2) until whoever waits on it
+        // reaps it; the helper has a thread doing that.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// Ask `pid` to stop, and kill it if it has not gone within `grace`.
+    pub(super) fn terminate(pid: u32, grace: Duration) {
+        let pid = pid as libc::pid_t;
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            if !process_exists(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
     fn run_helper(args: &[String]) -> Result<i32> {
         let args = parse_helper_args(args)?;
         let tun = set_up_namespace()?;
         if args.probe {
             return Ok(0);
         }
+        // Stop signals are blocked here, before any thread exists, and taken
+        // by a thread below that stops openvpn first. Left to their default
+        // action they killed the helper at once and openvpn lived on: as root
+        // openvpn switches to `nobody`, and the kernel clears a process's
+        // parent-death signal when its user changes, so nothing told it that
+        // its parent had gone (seen 2026-12-22 with a real openvpn: it was
+        // still running, adopted by init, after `openvpn stop`).
+        let stop_signals = stop_signal_set();
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &stop_signals, std::ptr::null_mut()) };
         let fd = args.fd.ok_or_else(|| anyhow!("--fd is required"))?;
         let sock = unsafe { OwnedFd::from_raw_fd(fd) };
         // Not inherited by openvpn.
@@ -1715,6 +1782,10 @@ mod linux {
             .stdin(Stdio::null());
         unsafe {
             openvpn.pre_exec(|| {
+                // openvpn gets the signals back: the helper's mask is inherited.
+                let set = stop_signal_set();
+                cvt(libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()))?;
+                // Holds only while openvpn keeps its user (rootless); see above.
                 cvt(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0))?;
                 Ok(())
             });
@@ -1723,11 +1794,41 @@ mod linux {
             .spawn()
             .with_context(|| format!("start {}", args.openvpn.display()))?;
         let pid = child.id();
+        // If the gateway dies without closing the control socket in an
+        // orderly way, this process is told with a signal it handles.
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) };
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reaped = gone.clone();
         std::thread::spawn(move || {
             let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+            if reaped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // The helper is stopping openvpn itself: it exits on its own.
+                return;
+            }
             eprintln!("scallion openvpn: openvpn exited ({code})");
             std::process::exit(if code == 0 { 1 } else { code });
         });
+        // Stops openvpn, then the helper. Used by the signal thread and when
+        // the gateway's end of the control socket closes.
+        let stop_openvpn = {
+            let gone = gone.clone();
+            move || {
+                let already = gone.swap(true, std::sync::atomic::Ordering::SeqCst);
+                if !already {
+                    terminate(pid, Duration::from_secs(3));
+                }
+            }
+        };
+        {
+            let stop_openvpn = stop_openvpn.clone();
+            std::thread::spawn(move || {
+                let set = stop_signal_set();
+                let mut sig: libc::c_int = 0;
+                unsafe { libc::sigwait(&set, &mut sig) };
+                stop_openvpn();
+                std::process::exit(0);
+            });
+        }
         let proto_tag = match args.proto {
             GatewayProto::Udp => TAG_UDP,
             GatewayProto::Tcp => TAG_TCP,
@@ -1747,7 +1848,7 @@ mod linux {
                 Ok(Some(_)) => send_msg(sock.as_raw_fd(), TAG_ERR, None)?,
                 Ok(None) | Err(_) => {
                     // The gateway is gone: take openvpn down with us.
-                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                    stop_openvpn();
                     return Ok(0);
                 }
             }
@@ -3000,6 +3101,52 @@ mod tests {
         let ca_key = std::fs::read_to_string(pki.dir.join(CA_KEY)).unwrap();
         let body: String = ca_key.lines().filter(|l| !l.starts_with("-----")).collect();
         assert!(!crl_pem(&pki).lines().collect::<String>().contains(&body));
+    }
+
+    /// The namespace helper stops `openvpn` with this before it exits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminate_asks_first_and_kills_what_does_not_listen() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+        use std::time::Duration;
+        let mut polite = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = polite.id();
+        let stopper = std::thread::spawn(move || linux::terminate(pid, Duration::from_secs(10)));
+        assert_eq!(polite.wait().unwrap().signal(), Some(libc::SIGTERM));
+        stopper.join().unwrap();
+
+        let mut deaf = Command::new("sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.1; done"])
+            .spawn()
+            .unwrap();
+        // Let the shell set its trap before it is asked to stop.
+        std::thread::sleep(Duration::from_millis(500));
+        let pid = deaf.id();
+        let started = std::time::Instant::now();
+        let stopper = std::thread::spawn(move || linux::terminate(pid, Duration::from_millis(600)));
+        assert_eq!(deaf.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(started.elapsed() >= Duration::from_millis(550), "killed before the grace period was over");
+        stopper.join().unwrap();
+    }
+
+    /// Found with a real gateway (2026-12-22): `profile --host <private
+    /// address>` was refused, but only after the certificate had been
+    /// issued, so `devices` listed a device nobody had a profile for.
+    #[test]
+    fn a_profile_that_cannot_be_written_issues_no_certificate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pki = load_or_create_pki(&tmp.path().join("pki")).unwrap();
+        for host in ["10.199.77.1", "192.168.1.5", "gw.local", "gateway"] {
+            let refused = issue_device_profile(&pki, "phone", 30, host, 1194, GatewayProto::Udp);
+            assert!(refused.is_err(), "{host} was accepted");
+        }
+        assert!(issue_device_profile(&pki, "phone", 30, "gw.example.org", 0, GatewayProto::Udp).is_err());
+        assert!(issued_devices(&pki).is_empty(), "a refused profile left an issued certificate behind");
+        let (text, record) = issue_device_profile(&pki, "phone", 30, "gw.example.org", 1194, GatewayProto::Udp).unwrap();
+        assert!(text.contains("remote gw.example.org 1194"));
+        assert_eq!(record.name, "phone");
+        assert_eq!(issued_devices(&pki).len(), 1);
     }
 
     #[test]

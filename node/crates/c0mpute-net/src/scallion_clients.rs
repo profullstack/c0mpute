@@ -225,6 +225,15 @@ pub fn create_openvpn_gateway_profile(
     ))
 }
 
+/// Whether [`create_openvpn_gateway_profile`] would accept this host and
+/// port, so a caller can refuse them before it issues a certificate for a
+/// profile that could not be written.
+pub fn check_openvpn_gateway_target(host: &str, port: u16) -> Result<()> {
+    validate_host(host)?;
+    ensure!(port != 0, "OpenVPN port must be non-zero");
+    Ok(())
+}
+
 fn validate_host(input: &str) -> Result<&str> {
     ensure!(!input.is_empty() && input.len() <= 253, "invalid OpenVPN gateway hostname length");
     ensure!(input.is_ascii(), "gateway name must be DNS ASCII (IDNA-encoded)");
