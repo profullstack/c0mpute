@@ -896,6 +896,102 @@ pub struct HostsOptions {
     pub gateway: String,
     pub key: KeyChoice,
     pub wait: Duration,
+    /// Publish the new list at once, without first getting the app's state
+    /// onto a host of the new list ([`hosts_plan`]). An app that keeps state
+    /// can lose it this way.
+    pub no_wait: bool,
+}
+
+/// How `apps hosts` gets an app from one host list to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostsPlan {
+    /// Publish the new list: nothing can be lost by it.
+    Direct,
+    /// The primary is leaving and the app keeps state. First publish a list
+    /// with the old holders and the new hosts (and room for both in
+    /// `replicas`), wait until a host of the new list holds the primary's
+    /// snapshot ([`handover_ready`]), and only then publish the new list.
+    Handover { hosts: Vec<String>, replicas: u8 },
+}
+
+/// Decide how to move `prev` to `final_hosts` with `final_replicas` copies,
+/// given who holds the app now (`holders`) and who runs it (`primary`).
+///
+/// A new host that never held the app knows nothing of the old holders once
+/// they are off the list: it used to start the app empty while the old
+/// primary, taken off the list, dropped the only copy of the state (#896).
+/// So the list is never changed under a running stateful primary in one
+/// step. Every node already understands the two records this makes; no node
+/// has to be new for it to work.
+pub fn hosts_plan(prev: &AppRecord, final_hosts: &[String], final_replicas: u8, holders: &[String], primary: Option<&str>) -> HostsPlan {
+    use super::record::{MAX_REPLICAS, MIN_REPLICAS};
+    let listed = |p: &str| final_hosts.is_empty() || final_hosts.iter().any(|h| h == p);
+    let Some(primary) = primary else {
+        return HostsPlan::Direct;
+    };
+    if prev.state_path.is_none() || listed(primary) {
+        return HostsPlan::Direct;
+    }
+    let mut hosts: Vec<String> = final_hosts.to_vec();
+    for h in holders {
+        if !hosts.contains(h) {
+            hosts.push(h.clone());
+        }
+    }
+    if !hosts.iter().any(|h| h == primary) {
+        hosts.push(primary.to_string());
+    }
+    // Room for every copy there is now, plus the listed hosts still to come
+    // (at least one: the state has to land on the new list).
+    let want = final_hosts.len().min(final_replicas as usize);
+    let have = holders.iter().filter(|h| listed(h)).count();
+    let need = want.saturating_sub(have).max(usize::from(have == 0));
+    let copies = holders.len().max(1) + need;
+    let replicas = copies.clamp(MIN_REPLICAS as usize, MAX_REPLICAS as usize) as u8;
+    HostsPlan::Handover { hosts, replicas }
+}
+
+/// The host of the new list (`final_hosts`) that could take the app over
+/// without losing anything, if there is one yet: it holds version `seq`
+/// with the image loaded and the secrets, and a snapshot at least as new as
+/// `target` (the primary's newest when the handover began).
+pub fn handover_ready<'a>(final_hosts: &[String], target: Option<(u64, u64)>, seq: u64, states: &'a [super::HolderState]) -> Option<&'a str> {
+    states
+        .iter()
+        .find(|h| {
+            final_hosts.iter().any(|f| *f == h.peer)
+                && h.seq == seq
+                && h.ready
+                && h.has_secrets
+                && h.snapshot.is_some_and(|s| target.is_none_or(|t| s >= t))
+        })
+        .map(|h| h.peer.as_str())
+}
+
+/// One line on where a handover stands, for the person waiting on it.
+fn handover_progress(final_hosts: &[String], target: Option<(u64, u64)>, states: &[super::HolderState]) -> String {
+    let short = |p: &str| p[p.len().saturating_sub(8)..].to_string();
+    let parts: Vec<String> = final_hosts
+        .iter()
+        .map(|f| match states.iter().find(|h| h.peer == *f) {
+            None => format!("{} has not taken a copy yet", short(f)),
+            Some(h) => match (&h.snapshot_error, h.snapshot) {
+                (Some(e), _) => format!("{} cannot take snapshots: {e}", short(f)),
+                (None, Some((e, n))) => format!(
+                    "{} has snapshot {e}/{n}{}{}",
+                    short(f),
+                    if h.ready { "" } else { ", image loading" },
+                    if h.has_secrets { "" } else { ", no secrets yet" }
+                ),
+                (None, None) => format!("{} holds a copy, no snapshot yet", short(f)),
+            },
+        })
+        .collect();
+    let want = match target {
+        Some((e, n)) => format!("{e}/{n}"),
+        None => "the primary's first".to_string(),
+    };
+    format!("  waiting for snapshot {want} on a new host: {}", parts.join("; "))
 }
 
 /// What `apps hosts` did.
@@ -908,6 +1004,33 @@ pub struct HostsOutcome {
     /// This machine sealed the secrets to new hosts itself.
     pub sealed_here: bool,
     pub up: bool,
+}
+
+/// Publish one owner-signed record of `apps hosts`: this machine's owner
+/// file, gossip, and the gateway (which takes any owner-signed record too).
+async fn publish_hosts_record(
+    apps: &Apps,
+    http: &reqwest::Client,
+    gateway: &str,
+    saved_here: bool,
+    st: &mut OwnerState,
+    rec: &AppRecord,
+) -> Result<()> {
+    if saved_here {
+        st.record = Some(rec.clone());
+        save_owner(&rec.name, st)?;
+    }
+    apps.publish_record(rec.clone()).await?;
+    if let Ok(r) = http
+        .post(format!("{gateway}/apps/v1/records"))
+        .json(rec)
+        .send()
+        .await
+        && !r.status().is_success()
+    {
+        eprintln!("note: the gateway refused the record ({}); gossip carries it", r.status());
+    }
+    Ok(())
 }
 
 /// Change where an app may run (and optionally how many copies) without
@@ -969,15 +1092,16 @@ pub async fn hosts(opts: HostsOptions, unlock: Unlock<'_>) -> Result<HostsOutcom
             up: true,
         });
     }
-    let rec = AppRecord::rehost(&owner.keypair, &prev, hosts, opts.replicas, now_ms())?;
-    let secrets = secrets_for(&rec, &st, &owner);
-    let added: Vec<&String> = rec.hosts.iter().filter(|h| !prev.allows(h)).collect();
-    if rec.secrets_hash.is_some() && secrets.is_none() {
-        let keeps = rec.hosts.is_empty() || prev.hosts.iter().any(|h| rec.allows(h)) || prev.hosts.is_empty();
+    let final_replicas = opts.replicas.unwrap_or(prev.replicas);
+    // Checked before anything is published: the final record must be valid.
+    AppRecord::rehost(&owner.keypair, &prev, hosts.clone(), opts.replicas, now_ms())?;
+    let secrets = secrets_for(&prev, &st, &owner);
+    if prev.secrets_hash.is_some() && secrets.is_none() {
+        let keeps = hosts.is_empty() || prev.hosts.iter().any(|h| hosts.contains(h)) || prev.hosts.is_empty();
         eprintln!(
             "note: the sealed secrets of {} are not on this machine, so it cannot seal them to new hosts itself. \
              Current holders keep theirs and hand them on to a new host{}",
-            rec.name,
+            prev.name,
             if keeps {
                 "."
             } else {
@@ -988,25 +1112,101 @@ pub async fn hosts(opts: HostsOptions, unlock: Unlock<'_>) -> Result<HostsOutcom
     }
     let (_sup, _h, apps) = owner_node(&owner).await?;
     if let Some(s) = &secrets {
-        apps.own_secrets(&rec.app_id, s.clone()).await;
+        apps.own_secrets(&prev.app_id, s.clone()).await;
     }
-    if st.record.as_ref().is_some_and(|r| r.app_id == rec.app_id) {
-        st.record = Some(rec.clone());
-        save_owner(&rec.name, &st)?;
+    let saved_here = st.record.as_ref().is_some_and(|r| r.app_id == prev.app_id);
+    // An app that keeps state does not change hosts under its running
+    // primary in one step (see `hosts_plan`).
+    let mut base = prev.clone();
+    let moves = prev.state_path.is_some() && !hosts.is_empty() && hosts != prev.hosts;
+    if moves && opts.no_wait {
+        eprintln!(
+            "warning: --no-wait: the new host list is published at once. If the host that runs {} now is not on it, \
+             a new host that never held the app starts it with an empty state directory.",
+            prev.name
+        );
+    } else if moves {
+        // Who holds and who runs it, as this machine sees the network.
+        apps.apply_record(prev.clone()).await;
+        let mut info = None;
+        let looked = Instant::now();
+        while looked.elapsed() < Duration::from_secs(45) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            apps.tick().await;
+            let i = apps.info(&prev, &apps.live_view().await).await;
+            if i.primary.is_some() {
+                info = Some(i);
+                break;
+            }
+        }
+        let Some(info) = info else {
+            bail!(
+                "{} keeps state and this machine sees no node running it right now, so it cannot tell whether the new \
+                 hosts would get its state. Nothing was changed. Try again when `c0mpute apps status {}` shows a \
+                 primary, or pass --no-wait to publish the new list anyway (a new host may then start it empty).",
+                prev.name,
+                prev.name
+            );
+        };
+        if let HostsPlan::Handover { hosts: both, replicas } =
+            hosts_plan(&prev, &hosts, final_replicas, &info.holders, info.primary.as_deref())
+        {
+            let target = info
+                .holder_states
+                .iter()
+                .find(|h| Some(&h.peer) == info.primary.as_ref())
+                .and_then(|h| h.snapshot);
+            let interim = AppRecord::rehost(&owner.keypair, &prev, both, Some(replicas), now_ms())?;
+            eprintln!(
+                "app {} keeps state and the host that runs it is leaving the list. Step 1 of 2: old and new hosts \
+                 together (seq {}, {} copies) until a new host holds its state; then the new list.",
+                interim.name, interim.seq, interim.replicas
+            );
+            publish_hosts_record(&apps, &http, &gateway, saved_here, &mut st, &interim).await?;
+            let started = Instant::now();
+            let mut last = String::new();
+            let mut last_gossip = Instant::now();
+            let mut ready = None;
+            while started.elapsed() < opts.wait {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                apps.tick().await;
+                if last_gossip.elapsed() > Duration::from_secs(15) {
+                    last_gossip = Instant::now();
+                    apps.publish_record(interim.clone()).await.ok();
+                }
+                let i = apps.info(&interim, &apps.live_view().await).await;
+                if let Some(p) = handover_ready(&hosts, target, interim.seq, &i.holder_states) {
+                    ready = Some(p.to_string());
+                    break;
+                }
+                let line = handover_progress(&hosts, target, &i.holder_states);
+                if line != last {
+                    eprintln!("{line}");
+                    last = line;
+                }
+            }
+            let Some(ready) = ready else {
+                bail!(
+                    "no host of the new list took {}'s state within {} s, so the old hosts were NOT removed. \
+                     The app still runs where it did; its list is now the old holders plus the new hosts (seq {}). \
+                     {} Run the same command again to go on waiting, or pass --no-wait to remove the old hosts \
+                     anyway (the app would start empty on the new host).",
+                    interim.name,
+                    opts.wait.as_secs(),
+                    interim.seq,
+                    if last.is_empty() { String::new() } else { format!("Last seen:{}.", last.trim_start_matches("  waiting for")) }
+                );
+            };
+            eprintln!("  {} holds the state. Step 2 of 2: the new list.", &ready[ready.len().saturating_sub(8)..]);
+            base = interim;
+        }
     }
-    apps.publish_record(rec.clone()).await?;
-    // The gateway takes any owner-signed record too: one more way in.
-    if let Ok(r) = http
-        .post(format!("{gateway}/apps/v1/records"))
-        .json(&rec)
-        .send()
-        .await
-        && !r.status().is_success()
-    {
-        eprintln!("note: the gateway refused the record ({}); gossip carries it", r.status());
-    }
+
+    let rec = AppRecord::rehost(&owner.keypair, &base, hosts, Some(final_replicas), now_ms())?;
+    let added: Vec<&String> = rec.hosts.iter().filter(|h| !prev.allows(h)).collect();
+    publish_hosts_record(&apps, &http, &gateway, saved_here, &mut st, &rec).await?;
     eprintln!(
-        "app {} ({}) re-signed at seq {} by {}; the primary restarts on the new version{}",
+        "app {} ({}) re-signed at seq {} by {}{}",
         rec.name,
         rec.app_id,
         rec.seq,
@@ -1113,6 +1313,125 @@ pub fn read_manifest(dir: &Path) -> Result<Option<AppSection>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stateful(hosts: &[&str], replicas: u8) -> AppRecord {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let mut spec = super::super::record::tests::spec("db");
+        spec.hosts = hosts.iter().map(|h| h.to_string()).collect();
+        spec.replicas = replicas;
+        AppRecord::sign(&kp, spec, 1).unwrap()
+    }
+
+    fn peers(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// #896, 2026-12-22: `apps hosts --set <a host that never held the app>`
+    /// started the app empty there and the old primary dropped its state.
+    #[test]
+    fn hosts_are_not_changed_under_a_running_stateful_primary_in_one_step() {
+        let prev = stateful(&[], 2);
+        let holders = peers(&["wiley", "seed"]);
+        // The test's case: primary wiley, standby seed, moved to vienna alone.
+        let plan = hosts_plan(&prev, &peers(&["vienna"]), 2, &holders, Some("wiley"));
+        assert_eq!(plan, HostsPlan::Handover { hosts: peers(&["vienna", "wiley", "seed"]), replicas: 3 });
+        // The primary stays on the list: its state stays with it.
+        assert_eq!(hosts_plan(&prev, &peers(&["wiley", "vienna"]), 2, &holders, Some("wiley")), HostsPlan::Direct);
+        // Any node again: nobody is taken off.
+        assert_eq!(hosts_plan(&prev, &[], 2, &holders, Some("wiley")), HostsPlan::Direct);
+        // Nothing runs it: there is no primary to move away from.
+        assert_eq!(hosts_plan(&prev, &peers(&["vienna"]), 2, &holders, None), HostsPlan::Direct);
+        // A listed standby already holds a copy: still a handover (it has to
+        // hold the primary's snapshot first), with no extra copy needed
+        // beyond the second listed host.
+        let plan = hosts_plan(&prev, &peers(&["seed", "vienna"]), 2, &holders, Some("wiley"));
+        assert_eq!(plan, HostsPlan::Handover { hosts: peers(&["seed", "vienna", "wiley"]), replicas: 3 });
+        let plan = hosts_plan(&prev, &peers(&["seed"]), 2, &holders, Some("wiley"));
+        assert_eq!(plan, HostsPlan::Handover { hosts: peers(&["seed", "wiley"]), replicas: 2 });
+        // Never more copies than a record may ask for.
+        let many = peers(&["a", "b", "c", "d", "e"]);
+        match hosts_plan(&prev, &peers(&["x", "y", "z"]), 3, &many, Some("a")) {
+            HostsPlan::Handover { replicas, hosts } => {
+                assert_eq!(replicas, super::super::record::MAX_REPLICAS);
+                assert_eq!(hosts.len(), 8);
+            }
+            other => panic!("{other:?}"),
+        }
+        // An app without state has nothing to hand over.
+        let mut stateless = prev.clone();
+        stateless.state_path = None;
+        assert_eq!(hosts_plan(&stateless, &peers(&["vienna"]), 2, &holders, Some("wiley")), HostsPlan::Direct);
+        // Both records of a handover are ones every node accepts.
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let mut spec = super::super::record::tests::spec("db");
+        spec.replicas = 2;
+        let prev = AppRecord::sign(&kp, spec, 1).unwrap();
+        let pid = || c0mpute_net::libp2p::identity::Keypair::generate_ed25519().public().to_peer_id().to_string();
+        let (vienna, wiley, seed) = (pid(), pid(), pid());
+        let HostsPlan::Handover { hosts, replicas } =
+            hosts_plan(&prev, std::slice::from_ref(&vienna), 2, &[wiley.clone(), seed.clone()], Some(&wiley))
+        else {
+            panic!("a handover");
+        };
+        let interim = AppRecord::rehost(&kp, &prev, hosts, Some(replicas), 2).unwrap();
+        let last = AppRecord::rehost(&kp, &interim, vec![vienna.clone()], Some(2), 3).unwrap();
+        assert!(interim.verify() && last.verify());
+        assert!(prev.same_container(&interim) && interim.same_container(&last), "no restart on the way");
+        assert!(prev.seq < interim.seq && interim.seq < last.seq);
+        assert_eq!((interim.replicas, last.replicas), (3, 2));
+        assert!(interim.allows(&wiley) && interim.allows(&seed) && interim.allows(&vienna));
+        assert!(last.allows(&vienna) && !last.allows(&wiley) && !last.allows(&seed));
+    }
+
+    #[test]
+    fn the_old_hosts_go_only_once_a_new_host_holds_the_primarys_snapshot() {
+        use super::super::{HolderState, placement::AppRole};
+        let h = |peer: &str, snapshot: Option<(u64, u64)>, ready: bool, has_secrets: bool| HolderState {
+            peer: peer.into(),
+            seq: 2,
+            role: AppRole::Standby,
+            epoch: 1,
+            ready,
+            has_secrets,
+            healthy: false,
+            current: true,
+            wal: None,
+            lag_bytes: None,
+            lag_ms: None,
+            sync_state: None,
+            snapshot,
+            behind_secs: None,
+            state_error: None,
+            snapshot_error: None,
+        };
+        let new = peers(&["vienna"]);
+        let target = Some((1, 12));
+        let old = h("wiley", Some((1, 12)), true, true);
+        // Only the old holders have it.
+        assert_eq!(handover_ready(&new, target, 2, &[old.clone(), h("seed", None, true, true)]), None);
+        // The new host holds a copy but no snapshot, or an older one.
+        assert_eq!(handover_ready(&new, target, 2, &[old.clone(), h("vienna", None, true, true)]), None);
+        assert_eq!(handover_ready(&new, target, 2, &[old.clone(), h("vienna", Some((1, 11)), true, true)]), None);
+        // It has the snapshot but could not run the app yet.
+        assert_eq!(handover_ready(&new, target, 2, &[old.clone(), h("vienna", Some((1, 12)), false, true)]), None);
+        assert_eq!(handover_ready(&new, target, 2, &[old.clone(), h("vienna", Some((1, 12)), true, false)]), None);
+        // Still on the record before the handover's first step.
+        let mut stale = h("vienna", Some((1, 12)), true, true);
+        stale.seq = 1;
+        assert_eq!(handover_ready(&new, target, 2, &[old.clone(), stale]), None);
+        // Now it can take over: that snapshot, or a later one.
+        assert_eq!(handover_ready(&new, target, 2, &[old.clone(), h("vienna", Some((1, 12)), true, true)]), Some("vienna"));
+        assert_eq!(handover_ready(&new, target, 2, &[old.clone(), h("vienna", Some((1, 14)), true, true)]), Some("vienna"));
+        // The primary had not snapshotted yet when it began: any snapshot will do, none will not.
+        assert_eq!(handover_ready(&new, None, 2, &[h("vienna", None, true, true)]), None);
+        assert_eq!(handover_ready(&new, None, 2, &[h("vienna", Some((1, 1)), true, true)]), Some("vienna"));
+        // What the person waiting is told.
+        let mut full = h("vienna", None, true, true);
+        full.snapshot_error = Some("storage full: 49 GiB free".into());
+        let line = handover_progress(&new, target, &[old.clone(), full]);
+        assert!(line.contains("snapshot 1/12") && line.contains("cannot take snapshots: storage full"), "{line}");
+        assert!(handover_progress(&new, target, &[old]).contains("has not taken a copy yet"));
+    }
 
     #[test]
     fn manifest_defaults_and_options() {
@@ -1344,6 +1663,7 @@ mod tests {
             snapshot: None,
             behind_secs: None,
             state_error: None,
+            snapshot_error: None,
         };
         // All good: holders have the secrets, the image lives elsewhere too.
         assert!(handoff_problems(&[h("12D3KooWaaaaaaaa", true)], Some(2), "api").is_empty());

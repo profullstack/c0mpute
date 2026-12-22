@@ -167,6 +167,30 @@ fn former_host(prev: Option<&(Vec<String>, u64)>, peer: &str, now: u64) -> bool 
     })
 }
 
+/// A standby that cannot take snapshots says so at warn at most this often
+/// per app (it retries every few seconds).
+const SNAPSHOT_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Is it time to log again something last logged at `last`?
+fn warn_due(last: Option<Instant>, every: Duration) -> bool {
+    last.is_none_or(|t| t.elapsed() >= every)
+}
+
+/// Why a snapshot fetch failed, short enough to gossip and to show in
+/// `apps status`: the cause, without the 64-character hash of the piece.
+fn snapshot_error_text(e: &anyhow::Error) -> String {
+    let full = format!("{e:#}");
+    let text: String = full
+        .split_whitespace()
+        .map(|w| {
+            let bare = w.trim_end_matches(':');
+            if bare.len() == 64 && bare.bytes().all(|b| b.is_ascii_hexdigit()) { "<piece>:" } else { w }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    text.chars().take(240).collect()
+}
+
 /// Did a snapshot fail because the container was paused before it began?
 fn found_orphan_pause(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains(runtime::ALREADY_PAUSED)
@@ -249,6 +273,11 @@ pub enum AppsMsg {
         /// from nodes that predate them: gateways send those buffered.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         streams: bool,
+        /// Its storage is at its free-space floor, so it cannot store a
+        /// snapshot ([`NodeView::no_state_room`]). Absent (false) from nodes
+        /// that predate it, which also ignore it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_state_room: bool,
     },
     /// Hours of app use this node metered, priced at its rates ([`usage`]).
     /// Kept only from the holder itself (the gossip source).
@@ -379,6 +408,12 @@ struct Local {
     leaving: Option<Instant>,
     #[serde(skip)]
     final_snap: bool,
+    /// Standby: why the last snapshot fetch failed, announced as
+    /// [`HeldApp::snapshot_error`], and when it was last logged at warn.
+    #[serde(skip)]
+    snapshot_error: Option<String>,
+    #[serde(skip)]
+    snapshot_warned: Option<Instant>,
     /// The host list of the record this node held before the owner last
     /// changed it, and when it saw the change (unix seconds): for
     /// [`HANDOVER_MAX_SECS`] a holder on that list is still believed about
@@ -428,6 +463,8 @@ impl Local {
             fetching: false,
             leaving: None,
             final_snap: false,
+            snapshot_error: None,
+            snapshot_warned: None,
             prev_hosts: None,
         }
     }
@@ -475,6 +512,8 @@ impl Local {
             },
             // Only the copy that runs it: a standby's last finding is stale.
             state_error: (self.role == AppRole::Primary).then(|| self.state_error.clone()).flatten(),
+            // Only a copy that receives snapshots can fail to.
+            snapshot_error: (self.role == AppRole::Standby).then(|| self.snapshot_error.clone()).flatten(),
         }
     }
 }
@@ -825,6 +864,9 @@ pub struct HolderState {
     /// one). What a failover to this copy would lose, if it happened now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_secs: Option<u64>,
+    /// A standby: why it could not take the newest snapshot, as it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_error: Option<String>,
 }
 
 /// What `apps status` says about standbys whose copy is far behind: a
@@ -847,13 +889,16 @@ fn behind_warnings(rec: &AppRecord, states: &[HolderState]) -> Vec<String> {
         })
         .map(|(h, b)| {
             let short = &h.peer[h.peer.len().saturating_sub(8)..];
+            // What the standby itself says is wrong, when it says.
+            let why = match &h.snapshot_error {
+                Some(e) => format!("standby {short} cannot take snapshots: {e}"),
+                None => format!("standby {short} is not receiving snapshots (check its disk space and its connection to the primary)"),
+            };
             match h.snapshot {
                 Some((e, n)) => format!(
-                    "standby {short} is behind: its newest snapshot ({e}/{n}) is {b} s older than the primary's; a failover to it now would lose those writes (it is not receiving snapshots: check its disk space and its connection to the primary)"
+                    "{why}; its newest snapshot ({e}/{n}) is {b} s older than the primary's, and a failover to it now would lose those writes"
                 ),
-                None => format!(
-                    "standby {short} has no snapshot yet: a failover to it now would start from nothing (check its disk space and its connection to the primary)"
-                ),
+                None => format!("{why}; it has no snapshot yet, and a failover to it now would start from nothing"),
             }
         })
         .collect()
@@ -916,6 +961,7 @@ fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<Holde
                 healthy: a.healthy,
                 current: a.seq == rec.seq,
                 state_error: a.state_error.clone(),
+                snapshot_error: a.snapshot_error.clone(),
                 peer: p,
             })
         })
@@ -1348,6 +1394,7 @@ impl Apps {
                 addrs,
                 owners,
                 streams,
+                no_state_room,
             } => {
                 if !crate::handoff::valid_pubkey(&x25519) {
                     return;
@@ -1368,6 +1415,7 @@ impl Apps {
                     hosts,
                     owners: owners.into_iter().take(64).collect(),
                     streams,
+                    no_state_room,
                 };
                 self.0
                     .nodes
@@ -1505,6 +1553,9 @@ impl Apps {
             hosts: self.0.hosts && !guard_down,
             owners: self.0.owners.clone(),
             streams: self.0.streams.load(std::sync::atomic::Ordering::Relaxed),
+            // One snapshot piece would be refused: say so, so that no new
+            // stateful app counts on a standby that can hold no state.
+            no_state_room: self.0.hosts && !self.0.store.has_room(snapshot::PIECE_BYTES as u64),
         }
     }
 
@@ -1527,6 +1578,7 @@ impl Apps {
             addrs,
             owners: view.owners,
             streams: view.streams,
+            no_state_room: view.no_state_room,
         }
     }
 
@@ -2176,7 +2228,7 @@ impl Apps {
             {
                 return false;
             }
-            let fill = placement::fill(&id, &rec.owner, rec.replicas as usize, rec.memory_mb, view);
+            let fill = placement::fill_for(&id, &rec.owner, rec.replicas as usize, rec.memory_mb, rec.state_path.is_some(), view);
             if fill.iter().any(|p| *p == self.0.me) {
                 let mut local = self.0.local.write().await;
                 if local.contains_key(&id) || !capacity.reserve(local.values().map(|l| l.rec.memory_mb), rec.memory_mb) {
@@ -3773,6 +3825,8 @@ impl Apps {
             if let Some(l) = local.get_mut(&id) {
                 match res {
                     Ok(()) => {
+                        l.snapshot_error = None;
+                        l.snapshot_warned = None;
                         let old = l.snapshot.replace(s.clone());
                         // Snapshots this node kept from a time as primary are
                         // superseded by what the current primary sends.
@@ -3784,7 +3838,24 @@ impl Apps {
                         }
                         a.persist().await;
                     }
-                    Err(e) => debug!(app = %id, err = %e, "apps: snapshot fetch"),
+                    Err(e) => {
+                        // Said out loud, but not on every try: a standby
+                        // that cannot take snapshots is not a copy of the
+                        // app's state, and the owner has to hear why.
+                        let why = snapshot_error_text(&e);
+                        if warn_due(l.snapshot_warned, SNAPSHOT_WARN_EVERY) {
+                            l.snapshot_warned = Some(Instant::now());
+                            warn!(app = %id, err = %why, "apps: this standby cannot take the app's snapshot; a failover to it would lose state");
+                        } else {
+                            debug!(app = %id, err = %e, "apps: snapshot fetch");
+                        }
+                        let changed = l.snapshot_error.as_deref() != Some(why.as_str());
+                        l.snapshot_error = Some(why);
+                        drop(local);
+                        if changed {
+                            a.announce().await;
+                        }
+                    }
                 }
             }
         });
@@ -3973,13 +4044,14 @@ impl Apps {
             ),
             _ => (None, 0, false),
         };
-        let redundancy = placement::redundancy(
+        let redundancy = placement::redundancy_for(
             &rec.app_id,
             &rec.owner,
             rec.seq,
             rec.replicas as usize,
             rec.memory_mb,
             rec.needs_secrets(),
+            rec.state_path.is_some(),
             view,
         );
         let mut warnings = redundancy.warnings(rec.hosts.len());
@@ -4846,6 +4918,7 @@ mod tests {
             base: None,
             tenure: None,
             state_error: None,
+            snapshot_error: None,
         }
     }
 
@@ -4882,6 +4955,30 @@ mod tests {
         assert!(!former_host(None, "vienna", 5_100), "this node never saw another list");
         // The list was open before: any node may have held it.
         assert!(former_host(Some(&(Vec::new(), 5_000)), "anyone", 5_100));
+    }
+
+    /// #896: `storage full` every 5 to 10 s, at debug only.
+    #[test]
+    fn a_standby_that_cannot_take_snapshots_says_why_once_a_minute() {
+        assert!(warn_due(None, SNAPSHOT_WARN_EVERY), "the first failure is said at once");
+        assert!(!warn_due(Some(Instant::now()), SNAPSHOT_WARN_EVERY), "not again on the next try");
+        assert!(warn_due(Some(Instant::now()), Duration::ZERO));
+        assert_eq!(SNAPSHOT_WARN_EVERY, Duration::from_secs(60));
+        let e = anyhow!("storage full: 49 GiB free under /mnt/vdb/c0mpute, keeping 50 GiB free (C0MPUTE_STORAGE_MIN_FREE_GB)");
+        assert_eq!(snapshot_error_text(&e), format!("{e}"));
+        // A piece's hash is noise to the owner (and changes on every try).
+        let chunk = anyhow!("chunk {}: 12D3KooWpeer: provider returned NotFound for chunk", "ab".repeat(32));
+        assert_eq!(snapshot_error_text(&chunk), "chunk <piece>: 12D3KooWpeer: provider returned NotFound for chunk");
+        assert!(snapshot_error_text(&anyhow!("{}", "x ".repeat(500))).chars().count() <= 240);
+        // Only a standby announces it, and older nodes read the announcement without it.
+        let mut l = Local::new(test_record());
+        l.snapshot_error = Some("storage full".into());
+        assert_eq!(l.held().snapshot_error.as_deref(), Some("storage full"));
+        let v = serde_json::to_value(l.held()).unwrap();
+        assert_eq!(v["snapshot_error"], "storage full");
+        l.role = AppRole::Primary;
+        assert_eq!(l.held().snapshot_error, None);
+        assert!(!serde_json::to_string(&l.held()).unwrap().contains("snapshot_error"));
     }
 
     #[test]
@@ -4965,6 +5062,17 @@ mod tests {
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(w.iter().any(|m| m.contains("ar00002") && m.contains("76/64") && m.contains("3000 s")), "{w:?}");
         assert!(w.iter().any(|m| m.contains("ne0003") && m.contains("no snapshot")), "{w:?}");
+        // The standby's own reason replaces the generic hint.
+        let mut told = states.clone();
+        for h in told.iter_mut().filter(|h| h.peer == "peer-none0003") {
+            h.snapshot_error = Some("storage full: 49 GiB free under /mnt/vdb/c0mpute, keeping 50 GiB free (C0MPUTE_STORAGE_MIN_FREE_GB)".into());
+        }
+        let w2 = behind_warnings(&rec, &told);
+        assert!(
+            w2.iter().any(|m| m.contains("ne0003") && m.contains("cannot take snapshots: storage full: 49 GiB free") && m.contains("no snapshot yet")),
+            "{w2:?}"
+        );
+        assert!(w2.iter().any(|m| m.contains("ar00002") && m.contains("is not receiving snapshots")), "{w2:?}");
         // One interval behind is the design, not a warning.
         assert!(!w.iter().any(|m| m.contains("ar0001")));
         // Nobody has a snapshot yet (a new app): nothing is missing anywhere.
@@ -5020,6 +5128,7 @@ mod tests {
             snapshot: None,
             behind_secs: None,
             state_error: state_error.map(str::to_string),
+            snapshot_error: None,
         };
         // The health route passes, so the warning is the only sign.
         assert!(state_warnings(&[h("12D3KooWgoodgoodgood", None)]).is_empty());
