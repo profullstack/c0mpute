@@ -34,7 +34,10 @@ Topic `c0mpute/apps/v1`, JSON, `t`-tagged:
   `deleted: true` is a tombstone.
 - `node { x25519, free_mb, hosts, apps: [HeldApp], addrs }` every 10 s.
   `HeldApp = { app_id, seq, role: primary|standby, epoch, snapshot?, healthy,
-  has_secrets, ready }`.
+  has_secrets, ready, base?, tenure? }`. A primary sends `base` (the snapshot
+  its running state was restored from) and `tenure` (seconds it has held the
+  role at this epoch, by its own clock). Both are optional: nodes up to
+  0.3.209 neither send nor read them.
 - `seal { app_id, secrets_hash, to, from_pub, ct }`: `AppSecrets` sealed with
   X25519 → HKDF-SHA256(`apps:{app_id}:{secrets_hash}`) → AES-256-GCM. Taken
   from any sender when the plaintext hashes to the record's `secrets_hash`
@@ -47,7 +50,10 @@ Topic `c0mpute/apps/v1`, JSON, `t`-tagged:
 RPCs: `apps.http` (an `HttpReq` to the primary, answered with `HttpResp`),
 `apps.logs` (owner peer only), `apps.record` and `hosting.record` (a record by
 id, for clients that just joined), `apps.seal` (a `seal` handed straight to
-its holder, alongside the gossip).
+its holder, alongside the gossip), `apps.node` (empty request, answered with
+the node's current `node` announcement: what a standby asks a primary it no
+longer hears on gossip; a node up to 0.3.209 answers with an error and is
+treated as silent).
 
 ## Decisions, all local and deterministic
 
@@ -65,12 +71,38 @@ its holder, alongside the gossip).
   primary that was healthy and then fails 6 probes in a row steps down when a
   standby could run the current version, and announces itself not ready for
   4 TTLs so the standby is elected.
+- Before promoting (after 0.3.209, following a failover on 2026-12-20 that dropped half
+  an hour of writes): gossip silence alone is not death. The elected standby
+  first asks the quiet primary over `apps.node` (up to 8 s). An answer is
+  applied as that node's announcement, so the primary stays primary. Only
+  when the question goes unanswered does the standby go on. If it then knows
+  of a snapshot newer than its own by more than `max(120 s, 3 x
+  snapshot_secs)` (snapshot timestamps), announced by a node heard within the
+  last 4 TTLs, it keeps fetching that snapshot from that node and the other
+  holders instead of promoting, until the node is forgotten (4 TTLs after it
+  was last heard); then it promotes on what it has and logs what it lacks.
+- Contest: a primary that runs the app healthy and sees a higher epoch
+  claimed does not step down when the claimant started from older state:
+  the claimant's `base` (or, from an older node that has not yet snapshotted
+  in its own epoch, its `snapshot`) orders below the primary's newest
+  snapshot, the claimant's `tenure` is shorter than the time between those
+  two snapshots, shorter than 8 TTLs and shorter than the primary's own
+  tenure. The primary then claims `claimant epoch + 1` and keeps running;
+  the claimant stops by the epoch rule. Not for streaming databases (their
+  epoch is part of the container) and not when the claimant's origin cannot
+  be told: there the epoch rule alone decides, as before.
+- A paused container: a primary whose container fails two probes in a row
+  while it is paused and no snapshot of this node is running resumes it, and
+  a container found paused when a restarted node adopts it is resumed at
+  once.
 - State: the primary pauses, runs `docker cp <state> -`, and unpauses; the tar
   is cut into 1 MiB pieces, each AES-256-GCM under
   `derive_key("c0mpute apps snapshot v1", app_key)` with nonce
   `keyed_blake3(piece)[..12]` (convergent: unchanged pieces are the same
   chunk). Standbys fetch the manifest and missing pieces over chunk-fetch.
-  RPO = `snapshot_secs`.
+  The primary keeps a superseded snapshot's pieces for `max(300 s, 20 x
+  snapshot_secs)` (at most 24 snapshots), so a standby that needs longer than
+  one interval for a fetch can still finish it. RPO = `snapshot_secs`.
 
 ## Not in this DIP
 

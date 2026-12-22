@@ -71,6 +71,97 @@ pub struct HeldApp {
     /// read it (serde ignores the unknown field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal: Option<WalPos>,
+    /// Primary: the snapshot its running state was restored from (absent
+    /// when it started on an empty or its own kept volume, and from nodes
+    /// older than this field). What [`contests`] compares against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<SnapRef>,
+    /// Primary: seconds it has held the role at this epoch, on its own clock
+    /// (absent from older nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenure: Option<u64>,
+}
+
+/// A standby this far behind the newest snapshot it has heard of (by the
+/// snapshots' own timestamps) waits before it promotes itself, and is
+/// reported as behind in `apps status`: at least this, or three snapshot
+/// intervals. Within it a failover loses what the design says it may (one
+/// snapshot interval, give or take a transfer).
+pub const STALE_LAG_SECS: u64 = 120;
+
+/// [`STALE_LAG_SECS`] for an app that snapshots every `snapshot_secs`.
+pub fn stale_lag(snapshot_secs: u64) -> u64 {
+    STALE_LAG_SECS.max(snapshot_secs.saturating_mul(3))
+}
+
+/// How many seconds of the app's history `mine` lacks compared with
+/// `newest` (0 when it is as new or newer). No snapshot at all lacks all of it.
+pub fn behind_secs(mine: Option<&SnapRef>, newest: &SnapRef) -> u64 {
+    match mine {
+        Some(m) if m.order() >= newest.order() => 0,
+        Some(m) => newest.taken_at.saturating_sub(m.taken_at).max(1),
+        None => newest.taken_at.max(1),
+    }
+}
+
+/// Should a running primary (`me`) refuse to step down to `other`, which
+/// claims the app at a higher epoch, and claim it back one epoch above?
+///
+/// Yes only when stepping down would provably throw away more than it
+/// keeps: `me` is running and healthy on a snapshot-replicated app,
+/// `other` started from a snapshot older than the newest one `me` has taken
+/// (so everything `me` wrote since is on `me` alone), `other` has held the
+/// role for less time than that gap and less than `max_tenure` seconds, and
+/// for less time than `me` (so two fresh primaries cannot contest each other
+/// in turn). A claimant that says nothing about where it started (an older
+/// node that has already snapshotted in its own epoch) is not contested.
+/// The epoch rule is unchanged for everyone else: the loser of the contest
+/// sees a higher epoch and stops.
+pub fn contests(me: &HeldApp, running_healthy: bool, streams: bool, other: &HeldApp, max_tenure: u64) -> bool {
+    if !running_healthy || streams || me.role != AppRole::Primary || other.role != AppRole::Primary {
+        return false;
+    }
+    if other.epoch <= me.epoch {
+        return false;
+    }
+    let Some(mine) = me.snapshot.as_ref() else {
+        return false;
+    };
+    let own_epoch = other.snapshot.as_ref().is_some_and(|s| s.epoch >= other.epoch);
+    if own_epoch && (other.base.is_none() || other.tenure.is_none()) {
+        // An older node, already snapshotting in its own epoch: where its
+        // state came from and how long it has run cannot be told.
+        return false;
+    }
+    // Where the claimant's state comes from.
+    let base: Option<&SnapRef> = other.base.as_ref().or(other.snapshot.as_ref());
+    let tenure = other.tenure.unwrap_or(0);
+    if tenure > max_tenure || me.tenure.unwrap_or(0) <= tenure {
+        return false;
+    }
+    let lead = match base {
+        Some(b) if b.order() >= mine.order() => return false,
+        Some(b) => mine.taken_at.saturating_sub(b.taken_at),
+        None => mine.taken_at,
+    };
+    lead > tenure
+}
+
+/// Drop from `retired` (superseded snapshots a primary still keeps so a
+/// standby in the middle of fetching one can finish) those taken more than
+/// `keep_secs` before `now`, and the oldest beyond `max`. Returns the dropped
+/// ones, whose pieces may now be deleted.
+pub fn expire_retired(retired: &mut Vec<SnapRef>, now: u64, keep_secs: u64, max: usize) -> Vec<SnapRef> {
+    retired.sort_by_key(|s| s.order());
+    let mut gone = Vec::new();
+    while retired.len() > max {
+        gone.push(retired.remove(0));
+    }
+    let (old, keep): (Vec<SnapRef>, Vec<SnapRef>) =
+        std::mem::take(retired).into_iter().partition(|s| s.taken_at.saturating_add(keep_secs) < now);
+    *retired = keep;
+    gone.extend(old);
+    gone
 }
 
 /// How far one copy of a streaming app is, in the primary's write-ahead log.
@@ -507,7 +598,104 @@ mod tests {
             has_secrets: true,
             ready,
             wal: None,
+            base: None,
+            tenure: None,
         }
+    }
+
+    fn snap(epoch: u64, n: u64, taken_at: u64) -> SnapRef {
+        SnapRef { manifest: format!("{epoch}-{n}"), epoch, n, taken_at }
+    }
+
+    /// The 2026-12-20 failover (#896): the primary at epoch 76 had taken
+    /// snapshot 257; a standby that only had snapshot 64 promoted itself at
+    /// epoch 77 while the primary was alive.
+    fn incident() -> (HeldApp, HeldApp) {
+        let mut old = held("a", AppRole::Primary, 76, None, true);
+        old.snapshot = Some(snap(76, 257, 10_000));
+        old.tenure = Some(4_800);
+        let mut new = held("a", AppRole::Primary, 77, None, true);
+        new.snapshot = Some(snap(76, 64, 7_000));
+        new.base = Some(snap(76, 64, 7_000));
+        new.tenure = Some(40);
+        (old, new)
+    }
+
+    #[test]
+    fn a_live_primary_does_not_step_down_to_a_claimant_that_started_from_older_state() {
+        let (old, new) = incident();
+        assert!(contests(&old, true, false, &new, 280));
+        // The claimant, seeing the old primary claim epoch 78, does not contest back.
+        let mut back = old.clone();
+        back.epoch = 78;
+        assert!(!contests(&new, true, false, &back, 280));
+        // An older node says neither base nor tenure: before its first own
+        // snapshot its announced snapshot is what it restored from.
+        let mut legacy = new.clone();
+        legacy.base = None;
+        legacy.tenure = None;
+        assert!(contests(&old, true, false, &legacy, 280));
+        legacy.snapshot = Some(snap(77, 3, 10_050));
+        assert!(!contests(&old, true, false, &legacy, 280), "its origin can no longer be told");
+    }
+
+    #[test]
+    fn the_epoch_rule_still_decides_every_other_case() {
+        let (old, new) = incident();
+        assert!(!contests(&old, false, false, &new, 280), "an unhealthy primary gives way");
+        assert!(!contests(&old, true, true, &new, 280), "a streaming database is fenced by its epoch");
+        // A claimant that restored the primary's newest snapshot lost nothing.
+        let mut caught_up = new.clone();
+        caught_up.base = Some(snap(76, 257, 10_000));
+        assert!(!contests(&old, true, false, &caught_up, 280));
+        // A claimant that has served for a long time (a real partition) keeps the app.
+        let mut long = new.clone();
+        long.tenure = Some(3_600);
+        long.snapshot = Some(snap(77, 200, 13_000));
+        assert!(!contests(&old, true, false, &long, 280));
+        // It served longer than the state it lacks spans.
+        let mut close = new.clone();
+        close.base = Some(snap(76, 256, 9_984));
+        close.tenure = Some(60);
+        assert!(!contests(&old, true, false, &close, 280));
+        // A primary that came back after the claimant took over has the shorter tenure.
+        let mut returned = old.clone();
+        returned.tenure = Some(5);
+        assert!(!contests(&returned, true, false, &new, 280));
+        // Not a higher epoch: the ordinary tie rule applies.
+        let mut same = new.clone();
+        same.epoch = 76;
+        assert!(!contests(&old, true, false, &same, 280));
+        // A standby is never contested.
+        let mut standby = new.clone();
+        standby.role = AppRole::Standby;
+        assert!(!contests(&old, true, false, &standby, 280));
+    }
+
+    #[test]
+    fn behind_is_measured_by_the_snapshots_own_times() {
+        let newest = snap(76, 257, 10_000);
+        assert_eq!(behind_secs(Some(&snap(76, 257, 10_000)), &newest), 0);
+        assert_eq!(behind_secs(Some(&snap(77, 1, 9_000)), &newest), 0, "a later epoch is newer");
+        assert_eq!(behind_secs(Some(&snap(76, 64, 7_000)), &newest), 3_000);
+        assert_eq!(behind_secs(Some(&snap(76, 256, 10_000)), &newest), 1, "older, same second");
+        assert_eq!(behind_secs(None, &newest), 10_000);
+        assert_eq!(stale_lag(10), STALE_LAG_SECS);
+        assert_eq!(stale_lag(600), 1_800);
+    }
+
+    #[test]
+    fn superseded_snapshots_are_kept_for_a_while_and_bounded() {
+        let mut r = vec![snap(3, 3, 300), snap(3, 1, 100), snap(3, 2, 200)];
+        assert!(expire_retired(&mut r, 350, 300, 8).is_empty());
+        assert_eq!(r.len(), 3);
+        let gone = expire_retired(&mut r, 520, 300, 8);
+        assert_eq!(gone.iter().map(|s| s.n).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(r.iter().map(|s| s.n).collect::<Vec<_>>(), vec![3]);
+        let mut many: Vec<SnapRef> = (1..=10).map(|n| snap(3, n, 1_000)).collect();
+        let gone = expire_retired(&mut many, 1_001, 300, 4);
+        assert_eq!(gone.iter().map(|s| s.n).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(many.len(), 4);
     }
 
     fn view(n: usize) -> HashMap<String, NodeView> {

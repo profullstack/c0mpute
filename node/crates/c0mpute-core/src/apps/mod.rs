@@ -75,6 +75,11 @@ pub const RPC_RECORD: &str = "apps.record";
 /// [`AppsMsg::Seal`] gossip, which a node outside the holder's mesh may
 /// never get through).
 pub const RPC_SEAL: &str = "apps.seal";
+/// This node's current announcement ([`AppsMsg::Node`]), on request: what a
+/// standby asks a primary it no longer hears on gossip before it takes the
+/// app over. Nodes older than this RPC answer with an error, and are then
+/// treated as before (silent means gone).
+pub const RPC_NODE: &str = "apps.node";
 // A live stateless container can wedge without exiting. Allow slow initial
 // migrations two minutes; a previously healthy process gets six probes.
 fn stateless_restart_due(misses: u32, was_healthy: bool, age: Option<Duration>) -> bool {
@@ -112,6 +117,54 @@ const SNAPSHOT_REST_FACTOR: u32 = 19;
 fn snapshot_rest(interval: Duration, last_took: Option<Duration>) -> Duration {
     interval.max(last_took.unwrap_or_default().saturating_mul(SNAPSHOT_REST_FACTOR))
 }
+/// A primary keeps a superseded snapshot's pieces at least this long (and at
+/// least [`SNAPSHOT_KEEP_INTERVALS`] snapshot intervals), at most
+/// [`SNAPSHOT_KEEP_MAX`] of them. A standby fetches a snapshot piece by piece;
+/// when the primary deleted each snapshot the moment the next one existed, a
+/// standby that needed longer than one interval for the changed pieces never
+/// finished a fetch and fell further behind with every snapshot (#896).
+const SNAPSHOT_KEEP_SECS: u64 = 300;
+const SNAPSHOT_KEEP_INTERVALS: u64 = 20;
+const SNAPSHOT_KEEP_MAX: usize = 24;
+/// A primary claims the app back from a claimant that started from older
+/// state ([`placement::contests`]) only while the claimant has held the role
+/// for less than this many node TTLs.
+const CONTEST_TENURE_TTLS: u32 = 8;
+/// A primary that fails this many health probes in a row while its container
+/// is paused, with no snapshot of this node's in flight, is resumed.
+const ORPHAN_PAUSE_PROBES: u32 = 2;
+
+/// Is a paused container an orphaned pause this node should lift? Not while
+/// one of its own snapshots holds the pause (`busy`), and not on the first
+/// failed probe (a pause that is just being lifted).
+fn orphan_pause_due(paused: bool, busy: bool, failed_probes: u32) -> bool {
+    paused && !busy && failed_probes >= ORPHAN_PAUSE_PROBES
+}
+
+/// Did a snapshot fail because the container was paused before it began?
+fn found_orphan_pause(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains(runtime::ALREADY_PAUSED)
+}
+
+/// What became of asking a quiet primary directly whether it still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// Asked, no answer yet.
+    Pending,
+    /// It answered (its answer was applied like an announcement).
+    Alive,
+    /// Unreachable, or too old to be asked.
+    Gone,
+}
+
+/// May an elected standby promote itself while `lapsed` (a primary that
+/// stopped announcing but has not been forgotten) exists? Only once a direct
+/// question to it went unanswered. `probe` is the last result for that peer,
+/// if it is recent enough to trust.
+fn promotion_blocked_by(lapsed: bool, probe: Option<Probe>) -> bool {
+    lapsed && probe != Some(Probe::Gone)
+}
+
 /// Tries of one holder for a request safe to repeat, when the connection to it
 /// drops. An app with one holder otherwise turns every dropped connection into
 /// a 503 for the visitor.
@@ -270,6 +323,22 @@ struct Local {
     /// Bytes in this app's WAL archive, as of this node's last pass (primary).
     #[serde(skip)]
     archive_bytes: u64,
+    /// Primary: the snapshot the running state was restored from, announced
+    /// as [`HeldApp::base`] ([`placement::contests`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<SnapRef>,
+    /// Unix seconds this node took the primary role at `epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    primary_since: Option<u64>,
+    /// Primary: superseded snapshots whose pieces are still kept, so a
+    /// standby that is fetching one can finish ([`SNAPSHOT_KEEP_SECS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<SnapRef>,
+    /// Elected, but a newer snapshot was announced by a node that has gone
+    /// quiet: the snapshot this node is still trying to get before it
+    /// promotes itself without it.
+    #[serde(skip)]
+    missed: Option<SnapRef>,
 }
 
 impl Local {
@@ -305,6 +374,10 @@ impl Local {
             wal: None,
             promote: false,
             archive_bytes: 0,
+            base: None,
+            primary_since: None,
+            retired: Vec::new(),
+            missed: None,
         }
     }
 
@@ -344,6 +417,11 @@ impl Local {
             has_secrets: self.has_secrets(),
             ready: self.ready() && !self.cooling_off() && self.can_promote(),
             wal: self.wal.clone(),
+            base: if self.role == AppRole::Primary { self.base.clone() } else { None },
+            tenure: match (self.role, self.primary_since) {
+                (AppRole::Primary, Some(t)) => Some(now_secs().saturating_sub(t)),
+                _ => None,
+            },
         }
     }
 }
@@ -436,6 +514,8 @@ struct Inner {
     archive_warned: std::sync::atomic::AtomicBool,
     /// Private database sockets of the apps this node runs: (app, name).
     db_links: std::sync::Mutex<HashMap<(String, String), tokio::task::JoinHandle<()>>>,
+    /// Direct questions to primaries that went quiet ([`RPC_NODE`]), by peer.
+    probes: std::sync::Mutex<HashMap<String, (Instant, Probe)>>,
 }
 
 /// One follower's listener ([`sock::bind_follower`]): every connection its
@@ -680,6 +760,40 @@ pub struct HolderState {
     /// `quorum`), or not (`async`, `potential`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_state: Option<String>,
+    /// The newest snapshot this copy holds, as `(epoch, n)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<(u64, u64)>,
+    /// A standby: how many seconds of the app's state it lacks compared
+    /// with the newest snapshot any live holder has (absent when it has that
+    /// one). What a failover to this copy would lose, if it happened now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind_secs: Option<u64>,
+}
+
+/// What `apps status` says about standbys whose copy is far behind: a
+/// failover to one of them would lose that much. Streaming standbys are
+/// measured by their WAL lag instead.
+fn behind_warnings(rec: &AppRecord, states: &[HolderState]) -> Vec<String> {
+    if rec.state_path.is_none() || rec.streams() {
+        return Vec::new();
+    }
+    let limit = placement::stale_lag(rec.snapshot_secs as u64);
+    states
+        .iter()
+        .filter(|h| h.role == AppRole::Standby)
+        .filter_map(|h| h.behind_secs.filter(|b| *b > limit).map(|b| (h, b)))
+        .map(|(h, b)| {
+            let short = &h.peer[h.peer.len().saturating_sub(8)..];
+            match h.snapshot {
+                Some((e, n)) => format!(
+                    "standby {short} is behind: its newest snapshot ({e}/{n}) is {b} s older than the primary's; a failover to it now would lose those writes (it is not receiving snapshots: check its disk space and its connection to the primary)"
+                ),
+                None => format!(
+                    "standby {short} has no snapshot yet: a failover to it now would start from nothing (check its disk space and its connection to the primary)"
+                ),
+            }
+        })
+        .collect()
 }
 
 fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<HolderState> {
@@ -692,10 +806,15 @@ fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<Holde
         .and_then(|a| a.wal.as_ref())
         .map(|w| w.standbys.clone())
         .unwrap_or_default();
+    let newest = placement::newest_snapshot(&rec.app_id, view).map(|(_, s)| s);
     placement::holders(&rec.app_id, view)
         .into_iter()
         .filter_map(|p| {
             let a = view.get(&p)?.apps.get(&rec.app_id)?;
+            let behind = match (&newest, a.role) {
+                (Some(n), AppRole::Standby) => Some(placement::behind_secs(a.snapshot.as_ref(), n)).filter(|b| *b > 0),
+                _ => None,
+            };
             let lag = (a.role == AppRole::Standby)
                 .then(|| {
                     let tag = placement::standby_tag(&p);
@@ -707,6 +826,8 @@ fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<Holde
                 lag_bytes: lag.as_ref().map(|l| l.lag_bytes),
                 lag_ms: lag.as_ref().and_then(|l| l.lag_ms),
                 sync_state: lag.map(|l| l.sync_state),
+                snapshot: a.snapshot.as_ref().map(|s| s.order()),
+                behind_secs: behind,
                 seq: a.seq,
                 role: a.role,
                 epoch: a.epoch,
@@ -995,6 +1116,7 @@ impl Apps {
             db_links: std::sync::Mutex::new(HashMap::new()),
             archiving: std::sync::Mutex::new(HashSet::new()),
             archive_warned: std::sync::atomic::AtomicBool::new(false),
+            probes: Default::default(),
         }));
         net.subscribe(TOPIC)
             .await
@@ -1003,6 +1125,7 @@ impl Apps {
         net.register_rpc(RPC_LOGS, Arc::new(LogsHandler(a.clone())));
         net.register_rpc(RPC_RECORD, Arc::new(RecordHandler(a.clone())));
         net.register_rpc(RPC_SEAL, Arc::new(SealHandler(a.clone())));
+        net.register_rpc(RPC_NODE, Arc::new(NodeHandler(a.clone())));
         if hosts && opts.streams.enabled {
             a.spawn_stream_server();
         }
@@ -1304,9 +1427,8 @@ impl Apps {
         }
     }
 
-    /// Announce this node (and count itself in its own view).
-    pub async fn announce(&self) {
-        let view = self.my_view().await;
+    /// This node's announcement, as gossiped and as answered on [`RPC_NODE`].
+    async fn node_msg(&self, view: NodeView) -> AppsMsg {
         let addrs = self
             .0
             .net
@@ -1316,12 +1438,7 @@ impl Apps {
             .take(8)
             .map(|a| a.to_string())
             .collect();
-        self.0
-            .nodes
-            .write()
-            .await
-            .insert(self.0.me.clone(), (view.clone(), Instant::now()));
-        self.publish(&AppsMsg::Node {
+        AppsMsg::Node {
             x25519: view.x25519,
             free_mb: view.free_mb,
             hosts: view.hosts,
@@ -1329,8 +1446,188 @@ impl Apps {
             addrs,
             owners: view.owners,
             streams: view.streams,
-        })
-        .await;
+        }
+    }
+
+    /// Announce this node (and count itself in its own view).
+    pub async fn announce(&self) {
+        let view = self.my_view().await;
+        self.0
+            .nodes
+            .write()
+            .await
+            .insert(self.0.me.clone(), (view.clone(), Instant::now()));
+        let msg = self.node_msg(view).await;
+        self.publish(&msg).await;
+    }
+
+    /// A node that claimed `app_id` as primary, stopped announcing longer
+    /// than the TTL ago, and is not forgotten yet (four TTLs): the highest
+    /// epoch among them.
+    async fn lapsed_primary(&self, app_id: &str) -> Option<String> {
+        let ttl = self.0.timing.node_ttl;
+        self.0
+            .nodes
+            .read()
+            .await
+            .iter()
+            .filter(|(p, (_, at))| **p != self.0.me && at.elapsed() >= ttl && at.elapsed() < ttl * 4)
+            .filter_map(|(p, (n, _))| n.apps.get(app_id).filter(|a| a.role == AppRole::Primary).map(|a| (a.epoch, p.clone())))
+            .max()
+            .map(|(_, p)| p)
+    }
+
+    /// Every node still remembered (heard within four TTLs), quiet ones
+    /// included: what a standby consults before it promotes itself.
+    async fn remembered_view(&self) -> HashMap<String, NodeView> {
+        let ttl = self.0.timing.node_ttl;
+        self.0
+            .nodes
+            .read()
+            .await
+            .iter()
+            .filter(|(_, (_, at))| at.elapsed() < ttl * 4)
+            .map(|(p, (n, _))| (p.clone(), n.clone()))
+            .collect()
+    }
+
+    /// The last answer of `peer` to a direct question, asking (again) when
+    /// there is none recent. Gossip is the heartbeat, and gossip links drop
+    /// under load: on 2026-12-20 a standby lost a healthy primary's
+    /// announcements for one TTL, promoted itself on an hour-old snapshot,
+    /// and the primary stepped down to it (#896). A reachable primary is
+    /// now asked before anyone takes its app.
+    fn probe(&self, peer: &str) -> Probe {
+        let ttl = self.0.timing.node_ttl;
+        let mut probes = self.0.probes.lock().expect("probes");
+        probes.retain(|_, (at, _)| at.elapsed() < ttl * 4);
+        if let Some((at, state)) = probes.get(peer)
+            && at.elapsed() < ttl
+        {
+            return *state;
+        }
+        probes.insert(peer.to_string(), (Instant::now(), Probe::Pending));
+        drop(probes);
+        let (a, peer) = (self.clone(), peer.to_string());
+        tokio::spawn(async move {
+            let wait = a.0.timing.fetch_timeout.min(Duration::from_secs(8));
+            let asked = async {
+                let pid: c0mpute_net::PeerId = peer.parse().ok()?;
+                tokio::time::timeout(wait, async {
+                    a.0.net.reach(pid, wait).await.ok()?;
+                    a.0.net.rpc(pid, RPC_NODE, Vec::new()).await.ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice::<AppsMsg>(&b).ok())
+                .filter(|m| matches!(m, AppsMsg::Node { .. }))
+                .map(|m| (pid, m))
+            }
+            .await;
+            let state = match asked {
+                Some((pid, msg)) => {
+                    // Its answer is its announcement: it is live again in
+                    // this node's view, with whatever role it now reports.
+                    a.handle_msg(pid, msg).await;
+                    info!(%peer, "apps: a primary that went quiet on gossip answered directly; not taking its apps over");
+                    Probe::Alive
+                }
+                None => Probe::Gone,
+            };
+            a.0.probes.lock().expect("probes").insert(peer, (Instant::now(), state));
+        });
+        Probe::Pending
+    }
+
+    /// Elected with no live primary: is promoting now premature? True while
+    /// the last primary may still be running (it went quiet, and has not
+    /// yet failed to answer a direct question), and while a snapshot newer
+    /// than this node's by more than [`placement::stale_lag`] was announced
+    /// by a node still remembered (this node keeps trying to fetch it, from
+    /// that node and every other holder). Bounded: a quiet node is
+    /// forgotten after four TTLs, and then the best copy left is promoted,
+    /// as before, with a warning that says what it lacks.
+    async fn promotion_premature(&self, rec: &AppRecord) -> bool {
+        let id = &rec.app_id;
+        if let Some(peer) = self.lapsed_primary(id).await {
+            let last = self.probe(&peer);
+            if promotion_blocked_by(true, Some(last)) {
+                debug!(app = %id, primary = %peer, ?last, "apps: the primary went quiet; asking it directly before taking over");
+                return true;
+            }
+        }
+        // A streaming database is elected by WAL position, which has its own
+        // guards ([`placement::elect_by_wal`], [`Local::can_promote`]).
+        if rec.state_path.is_none() || rec.streams() {
+            return false;
+        }
+        let remembered = scoped(rec, &self.remembered_view().await);
+        let newest = placement::newest_snapshot(id, &remembered).filter(|(p, _)| *p != self.0.me);
+        let mine = self.0.local.read().await.get(id).and_then(|l| l.snapshot.clone());
+        let behind = newest
+            .as_ref()
+            .map(|(_, s)| placement::behind_secs(mine.as_ref(), s))
+            .unwrap_or(0);
+        let wait = behind > placement::stale_lag(rec.snapshot_secs as u64);
+        let known = newest.is_some();
+        let missed = if wait { newest.map(|(_, s)| s) } else { None };
+        let first = {
+            let mut local = self.0.local.write().await;
+            let Some(l) = local.get_mut(id) else { return false };
+            let first = wait && l.missed.is_none();
+            if wait {
+                l.missed = missed.clone();
+            } else if known {
+                // Caught up (or close enough) with what is still announced.
+                l.missed = None;
+            }
+            first
+        };
+        if let Some(s) = &missed {
+            if first {
+                warn!(app = %id, have = ?mine.as_ref().map(|m| m.order()), newest = ?s.order(), behind_secs = behind,
+                    "apps: elected, but this copy is behind the last snapshot announced; trying to fetch it before taking over");
+            }
+            self.maybe_fetch_snapshot(rec, &remembered).await;
+        }
+        wait
+    }
+
+    /// A higher epoch claims the app while this node runs it. True when this
+    /// node keeps it instead of stepping down ([`placement::contests`]): it
+    /// re-claims one epoch above, and the claimant stops by the epoch rule.
+    async fn contest(&self, rec: &AppRecord, peer: &str, epoch: u64, view: &HashMap<String, NodeView>) -> bool {
+        let Some(other) = view.get(peer).and_then(|n| n.apps.get(&rec.app_id)) else {
+            return false;
+        };
+        let max_tenure = (self.0.timing.node_ttl * CONTEST_TENURE_TTLS).as_secs();
+        let kept = {
+            let mut local = self.0.local.write().await;
+            let Some(l) = local.get_mut(&rec.app_id) else { return false };
+            let running_healthy = l.role == AppRole::Primary
+                && l.running_seq == Some(rec.seq)
+                && l.host_port.is_some()
+                && l.healthy
+                && l.was_healthy;
+            if !placement::contests(&l.held(), running_healthy, rec.streams(), other, max_tenure) {
+                return false;
+            }
+            warn!(
+                app = %rec.app_id, claimant = %peer, their_epoch = epoch, my_epoch = l.epoch,
+                mine = ?l.snapshot.as_ref().map(|s| s.order()),
+                theirs = ?other.base.as_ref().or(other.snapshot.as_ref()).map(|s| s.order()),
+                "apps: another node claimed this app from an older snapshot while it runs healthy here; keeping it and claiming the next epoch"
+            );
+            l.epoch = epoch.saturating_add(1);
+            l.volume_epoch = Some(l.epoch);
+            true
+        };
+        if kept {
+            self.persist().await;
+            self.announce().await;
+        }
+        kept
     }
 
     /// Re-gossip the records of apps this node holds or owns, so newcomers
@@ -1447,6 +1744,17 @@ impl Apps {
                 Some((port, seq)) if runtime::running(id).await => match runtime::host_port(id, *port).await {
                     Ok(host_port) => {
                         self.recover_snapshot_pause(id).await;
+                        // Nothing of this process has paused anything yet: a
+                        // container still paused now was left that way by a
+                        // previous process (0.3.201 to 0.3.203 wrote no
+                        // marker to recover from), and nobody else will
+                        // resume it.
+                        if runtime::paused(id).await.unwrap_or(false) {
+                            match runtime::unpause(id).await {
+                                Ok(()) => warn!(app = %id, "apps: adopted a container that was left paused; resumed it"),
+                                Err(e) => warn!(app = %id, err = %e, "apps: adopted a container that was left paused and could not resume it"),
+                            }
+                        }
                         let image = self.0.local.read().await.get(id).map(|l| l.rec.image_ref().to_string());
                         let image_here = match image {
                             Some(i) => runtime::image_present(&i).await,
@@ -1464,6 +1772,11 @@ impl Apps {
                             // unsupervised until that finished.
                             if image_here && *seq == l.rec.seq {
                                 l.ready_seq = Some(l.rec.seq);
+                            }
+                            // State saved by a version that did not record it:
+                            // a lower bound, counted from now.
+                            if l.primary_since.is_none() {
+                                l.primary_since = Some(now_secs());
                             }
                             info!(app = %id, epoch = l.epoch, port = host_port, "apps: adopted the running container after a restart");
                         }
@@ -1860,7 +2173,12 @@ impl Apps {
                 }
             }
             Primary::Running { peer, epoch } => {
-                // Someone else runs it. If this node thought it did, step down.
+                // Someone else runs it. If this node thought it did, step
+                // down, unless the claimant started from older state while
+                // this node was running the app all along.
+                if role == AppRole::Primary && self.contest(rec, &peer, epoch, view).await {
+                    return true;
+                }
                 changed |= self.step_down(&id, epoch).await;
                 // Follower startup and snapshot transfer share the busy flag.
                 // A fresh snapshot on every tick must not starve a standby
@@ -1876,6 +2194,11 @@ impl Apps {
             }
             Primary::Elect { peer, epoch } if peer == self.0.me => {
                 if self.0.started.elapsed() >= self.0.timing.warmup || role == AppRole::Primary {
+                    // Not over a primary that may still run, and not on a
+                    // copy far behind one it can still fetch.
+                    if role != AppRole::Primary && self.promotion_premature(rec).await {
+                        return changed;
+                    }
                     let streams = rec.streams();
                     let mut local = self.0.local.write().await;
                     if let Some(l) = local.get_mut(&id) {
@@ -1883,6 +2206,14 @@ impl Apps {
                         // from the primary just before this epoch): start on
                         // that volume. Otherwise the newest snapshot, as ever.
                         if !l.can_promote() { return changed; }
+                        if let Some(missed) = l.missed.take() {
+                            warn!(
+                                app = %id, epoch, have = ?l.snapshot.as_ref().map(|s| s.order()), missed = ?missed.order(),
+                                behind_secs = placement::behind_secs(l.snapshot.as_ref(), &missed),
+                                "apps: promoting on an older snapshot: the newest one was announced by a node that is gone and could not be fetched; writes after this copy's snapshot are not here"
+                            );
+                        }
+                        l.primary_since = Some(now_secs());
                         l.promote = streams
                             && l.follower_seq == Some(rec.seq)
                             && l.wal.as_ref().is_some_and(|w| w.epoch.saturating_add(1) == epoch && w.lsn > 0 && w.streamed_at > 0);
@@ -2014,9 +2345,8 @@ impl Apps {
             let view = self.admit_view(&self.0.me, &hello).await;
             sock::admit(&hello, &view).map_err(|e| anyhow!("refused: {e}"))?;
             let ctl = self.ctl(db_id).context("no control directory")?;
-            let pg = sock::connect_socket(&ctl.pg(), sock::SOCKET).context("the database's socket")?;
-            pg.set_nonblocking(true)?;
-            let (mut a, mut b) = (unix, sock::Stream::from_std(pg)?);
+            let pg = sock::connect_socket(&ctl.pg(), sock::SOCKET).await.context("the database's socket")?;
+            let (mut a, mut b) = (unix, pg);
             let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
             return Ok(());
         }
@@ -2412,9 +2742,14 @@ impl Apps {
             anyhow::bail!("refused {peer} for {}: {e}", hello.app_id);
         }
         let ctl = self.ctl(&hello.app_id).context("no control directory")?;
-        let unix = sock::connect_socket(&ctl.pg(), sock::SOCKET).context("the primary's database socket")?;
-        unix.set_nonblocking(true)?;
-        let unix = sock::Stream::from_std(unix)?;
+        let unix = match sock::connect_socket(&ctl.pg(), sock::SOCKET).await {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = s.write_all(b"err the database is not accepting connections\n").await;
+                let _ = s.close().await;
+                return Err(anyhow::Error::from(e).context("the primary's database socket"));
+            }
+        };
         s.write_all(b"ok\n").await?;
         s.flush().await?;
         debug!(app = %hello.app_id, %peer, epoch = hello.epoch, "apps: follower tunnel open");
@@ -2549,6 +2884,9 @@ impl Apps {
         }
         let mut ok = runtime::healthy(port, &rec.health_path).await;
         let alive = ok || runtime::running(id).await;
+        if alive && !ok {
+            ok = self.lift_orphan_pause(id, port, rec).await;
+        }
         // Docker can publish a different loopback port on a manual restart.
         let rebound = if alive && !ok {
             runtime::host_port(id, rec.port).await.ok().filter(|p| *p != port)
@@ -2598,6 +2936,44 @@ impl Apps {
         changed
     }
 
+    /// A running container that fails its probe may be paused with nobody
+    /// left to resume it: a snapshot of a previous process of this node
+    /// that died before it could write its marker (or whose marker names
+    /// another container), or anything else that paused it. No snapshot of
+    /// this node is in flight here (the caller runs only when the app is
+    /// not busy), so after [`ORPHAN_PAUSE_PROBES`] failed probes the
+    /// container is resumed. Left alone, such an app stayed down for ten
+    /// hours on 2026-12-20 while its node, alive, kept the primary role
+    /// (#896). True when the app answers its health probe again.
+    async fn lift_orphan_pause(&self, id: &str, port: u16, rec: &AppRecord) -> bool {
+        let (busy, failed) = match self.0.local.read().await.get(id) {
+            // This probe failed too.
+            Some(l) => (l.busy, l.unhealthy.saturating_add(1)),
+            None => return false,
+        };
+        // One `docker inspect`, and only once the probes say something is wrong.
+        if failed < ORPHAN_PAUSE_PROBES || busy {
+            return false;
+        }
+        let paused = runtime::paused(id).await.unwrap_or(false);
+        if !orphan_pause_due(paused, busy, failed) {
+            return false;
+        }
+        match runtime::unpause(id).await {
+            Ok(()) => {
+                warn!(app = %id, failed_probes = failed, "apps: the container was paused with no snapshot in flight; resumed it");
+                if let Some(marker) = self.pause_marker(id) {
+                    let _ = std::fs::remove_file(marker);
+                }
+                runtime::healthy(port, &rec.health_path).await
+            }
+            Err(e) => {
+                warn!(app = %id, err = %e, "apps: the container is paused with no snapshot in flight and could not be resumed");
+                false
+            }
+        }
+    }
+
     async fn set_busy(&self, id: &str, busy: bool) -> bool {
         let mut local = self.0.local.write().await;
         match local.get_mut(id) {
@@ -2619,10 +2995,10 @@ impl Apps {
         if let Some(ctl) = self.ctl(id) {
             ctl.remove();
         }
-        if let Some(l) = l
-            && let Some(s) = l.snapshot
-        {
-            self.delete_snapshot(&s, None).await;
+        if let Some(l) = l {
+            for s in l.retired.iter().chain(l.snapshot.iter()) {
+                self.delete_snapshot(s, &[]).await;
+            }
         }
         self.persist().await;
     }
@@ -2747,7 +3123,16 @@ impl Apps {
             if let Some(l) = local.get_mut(&id) {
                 l.busy = false;
                 match res {
-                    Ok(port) => {
+                    Ok((port, started_from)) => {
+                        // What this primary's state comes from: the snapshot
+                        // just restored, nothing (a new volume), or unchanged
+                        // when it restarted on its own live volume.
+                        if let Some(base) = started_from {
+                            l.base = base;
+                        }
+                        if l.primary_since.is_none() {
+                            l.primary_since = Some(now_secs());
+                        }
                         l.running_seq = Some(l.rec.seq);
                         l.host_port = Some(port);
                         l.volume_epoch = Some(l.epoch);
@@ -2791,7 +3176,10 @@ impl Apps {
         });
     }
 
-    async fn start_container(&self, id: &str, newest: Option<(String, SnapRef)>) -> Result<u16> {
+    /// Start the app here as primary. Returns its host port and what its
+    /// state was started from: `Some(Some(s))` restored from snapshot `s`,
+    /// `Some(None)` a new empty volume, `None` the volume this node already had.
+    async fn start_container(&self, id: &str, newest: Option<(String, SnapRef)>) -> Result<(u16, Option<Option<SnapRef>>)> {
         let (rec, secrets, mine, volume_epoch, epoch, promote) = {
             let local = self.0.local.read().await;
             let l = local.get(id).context("not held")?;
@@ -2805,6 +3193,7 @@ impl Apps {
             )
         };
         let secret_env = secrets.as_ref().map(|s| s.env.clone()).unwrap_or_default();
+        let mut started_from: Option<Option<SnapRef>> = None;
         self.drain_streams(id).await;
         let _ = runtime::remove(id).await;
         let mut create = runtime::CreateOpts {
@@ -2863,8 +3252,10 @@ impl Apps {
                     let _ = runtime::remove_volume(id).await;
                     runtime::restore_state(id, &self.0.store, &key, &index).await?;
                     info!(app = %id, epoch = s.epoch, n = s.n, bytes = index.size, path = %state_path, "apps: state restored");
+                    started_from = Some(Some(s));
                 } else {
                     let _ = runtime::remove_volume(id).await;
+                    started_from = Some(None);
                 }
                 runtime::create(&rec, &secret_env, &create).await?;
             } else {
@@ -2875,7 +3266,7 @@ impl Apps {
         }
         runtime::start(id).await?;
         let port = runtime::host_port(id, rec.port).await?;
-        Ok(port)
+        Ok((port, started_from))
     }
 
     /// The docker network this node's app containers join: the guarded apps
@@ -2990,6 +3381,17 @@ impl Apps {
             }
             let began = Instant::now();
             let res = a.take_snapshot(&id).await;
+            // Found paused before this snapshot paused it, and this is the
+            // only snapshot of this app this node runs (it holds `busy`):
+            // nobody is going to resume it. A health probe does not always
+            // catch this, and the snapshot failed the same way every
+            // interval for ten hours (#896).
+            if res.as_ref().err().is_some_and(found_orphan_pause) {
+                match runtime::unpause(&id).await {
+                    Ok(()) => warn!(app = %id, "apps: the container was paused with no snapshot in flight; resumed it"),
+                    Err(e) => warn!(app = %id, err = %e, "apps: the container is paused with no snapshot in flight and could not be resumed"),
+                }
+            }
             let mut local = a.0.local.write().await;
             if let Some(l) = local.get_mut(&id) {
                 l.busy = false;
@@ -2999,9 +3401,16 @@ impl Apps {
                     Ok(Some((s, old))) => {
                         debug!(app = %id, epoch = s.epoch, n = s.n, "apps: snapshot");
                         l.snapshot = Some(s.clone());
+                        // The superseded snapshot is kept for a while: a
+                        // standby may be in the middle of fetching it.
+                        l.retired.extend(old);
+                        let keep_secs = SNAPSHOT_KEEP_SECS.max((l.rec.snapshot_secs as u64).saturating_mul(SNAPSHOT_KEEP_INTERVALS));
+                        let gone = placement::expire_retired(&mut l.retired, now_secs(), keep_secs, SNAPSHOT_KEEP_MAX);
+                        let mut keep = l.retired.clone();
+                        keep.push(s);
                         drop(local);
-                        if let Some(old) = old {
-                            a.delete_snapshot(&old, Some(&s)).await;
+                        for old in gone {
+                            a.delete_snapshot(&old, &keep).await;
                         }
                         a.persist().await;
                     }
@@ -3061,14 +3470,19 @@ impl Apps {
         Ok(Some((s, prev)))
     }
 
-    /// Delete an old snapshot's chunks that the new one does not share.
-    async fn delete_snapshot(&self, old: &SnapRef, keep: Option<&SnapRef>) {
+    /// Delete an old snapshot's chunks that none of `keep` shares. Nothing
+    /// is deleted when a kept snapshot cannot be read here (its pieces are
+    /// then unknown).
+    async fn delete_snapshot(&self, old: &SnapRef, keep: &[SnapRef]) {
+        if keep.iter().any(|k| k.manifest == old.manifest) {
+            return;
+        }
         let Ok(m) = self.snap_manifest(&old.manifest).await else {
             return;
         };
         let Ok(index) = self.local_index(m).await else { return };
         let mut keep_pieces = HashSet::new();
-        if let Some(k) = keep {
+        for k in keep {
             let Ok(m) = self.snap_manifest(&k.manifest).await else { return };
             let Ok(new) = self.local_index(m).await else { return };
             keep_pieces.extend(new.hashes().cloned());
@@ -3146,9 +3560,13 @@ impl Apps {
                 match res {
                     Ok(()) => {
                         let old = l.snapshot.replace(s.clone());
+                        // Snapshots this node kept from a time as primary are
+                        // superseded by what the current primary sends.
+                        let mut gone = std::mem::take(&mut l.retired);
+                        gone.extend(old);
                         drop(local);
-                        if let Some(old) = old {
-                            a.delete_snapshot(&old, Some(&s)).await;
+                        for old in gone {
+                            a.delete_snapshot(&old, std::slice::from_ref(&s)).await;
                         }
                         a.persist().await;
                     }
@@ -3358,8 +3776,10 @@ impl Apps {
                 rec.hosts.len()
             ));
         }
+        let holder_states = holder_states(rec, view);
+        warnings.extend(behind_warnings(rec, &holder_states));
         AppInfo {
-            holder_states: holder_states(rec, view),
+            holder_states,
             redundancy,
             warnings,
             app_id: rec.app_id.clone(),
@@ -4160,6 +4580,23 @@ impl RpcHandler for SealHandler {
     }
 }
 
+struct NodeHandler(Apps);
+
+#[async_trait::async_trait]
+impl RpcHandler for NodeHandler {
+    async fn handle(
+        &self,
+        _peer: c0mpute_net::PeerId,
+        _body: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        if self.0.is_stopped() {
+            return Err("stopped".into());
+        }
+        let msg = self.0.node_msg(self.0.my_view().await).await;
+        serde_json::to_vec(&msg).map_err(|e| e.to_string())
+    }
+}
+
 struct RecordHandler(Apps);
 
 #[async_trait::async_trait]
@@ -4191,7 +4628,98 @@ mod tests {
             has_secrets,
             ready,
             wal: None,
+            base: None,
+            tenure: None,
         }
+    }
+
+    fn test_record() -> AppRecord {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        AppRecord::sign(&kp, record::tests::spec("api"), 1).unwrap()
+    }
+
+    #[test]
+    fn a_quiet_primary_is_asked_before_anyone_takes_its_app() {
+        // No primary went quiet: nothing to wait for.
+        assert!(!promotion_blocked_by(false, None));
+        assert!(!promotion_blocked_by(false, Some(Probe::Alive)));
+        // It went quiet: not before it was asked, not while the question is
+        // out, and not when it answered.
+        assert!(promotion_blocked_by(true, None));
+        assert!(promotion_blocked_by(true, Some(Probe::Pending)));
+        assert!(promotion_blocked_by(true, Some(Probe::Alive)));
+        // It did not answer (or is too old to be asked): the usual failover.
+        assert!(!promotion_blocked_by(true, Some(Probe::Gone)));
+    }
+
+    #[test]
+    fn a_pause_nobody_will_lift_is_lifted_but_not_a_snapshots_own() {
+        assert!(orphan_pause_due(true, false, ORPHAN_PAUSE_PROBES));
+        assert!(orphan_pause_due(true, false, ORPHAN_PAUSE_PROBES + 5));
+        assert!(!orphan_pause_due(true, true, ORPHAN_PAUSE_PROBES + 5), "this node's snapshot holds the pause");
+        assert!(!orphan_pause_due(true, false, ORPHAN_PAUSE_PROBES - 1), "one failed probe is not enough");
+        assert!(!orphan_pause_due(false, false, 99), "not paused: an ordinary unhealthy app");
+        // A snapshot that found the container paused before it began.
+        assert!(found_orphan_pause(&anyhow!(runtime::ALREADY_PAUSED)));
+        assert!(found_orphan_pause(&anyhow!(runtime::ALREADY_PAUSED).context("snapshot")));
+        assert!(!found_orphan_pause(&anyhow!("storage full: 19 GiB free")));
+    }
+
+    #[test]
+    fn a_primary_announces_where_its_state_came_from_and_a_standby_does_not() {
+        let mut l = Local::new(test_record());
+        let base = SnapRef { manifest: "m".into(), epoch: 76, n: 64, taken_at: 7_000 };
+        l.base = Some(base.clone());
+        l.primary_since = Some(now_secs().saturating_sub(40));
+        assert_eq!((l.held().base, l.held().tenure), (None, None), "a standby says neither");
+        l.role = AppRole::Primary;
+        let h = l.held();
+        assert_eq!(h.base, Some(base));
+        assert!(h.tenure.is_some_and(|t| (40..60).contains(&t)), "{:?}", h.tenure);
+        // Nodes before these fields read the announcement as before, and
+        // their announcements read here without them.
+        let v = serde_json::to_value(&h).unwrap();
+        assert!(v.get("base").is_some() && v.get("tenure").is_some());
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("base");
+        old.as_object_mut().unwrap().remove("tenure");
+        let back: HeldApp = serde_json::from_value(old).unwrap();
+        assert_eq!((back.base, back.tenure, back.epoch), (None, None, h.epoch));
+        // What survives a restart: the base, the tenure start and the kept snapshots.
+        l.retired.push(SnapRef { manifest: "r".into(), epoch: 76, n: 63, taken_at: 6_990 });
+        l.missed = Some(SnapRef { manifest: "x".into(), epoch: 76, n: 99, taken_at: 8_000 });
+        let saved: Local = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert_eq!((saved.base.is_some(), saved.primary_since, saved.retired.len(), saved.missed), (true, l.primary_since, 1, None));
+    }
+
+    #[test]
+    fn status_says_which_standby_is_behind_and_by_how_much() {
+        let id = "a".to_string();
+        let snap = |n: u64, at: u64| Some(SnapRef { manifest: format!("m{n}"), epoch: 76, n, taken_at: at });
+        let mut rec = test_record();
+        rec.app_id = id.clone();
+        rec.state_path = Some("/data".into());
+        rec.snapshot_secs = 10;
+        let p = HeldApp { role: AppRole::Primary, epoch: 76, snapshot: snap(257, 10_000), healthy: true, ..held(rec.seq, true, true) };
+        let near = HeldApp { epoch: 76, snapshot: snap(256, 9_984), ..held(rec.seq, true, true) };
+        let far = HeldApp { epoch: 76, snapshot: snap(64, 7_000), ..held(rec.seq, true, true) };
+        let none = HeldApp { epoch: 0, snapshot: None, ..held(rec.seq, true, true) };
+        let v = view(&[("peer-primary", p), ("peer-near0001", near), ("peer-far00002", far), ("peer-none0003", none)]);
+        let states = holder_states(&rec, &v);
+        let get = |peer: &str| states.iter().find(|h| h.peer == peer).unwrap().clone();
+        assert_eq!((get("peer-primary").snapshot, get("peer-primary").behind_secs), (Some((76, 257)), None));
+        assert_eq!(get("peer-near0001").behind_secs, Some(16));
+        assert_eq!((get("peer-far00002").snapshot, get("peer-far00002").behind_secs), (Some((76, 64)), Some(3_000)));
+        assert_eq!(get("peer-none0003").behind_secs, Some(10_000));
+        let w = behind_warnings(&rec, &states);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().any(|m| m.contains("ar00002") && m.contains("76/64") && m.contains("3000 s")), "{w:?}");
+        assert!(w.iter().any(|m| m.contains("ne0003") && m.contains("no snapshot")), "{w:?}");
+        // One interval behind is the design, not a warning.
+        assert!(!w.iter().any(|m| m.contains("ar0001")));
+        // A stateless app has no snapshots to be behind on.
+        rec.state_path = None;
+        assert!(behind_warnings(&rec, &states).is_empty());
     }
 
     fn view(apps: &[(&str, HeldApp)]) -> HashMap<String, NodeView> {

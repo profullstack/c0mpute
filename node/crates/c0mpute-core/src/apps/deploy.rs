@@ -1281,6 +1281,8 @@ mod tests {
             lag_bytes: None,
             lag_ms: None,
             sync_state: None,
+            snapshot: None,
+            behind_secs: None,
         };
         // All good: holders have the secrets, the image lives elsewhere too.
         assert!(handoff_problems(&[h("12D3KooWaaaaaaaa", true)], Some(2), "api").is_empty());
