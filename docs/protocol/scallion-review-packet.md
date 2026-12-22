@@ -174,13 +174,13 @@ Implementation and operations:
   dead relay is not retried on another path. Tested in one process, not
   across hosts.
 - **Keepalives are per link, not per circuit, and unauthenticated.** Since
-  link protocol v3 each end of a link sends a keepalive after 2 s without
-  sending and closes the link after 7 s without hearing anything, so a hop
+  link protocol v3 each end of a link sends a keepalive after 5 s without
+  sending and closes the link after 20 s without hearing anything, so a hop
   that vanishes without closing its connections is noticed by its
   neighbours ([link spec](scallion-link.md#keepalive)). A hostile relay can
   keep answering keepalives while it drops cells. A client blocked on a
-  write to its guard still waits out the write timeout (20 s). The 2 s and
-  7 s are judgment, not analysis. The steady small writes are visible to an
+  write to its guard still waits out the write timeout (20 s). The 5 s and
+  20 s are judgment, not analysis. The steady small writes are visible to an
   observer of the connection
   ([threat model](scallion-threat-model.md#link-keepalives)).
 - **Bandwidth and byte quotas per peer** are not implemented; circuits,

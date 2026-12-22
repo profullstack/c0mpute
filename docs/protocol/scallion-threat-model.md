@@ -30,6 +30,9 @@ non-goal changed.
 v0.5 (issue #386, link keepalives) records what the keepalive frame of link
 protocol v3 shows an observer and what it lets a relay do; see
 [Link keepalives](#link-keepalives). No goal, non-goal or adversary changed.
+It also writes down a party this document had left out since bandwidth
+billing was added (#854): the account server, which sees every circuit's
+relays; see [Bandwidth accounting](#bandwidth-accounting).
 
 ## What Scallion is for
 
@@ -317,16 +320,55 @@ What is left, honestly:
 In-process tests cover the bounds (link spec, Tests). A hostile relay that
 fails extends has been tested in one process, not across hosts.
 
+### Bandwidth accounting
+
+The SOCKS5 client and the OpenVPN gateway need a signed-in c0mpute account,
+and they talk to the account server (c0mpute.com, `/api/v1/scallion/*`)
+**directly, over ordinary HTTPS, outside any circuit**: to read the
+account's allowance when they start, and about every 30 s while traffic
+flows to report what was carried. A report names the account (its API key),
+and for each circuit **the peer ids of its guard, middle and exit and the
+bytes it carried**. It does not contain destinations, names or content.
+
+So the account server is a party the table above does not list, and it sees
+more than any single relay:
+
+| Party | Sees by design |
+|---|---|
+| Account server (c0mpute.com) | the account, the IP address the client reports from, when the client is in use, and for every circuit its three relays and its byte count, in half-minute steps |
+
+What follows from that:
+
+- The account server alone cannot see what a client talks to. Together
+  with one exit it can: it knows which account used that exit on which
+  circuit and when, and the exit knows the destinations. That is a
+  two-party link where the goal above speaks of no single relay; the
+  account server is not a relay, and it is operated by the project.
+- Whoever can read the account server's records or its traffic learns the
+  same. The 2026-12-22 multi-host run saw the connection as the one socket
+  of the client that did not go to a relay
+  ([results](scallion-multihost-results.md)).
+- A network observer of the client sees a connection to c0mpute.com while
+  Scallion is in use, next to the connection to the guard.
+- A client without an account, or one the server refuses, carries nothing:
+  it fails closed, it does not go direct.
+
+This is how billing works today, not a defence and not an accident. It is
+written here because it bears on every unlinkability statement in this
+document, and a reviewer should weigh them with it. Reporting only totals,
+or reporting through a circuit, would reduce what the server learns; neither
+is designed.
+
 ### Link keepalives
 
 Since link protocol v3 each end of a link sends an empty frame when it has
-sent nothing for 2 s and closes the link when it has heard nothing for 7 s
+sent nothing for 5 s and closes the link when it has heard nothing for 20 s
 ([link spec](scallion-link.md#keepalive)). It exists so that a hop that
 vanished is noticed in seconds. What it changes for an adversary:
 
 - **An observer of a connection** (the client's network, a relay's
   network) sees, on a link with a circuit and no traffic, one small
-  encrypted write about every 2 s in each direction. That is a recognisable
+  encrypted write about every 5 s in each direction. That is a recognisable
   pattern: it marks the connection as carrying an open Scallion link and
   shows when the link is idle, which an observer could already infer from
   the absence of traffic, and it marks when the link closed. It is not
@@ -337,12 +379,12 @@ vanished is noticed in seconds. What it changes for an adversary:
   timeout), so keepalives do not make a relay or client talk to peers it
   would otherwise not be connected to.
 - **A hostile relay gains a faster way to end circuits it carries**: going
-  silent now ends them after 7 s where it could before hold them until a
+  silent now ends them after 20 s where it could before hold them until a
   write timed out. It could always end them at once with `Destroy`, so this
   gives it nothing new. It cannot use keepalives to keep a circuit alive
   (they do not refresh the idle timer) or to hide dropped cells (sequence
   numbers catch those).
-- **Whoever can delay or drop packets between two hops for 7 s** ends the
+- **Whoever can delay or drop packets between two hops for 20 s** ends the
   circuits on that link. Before, the same attacker needed a longer
   interruption. Each such failure is one failed stream for the user and,
   through the backoff above when it hits a build, the same bounded steering
@@ -355,8 +397,11 @@ vanished is noticed in seconds. What it changes for an adversary:
   them costs the relay a 4-byte read and one queue slot each, the same as
   flooding cells that fail authentication, and gains nothing.
 
-The numbers (2 s, 7 s) are judgment, not analysis, and have not been
-reviewed. Tested in one process (link spec, Tests).
+The numbers (5 s, 20 s) are judgment, not analysis, and have not been
+reviewed. They were 2 s and 7 s until a multi-host run showed 7 s cutting a
+circuit over a slow path whose relays had not vanished
+([results](scallion-multihost-results.md)); a longer timeout trades
+detection time for fewer of those. Tested in one process (link spec, Tests).
 
 **Circuit rotation.** A circuit takes new streams for 10 minutes after it is
 built (Tor's `MaxCircuitDirtiness`); later streams go on a fresh circuit,

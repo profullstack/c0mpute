@@ -65,8 +65,8 @@ read.
 ### Keepalive
 
 Each end of a link sends a keepalive when it has sent nothing else on that
-link for 2 s, and closes the link when nothing at all, not even a keepalive,
-has arrived on it for 7 s. A relay then treats the link as it treats any
+link for 5 s, and closes the link when nothing at all, not even a keepalive,
+has arrived on it for 20 s. A relay then treats the link as it treats any
 closed link: the circuits on it are destroyed, the client side is told with
 `Destroy`, and the far side is torn down. A client whose guard goes silent
 ends the circuit's streams and builds nothing in its place until the next
@@ -77,7 +77,7 @@ This is what notices a hop that vanishes without closing its connections
 v3 a neighbour noticed only when it wrote to the dead hop and the write
 timed out (30 s at a relay, 20 s at the client), or when TCP gave up; a
 client that was only reading could wait until the circuit's idle timeout.
-Now each live neighbour notices within 7 s (plus the relay's 250 ms check)
+Now each live neighbour notices within 20 s (plus the relay's 250 ms check)
 and the client hears through the hops between.
 
 What a keepalive is not:
@@ -91,12 +91,22 @@ What a keepalive is not:
   timeout, and an idle circuit is still destroyed after 300 s.
 - A relay or client that was not scheduled for a while (a starved host)
   does not judge silence across that gap: when its own check comes late,
-  every link gets a fresh 7 s. A stalled process therefore delays
+  every link gets a fresh 20 s. A stalled process therefore delays
   detection; it does not cause false closures.
 - A client that is blocked writing to its guard (an upload into a full
   link) still waits out its write timeout before it checks for silence.
 
-A link's first keepalive may come up to 2 s after it opens. Keepalives are
+The timeout is long on purpose. Keepalives travel in the same connection as
+the cells, so on a path that stalls (lost packets on a link with seconds of
+round trip, a saturated uplink) they are held up with everything else, and
+a short timeout cuts circuits whose relays are all still there. The first
+multi-host run of v3 used 2 s and 7 s: a vanished hop was noticed in 7.3 s,
+and one transfer over a relayed link with 0.5 to 2.3 s round trips stalled
+for 6.3 s and was destroyed by its own relays
+([results](scallion-multihost-results.md)). With 5 s and 20 s a link has to
+be silent for four keepalives in a row.
+
+A link's first keepalive may come up to 5 s after it opens. Keepalives are
 visible to anyone watching the connection as small writes at a steady pace
 on an otherwise quiet link; see the
 [threat model](scallion-threat-model.md#link-keepalives).
@@ -122,7 +132,7 @@ Every value a peer can make the relay hold or wait for is capped
 | handshake timeout (silent link, unopened next hop, unanswered extend) | 20 s |
 | idle timeout per circuit | 300 s |
 | write timeout per frame | 30 s |
-| keepalive after this long without sending / link closed after this long without hearing | 2 s / 7 s |
+| keepalive after this long without sending / link closed after this long without hearing | 5 s / 20 s |
 
 Inbound links are capped below the total, so peers opening streams to a relay
 can never take the slots it needs to open outbound links and extend circuits.

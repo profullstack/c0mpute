@@ -910,6 +910,47 @@ async fn a_hostile_guard_cannot_substitute_the_next_hop() {
     }
 }
 
+/// Keepalive timing short enough for a test, long enough for a loaded CI
+/// runner: the same on the relays and on the client.
+const TEST_KEEPALIVE: Keepalive = Keepalive { interval: Duration::from_secs(1), timeout: Duration::from_secs(4) };
+
+fn quick_keepalive() -> LinkLimits {
+    LinkLimits {
+        keepalive_interval: TEST_KEEPALIVE.interval,
+        keepalive_timeout: TEST_KEEPALIVE.timeout,
+        ..LinkLimits::default()
+    }
+}
+
+/// [`world`] with the same limits on all three relays.
+async fn world_all(name: &str, limits: LinkLimits) -> World {
+    let client = node(&format!("{name}-client")).await;
+    let guard = node(&format!("{name}-guard")).await;
+    let middle = node(&format!("{name}-middle")).await;
+    let exit = node(&format!("{name}-exit")).await;
+    mesh(&[&client, &guard, &middle, &exit]).await;
+    let relays = [
+        start(&guard, GUARD_MIDDLE, None, limits.clone()),
+        start(&middle, GUARD_MIDDLE, None, limits.clone()),
+        start(&exit, ALL_ROLES, Some(echo_exit()), limits),
+    ];
+    World { client, nets: [guard, middle, exit], relays }
+}
+
+#[test]
+fn the_default_keepalive_outlasts_a_stall_on_a_bad_path() {
+    let l = LinkLimits::default();
+    assert_eq!((l.keepalive_interval, l.keepalive_timeout), (KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT));
+    assert_eq!(Keepalive::default(), Keepalive { interval: KEEPALIVE_INTERVAL, timeout: KEEPALIVE_TIMEOUT });
+    // Several keepalives fit in the timeout, and the timeout is long enough
+    // for a few lost packets in a row on a link with seconds of round trip
+    // (a 6.3 s stall was seen across hosts on 2026-12-22).
+    assert!(KEEPALIVE_TIMEOUT >= KEEPALIVE_INTERVAL * 3);
+    assert!(KEEPALIVE_TIMEOUT >= Duration::from_secs(15));
+    // A vanished hop is still noticed well before the idle timeout.
+    assert!(KEEPALIVE_TIMEOUT < l.idle_timeout / 4);
+}
+
 /// A hop that vanishes without closing its connections (power loss, a
 /// partition): the relay at each position in turn stops dead mid-stream,
 /// with nothing in flight and the application writing nothing, which is the
@@ -921,8 +962,9 @@ async fn a_hostile_guard_cannot_substitute_the_next_hop() {
 async fn a_hop_that_goes_silent_without_closing_is_noticed_by_keepalives() {
     let cases = (0usize..3).map(|position| async move {
         let case = format!("relay {position} silent");
-        let w = world(&format!("vanish-{position}"), LinkLimits::default()).await;
-        let session = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session();
+        let w = world_all(&format!("vanish-{position}"), quick_keepalive()).await;
+        let session =
+            ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session_with(TEST_KEEPALIVE);
         let stream = session.open_stream("example.com", 443, TIMEOUT).await.unwrap();
         let (mut reader, mut writer) = stream.split();
         writer.write(b"before").await.unwrap();
@@ -935,7 +977,7 @@ async fn a_hop_that_goes_silent_without_closing_is_noticed_by_keepalives() {
         w.relays[position].handle.hostile.freeze();
         let frozen_at = Instant::now();
         // The application only reads from here on.
-        let ended = tokio::time::timeout(KEEPALIVE_TIMEOUT + Duration::from_secs(6), async {
+        let ended = tokio::time::timeout(TEST_KEEPALIVE.timeout + Duration::from_secs(8), async {
             let mut extra = 0usize;
             while let Some(data) = reader.read().await {
                 extra += data.len();
@@ -945,7 +987,7 @@ async fn a_hop_that_goes_silent_without_closing_is_noticed_by_keepalives() {
         .await;
         let took = frozen_at.elapsed();
         assert_eq!(ended, Ok(0), "{case}: the stream stayed open, or delivered bytes nobody sent");
-        assert!(took >= KEEPALIVE_INTERVAL, "{case}: ended after {took:?}, before a keepalive could have been missed");
+        assert!(took >= TEST_KEEPALIVE.interval, "{case}: ended after {took:?}, before a keepalive could have been missed");
         until(&format!("{case}: the circuit stayed open"), || !session.is_open()).await;
         assert!(session.open_stream("example.com", 443, TIMEOUT).await.is_err(), "{case}");
         // Each live neighbour of the silent relay closed its link to it for
@@ -974,10 +1016,11 @@ async fn a_hop_that_goes_silent_without_closing_is_noticed_by_keepalives() {
 #[tokio::test]
 async fn keepalives_keep_a_quiet_link_open_but_not_an_idle_circuit_alive() {
     let quiet = async {
-        let w = world("quiet", LinkLimits::default()).await;
-        let session = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session();
+        let w = world_all("quiet", quick_keepalive()).await;
+        let session =
+            ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session_with(TEST_KEEPALIVE);
         let mut stream = session.open_stream("example.com", 443, TIMEOUT).await.unwrap();
-        tokio::time::sleep(KEEPALIVE_TIMEOUT + Duration::from_secs(2)).await;
+        tokio::time::sleep(TEST_KEEPALIVE.timeout + Duration::from_secs(3)).await;
         assert!(session.is_open(), "a quiet circuit was closed");
         stream.write(b"after the quiet").await.unwrap();
         let mut got = Vec::new();
@@ -990,9 +1033,10 @@ async fn keepalives_keep_a_quiet_link_open_but_not_an_idle_circuit_alive() {
         }
     };
     let idle = async {
-        let idle_timeout = KEEPALIVE_INTERVAL * 2 + Duration::from_millis(500);
-        let w = world("quiet-idle", LinkLimits { idle_timeout, ..LinkLimits::default() }).await;
-        let session = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session();
+        let idle_timeout = TEST_KEEPALIVE.interval * 3;
+        let w = world_all("quiet-idle", LinkLimits { idle_timeout, ..quick_keepalive() }).await;
+        let session =
+            ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session_with(TEST_KEEPALIVE);
         // Only keepalives travel: the guard's idle timer is not refreshed.
         until("keepalives kept an idle circuit alive", || !session.is_open()).await;
         assert!(w.relays[0].handle.stats().idle_timeouts >= 1);

@@ -71,11 +71,29 @@ use crate::scallion_stream::{
 pub const LINK_PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/scallion/link/3");
 
 /// An end of a link that has sent nothing for this long sends a keepalive.
-pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// A link nothing was heard on for this long (three missed keepalives and a
-/// little) is taken for dead and closed.
-pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(7);
+/// A link nothing was heard on for this long (four keepalives' worth) is
+/// taken for dead and closed. It has to outlast a stall on a bad path, not
+/// only a healthy one: the first multi-host run used 2 s and 7 s, and a
+/// transfer over a relayed link with round trips of 0.5 to 2.3 s stalled
+/// for 6.3 s and was cut by its own relays, which had not vanished.
+pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The client's keepalive timing on its link to the guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keepalive {
+    /// Send one after this long without writing to the guard.
+    pub interval: Duration,
+    /// End the circuit after this long without hearing from the guard.
+    pub timeout: Duration,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Self { interval: KEEPALIVE_INTERVAL, timeout: KEEPALIVE_TIMEOUT }
+    }
+}
 
 /// Largest frame body: one encoded [`LinkMsg`].
 pub const MAX_FRAME: usize = MAX_LINK_MSG;
@@ -1469,6 +1487,12 @@ impl ClientCircuit {
     /// Hand the circuit to a background task that multiplexes TCP streams
     /// through the exit ([`Session::open_stream`]).
     pub fn into_session(self) -> Session {
+        self.into_session_with(Keepalive::default())
+    }
+
+    /// [`Self::into_session`] with keepalive timing of the caller's choice
+    /// (tests use short ones; the guard's own timing is its `LinkLimits`).
+    pub fn into_session_with(self, keepalive: Keepalive) -> Session {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (frames_tx, frames_rx) = mpsc::channel(256);
         let Self { client, reader, writer, timeout } = self;
@@ -1483,6 +1507,7 @@ impl ClientCircuit {
             max_streams: LinkLimits::default().max_streams_per_circuit,
             failed: false,
             last_written: Instant::now(),
+            keepalive,
         };
         let task = tokio::spawn(driver.run(cmd_rx, frames_rx, reader_task));
         Session { cmds: cmd_tx, task }
@@ -1711,6 +1736,7 @@ struct Driver {
     failed: bool,
     /// When anything was last written to the guard, a keepalive included.
     last_written: Instant,
+    keepalive: Keepalive,
 }
 
 impl Driver {
@@ -1720,7 +1746,8 @@ impl Driver {
         mut frames: mpsc::Receiver<Frame>,
         reader_task: JoinHandle<()>,
     ) {
-        let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
+        let Keepalive { interval: every, timeout: silence } = self.keepalive;
+        let mut keepalive = tokio::time::interval_at(Instant::now() + every, every);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // When anything last arrived from the guard, and when the keepalive
         // check last ran.
@@ -1747,7 +1774,7 @@ impl Driver {
                     // (a starved host, or a write that waited): what the
                     // guard sent meanwhile may still be unread, so it gets a
                     // fresh window instead of being judged across the gap.
-                    let late = now.duration_since(last_check) > KEEPALIVE_INTERVAL * 2;
+                    let late = now.duration_since(last_check) > every * 2;
                     last_check = now;
                     let mut ok = true;
                     if let Ok(frame) = frames.try_recv() {
@@ -1756,10 +1783,10 @@ impl Driver {
                         ok = self.heard(frame).await;
                     } else if late {
                         last_heard = now;
-                    } else if now.duration_since(last_heard) >= KEEPALIVE_TIMEOUT {
+                    } else if now.duration_since(last_heard) >= silence {
                         ok = false;
                     }
-                    if ok && now.duration_since(self.last_written) >= KEEPALIVE_INTERVAL {
+                    if ok && now.duration_since(self.last_written) >= every {
                         ok = self.keepalive().await;
                     }
                     (ok, "nothing heard from the guard for the keepalive timeout, or a keepalive could not be written")
