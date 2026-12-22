@@ -824,6 +824,7 @@ async fn deploy_db(
         replicas: res.replicas,
         domains: prev.as_ref().map(|r| r.domains.clone()).unwrap_or_default(),
         hosts: hosts.clone(),
+        any_host: false,
         wait,
         key: key.into(),
         moving: false,

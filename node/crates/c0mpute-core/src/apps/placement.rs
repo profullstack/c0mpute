@@ -71,6 +71,11 @@ pub struct HeldApp {
     /// read it (serde ignores the unknown field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal: Option<WalPos>,
+    /// The primary: what its write probe found wrong with the state
+    /// directory at start (issue 924). Additive like `wal`: older nodes
+    /// neither send nor read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_error: Option<String>,
 }
 
 /// How far one copy of a streaming app is, in the primary's write-ahead log.
@@ -507,6 +512,7 @@ mod tests {
             has_secrets: true,
             ready,
             wal: None,
+            state_error: None,
         }
     }
 
