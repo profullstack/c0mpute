@@ -301,6 +301,61 @@ c0mpute disk volume use off       # stay on the data dir`}
         </P>
       </Section>
 
+      <Section h="shared-mounts" title="[ storage: one volume on several machines (experimental) ]">
+        <P>
+          <code>c0mpute storage mount</code> gives you an encrypted folder whose files live on the network. A plain mount assumes
+          it is the only one. From c0mpute 0.3.209 a volume can be mounted on several machines at once: one writes, the others
+          read and see each change about 5 seconds later. This is <b>off by default</b> and experimental.
+        </P>
+        <Code>
+{`# the machine that writes (add --create the first time, for a new volume)
+c0mpute storage mount ~/Private --volume backups --shared --create
+c0mpute storage mount ~/Private --volume backups --shared
+
+# any other machine
+c0mpute storage mount ~/Private --volume backups --read-only`}
+        </Code>
+        <P>
+          To make every read-write mount on a machine shared without the flag, set <code>shared_mounts = true</code> under{" "}
+          <code>[storage]</code> in <code>~/.config/c0mpute/config.toml</code>, or <code>C0MPUTE_SHARED_MOUNTS=1</code> in the
+          environment (<code>=0</code> turns it off again).
+        </P>
+        <P>
+          A second <code>--shared</code> mount is refused and told which machine is writing. If that machine crashed, its turn
+          runs out within a minute. A writer that lost its turn stops writing and keeps the files it could not store under{" "}
+          <code>~/.local/share/c0mpute/volume-rescue/</code>. Not supported: two writers at once, file locks across machines,
+          databases.
+        </P>
+        <P>
+          <b>Known limit:</b> another machine only sees the volume once the network holds copies of it. Until{" "}
+          <a href="https://github.com/profullstack/c0mpute/issues/919">issue 919</a> is fixed, rely on this only between mounts
+          on one machine. Full details:{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/docs/private-storage.md">docs/private-storage.md</a>.
+        </P>
+      </Section>
+
+      <Section h="slab" title="[ storage: slab engine for node operators (experimental) ]">
+        <P>
+          A node normally keeps each stored chunk as its own file. The slab engine (c0mpute 0.3.207 and later) packs chunks
+          into a few large files with a journal, in one ordinary directory: no formatted disk, partition or mount. It is{" "}
+          <b>off by default</b>.
+        </P>
+        <Code>
+{`# in the worker's environment, then restart the worker
+C0MPUTE_STORAGE_ENGINE=slab
+C0MPUTE_SLAB_CAP_GB=500      # optional: size cap
+C0MPUTE_SLAB_SYNC=0          # optional: do not sync every write to disk`}
+        </Code>
+        <P>
+          <b>There is no way back yet:</b> a node that has started a slab keeps using it, and nothing moves chunks back to
+          files. Chunks stored before the switch stay readable. Try it on a node you can afford to wipe. Design:{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/dips/0059-slab-chunk-store.md">
+            dips/0059-slab-chunk-store.md
+          </a>
+          .
+        </P>
+      </Section>
+
       <Section h="duplicate-workers" title="[ troubleshooting: one identity, two workers ]">
         <P>
           A node is its identity (<code>~/.config/c0mpute/identity.key</code>).
