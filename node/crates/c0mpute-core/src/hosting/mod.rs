@@ -422,6 +422,8 @@ struct Inner {
     retry_at: std::sync::Mutex<HashMap<String, (u64, u32, Instant)>>,
     turn: AtomicUsize,
     stopped: std::sync::atomic::AtomicBool,
+    /// A batch of surplus copies is being let go (see [`Hosting::spawn_drops`]).
+    dropping: std::sync::atomic::AtomicBool,
     fetch_slots: Semaphore,
     /// Bytes of copies being fetched right now: admitted by [`Hosting::check_room`]
     /// but not in the catalog yet, so the next admission must count them.
@@ -745,6 +747,7 @@ impl Hosting {
             retry_at: std::sync::Mutex::new(HashMap::new()),
             turn: AtomicUsize::new(0),
             stopped: std::sync::atomic::AtomicBool::new(false),
+            dropping: std::sync::atomic::AtomicBool::new(false),
             fetch_slots: Semaphore::new(128),
             reserving: std::sync::atomic::AtomicU64::new(0),
             admit: tokio::sync::Mutex::new(()),
@@ -1549,41 +1552,106 @@ impl Hosting {
             (whole, striped, volunteer)
         };
         self.spawn_proofs(std::mem::take(&mut asks.list));
-        self.volunteer(volunteer).await;
-        for (rec, action) in whole {
-            // A site we hold whose record moved on: fetch the new version.
-            let stale = self
-                .0
-                .catalog
-                .read()
-                .await
-                .sites
-                .get(&rec.site_id)
-                .is_some_and(|held| held.seq < rec.seq);
-            match action {
-                Action::Replicate => self.spawn_replicate(rec),
-                Action::Drop => {
-                    // The surplus is counted from announcements, which any
-                    // key can make. Our copy goes only once enough of the
-                    // others have handed over a chunk we picked.
-                    if !self.others_prove_whole(&rec, TARGET_REPLICAS).await {
-                        debug!(site = %rec.site_id, "hosting: keeping a surplus copy, too few other holders proved theirs");
-                        continue;
-                    }
-                    if let Err(e) = self.drop_site(&rec.site_id).await {
-                        warn!(site = %rec.site_id, err = %e, "hosting: drop failed");
-                    }
+        // Copies to take go first, and nothing in this pass waits on another
+        // node before they are under way: letting a surplus copy go asks
+        // other holders to prove theirs, up to a fetch timeout each, and
+        // with hundreds of surplus copies one pass took hours while new
+        // sites sat at one copy (c0mpute#919).
+        let mut held_seq: HashMap<String, u64> = HashMap::new();
+        {
+            let cat = self.0.catalog.read().await;
+            for (rec, _) in &whole {
+                if let Some(h) = cat.sites.get(&rec.site_id) {
+                    held_seq.insert(rec.site_id.clone(), h.seq);
                 }
-                Action::Nothing if stale => self.spawn_replicate(rec),
-                Action::Nothing => {}
             }
         }
+        let (take, drops) = split_round(whole, &|rec| held_seq.get(&rec.site_id).is_some_and(|seq| *seq < rec.seq));
+        for rec in take {
+            self.spawn_replicate(rec);
+        }
+        self.volunteer(volunteer).await;
+        self.spawn_drops(drops);
         for rec in striped {
             self.repair_striped(rec).await;
         }
         self.relieve_disk_pressure().await;
         self.shed_over_budget().await;
         self.write_usage(false).await;
+    }
+
+    /// Let go of surplus copies in the background, one site at a time, so
+    /// the repair pass never waits on them (c0mpute#919). One batch runs at
+    /// a time: a pass that finds the last batch still going leaves its own
+    /// for a later pass, which decides again from what is true then.
+    fn spawn_drops(&self, mut drops: Vec<SiteRecord>) {
+        if drops.is_empty() {
+            return;
+        }
+        if self.0.dropping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // A batch is a few sites picked at random: the same sites first
+        // every time would keep the rest waiting behind holders that never
+        // prove theirs.
+        {
+            use rand::seq::SliceRandom;
+            drops.shuffle(&mut rand::thread_rng());
+        }
+        drops.truncate(DROPS_PER_BATCH);
+        let h = self.clone();
+        tokio::spawn(async move {
+            let _batch = DropBatch(h.clone());
+            for rec in drops {
+                if h.is_stopped() {
+                    return;
+                }
+                // Decided a while ago by now: only a copy that is still
+                // surplus goes.
+                if !h.drop_still_due(&rec).await {
+                    continue;
+                }
+                // The surplus is counted from announcements, which any
+                // key can make. Our copy goes only once enough of the
+                // others have handed over a chunk we picked.
+                if !h.others_prove_whole(&rec, TARGET_REPLICAS).await {
+                    debug!(site = %rec.site_id, "hosting: keeping a surplus copy, too few other holders proved theirs");
+                    continue;
+                }
+                if !h.drop_still_due(&rec).await {
+                    continue;
+                }
+                if let Err(e) = h.drop_site(&rec.site_id).await {
+                    warn!(site = %rec.site_id, err = %e, "hosting: drop failed");
+                }
+            }
+        });
+    }
+
+    /// Whether this node's copy of `rec` is still the surplus one to let go,
+    /// from the map as it is now (the same decision the repair pass made).
+    async fn drop_still_due(&self, rec: &SiteRecord) -> bool {
+        let map = self.0.map.read().await;
+        if map.records.get(&rec.site_id).is_none_or(|r| r.seq != rec.seq) {
+            return false;
+        }
+        let now = Instant::now();
+        let now_secs = crate::payments::now_secs();
+        let ttl = self.proof_ttl();
+        let holders = map.holders(&rec.site_id);
+        let trim = self.trim_due(&rec.site_id, WHOLE, holders.len(), now);
+        let proven = |p: &str| p == self.0.me || map.proven(&rec.site_id, p, now, now_secs, ttl);
+        replicas::decide_widening(
+            &map,
+            &rec.site_id,
+            &self.0.me,
+            self.0.hosts,
+            TARGET_REPLICAS,
+            MAX_REPLICAS,
+            trim,
+            0,
+            &proven,
+        ) == Action::Drop
     }
 
     /// Give disk back when the machine runs short of it.
@@ -4502,6 +4570,38 @@ fn holds_each_group_on_arrival(previous: Option<&SiteRecord>, rec: &SiteRecord) 
     previous.is_none_or(|p| p.manifest == rec.manifest)
 }
 
+/// Surplus copies one background batch tries to let go (see
+/// [`Hosting::spawn_drops`]). Each may wait on a few holders for up to a
+/// fetch timeout, so a batch is kept short and the next pass picks again.
+const DROPS_PER_BATCH: usize = 16;
+
+/// Clears the `dropping` flag when a batch ends, however it ends.
+struct DropBatch(Hosting);
+
+impl Drop for DropBatch {
+    fn drop(&mut self) {
+        self.0.0.dropping.store(false, Ordering::Release);
+    }
+}
+
+/// One repair pass's decisions for whole sites, split into the copies to
+/// take now and the surplus copies to let go later. Taking never waits on
+/// letting go: a site this node holds an older version of (`stale`) is
+/// fetched again whatever was decided for it, except that a copy being let
+/// go is not refreshed first.
+fn split_round(whole: Vec<(SiteRecord, Action)>, stale: &dyn Fn(&SiteRecord) -> bool) -> (Vec<SiteRecord>, Vec<SiteRecord>) {
+    let (mut take, mut drops) = (Vec::new(), Vec::new());
+    for (rec, action) in whole {
+        match action {
+            Action::Replicate => take.push(rec),
+            Action::Drop => drops.push(rec),
+            Action::Nothing if stale(&rec) => take.push(rec),
+            Action::Nothing => {}
+        }
+    }
+    (take, drops)
+}
+
 /// How long a site waits before its next copy attempt after `fails` failures
 /// in a row: one repair round after the first, doubling each time, up to
 /// `cap`. A site whose every holder is gone ("no holders") was retried every
@@ -4926,6 +5026,26 @@ async fn serve_by_host(State(h): State<Hosting>, req: axum::extract::Request) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// c0mpute#919: one repair pass on a node holding hundreds of surplus
+    /// copies. Every copy to take is started whatever the pass decided for
+    /// the surplus ones, which are handed over to be let go later.
+    #[test]
+    fn copies_to_take_never_wait_behind_surplus_copies_to_let_go() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let rec = |name: &str, seq: u64| SiteRecord::sign(&kp, name, &Hash::of(name.as_bytes()), seq, 10, vec![]).unwrap();
+        let mut whole: Vec<(SiteRecord, Action)> = (0..300).map(|i| (rec(&format!("surplus-{i}"), 1), Action::Drop)).collect();
+        whole.push((rec("new", 1), Action::Replicate));
+        whole.push((rec("held-old", 2), Action::Nothing));
+        whole.push((rec("settled", 1), Action::Nothing));
+        let (take, drops) = split_round(whole, &|r| r.name == "held-old");
+        let mut names: Vec<&str> = take.iter().map(|r| r.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["held-old", "new"], "the new site and the newer version are both fetched");
+        assert_eq!(drops.len(), 300);
+        assert!(drops.iter().all(|r| r.name.starts_with("surplus-")));
+        assert!(DROPS_PER_BATCH < 300, "one batch never covers a backlog this size in one go");
+    }
 
     #[test]
     fn an_answer_relayed_through_the_challenger_is_not_a_pass() {

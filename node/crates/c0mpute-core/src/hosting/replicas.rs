@@ -1508,6 +1508,48 @@ mod tests {
         assert_eq!(takers_of(&m, &big.site_id, 0), vec!["roomy".to_string()]);
     }
 
+    /// c0mpute#919, the network of 2026-12-21: nine hosts, five of them
+    /// announcing no room at all, four with over 1000 GiB, and a small
+    /// object whose only source is its publisher (a client that does not
+    /// host). The three copies go to three of the four hosts with room, on
+    /// three machines, and no full host is ever chosen, whatever its rank.
+    #[test]
+    fn a_new_object_is_placed_on_the_hosts_with_room_when_most_hosts_are_full() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let roomy = [("wiley", 3886u64), ("inference", 1396), ("iqh7", 1381), ("japan", 1017)];
+        let full = ["bbs", "seed", "ceu2", "bonita", "buffalo"];
+        for n in 0..50u64 {
+            let obj = SiteRecord::sign(&kp, &format!("object-{n}"), &Hash::of(&n.to_le_bytes()), 1, 305 << 10, vec![]).unwrap();
+            let site = obj.site_id.clone();
+            let mut m = ReplicaMap::default();
+            m.apply_record(obj.clone());
+            for (p, gib) in roomy {
+                host(&mut m, p, None, gib << 30, Some(format!("m-{p}").as_str()));
+            }
+            for p in full {
+                host(&mut m, p, None, 0, Some(format!("m-{p}").as_str()));
+            }
+            // The publisher seeds its object and is no copy.
+            let sites: HashMap<String, (String, u64)> =
+                [(site.clone(), (obj.manifest.clone(), obj.seq))].into_iter().collect();
+            m.apply_holding_as("client", sites, Instant::now(), false);
+            assert!(m.holders(&site).is_empty());
+            assert_eq!(m.sources(&site), vec!["client".to_string()]);
+
+            let takers = takers_of(&m, &site, 0);
+            assert_eq!(takers.len(), 3, "three nodes take a copy: {takers:?}");
+            assert!(takers.iter().all(|t| roomy.iter().any(|(p, _)| *p == t.as_str())), "only hosts with room: {takers:?}");
+            // One of them never manages to (it cannot reach the client):
+            // widening lets in the fourth host with room, never a full one.
+            let wider = takers_of(&m, &site, 5);
+            assert_eq!(wider.len(), 4, "{wider:?}");
+            assert!(wider.iter().all(|t| !full.contains(&t.as_str())), "{wider:?}");
+            for p in full {
+                assert_eq!(decide_widening(&m, &site, p, true, 3, 5, false, 5, &|_| true), Action::Nothing);
+            }
+        }
+    }
+
     /// Two nodes on one box are one copy: the box going away takes both.
     #[test]
     fn copies_of_a_whole_site_go_to_distinct_machines() {
