@@ -286,6 +286,9 @@ pub struct Broker {
     payments: Box<dyn BuyerPayments>,
     destination: Box<dyn Destination>,
     fence: Option<Fence>,
+    /// The last epoch this daemon held. Without a live fence it may still
+    /// finish and release what it already owns; it may not start anything.
+    last_epoch: u64,
     cash: Option<Micros>,
 }
 
@@ -336,7 +339,7 @@ impl Broker {
         for rt in state.venues.values_mut() {
             rt.reconciled = 0;
         }
-        Broker { settings, state, venues: BTreeMap::new(), budget, payments, destination, fence: None, cash: None }
+        Broker { settings, state, venues: BTreeMap::new(), budget, payments, destination, fence: None, last_epoch: 0, cash: None }
     }
 
     pub fn add_venue(&mut self, adapter: Box<dyn MarketAdapter>, transport: Box<dyn Transport>) {
@@ -381,7 +384,7 @@ impl Broker {
     }
 
     fn epoch(&self) -> u64 {
-        self.fence.as_ref().map(|f| f.epoch).unwrap_or(0)
+        self.fence.as_ref().map(|f| f.epoch).unwrap_or(self.last_epoch)
     }
 
     pub fn mode(&self, route: RouteKey) -> RouteMode {
@@ -476,6 +479,7 @@ impl Broker {
         let holder = self.settings.node.clone();
         match self.budget.acquire(&holder, now, self.settings.lease_secs) {
             Ok(f) => {
+                self.last_epoch = f.epoch;
                 self.fence = Some(f);
                 self.clear_alert("authority");
             }
@@ -660,10 +664,12 @@ impl Broker {
                 continue;
             };
             let known = self.state.trades.values().find(|t| &t.rent_op == op).map(|t| (t.id.clone(), t.state, t.torn_down));
-            // A rental still running for a trade that already ended, or for
-            // no trade at all, is stranded.
+            // A rental still running for a trade of ours that already ended,
+            // or labeled as this node's and matching no trade, is stranded.
+            // Another node's rental on a shared account is not ours to end.
+            let mine = op.starts_with(&format!("trade-{}-", self.settings.node));
             let orphan = match known {
-                None => true,
+                None => mine,
                 Some((_, state, _)) => state.is_terminal(),
             };
             if !orphan {

@@ -98,6 +98,8 @@ pub struct SimState {
     pub withdraw_unconfirmed: bool,
     pub teardown_fails: bool,
     pub publish_unverified: bool,
+    /// The next write times out before it is applied (nothing is created).
+    pub drop_next_write: bool,
     pub writes: u64,
     pub reads: u64,
     seq: u64,
@@ -129,6 +131,7 @@ impl SimState {
             withdraw_unconfirmed: false,
             teardown_fails: false,
             publish_unverified: false,
+            drop_next_write: false,
             writes: 0,
             reads: 0,
             seq: 0,
@@ -281,7 +284,12 @@ impl SimVenue {
         self.fault()?;
         let venue = lock(&self.0).venue;
         cx.call(&Call::http(venue, "POST", &format!("sim://{venue}/{what}"), None).writing(op_id))?;
-        lock(&self.0).writes += 1;
+        let mut s = lock(&self.0);
+        if s.drop_next_write {
+            s.drop_next_write = false;
+            return Err(TransportError::Timeout.into());
+        }
+        s.writes += 1;
         Ok(())
     }
 
@@ -563,7 +571,8 @@ impl MarketAdapter for SimVenue {
                         started_at: Some(r.started_at),
                         ends_at: Some(r.end_at),
                         rate_per_hour: None,
-                        owner_op: Some(r.op_id.clone()),
+                        // A rental with no label was not created by Auto Earn.
+                        owner_op: if r.op_id.is_empty() { None } else { Some(r.op_id.clone()) },
                         detail: "running".to_string(),
                     });
                 }
