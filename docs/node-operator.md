@@ -202,3 +202,35 @@ starts taking desktop orders within about five minutes, with nothing to change o
 
 A rented desktop is a container on your machine. The guard blocks it from your LAN and from the host, but
 its internet traffic leaves from that machine's connection. Do not run this where that is not acceptable.
+
+## Experimental features
+
+Off unless you turn them on, run on few machines so far, and may change between releases.
+
+### The slab chunk store
+
+Needs c0mpute v0.3.207 or later.
+
+By default a node keeps each stored chunk as its own file under `shards/` in its storage root. The slab
+store keeps new chunks in a few large files with an index instead, under `slab/` beside it. It is still one
+ordinary folder: no formatting, no partition, no mount, no root. Delete the folder and it is gone.
+
+```sh
+C0MPUTE_STORAGE_ENGINE=slab        # use the slab store for new chunks
+C0MPUTE_SLAB_CAP_GB=200            # optional: never let slab/ grow past this
+C0MPUTE_SLAB_SYNC=0                # optional: skip the syncs (faster, less safe)
+```
+
+Set the variable for the worker and restart it.
+
+- Every write is synced before it counts, and a start after a crash cuts off a torn index record, drops
+  records whose bytes never reached the disk and removes leftover files.
+- Chunks already under `shards/` stay there and are still served; nothing is moved.
+- Once a storage root has a `slab/` index the node keeps using it, with or without the variable. To go
+  back, stop the worker and delete `slab/`: what was in it is fetched again like any lost copy.
+- The free-disk reserve and `c0mpute disk share` apply as before.
+- The index is in memory, about 100 MB per TiB of 1 MiB chunks. Two syncs per chunk are slow on a
+  hard disk; `C0MPUTE_SLAB_SYNC=0` skips them, and a power cut can then lose the newest chunks.
+
+Not there yet: a `config.toml` key, a scheduled scrub, and repacking of sparse slab files. Design:
+[DIP-0059](../dips/0059-slab-chunk-store.md).
