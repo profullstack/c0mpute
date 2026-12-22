@@ -1,0 +1,48 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# Auto Earn (DIP 0060): the two-sided compute broker. Built in: engine,
+# budgets, routes, adapters and simulator in node/crates/c0mpute-auto-earn,
+# CLI and daemon hook in node/crates/c0mpute-cli/src/markets_cli.rs, account
+# budget authority, API and dashboard in apps/web/src/lib/auto-earn.
+#
+# Off by default. It starts in shadow mode (decisions journaled, zero writes
+# to any market) and cannot go live without canary evidence the operator
+# records after a separately authorized run. docs/auto-earn.md.
+
+[module]
+id          = "auto-earn"
+name        = "Auto Earn"
+version     = "0.3.215"
+kind        = "service"
+category    = "infrastructure"
+status      = "partial"
+status_note = "Shadow mode only. The broker, the daily/weekly/monthly budget ledger, all 56 route assessments, the decision engine, the trade lifecycle and a deterministic simulator are built and tested; seven adapters are written against the providers' documentation and none has been run against a live account. Not connected yet: the node's client for the account budget authority, buyer checkout into the import path, conditional external offers in c0mpute search, a trusted FX feed, and the native capacity reservation for live exports. No route is qualified: nothing spends or lists until a canary produces paid work and a reconciled payout, and moving real money needs Anthony's approval."
+builtin     = true
+description = "Rent GPU, CPU and disk capacity from eligible external marketplaces for c0mpute buyers (import), sell opted-in idle hardware on outside marketplaces (export), and resell between marketplaces where both sides permit it, inside daily, weekly and monthly spending caps, with no prompts after one-time setup."
+author      = "Profullstack"
+license     = "MIT"
+keywords    = ["auto-earn", "broker", "markets", "budget", "livepeer", "vast", "akash", "golem", "render", "storj", "salad"]
+
+[module.requirements]
+c0mpute      = ">=0.3.216"
+os           = ["linux"]
+arch         = ["x86_64", "aarch64"]
+capabilities = []
+hardware     = "opt-in per machine and per market (`c0mpute markets setup --resource gpu:0=vast`); each market's own client, account and hardware rules apply (docs/auto-earn-providers.md)"
+
+[module.dispatch]
+mode = "in-process"
+
+[module.surfaces]
+cli = "c0mpute markets"
+web = "https://c0mpute.com/dashboard/auto-earn"
+api = "/api/v1/auto-earn"
+
+[module.config.defaults]
+enabled               = false
+mode                  = "shadow"
+refresh_seconds       = 60
+max_quote_age_seconds = 180
+min_net_margin_bps    = 1500
+switch_gain_bps       = 1000
+min_dwell_seconds     = 900
