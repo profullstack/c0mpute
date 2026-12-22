@@ -1,0 +1,13 @@
+┌──────────────────────────────┬──────────────────────────────────────────────┬───────────────────────────┐
+│  Status                      │  Wallet                                      │  Tasks                    │
+│                              │  0x9f5b6832e221585266836271a5023b6745aa9409  │                           │
+│  Service    is running       │                                              │  last 1h processed     0  │
+│  Version    0.13.1-rc3       │  network               mainnet               │  last 1h in progress   0  │
+│  Commit     a8c4ccb0         │  amount (total)        0 GLM                 │  total processed       0  │
+│  Date       2023-10-11       │      (on-chain)        0 GLM                 │  (including failures)     │
+│  Build      331              │      (polygon)         0 GLM                 │                           │
+│                              │      (zksync)          0 GLM                 │                           │
+│  Node Name  future-argument  │                                              │                           │
+│  Subnet     public           │  pending               0 GLM (0)             │                           │
+│  VM         valid            │  issued                0 GLM (0)             │                           │
+└──────────────────────────────┴──────────────────────────────────────────────┴───────────────────────────┘

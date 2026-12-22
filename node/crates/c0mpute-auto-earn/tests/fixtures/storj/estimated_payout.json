@@ -1,0 +1,25 @@
+{
+  "currentMonth": {
+    "egressBandwidth": 30000000000,
+    "egressBandwidthPayout": 3,
+    "egressRepairAudit": 5000000000,
+    "egressRepairAuditPayout": 0.5,
+    "diskSpace": 1750000000000,
+    "diskSpacePayout": 236.25,
+    "heldRate": 0,
+    "payout": 239.75,
+    "held": 0
+  },
+  "previousMonth": {
+    "egressBandwidth": 41000000000,
+    "egressBandwidthPayout": 4.1,
+    "egressRepairAudit": 6000000000,
+    "egressRepairAuditPayout": 0.6,
+    "diskSpace": 2500000000000,
+    "diskSpacePayout": 337.5,
+    "heldRate": 0,
+    "payout": 342.2,
+    "held": 0
+  },
+  "currentMonthExpectations": 351
+}

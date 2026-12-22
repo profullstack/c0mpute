@@ -1,0 +1,27 @@
+{
+  "nodeID": "1AutoEarnFixtureNodeNotARealStorjNodeId11111111111",
+  "wallet": "0x00000000000000000000000000000000000000f1",
+  "walletFeatures": [],
+  "satellites": [
+    { "id": "12EayRS2V1kEsWESU9QMRseFhdxYxKicsiFmxrsLZHeLUtdps3S", "url": "us1.storj.io:7777", "disqualified": null, "suspended": null, "vettedAt": "2025-04-20T00:00:00Z" },
+    { "id": "12L9ZFwhzVpuEKMUNUqkaTLGzwY9G24tbiigLiXpmZWKwmcNDDs", "url": "eu1.storj.io:7777", "disqualified": "2026-12-01T03:04:05Z", "suspended": null, "vettedAt": "2025-04-20T00:00:00Z" },
+    { "id": "121RTSDpyNZVcEU84Ticf2L1ntiuUimbWgfATz21tuvgk3vzoA6", "url": "ap1.storj.io:7777", "disqualified": null, "suspended": "2026-12-10T00:00:00Z", "vettedAt": "2025-04-20T00:00:00Z" }
+  ],
+  "diskSpace": {
+    "used": 2500000000000,
+    "available": 1400000000000,
+    "overused": 0,
+    "allocated": 4000000000000,
+    "trash": 100000000000,
+    "reclaimable": 0
+  },
+  "bandwidth": { "used": 35000000000, "available": 0 },
+  "lastPinged": "2026-12-22T11:58:20.123456789Z",
+  "version": "1.168.0",
+  "allowedVersion": "1.160.3",
+  "upToDate": true,
+  "startedAt": "2026-12-16T08:00:00Z",
+  "configuredPort": "28967",
+  "quicStatus": "OK",
+  "lastQuicPingedAt": "2026-12-22T11:58:20.123456789Z"
+}

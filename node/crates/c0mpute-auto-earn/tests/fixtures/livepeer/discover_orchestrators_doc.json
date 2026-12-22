@@ -1,0 +1,10 @@
+[
+  {
+    "address": "https://orch.example.com:8935",
+    "orchestrator": "0x1111111111111111111111111111111111111111",
+    "runners": [
+      {"url": "https://orch.example.com:8935/apps/a1/app", "app": "example", "observed_at": "2026-10-22T18:05:00Z"}
+    ],
+    "last_seen": "2026-10-22T18:05:01Z"
+  }
+]

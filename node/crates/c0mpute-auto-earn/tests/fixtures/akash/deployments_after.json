@@ -1,0 +1,33 @@
+{ "deployments": [
+    {
+      "deployment": {"id": {"owner": "akash1me", "dseq": "11111"}, "state": "active", "hash": "q83vEjRWeJA=", "created_at": "11111"},
+      "groups": [],
+      "escrow_account": {
+        "id": {"scope": "deployment", "xid": "akash1me/11111"},
+        "state": {
+          "owner": "akash1me",
+          "state": "open",
+          "transferred": [{"denom": "uact", "amount": "100000.000000000000000000"}],
+          "settled_at": "12400",
+          "funds": [{"denom": "uact", "amount": "4900000.000000000000000000"}],
+          "deposits": []
+        }
+      }
+    }
+,
+    {
+      "deployment": {"id": {"owner": "akash1me", "dseq": "12345"}, "state": "active", "hash": "q83vEjRWeJA=", "created_at": "12345"},
+      "groups": [],
+      "escrow_account": {
+        "id": {"scope": "deployment", "xid": "akash1me/12345"},
+        "state": {
+          "owner": "akash1me",
+          "state": "open",
+          "transferred": [{"denom": "uact", "amount": "0.000000000000000000"}],
+          "settled_at": "12400",
+          "funds": [{"denom": "uact", "amount": "2500000.000000000000000000"}],
+          "deposits": []
+        }
+      }
+    }
+  ], "pagination": {"next_key": null, "total": "2"} }

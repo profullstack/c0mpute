@@ -1,0 +1,18 @@
+[
+  {"invoiceId": "inv-0001", "issuerId": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "recipientId": "0x9f5b6832e221585266836271a5023b6745aa9409",
+   "payeeAddr": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "payerAddr": "0x9f5b6832e221585266836271a5023b6745aa9409",
+   "paymentPlatform": "erc20-polygon-glm", "timestamp": "2026-12-23T18:00:00Z", "agreementId": "agr-aaaa", "activityIds": ["act-1"],
+   "amount": "1.250000000000000000", "paymentDueDate": "2026-12-23T19:00:00Z", "status": "SETTLED"},
+  {"invoiceId": "inv-0002", "issuerId": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "recipientId": "0x9f5b6832e221585266836271a5023b6745aa9409",
+   "payeeAddr": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "payerAddr": "0x9f5b6832e221585266836271a5023b6745aa9409",
+   "paymentPlatform": "erc20-polygon-glm", "timestamp": "2026-12-23T19:30:00.250Z", "agreementId": "agr-bbbb", "activityIds": ["act-2"],
+   "amount": "0.4", "paymentDueDate": "2026-12-23T20:30:00Z", "status": "ACCEPTED"},
+  {"invoiceId": "inv-0003", "issuerId": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "recipientId": "0x9f5b6832e221585266836271a5023b6745aa9409",
+   "payeeAddr": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "payerAddr": "0x9f5b6832e221585266836271a5023b6745aa9409",
+   "paymentPlatform": "erc20-holesky-tglm", "timestamp": "2026-12-23T19:40:00Z", "agreementId": "agr-cccc",
+   "amount": "7", "paymentDueDate": "2026-12-23T20:40:00Z", "status": "ISSUED"},
+  {"invoiceId": "inv-0004", "issuerId": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "recipientId": "0x9f5b6832e221585266836271a5023b6745aa9409",
+   "payeeAddr": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "payerAddr": "0x9f5b6832e221585266836271a5023b6745aa9409",
+   "paymentPlatform": "erc20-polygon-glm", "timestamp": "2026-12-23T19:45:00Z", "agreementId": "agr-dddd",
+   "amount": "3", "paymentDueDate": "2026-12-23T20:45:00Z", "status": "CANCELLED"}
+]

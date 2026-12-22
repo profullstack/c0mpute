@@ -1,0 +1,10 @@
+{
+  "summary": {"total_gpu": 3.5, "total_stor": 0.25, "total_bwu": 0.05, "total_bwd": 0.02},
+  "username": "host",
+  "current": {"balance": 3.82, "service_fee": 0, "total": 3.82, "credit": 0},
+  "per_machine": [{"machine_id": 88888, "gpu_earn": 3.5, "sto_earn": 0.25, "bwu_earn": 0.05, "bwd_earn": 0.02}],
+  "per_day": [
+    {"day": 21909, "gpu_earn": 2.0, "sto_earn": 0.15, "bwu_earn": 0.03, "bwd_earn": 0.02},
+    {"day": 21910, "gpu_earn": 1.5, "sto_earn": 0.1, "bwu_earn": 0.02, "bwd_earn": 0.0}
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "attributes": [
+    {"key": "location-region", "value": "na-us-west"},
+    {"key": "host", "value": "akash"},
+    {"key": "tier", "value": "community"}
+  ],
+  "host_uri": "https://provider.example.com:8443",
+  "info": {"email": "", "website": ""},
+  "owner": "akash1prov"
+}

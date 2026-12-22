@@ -1,0 +1,6 @@
+[
+  {
+    "satelliteID": "12EayRS2V1kEsWESU9QMRseFhdxYxKicsiFmxrsLZHeLUtdps3S", "satelliteURL": "us1.storj.io:7777", "age": 19, "earned": 2500000, "surge": 2500000, "surgePercent": 100,
+    "held": 0, "heldPercent": 0, "afterHeld": 2500000, "disposed": 150000, "paid": 2650000, "receipt": "eth:0x2222222222222222222222222222222222222222222222222222222222222222", "isExitComplete": false, "distributed": 2650000
+  }
+]

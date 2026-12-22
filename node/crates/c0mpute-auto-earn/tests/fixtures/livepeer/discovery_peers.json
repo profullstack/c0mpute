@@ -1,0 +1,36 @@
+[
+  {"nodes": [
+    {"url": "https://orch-a.example.com:8935", "queried_at": "2026-12-23T19:58:00Z"},
+    {"url": "https://orch.c0mpute.example:8935", "queried_at": "2026-12-23T19:58:00Z"},
+    {"url": "https://orch-c.example.com:8935", "queried_at": "2026-12-23T19:58:00Z"}
+  ]},
+  {"address": "https://orch-a.example.com:8935",
+   "orchestrator": "0x1111111111111111111111111111111111111111",
+   "runners": [
+     {"url": "https://orch-a.example.com:8935/apps/a1/app", "app": "sdxl", "observed_at": "2026-12-23T19:57:30Z",
+      "mode": "persistent", "capacity": 4, "capacity_used": 1, "capacity_available": 3,
+      "gpu": {"id": "0", "name": "NVIDIA H100 80GB HBM3", "vram_mb": 80000},
+      "price_info": {"price": 166666666666, "price_usd": 0.0005, "currency": "wei", "unit": "seconds"}},
+     {"url": "https://orch-a.example.com:8935/apps/a2/app", "app": "caption", "observed_at": "2026-12-23T19:57:30Z",
+      "mode": "single-shot", "capacity": 8, "capacity_used": 0, "capacity_available": 8,
+      "gpu": {"id": "1", "name": "NVIDIA H100 80GB HBM3", "vram_mb": 80000},
+      "price_info": {"price": 1333333333333, "price_usd": 0.004, "currency": "wei", "unit": "fixed"}},
+     {"url": "https://orch-a.example.com:8935/apps/a3/app", "observed_at": "2026-12-23T19:57:30Z"}
+   ]},
+  {"address": "https://orch.c0mpute.example:8935",
+   "orchestrator": "0x2222222222222222222222222222222222222222",
+   "runners": [
+     {"url": "https://orch.c0mpute.example:8935/apps/sdxl-1/app", "app": "sdxl", "observed_at": "2026-12-23T19:57:31Z",
+      "mode": "persistent", "capacity": 2, "capacity_used": 1, "capacity_available": 1,
+      "gpu": {"id": "0", "name": "NVIDIA GeForce RTX 3060", "vram_mb": 12288},
+      "price_info": {"price": 33333333333, "price_usd": 0.0001, "currency": "wei", "unit": "seconds"}}
+   ]},
+  {"address": "https://orch-c.example.com:8935",
+   "orchestrator": "0x3333333333333333333333333333333333333333",
+   "runners": [
+     {"url": "https://orch-c.example.com:8935/apps/c1/app", "app": "sdxl", "observed_at": "2026-12-23T19:57:32Z",
+      "mode": "persistent", "capacity": 1, "capacity_used": 1, "capacity_available": 0,
+      "gpu": {"id": "0", "name": "NVIDIA GeForce RTX 3060", "vram_mb": 12288},
+      "price_info": {"price": 50000000000, "currency": "wei", "unit": "seconds"}}
+   ]}
+]

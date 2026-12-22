@@ -659,6 +659,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "c0mpute-auto-earn"
+version = "0.3.215"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "c0mpute-bench"
 version = "0.3.215"
 dependencies = [
@@ -678,6 +686,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "blake3",
+ "c0mpute-auto-earn",
  "c0mpute-bench",
  "c0mpute-core",
  "c0mpute-doctor",
@@ -723,6 +732,7 @@ dependencies = [
  "blake3",
  "bytes",
  "c0mpute-api",
+ "c0mpute-auto-earn",
  "c0mpute-bench",
  "c0mpute-doctor",
  "c0mpute-envelope",

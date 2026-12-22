@@ -1,0 +1,3 @@
+[
+  {"id": 12345679, "machine_id": 88888, "num_gpus": 2, "dph_total": 0.234567, "end_date": 1893456000, "rentable": false, "rented": false, "verification": "verified"}
+]

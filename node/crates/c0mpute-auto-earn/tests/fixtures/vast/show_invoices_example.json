@@ -1,0 +1,18 @@
+{
+  "success": true,
+  "count": 2,
+  "total": 42,
+  "next_token": "cursor-page-2",
+  "results": [
+    {
+      "start": 1761980044,
+      "end": 1761980301,
+      "type": "credit",
+      "source": "stripe",
+      "description": "Manual Billing from MASTERCARD ...7376",
+      "amount": -25,
+      "metadata": {"invoice_id": 2185418, "service": "stripe_payments"},
+      "items": []
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+[
+  {"address": "https://orch.c0mpute.example:8935",
+   "orchestrator": "0x2222222222222222222222222222222222222222",
+   "runners": [
+     {"url": "https://orch.c0mpute.example:8935/apps/sdxl-1/app", "app": "sdxl", "observed_at": "2026-12-23T19:59:58Z",
+      "version": "1.2.0", "mode": "persistent", "capacity": 2, "capacity_used": 1, "capacity_available": 1,
+      "gpu": {"id": "0", "name": "NVIDIA GeForce RTX 3060", "vram_mb": 12288},
+      "price_info": {"price": 33333333333, "price_usd": 0.0001, "currency": "wei", "unit": "seconds"}},
+     {"url": "https://orch.c0mpute.example:8935/apps/caption-1/app", "app": "caption", "observed_at": "2026-12-23T19:59:58Z",
+      "mode": "single-shot", "capacity": 4, "capacity_used": 0, "capacity_available": 4,
+      "price_info": {"price": 1333333333333, "price_usd": 0.004, "currency": "wei", "unit": "fixed"}}
+   ]}
+]

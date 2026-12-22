@@ -1,0 +1,22 @@
+[
+  {
+    "satelliteId": "12EayRS2V1kEsWESU9QMRseFhdxYxKicsiFmxrsLZHeLUtdps3S", "period": "2026-11", "created": "2026-12-04T09:30:00Z", "codes": "",
+    "usageAtRest": 2, "usageGet": 40000000000, "usagePut": 5000000000, "usageGetRepair": 5000000000, "usagePutRepair": 0, "usageGetAudit": 1000000000,
+    "compAtRest": 2700000, "compGet": 40000, "compPut": 0, "compGetRepair": 5000, "compPutRepair": 0, "compGetAudit": 1000,
+    "surgePercent": 0, "held": 0, "owed": 2746000, "disposed": 0, "paid": 2746000, "distributed": 2746000
+  }
+,
+  {
+    "satelliteId": "12L9ZFwhzVpuEKMUNUqkaTLGzwY9G24tbiigLiXpmZWKwmcNDDs", "period": "2026-11", "created": "2026-12-04T09:30:00Z", "codes": "",
+    "usageAtRest": 0.58, "usageGet": 40000000000, "usagePut": 5000000000, "usageGetRepair": 5000000000, "usagePutRepair": 0, "usageGetAudit": 1000000000,
+    "compAtRest": 783000, "compGet": 12000, "compPut": 0, "compGetRepair": 4000, "compPutRepair": 0, "compGetAudit": 1000,
+    "surgePercent": 0, "held": 600000, "owed": 200000, "disposed": 0, "paid": 200000, "distributed": 0
+  }
+,
+  {
+    "satelliteId": "12EayRS2V1kEsWESU9QMRseFhdxYxKicsiFmxrsLZHeLUtdps3S", "period": "2026-10", "created": "2026-11-05T09:30:00Z", "codes": "",
+    "usageAtRest": 1.82, "usageGet": 40000000000, "usagePut": 5000000000, "usageGetRepair": 5000000000, "usagePutRepair": 0, "usageGetAudit": 1000000000,
+    "compAtRest": 2457000, "compGet": 37000, "compPut": 0, "compGetRepair": 5000, "compPutRepair": 0, "compGetAudit": 1000,
+    "surgePercent": 0, "held": 0, "owed": 2650000, "disposed": 150000, "paid": 2650000, "distributed": 2650000
+  }
+]

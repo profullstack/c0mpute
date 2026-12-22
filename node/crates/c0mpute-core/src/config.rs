@@ -187,6 +187,11 @@ pub struct Config {
     /// each follow their own setting or the disk.
     #[serde(default, skip_serializing_if = "DiskConfig::is_unset")]
     pub disk: DiskConfig,
+    /// Auto Earn: the two-sided compute broker (import, export, cross-market
+    /// resale; docs/auto-earn.md). Off by default: a config without the
+    /// section lists nothing and buys nothing.
+    #[serde(default)]
+    pub auto_earn: c0mpute_auto_earn::config::AutoEarnConfig,
     /// Jobs at once per role, overriding what the node's resource budget
     /// derives (`crate::budget`): `[capacity] diffusion = 2`, `tts = 8`.
     /// Keys: transcode, tts, stt, workflow, crawl, screenshot, video, diffusion, music,
@@ -1060,6 +1065,7 @@ impl Default for Config {
             scallion: Default::default(),
             seeding: Default::default(),
             disk: Default::default(),
+            auto_earn: Default::default(),
             capacity: Default::default(),
         }
     }
@@ -1820,5 +1826,89 @@ mod tests {
         assert!(auto_install_enabled_with(false, Some("1".to_string())));
         assert!(auto_install_enabled_with(true, None));
         assert!(!auto_install_enabled_with(false, None));
+    }
+}
+
+#[cfg(test)]
+mod auto_earn_tests {
+    use super::Config;
+    use c0mpute_auto_earn::config::{AutoEarnConfig, EXAMPLE_TOML};
+
+    #[test]
+    fn a_config_without_the_section_has_auto_earn_off() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.auto_earn, AutoEarnConfig::default());
+        assert!(!cfg.auto_earn.enabled && !cfg.auto_earn.is_live());
+        assert!(cfg.auto_earn.broker.approved_routes.is_empty());
+        // And an all-default config round-trips through the file format.
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.auto_earn, cfg.auto_earn);
+    }
+
+    #[test]
+    fn the_documented_example_parses_and_buys_nothing() {
+        let cfg: Config = toml::from_str(EXAMPLE_TOML).unwrap();
+        let a = &cfg.auto_earn;
+        assert!(!a.enabled);
+        assert_eq!(a.broker.mode, "shadow");
+        assert_eq!(a.budget.daily.as_deref(), Some("0.00"));
+        assert_eq!(a.budget_policy("acct").unwrap().daily, Some(0));
+        assert_eq!((a.refresh_seconds, a.max_quote_age_seconds, a.min_net_margin_bps, a.switch_gain_bps, a.min_dwell_seconds), (60, 180, 1500, 1000, 900));
+        assert!(a.native_wins_ties && a.broker.require_backed_demand);
+        assert!(a.costs.model().is_err(), "the example sets no costs, so no resource is eligible");
+    }
+
+    #[test]
+    fn a_full_operator_config_round_trips() {
+        let text = r#"
+[auto_earn]
+enabled = true
+paused = ["golem"]
+acknowledged = ["akash"]
+
+[auto_earn.broker]
+mode = "shadow"
+approved_routes = ["c0mpute->vast", "akash->c0mpute"]
+enable_export = true
+
+[auto_earn.budget]
+daily = "25"
+weekly = "100"
+monthly = "300"
+timezone = "America/Los_Angeles"
+
+[auto_earn.costs]
+power_usd_per_kwh = "0.31"
+idle_watts = 60
+load_watts = 320
+wear_usd_per_hour = "0.01"
+bandwidth_usd_per_gb = "0"
+
+[[auto_earn.costs.tariff]]
+from_hour = 16
+to_hour = 21
+usd_per_kwh = "0.55"
+
+[[auto_earn.resources]]
+id = "gpu:0"
+markets = ["vast", "livepeer"]
+min_payout_usd_per_hour = "0.20"
+"#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        let a = &cfg.auto_earn;
+        let p = a.budget_policy("acct").unwrap();
+        assert_eq!((p.daily, p.weekly, p.monthly), (Some(25_000_000), Some(100_000_000), Some(300_000_000)));
+        assert_eq!(a.costs.model().unwrap().price_at(17), 550_000);
+        assert_eq!(a.consent_for("gpu:0").len(), 2);
+        assert_eq!(a.route_policy().approved.len(), 2);
+        let again: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(again.auto_earn, cfg.auto_earn);
+    }
+
+    /// One fee, in one place: Auto Earn uses the market's 5%, never its own.
+    #[test]
+    fn auto_earn_uses_the_one_network_fee() {
+        assert_eq!(c0mpute_auto_earn::money::NATIVE_FEE_BPS, crate::ads::billing::FEE_BPS);
     }
 }
