@@ -4,6 +4,7 @@ const TABS = [
   { href: "/dashboard/disk", label: "hosting: sites, apps, disk" },
   { href: "/dashboard/nodes", label: "nodes: compute" },
   { href: "/dashboard/earnings", label: "earnings: profit and loss" },
+  { href: "/dashboard/auto-earn", label: "Auto Earn" },
   { href: "/dashboard/live", label: "live streams" },
   { href: "/dashboard/scallion", label: "scallion" },
   { href: "/dashboard/refer", label: "refer" },

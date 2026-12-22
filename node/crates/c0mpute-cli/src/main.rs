@@ -37,6 +37,7 @@ mod chat_plugins;
 mod chat_push;
 mod ci_cli;
 mod money;
+mod markets_cli;
 mod crack;
 mod rtc_relay_cli;
 mod crowdgpt;
@@ -199,6 +200,19 @@ enum Cmd {
         /// Thread counts to run, e.g. `1,4,16`. Default: 1, 2, 4, … , all cores.
         #[arg(long, value_delimiter = ',', global = true)]
         threads: Option<Vec<usize>>,
+    },
+    /// Auto Earn: rent and resell compute across markets. `list`, `doctor`,
+    /// `setup`, `routes`, `budget status|set`, `simulate`, `status`,
+    /// `explain`, `earnings`, `pause`, `resume`, `disable`.
+    ///
+    /// Off until set up. It starts in shadow mode, where every decision is
+    /// journaled and nothing is written to any market. Imports, exports and
+    /// cross-market resale are switched and reported separately; native jobs
+    /// are never affected. `c0mpute worker start --auto-earn` (alias: `c0mpute
+    /// node start --auto-earn`) turns it on for one run. docs/auto-earn.md.
+    Markets {
+        #[command(subcommand)]
+        cmd: markets_cli::MarketsCmd,
     },
     /// Your listing on c0mpute.com/market: how this node prices its bids.
     ///
@@ -2389,7 +2403,15 @@ fn main() -> Result<()> {
                 .any(|s| s.get_name() == name || s.get_all_aliases().any(|a| a == name))
     });
 
-    let cli = Cli::parse();
+    // `c0mpute node start` is `c0mpute worker start`, and `--auto-earn` is
+    // lifted off the command line into the environment, where the worker
+    // (and a daemon child, which inherits it) reads it.
+    let (rewritten, auto_earn) = markets_cli::rewrite_args(std::env::args().collect());
+    if auto_earn {
+        // No other thread exists yet: the runtime has not started.
+        unsafe { std::env::set_var(markets_cli::AUTO_EARN_ENV, "1") };
+    }
+    let cli = Cli::parse_from(rewritten);
     if cli.debug {
         debug::enable();
     }
@@ -2582,6 +2604,7 @@ async fn run_app(cli: Cli) -> Result<()> {
             c0mpute_core::status_aggregator::run(bind).await
         }
         Cmd::Pricing { cmd } => run_pricing(cmd, &config_path),
+        Cmd::Markets { cmd } => markets_cli::run(cmd, &config_path).await,
         Cmd::Name { handle, clear } => run_name(handle, clear),
         Cmd::Referral { cmd } => referral_cli::run(cmd).await,
         Cmd::Contact { email, clear } => run_contact(email, clear),
@@ -3356,6 +3379,9 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // at install, or installed before this existed): claim it now, in
             // the background, so it never delays the worker.
             tokio::spawn(referral_cli::claim_if_pending(false, false));
+            // Auto Earn (docs/auto-earn.md): idle unless `[auto_earn] enabled`
+            // or `--auto-earn`; shadow mode until a route is qualified.
+            markets_cli::spawn_daemon(config_path.to_path_buf(), markets_cli::forced_by_flag(), tokio::runtime::Handle::current());
             let default_speech_roles = roles.is_none() && !cfg.roles_only;
             effective_worker_roles(&mut cfg, roles.as_deref(), gpu, no_storage, no_hosting, no_live);
             // The operator's disk allotment (`c0mpute disk share`, or the
@@ -9302,5 +9328,53 @@ mod json_flag_tests {
             assert!(!line(peer).contains("BEHIND"), "{text}");
         }
         assert!(!text.contains("1797911937 s"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod markets_cli_tests {
+    use super::*;
+
+    /// Every command line the operator docs give for Auto Earn must parse.
+    #[test]
+    fn every_documented_markets_command_parses() {
+        for line in [
+            "markets list --json",
+            "markets doctor --all",
+            "markets doctor vast --json",
+            "markets setup --all",
+            "markets setup --enable --enable-export --approve c0mpute->vast --resource gpu:0=vast,livepeer --power-usd-per-kwh 0.31 --idle-watts 60 --load-watts 320 --wear-usd-per-hour 0.01 --bandwidth-usd-per-gb 0 --dry-run",
+            "markets routes --json",
+            "markets budget status --json",
+            "markets budget set --daily 25 --weekly 100 --monthly 300 --timezone America/Los_Angeles --dry-run",
+            "markets simulate --hours 840",
+            "markets simulate --hours 840 --daily 25 --weekly 100 --monthly 300",
+            "markets status --json",
+            "markets explain --resource gpu:0",
+            "markets earnings --period 30d",
+            "markets earnings --period 7d --csv",
+            "markets pause vast --drain",
+            "markets resume vast",
+            "markets disable --all --drain",
+        ] {
+            let args: Vec<&str> = line.split_whitespace().collect();
+            let cli = Cli::try_parse_from(std::iter::once("c0mpute").chain(args.iter().copied())).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert!(matches!(cli.command, Some(Cmd::Markets { .. })), "{line}");
+        }
+    }
+
+    /// `c0mpute node start --auto-earn` is `c0mpute worker start`, with the
+    /// flag lifted into the environment rather than parsed.
+    #[test]
+    fn node_start_auto_earn_is_worker_start() {
+        let typed: Vec<String> = "c0mpute node start --auto-earn".split_whitespace().map(str::to_string).collect();
+        let (args, flag) = markets_cli::rewrite_args(typed);
+        assert!(flag);
+        let cli = Cli::try_parse_from(args).expect("parses");
+        assert!(matches!(cli.command, Some(Cmd::Worker { cmd: WorkerCmd::Start { .. } })));
+        // Without the rewrite `node start` is not a command, and the existing
+        // node subcommands are untouched.
+        assert!(Cli::try_parse_from(["c0mpute", "node", "start"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["c0mpute", "node", "status"]).expect("parses").command, Some(Cmd::Node { .. })));
     }
 }
