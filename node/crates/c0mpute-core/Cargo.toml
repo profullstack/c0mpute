@@ -20,6 +20,7 @@ c0mpute-secure-chat = { workspace = true }
 c0mpute-sealed = { workspace = true }
 c0mpute-seeding = { workspace = true }
 c0mpute-envelope = { workspace = true }
+c0mpute-auto-earn = { workspace = true }
 zeroize = { workspace = true }
 axum = { workspace = true }
 tokio-tungstenite = { workspace = true }

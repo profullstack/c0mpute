@@ -339,6 +339,12 @@ pub trait Transport {
     fn call(&mut self, call: &Call) -> Result<Reply, TransportError>;
 }
 
+impl Transport for Box<dyn Transport> {
+    fn call(&mut self, call: &Call) -> Result<Reply, TransportError> {
+        self.as_mut().call(call)
+    }
+}
+
 /// Shadow mode's door: reads pass, writes are refused and counted.
 pub struct ShadowGuard<T: Transport> {
     inner: T,

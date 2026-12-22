@@ -50,6 +50,12 @@ pub struct AutoEarnConfig {
     /// Per-machine consent: which resource may be offered on which market.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<ResourceConsent>,
+    /// Secret references by credential name, never the secrets themselves:
+    /// `vast-host = "file:~/.config/c0mpute/vast-host.key"` or
+    /// `golem-appkey = "env:YAGNA_APPKEY"`. Resolved by the node at call time
+    /// and redacted from every log.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub credentials: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AutoEarnConfig {
@@ -73,6 +79,7 @@ impl Default for AutoEarnConfig {
             costs: CostsConfig::default(),
             storage: StorageConfig::default(),
             resources: Vec::new(),
+            credentials: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -339,6 +346,10 @@ pub struct ResourceConsent {
     pub max_commitment_hours: Option<u64>,
     /// Keep this resource for native c0mpute work only.
     pub native_only: bool,
+    /// The provider's own id for this machine, per market ("vast" = "41523"),
+    /// found by setup. A market with no id here cannot list the machine.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub external_ids: std::collections::BTreeMap<String, String>,
 }
 
 /// What a config check found. `blocks_purchases` issues stop all buying;

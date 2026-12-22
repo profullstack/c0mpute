@@ -169,14 +169,23 @@ pub struct BrokerSettings {
     pub fill_bps: (u64, u64),
     /// Most decisions kept in memory.
     pub decision_log_cap: usize,
+    /// The provider's id for a resource on a venue, from setup. Without one
+    /// the resource's own id is used (the simulator's convention).
+    pub external_ids: BTreeMap<(Venue, String), String>,
 }
 
 impl BrokerSettings {
     pub fn from_config(cfg: &AutoEarnConfig, node: &str, operator: &str) -> Self {
         let mut consent: BTreeMap<String, Vec<Venue>> = BTreeMap::new();
         let mut min_payout: BTreeMap<String, Micros> = BTreeMap::new();
+        let mut external_ids: BTreeMap<(Venue, String), String> = BTreeMap::new();
         for r in &cfg.resources {
             consent.insert(r.id.clone(), cfg.consent_for(&r.id));
+            for (market, ext) in &r.external_ids {
+                if let Some(v) = Venue::parse(market) {
+                    external_ids.insert((v, r.id.clone()), ext.clone());
+                }
+            }
             if let Some(Ok(m)) = r.min_payout_usd_per_hour.as_ref().map(|s| crate::money::parse_usd(s)) {
                 min_payout.insert(r.id.clone(), m);
             }
@@ -213,6 +222,7 @@ impl BrokerSettings {
             collateral: BTreeMap::new(),
             fill_bps: (5000, 500),
             decision_log_cap: 5000,
+            external_ids,
         }
     }
 }
@@ -597,10 +607,15 @@ impl Broker {
     fn reconcile_exports(&mut self, v: Venue, obs: &[Obligation], now: i64) {
         let ours: Vec<ExportOffer> = self.state.exports.values().filter(|e| e.route.dst == v && !e.shadow).cloned().collect();
         for ex in ours {
+            // A venue that cannot label what we create (Vast) is matched on
+            // the provider's own id for the machine.
+            let external = self.external_id(v, &ex.resource);
+            let unlabeled = obs.iter().all(|o| o.owner_op.is_none());
             let matches = |o: &Obligation| {
                 (ex.reference.is_some() && Some(&o.reference) == ex.reference.as_ref())
                     || o.owner_op.as_deref() == Some(ex.op_id.as_str())
-                    || (o.binding && o.external_id.as_deref() == Some(ex.resource.as_str()))
+                    || (o.binding && o.external_id.as_deref() == Some(external.as_str()))
+                    || (unlabeled && o.external_id.as_deref() == Some(external.as_str()))
             };
             let award = obs.iter().find(|o| o.binding && matches(o)).cloned();
             let listed = obs.iter().find(|o| !o.binding && matches(o)).cloned();
@@ -1012,12 +1027,16 @@ impl Broker {
         }
     }
 
-    fn intent_for(&self, id: &str, ask: Option<Micros>, now: i64, op_id: &str) -> Intent {
+    fn external_id(&self, v: Venue, id: &str) -> String {
+        self.settings.external_ids.get(&(v, id.to_string())).cloned().unwrap_or_else(|| id.to_string())
+    }
+
+    fn intent_for(&self, v: Venue, id: &str, ask: Option<Micros>, now: i64, op_id: &str) -> Intent {
         Intent {
             side: MarketSide::Supply,
             op_id: op_id.to_string(),
             resource_id: id.to_string(),
-            external_id: Some(id.to_string()),
+            external_id: Some(self.external_id(v, id)),
             ask_per_hour: ask,
             end_at: now + self.settings.max_external_lease_hours.max(1) as i64 * 3600,
             max_total: 0,
@@ -1047,7 +1066,7 @@ impl Broker {
         let v = route.dst;
         let seq = self.next_seq();
         let op_id = format!("exp:{}:{}:{}", self.settings.node, id, seq);
-        let intent = self.intent_for(id, ask, now, &op_id);
+        let intent = self.intent_for(v, id, ask, now, &op_id);
         if self.mode(route) != RouteMode::Live {
             let plan = call_venue(&mut self.venues, v, now, false, |a, _cx| a.plan(&intent));
             let detail = match plan {
@@ -1156,7 +1175,7 @@ impl Broker {
         let (Some(reference), ExportPhase::Offered) = (ex.reference.clone(), ex.phase) else {
             return;
         };
-        let intent = self.intent_for(id, Some(ask), now, &ex.op_id);
+        let intent = self.intent_for(route.dst, id, Some(ask), now, &ex.op_id);
         match call_venue(&mut self.venues, route.dst, now, true, |a, cx| a.amend(cx, &reference, &intent)) {
             Ok(p) => {
                 if let Some(e) = self.state.exports.get_mut(id) {
