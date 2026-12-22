@@ -131,7 +131,7 @@ NODE_ENV = "production"
 | Image | `docker build`, then `docker save` and gzip, published as a hosting site signed by the owner (three copies, no registry). Or a digest-pinned registry image (`--pull`). Max 1 GiB gzipped. |
 | Placement | Every `apps` node gossips what it holds every 10 s on `c0mpute/apps/v1`. Every node computes the same holders by rendezvous hashing over the live nodes with room. Holders keep their copy, the shortfall is filled, and the surplus lowest-ranked standby lets go. |
 | Primary | **Stateful app** (`state` set): one holder runs the container. A live holder claiming primary keeps it (sticky). When two claim it, the higher `(epoch, rank)` wins and the other stops. With no claimant for 35 s, the ready holder with the newest snapshot promotes itself at `epoch + 1`, after it has asked the quiet primary directly and got no answer (a primary that only dropped off gossip keeps the app). A standby that knows it is more than 2 minutes (or 3 snapshot intervals) behind the last snapshot announced keeps trying to fetch it for up to 4 TTLs before it promotes on what it has. A healthy primary does not step down to a node that just took the app over from an older snapshot: it claims the next epoch and the other one stops. **Stateless app** (no `state`): there is nothing to diverge, so every holder that has the image, the secrets and the egress guard runs it at once (all `replicas` copies serve). Every held copy already reserves its `memory_mb`, so this needs no extra room. |
-| State | Every `snapshot_secs` the primary pauses the container for a crash-consistent copy, streams the tar into 1 MiB pieces encrypted with the app key using AES-256-GCM, then unpauses it. Pieces are convergent, so unchanged pieces are the same chunks and standbys pull only what changed. The primary keeps each superseded snapshot for at least 5 minutes, so a slow standby can finish fetching it. On failover the new primary restores the newest snapshot. A standby fetches snapshots while its image is still loading. When the owner takes a holder off the host list (`apps hosts --set`), that holder does not drop its copy at once: a primary takes a last snapshot, stops serving, and keeps the copy for up to 10 minutes until a holder on the new list has that snapshot; a holder that already held the app waits for it before it starts. A node that takes its first copy after the change does not know the old list and starts from what the listed holders have, so add the new host to the list and wait for `apps status` to show its snapshot before removing the old one. **Recovery point = one snapshot interval**, when standbys are keeping up: `apps status` shows each copy's snapshot and warns about a standby that is behind. A container left paused with no snapshot running (a node restarted mid-snapshot) is resumed by its node after two failed health probes. Files come back with the numeric owners and modes they had, and so does the state directory itself (see [Who owns the state directory](#who-owns-the-state-directory)). |
+| State | Every `snapshot_secs` the primary pauses the container for a crash-consistent copy, streams the tar into 1 MiB pieces encrypted with the app key using AES-256-GCM, then unpauses it. Pieces are convergent, so unchanged pieces are the same chunks and standbys pull only what changed. The primary keeps each superseded snapshot for at least 5 minutes, so a slow standby can finish fetching it. On failover the new primary restores the newest snapshot. A standby fetches snapshots while its image is still loading. When the owner takes a holder off the host list (`apps hosts --set`), that holder does not drop its copy at once: a primary takes a last snapshot, stops serving, and keeps the copy for up to 10 minutes until a holder on the new list has that snapshot; a holder that already held the app waits for it before it starts. `apps hosts` therefore never takes the running host of an app with state off the list in one step (see [Moving an app with state](#moving-an-app-with-state)). **Recovery point = one snapshot interval**, when standbys are keeping up: `apps status` shows each copy's snapshot and warns about a standby that is behind. A container left paused with no snapshot running (a node restarted mid-snapshot) is resumed by its node after two failed health probes. Files come back with the numeric owners and modes they had, and so does the state directory itself (see [Who owns the state directory](#who-owns-the-state-directory)). |
 | Secrets | Secret env plus the app key travel sealed to each holder's X25519 key, as `Seal` gossip and straight to the holder over the `apps.seal` RPC (a holder outside the sender's gossip mesh still gets them). Every holder announces whether it has the secrets its record names; whoever has them seals them to every holder that says it lacks them, new or old: the owner's CLI while it runs, every holder that has them, and the c0mpute worker on the machine the app was deployed from (it reads `<data_dir>/apps/owner/*.json`), so a holder that missed them heals without a redeploy and the owner's CLI can exit. A holder takes a seal from anyone, because what opens must hash to the record's signed `secrets_hash`, which covers the 32-byte app key: only someone who already has the secrets can produce it. The record carries only their blake3. `c0mpute apps reseal <app>` (owner) pushes them to every holder now. |
 | Updates | A worker that re-executes (an update or a restart) within the node TTL keeps the apps it ran as primary: their containers are adopted, not killed, so a release does not restart every app on every node. A redeploy whose image or secrets have not reached a holder yet leaves the old version running there, probed and snapshotted, until the new one can start. |
 | Health | A primary that passed a health probe and then fails 6 in a row (about 30 s) hands over when a standby could run the current version now (image loaded, secrets in hand): it stops, says it is not ready for a few TTLs, and the standby is elected at `epoch + 1` with the usual fencing. An app that never comes up healthy (a broken version) is not moved around. |
@@ -272,6 +272,37 @@ c0mpute apps hosts api --set 12D3KooWa...,12D3KooWb...   # replace the list
 c0mpute apps hosts api --set 12D3KooWa...,12D3KooWb... --replicas 2
 c0mpute apps hosts api --any                             # any apps node (clears the list)
 ```
+
+#### Moving an app with state
+
+When the app has `--state` and the host that runs it is not on the new list,
+`apps hosts` does it in two steps, because a host that never held the app
+cannot know where its state was:
+
+1. It signs a record whose list is the current holders plus the new hosts,
+   with enough `replicas` for all of them, and waits (up to `--wait-secs`,
+   300 by default) until a host of the new list holds the primary's snapshot,
+   the image and the secrets. It prints where each new host stands.
+2. Then it signs the list you asked for. The old primary takes one last
+   snapshot, stops serving, and keeps its copy until a listed holder has that
+   snapshot; that holder then starts from it.
+
+If no new host gets the state in time (it is full, unreachable, or refuses the
+owner), the command fails and the old hosts stay: the app keeps running where
+it was, on the wider list of step 1. Run it again to keep waiting. `--no-wait`
+publishes the new list at once; a new host that never held the app then starts
+it with an empty state directory. The command also refuses to change the list
+of an app with state when it cannot see a node running it (nothing is changed;
+`--no-wait` overrides). `apps deploy --host` does not do this: change hosts
+with `apps hosts`.
+
+A standby that cannot take the app's snapshots says why: `apps status` shows
+`CANNOT take snapshots` on its line and a warning with its own reason (for
+example `storage full: 49 GiB free under ..., keeping 50 GiB free`), and its
+node logs it at warn once a minute. A node whose storage is at its free-space
+floor announces that and takes no new copy of an app with state; the app then
+shows fewer eligible nodes than copies asked for instead of a standby that
+holds nothing.
 
 `c0mpute apps deploy` leaves this list alone unless it is given `--host`
 (replace it) or `--any` (clear it), or `c0mpute.toml` has `hosts`. Before

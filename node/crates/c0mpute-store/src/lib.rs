@@ -307,6 +307,25 @@ impl ChunkStore {
             .unwrap_or_else(|| DEFAULT_MIN_FREE_BYTES.min(total / 10))
     }
 
+    /// Would a write of `incoming` bytes be accepted right now (the same
+    /// test as every write makes), without reserving anything? For a caller
+    /// that has to say in advance whether it can store what it is offered.
+    pub fn has_room(&self, incoming: u64) -> bool {
+        if self.min_free == Some(0) {
+            return true;
+        }
+        let mut cache = self.free_cache.lock().unwrap();
+        let (at, free, total) = match *cache {
+            Some((at, free, total)) if at.elapsed() < FREE_SPACE_TTL => (at, free, total),
+            _ => {
+                let (free, total) = (self.probe)(&self.root);
+                (Instant::now(), free, total)
+            }
+        };
+        *cache = Some((at, free, total));
+        free >= self.floor_for(total).saturating_add(incoming)
+    }
+
     /// Refuse a write of `incoming` bytes that would take the disk under the
     /// floor. The reading is cached for a few seconds and decremented by each
     /// accepted write, so a burst of shards cannot slip past a stale number.

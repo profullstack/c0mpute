@@ -1258,6 +1258,7 @@ pub async fn run(cmd: DbCmd) -> Result<()> {
                         gateway: gateway.clone(),
                         key: key.into(),
                         wait,
+                        no_wait: false,
                     },
                     &app_owner::unlock_remembered,
                 )

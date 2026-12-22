@@ -76,6 +76,11 @@ pub struct HeldApp {
     /// neither send nor read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_error: Option<String>,
+    /// A standby: why its last attempt to take the newest snapshot failed
+    /// (its storage is full, the pieces could not be fetched). Cleared by
+    /// the next snapshot it does take. Additive, like `state_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_error: Option<String>,
     /// Primary: the snapshot its running state was restored from (absent
     /// when it started on an empty or its own kept volume, and from nodes
     /// older than this field). What [`contests`] compares against.
@@ -273,6 +278,11 @@ pub struct NodeView {
     pub owners: Vec<String>,
     /// Serves streamed requests (WebSockets, SSE) on `apps::stream::PROTOCOL`.
     pub streams: bool,
+    /// Its storage is at its free-space floor: it cannot store a snapshot,
+    /// so it takes no new copy of an app that keeps state (a standby that
+    /// can hold no state is redundancy on paper only). Absent (false) from
+    /// older nodes.
+    pub no_state_room: bool,
 }
 
 impl NodeView {
@@ -312,15 +322,32 @@ pub fn fill(
     memory_mb: u32,
     nodes: &HashMap<String, NodeView>,
 ) -> Vec<String> {
+    fill_for(app_id, owner, replicas, memory_mb, false, nodes)
+}
+
+/// Could `n` take a new copy of an app of `owner` needing `memory_mb`?
+/// `stateful`: the app keeps state, so the node must be able to store its
+/// snapshots ([`NodeView::no_state_room`]).
+fn can_take(n: &NodeView, owner: &str, memory_mb: u32, stateful: bool) -> bool {
+    n.hosts && n.accepts(owner) && n.free_mb >= memory_mb && !(stateful && n.no_state_room)
+}
+
+/// [`fill`] for an app that keeps state (`stateful`) or not.
+pub fn fill_for(
+    app_id: &str,
+    owner: &str,
+    replicas: usize,
+    memory_mb: u32,
+    stateful: bool,
+    nodes: &HashMap<String, NodeView>,
+) -> Vec<String> {
     let have = holders(app_id, nodes).len();
     if have >= replicas {
         return Vec::new();
     }
     let candidates = nodes
         .iter()
-        .filter(|(_, n)| {
-            n.hosts && n.accepts(owner) && !n.apps.contains_key(app_id) && n.free_mb >= memory_mb
-        })
+        .filter(|(_, n)| !n.apps.contains_key(app_id) && can_take(n, owner, memory_mb, stateful))
         .map(|(p, _)| p);
     by_rank(app_id, candidates)
         .into_iter()
@@ -525,6 +552,22 @@ pub fn redundancy(
     needs_secrets: bool,
     nodes: &HashMap<String, NodeView>,
 ) -> Redundancy {
+    redundancy_for(app_id, owner, seq, replicas, memory_mb, needs_secrets, false, nodes)
+}
+
+/// [`redundancy`] for an app that keeps state (`stateful`) or not: a node
+/// that cannot store snapshots is not eligible for a new copy of one that does.
+#[allow(clippy::too_many_arguments)]
+pub fn redundancy_for(
+    app_id: &str,
+    owner: &str,
+    seq: u64,
+    replicas: usize,
+    memory_mb: u32,
+    needs_secrets: bool,
+    stateful: bool,
+    nodes: &HashMap<String, NodeView>,
+) -> Redundancy {
     let mut r = Redundancy {
         replicas,
         ..Default::default()
@@ -542,7 +585,7 @@ pub fn redundancy(
                     r.runnable += 1;
                 }
             }
-            None if n.hosts && n.accepts(owner) && n.free_mb >= memory_mb => r.eligible += 1,
+            None if can_take(n, owner, memory_mb, stateful) => r.eligible += 1,
             None => {}
         }
     }
@@ -578,7 +621,33 @@ mod tests {
             hosts: true,
             owners: vec![],
             streams: false,
+            no_state_room: false,
         }
+    }
+
+    /// #896: a standby under its storage floor refused every snapshot and
+    /// the app looked redundant all the same.
+    #[test]
+    fn a_node_that_cannot_store_snapshots_takes_no_new_copy_of_a_stateful_app() {
+        let mut nodes = view(3);
+        nodes.get_mut("peer0").unwrap().apps.insert("a".into(), held("a", AppRole::Primary, 1, Some((1, 1)), true));
+        for p in ["peer1", "peer2"] {
+            nodes.get_mut(p).unwrap().no_state_room = true;
+        }
+        // A stateless app still goes anywhere.
+        assert_eq!(fill_for("a", "o", 3, 256, false, &nodes).len(), 2);
+        assert_eq!(redundancy_for("a", "o", 1, 3, 256, false, false, &nodes).eligible, 3);
+        // A stateful one is not placed on them, and the shortfall shows.
+        assert!(fill_for("a", "o", 3, 256, true, &nodes).is_empty());
+        let r = redundancy_for("a", "o", 1, 3, 256, false, true, &nodes);
+        assert_eq!((r.holders, r.eligible), (1, 1));
+        assert!(r.warnings(0).iter().any(|w| w.contains("only 1 node(s) can hold this app")), "{:?}", r.warnings(0));
+        // One of them gets room back: it is the one that takes the copy.
+        nodes.get_mut("peer2").unwrap().no_state_room = false;
+        assert_eq!(fill_for("a", "o", 3, 256, true, &nodes), vec!["peer2".to_string()]);
+        // A node that already holds the app keeps counting as a holder.
+        nodes.get_mut("peer1").unwrap().apps.insert("a".into(), held("a", AppRole::Standby, 1, None, true));
+        assert_eq!(redundancy_for("a", "o", 1, 3, 256, false, true, &nodes).holders, 2);
     }
 
     fn held(
@@ -606,6 +675,7 @@ mod tests {
             base: None,
             tenure: None,
             state_error: None,
+            snapshot_error: None,
         }
     }
 

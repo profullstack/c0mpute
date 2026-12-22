@@ -1310,9 +1310,16 @@ enum AppsCmd {
         replicas: Option<u8>,
         #[arg(long, default_value = "http://127.0.0.1:7777")]
         gateway: String,
-        /// Seconds to wait for a healthy primary on the new version.
+        /// Seconds to wait: for a new host to hold the app's state before the
+        /// old hosts are removed (an app with `--state` whose running host
+        /// leaves the list), and for a healthy primary afterwards.
         #[arg(long, default_value_t = 300)]
         wait_secs: u64,
+        /// Publish the new list at once. For an app with `--state` whose
+        /// running host leaves the list, a new host that never held it
+        /// starts with an EMPTY state directory: its data is not moved.
+        #[arg(long)]
+        no_wait: bool,
         /// Which key signs: `auto` (the app's owner here, else your account
         /// key), `account`, or `machine`.
         #[arg(long, value_enum, default_value_t = app_owner::KeyArg::Auto)]
@@ -4186,6 +4193,16 @@ mod worker_stop_tests {
             other => panic!("parsed as {other:?}"),
         }
         assert!(parse(&["c0mpute", "apps", "hosts", "x", "--any"]).is_ok());
+        // Waiting for the state to reach a new host is the default; --no-wait opts out.
+        for (args, want) in [(vec!["c0mpute", "apps", "hosts", "x", "--set", "p"], false), (vec!["c0mpute", "apps", "hosts", "x", "--set", "p", "--no-wait"], true)] {
+            match parse(&args).unwrap() {
+                Some(Cmd::Apps { cmd: AppsCmd::Hosts { no_wait, wait_secs, .. } }) => {
+                    assert_eq!(no_wait, want);
+                    assert_eq!(wait_secs, 300);
+                }
+                other => panic!("parsed as {other:?}"),
+            }
+        }
         assert!(parse(&["c0mpute", "apps", "hosts", "x", "--any", "--add", "p"]).is_err());
     }
 
@@ -5869,6 +5886,7 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
             replicas,
             gateway,
             wait_secs,
+            no_wait,
             key,
         } => {
             let out = deploy::hosts(
@@ -5879,6 +5897,7 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
                     gateway,
                     key: key.into(),
                     wait: std::time::Duration::from_secs(wait_secs),
+                    no_wait,
                 },
                 &app_owner::unlock,
             )
@@ -5978,7 +5997,7 @@ fn app_status_text(a: &serde_json::Value) -> String {
     for h in a["holder_states"].as_array().into_iter().flatten() {
         let _ = writeln!(
             o,
-            "  holder {}  {:<7} epoch {:<4} {} image {}  secrets {}{}{}{}",
+            "  holder {}  {:<7} epoch {:<4} {} image {}  secrets {}{}{}{}{}",
             s(&h["peer"]),
             s(&h["role"]),
             h["epoch"],
@@ -5997,7 +6016,8 @@ fn app_status_text(a: &serde_json::Value) -> String {
             match (h["behind_secs"].as_u64(), h["snapshot"].is_array()) {
                 (Some(b), true) => format!("  BEHIND {b} s"),
                 _ => String::new(),
-            }
+            },
+            if h["snapshot_error"].is_string() { "  CANNOT take snapshots" } else { "" }
         );
     }
     if let Some(snap) = a["snapshot"].as_object() {

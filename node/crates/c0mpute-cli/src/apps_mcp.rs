@@ -119,7 +119,8 @@ fn tools() -> Value {
                     "set": {"type": "array", "items": {"type": "string"}, "description": "Replace the list with these peer ids (remove/add then apply)"},
                     "any": {"type": "boolean", "description": "Clear the list: any apps node may hold the app"},
                     "replicas": {"type": "integer", "minimum": 2, "maximum": 5},
-                    "wait_secs": {"type": "integer"},
+                    "wait_secs": {"type": "integer", "description": "Seconds to wait for a new host to hold the app's state before the old hosts are removed, and for a healthy primary afterwards"},
+                    "no_wait": {"type": "boolean", "description": "Publish the new list at once. An app that keeps state can start EMPTY on a new host when the host that runs it leaves the list"},
                     "key": {"type": "string", "enum": ["auto", "account", "machine"]}
                 },
                 "required": ["app"]
@@ -237,6 +238,7 @@ async fn call(gateway: &str, name: &str, a: &Value) -> Result<String> {
                     gateway: gateway.to_string(),
                     key: crate::app_owner::key_from_str(s("key").as_deref()),
                     wait: Duration::from_secs(n("wait_secs").unwrap_or(300)),
+                    no_wait: a.get("no_wait").and_then(Value::as_bool) == Some(true),
                 },
                 &crate::app_owner::unlock,
             )
