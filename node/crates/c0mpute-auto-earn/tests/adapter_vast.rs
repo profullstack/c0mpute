@@ -969,7 +969,7 @@ fn receipts_come_from_earnings_and_payout_invoices() {
     let at = second.iter().position(|s| s == "--next-token").unwrap();
     assert_eq!(
         second[at + 1],
-        "eyJ2YWx1ZXMiOiB7ImlkIjogMjE4OTM4N30sICJvc19wYWdlIjogMH0="
+        "cursor-page-2"
     );
     assert_eq!(second[3], "--invoices");
     assert_eq!(second[5], "1970-01-01");

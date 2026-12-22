@@ -16,7 +16,7 @@ All sources were fetched on 2026-12-22. The pinned CLI is `vastai` 1.15.1 (PyPI)
 | `list_machine_refused.json` | same page (`success`, `msg`; message text from the 403 example) | constructed from documented fields |
 | `unlist_machine_ok.json` | https://docs.vast.ai/api-reference/machines/unlist-machine.md (200 example values) | copied from the documentation |
 | `show_earnings.json` | https://docs.vast.ai/api-reference/billing/show-earnings.md (`summary`, `current`, `per_machine[]`, `per_day[]`) | constructed from documented fields |
-| `show_invoices_example.json` | https://docs.vast.ai/api-reference/billing/show-invoices.md (the "success" example) | copied from the documentation |
+| `show_invoices_example.json` | https://docs.vast.ai/api-reference/billing/show-invoices.md (the "success" example) | copied from the documentation; the pagination cursor is replaced by the placeholder `cursor-page-2` |
 | `show_invoices_payout.json` | same page (`type: payout`, `service: paypal_manual`, `next_token: null`) | constructed from documented fields |
 
 Known gaps these fixtures cannot close:
