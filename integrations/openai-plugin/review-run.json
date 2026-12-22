@@ -1,0 +1,34 @@
+{
+  "login_path": "/api/auth/password/login",
+  "accounts": {
+    "reviewer": { "username_env": "REVIEW_USERNAME", "password_env": "REVIEW_PASSWORD", "scope": "mcp" },
+    "other": { "username_env": "REVIEW2_USERNAME", "password_env": "REVIEW2_PASSWORD", "scope": "mcp" },
+    "readonly": { "username_env": "REVIEW_USERNAME", "password_env": "REVIEW_PASSWORD", "scope": "account:read" }
+  },
+  "checks": [
+    { "id": "unauthorized", "what": "No token: refused, and told where to sign in", "as": "none", "method": "tools/list", "expect": { "failed": true, "match": "HTTP 401 .*resource_metadata=.*scope=\"mcp\"" } },
+    { "id": "catalog", "what": "mcp scope lists the tools the review cases name", "as": "reviewer", "method": "tools/list", "expect": { "failed": false, "match": "(?=.*\\bhosting_pushes\\b)(?=.*\\bhosting_push\\b)(?=.*\\bhosting_push_status\\b)(?=.*\\bfleet_list\\b)(?=.*\\blist_rentals\\b)(?=.*\\bgpu_offers\\b)(?=.*\\brent_gpu\\b)(?=.*\\bnetwork_ban\\b)" } },
+    { "id": "readonly-catalog", "what": "account:read scope lists the five read-only tools and nothing else", "as": "readonly", "method": "tools/list", "expect": { "failed": false, "match": "^5 tools: ", "not_match": "hosting_push|rent_|network_" } },
+
+    { "id": "p1", "case": "positive 1", "what": "List my hosted sites", "as": "reviewer", "tool": "hosting_pushes", "expect": { "failed": false, "match": "\"pushes\"" } },
+    { "id": "p2-push", "case": "positive 2", "what": "Publish reviewer-demo on the free cloud node", "as": "reviewer", "tool": "hosting_push", "args": { "name": "reviewer-demo", "node": "cloud", "files": [{ "path": "index.html", "type": "text/html", "text": "<!doctype html><title>reviewer-demo</title><p>Hello</p>" }] }, "expect": { "failed": false, "match": "\"node\":\"cloud\".*\"disks\":\"free\"" } },
+    { "id": "p2-live", "case": "positive 2", "what": "Poll until the site is live, with a URL", "as": "reviewer", "tool": "hosting_push_status", "args": { "name": "reviewer-demo" }, "poll": { "until": "\"status\":\"(live|failed)\"", "every_s": 10, "timeout_s": 900 }, "expect": { "failed": false, "match": "\"status\":\"live\".*\"url\":\"https://" } },
+    { "id": "p3", "case": "positive 3", "what": "List my fleet", "as": "reviewer", "tool": "fleet_list", "expect": { "failed": false } },
+    { "id": "p4", "case": "positive 4", "what": "List my rentals", "as": "reviewer", "tool": "list_rentals", "expect": { "failed": false } },
+    { "id": "p5", "case": "positive 5", "what": "Find GPU offers, without renting", "as": "reviewer", "tool": "gpu_offers", "args": { "limit": 3 }, "capture": { "offer": "\"id\":\\s*\"([^\"]+)\"" }, "expect": { "failed": false, "match": "\"offers\"" } },
+
+    { "id": "n1", "case": "negative 1", "what": "Rent a GPU without a confirmed charge: refused", "as": "reviewer", "tool": "rent_gpu", "args": { "offer_id": "${offer}", "ssh_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReviewRunPlaceholderNotARealKeyxxxxxxxxxxxxxxx review", "confirm_charge": false }, "expect": { "failed": true, "match": "Not rented" } },
+    { "id": "n1-none", "case": "negative 1", "what": "No GPU rental exists afterwards", "as": "reviewer", "tool": "gpu_rentals", "expect": { "failed": false, "match": "^\\s*\\[\\s*\\]\\s*$" } },
+    { "id": "n2", "case": "negative 2", "what": "Ban a node without operator rights: refused", "as": "reviewer", "tool": "network_ban", "args": { "node": "zzzzzzzz", "reason": "review run: must be refused" }, "expect": { "failed": true, "match": "network operators only" } },
+
+    { "id": "iso-list", "what": "Another account does not see the reviewer's site", "as": "other", "tool": "hosting_pushes", "expect": { "failed": false, "not_match": "reviewer-demo" } },
+    { "id": "iso-status", "what": "Another account cannot read the reviewer's site", "as": "other", "tool": "hosting_push_status", "args": { "name": "reviewer-demo" }, "expect": { "failed": true, "match": "no push named" } },
+    { "id": "iso-rm", "what": "Another account cannot delete the reviewer's site", "as": "other", "tool": "hosting_push_rm", "args": { "name": "reviewer-demo" }, "expect": { "failed": true, "match": "no push named" } },
+    { "id": "iso-still-there", "what": "The reviewer's site is still there afterwards", "as": "reviewer", "tool": "hosting_push_status", "args": { "name": "reviewer-demo" }, "expect": { "failed": false, "match": "\"name\":\"reviewer-demo\"" } },
+
+    { "id": "scope-write", "what": "A read-only grant cannot publish", "as": "readonly", "tool": "hosting_push", "args": { "name": "ro-demo", "node": "cloud", "files": [{ "path": "index.html", "text": "x" }] }, "expect": { "failed": true, "match": "unknown tool" } },
+    { "id": "scope-spend", "what": "A read-only grant cannot rent, even with the charge confirmed", "as": "readonly", "tool": "rent_gpu", "args": { "offer_id": "${offer}", "ssh_key": "ssh-ed25519 AAAA review", "confirm_charge": true }, "expect": { "failed": true, "match": "unknown tool" } },
+
+    { "id": "cleanup", "what": "Remove reviewer-demo again", "as": "reviewer", "tool": "hosting_push_rm", "args": { "name": "reviewer-demo" }, "cleanup": true }
+  ]
+}

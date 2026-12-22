@@ -5,10 +5,10 @@ name: openai-plugin
 
 on:
   pull_request:
-    paths: ["integrations/openai-plugin/**", "scripts/openai-plugin.mjs", ".github/workflows/openai-plugin.yml"]
+    paths: ["integrations/openai-plugin/**", "scripts/openai-plugin.mjs", "scripts/openai-plugin-review.mjs", "scripts/openai-plugin-review.test.mjs", ".github/workflows/openai-plugin.yml"]
   push:
     branches: [master]
-    paths: ["integrations/openai-plugin/**", "scripts/openai-plugin.mjs", ".github/workflows/openai-plugin.yml"]
+    paths: ["integrations/openai-plugin/**", "scripts/openai-plugin.mjs", "scripts/openai-plugin-review.mjs", "scripts/openai-plugin-review.test.mjs", ".github/workflows/openai-plugin.yml"]
   workflow_dispatch:
 
 permissions:
@@ -25,6 +25,9 @@ jobs:
           node-version: 24
       - run: node scripts/openai-plugin.mjs integrations/openai-plugin dist
       - run: unzip -t dist/*.zip
+      # The review runner itself (docs/openai-plugin.md, "Run the review checks"). The live run needs the
+      # reviewer account, so it is not run here.
+      - run: node --test scripts/openai-plugin-review.test.mjs
       - uses: actions/upload-artifact@v5
         with:
           name: openai-plugin
