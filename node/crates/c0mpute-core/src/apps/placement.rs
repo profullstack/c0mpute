@@ -71,6 +71,11 @@ pub struct HeldApp {
     /// read it (serde ignores the unknown field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal: Option<WalPos>,
+    /// The primary: what its write probe found wrong with the state
+    /// directory at start (issue 924). Additive like `wal`: older nodes
+    /// neither send nor read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_error: Option<String>,
     /// Primary: the snapshot its running state was restored from (absent
     /// when it started on an empty or its own kept volume, and from nodes
     /// older than this field). What [`contests`] compares against.
@@ -600,6 +605,7 @@ mod tests {
             wal: None,
             base: None,
             tenure: None,
+            state_error: None,
         }
     }
 

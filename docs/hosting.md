@@ -93,7 +93,10 @@ settled, the default counts announcements for filling, as every version before d
 - **Dropping.** A node lets a surplus copy go only when at least three other holders
   prove their copy to it at that moment, and each of them has passed its challenges at
   3 or more separate times over at least 6 hours. A surplus copy therefore stays for at
-  least 6 hours after it appears.
+  least 6 hours after it appears. These checks run in the background, a few sites at a
+  time: a repair pass starts the copies it has to take first and never waits on
+  another node before they are under way, so a node holding many surplus copies
+  still takes a new site's copy within a pass or two (about a minute).
 - **Relays.** A peer with no copy can pass a challenge by fetching the chunk from a real
   holder while it is being asked. If the holder it fetches from is the challenger, the
   challenger sees the chunk being read from its own store during the challenge and does

@@ -783,7 +783,231 @@ pub fn restore_args(app_id: &str) -> Vec<String> {
         "-C".into(),
         "/restore".into(),
         "--strip-components=1".into(),
+        // Owners as the numbers the snapshot recorded: a name is not looked
+        // up in the helper's own /etc/passwd, where it can mean another uid.
+        "--numeric-owner".into(),
     ]
+}
+
+/// Owner and permission bits of a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirMeta {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+fn tar_octal(field: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(field).ok()?;
+    let s = s.trim_matches(|c| c == '\0' || c == ' ');
+    u64::from_str_radix(s, 8).ok()
+}
+
+/// The owner and mode of the state directory itself, from the first header
+/// of its snapshot tar. `docker cp` writes the directory as the first entry
+/// (`data/`); unpacking with `--strip-components=1` drops that entry, so the
+/// volume's own directory would stay root-owned, and an app that runs as
+/// another user could not create a file in it (issue 924). None when the
+/// first entry is not a plain top-level directory header (an extended
+/// header, numbers too large for the octal fields): the caller then leaves
+/// the owner to [`prepare_state_dir`]'s other rule.
+pub fn tar_top_dir(header: &[u8]) -> Option<DirMeta> {
+    if header.len() < 512 || header[156] != b'5' {
+        return None;
+    }
+    let name = header[..100].split(|b| *b == 0).next()?;
+    let name = name.strip_suffix(b"/").unwrap_or(name);
+    if name.is_empty() || name.contains(&b'/') {
+        return None;
+    }
+    Some(DirMeta {
+        uid: u32::try_from(tar_octal(&header[108..116])?).ok()?,
+        gid: u32::try_from(tar_octal(&header[116..124])?).ok()?,
+        mode: (tar_octal(&header[100..108])? & 0o7777) as u32,
+    })
+}
+
+/// The contents of the first entry of a tar, when it is a regular file of at
+/// most 1 MiB (what `docker cp container:/etc/passwd -` writes).
+pub fn tar_first_file(tar: &[u8]) -> Option<String> {
+    if tar.len() < 512 || !matches!(tar[156], b'0' | 0) {
+        return None;
+    }
+    let size = usize::try_from(tar_octal(&tar[124..136])?).ok()?;
+    if size > 1 << 20 {
+        return None;
+    }
+    let body = tar.get(512..512 + size)?;
+    Some(String::from_utf8_lossy(body).into_owned())
+}
+
+/// Does `Config.User` need the image's `/etc/passwd` or `/etc/group` to
+/// become numbers? Not when it is empty (root) or `uid:gid` in digits.
+pub fn user_needs_lookup(spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return false;
+    }
+    match spec.split_once(':') {
+        Some((u, g)) => u.parse::<u32>().is_err() || g.parse::<u32>().is_err(),
+        // A bare uid takes its group from /etc/passwd when it is listed there.
+        None => true,
+    }
+}
+
+/// An image's `Config.User` (`node`, `1000`, `1000:1000`, `node:staff`) as
+/// uid and gid, the way docker resolves it against the image's own
+/// `/etc/passwd` and `/etc/group`. None for an empty user (root, nothing to
+/// do) and for a name those files do not list.
+pub fn resolve_user(spec: &str, passwd: &str, group: &str) -> Option<(u32, u32)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let (user, grp) = match spec.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (spec, None),
+    };
+    // name:x:uid:gid:...
+    let entries = || {
+        passwd.lines().filter_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next()?;
+            let (uid, gid) = (f.nth(1)?.parse::<u32>().ok()?, f.next()?.parse::<u32>().ok()?);
+            Some((name, uid, gid))
+        })
+    };
+    let (uid, primary) = match user.parse::<u32>() {
+        // A uid /etc/passwd does not list runs with group 0.
+        Ok(uid) => (uid, entries().find(|e| e.1 == uid).map(|e| e.2).unwrap_or(0)),
+        Err(_) => entries().find(|e| e.0 == user).map(|e| (e.1, e.2))?,
+    };
+    let gid = match grp {
+        None => primary,
+        Some(g) => match g.parse::<u32>() {
+            Ok(gid) => gid,
+            // name:x:gid:members
+            Err(_) => group.lines().find_map(|l| {
+                let mut f = l.split(':');
+                (f.next()? == g).then(|| f.nth(1)?.parse::<u32>().ok()).flatten()
+            })?,
+        },
+    };
+    Some((uid, gid))
+}
+
+/// The shell lines that give a state volume's own directory (mounted at
+/// `/restore` in the helper) its owner: first what the snapshot recorded for
+/// it, then, when it is still root's and the app runs as another user, that
+/// user. Only numbers go into the script. None: nothing to do.
+pub fn state_dir_script(meta: Option<DirMeta>, user: Option<(u32, u32)>) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(m) = meta {
+        lines.push(format!("chown {}:{} /restore && chmod {:o} /restore", m.uid, m.gid, m.mode));
+    }
+    if let Some((uid, gid)) = user.filter(|(uid, _)| *uid != 0) {
+        lines.push(format!("if [ \"$(stat -c %u /restore)\" = 0 ]; then chown {uid}:{gid} /restore; fi"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The file the write probe creates and removes in the state directory.
+pub const WRITE_PROBE_FILE: &str = ".c0mpute-write-probe";
+
+/// The helper `docker run` argv over an app's state volume (mounted at
+/// `/restore`, no network), as `user` when given, running `script`.
+pub fn state_helper_args(app_id: &str, user: Option<(u32, u32)>, script: &str) -> Vec<String> {
+    let mut a: Vec<String> = vec![
+        "run".into(),
+        "--rm".into(),
+        "--network".into(),
+        "none".into(),
+        "--label".into(),
+        format!("{LABEL}.restore={app_id}"),
+    ];
+    if let Some((uid, gid)) = user {
+        a.push("--user".into());
+        a.push(format!("{uid}:{gid}"));
+    }
+    a.extend([
+        "--volume".into(),
+        format!("{}:/restore", volume_name(app_id)),
+        RESTORE_HELPER.into(),
+        "sh".into(),
+        "-c".into(),
+        script.into(),
+    ]);
+    a
+}
+
+/// The uid and gid the app's (created) container runs as, when that is not
+/// root: its `Config.User` (the image's `USER`), resolved against the
+/// container's own `/etc/passwd` and `/etc/group` when it is a name.
+async fn container_user(app_id: &str) -> Option<(u32, u32)> {
+    let name = container_name(app_id);
+    let out = docker(
+        &["inspect".into(), "--format".into(), "{{.Config.User}}".into(), name.clone()],
+        None,
+        Duration::from_secs(20),
+    )
+    .await
+    .ok()?;
+    let spec = String::from_utf8_lossy(&out).trim().to_string();
+    if spec.is_empty() {
+        return None;
+    }
+    let (mut passwd, mut group) = (String::new(), String::new());
+    if user_needs_lookup(&spec) {
+        for (file, into) in [("/etc/passwd", &mut passwd), ("/etc/group", &mut group)] {
+            if let Ok(tar) = docker(&["cp".into(), format!("{name}:{file}"), "-".into()], None, Duration::from_secs(30)).await {
+                *into = tar_first_file(&tar).unwrap_or_default();
+            }
+        }
+    }
+    resolve_user(&spec, &passwd, &group).filter(|(uid, _)| *uid != 0)
+}
+
+/// Before a stateful app's container starts (it is created, so its volume
+/// exists): make the state directory itself belong to who the snapshot says
+/// (`meta`), or to the user the container runs as when it is still root's,
+/// then check that user can create a file in it. Returns what is wrong when
+/// it cannot, for `apps status`; None when it can, or when nothing could be
+/// checked (the app runs as root, or the helper did not run). Never fails
+/// the start: an app that only reads its state still serves.
+pub async fn prepare_state_dir(app_id: &str, state_path: &str, meta: Option<DirMeta>) -> Option<String> {
+    let user = container_user(app_id).await;
+    if meta.is_none() && user.is_none() {
+        return None;
+    }
+    if !image_present(RESTORE_HELPER).await
+        && let Err(e) = pull(RESTORE_HELPER).await
+    {
+        tracing::warn!(app = %app_id, err = %format!("{e:#}"), "apps: no helper image to check the state directory's owner");
+        return None;
+    }
+    if let Some(script) = state_dir_script(meta, user)
+        && let Err(e) = docker(&state_helper_args(app_id, None, &script), None, Duration::from_secs(60)).await
+    {
+        tracing::warn!(app = %app_id, err = %format!("{e:#}"), "apps: could not set the state directory's owner");
+    }
+    let (uid, gid) = user?;
+    let probe = format!("f=/restore/{WRITE_PROBE_FILE}; : > \"$f\" && rm -f \"$f\"");
+    match docker(&state_helper_args(app_id, Some((uid, gid)), &probe), None, Duration::from_secs(60)).await {
+        Ok(_) => None,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            // Only a refusal by the filesystem is a finding; a helper that
+            // could not run says nothing about the directory.
+            if !(msg.contains("Permission denied") || msg.contains("Read-only file system")) {
+                tracing::warn!(app = %app_id, err = %msg, "apps: the state write probe did not run");
+                return None;
+            }
+            tracing::warn!(app = %app_id, uid, gid, path = %state_path, "apps: the app's user cannot write to its state directory");
+            Some(format!(
+                "state directory {state_path} is not writable by the user the app runs as (uid {uid}, gid {gid}): it cannot create files there, so writes fail (a database cannot make its journal)"
+            ))
+        }
+    }
 }
 
 /// Put a state tar back into the app's (fresh) state volume before its
@@ -792,9 +1016,12 @@ pub fn restore_args(app_id: &str) -> Vec<String> {
 /// filesystem to copy into ("destination must be a directory"). Docker
 /// leaves a non-empty named volume alone when the app container mounts it,
 /// so the app starts on exactly this state.
+///
+/// Returns the owner and mode the snapshot recorded for the state directory
+/// itself ([`tar_top_dir`]); [`prepare_state_dir`] puts them on the volume.
 pub async fn restore_state(
     app_id: &str, store: &ChunkStore, key: &[u8; 32], index: &snapshot::Index,
-) -> Result<()> {
+) -> Result<Option<DirMeta>> {
     use std::process::Stdio;
     if !image_present(RESTORE_HELPER).await {
         pull(RESTORE_HELPER).await.context("pull the restore helper image")?;
@@ -804,11 +1031,43 @@ pub async fn restore_state(
         .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
         .kill_on_drop(true).spawn().context("start snapshot restore")?;
     let stdin = child.stdin.take().context("snapshot restore stdin")?;
-    snapshot::load_into(store, key, index, stdin).await?;
+    let mut stdin = HeadTee { inner: stdin, head: Vec::with_capacity(512) };
+    snapshot::load_into(store, key, index, &mut stdin).await?;
+    let meta = tar_top_dir(&stdin.head);
+    drop(stdin);
     let status = tokio::time::timeout(Duration::from_secs(300), child.wait()).await
         .context("finish snapshot restore")??;
     if !status.success() { bail!("snapshot restore exited with {status}"); }
-    Ok(())
+    Ok(meta)
+}
+
+/// A writer that also keeps the first 512 bytes written through it (the
+/// first tar header of a state snapshot).
+struct HeadTee<W> {
+    inner: W,
+    head: Vec<u8>,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for HeadTee<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        let polled = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &polled {
+            let want = 512usize.saturating_sub(this.head.len()).min(*n);
+            this.head.extend_from_slice(&buf[..want]);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 pub async fn logs(app_id: &str, tail: u32) -> Result<String> {
@@ -1104,7 +1363,88 @@ mod tests {
         ));
         assert!(pair("--network", "none"), "the helper has no network");
         assert!(a.iter().any(|x| x == RESTORE_HELPER) && RESTORE_HELPER.contains("@sha256:"));
-        assert_eq!(a.last().unwrap(), "--strip-components=1");
+        assert!(a.iter().any(|x| x == "--strip-components=1"));
+        assert_eq!(a.last().unwrap(), "--numeric-owner", "owners are restored as numbers");
+    }
+
+    /// A ustar header as `docker cp` writes it.
+    fn tar_header(name: &str, kind: u8, mode: u32, uid: u32, gid: u32, size: usize) -> Vec<u8> {
+        let mut h = vec![0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+        h[108..116].copy_from_slice(format!("{uid:07o}\0").as_bytes());
+        h[116..124].copy_from_slice(format!("{gid:07o}\0").as_bytes());
+        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        h[156] = kind;
+        h[257..262].copy_from_slice(b"ustar");
+        h
+    }
+
+    #[test]
+    fn the_state_directory_owner_is_read_from_the_snapshot() {
+        // Issue 924: /data owned by node (1000), mode 0750, is the first entry.
+        let h = tar_header("data/", b'5', 0o40750, 1000, 1000, 0);
+        assert_eq!(tar_top_dir(&h), Some(DirMeta { uid: 1000, gid: 1000, mode: 0o750 }));
+        // Not a directory, not the top directory, too short, or numbers that
+        // are not octal text (a base-256 uid): nothing is guessed.
+        assert_eq!(tar_top_dir(&tar_header("data/f", b'0', 0o644, 1000, 1000, 3)), None);
+        assert_eq!(tar_top_dir(&tar_header("data/sub/", b'5', 0o755, 1000, 1000, 0)), None);
+        assert_eq!(tar_top_dir(&tar_header("PaxHeaders/x", b'x', 0o644, 0, 0, 10)), None);
+        assert_eq!(tar_top_dir(&h[..500]), None);
+        let mut big = h.clone();
+        big[108] = 0x80;
+        assert_eq!(tar_top_dir(&big), None);
+    }
+
+    #[test]
+    fn image_users_resolve_like_docker() {
+        let passwd = "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000::/home/node:/bin/sh\nweb:x:33:34::/var/www:/bin/false\n";
+        let group = "root:x:0:\nstaff:x:50:node\nnode:x:1000:\n";
+        assert_eq!(resolve_user("", passwd, group), None);
+        assert_eq!(resolve_user("node", passwd, group), Some((1000, 1000)));
+        assert_eq!(resolve_user("web", passwd, group), Some((33, 34)));
+        assert_eq!(resolve_user("1000", passwd, group), Some((1000, 1000)));
+        assert_eq!(resolve_user("4242", passwd, group), Some((4242, 0)), "an unlisted uid runs with group 0");
+        assert_eq!(resolve_user("1000:50", "", ""), Some((1000, 50)));
+        assert_eq!(resolve_user("node:staff", passwd, group), Some((1000, 50)));
+        assert_eq!(resolve_user("nobody", passwd, group), None, "an unknown name is not guessed");
+        assert_eq!(resolve_user("node:wheel", passwd, group), None);
+        assert_eq!(resolve_user("root", passwd, group), Some((0, 0)));
+        assert!(!user_needs_lookup("") && !user_needs_lookup("1000:1000"));
+        assert!(user_needs_lookup("node") && user_needs_lookup("1000") && user_needs_lookup("1000:staff"));
+    }
+
+    #[test]
+    fn passwd_is_read_from_a_docker_cp_tar() {
+        let body = b"node:x:1000:1000::/home/node:/bin/sh\n";
+        let mut tar = tar_header("passwd", b'0', 0o644, 0, 0, body.len());
+        tar.extend_from_slice(body);
+        tar.resize(2048, 0);
+        assert_eq!(tar_first_file(&tar).as_deref(), Some(std::str::from_utf8(body).unwrap()));
+        assert_eq!(tar_first_file(&tar_header("etc/", b'5', 0o755, 0, 0, 0)), None);
+        assert_eq!(tar_first_file(&tar_header("passwd", b'0', 0o644, 0, 0, 4096)), None, "truncated");
+    }
+
+    #[test]
+    fn the_state_directory_gets_its_owner_back() {
+        // What the snapshot recorded comes first; a directory still root's
+        // then goes to the user the app runs as. Only numbers are written.
+        let s = state_dir_script(Some(DirMeta { uid: 1000, gid: 1000, mode: 0o750 }), Some((1000, 1000))).unwrap();
+        let mut lines = s.lines();
+        assert_eq!(lines.next(), Some("chown 1000:1000 /restore && chmod 750 /restore"));
+        assert_eq!(lines.next(), Some("if [ \"$(stat -c %u /restore)\" = 0 ]; then chown 1000:1000 /restore; fi"));
+        // An app that runs as root and has no snapshot: nothing to do.
+        assert_eq!(state_dir_script(None, None), None);
+        assert_eq!(state_dir_script(None, Some((0, 0))), None);
+        // A fresh volume for a non-root app: only the conditional chown.
+        assert!(state_dir_script(None, Some((1000, 1000))).unwrap().starts_with("if ["));
+
+        let a = state_helper_args("abc", Some((1000, 1000)), "true");
+        let pair = |k: &str, v: &str| a.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(pair("--network", "none") && pair("--user", "1000:1000"));
+        assert!(pair("--volume", &format!("{}:/restore", volume_name("abc"))));
+        assert_eq!(&a[a.len() - 3..], ["sh", "-c", "true"]);
+        assert!(!state_helper_args("abc", None, "true").iter().any(|x| x == "--user"));
     }
 
     #[test]

@@ -57,8 +57,11 @@ pub struct DeployOptions {
     pub millicpus: u32,
     pub replicas: u8,
     pub domains: Vec<String>,
-    /// Peer ids allowed to hold the app (empty = any apps node).
+    /// Peer ids allowed to hold the app. Empty keeps the list the app
+    /// already has (a first deploy: any apps node), see [`deploy_hosts`].
     pub hosts: Vec<String>,
+    /// Any apps node may hold it (`--any`): clears a list the app has.
+    pub any_host: bool,
     pub wait: Duration,
     /// Which key signs (`--key`).
     pub key: KeyChoice,
@@ -272,6 +275,7 @@ pub async fn deploy(opts: DeployOptions, unlock: Unlock<'_>) -> Result<AppRecord
     // A move: the machine-owned app is set aside (it keeps running under its
     // own id until it is destroyed) and its secret env carries over.
     let first_here = st.record.is_none();
+    let prev_here = st.record.clone();
     let moved_from = st.record.take().filter(|r| !owner.owns(r));
     let legacy = moved_from.as_ref().map(|r| OwnerState {
         secrets: st.secrets.clone(),
@@ -282,6 +286,25 @@ pub async fn deploy(opts: DeployOptions, unlock: Unlock<'_>) -> Result<AppRecord
     let secrets = plan_secrets(&mut st, &owner, &opts.name, opts.state_path.is_some());
 
     let (_sup, h, apps) = owner_node(&owner).await?;
+    // A redeploy keeps the host list the app has (narrowed earlier with
+    // `apps hosts`, perhaps from another machine) unless this one names
+    // hosts or asks for any: a rebuild must not move the app by accident.
+    let hosts = if opts.any_host || !opts.hosts.is_empty() {
+        deploy_hosts(&opts.hosts, opts.any_host, None)
+    } else {
+        let id = owner.app_id(&opts.name);
+        let live = apps.lookup_record(&id).await;
+        let prev = newest(live.into_iter().chain(prev_here), &id).or_else(|| moved_from.clone());
+        let hosts = deploy_hosts(&opts.hosts, false, prev.as_ref());
+        if !hosts.is_empty() {
+            eprintln!(
+                "note: keeping the host list {} already has ({} peer(s)); pass --host to replace it or --any to let any apps node hold it",
+                opts.name,
+                hosts.len()
+            );
+        }
+        hosts
+    };
     // Deploying an account-owned app from a machine that never deployed it:
     // never quietly drop the secret env another machine set.
     if first_here
@@ -373,7 +396,7 @@ pub async fn deploy(opts: DeployOptions, unlock: Unlock<'_>) -> Result<AppRecord
         millicpus: opts.millicpus,
         replicas: opts.replicas,
         domains: opts.domains.clone(),
-        hosts: opts.hosts.clone(),
+        hosts,
     };
     let rec = AppRecord::sign(keypair, spec, seq)?;
     if let Some(s) = &secrets {
@@ -825,6 +848,20 @@ fn require_owner(rec: &AppRecord, owner: &AppOwner) -> Result<()> {
     Ok(())
 }
 
+/// The host list a deploy signs: none with `any` (any apps node), else the
+/// hosts asked for, else the ones the app's current record has (`prev`; a
+/// deleted app has none to keep). Before this a deploy without `--host`
+/// signed an empty list and so widened a narrowed app to every node.
+pub fn deploy_hosts(asked: &[String], any: bool, prev: Option<&AppRecord>) -> Vec<String> {
+    if any {
+        return Vec::new();
+    }
+    if !asked.is_empty() {
+        return asked.to_vec();
+    }
+    prev.filter(|r| !r.deleted).map(|r| r.hosts.clone()).unwrap_or_default()
+}
+
 /// The newest of the records that verify (the gateway's and this machine's).
 fn newest(candidates: impl IntoIterator<Item = AppRecord>, app_id: &str) -> Option<AppRecord> {
     candidates
@@ -1056,6 +1093,7 @@ impl AppSection {
             replicas: self.replicas,
             domains: self.domains.clone(),
             hosts: self.hosts.clone(),
+            any_host: false,
             wait,
             key: KeyChoice::Auto,
             moving: false,
@@ -1239,6 +1277,28 @@ mod tests {
     }
 
     #[test]
+    fn a_redeploy_keeps_the_host_list_unless_told_otherwise() {
+        use super::super::record::tests::spec;
+        let a = account(7);
+        let mut sp = spec("api");
+        sp.hosts = peers(2);
+        let narrowed = AppRecord::sign(&a.keypair, sp, 10).unwrap();
+        // Issue 924: no --host on a redeploy used to sign an empty list.
+        assert_eq!(deploy_hosts(&[], false, Some(&narrowed)), narrowed.hosts);
+        // --host replaces it, --any clears it.
+        let other = peers(3)[2..].to_vec();
+        assert_eq!(deploy_hosts(&other, false, Some(&narrowed)), other);
+        assert!(deploy_hosts(&[], true, Some(&narrowed)).is_empty());
+        assert!(deploy_hosts(&other, true, Some(&narrowed)).is_empty());
+        // A first deploy, an app open to any node, a deleted app: nothing to keep.
+        assert!(deploy_hosts(&[], false, None).is_empty());
+        let open = AppRecord::sign(&a.keypair, spec("api"), 11).unwrap();
+        assert!(deploy_hosts(&[], false, Some(&open)).is_empty());
+        let tomb = AppRecord::tombstone(&a.keypair, &narrowed, 12).unwrap();
+        assert!(deploy_hosts(&[], false, Some(&tomb)).is_empty());
+    }
+
+    #[test]
     fn secrets_to_reseal_come_from_this_machine_when_they_match() {
         use super::super::record::tests::spec;
         let a = account(7);
@@ -1283,6 +1343,7 @@ mod tests {
             sync_state: None,
             snapshot: None,
             behind_secs: None,
+            state_error: None,
         };
         // All good: holders have the secrets, the image lives elsewhere too.
         assert!(handoff_problems(&[h("12D3KooWaaaaaaaa", true)], Some(2), "api").is_empty());

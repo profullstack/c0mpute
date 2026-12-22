@@ -1245,10 +1245,15 @@ enum AppsCmd {
         /// `_c0mpute-app.<domain>` = `app=<app_id>`.
         #[arg(long = "domain")]
         domains: Vec<String>,
-        /// Peer id allowed to hold and run the app (repeatable). Without it
-        /// any apps node may, and every holder receives the app's secrets.
+        /// Peer id allowed to hold and run the app (repeatable): replaces
+        /// the app's host list. Without it a redeploy keeps the list the app
+        /// has; a first deploy lets any apps node hold it, and every holder
+        /// receives the app's secrets.
         #[arg(long = "host")]
         hosts: Vec<String>,
+        /// Let any apps node hold the app: clears a host list it has.
+        #[arg(long, conflicts_with = "hosts")]
+        any: bool,
         /// Give up waiting for a healthy primary after this many seconds.
         #[arg(long, default_value_t = 600)]
         wait_secs: u64,
@@ -5736,6 +5741,7 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
             replicas,
             domains,
             hosts,
+            any,
             wait_secs,
             key,
             move_to_account,
@@ -5763,6 +5769,7 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
                     replicas: c0mpute_core::apps::record::DEFAULT_REPLICAS,
                     domains: vec![],
                     hosts: vec![],
+                    any_host: false,
                     wait,
                     key: Default::default(),
                     moving: false,
@@ -5808,7 +5815,14 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
                 opts.replicas = r;
             }
             opts.domains.extend(domains);
-            opts.hosts.extend(hosts);
+            // `--host` replaces the manifest's list too; `--any` clears both.
+            if !hosts.is_empty() {
+                opts.hosts = hosts;
+            }
+            if any {
+                opts.hosts.clear();
+            }
+            opts.any_host = any;
             opts.wait = wait;
             let rec = deploy::deploy(opts, &app_owner::unlock).await?;
             println!("{}", rec.app_id);

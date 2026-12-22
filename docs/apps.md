@@ -131,11 +131,11 @@ NODE_ENV = "production"
 | Image | `docker build`, then `docker save` and gzip, published as a hosting site signed by the owner (three copies, no registry). Or a digest-pinned registry image (`--pull`). Max 1 GiB gzipped. |
 | Placement | Every `apps` node gossips what it holds every 10 s on `c0mpute/apps/v1`. Every node computes the same holders by rendezvous hashing over the live nodes with room. Holders keep their copy, the shortfall is filled, and the surplus lowest-ranked standby lets go. |
 | Primary | **Stateful app** (`state` set): one holder runs the container. A live holder claiming primary keeps it (sticky). When two claim it, the higher `(epoch, rank)` wins and the other stops. With no claimant for 35 s, the ready holder with the newest snapshot promotes itself at `epoch + 1`, after it has asked the quiet primary directly and got no answer (a primary that only dropped off gossip keeps the app). A standby that knows it is more than 2 minutes (or 3 snapshot intervals) behind the last snapshot announced keeps trying to fetch it for up to 4 TTLs before it promotes on what it has. A healthy primary does not step down to a node that just took the app over from an older snapshot: it claims the next epoch and the other one stops. **Stateless app** (no `state`): there is nothing to diverge, so every holder that has the image, the secrets and the egress guard runs it at once (all `replicas` copies serve). Every held copy already reserves its `memory_mb`, so this needs no extra room. |
-| State | Every `snapshot_secs` the primary pauses the container for a crash-consistent copy, streams the tar into 1 MiB pieces encrypted with the app key using AES-256-GCM, then unpauses it. Pieces are convergent, so unchanged pieces are the same chunks and standbys pull only what changed. The primary keeps each superseded snapshot for at least 5 minutes, so a slow standby can finish fetching it. On failover the new primary restores the newest snapshot. **Recovery point = one snapshot interval**, when standbys are keeping up: `apps status` shows each copy's snapshot and warns about a standby that is behind. A container left paused with no snapshot running (a node restarted mid-snapshot) is resumed by its node after two failed health probes. |
+| State | Every `snapshot_secs` the primary pauses the container for a crash-consistent copy, streams the tar into 1 MiB pieces encrypted with the app key using AES-256-GCM, then unpauses it. Pieces are convergent, so unchanged pieces are the same chunks and standbys pull only what changed. The primary keeps each superseded snapshot for at least 5 minutes, so a slow standby can finish fetching it. On failover the new primary restores the newest snapshot. **Recovery point = one snapshot interval**, when standbys are keeping up: `apps status` shows each copy's snapshot and warns about a standby that is behind. A container left paused with no snapshot running (a node restarted mid-snapshot) is resumed by its node after two failed health probes. Files come back with the numeric owners and modes they had, and so does the state directory itself (see [Who owns the state directory](#who-owns-the-state-directory)). |
 | Secrets | Secret env plus the app key travel sealed to each holder's X25519 key, as `Seal` gossip and straight to the holder over the `apps.seal` RPC (a holder outside the sender's gossip mesh still gets them). Every holder announces whether it has the secrets its record names; whoever has them seals them to every holder that says it lacks them, new or old: the owner's CLI while it runs, every holder that has them, and the c0mpute worker on the machine the app was deployed from (it reads `<data_dir>/apps/owner/*.json`), so a holder that missed them heals without a redeploy and the owner's CLI can exit. A holder takes a seal from anyone, because what opens must hash to the record's signed `secrets_hash`, which covers the 32-byte app key: only someone who already has the secrets can produce it. The record carries only their blake3. `c0mpute apps reseal <app>` (owner) pushes them to every holder now. |
 | Updates | A worker that re-executes (an update or a restart) within the node TTL keeps the apps it ran as primary: their containers are adopted, not killed, so a release does not restart every app on every node. A redeploy whose image or secrets have not reached a holder yet leaves the old version running there, probed and snapshotted, until the new one can start. |
 | Health | A primary that passed a health probe and then fails 6 in a row (about 30 s) hands over when a standby could run the current version now (image loaded, secrets in hand): it stops, says it is not ready for a few TTLs, and the standby is elected at `epoch + 1` with the usual fencing. An app that never comes up healthy (a broken version) is not moved around. |
-| Redundancy | `apps status`, `apps ls` and `apps deploy` warn when fewer nodes can hold the app than its `replicas` (its host list, intersected with live apps nodes that have room and accept its owner: a node at its `[apps] max_apps` cap has no room), when holders lack the secrets, and when only one holder can run it (no failover). `apps status` lists each holder with its version, image, secrets and newest snapshot, marks a standby that is behind (`BEHIND <seconds> s`), and warns when a failover to it would lose more than 2 minutes (or 3 snapshot intervals) of writes. |
+| Redundancy | `apps status`, `apps ls` and `apps deploy` warn when fewer nodes can hold the app than its `replicas` (its host list, intersected with live apps nodes that have room and accept its owner: a node at its `[apps] max_apps` cap has no room), when holders lack the secrets, and when only one holder can run it (no failover). `apps status` lists each holder with its version, image, secrets and newest snapshot, marks a standby that is behind (`BEHIND <seconds> s`), and warns when a failover to it would lose more than 2 minutes (or 3 snapshot intervals) of writes, and when the primary's state directory failed its write probe. |
 | Serving | Gateways forward over the `apps.http` libp2p RPC, so NAT'd holders work. A stateful app's requests go to its primary. A stateless app's requests are spread over every holder running the current version and passing its health probe, the others kept as failover. It is **sticky per visitor**, since an app with no `state` may still keep sessions in memory: the first request picks a holder by rendezvous hash of the visitor's address, the gateway sets a `c0mpute_app_aff` cookie (HttpOnly, SameSite=Lax, scoped to the app's path, one day) naming it, and later requests stay there while it serves the app. If it stops, the visitor moves once and the cookie is reset. The app never sees that cookie. Different visitors land on different holders. Failover: a holder that no longer runs the app is skipped, and one that cannot be reached is skipped for idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE), never for POST or PATCH, which may already have reached the app. Requests up to 700 KiB, responses up to 5 MiB, 15 s upstream timeout. WebSockets and streamed responses go another way: see [WebSockets and streamed responses](#websockets-and-streamed-responses). The app sees `X-Forwarded-For/Host/Proto` and `X-Forwarded-Prefix: /a/<id>`. |
 | Sandbox | `--cap-drop ALL` (plus CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER, NET_BIND_SERVICE), `no-new-privileges`, memory/CPU/pid limits, 64 MiB tmpfs `/tmp`, published on loopback only, no restart policy (the supervisor decides what runs). |
 | Network | On a root worker the container joins the `c0mpute-apps` network behind an egress guard: it reaches the public internet but not private, loopback, link-local (cloud metadata) or CGNAT addresses, and not the host. A non-root worker uses the same guard only when root installed it and attests it (see *Non-root workers* below); otherwise it runs no apps. |
@@ -224,6 +224,39 @@ database admits the app (same owner, or the app id in the database's
 `C0MPUTE_DB_CLIENTS`), the connecting node runs the app, and the epoch is the
 primary's. See [postgres.md](postgres.md#private-access-from-apps-on-c0mpute).
 
+## Who owns the state directory
+
+An image that runs as a user other than root (`USER node` in its Dockerfile)
+has to be able to create files in its state directory, not only rewrite the
+ones already there: SQLite makes a journal or `-wal` file next to the database
+for every write. Before a holder starts a stateful app it therefore does three
+things to the state volume:
+
+1. After a restore, the directory itself gets the owner and mode the snapshot
+   recorded for it (the first entry of the snapshot's tar). Snapshots taken by
+   older versions carry that entry too, so they restore correctly as well.
+2. If the directory is still owned by root and the container runs as another
+   user, it is given to that user. The user is the image's `USER`, resolved to
+   a uid and gid against the image's own `/etc/passwd` and `/etc/group`. This
+   covers a first start on a new volume and snapshots taken while the
+   directory was wrongly root-owned. A directory owned by any other user is
+   left as it is, and nothing below the directory is changed.
+3. A write probe creates and removes `.c0mpute-write-probe` in the directory
+   as that user (in a helper container with no network, before the app
+   starts). If the filesystem refuses, the app still starts, and
+   `c0mpute apps status` shows a warning naming the holder, the path and the
+   uid, because the health route usually keeps answering while every write
+   fails.
+
+Limits: an image whose `USER` is empty runs as root and is not probed, even if
+its entrypoint later drops to another user (the directory then has whatever
+owner the snapshot recorded). The probe uses the user's primary group only, so
+a directory writable through a supplementary group can warn although the app
+can write. The probe runs when the app starts on a holder, not continuously.
+Holders on a version before this one neither fix the owner nor report the
+probe; `docker exec -u 0 c0mpute-app-<id> chown <uid>:<gid> <state path>` on
+the holder is the workaround there.
+
 ## Changing where an app runs
 
 `c0mpute apps hosts` changes an app's host allowlist (and, with
@@ -239,6 +272,10 @@ c0mpute apps hosts api --set 12D3KooWa...,12D3KooWb...   # replace the list
 c0mpute apps hosts api --set 12D3KooWa...,12D3KooWb... --replicas 2
 c0mpute apps hosts api --any                             # any apps node (clears the list)
 ```
+
+`c0mpute apps deploy` leaves this list alone unless it is given `--host`
+(replace it) or `--any` (clear it), or `c0mpute.toml` has `hosts`. Before
+that, a redeploy without `--host` reset a narrowed app to any node.
 
 `--set` replaces the list, then `--remove` and `--add` apply; each peer is kept
 once, in order. A list that would end up empty is refused unless you say
@@ -490,7 +527,10 @@ the database still accepts writes.
   <peer-id>` (repeatable; `hosts = [...]` in `c0mpute.toml`) signs an allowlist
   into the record: holders seal secrets only to, and take snapshots only from,
   those peers, and nodes off the list never take a copy. Change the list
-  later with `c0mpute apps hosts` (no rebuild). Operators can likewise limit
+  later with `c0mpute apps hosts` (no rebuild). A redeploy without `--host`
+  (and with no `hosts` in `c0mpute.toml`) keeps the list the app has, so a
+  rebuild never widens it; `--host` replaces the list and
+  `c0mpute apps deploy ... --any` clears it. Operators can likewise limit
   whose apps they run with `[apps] owners`.
 - **Operators can read a running app.** The node running the container sees
   its memory and its state volume, as with any VPS host. Snapshots at rest on

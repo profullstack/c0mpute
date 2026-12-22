@@ -299,6 +299,10 @@ struct Local {
     /// Why this node last stopped the app itself (over its disk limit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// What the write probe found wrong with the state directory when this
+    /// node last started the app ([`runtime::prepare_state_dir`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_error: Option<String>,
     /// A streaming app ([`sock`]): the version a follower container runs
     /// here on (standby only).
     #[serde(skip)]
@@ -367,6 +371,7 @@ impl Local {
             standby_ready: false,
             cooloff_until: None,
             error: None,
+            state_error: None,
             follower_seq: None,
             follow_retry: Default::default(),
             followed: None,
@@ -422,6 +427,8 @@ impl Local {
                 (AppRole::Primary, Some(t)) => Some(now_secs().saturating_sub(t)),
                 _ => None,
             },
+            // Only the copy that runs it: a standby's last finding is stale.
+            state_error: (self.role == AppRole::Primary).then(|| self.state_error.clone()).flatten(),
         }
     }
 }
@@ -760,6 +767,10 @@ pub struct HolderState {
     /// `quorum`), or not (`async`, `potential`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_state: Option<String>,
+    /// The primary: its state directory failed the write probe at start (the
+    /// user the app runs as cannot create files in it), and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_error: Option<String>,
     /// The newest snapshot this copy holds, as `(epoch, n)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<(u64, u64)>,
@@ -792,6 +803,19 @@ fn behind_warnings(rec: &AppRecord, states: &[HolderState]) -> Vec<String> {
                     "standby {short} has no snapshot yet: a failover to it now would start from nothing (check its disk space and its connection to the primary)"
                 ),
             }
+        })
+        .collect()
+}
+
+/// A warning for each holder whose state directory failed the write probe:
+/// the health route keeps answering while every write fails.
+fn state_warnings(holders: &[HolderState]) -> Vec<String> {
+    holders
+        .iter()
+        .filter_map(|h| {
+            let why = h.state_error.as_ref()?;
+            let short: String = h.peer.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+            Some(format!("on holder {short}: {why}"))
         })
         .collect()
 }
@@ -835,6 +859,7 @@ fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<Holde
                 has_secrets: a.has_secrets || !rec.needs_secrets(),
                 healthy: a.healthy,
                 current: a.seq == rec.seq,
+                state_error: a.state_error.clone(),
                 peer: p,
             })
         })
@@ -1751,7 +1776,7 @@ impl Apps {
                         // resume it.
                         if runtime::paused(id).await.unwrap_or(false) {
                             match runtime::unpause(id).await {
-                                Ok(()) => warn!(app = %id, "apps: adopted a container that was left paused; resumed it"),
+                                Ok(()) => warn!(app = %id, "apps: adopted a container that was left paused; resumed it (a manual docker pause of an app container is undone the same way)"),
                                 Err(e) => warn!(app = %id, err = %e, "apps: adopted a container that was left paused and could not resume it"),
                             }
                         }
@@ -2961,7 +2986,7 @@ impl Apps {
         }
         match runtime::unpause(id).await {
             Ok(()) => {
-                warn!(app = %id, failed_probes = failed, "apps: the container was paused with no snapshot in flight; resumed it");
+                warn!(app = %id, failed_probes = failed, "apps: the container was paused with no snapshot of this node in flight; resumed it (a manual docker pause of an app container is undone the same way)");
                 if let Some(marker) = self.pause_marker(id) {
                     let _ = std::fs::remove_file(marker);
                 }
@@ -3226,6 +3251,7 @@ impl Apps {
                 .into_iter()
                 .chain(mine.clone())
                 .max_by_key(|s| s.order());
+            let mut restored_dir = None;
             let keep_volume = promote
                 || match (volume_epoch, &newest) {
                     (Some(v), Some(s)) => v >= s.epoch && v + 1 >= epoch,
@@ -3250,7 +3276,7 @@ impl Apps {
                     }
                     let index = self.local_index(m).await?;
                     let _ = runtime::remove_volume(id).await;
-                    runtime::restore_state(id, &self.0.store, &key, &index).await?;
+                    restored_dir = runtime::restore_state(id, &self.0.store, &key, &index).await?;
                     info!(app = %id, epoch = s.epoch, n = s.n, bytes = index.size, path = %state_path, "apps: state restored");
                     started_from = Some(Some(s));
                 } else {
@@ -3260,6 +3286,12 @@ impl Apps {
                 runtime::create(&rec, &secret_env, &create).await?;
             } else {
                 runtime::create(&rec, &secret_env, &create).await?;
+            }
+            // The volume's own directory belongs to who the snapshot says,
+            // or to the user the app runs as; then the write probe.
+            let state_error = runtime::prepare_state_dir(id, state_path, restored_dir).await;
+            if let Some(l) = self.0.local.write().await.get_mut(id) {
+                l.state_error = state_error;
             }
         } else {
             runtime::create(&rec, &secret_env, &create).await?;
@@ -3388,7 +3420,7 @@ impl Apps {
             // interval for ten hours (#896).
             if res.as_ref().err().is_some_and(found_orphan_pause) {
                 match runtime::unpause(&id).await {
-                    Ok(()) => warn!(app = %id, "apps: the container was paused with no snapshot in flight; resumed it"),
+                    Ok(()) => warn!(app = %id, "apps: the container was paused with no snapshot of this node in flight; resumed it (a manual docker pause of an app container is undone the same way)"),
                     Err(e) => warn!(app = %id, err = %e, "apps: the container is paused with no snapshot in flight and could not be resumed"),
                 }
             }
@@ -3778,6 +3810,7 @@ impl Apps {
         }
         let holder_states = holder_states(rec, view);
         warnings.extend(behind_warnings(rec, &holder_states));
+        warnings.extend(state_warnings(&holder_states));
         AppInfo {
             holder_states,
             redundancy,
@@ -4630,6 +4663,7 @@ mod tests {
             wal: None,
             base: None,
             tenure: None,
+            state_error: None,
         }
     }
 
@@ -4735,6 +4769,41 @@ mod tests {
                 (p.to_string(), n)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_failed_state_write_probe_shows_in_status() {
+        // Additive on the wire: absent from nodes that predate it, and not
+        // sent while there is nothing to say.
+        let old: HeldApp = serde_json::from_str(r#"{"app_id":"a","seq":1,"role":"standby","epoch":1}"#).unwrap();
+        assert_eq!(old.state_error, None);
+        assert!(!serde_json::to_string(&held(1, true, true)).unwrap().contains("state_error"));
+        let why = "state directory /data is not writable by the user the app runs as (uid 1000, gid 1000)";
+        let bad = HeldApp { role: AppRole::Primary, state_error: Some(why.into()), ..held(1, true, true) };
+        let back: HeldApp = serde_json::from_str(&serde_json::to_string(&bad).unwrap()).unwrap();
+        assert_eq!(back, bad);
+
+        let h = |peer: &str, state_error: Option<&str>| HolderState {
+            peer: peer.into(),
+            seq: 1,
+            role: AppRole::Primary,
+            epoch: 1,
+            ready: true,
+            has_secrets: true,
+            healthy: true,
+            current: true,
+            wal: None,
+            lag_bytes: None,
+            lag_ms: None,
+            sync_state: None,
+            snapshot: None,
+            behind_secs: None,
+            state_error: state_error.map(str::to_string),
+        };
+        // The health route passes, so the warning is the only sign.
+        assert!(state_warnings(&[h("12D3KooWgoodgoodgood", None)]).is_empty());
+        let w = state_warnings(&[h("12D3KooWabcdemhusn9U", Some(why)), h("12D3KooWgoodgoodgood", None)]);
+        assert_eq!(w, vec![format!("on holder emhusn9U: {why}")]);
     }
 
     #[test]
