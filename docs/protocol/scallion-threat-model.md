@@ -401,7 +401,8 @@ The numbers (5 s, 20 s) are judgment, not analysis, and have not been
 reviewed. They were 2 s and 7 s until a multi-host run showed 7 s cutting a
 circuit over a slow path whose relays had not vanished
 ([results](scallion-multihost-results.md)); a longer timeout trades
-detection time for fewer of those. Tested in one process (link spec, Tests).
+detection time for fewer of those. Tested in one process (link spec, Tests)
+and across three hosts of one operator (results page).
 
 **Circuit rotation.** A circuit takes new streams for 10 minutes after it is
 built (Tor's `MaxCircuitDirtiness`); later streams go on a fresh circuit,

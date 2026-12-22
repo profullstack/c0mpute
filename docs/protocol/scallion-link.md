@@ -77,8 +77,11 @@ This is what notices a hop that vanishes without closing its connections
 v3 a neighbour noticed only when it wrote to the dead hop and the write
 timed out (30 s at a relay, 20 s at the client), or when TCP gave up; a
 client that was only reading could wait until the circuit's idle timeout.
-Now each live neighbour notices within 20 s (plus the relay's 250 ms check)
-and the client hears through the hops between.
+Now each live relay next to it notices within 20 s (plus the relay's 250 ms
+check) and the client hears through the hops between; a client whose own
+guard vanished checks once per keepalive interval, so it notices within
+25 s. Across hosts: 19 to 25 s in all three positions
+([results](scallion-multihost-results.md)).
 
 What a keepalive is not:
 
@@ -573,8 +576,9 @@ denied". Results: [scallion-multihost-results.md](scallion-multihost-results.md)
 ## Not done
 
 Leak and chaos tests across independent operators (ours used three hosts
-of one operator), a multi-host run of the liveness window, the backoff,
-several exits or a hostile relay (tested in one process only),
+of one operator), a multi-host run that times the liveness window and the
+backoff or includes a hostile relay (tested in one process only; several
+exits and the keepalive were run across hosts on 2026-12-22),
 path-bias detection, verified family or
 ASN diversity, stream isolation by destination (isolation exists only by
 SOCKS credentials), padding or any traffic-analysis defence, a

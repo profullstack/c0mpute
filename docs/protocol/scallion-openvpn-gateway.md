@@ -415,8 +415,12 @@ Two faults the run found, both fixed in the same change:
    carry nothing, but it kept running until killed by hand. The helper now
    takes stop signals itself and stops `openvpn` first (SIGTERM, SIGKILL
    after 3 s). Rootless mode was not affected (`openvpn` keeps its user
-   there). If the helper itself is killed with SIGKILL as root, `openvpn`
-   can still be left behind.
+   there). Run again with the fixed build, as root, on the same host: no
+   `openvpn` process was left after `openvpn stop`, after the gateway was
+   killed with SIGKILL, or after SIGTERM sent straight to the helper (the
+   gateway then stops too, as it does whenever `openvpn` or the helper
+   exits). If the helper itself is killed with SIGKILL as root, `openvpn`
+   can still be left behind; that was not tried.
 2. **A refused profile still issued a certificate.** `profile --host` with
    a private address is refused (profiles are for public names), but the
    device certificate had already been issued and recorded, so `devices`
