@@ -1,5 +1,6 @@
 //! Auto Earn (bootstrap lib).
 pub mod adapter;
+pub mod adapters;
 pub mod broker;
 pub mod budget;
 pub mod config;
