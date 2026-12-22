@@ -65,7 +65,13 @@ SC_DEST_IP6=${SC_DEST_IP6:-2a0a:4cc0:0:232b:649d:e8ff:fe3e:5a73}
 SC_NIP_SUFFIX=${SC_NIP_SUFFIX:-152-53-47-37.nip.io}
 SC_V6_NAME=${SC_V6_NAME:-ipv6.google.com}
 SC_BIG_URL=${SC_BIG_URL:-"https://speed.cloudflare.com/__down?bytes=25000000"}
-SC_KILL_URL=${SC_KILL_URL:-"https://speed.cloudflare.com/__down?bytes=200000000"}
+# (speed.cloudflare.com answered 403 to anything over 50 MB on 2026-12-22,
+# and the kill tests then had nothing to kill a relay under.)
+SC_KILL_URL=${SC_KILL_URL:-"http://ipv4.download.thinkbroadband.com/200MB.zip"}
+# The server the client's account lives on. Since bandwidth billing the
+# client talks to it directly (allowance, usage reports), so its addresses
+# are expected among the client's sockets and are named in the result.
+SC_ACCOUNT_HOST=${SC_ACCOUNT_HOST:-c0mpute.com}
 SC_KILL_AFTER_BYTES=${SC_KILL_AFTER_BYTES:-1000000}
 SC_HTTP_EXPECT=${SC_HTTP_EXPECT:-301}
 SC_CLIENT_LOG=${SC_CLIENT_LOG:-"info,c0mpute_net::scallion_link=debug,c0mpute_net::scallion_socks=debug,libp2p_swarm=debug"}
@@ -407,9 +413,16 @@ t_leak() {
     result FAIL leak.no_dns_for_aaaa_only_name "$v6q packets name $SC_V6_NAME (other software on this host may have asked; check)"
   fi
   local relayips="" n; for n in "${NAMES[@]}"; do relayips+="${IP[$n]} "; done
-  local bad=""; for a in $remotes; do [[ " $relayips " == *" $a "* || $a == 127.0.0.1 ]] || bad+="$a "; done
+  # The account server is not a relay and not a destination: the client
+  # reports its usage there directly, outside any circuit.
+  local acctips; acctips=$(getent ahosts "$SC_ACCOUNT_HOST" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+  local bad="" acct=""
+  for a in $remotes; do
+    if [[ " $relayips " == *" $a "* || $a == 127.0.0.1 ]]; then continue; fi
+    if [[ " $acctips " == *" $a "* ]]; then acct+="$a "; else bad+="$a "; fi
+  done
   if [[ -z $bad ]]; then
-    result PASS leak.client_sockets_only_relays "remotes: $remotes"
+    result PASS leak.client_sockets_only_relays "remotes: $remotes${acct:+(of which the account server $SC_ACCOUNT_HOST, contacted directly for bandwidth accounting: $acct)}"
   else
     result FAIL leak.client_sockets_only_relays "non-relay remotes: $bad"
   fi
@@ -570,6 +583,92 @@ print(">".join(c[0]["path"]) if c else "")')
   fi
 }
 
+# Freeze a relay (SIGSTOP) in the middle of a transfer. Unlike a kill, the
+# frozen process closes nothing: its connections stay open and its kernel
+# keeps acknowledging what arrives, which is what the neighbours of a host
+# that lost power or fell off the network see for as long as TCP is
+# patient. Only the link keepalive (link protocol v3: a keepalive after 5 s
+# without sending, a link closed after 20 s without hearing) notices that.
+# The relay is thawed (SIGCONT) afterwards, not restarted.
+SC_FREEZE_MAX_SECS=${SC_FREEZE_MAX_SECS:-30}
+t_freeze() { # t_freeze ROLE(guard|middle|exit)
+  local role=$1
+  watch_start "freeze-$role" 80
+  local st=$OUT/freeze-$role.probe.json
+  rm -f "$st"
+  "$PROBE" --socks "$SOCKS" --url "$SC_KILL_URL" --status "$st" --timeout 90 >/dev/null 2>"$OUT/freeze-$role.probe.err" &
+  local bg=$!
+  local i got=0
+  for i in $(seq 240); do
+    got=$(pfield "$st" raw_bytes)
+    [[ ${got:-0} -ge $SC_KILL_AFTER_BYTES || $(pfield "$st" "done") == True ]] && break
+    sleep 0.25
+  done
+  if [[ ${got:-0} -lt $SC_KILL_AFTER_BYTES || $(pfield "$st" "done") == True ]]; then
+    result FAIL "chaos.freeze_$role" "the transfer was not under way: ${got:-0} bytes, outcome $(pfield "$st" outcome) $(pfield "$st" detail)"
+    kill "$bg" 2>/dev/null; wait "$bg" 2>/dev/null
+    watch_check "freeze-$role" "chaos.freeze_${role}_leaks_nothing"
+    return
+  fi
+  local p; p=$(client_status | python3 -c 'import json,sys
+s=json.load(sys.stdin)
+c=[c for c in s["socks"]["circuits"] if c["streams"]>0 and not c["retired"]] or s["socks"]["circuits"]
+print(">".join(c[0]["path"]) if c else "")')
+  local idx; case $role in guard) idx=1;; middle) idx=2;; exit) idx=3;; esac
+  local victim_peer; victim_peer=$(awk -F'>' -v i=$idx '{print $i}' <<<"$p")
+  local victim=""; local n; for n in "${NAMES[@]}"; do [[ ${PEER[$n]} == "$victim_peer" ]] && victim=$n; done
+  if [[ -z $victim ]]; then
+    result FAIL "chaos.freeze_$role" "no circuit to read the $role from: [$p]"
+    kill "$bg" 2>/dev/null; wait "$bg" 2>/dev/null
+    watch_check "freeze-$role" "chaos.freeze_${role}_leaks_nothing"
+    return
+  fi
+  local d; d=$(rdir "$victim")
+  local log_from; log_from=$(wc -l <"$OUT/client.log")
+  # Timed on this host's clock only: the relay hosts' clocks can be far off
+  # (one was 77 s behind on 2026-12-22). The signal lands between `before`
+  # and `after`, so the time since `before` is an upper bound on how long
+  # the application waited, and the time since `after` a lower bound.
+  local before after_sig
+  before=$(date +%s.%N)
+  on "${HOST[$victim]}" "kill -STOP \$(cat $d/pid)"
+  after_sig=$(date +%s.%N)
+  wait "$bg"; local rc=$?
+  tail -n "+$((log_from + 1))" "$OUT/client.log" >"$OUT/freeze-$role.client.log" 2>/dev/null
+  local last end outcome bytes d_last d_end
+  last=$(pfield "$st" last_byte); end=$(pfield "$st" end)
+  outcome=$(pfield "$st" outcome); bytes=$(pfield "$st" raw_bytes)
+  d_last=$(secs_between "$before" "$last"); d_end=$(secs_between "$before" "$end")
+  local d_end_min; d_end_min=$(secs_between "$after_sig" "$end")
+  local timing="$victim@${HOST[$victim]} frozen after $bytes bytes; the application saw the connection end between ${d_end_min}s and ${d_end}s after the freeze, last byte at most ${d_last}s after it (outcome $outcome; this host's clock)"
+  if [[ $rc != 0 && ( $outcome == eof || $outcome == error ) ]] && python3 -c "import sys; sys.exit(0 if float('$d_end') <= $SC_FREEZE_MAX_SECS else 1)" 2>/dev/null; then
+    result PASS "chaos.freeze_${role}_app_is_told" "$timing (limit ${SC_FREEZE_MAX_SECS}s)"
+  else
+    result FAIL "chaos.freeze_${role}_app_is_told" "$timing (limit ${SC_FREEZE_MAX_SECS}s)"
+  fi
+  local after; after=$(FETCH_TIMEOUT=25 fetch "http://after-freeze-$role.$TAG.$SC_NIP_SUFFIX/")
+  if [[ $after != rc=0* ]]; then
+    result PASS "chaos.freeze_${role}_then_refused" "$after"
+  else
+    result INFO "chaos.freeze_${role}_then_refused" "a path without $victim exists: $after"
+  fi
+  watch_check "freeze-$role" "chaos.freeze_${role}_leaks_nothing"
+  on "${HOST[$victim]}" "kill -CONT \$(cat $d/pid)"
+  local ok="" r t0 t1
+  t0=$(date +%s)
+  for i in $(seq 40); do
+    r=$(FETCH_TIMEOUT=20 fetch "http://thaw-$role-$i.$TAG.$SC_NIP_SUFFIX/")
+    [[ $r == *"http=$SC_HTTP_EXPECT"* ]] && { ok=1; break; }
+    sleep 5
+  done
+  t1=$(date +%s)
+  if [[ -n $ok ]]; then
+    result PASS "chaos.freeze_${role}_works_after_thaw" "ok in $((t1 - t0))s ($i tries), path $(named_path "$(newest_path)")"
+  else
+    result FAIL "chaos.freeze_${role}_works_after_thaw" "no success in $((t1 - t0))s: $r"
+  fi
+}
+
 # ------------------------------------------------------------------ netem ---
 
 ns_on() { on "$SC_NETNS_HOST" "$@"; }
@@ -710,6 +809,9 @@ case ${1:-all} in
     skip kill_middle || t_kill middle
     skip kill_guard || t_kill guard
     skip kill_exit || t_kill exit
+    skip freeze_middle || t_freeze middle
+    skip freeze_guard || t_freeze guard
+    skip freeze_exit || t_freeze exit
     skip netem || t_netem
     summary
     ;;

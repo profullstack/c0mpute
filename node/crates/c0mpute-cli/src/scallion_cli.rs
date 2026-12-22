@@ -591,10 +591,7 @@ async fn run_openvpn(cmd: OpenvpnCmd, config_path: &Path) -> Result<()> {
                 anyhow::bail!("{} exists; pass --force to overwrite it", out.display());
             }
             let pki = gateway::load_or_create_pki(&gateway::pki_dir(&dir))?;
-            let (device, record) = gateway::issue_device(&pki, &name, days)?;
-            let text = gateway::device_profile(&pki, &host, port, proto, &device)
-                .context("the profile needs the gateway's public DNS name or public address")?;
-            drop(device);
+            let (text, record) = gateway::issue_device_profile(&pki, &name, days, &host, port, proto)?;
             gateway::write_profile(&out, &text, force)?;
             println!("Wrote {} (mode 0600) for device \"{}\", valid {days} days.", out.display(), record.name);
             println!("  It dials {host} {} {port} and holds this device's private key: move it to the device", proto.as_str());
