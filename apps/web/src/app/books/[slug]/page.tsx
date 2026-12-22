@@ -106,6 +106,16 @@ export default async function BookPage({ params, searchParams }: { params: Promi
             ))}
           </ol>
         </div>
+        {(b.toc ?? []).slice(2).map((part) => (
+          <div key={part.title} className="space-y-2">
+            <h2 className="font-semibold text-[var(--color-fg)]">{part.title}</h2>
+            <ul className="list-disc pl-5 text-sm leading-7">
+              {part.chapters.map((t) => (
+                <li key={t}>{t}</li>
+              ))}
+            </ul>
+          </div>
+        ))}
       </section>
 
       <section className="text-xs text-[var(--color-dim)] leading-6 max-w-3xl space-y-2">
