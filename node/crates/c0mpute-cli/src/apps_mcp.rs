@@ -306,6 +306,7 @@ fn base(name: &str, source: deploy::Source, wait: Duration) -> deploy::DeployOpt
         replicas: c0mpute_core::apps::record::DEFAULT_REPLICAS,
         domains: vec![],
         hosts: vec![],
+        any_host: false,
         wait,
         key: Default::default(),
         moving: false,
