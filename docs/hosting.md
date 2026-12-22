@@ -107,6 +107,10 @@ settled, the default counts announcements for filling, as every version before d
   and a host that takes a copy passes the record on. A site that has just come up short
   lets in the next ranked host after 40 s and one more after 80 s, ahead of the usual
   3 minutes, so a chosen host that does not take its copy costs under a minute.
+  That applies to a record heard as new in the last 15 minutes, not to sites that are
+  merely short when a node starts. Copies of such sites fetch through their own 32
+  slots, apart from the 128 the node's other fetches share, so a backlog of failing
+  copies does not hold a new site's first request in a queue.
 - **Relays.** A peer with no copy can pass a challenge by fetching the chunk from a real
   holder while it is being asked. If the holder it fetches from is the challenger, the
   challenger sees the chunk being read from its own store during the challenge and does
