@@ -1,0 +1,16 @@
+[package]
+name = "c0mpute-auto-earn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Auto Earn: the two-sided compute broker (import, export, cross-market resale) with budgets, routes, adapters, decisions and a deterministic simulator"
+
+# Deliberately small: no transport, no HTTP, no clock. Time enters as a
+# parameter and every external call goes through `adapter::Transport`, so the
+# whole broker replays deterministically and shadow mode can prove it made no
+# external write.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
