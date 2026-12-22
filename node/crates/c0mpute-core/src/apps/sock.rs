@@ -457,20 +457,36 @@ pub fn write_standbys(ctl: &CtlDir, tags: &[String]) -> io::Result<()> {
 /// is opened `O_PATH`, checked to be a socket, and connected through
 /// `/proc/self/fd`, which reaches exactly that inode.
 #[cfg(not(unix))]
-pub fn connect_socket(_dir: &Path, _name: &str) -> io::Result<StdStream> {
+pub async fn connect_socket(_dir: &Path, _name: &str) -> io::Result<Stream> {
     Err(unsupported())
 }
 
+/// How long [`connect_socket`] waits for the socket to take the connection.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// [`connect_socket`] (Unix).
+///
+/// The connect never blocks the calling thread. It used to be a blocking
+/// `connect(2)`, made from async tasks: when the container behind the socket
+/// was paused or hung its listen backlog filled, and every further connect
+/// slept in the kernel (`unix_wait_for_peer`) on a runtime worker thread
+/// with no timeout. Sixteen of them stopped a whole node for good on
+/// 2026-12-20 (#896). A full backlog is now an error at once, and anything
+/// slower gives up after [`CONNECT_TIMEOUT`].
 #[cfg(unix)]
-pub fn connect_socket(dir: &Path, name: &str) -> io::Result<StdStream> {
+pub async fn connect_socket(dir: &Path, name: &str) -> io::Result<Stream> {
     let d = open_dir_nofollow(dir)?;
     let fd = openat(&d, name, O_PATH, 0)?;
     let st = fstat(&fd)?;
     if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a socket"));
     }
-    std::os::unix::net::UnixStream::connect(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+    // `fd` stays open until the connect is over: the path names that inode.
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    match tokio::time::timeout(CONNECT_TIMEOUT, Stream::connect(&path)).await {
+        Ok(r) => r,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "the socket did not take the connection in time")),
+    }
 }
 
 /// Listen on `up/.s.PGSQL.5432` for the follower's Postgres. `up` is mounted
@@ -779,7 +795,7 @@ mod tests {
         let host_sock = t.path().join("host.sock");
         let _host = std::os::unix::net::UnixListener::bind(&host_sock).unwrap();
         std::os::unix::fs::symlink(&host_sock, c.pg().join(SOCKET)).unwrap();
-        assert!(connect_socket(&c.pg(), SOCKET).is_err(), "a planted link is refused");
+        assert!(connect_socket(&c.pg(), SOCKET).await.is_err(), "a planted link is refused");
         std::fs::remove_file(c.pg().join(SOCKET)).unwrap();
         // The pg directory itself swapped for a link: refused too.
         let real = c.pg();
@@ -788,18 +804,55 @@ mod tests {
         std::fs::create_dir(&elsewhere).unwrap();
         let _l2 = std::os::unix::net::UnixListener::bind(elsewhere.join(SOCKET)).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &real).unwrap();
-        assert!(connect_socket(&c.pg(), SOCKET).is_err(), "a linked directory is refused");
+        assert!(connect_socket(&c.pg(), SOCKET).await.is_err(), "a linked directory is refused");
         std::fs::remove_file(&real).unwrap();
         c.prepare().unwrap();
         // The real thing works, and bytes flow.
         let l = std::os::unix::net::UnixListener::bind(c.pg().join(SOCKET)).unwrap();
-        let mut s = connect_socket(&c.pg(), SOCKET).unwrap();
+        let mut s = connect_socket(&c.pg(), SOCKET).await.unwrap();
         let (mut srv, _) = l.accept().unwrap();
-        use std::io::{Read, Write};
-        s.write_all(b"ping").unwrap();
+        use std::io::Read;
+        use tokio::io::AsyncWriteExt as _;
+        s.write_all(b"ping").await.unwrap();
+        s.flush().await.unwrap();
         let mut b = [0u8; 4];
         srv.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"ping");
+    }
+
+    /// #896: a database container that is paused or hung stops accepting, so
+    /// its listen backlog fills. A connect to it must fail, not park the
+    /// runtime's worker thread in the kernel for ever.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_socket_nobody_accepts_on_fails_the_connect_instead_of_blocking_the_runtime() {
+        use std::os::fd::AsRawFd as _;
+        let t = tempfile::tempdir().unwrap();
+        let c = CtlDir::new(t.path(), "0123456789abcdef0123");
+        c.prepare().unwrap();
+        let l = std::os::unix::net::UnixListener::bind(c.pg().join(SOCKET)).unwrap();
+        // SAFETY: a second listen on an open listening socket only changes its backlog.
+        assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 1) }, 0);
+        // Nobody accepts. On the single runtime thread a blocking connect
+        // would hang this test; the timeout below could not even fire.
+        let mut held = Vec::new();
+        let mut refused = None;
+        let tried = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            for _ in 0..16 {
+                match connect_socket(&c.pg(), SOCKET).await {
+                    Ok(s) => held.push(s),
+                    Err(e) => {
+                        refused = Some(e);
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(tried.is_ok(), "connects to a full backlog must return");
+        let e = refused.expect("a full backlog refuses the connect");
+        assert!(matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{e}");
+        assert!(held.len() < 16);
     }
 
     #[tokio::test]

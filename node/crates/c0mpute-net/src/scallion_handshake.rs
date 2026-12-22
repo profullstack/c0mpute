@@ -49,7 +49,8 @@ const DESCRIPTOR_DOMAIN: &[u8] = b"c0mpute/scallion/relay-descriptor/v1\0";
 const DESCRIPTOR_MAGIC: &[u8; 4] = b"SC1D";
 const SIGNED_MAGIC: &[u8; 4] = b"SC1S";
 /// Link message magic. v2 added the `early` flag to cells; a v1 peer
-/// fails to decode a v2 message (and never negotiates `/c0mpute/scallion/link/2`).
+/// fails to decode a v2 message (and never negotiates `/c0mpute/scallion/link/2`
+/// or later). The link protocol's v3 changed framing only (a keepalive), not this.
 const LINK_MAGIC: &[u8; 4] = b"SC2L";
 const DESCRIPTOR_VERSION: u8 = 1;
 

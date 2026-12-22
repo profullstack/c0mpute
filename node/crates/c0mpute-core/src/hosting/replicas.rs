@@ -111,6 +111,11 @@ pub struct ReplicaMap {
     /// false a holder counts only once proven ([`Self::proven`]) and may only
     /// be relied on for a drop once it has standing ([`Self::has_standing`]).
     pub count_claims: bool,
+    /// Who each site's newest record was first heard from on gossip, and
+    /// when: for a site nobody has announced holding yet, the peer that
+    /// published the record is the one place its chunks certainly are
+    /// (see [`Self::fetch_sources`]).
+    pub heard_from: HashMap<String, (String, Instant)>,
     /// Site versions each hosting peer says it will not hold under its own
     /// policy (DIP-0036 `policy_refusal`), by peer then site id, and when it
     /// last said so. Kept only for peers in [`Self::peers`], and goes when
@@ -127,6 +132,13 @@ pub struct ReplicaMap {
 /// How long a refusal counts against a holder's pay after it was last heard:
 /// longer than any settlement window a payer catches up on.
 pub const REFUSAL_LOG_SECS: u64 = 35 * 24 * 60 * 60;
+/// How long the peer a record was first heard from stays a place to ask
+/// for the site's chunks: long enough for a publisher to hand over its
+/// first copies, short enough that a peer that only passed the record on
+/// is not asked for long.
+pub const HEARD_FROM_FOR: Duration = Duration::from_secs(15 * 60);
+/// Most sites remembered in [`ReplicaMap::heard_from`].
+pub const MAX_HEARD_FROM: usize = 20_000;
 /// Most (site, peer) refusals remembered for settlement.
 const MAX_REFUSAL_LOG: usize = 100_000;
 
@@ -605,6 +617,7 @@ impl ReplicaMap {
 
     /// Forget peers not heard from within `ttl`.
     pub fn prune(&mut self, now: Instant, ttl: Duration) {
+        self.heard_from.retain(|_, (_, at)| now.duration_since(*at) <= HEARD_FROM_FOR);
         self.peers
             .retain(|_, h| h.seen.is_some_and(|t| now.duration_since(t) <= ttl));
         // A refusal is repeated with every holding announcement: one not
@@ -711,6 +724,15 @@ impl ReplicaMap {
     /// the previous version still have every chunk the two share; fetched
     /// bytes are checked against their hash, so a stale holder is safe.
     pub fn fetch_sources(&self, site_id: &str) -> Vec<String> {
+        self.fetch_sources_at(site_id, Instant::now())
+    }
+
+    /// [`Self::fetch_sources`] as of `now`. Last of all comes the peer the
+    /// site's record was first heard from ([`Self::note_heard_from`]), while
+    /// that is recent: a record travels faster than its publisher's holding
+    /// list, and a host that asked right away found "no holders" for a site
+    /// whose publisher it was connected to (c0mpute#919).
+    pub fn fetch_sources_at(&self, site_id: &str, now: Instant) -> Vec<String> {
         let mut v = self.sources(site_id);
         let mut rest: Vec<String> = self
             .peers
@@ -720,7 +742,26 @@ impl ReplicaMap {
             .collect();
         rest.sort();
         v.extend(rest);
+        if let Some((p, at)) = self.heard_from.get(site_id)
+            && now.duration_since(*at) <= HEARD_FROM_FOR
+            && !v.contains(p)
+        {
+            v.push(p.clone());
+        }
         v
+    }
+
+    /// Remember that the newest record of `site_id` was first heard from
+    /// `peer` (the gossip message's author). Capped: past
+    /// [`MAX_HEARD_FROM`] the oldest entries go.
+    pub fn note_heard_from(&mut self, site_id: &str, peer: &str, now: Instant) {
+        if self.heard_from.len() >= MAX_HEARD_FROM && !self.heard_from.contains_key(site_id) {
+            self.heard_from.retain(|_, (_, at)| now.duration_since(*at) <= HEARD_FROM_FOR);
+            if self.heard_from.len() >= MAX_HEARD_FROM {
+                self.heard_from.clear();
+            }
+        }
+        self.heard_from.insert(site_id.to_string(), (peer.to_string(), now));
     }
 
     fn with_current(&self, site_id: &str, hosting_only: bool) -> Vec<String> {
@@ -1506,6 +1547,81 @@ mod tests {
         assert!(takers_of(&m, &big.site_id, 0).is_empty());
         host(&mut m, "roomy", None, 64 << 20, Some("m-roomy"));
         assert_eq!(takers_of(&m, &big.site_id, 0), vec!["roomy".to_string()]);
+    }
+
+    /// c0mpute#919, the network of 2026-12-21: nine hosts, five of them
+    /// announcing no room at all, four with over 1000 GiB, and a small
+    /// object whose only source is its publisher (a client that does not
+    /// host). The three copies go to three of the four hosts with room, on
+    /// three machines, and no full host is ever chosen, whatever its rank.
+    #[test]
+    fn a_new_object_is_placed_on_the_hosts_with_room_when_most_hosts_are_full() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let roomy = [("wiley", 3886u64), ("inference", 1396), ("iqh7", 1381), ("japan", 1017)];
+        let full = ["bbs", "seed", "ceu2", "bonita", "buffalo"];
+        for n in 0..50u64 {
+            let obj = SiteRecord::sign(&kp, &format!("object-{n}"), &Hash::of(&n.to_le_bytes()), 1, 305 << 10, vec![]).unwrap();
+            let site = obj.site_id.clone();
+            let mut m = ReplicaMap::default();
+            m.apply_record(obj.clone());
+            for (p, gib) in roomy {
+                host(&mut m, p, None, gib << 30, Some(format!("m-{p}").as_str()));
+            }
+            for p in full {
+                host(&mut m, p, None, 0, Some(format!("m-{p}").as_str()));
+            }
+            // The publisher seeds its object and is no copy.
+            let sites: HashMap<String, (String, u64)> =
+                [(site.clone(), (obj.manifest.clone(), obj.seq))].into_iter().collect();
+            m.apply_holding_as("client", sites, Instant::now(), false);
+            assert!(m.holders(&site).is_empty());
+            assert_eq!(m.sources(&site), vec!["client".to_string()]);
+
+            let takers = takers_of(&m, &site, 0);
+            assert_eq!(takers.len(), 3, "three nodes take a copy: {takers:?}");
+            assert!(takers.iter().all(|t| roomy.iter().any(|(p, _)| *p == t.as_str())), "only hosts with room: {takers:?}");
+            // One of them never manages to (it cannot reach the client):
+            // widening lets in the fourth host with room, never a full one.
+            let wider = takers_of(&m, &site, 5);
+            assert_eq!(wider.len(), 4, "{wider:?}");
+            assert!(wider.iter().all(|t| !full.contains(&t.as_str())), "{wider:?}");
+            for p in full {
+                assert_eq!(decide_widening(&m, &site, p, true, 3, 5, false, 5, &|_| true), Action::Nothing);
+            }
+        }
+    }
+
+    /// c0mpute#919: a host hears a new record seconds after its publisher
+    /// came up, before the publisher's holding list. The peer the record
+    /// came from is where to ask, for a while, and after real sources.
+    #[test]
+    fn the_peer_a_new_record_came_from_is_a_place_to_fetch_it() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let r = rec(&kp, 1);
+        let site = r.site_id.clone();
+        let mut m = ReplicaMap::default();
+        m.apply_record(r.clone());
+        let t0 = Instant::now();
+        assert!(m.fetch_sources_at(&site, t0).is_empty(), "nobody announced it yet");
+        m.note_heard_from(&site, "publisher", t0);
+        assert_eq!(m.fetch_sources_at(&site, t0), vec!["publisher".to_string()]);
+        // A holder that announced the site comes first, and the publisher
+        // is listed once when it announces too.
+        host(&mut m, "holder", Some(&r), 1 << 30, None);
+        assert_eq!(m.fetch_sources_at(&site, t0), vec!["holder".to_string(), "publisher".to_string()]);
+        let sites: HashMap<String, (String, u64)> = [(site.clone(), (r.manifest.clone(), r.seq))].into_iter().collect();
+        m.apply_holding_as("publisher", sites, t0, false);
+        assert_eq!(m.fetch_sources_at(&site, t0).iter().filter(|p| *p == "publisher").count(), 1);
+        // It is a place to ask, never a copy.
+        assert_eq!(m.holders(&site), vec!["holder".to_string()]);
+        // Not for ever: a peer that only passed the record on is forgotten.
+        let mut m2 = ReplicaMap::default();
+        m2.apply_record(r.clone());
+        m2.note_heard_from(&site, "passer-by", t0);
+        let later = t0 + HEARD_FROM_FOR + Duration::from_secs(1);
+        assert!(m2.fetch_sources_at(&site, later).is_empty());
+        m2.prune(later, Duration::from_secs(200));
+        assert!(m2.heard_from.is_empty());
     }
 
     /// Two nodes on one box are one copy: the box going away takes both.

@@ -373,18 +373,91 @@ SOCKS5 client stopped, pages fail to load instead of loading directly. The
 multi-host leak procedure in [scallion-link.md](scallion-link.md) applies
 to the circuits themselves.
 
+## Run against a real openvpn (2026-12-22)
+
+**Read this first.** One host, one operator (the project), run by the
+people who wrote the code. The gateway and the client were in two network
+namespaces on inference.vienna joined by a veth pair, not on two machines
+and not over the internet, and nothing was listening on the gateway's
+SOCKS5 side, so no traffic left through Scallion in this run. It shows how
+this build behaves with a stock OpenVPN server and client on one Linux
+host. It says nothing about OpenVPN Connect on a phone, about real
+networks, or about anonymity, and it is not a security review.
+
+Setup: `c0mpute` built by CI from this branch (static Linux x86_64), stock
+OpenVPN 2.6.14 from Debian 13 (OpenSSL 3.5) as both server and client, the
+gateway run as root (so `openvpn` drops to `nobody` in a plain network
+namespace), UDP, `--socks` pointed at a loopback port with nothing on it.
+Profiles were issued for a public-style name; the copies given to the
+client had only their `remote` line changed to the veth address.
+
+| Check | Result |
+|---|---|
+| The gateway starts a stock `openvpn` server in its namespace, as `nobody` | yes; the server read its revocation list from the directory staged under `/run` after dropping privileges |
+| A stock client connects with an issued profile | yes, in 1 to 2 s: TLS 1.3, `tls-crypt`, the server name pinned by the profile verified, AES-256-GCM data channel, address 10.89.0.2 |
+| Routes and DNS pushed | `0.0.0.0/1` and `128.0.0.0/1` through the tunnel, DNS 198.18.0.1, IPv6 blocked |
+| DNS through the tunnel | answered by the gateway with a synthetic address (198.19.x.x) |
+| TCP with no Scallion client behind the gateway | closed at once, to the synthetic address and to a public address; `status`: 2 with no circuit (closed), direct fallback never |
+| UDP other than DNS, ICMP to the internet | no answer (dropped) |
+| `revoke` while the device is connected | the running server used the new list within a second (`status`: list #4, 2 revoked) |
+| The revoked device's live session | **kept working.** Each renegotiation (the client was set to renegotiate every 30 s) was refused by the server with `VERIFY ERROR ... certificate revoked`, three in a row, and the tunnel still answered pings 3 min 36 s after the revocation, on the key from before it |
+| The revoked device, new connection | refused: `VERIFY ERROR: depth=0, error=certificate revoked`, fatal alert, no tunnel after 20 s of retries |
+| Another device of the same gateway, after the revocation | connected in 1 s |
+| A new profile for the revoked name | new serial, connected in 1 s |
+
+Two faults the run found, both fixed in the same change:
+
+1. **`openvpn` outlived the gateway.** After `openvpn stop`, the `openvpn`
+   server was still running, adopted by init. As root, `openvpn` switches to
+   `nobody`, and Linux clears a process's parent-death signal when its user
+   changes; the namespace helper died on the stop signal without stopping
+   its child. The orphan was in a namespace with no route out, so it could
+   carry nothing, but it kept running until killed by hand. The helper now
+   takes stop signals itself and stops `openvpn` first (SIGTERM, SIGKILL
+   after 3 s). Rootless mode was not affected (`openvpn` keeps its user
+   there). Run again with the fixed build, as root, on the same host: no
+   `openvpn` process was left after `openvpn stop`, after the gateway was
+   killed with SIGKILL, or after SIGTERM sent straight to the helper (the
+   gateway then stops too, as it does whenever `openvpn` or the helper
+   exits). If the helper itself is killed with SIGKILL as root, `openvpn`
+   can still be left behind; that was not tried.
+2. **A refused profile still issued a certificate.** `profile --host` with
+   a private address is refused (profiles are for public names), but the
+   device certificate had already been issued and recorded, so `devices`
+   listed a device nobody held a profile for. The host and port are now
+   checked first.
+
+Also seen, not changed: `status` counted 3 connections with one client
+connected (earlier sessions are counted until they time out), and the host
+firewall on the test machine (default deny) dropped the client's packets
+until gateway and client were both put in namespaces: an operator has to
+open the gateway's port themselves, as the doc says for any service.
+
+Not covered by this run: two machines, the internet, OpenVPN Connect on
+iOS or Android, TCP mode, captive portals, roaming, UDP-blocked networks,
+traffic through real Scallion circuits behind a real `openvpn` (tested in
+one process only, without `openvpn`), rootless mode with a real `openvpn`,
+and leak tests on the device side.
+
 ## Not done, and why it is not claimed
 
-- No independent security review (#386 item 6) and no multi-host leak or
-  chaos tests (#386 item 5): the OpenVPN mode stays **not ready** in
-  `doctor`.
-- Not yet tested end to end with stock OpenVPN Connect on phones across
-  independent hosts; captive portals, roaming and UDP-blocked networks are
+- No independent security review (#386 item 6) and no tests among
+  independent operators: the OpenVPN mode stays **not ready** in `doctor`.
+- Tested with a stock OpenVPN server and client on one host only (above).
+  Not yet tested with OpenVPN Connect on phones, across machines or over
+  the internet; captive portals, roaming and UDP-blocked networks are
   untested.
-- Revocation exists (`revoke`) but does not drop a session that is
-  already connected, and has not been run against a real `openvpn` server
-  with a stock client. The root-mode staging of the list is untested with
-  a real `openvpn`.
+- Revocation (`revoke`) refuses a revoked device on every new connection
+  and on every renegotiation, but **does not end a session that is already
+  connected**: the session keeps its last data-channel key. With a real
+  `openvpn` 2.6.14 the tunnel of a revoked device still carried traffic
+  3 min 36 s after the revocation, across three refused renegotiations,
+  when the test ended it; how long it would have lasted was not measured
+  (the server's own key lifetime, `reneg-sec`, is OpenVPN's default of one
+  hour). Restarting the gateway is still the only way to cut a live
+  session. Ending it from `revoke` (OpenVPN's management interface can
+  kill one client) is not built. See
+  [the run against a real openvpn](#run-against-a-real-openvpn-2026-12-22).
 - Circuits are isolated per device (tunnel address), not per application
   or destination, and all devices share the gateway's guards and peer id.
   No traffic-analysis defence.

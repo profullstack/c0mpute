@@ -85,7 +85,10 @@ of a circuit carry three unrelated ids.
 `flags` bit 0 is `early` (Tor's RELAY_EARLY); every other bit must be zero.
 v1 (`"SC1L"`, no flags byte) is not accepted: a v1 message fails to decode,
 and the link protocol id moved to `/c0mpute/scallion/link/2`, so v1 and v2
-peers refuse each other cleanly instead of misreading cells.
+peers refuse each other cleanly instead of misreading cells. The link
+protocol is now `/c0mpute/scallion/link/3`, which added a keepalive frame
+([link spec](scallion-link.md#links)); the messages on this page are the
+same in v2 and v3.
 
 ## Layers
 

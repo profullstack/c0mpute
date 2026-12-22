@@ -1245,10 +1245,15 @@ enum AppsCmd {
         /// `_c0mpute-app.<domain>` = `app=<app_id>`.
         #[arg(long = "domain")]
         domains: Vec<String>,
-        /// Peer id allowed to hold and run the app (repeatable). Without it
-        /// any apps node may, and every holder receives the app's secrets.
+        /// Peer id allowed to hold and run the app (repeatable): replaces
+        /// the app's host list. Without it a redeploy keeps the list the app
+        /// has; a first deploy lets any apps node hold it, and every holder
+        /// receives the app's secrets.
         #[arg(long = "host")]
         hosts: Vec<String>,
+        /// Let any apps node hold the app: clears a host list it has.
+        #[arg(long, conflicts_with = "hosts")]
+        any: bool,
         /// Give up waiting for a healthy primary after this many seconds.
         #[arg(long, default_value_t = 600)]
         wait_secs: u64,
@@ -5736,6 +5741,7 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
             replicas,
             domains,
             hosts,
+            any,
             wait_secs,
             key,
             move_to_account,
@@ -5763,6 +5769,7 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
                     replicas: c0mpute_core::apps::record::DEFAULT_REPLICAS,
                     domains: vec![],
                     hosts: vec![],
+                    any_host: false,
                     wait,
                     key: Default::default(),
                     moving: false,
@@ -5808,7 +5815,14 @@ async fn run_apps(cmd: AppsCmd) -> Result<()> {
                 opts.replicas = r;
             }
             opts.domains.extend(domains);
-            opts.hosts.extend(hosts);
+            // `--host` replaces the manifest's list too; `--any` clears both.
+            if !hosts.is_empty() {
+                opts.hosts = hosts;
+            }
+            if any {
+                opts.hosts.clear();
+            }
+            opts.any_host = any;
             opts.wait = wait;
             let rec = deploy::deploy(opts, &app_owner::unlock).await?;
             println!("{}", rec.app_id);
@@ -5964,14 +5978,23 @@ fn app_status_text(a: &serde_json::Value) -> String {
     for h in a["holder_states"].as_array().into_iter().flatten() {
         let _ = writeln!(
             o,
-            "  holder {}  {:<7} epoch {:<4} {} image {}  secrets {}{}",
+            "  holder {}  {:<7} epoch {:<4} {} image {}  secrets {}{}{}{}",
             s(&h["peer"]),
             s(&h["role"]),
             h["epoch"],
             if yes(&h["current"]) { "current".to_string() } else { format!("OLD seq {}", h["seq"]) },
             if yes(&h["ready"]) { "loaded" } else { "NOT loaded" },
             if yes(&h["has_secrets"]) { "yes" } else { "NO" },
-            if yes(&h["healthy"]) && s(&h["role"]) == "primary" { "  healthy" } else { "" }
+            if yes(&h["healthy"]) && s(&h["role"]) == "primary" { "  healthy" } else { "" },
+            // The copy's own newest snapshot, and how far a standby is behind.
+            match h["snapshot"].as_array().map(|v| (v.first().and_then(|x| x.as_u64()), v.get(1).and_then(|x| x.as_u64()))) {
+                Some((Some(e), Some(n))) => format!("  snapshot {e}/{n}"),
+                _ => String::new(),
+            },
+            match h["behind_secs"].as_u64() {
+                Some(b) => format!("  BEHIND {b} s"),
+                None => String::new(),
+            }
         );
     }
     if let Some(snap) = a["snapshot"].as_object() {

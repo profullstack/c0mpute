@@ -14,51 +14,141 @@ and these builds only. It is not a security review
 Script: `scripts/scallion-multihost-test.sh` (configuration at the top).
 Procedure: [link spec, Leak check](scallion-link.md#leak-check-for-multi-host-testing).
 
-## Changes since the last run (2026-12-20): not run across hosts
+## Runs 2026-12-22: link protocol `/c0mpute/scallion/link/3` (keepalives)
 
-**No multi-host run has been made with what this section describes.** The
-runs below are the latest evidence across hosts, and they predate all of
-it. What changed was tested in one process (real libp2p swarms on
-loopback), and the harness changes were checked with shellcheck, the
-script's `plan` mode (prints what it would do, starts nothing) and the
-probe's self-test against a fake proxy. None of that is a result for real
-hosts or real networks.
+What changed since the 2026-12-08 run: the client-side liveness window and
+backoff, several exits and the kill probe (2026-12-20, until now tested in
+one process only), and link protocol v3, which adds a keepalive frame so
+that a hop which vanishes without closing its connections is noticed
+([link spec](scallion-link.md#keepalive)).
 
-Client and relay code:
+**Hosts.** Three hosts of one operator, on three networks: apps.buffalo
+(Buffalo, also the client), inference.vienna (Vienna) and wiley.losgatos
+(a machine on a home connection in California). seed.vienna, used in the
+earlier runs, was left out: its load was 43 on 16 cores when the run was
+due, and a relay is not started on a host loaded past its core count.
+Links ran over the hosts' Tailscale mesh as before. Four relays: `exit`
+and `exit2` on inference.vienna (both exits, ports 80 and 443), `r1` on
+wiley.losgatos, `r2` on apps.buffalo.
 
-- A relay not heard advertising for 150 s is left out of path choice (the
-  directory still forgets it after five minutes).
-- A middle or exit that did not answer its extend is skipped behind that
-  guard for 150 s, within bounds
-  ([link spec](scallion-link.md#paths-guards-and-rotation),
-  [threat model](scallion-threat-model.md#relay-liveness-and-backoff)).
-- The client logs at debug level why a circuit ended (the guard link
-  closed, a Destroy or a failed cell arrived, a write failed or timed out).
-  No behaviour change.
+Three things about this setup to keep in mind when reading the numbers:
 
-Harness (`scripts/scallion-multihost-test.sh`):
+- **The wiley to inference.vienna hop is a bad link**, and that turned out
+  to matter. Tailscale had no direct path between the two and relayed
+  through its Nuremberg relay: 15 pings measured 482 to 2256 ms round trip
+  (mean 1463 ms) while a transfer was running. Transfers through `r1` ran
+  at about 15 to 100 KB/s.
+- **Two relays on one host can share a path here.** The client's rule that
+  hops must be in different networks (/16) only counts public addresses,
+  and Tailscale addresses are not public. Several circuits had their guard
+  and their exit on inference.vienna. That is a property of testing over a
+  private mesh, not of a public network.
+- **inference.vienna's clock was 77 s behind** (not synchronised). The
+  kill tests compare a time taken on the killed relay's host with times
+  taken on the client's host, so their raw numbers for relays on that host
+  are off by that much; the table gives bounds from the client host's
+  clock alone. The freeze test was changed after the first run to use the
+  client host's clock only.
 
-- `SC_RELAYS` may list several exits. With two or more, the exit kill test
-  adds `chaos.kill_exit_other_exit_takes_over`: after the exit in use is
-  killed, at most one request may fail, then a stream must go out through
-  another exit behind the same guard.
-- The kill tests no longer time a rate-limited curl. A probe
-  (`scripts/scallion-kill-probe.py`) downloads at full speed, so nothing
-  waits in a buffer on the client host, and records two times separately:
-  when the last byte arrived on the application's connection, and when the
-  application saw the connection end. The relay is killed once the probe
-  has 1 MB. `chaos.kill_<role>_timing` reports both against the kill time,
-  and the new `chaos.kill_<role>_app_is_told` fails when the connection
-  only ended because the probe gave up after 90 s.
-- The kill time is read from the killed relay's host clock and the other
-  two times from the client host's clock. Clock skew between the hosts is
-  inside the difference and is not measured.
-- The client runs with `RUST_LOG` set to debug for the Scallion link and
-  SOCKS layers and for libp2p's swarm, and what it logged from the kill on
-  is saved as `kill-<role>.client.log`: circuit end reasons and connection
-  events for the time in question.
-- The client needs a signed-in account since bandwidth billing was added:
-  export `C0MPUTE_API_KEY` before a run. The script does not set it.
+Binaries came from CI (workflow `scallion-testnet-binaries`: static Linux
+x86_64 builds of the client and the `scallion_testnet_relay` example at a
+given commit, kept one day), so nothing was compiled on a host. Captures:
+tcpdump as root on the client host, with positive controls in every
+capture as before. The netem test was not run (its host was seed.vienna).
+
+### Run A: commit `73d6bca3`, keepalive every 2 s, link closed after 7 s
+
+46 results in one pass: 38 pass, 2 fail, 6 informational. Both failures are
+explained below; neither is a leak.
+
+| Check | Result |
+|---|---|
+| Three-hop circuit across the hosts on link/3 | pass: `exit2`@inference.vienna > `r2`@apps.buffalo > `exit`@inference.vienna (two hosts on that path, see above) |
+| HTTP by name, IPv4 literal, IPv6 literal, AAAA-only name | pass, all four; egress address seen by the destination: inference.vienna's |
+| DNS and direct traffic from the client host during the fetches | 0 of 264,173 captured DNS packets named the test label (control: 6 seen); 0 direct packets (control: 10 seen) |
+| Client's sockets | relays, loopback, and **one more: the account server** (c0mpute.com), which the client contacts directly for bandwidth accounting. The check as written before this run failed on it (it predates billing); it now names that address and passes. See [threat model, Bandwidth accounting](scallion-threat-model.md#bandwidth-accounting) |
+| SOCKS5 listener | loopback only |
+| Fail closed: no exit for the port (reply 3), private address and `localhost` (reply 2) | pass, and the refusals leaked nothing (0 of 212,267 DNS packets, 0 direct) |
+| Kill the middle mid-transfer (`r2`, same clock as the client) | stream failed; **last byte 0.05 s after the kill, the application saw the end 0.12 s after it** |
+| Kill the guard (`exit2` on inference.vienna) | stream failed; the application saw the end at most 1.6 s after the kill command was sent from the client host (that bound includes about a second of ssh) |
+| Kill the exit (`exit2`) | stream failed; the application saw the end at most 4.0 s after the kill command was sent; data that was already past the exit kept arriving until the `Destroy` behind it |
+| After each kill | the next request was refused (reply 1), nothing went direct (0 DNS, 0 direct in each capture), and requests worked again 14 s, 10 s and 1 s after the relay was restarted |
+| Another exit takes over (new on hosts) | after the exit in use was killed, the first of two requests went out through the other exit, guard unchanged |
+| **Freeze the middle** mid-transfer (`r2` stopped with SIGSTOP: nothing closed, the kernel keeps acknowledging) | **the application saw the end 7.3 s after the freeze** (last byte 0.1 s after it), the next request was refused, nothing leaked; after SIGCONT requests worked again in 6 s |
+| Freeze the exit (`exit` on inference.vienna) | the application saw the end about 6.5 s after the freeze once the 77 s clock offset is taken out (uncertain by about a second). The script compared the two clocks directly, got 83.7 s and **marked it failed**; that is the comparison the script no longer makes |
+| Freeze the guard | **not tested: the transfer ended on its own before the freeze.** See below |
+
+**What the freeze results show.** Before link/3 nothing bounded this case:
+a client that was only reading waited until TCP gave up or the circuit
+idled out after five minutes. With keepalives every live neighbour closed
+its link to the frozen relay after the timeout and the application was
+told straight away.
+
+**The failure that mattered: 7 s was too short.** The transfer started for
+the guard freeze test ran over `r1`@wiley > `exit`@inference.vienna >
+`exit2`, that is, over the relayed link. It moved 300 KB in 20 s, then
+nothing arrived for 6.3 s, then the client received a `Destroy`. No relay
+had been touched. `r1` and `exit` each counted one more link closed for
+silence than the freeze before explains: the link between them had stalled
+for the whole timeout in both directions, and each end took the other for
+dead. Keepalives travel in the same TCP connection as the cells, so when
+that connection stalls (a few lost packets in a row on a link with seconds
+of round trip do it) the keepalives stall with it. Before link/3 that
+transfer would have crawled on. A keepalive timeout has to be longer than
+the stalls of the worst link a circuit is expected to survive; 7 s was
+not. The defaults were changed to a keepalive every 5 s and a link closed
+after 20 s (four keepalives in a row), and the run was repeated.
+
+### Run B: commit `1e444d65`, keepalive every 5 s, link closed after 20 s
+
+Same hosts and relays, the defaults this change ships with. 49 results in
+one pass: 41 pass, 1 fail, 7 informational.
+
+| Check | Result |
+|---|---|
+| Circuit, fetches by name and by literal, fail-closed refusals | pass, as in run A; first path `r2`@apps.buffalo > `exit2`@inference.vienna > `exit`@inference.vienna |
+| DNS and direct traffic from the client host | 0 of 268,343 DNS packets named the test label (control: 6); 0 direct packets (control: 10); during the refusals 0 of 211,842 and 0 |
+| Client's sockets | relays, loopback and the account server, named as such |
+| Kill the middle (`exit2` on inference.vienna) | stream failed; the application saw the end at most 1.9 s after the kill command was sent |
+| Kill the guard (`r2`, same clock as the client) | stream failed; **the application saw the end 0.04 s after the kill** |
+| Kill the exit (`exit` on inference.vienna) | stream failed; the application saw the end at most 1.8 s after the kill command was sent |
+| After each kill | next request refused (reply 1); 0 DNS and 0 direct packets in all six kill and freeze captures; requests worked again 11 s, 2 s and 10 s after the restart |
+| Another exit takes over | **fail, and it could not have passed here**: the exit that was killed left `exit2` as the only other exit, and `exit2` was the client's guard on that circuit. A relay cannot be guard and exit of one path, and the client does not change guard because an exit died, so both requests were refused (reply 1) until the exit was back. Nothing went direct. In run A the guard was `r1` and the other exit took over on the first request |
+| **Freeze the middle** (`r2`) | **the application saw the end 20.6 s after the freeze** (last byte within 0.6 s of it); next request refused; requests worked again 20 s after SIGCONT |
+| **Freeze the guard** (`exit2`) | the application saw the end between 23.1 and 24.5 s after the freeze: the client checks its guard once per keepalive interval, so its own detection takes up to 25 s |
+| **Freeze the exit** (`exit`) | the application saw the end between 19.2 and 20.7 s after the freeze; data already past the exit kept arriving for up to 4.6 s |
+| Circuits that ended without being killed or frozen | **none**: the client logged six circuit ends, the three kills and the three freezes. The guard freeze transfer ran over the relayed link (`exit2` > `r1`@wiley > `exit`) and was still running when the guard was frozen |
+
+So with 5 s and 20 s a frozen hop was noticed in 19 to 25 s in all three
+positions, and no circuit was cut that should have lived, on a setup where
+7 s had cut one. That is one run on one bad link: it shows the longer
+timeout was enough here, not that it is enough everywhere.
+
+The kill numbers answer what the 2026-12-08 page could not: when a relay
+process is killed, its neighbours see the connection close and the
+application is told in well under two seconds (0.04 s and 0.12 s when
+relay and client share a clock; the larger bounds contain about a second
+of ssh). The 5 to 24 s of the earlier runs were buffering in the
+rate-limited curl, not detection.
+
+### Harness changes made for these runs
+
+- `t_freeze`: `chaos.freeze_<role>_*`, the SIGSTOP test above. Timed on
+  the client host's clock only: the signal lands between two readings of
+  that clock, which bound the time from both sides.
+- `SC_KILL_URL` default changed. speed.cloudflare.com answered 403 to
+  anything over 50 MB on 2026-12-22, which made every kill test fail with
+  "the transfer was not under way" in a first attempt.
+- `leak.client_sockets_only_relays` names the account server's addresses
+  (`SC_ACCOUNT_HOST`, default c0mpute.com) instead of failing on them.
+- Still true from 2026-12-20: several exits in `SC_RELAYS`, the kill probe
+  (`scripts/scallion-kill-probe.py`) that reads at full speed and records
+  the last byte and the end separately, debug logging of the client's
+  circuit ends, and the need for a signed-in account
+  (`C0MPUTE_API_KEY`).
+
+Afterwards no relay, client or capture was running on any of the three
+hosts and the scratch directories were empty.
 
 ## Run 2026-12-08: v0.3.188, link protocol `/c0mpute/scallion/link/2`
 
@@ -284,66 +374,38 @@ matches the remote shell running it.
 
 ## Still open
 
-- **How fast a hop's death reaches the app is still not measured.** The
-  numbers above (guard: 21 s in one run, 1 s in the next; middle: 5 s and
-  12 s; 19 to 24 s on 2026-12-08) timed a rate-limited curl, which kept
-  reading data that had arrived before the kill, so they mix detection with
-  buffering. The stream always failed closed and nothing leaked. The
-  harness now has the last-byte timestamp and the client-side logging this
-  list asked for (section "Changes since the last run"), but **it has not
-  been run across hosts**, so there is no new number and the cause of the
-  spread is not established. What reading the code says, to be checked
-  against that run:
-  - The client learns that a circuit is dead in three ways only: its link
-    to the guard ends (end of stream or error), a `Destroy` arrives from a
-    relay that is still alive, or one of its own writes to the guard fails
-    or times out (20 s). Each ends the application's streams at once: the
-    client tells the streams before it says goodbye to the guard (fix 3
-    above).
-  - A relay learns that a neighbour is gone when the link to it ends, and
-    then destroys the circuits on that link and sends `Destroy` the other
-    way at once. A relay process that is killed has its TCP connections
-    closed by its kernel, so both neighbours should see the link end within
-    a network round trip. If that is what happens on real hosts, the
-    probe's two times will be close to each other and to the kill.
-  - A hop that vanishes without closing its connections (power loss, a
-    partition, a firewall dropping packets) is different. There is no
-    circuit-level keepalive, libp2p's ping results are not acted on, and
-    yamux and TCP run with defaults. A neighbour notices only when it
-    writes to the dead hop (relay write timeout 30 s, client 20 s) or when
-    TCP gives up. During a download the client writes only acknowledgements
-    for data it received, so when the data stops it writes nothing and can
-    wait for as long as TCP does. The kill tests do not cover this case
-    (they kill a process); the netem test covers total loss only for new
-    requests.
-  - **Not fixed.** Closing that gap needs either a keepalive cell on
-    circuits (each end sends one when idle and treats silence as a dead
-    circuit), which is a new cell type and so a new link protocol version
-    after `/c0mpute/scallion/link/2`, or acting on ping failures and
-    shorter transport timeouts in the swarm, which would change behaviour
-    for every protocol on the node, not only Scallion. Neither was done.
-- **A dead relay stays a candidate for up to 150 s** after its last ad (it
-  was about five minutes), and a middle or exit that failed one build is
-  then skipped behind that guard when another relay can take its place. A
-  request that picks the dead relay still fails with reply 1 (it is not
-  retried on another path), and with only three relays, as in the runs
-  above, there is no other path to take. In-process tests only; not run
-  across hosts.
-- **More than one exit** and **a hostile relay** are now tested in one
-  process (link spec, Tests): the exit in use dies and new streams go out
-  through the other exit behind the same guard; a relay that drops,
-  reorders or alters a cell, never answers an extend, misdirects it or
-  forges the answer. The script accepts several exits. **Neither has been
-  run across hosts**, and there is no hostile relay in the multi-host
-  harness.
 - **The independent-operator bar**: relays run by unrelated operators, on
   networks and hosts we do not control, with someone other than the authors
-  running the client and the captures. Also not covered here: a
-  browser-based client (DoH, WebRTC), Windows and macOS clients, UDP, a
-  hostile relay or several exits across hosts, a hop that vanishes without
-  closing its connections mid-stream, and long-running soak tests.
+  running the client and the captures. Every run on this page is one
+  operator's hosts.
 - **Item 6**, an independent security assessment, gates any anonymity
   claim ([review packet](scallion-review-packet.md)).
+- **The keepalive numbers are a judgment from one bad link.** 7 s cut a
+  live circuit; 20 s did not in one run. Neither has been tried on more
+  than one slow path, under packet loss made on purpose (the netem test
+  was not run on 2026-12-22), or for long.
+- **A hop that vanishes is noticed after the keepalive timeout, not
+  sooner** (19 to 25 s measured), and a client blocked on a write to its
+  guard still waits out its own write timeout (20 s) first.
+- **With few exits, the guard can be the only other exit.** Then a dead
+  exit means no path until it returns (run B). More relays make this
+  rare; nothing in the client avoids pinning an exit-capable relay as
+  guard.
+- **A dead relay stays a candidate for up to 150 s** after its last ad,
+  and a middle or exit that failed one build is then skipped behind that
+  guard when another relay can take its place. A request that picks the
+  dead relay still fails with reply 1 (it is not retried on another path).
+  Across hosts only the exit case was exercised (another exit took over on
+  the first request); the 150 s window itself was not timed.
+- **A hostile relay** is tested in one process only (link spec, Tests);
+  there is none in the multi-host harness.
+- Also not covered: the netem test on 2026-12-22, a path with three hosts
+  on three public networks (over Tailscale the network rule does not
+  apply), a browser-based client (DoH, WebRTC), Windows and macOS clients,
+  UDP, and long-running soak tests.
+- **The client reports its circuits to the account server.** Not a result
+  of these tests but seen by them: see
+  [threat model, Bandwidth accounting](scallion-threat-model.md#bandwidth-accounting).
 
 Raw outputs (results, run log, client and relay logs; pcaps not kept) were
 kept on the test machine for the length of the task and then removed with

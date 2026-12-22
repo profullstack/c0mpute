@@ -99,7 +99,7 @@ pub fn readiness(mode: ClientMode, components: VerifiedComponents) -> ModeReadin
 pub fn implemented_pieces() -> Vec<&'static str> {
     vec![
         "signed relay descriptors and a Noise-NK three-hop telescoped handshake (forward secret, per-hop authenticated)",
-        "link transport over authenticated libp2p streams (/c0mpute/scallion/link/2), served only by nodes that opted in with `c0mpute scallion carry on`",
+        "link transport over authenticated libp2p streams (/c0mpute/scallion/link/3), served only by nodes that opted in with `c0mpute scallion carry on`",
         "relay bounds: links and circuits per peer and in total, queued frames per link, max frame size, handshake and idle timeouts",
         "stream layer (begin, data, end, per-stream flow-control windows) with an exit that enforces the operator's exit policy (exit opt-in only; private, loopback, link-local and metadata addresses refused; no direct fallback)",
         "loopback-only SOCKS5 client (`c0mpute scallion start`, foreground): CONNECT by name or IPv4/IPv6, names resolved at the exit, UDP ASSOCIATE and BIND refused, fails closed with no direct fallback when no three-hop path exists",
@@ -223,6 +223,15 @@ pub fn create_openvpn_gateway_profile(
         "{GATEWAY_PROFILE_HEADER}client\ndev tun\nproto {proto}\nremote {host} {port}\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nremote-cert-tls server\nverify-x509-name {expected} name\ntls-version-min 1.2\ndata-ciphers AES-256-GCM:CHACHA20-POLY1305:AES-128-GCM\nredirect-gateway def1 ipv6 bypass-dhcp\nblock-ipv6\ndhcp-option DNS {dns}\nauth-nocache\nverb 3\n<ca>\n{ca}\n</ca>\n<cert>\n{cert}\n</cert>\n<key>\n{key}\n</key>\n",
         port = gateway.port,
     ))
+}
+
+/// Whether [`create_openvpn_gateway_profile`] would accept this host and
+/// port, so a caller can refuse them before it issues a certificate for a
+/// profile that could not be written.
+pub fn check_openvpn_gateway_target(host: &str, port: u16) -> Result<()> {
+    validate_host(host)?;
+    ensure!(port != 0, "OpenVPN port must be non-zero");
+    Ok(())
 }
 
 fn validate_host(input: &str) -> Result<&str> {
