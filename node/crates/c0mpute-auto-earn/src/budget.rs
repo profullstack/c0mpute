@@ -9,9 +9,11 @@
 //!   an unknown time zone, or an unknown cash balance refuses every
 //!   reservation. An omitted period adds no limit; an explicit zero forbids
 //!   new spend.
-//! * **One fenced authority.** A reservation carries a [`Fence`] (holder and
-//!   epoch). A daemon whose lease ran out, or that another holder superseded,
-//!   is refused: a partitioned node cannot create new obligations.
+//! * **One fenced authority.** The ledger is the single place spend is
+//!   debited, for every node on the account. Each node's daemon holds a
+//!   lease on its own scope and gets a [`Fence`] (holder and epoch). A daemon
+//!   whose lease ran out, or that a newer daemon of the same node
+//!   superseded, is refused: a partitioned node cannot create new obligations.
 //! * **Worst case first.** A reservation holds the worst enforceable cost
 //!   before any binding call. For each affected period
 //!   `remaining = cap - posted - reserved`, and an order that does not fit
@@ -80,7 +82,9 @@ pub enum PolicyAuthor {
 }
 
 /// Proof of authority to create obligations: the holder and the epoch it was
-/// granted.
+/// granted. A holder is written `scope#instance` ("node-a#4411"): the scope
+/// is the node, the instance is one daemon process of it. A holder with no
+/// `#` is its own scope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {
     pub holder: String,
@@ -89,9 +93,15 @@ pub struct Fence {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authority {
+    pub scope: String,
     pub epoch: u64,
     pub holder: String,
     pub lease_until: i64,
+}
+
+/// The scope a holder belongs to: the part before `#`.
+pub fn scope_of(holder: &str) -> &str {
+    holder.split('#').next().unwrap_or(holder)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,8 +380,8 @@ pub struct BudgetStatus {
     pub locked_collateral: Micros,
     /// Everything that could still be charged if every open hold is billed in full.
     pub worst_case_liability: Micros,
-    pub authority_epoch: u64,
-    pub authority_holder: String,
+    /// One lease per node scope.
+    pub authorities: Vec<Authority>,
     pub clock_high_water: i64,
 }
 
@@ -381,7 +391,7 @@ pub struct BudgetLedger {
     policy_error: Option<String>,
     #[serde(skip)]
     zone: Option<Zone>,
-    authority: Authority,
+    authorities: BTreeMap<String, Authority>,
     clock_high_water: i64,
     holds: BTreeMap<String, Hold>,
     posted_entries: Vec<PostedEntry>,
@@ -404,7 +414,7 @@ impl BudgetLedger {
             policy: None,
             policy_error: Some(reason.to_string()),
             zone: None,
-            authority: Authority::default(),
+            authorities: BTreeMap::new(),
             clock_high_water: 0,
             holds: BTreeMap::new(),
             posted_entries: Vec::new(),
@@ -457,8 +467,8 @@ impl BudgetLedger {
         self.policy.as_ref()
     }
 
-    pub fn authority(&self) -> &Authority {
-        &self.authority
+    pub fn authority(&self, scope: &str) -> Option<&Authority> {
+        self.authorities.get(scope)
     }
 
     pub fn holds(&self) -> impl Iterator<Item = &Hold> {
@@ -504,35 +514,43 @@ impl BudgetLedger {
 
     // ---- authority -------------------------------------------------------
 
-    /// Take or renew the right to create obligations. A different holder can
-    /// take over only once the current lease has run out, and doing so bumps
-    /// the epoch, which invalidates every fence the old holder still has.
+    /// Take or renew the right to create obligations for the holder's scope.
+    /// Another daemon of the same scope can take over only once the current
+    /// lease has run out, and doing so bumps the scope's epoch, which
+    /// invalidates every fence the old daemon still has. Different scopes
+    /// (different nodes) never block each other: the ledger itself is what
+    /// makes their reservations atomic.
     pub fn acquire(&mut self, holder: &str, now: i64, lease_secs: i64) -> Result<Fence, Refusal> {
         let now = self.trusted_now(now)?;
-        if self.authority.holder == holder && self.authority.epoch > 0 && now <= self.authority.lease_until {
-            self.authority.lease_until = now + lease_secs;
-            return Ok(Fence { holder: holder.to_string(), epoch: self.authority.epoch });
+        let scope = scope_of(holder).to_string();
+        let current = self.authorities.get(&scope).cloned().unwrap_or_default();
+        if current.holder == holder && current.epoch > 0 && now <= current.lease_until {
+            if let Some(a) = self.authorities.get_mut(&scope) {
+                a.lease_until = now + lease_secs;
+            }
+            return Ok(Fence { holder: holder.to_string(), epoch: current.epoch });
         }
-        if self.authority.epoch > 0 && self.authority.holder != holder && now <= self.authority.lease_until {
-            return Err(Refusal::NotHolder { holder: self.authority.holder.clone() });
+        if current.epoch > 0 && current.holder != holder && now <= current.lease_until {
+            return Err(Refusal::NotHolder { holder: current.holder });
         }
-        self.authority.epoch += 1;
-        self.authority.holder = holder.to_string();
-        self.authority.lease_until = now + lease_secs;
-        let epoch = self.authority.epoch;
+        let epoch = current.epoch + 1;
+        self.authorities.insert(scope.clone(), Authority { scope, epoch, holder: holder.to_string(), lease_until: now + lease_secs });
         self.log(now, "authority_acquired", "", 0, format!("holder {holder} epoch {epoch}"));
         Ok(Fence { holder: holder.to_string(), epoch })
     }
 
     fn check_fence(&self, fence: &Fence, now: i64) -> Result<(), Refusal> {
-        if fence.epoch != self.authority.epoch {
-            return Err(Refusal::Superseded { have: fence.epoch, current: self.authority.epoch });
+        let Some(a) = self.authorities.get(scope_of(&fence.holder)) else {
+            return Err(Refusal::Superseded { have: fence.epoch, current: 0 });
+        };
+        if fence.epoch != a.epoch {
+            return Err(Refusal::Superseded { have: fence.epoch, current: a.epoch });
         }
-        if fence.holder != self.authority.holder {
-            return Err(Refusal::NotHolder { holder: self.authority.holder.clone() });
+        if fence.holder != a.holder {
+            return Err(Refusal::NotHolder { holder: a.holder.clone() });
         }
-        if now > self.authority.lease_until {
-            return Err(Refusal::LeaseExpired { lease_until: self.authority.lease_until, now });
+        if now > a.lease_until {
+            return Err(Refusal::LeaseExpired { lease_until: a.lease_until, now });
         }
         Ok(())
     }
@@ -596,7 +614,9 @@ impl BudgetLedger {
             let reason = self.policy_error.clone().unwrap_or_else(|| "time zone not resolved".to_string());
             return Err(Refusal::NoPolicy { reason });
         };
-        if !policy.has_any_cap() {
+        // A collateral-only reservation spends nothing, so it needs no spend
+        // cap; it is bounded by the collateral limit below.
+        if !policy.has_any_cap() && req.total() > 0 {
             return Err(Refusal::NoCaps);
         }
 
@@ -917,8 +937,7 @@ impl BudgetLedger {
             reserved_total,
             locked_collateral: self.locked_collateral(),
             worst_case_liability: reserved_total,
-            authority_epoch: self.authority.epoch,
-            authority_holder: self.authority.holder.clone(),
+            authorities: self.authorities.values().cloned().collect(),
             clock_high_water: self.clock_high_water,
         }
     }
@@ -951,6 +970,126 @@ impl BudgetLedger {
             }
         }
         out
+    }
+}
+
+/// Whoever enforces the budget: this node's own ledger, a ledger shared by
+/// several nodes, or the account authority on c0mpute.com. The broker only
+/// ever talks to this trait.
+pub trait BudgetAuthority {
+    fn acquire(&mut self, holder: &str, now: i64, lease_secs: i64) -> Result<Fence, Refusal>;
+    fn reserve(&mut self, req: &ReserveRequest, fence: &Fence, now: i64) -> Result<Hold, Refusal>;
+    fn mark_uncertain(&mut self, op_id: &str, now: i64) -> Result<(), LedgerError>;
+    fn mark_confirmed(&mut self, op_id: &str, now: i64) -> Result<(), LedgerError>;
+    fn post(&mut self, op_id: &str, charge_id: &str, amount: Micros, finality: Option<ReleaseEvidence>, now: i64) -> Result<Micros, LedgerError>;
+    fn post_unreserved(&mut self, charge_id: &str, amount: Micros, at_utc: i64, note: &str, now: i64) -> bool;
+    fn release(&mut self, op_id: &str, evidence: ReleaseEvidence, fence: &Fence, now: i64) -> Result<Micros, LedgerError>;
+    fn status(&self, now: i64) -> BudgetStatus;
+}
+
+impl BudgetAuthority for BudgetLedger {
+    fn acquire(&mut self, holder: &str, now: i64, lease_secs: i64) -> Result<Fence, Refusal> {
+        BudgetLedger::acquire(self, holder, now, lease_secs)
+    }
+    fn reserve(&mut self, req: &ReserveRequest, fence: &Fence, now: i64) -> Result<Hold, Refusal> {
+        BudgetLedger::reserve(self, req, fence, now)
+    }
+    fn mark_uncertain(&mut self, op_id: &str, now: i64) -> Result<(), LedgerError> {
+        BudgetLedger::mark_uncertain(self, op_id, now)
+    }
+    fn mark_confirmed(&mut self, op_id: &str, now: i64) -> Result<(), LedgerError> {
+        BudgetLedger::mark_confirmed(self, op_id, now)
+    }
+    fn post(&mut self, op_id: &str, charge_id: &str, amount: Micros, finality: Option<ReleaseEvidence>, now: i64) -> Result<Micros, LedgerError> {
+        BudgetLedger::post(self, op_id, charge_id, amount, finality, now)
+    }
+    fn post_unreserved(&mut self, charge_id: &str, amount: Micros, at_utc: i64, note: &str, now: i64) -> bool {
+        BudgetLedger::post_unreserved(self, charge_id, amount, at_utc, note, now)
+    }
+    fn release(&mut self, op_id: &str, evidence: ReleaseEvidence, fence: &Fence, now: i64) -> Result<Micros, LedgerError> {
+        BudgetLedger::release(self, op_id, evidence, fence, now)
+    }
+    fn status(&self, now: i64) -> BudgetStatus {
+        BudgetLedger::status(self, now)
+    }
+}
+
+/// One ledger shared by several brokers in one process (the simulator's
+/// stand-in for the account authority every node of an account talks to).
+#[derive(Clone)]
+pub struct SharedLedger(pub std::sync::Arc<std::sync::Mutex<BudgetLedger>>);
+
+impl SharedLedger {
+    pub fn new(ledger: BudgetLedger) -> Self {
+        SharedLedger(std::sync::Arc::new(std::sync::Mutex::new(ledger)))
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut BudgetLedger) -> T) -> T {
+        let mut guard = match self.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        f(&mut guard)
+    }
+}
+
+impl BudgetAuthority for SharedLedger {
+    fn acquire(&mut self, holder: &str, now: i64, lease_secs: i64) -> Result<Fence, Refusal> {
+        self.with(|l| l.acquire(holder, now, lease_secs))
+    }
+    fn reserve(&mut self, req: &ReserveRequest, fence: &Fence, now: i64) -> Result<Hold, Refusal> {
+        self.with(|l| l.reserve(req, fence, now))
+    }
+    fn mark_uncertain(&mut self, op_id: &str, now: i64) -> Result<(), LedgerError> {
+        self.with(|l| l.mark_uncertain(op_id, now))
+    }
+    fn mark_confirmed(&mut self, op_id: &str, now: i64) -> Result<(), LedgerError> {
+        self.with(|l| l.mark_confirmed(op_id, now))
+    }
+    fn post(&mut self, op_id: &str, charge_id: &str, amount: Micros, finality: Option<ReleaseEvidence>, now: i64) -> Result<Micros, LedgerError> {
+        self.with(|l| l.post(op_id, charge_id, amount, finality, now))
+    }
+    fn post_unreserved(&mut self, charge_id: &str, amount: Micros, at_utc: i64, note: &str, now: i64) -> bool {
+        self.with(|l| l.post_unreserved(charge_id, amount, at_utc, note, now))
+    }
+    fn release(&mut self, op_id: &str, evidence: ReleaseEvidence, fence: &Fence, now: i64) -> Result<Micros, LedgerError> {
+        self.with(|l| l.release(op_id, evidence, fence, now))
+    }
+    fn status(&self, now: i64) -> BudgetStatus {
+        self.with(|l| l.status(now))
+    }
+}
+
+/// No reachable authority: every reservation is refused. No quorum means no
+/// new orders; obligations already covered keep running.
+pub struct NoAuthority {
+    pub reason: String,
+}
+
+impl BudgetAuthority for NoAuthority {
+    fn acquire(&mut self, _holder: &str, _now: i64, _lease_secs: i64) -> Result<Fence, Refusal> {
+        Err(Refusal::NoPolicy { reason: self.reason.clone() })
+    }
+    fn reserve(&mut self, _req: &ReserveRequest, _fence: &Fence, _now: i64) -> Result<Hold, Refusal> {
+        Err(Refusal::NoPolicy { reason: self.reason.clone() })
+    }
+    fn mark_uncertain(&mut self, op_id: &str, _now: i64) -> Result<(), LedgerError> {
+        Err(LedgerError::UnknownHold(op_id.to_string()))
+    }
+    fn mark_confirmed(&mut self, op_id: &str, _now: i64) -> Result<(), LedgerError> {
+        Err(LedgerError::UnknownHold(op_id.to_string()))
+    }
+    fn post(&mut self, op_id: &str, _charge_id: &str, _amount: Micros, _finality: Option<ReleaseEvidence>, _now: i64) -> Result<Micros, LedgerError> {
+        Err(LedgerError::UnknownHold(op_id.to_string()))
+    }
+    fn post_unreserved(&mut self, _charge_id: &str, _amount: Micros, _at_utc: i64, _note: &str, _now: i64) -> bool {
+        false
+    }
+    fn release(&mut self, op_id: &str, _evidence: ReleaseEvidence, _fence: &Fence, _now: i64) -> Result<Micros, LedgerError> {
+        Err(LedgerError::UnknownHold(op_id.to_string()))
+    }
+    fn status(&self, now: i64) -> BudgetStatus {
+        BudgetLedger::disabled(&self.reason).status(now)
     }
 }
 
@@ -1040,12 +1179,13 @@ mod tests {
         assert_eq!(by(Period::Monthly).posted, usd("297"));
         assert_eq!(s.remaining_authority, Some(usd("3")));
 
-        let fence = l.acquire("authority", now, 3600).unwrap();
+        // Each node holds its own lease; the one ledger makes them atomic.
+        let fence = l.acquire("node-a", now, 3600).unwrap();
+        let fence_b = l.acquire("node-b", now, 3600).unwrap();
         let shared = Arc::new(Mutex::new(l));
         let mut handles = Vec::new();
-        for node in ["node-a", "node-b"] {
+        for (node, fence) in [("node-a", fence.clone()), ("node-b", fence_b)] {
             let shared = Arc::clone(&shared);
-            let fence = fence.clone();
             handles.push(std::thread::spawn(move || {
                 let mut req = prepaid(&format!("op-{node}"), "2");
                 req.node = node.to_string();
@@ -1077,7 +1217,7 @@ mod tests {
         assert_eq!(by(Period::Daily).remaining, Some(usd("25")));
         assert_eq!(by(Period::Monthly).remaining, Some(usd("1.40")));
         assert_eq!(s.remaining_authority, Some(usd("1.40")));
-        let fence = l.acquire("authority", tomorrow, 3600).unwrap();
+        let fence = l.acquire("node-a", tomorrow, 3600).unwrap();
         let refused = l.reserve(&prepaid("op-next-day", "2"), &fence, tomorrow).unwrap_err();
         assert_eq!(refused.code(), "budget_monthly_exhausted");
         assert!(l.reserve(&prepaid("op-next-day-small", "1.40"), &fence, tomorrow).is_ok());
@@ -1141,19 +1281,26 @@ mod tests {
     fn a_superseded_or_partitioned_daemon_cannot_create_obligations() {
         let now = utc(2026, 12, 23, 20, 0);
         let mut l = BudgetLedger::new(policy(Some("25"), None, None), la());
-        let old = l.acquire("node-a", now, 60).unwrap();
-        // While node-a's lease runs, node-b cannot take over.
-        assert_eq!(l.acquire("node-b", now + 30, 60).unwrap_err().code(), "authority_not_holder");
-        // node-a is partitioned and stops renewing; its lease runs out.
+        let old = l.acquire("node-a#1", now, 60).unwrap();
+        // While the first daemon's lease runs, a second daemon of the same node cannot take over.
+        assert_eq!(l.acquire("node-a#2", now + 30, 60).unwrap_err().code(), "authority_not_holder");
+        // A different node is a different scope: it is not blocked.
+        let other = l.acquire("node-b#1", now + 30, 600).unwrap();
+        assert_eq!(other.epoch, 1);
+        // The first daemon is partitioned and stops renewing; its lease runs out.
         assert_eq!(l.reserve(&prepaid("op-stale", "1"), &old, now + 61).unwrap_err().code(), "authority_lease_expired");
-        let new = l.acquire("node-b", now + 61, 60).unwrap();
+        let new = l.acquire("node-a#2", now + 61, 60).unwrap();
         assert_eq!(new.epoch, old.epoch + 1);
-        // node-a comes back with its old fence: refused, and it cannot release either.
+        // It comes back with its old fence: refused, and it cannot release either.
         assert_eq!(l.reserve(&prepaid("op-stale", "1"), &old, now + 62).unwrap_err().code(), "authority_superseded");
         l.reserve(&prepaid("op-live", "1"), &new, now + 62).unwrap();
         assert!(l.release("op-live", ReleaseEvidence::ConfirmedNotCreated, &old, now + 63).is_err());
         assert_eq!(l.reserved_total(), usd("1"));
         assert_eq!(l.release("op-live", ReleaseEvidence::ConfirmedNotCreated, &new, now + 64).unwrap(), usd("1"));
+        // A fence nobody ever granted is refused.
+        let forged = Fence { holder: "node-z#1".to_string(), epoch: 1 };
+        assert_eq!(l.reserve(&prepaid("op-forged", "1"), &forged, now + 65).unwrap_err().code(), "authority_superseded");
+        assert_eq!(l.status(now + 65).authorities.len(), 2);
     }
 
     #[test]

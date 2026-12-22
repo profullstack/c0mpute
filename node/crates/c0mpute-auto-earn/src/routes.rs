@@ -405,6 +405,10 @@ pub fn activation(route: RouteKey, policy: &RoutePolicy, qualifications: &BTreeM
         Reason::NeedsOperatorAcknowledgement => {
             [route.src, route.dst].iter().any(|v| v.is_external() && !policy.acknowledged.contains(v) && needs_ack(*v, route))
         }
+        // A canary that produced paid work proves the account is verified
+        // and economically eligible; the adapter's probe keeps checking both
+        // on every pass and suspends the market if either lapses.
+        Reason::IdentityVerificationRequired | Reason::EconomicEligibilityUnproven => q.is_none(),
         _ => true,
     });
     if policy.live && soft.is_empty() && a.status == RouteStatus::Qualified {
@@ -579,6 +583,12 @@ mod tests {
         let blocked = activation(r("vast->c0mpute"), &policy, &q);
         assert_eq!(blocked.mode, RouteMode::Off);
         assert!(blocked.reasons.contains(&Reason::TermsProhibitServiceBureau));
+        // A setup caveat (identity verification) is cleared by qualification.
+        let vast = r("c0mpute->vast");
+        policy.approved.push(vast);
+        assert_eq!(activation(vast, &policy, &q).mode, RouteMode::Shadow);
+        q.insert(vast, good_q(vast));
+        assert_eq!(activation(vast, &policy, &q).mode, RouteMode::Live);
         // Native is never gated.
         assert_eq!(activation(r("c0mpute->c0mpute"), &RoutePolicy::default(), &none).mode, RouteMode::Live);
     }

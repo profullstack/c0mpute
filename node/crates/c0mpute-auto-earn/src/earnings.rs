@@ -343,7 +343,9 @@ impl EarningsLedger {
                 r.status = ReceiptStatus::Paid;
                 r.payout_ref = Some(payout.id.clone());
                 r.updated_at = payout.at;
-                settled += r.operator_net;
+                // What the venue owes for this work: gross less its own cut.
+                // Our costs and fee are not the venue's to pay.
+                settled += r.gross - r.external_commission;
             }
         }
         if payout.usd > settled {
@@ -575,14 +577,15 @@ pub(crate) mod tests {
             r.status = ReceiptStatus::Confirmed;
             l.record(r).unwrap();
         }
-        let payout = Payout { id: "wise-123".to_string(), market: Venue::Vast, at: 500, usd: 170_000, receipt_ids: vec!["r1".to_string(), "r2".to_string()] };
+        // The venue owes gross less its commission: 380,000 for each receipt.
+        let payout = Payout { id: "wise-123".to_string(), market: Venue::Vast, at: 500, usd: 770_000, receipt_ids: vec!["r1".to_string(), "r2".to_string()] };
         assert!(l.link_payout(payout.clone()).unwrap());
         assert!(!l.link_payout(payout).unwrap(), "the same transfer delivered twice");
         let s = l.summary(0, 1000);
         assert_eq!(s.total.realized_net, 160_000);
         assert_eq!(s.total.unpaid_net, 0);
         assert_eq!(l.get("r1").unwrap().payout_ref.as_deref(), Some("wise-123"));
-        // 170,000 arrived for 160,000 of work: the extra 10,000 is unmatched, not earnings.
+        // 770,000 arrived for 760,000 owed: the extra 10,000 is unmatched, not earnings.
         assert_eq!(s.unmatched_usd, 10_000);
         assert_eq!(l.unmatched().len(), 1);
     }

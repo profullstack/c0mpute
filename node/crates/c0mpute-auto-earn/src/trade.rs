@@ -385,6 +385,7 @@ pub(crate) mod tests {
             expires_at: now + 600,
             observed_at: now,
             interruptible: false,
+            fixed_reward: false,
             region: String::new(),
             summary: "1x 24 GB".to_string(),
             raw_price: format!("{per_hour} USD/h"),

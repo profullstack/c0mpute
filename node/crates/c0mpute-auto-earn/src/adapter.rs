@@ -481,6 +481,8 @@ pub struct Quote {
     pub expires_at: i64,
     pub observed_at: i64,
     pub interruptible: bool,
+    /// The venue sets the rate: we can only admit or decline (no price control).
+    pub fixed_reward: bool,
     pub region: String,
     pub summary: String,
     /// The price as the venue stated it ("0.2 USD/h", "0.03 uact/block").
@@ -544,6 +546,10 @@ pub struct Obligation {
     pub started_at: Option<i64>,
     pub ends_at: Option<i64>,
     pub rate_per_hour: Option<Micros>,
+    /// The Auto Earn operation id that created it, when the venue lets us
+    /// label what we create. Only labeled resources are ever torn down by the
+    /// orphan sweeper; anything else on the account is reported, not touched.
+    pub owner_op: Option<String>,
     pub detail: String,
 }
 
@@ -584,6 +590,8 @@ pub struct ExternalReceipt {
     pub usd: Option<Micros>,
     pub converted_at: Option<i64>,
     pub at: i64,
+    /// Seconds of work this receipt bills, when the venue states it (0 if not).
+    pub billable_secs: u64,
     /// The venue reports it as final (paid out, confirmed on chain).
     pub settled: bool,
     pub payout_ref: Option<String>,
