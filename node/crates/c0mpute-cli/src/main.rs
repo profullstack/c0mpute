@@ -5989,11 +5989,14 @@ fn app_status_text(a: &serde_json::Value) -> String {
             // The copy's own newest snapshot, and how far a standby is behind.
             match h["snapshot"].as_array().map(|v| (v.first().and_then(|x| x.as_u64()), v.get(1).and_then(|x| x.as_u64()))) {
                 Some((Some(e), Some(n))) => format!("  snapshot {e}/{n}"),
+                // The app has a snapshot and this standby holds none of it.
+                _ if s(&h["role"]) == "standby" && a["snapshot"].is_object() => "  NO snapshot yet".to_string(),
                 _ => String::new(),
             },
-            match h["behind_secs"].as_u64() {
-                Some(b) => format!("  BEHIND {b} s"),
-                None => String::new(),
+            // A lag only between two snapshots: never one counted from nothing.
+            match (h["behind_secs"].as_u64(), h["snapshot"].is_array()) {
+                (Some(b), true) => format!("  BEHIND {b} s"),
+                _ => String::new(),
             }
         );
     }
@@ -9247,5 +9250,37 @@ mod json_flag_tests {
         assert!(v["worker"]["running"].is_boolean());
         assert!(v["payments"]["api_key_env"].is_string());
         assert!(!dir.exists(), "status --json must not write a config");
+    }
+
+    /// #896: a standby with no snapshot printed `BEHIND 1797911937 s`, the
+    /// newest snapshot's timestamp counted from zero.
+    #[test]
+    fn apps_status_says_no_snapshot_instead_of_a_lag_counted_from_nothing() {
+        let holder = |peer: &str, role: &str| {
+            serde_json::json!({"peer": peer, "role": role, "epoch": 1, "seq": 1, "current": true, "ready": true, "has_secrets": true, "healthy": true})
+        };
+        let mut primary = holder("12D3KooWprimary", "primary");
+        primary["snapshot"] = serde_json::json!([1, 9]);
+        let mut behind = holder("12D3KooWbehind", "standby");
+        behind["snapshot"] = serde_json::json!([1, 2]);
+        behind["behind_secs"] = serde_json::json!(240);
+        let empty = holder("12D3KooWempty", "standby");
+        // What a node before this fix sends for a standby with no snapshot.
+        let mut old = holder("12D3KooWolder", "standby");
+        old["behind_secs"] = serde_json::json!(1_797_911_937u64);
+        let app = serde_json::json!({
+            "name": "issue924-check", "app_id": "385b97f7bb338e9489ec", "seq": 1, "replicas": 2,
+            "snapshot": {"epoch": 1, "n": 9, "taken_at": 1_797_911_937u64},
+            "holder_states": [primary, behind, empty, old],
+        });
+        let text = app_status_text(&app);
+        let line = |peer: &str| text.lines().find(|l| l.contains(peer)).unwrap_or_default().to_string();
+        assert!(line("12D3KooWprimary").contains("snapshot 1/9") && !line("12D3KooWprimary").contains("BEHIND"), "{text}");
+        assert!(line("12D3KooWbehind").contains("snapshot 1/2") && line("12D3KooWbehind").contains("BEHIND 240 s"), "{text}");
+        for peer in ["12D3KooWempty", "12D3KooWolder"] {
+            assert!(line(peer).contains("NO snapshot yet"), "{text}");
+            assert!(!line(peer).contains("BEHIND"), "{text}");
+        }
+        assert!(!text.contains("1797911937 s"), "{text}");
     }
 }
