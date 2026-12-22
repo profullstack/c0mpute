@@ -6,6 +6,17 @@ What the live server answered when the review cases in
 **The plugin is not published in OpenAI's directory.** This page records the
 server's side only: which tool a model picks for a prompt is not tested here.
 
+## 2026-12-22, 04:40 UTC, after c0mpute v0.3.212: all checks pass
+
+Same accounts, run by the script from start to finish. **19 of 19 checks
+passed.** Positive case 2 now works: `reviewer-demo` was published through
+the free cloud node, reported `live` with its
+`https://gateway.c0mpute.com/s/<site id>/` URL about four minutes after the
+push, and was removed again at the end. Every other row answered as in the
+runs below. The two earlier runs are kept for the record: they are how the
+two causes in #919 (fixed in v0.3.210 and v0.3.212) were seen from the
+plugin's side.
+
 ## 2026-12-22, 02:56 UTC, after c0mpute v0.3.210
 
 Same accounts, run by the script from start to finish. **18 of 19 checks
@@ -14,8 +25,7 @@ first cause in #919 (hosts never attempted new sites): this time a host tried
 the site five seconds after it was published, could not find who holds its
 bytes (`could not fetch chunk ...: no holders`) and did not try again before
 the publisher's ten minutes ran out. Every other row answered as in the run
-below. The follow-up is tracked in #919; the plugin is not ready to submit
-until this row passes.
+below. Fixed in v0.3.212 (run above).
 
 ## 2026-12-22, 01:08 UTC, server 1.1.0, 132 tools under `mcp`
 
@@ -25,9 +35,7 @@ balance. A second account of the same kind was used for the isolation checks.
 **17 of 19 checks passed. Positive case 2 (free hosting) failed**: the publish
 was accepted and queued, then ended `failed` after ten minutes with
 `not yet held by any hosting node after 600s`. That is the network fault in
-issue #919 (new objects not reaching their copies), not the plugin. The case
-has to pass before the plugin is submitted; run the checks again once the fix
-for #919 is released.
+issue #919 (new objects not reaching their copies), not the plugin.
 
 | check | review case | result | what the server answered |
 |---|---|---|---|
