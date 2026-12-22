@@ -141,6 +141,32 @@ fn orphan_pause_due(paused: bool, busy: bool, failed_probes: u32) -> bool {
     paused && !busy && failed_probes >= ORPHAN_PAUSE_PROBES
 }
 
+/// After the owner changes an app's host list, a holder that is no longer on
+/// it keeps its copy (not serving) at most this long while a holder on the
+/// new list fetches its newest snapshot, and a holder on the new list
+/// believes it about that snapshot for as long.
+const HANDOVER_MAX_SECS: u64 = 600;
+
+/// Has a holder on the app's host list (`allowed`), other than `me`, a
+/// snapshot at least as new as `mine`? Then a holder taken off the list can
+/// let go of its copy without the app losing state.
+fn handover_done(app_id: &str, me: &str, mine: &SnapRef, allowed: impl Fn(&str) -> bool, view: &HashMap<String, NodeView>) -> bool {
+    view.iter().any(|(p, n)| {
+        p != me
+            && allowed(p.as_str())
+            && n.apps.get(app_id).and_then(|a| a.snapshot.as_ref()).is_some_and(|s| s.order() >= mine.order())
+    })
+}
+
+/// Was `peer` on the host list this node's previous record of the app had
+/// (`prev`: that list, empty meaning any node, and when it was replaced),
+/// recently enough to still be believed about the app's state?
+fn former_host(prev: Option<&(Vec<String>, u64)>, peer: &str, now: u64) -> bool {
+    prev.is_some_and(|(hosts, at)| {
+        now.saturating_sub(*at) < HANDOVER_MAX_SECS && (hosts.is_empty() || hosts.iter().any(|h| h == peer))
+    })
+}
+
 /// Did a snapshot fail because the container was paused before it began?
 fn found_orphan_pause(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains(runtime::ALREADY_PAUSED)
@@ -343,6 +369,22 @@ struct Local {
     /// promotes itself without it.
     #[serde(skip)]
     missed: Option<SnapRef>,
+    /// A snapshot is being fetched while the image still loads (the image
+    /// load holds `busy`).
+    #[serde(skip)]
+    fetching: bool,
+    /// Taken off the app's host list: when this node noticed, and whether it
+    /// has taken its last snapshot as primary ([`Apps::leaving_keeps_copy`]).
+    #[serde(skip)]
+    leaving: Option<Instant>,
+    #[serde(skip)]
+    final_snap: bool,
+    /// The host list of the record this node held before the owner last
+    /// changed it, and when it saw the change (unix seconds): for
+    /// [`HANDOVER_MAX_SECS`] a holder on that list is still believed about
+    /// its snapshot, so the app's state can follow it to the new hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_hosts: Option<(Vec<String>, u64)>,
 }
 
 impl Local {
@@ -383,6 +425,10 @@ impl Local {
             primary_since: None,
             retired: Vec::new(),
             missed: None,
+            fetching: false,
+            leaving: None,
+            final_snap: false,
+            prev_hosts: None,
         }
     }
 
@@ -789,10 +835,16 @@ fn behind_warnings(rec: &AppRecord, states: &[HolderState]) -> Vec<String> {
         return Vec::new();
     }
     let limit = placement::stale_lag(rec.snapshot_secs as u64);
+    // Somebody has a snapshot, so a standby without one is missing it.
+    let any = states.iter().any(|h| h.snapshot.is_some());
     states
         .iter()
         .filter(|h| h.role == AppRole::Standby)
-        .filter_map(|h| h.behind_secs.filter(|b| *b > limit).map(|b| (h, b)))
+        .filter_map(|h| match (h.snapshot, h.behind_secs) {
+            (Some(_), Some(b)) if b > limit => Some((h, b)),
+            (None, _) if any => Some((h, 0)),
+            _ => None,
+        })
         .map(|(h, b)| {
             let short = &h.peer[h.peer.len().saturating_sub(8)..];
             match h.snapshot {
@@ -836,7 +888,11 @@ fn holder_states(rec: &AppRecord, view: &HashMap<String, NodeView>) -> Vec<Holde
         .filter_map(|p| {
             let a = view.get(&p)?.apps.get(&rec.app_id)?;
             let behind = match (&newest, a.role) {
-                (Some(n), AppRole::Standby) => Some(placement::behind_secs(a.snapshot.as_ref(), n)).filter(|b| *b > 0),
+                // A lag is a difference between two snapshots: a copy with
+                // none has no lag to state (it is reported as having none).
+                (Some(n), AppRole::Standby) if a.snapshot.is_some() => {
+                    Some(placement::behind_secs(a.snapshot.as_ref(), n)).filter(|b| *b > 0)
+                }
                 _ => None,
             };
             let lag = (a.role == AppRole::Standby)
@@ -1587,14 +1643,28 @@ impl Apps {
         if rec.state_path.is_none() || rec.streams() {
             return false;
         }
-        let remembered = scoped(rec, &self.remembered_view().await);
+        let (mine, prev_hosts) = match self.0.local.read().await.get(id) {
+            Some(l) => (l.snapshot.clone(), l.prev_hosts.clone()),
+            None => return false,
+        };
+        // Holders on the host list, and for a while those the owner has just
+        // taken off it: the app's state may still be on one of them only.
+        let now = now_secs();
+        let remembered: HashMap<String, NodeView> = self
+            .remembered_view()
+            .await
+            .into_iter()
+            .filter(|(p, _)| rec.allows(p) || former_host(prev_hosts.as_ref(), p, now))
+            .collect();
         let newest = placement::newest_snapshot(id, &remembered).filter(|(p, _)| *p != self.0.me);
-        let mine = self.0.local.read().await.get(id).and_then(|l| l.snapshot.clone());
         let behind = newest
             .as_ref()
             .map(|(_, s)| placement::behind_secs(mine.as_ref(), s))
             .unwrap_or(0);
-        let wait = behind > placement::stale_lag(rec.snapshot_secs as u64);
+        // A holder leaving the list is alive and waiting to hand its state
+        // over: take all of it. Otherwise up to the usual lag is accepted.
+        let leaving = newest.as_ref().is_some_and(|(p, _)| !rec.allows(p));
+        let wait = behind > if leaving { 0 } else { placement::stale_lag(rec.snapshot_secs as u64) };
         let known = newest.is_some();
         let missed = if wait { newest.map(|(_, s)| s) } else { None };
         let first = {
@@ -1617,6 +1687,68 @@ impl Apps {
             self.maybe_fetch_snapshot(rec, &remembered).await;
         }
         wait
+    }
+
+    /// This node holds an app whose owner took it off the host list. True
+    /// while it should keep its copy: it used to drop the app at once, state
+    /// and snapshots included, so when it was the primary and the holders on
+    /// the new list had not fetched its newest snapshot, the app came back
+    /// empty on one of them (#896, 2026-12-22). Now a primary takes one last
+    /// snapshot, stops serving, and keeps the copy (announced as a standby)
+    /// until a holder on the list has a snapshot at least as new, or
+    /// [`HANDOVER_MAX_SECS`] pass.
+    async fn leaving_keeps_copy(&self, rec: &AppRecord, view: &HashMap<String, NodeView>) -> bool {
+        let id = &rec.app_id;
+        if rec.state_path.is_none() {
+            return false;
+        }
+        let (role, running, busy, mine, since, final_snap) = {
+            let mut local = self.0.local.write().await;
+            let Some(l) = local.get_mut(id) else { return false };
+            let since = *l.leaving.get_or_insert_with(Instant::now);
+            (l.role, l.running_seq.is_some() && l.host_port.is_some(), l.busy, l.snapshot.clone(), since, l.final_snap)
+        };
+        if since.elapsed() >= Duration::from_secs(HANDOVER_MAX_SECS) {
+            warn!(app = %id, "apps: taken off the app's host list and no holder on it took this copy's snapshot in time; letting go anyway");
+            return false;
+        }
+        if busy {
+            return true;
+        }
+        if role == AppRole::Primary && running {
+            if !final_snap {
+                if let Some(l) = self.0.local.write().await.get_mut(id) {
+                    l.final_snap = true;
+                }
+                info!(app = %id, "apps: taken off the app's host list; taking a last snapshot before handing over");
+                self.spawn_snapshot(id.clone());
+                return true;
+            }
+            info!(app = %id, snapshot = ?mine.as_ref().map(|s| s.order()), "apps: taken off the app's host list; stopped serving, keeping the copy until a holder on the list has its snapshot");
+            if let Some(l) = self.0.local.write().await.get_mut(id) {
+                l.role = AppRole::Standby;
+                l.running_seq = None;
+                l.host_port = None;
+                l.healthy = false;
+                l.volume_epoch = None;
+            }
+            self.stop_listener(id);
+            self.stop_db_links(id, &[]);
+            let _ = runtime::remove(id).await;
+            self.persist().await;
+            self.announce().await;
+            return true;
+        }
+        if role == AppRole::Primary {
+            // Not running: nothing newer here than the snapshot.
+            if let Some(l) = self.0.local.write().await.get_mut(id) {
+                l.role = AppRole::Standby;
+            }
+        }
+        let Some(mine) = mine else {
+            return false;
+        };
+        !handover_done(id, &self.0.me, &mine, |p| rec.allows(p), view)
     }
 
     /// A higher epoch claims the app while this node runs it. True when this
@@ -2019,6 +2151,10 @@ impl Apps {
         let id = rec.app_id.clone();
         let holding = self.0.local.read().await.contains_key(&id);
         if holding && !rec.deleted && !rec.allows(&self.0.me) {
+            // Its state must reach a holder on the new list first.
+            if self.leaving_keeps_copy(rec, view).await {
+                return true;
+            }
             info!(app = %id, "apps: no longer on the app's host list; dropping");
             self.drop_app(&id).await;
             return true;
@@ -2072,6 +2208,11 @@ impl Apps {
                 if l.rec.image == rec.image && l.ready() {
                     l.ready_seq = Some(rec.seq);
                 }
+                if l.rec.hosts != rec.hosts {
+                    l.prev_hosts = Some((l.rec.hosts.clone(), now_secs()));
+                }
+                l.leaving = None;
+                l.final_snap = false;
                 if l.rec.same_container(rec) {
                     if l.running_seq == Some(l.rec.seq) { l.running_seq = Some(rec.seq); }
                     if l.follower_seq == Some(l.rec.seq) { l.follower_seq = Some(rec.seq); }
@@ -2131,6 +2272,13 @@ impl Apps {
             // running standby's WAL position while it is in progress.
             if role == AppRole::Standby && rec.streams() {
                 self.refresh_wal(&id).await;
+            }
+            // The image is still loading (that is what holds `busy` on a
+            // copy that is not ready): the snapshot does not have to wait
+            // for it. A standby used to hold no state at all until its image
+            // was there, which can take many minutes for a pulled image.
+            if !ready && role == AppRole::Standby && rec.state_path.is_some() && !rec.streams() {
+                self.fetch_newer_snapshot(rec, view, true).await;
             }
             return changed;
         }
@@ -3552,6 +3700,40 @@ impl Apps {
 
     /// Standby: pull the newest snapshot when a holder has one newer.
     async fn maybe_fetch_snapshot(&self, rec: &AppRecord, view: &HashMap<String, NodeView>) {
+        self.fetch_newer_snapshot(rec, view, false).await;
+    }
+
+    /// Claim (`on`) or release the right to fetch a snapshot of `id`: the
+    /// `busy` flag, or, for a fetch made while the image loads (`early`,
+    /// when `busy` is taken by that load), the `fetching` flag. One fetch at
+    /// a time either way.
+    async fn fetch_gate(&self, id: &str, early: bool, on: bool) -> bool {
+        let mut local = self.0.local.write().await;
+        let Some(l) = local.get_mut(id) else { return false };
+        match (on, early) {
+            (true, true) if l.fetching => false,
+            (true, false) if l.fetching || l.busy => false,
+            (true, true) => {
+                l.fetching = true;
+                true
+            }
+            (true, false) => {
+                l.busy = true;
+                true
+            }
+            (false, true) => {
+                l.fetching = false;
+                true
+            }
+            (false, false) => {
+                l.busy = false;
+                true
+            }
+        }
+    }
+
+    /// [`Self::maybe_fetch_snapshot`]; `early` while the image still loads.
+    async fn fetch_newer_snapshot(&self, rec: &AppRecord, view: &HashMap<String, NodeView>, early: bool) {
         if rec.state_path.is_none() {
             return;
         }
@@ -3582,13 +3764,13 @@ impl Apps {
             .filter(|p| *p != peer && *p != a.0.me)
             .collect();
         tokio::spawn(async move {
-            if !a.set_busy(&id, true).await {
+            if !a.fetch_gate(&id, early, true).await {
                 return;
             }
             let res = a.fetch_snapshot(&id, &peer, &others, &s).await;
+            a.fetch_gate(&id, early, false).await;
             let mut local = a.0.local.write().await;
             if let Some(l) = local.get_mut(&id) {
-                l.busy = false;
                 match res {
                     Ok(()) => {
                         let old = l.snapshot.replace(s.clone());
@@ -4672,6 +4854,36 @@ mod tests {
         AppRecord::sign(&kp, record::tests::spec("api"), 1).unwrap()
     }
 
+    /// #896, 2026-12-22: `apps hosts --set` took the primary off the list; it
+    /// dropped the app and its ten snapshots at once, and the remaining
+    /// holder, which had none of them, started the app empty.
+    #[test]
+    fn a_holder_taken_off_the_host_list_keeps_its_copy_until_a_listed_holder_has_it() {
+        let snap = |n: u64| Some(SnapRef { manifest: format!("m{n}"), epoch: 1, n, taken_at: 1_000 + n });
+        let mine = snap(10).unwrap();
+        let listed = |p: &str| p == "wiley";
+        let with = |s: Option<SnapRef>| view(&[("wiley", HeldApp { snapshot: s, ..held(1, false, true) })]);
+        assert!(!handover_done("a", "vienna", &mine, listed, &with(None)), "the listed holder has nothing yet");
+        assert!(!handover_done("a", "vienna", &mine, listed, &with(snap(9))), "it has an older snapshot");
+        assert!(handover_done("a", "vienna", &mine, listed, &with(snap(10))));
+        // The new primary's own snapshots (a later epoch) count as newer.
+        let later = Some(SnapRef { manifest: "n".into(), epoch: 2, n: 1, taken_at: 2_000 });
+        assert!(handover_done("a", "vienna", &mine, listed, &with(later)));
+        // A holder that is not on the list does not count, nor does this node.
+        let other = view(&[("elsewhere", HeldApp { snapshot: snap(10), ..held(1, true, true) }), ("vienna", HeldApp { snapshot: snap(10), ..held(1, true, true) })]);
+        assert!(!handover_done("a", "vienna", &mine, listed, &other));
+        assert!(!handover_done("a", "vienna", &mine, |_: &str| true, &view(&[("vienna", HeldApp { snapshot: snap(10), ..held(1, true, true) })])));
+
+        // Who a listed holder still believes about the app's state.
+        let prev = (vec!["vienna".to_string(), "wiley".to_string()], 5_000u64);
+        assert!(former_host(Some(&prev), "vienna", 5_100));
+        assert!(!former_host(Some(&prev), "stranger", 5_100), "never on the owner's list");
+        assert!(!former_host(Some(&prev), "vienna", 5_000 + HANDOVER_MAX_SECS), "not for ever");
+        assert!(!former_host(None, "vienna", 5_100), "this node never saw another list");
+        // The list was open before: any node may have held it.
+        assert!(former_host(Some(&(Vec::new(), 5_000)), "anyone", 5_100));
+    }
+
     #[test]
     fn a_quiet_primary_is_asked_before_anyone_takes_its_app() {
         // No primary went quiet: nothing to wait for.
@@ -4744,13 +4956,22 @@ mod tests {
         assert_eq!((get("peer-primary").snapshot, get("peer-primary").behind_secs), (Some((76, 257)), None));
         assert_eq!(get("peer-near0001").behind_secs, Some(16));
         assert_eq!((get("peer-far00002").snapshot, get("peer-far00002").behind_secs), (Some((76, 64)), Some(3_000)));
-        assert_eq!(get("peer-none0003").behind_secs, Some(10_000));
+        assert_eq!(
+            (get("peer-none0003").snapshot, get("peer-none0003").behind_secs),
+            (None, None),
+            "no snapshot: no lag made up from the newest one's timestamp"
+        );
         let w = behind_warnings(&rec, &states);
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(w.iter().any(|m| m.contains("ar00002") && m.contains("76/64") && m.contains("3000 s")), "{w:?}");
         assert!(w.iter().any(|m| m.contains("ne0003") && m.contains("no snapshot")), "{w:?}");
         // One interval behind is the design, not a warning.
         assert!(!w.iter().any(|m| m.contains("ar0001")));
+        // Nobody has a snapshot yet (a new app): nothing is missing anywhere.
+        let fresh = view(&[("peer-primary", HeldApp { role: AppRole::Primary, ..held(rec.seq, true, true) }), ("peer-none0003", held(rec.seq, true, true))]);
+        let fresh_states = holder_states(&rec, &fresh);
+        assert!(fresh_states.iter().all(|h| h.behind_secs.is_none()));
+        assert!(behind_warnings(&rec, &fresh_states).is_empty());
         // A stateless app has no snapshots to be behind on.
         rec.state_path = None;
         assert!(behind_warnings(&rec, &states).is_empty());
