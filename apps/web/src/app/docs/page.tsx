@@ -334,28 +334,6 @@ c0mpute storage mount ~/Private --volume backups --read-only`}
         </P>
       </Section>
 
-      <Section h="slab" title="[ storage: slab engine for node operators (experimental) ]">
-        <P>
-          A node normally keeps each stored chunk as its own file. The slab engine (c0mpute 0.3.207 and later) packs chunks
-          into a few large files with a journal, in one ordinary directory: no formatted disk, partition or mount. It is{" "}
-          <b>off by default</b>.
-        </P>
-        <Code>
-{`# in the worker's environment, then restart the worker
-C0MPUTE_STORAGE_ENGINE=slab
-C0MPUTE_SLAB_CAP_GB=500      # optional: size cap
-C0MPUTE_SLAB_SYNC=0          # optional: do not sync every write to disk`}
-        </Code>
-        <P>
-          <b>There is no way back yet:</b> a node that has started a slab keeps using it, and nothing moves chunks back to
-          files. Chunks stored before the switch stay readable. Try it on a node you can afford to wipe. Design:{" "}
-          <a href="https://github.com/profullstack/c0mpute/blob/master/dips/0059-slab-chunk-store.md">
-            dips/0059-slab-chunk-store.md
-          </a>
-          .
-        </P>
-      </Section>
-
       <Section h="duplicate-workers" title="[ troubleshooting: one identity, two workers ]">
         <P>
           A node is its identity (<code>~/.config/c0mpute/identity.key</code>).
@@ -1461,6 +1439,10 @@ const status = await document.modelContext.callTool("c0mpute_network_status", {}
       <Section h="experimental" title="[ experimental features ]">
         <P>
           Off unless you turn them on, run on few machines so far, and may change between releases.
+        </P>
+        <P>
+          <b>Shared mounts</b> (v0.3.209+): one storage volume mounted on several machines, one writer and many readers. See{" "}
+          <a href="#shared-mounts">one volume on several machines</a>.
         </P>
         <P>
           <b>Slab chunk store</b> (v0.3.207+). By default a node keeps each stored chunk as its own file under{" "}
