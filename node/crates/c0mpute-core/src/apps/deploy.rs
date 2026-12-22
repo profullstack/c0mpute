@@ -1322,7 +1322,7 @@ mod tests {
         AppRecord::sign(&kp, spec, 1).unwrap()
     }
 
-    fn peers(p: &[&str]) -> Vec<String> {
+    fn named(p: &[&str]) -> Vec<String> {
         p.iter().map(|s| s.to_string()).collect()
     }
 
@@ -1331,26 +1331,26 @@ mod tests {
     #[test]
     fn hosts_are_not_changed_under_a_running_stateful_primary_in_one_step() {
         let prev = stateful(&[], 2);
-        let holders = peers(&["wiley", "seed"]);
+        let holders = named(&["wiley", "seed"]);
         // The test's case: primary wiley, standby seed, moved to vienna alone.
-        let plan = hosts_plan(&prev, &peers(&["vienna"]), 2, &holders, Some("wiley"));
-        assert_eq!(plan, HostsPlan::Handover { hosts: peers(&["vienna", "wiley", "seed"]), replicas: 3 });
+        let plan = hosts_plan(&prev, &named(&["vienna"]), 2, &holders, Some("wiley"));
+        assert_eq!(plan, HostsPlan::Handover { hosts: named(&["vienna", "wiley", "seed"]), replicas: 3 });
         // The primary stays on the list: its state stays with it.
-        assert_eq!(hosts_plan(&prev, &peers(&["wiley", "vienna"]), 2, &holders, Some("wiley")), HostsPlan::Direct);
+        assert_eq!(hosts_plan(&prev, &named(&["wiley", "vienna"]), 2, &holders, Some("wiley")), HostsPlan::Direct);
         // Any node again: nobody is taken off.
         assert_eq!(hosts_plan(&prev, &[], 2, &holders, Some("wiley")), HostsPlan::Direct);
         // Nothing runs it: there is no primary to move away from.
-        assert_eq!(hosts_plan(&prev, &peers(&["vienna"]), 2, &holders, None), HostsPlan::Direct);
+        assert_eq!(hosts_plan(&prev, &named(&["vienna"]), 2, &holders, None), HostsPlan::Direct);
         // A listed standby already holds a copy: still a handover (it has to
         // hold the primary's snapshot first), with no extra copy needed
         // beyond the second listed host.
-        let plan = hosts_plan(&prev, &peers(&["seed", "vienna"]), 2, &holders, Some("wiley"));
-        assert_eq!(plan, HostsPlan::Handover { hosts: peers(&["seed", "vienna", "wiley"]), replicas: 3 });
-        let plan = hosts_plan(&prev, &peers(&["seed"]), 2, &holders, Some("wiley"));
-        assert_eq!(plan, HostsPlan::Handover { hosts: peers(&["seed", "wiley"]), replicas: 2 });
+        let plan = hosts_plan(&prev, &named(&["seed", "vienna"]), 2, &holders, Some("wiley"));
+        assert_eq!(plan, HostsPlan::Handover { hosts: named(&["seed", "vienna", "wiley"]), replicas: 3 });
+        let plan = hosts_plan(&prev, &named(&["seed"]), 2, &holders, Some("wiley"));
+        assert_eq!(plan, HostsPlan::Handover { hosts: named(&["seed", "wiley"]), replicas: 2 });
         // Never more copies than a record may ask for.
-        let many = peers(&["a", "b", "c", "d", "e"]);
-        match hosts_plan(&prev, &peers(&["x", "y", "z"]), 3, &many, Some("a")) {
+        let many = named(&["a", "b", "c", "d", "e"]);
+        match hosts_plan(&prev, &named(&["x", "y", "z"]), 3, &many, Some("a")) {
             HostsPlan::Handover { replicas, hosts } => {
                 assert_eq!(replicas, super::super::record::MAX_REPLICAS);
                 assert_eq!(hosts.len(), 8);
@@ -1360,7 +1360,7 @@ mod tests {
         // An app without state has nothing to hand over.
         let mut stateless = prev.clone();
         stateless.state_path = None;
-        assert_eq!(hosts_plan(&stateless, &peers(&["vienna"]), 2, &holders, Some("wiley")), HostsPlan::Direct);
+        assert_eq!(hosts_plan(&stateless, &named(&["vienna"]), 2, &holders, Some("wiley")), HostsPlan::Direct);
         // Both records of a handover are ones every node accepts.
         let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
         let mut spec = super::super::record::tests::spec("db");
@@ -1404,7 +1404,7 @@ mod tests {
             state_error: None,
             snapshot_error: None,
         };
-        let new = peers(&["vienna"]);
+        let new = named(&["vienna"]);
         let target = Some((1, 12));
         let old = h("wiley", Some((1, 12)), true, true);
         // Only the old holders have it.
