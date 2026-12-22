@@ -97,6 +97,12 @@ settled, the default counts announcements for filling, as every version before d
   time: a repair pass starts the copies it has to take first and never waits on
   another node before they are under way, so a node holding many surplus copies
   still takes a new site's copy within a pass or two (about a minute).
+- **New sites.** A host looks at a site as soon as it hears its record, without waiting
+  for a repair pass, and asks the peer the record came from for the chunks as well as
+  the peers that announced the site (a record travels faster than its publisher's
+  holding list). While the record is under 5 minutes old a failed copy is tried again
+  every 2 to 15 s. A node hands its own records to gossip about 250 a second, not all
+  at once.
 - **Relays.** A peer with no copy can pass a challenge by fetching the chunk from a real
   holder while it is being asked. If the holder it fetches from is the challenger, the
   challenger sees the chunk being read from its own store during the challenge and does

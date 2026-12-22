@@ -422,6 +422,11 @@ struct Inner {
     retry_at: std::sync::Mutex<HashMap<String, (u64, u32, Instant)>>,
     turn: AtomicUsize,
     stopped: std::sync::atomic::AtomicBool,
+    /// Sites just heard of that this node is trying to take a copy of
+    /// between repair passes (see [`Hosting::spawn_young`]).
+    young: std::sync::Mutex<HashSet<String>>,
+    /// When this hosting node started.
+    born: Instant,
     /// A batch of surplus copies is being let go (see [`Hosting::spawn_drops`]).
     dropping: std::sync::atomic::AtomicBool,
     fetch_slots: Semaphore,
@@ -748,6 +753,8 @@ impl Hosting {
             turn: AtomicUsize::new(0),
             stopped: std::sync::atomic::AtomicBool::new(false),
             dropping: std::sync::atomic::AtomicBool::new(false),
+            young: std::sync::Mutex::new(HashSet::new()),
+            born: Instant::now(),
             fetch_slots: Semaphore::new(128),
             reserving: std::sync::atomic::AtomicU64::new(0),
             admit: tokio::sync::Mutex::new(()),
@@ -966,10 +973,21 @@ impl Hosting {
                 };
                 match m {
                     HostingMsg::Record { record } => {
-                        let changed = h.0.map.write().await.apply_record(record);
+                        let site_id = record.site_id.clone();
+                        let changed = {
+                            let mut map = h.0.map.write().await;
+                            let changed = map.apply_record(record);
+                            if changed && source != h.0.me {
+                                map.note_heard_from(&site_id, &source, Instant::now());
+                            }
+                            changed
+                        };
                         if changed {
                             h.0.records_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                             debug!(from = %source, "hosting: new site record");
+                            // A host does not wait for its next repair pass
+                            // to look at a site it has just heard of.
+                            h.spawn_young(site_id);
                         }
                     }
                     HostingMsg::Holding {
@@ -1340,7 +1358,15 @@ impl Hosting {
             short.sort_by(|a, b| b.seq.cmp(&a.seq));
             recs.extend(short.into_iter().take(SHORT_RECORDS_PER_ROUND).cloned());
         }
-        for record in recs {
+        // A few at a time: a node holding thousands of sites used to hand
+        // gossip every record at once, which filled the send queue of each
+        // of its peers until the connection was closed for being stuck, and
+        // with it went the fetches and holding lists in flight on it
+        // (c0mpute#919).
+        for (i, record) in recs.into_iter().enumerate() {
+            if i > 0 && i % RECORDS_PER_BURST == 0 {
+                tokio::time::sleep(RECORDS_BURST_PAUSE).await;
+            }
             self.publish(&HostingMsg::Record { record }).await;
         }
         self.0.records_dirty.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2088,28 +2114,128 @@ impl Hosting {
         }
         let h = self.clone();
         tokio::spawn(async move {
-            {
-                let mut busy = h.0.replicating.write().await;
-                if !busy.insert(rec.site_id.clone()) {
-                    return;
-                }
+            h.replicate_task(rec).await;
+        });
+    }
+
+    /// Take a copy of `rec` unless one is being taken already, and record
+    /// how it went. True when there is nothing left to try for this
+    /// version: the copy is held, or this node's policy refuses it.
+    async fn replicate_task(&self, rec: SiteRecord) -> bool {
+        let h = self;
+        {
+            let mut busy = h.0.replicating.write().await;
+            if !busy.insert(rec.site_id.clone()) {
+                return false;
             }
-            let id = rec.site_id.clone();
-            match h.replicate(&rec).await {
-                Ok(()) => {
-                    let _ = h.note_replicate(&rec, true, Instant::now());
-                    info!(site = %id, name = %rec.name, seq = rec.seq, "hosting: holding a copy");
-                    h.announce_holding().await;
-                }
-                // Refused, not failed: nothing to retry or warn about.
-                Err(e) if e.is::<policy::PolicyRefused>() => {
-                    let _ = h.note_replicate(&rec, true, Instant::now());
-                    debug!(site = %id, reason = %e, "hosting: not holding a copy");
-                }
-                Err(e) => h.replicate_failed(&rec, &e),
+        }
+        let id = rec.site_id.clone();
+        let done = match h.replicate(&rec).await {
+            Ok(()) => {
+                let _ = h.note_replicate(&rec, true, Instant::now());
+                info!(site = %id, name = %rec.name, seq = rec.seq, "hosting: holding a copy");
+                h.announce_holding().await;
+                true
             }
-            h.0.volunteering.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            h.0.replicating.write().await.remove(&id);
+            // Refused, not failed: nothing to retry or warn about.
+            Err(e) if e.is::<policy::PolicyRefused>() => {
+                let _ = h.note_replicate(&rec, true, Instant::now());
+                debug!(site = %id, reason = %e, "hosting: not holding a copy");
+                true
+            }
+            Err(e) => {
+                h.replicate_failed(&rec, &e);
+                false
+            }
+        };
+        h.0.volunteering.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        h.0.replicating.write().await.remove(&id);
+        done
+    }
+
+    /// Count the failed copies of `rec` so far as one: the next repair pass
+    /// may try again.
+    fn retry_next_pass(&self, rec: &SiteRecord) {
+        let mut map = self.0.retry_at.lock().expect("retry_at");
+        if let Some(e) = map.get_mut(&rec.site_id)
+            && e.0 == rec.seq
+        {
+            *e = (rec.seq, 1, Instant::now() + retry_wait(1, self.0.timing.repair_every, self.proof_ttl()));
+        }
+    }
+
+    /// Whether this node should take a copy of `site_id` now, from the map
+    /// as it is: the decision a repair pass makes for a whole site that is
+    /// short of announced copies. (A site that only lacks proven copies is
+    /// left to the pass, which asks its holders first.)
+    async fn take_due(&self, site_id: &str) -> Option<SiteRecord> {
+        let map = self.0.map.read().await;
+        let r = map.records.get(site_id)?;
+        if stripe::is_striped(r.size) {
+            return None;
+        }
+        let widen = self.widen_whole(site_id, map.distinct_holders(site_id).len(), Instant::now());
+        let a = replicas::decide_widening(
+            &map,
+            site_id,
+            &self.0.me,
+            self.0.hosts,
+            TARGET_REPLICAS,
+            MAX_REPLICAS,
+            false,
+            widen,
+            &|_| true,
+        );
+        (a == Action::Replicate).then(|| r.clone())
+    }
+
+    /// Look at a site whose record has just been heard without waiting for
+    /// the next repair pass, and keep trying for a few minutes.
+    ///
+    /// A pass comes round every half minute at best and every several
+    /// minutes on a node with much to repair, and a copy that failed waits
+    /// out a backoff counted in passes. A publisher waiting for its first
+    /// copies (a client behind NAT, a push through a gateway) gives up
+    /// after ten minutes: one early "no holders", because the record
+    /// arrived before the publisher's holding list, cost the whole wait
+    /// (c0mpute#919). So the first tries are made here, seconds apart,
+    /// while the publisher is certainly still there.
+    fn spawn_young(&self, site_id: String) {
+        // Not on a node that does not host, and not while a node that has
+        // just started still hears every record as new and knows no holders.
+        if !self.0.hosts || self.0.born.elapsed() < self.0.timing.holder_ttl {
+            return;
+        }
+        {
+            let mut young = self.0.young.lock().unwrap_or_else(|e| e.into_inner());
+            if young.len() >= YOUNG_AT_ONCE || !young.insert(site_id.clone()) {
+                return;
+            }
+        }
+        let h = self.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let mut wait = YOUNG_FIRST_WAIT;
+            while !h.is_stopped() && started.elapsed() < YOUNG_FOR {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(YOUNG_RETRY_MAX);
+                // A copy is under way (a repair pass got there first): see
+                // how it went before deciding again.
+                if h.0.replicating.read().await.contains(&site_id) {
+                    continue;
+                }
+                let Some(rec) = h.take_due(&site_id).await else {
+                    break;
+                };
+                if h.policy_refuses(&rec) || h.replicate_task(rec.clone()).await {
+                    break;
+                }
+                // These tries are seconds apart on purpose: they must not
+                // run up the backoff the repair passes go by, or the site
+                // would then wait hours for its next try.
+                h.retry_next_pass(&rec);
+            }
+            h.0.young.lock().unwrap_or_else(|e| e.into_inner()).remove(&site_id);
         });
     }
 
@@ -4570,6 +4696,21 @@ fn holds_each_group_on_arrival(previous: Option<&SiteRecord>, rec: &SiteRecord) 
     previous.is_none_or(|p| p.manifest == rec.manifest)
 }
 
+/// Records handed to gossip in one go by [`Hosting::announce_records`], and
+/// the pause before the next lot: about 250 records a second, so a node
+/// with 5,000 sites takes 20 s over what it used to send in one burst.
+const RECORDS_PER_BURST: usize = 50;
+const RECORDS_BURST_PAUSE: Duration = Duration::from_millis(200);
+
+/// How long a site just heard of is tried between repair passes (see
+/// [`Hosting::spawn_young`]), how soon the first try comes (the
+/// publisher's holding list usually lands within it), the longest gap
+/// between tries, and how many sites are tried this way at once.
+const YOUNG_FOR: Duration = Duration::from_secs(300);
+const YOUNG_FIRST_WAIT: Duration = Duration::from_secs(2);
+const YOUNG_RETRY_MAX: Duration = Duration::from_secs(15);
+const YOUNG_AT_ONCE: usize = 64;
+
 /// Surplus copies one background batch tries to let go (see
 /// [`Hosting::spawn_drops`]). Each may wait on a few holders for up to a
 /// fetch timeout, so a batch is kept short and the next pass picks again.
@@ -5026,6 +5167,31 @@ async fn serve_by_host(State(h): State<Hosting>, req: axum::extract::Request) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// c0mpute#919: the tries made for a site just heard of are seconds
+    /// apart and stop after a few minutes, well inside the ten minutes a
+    /// publisher waits for its first copy; and a node's records reach
+    /// gossip at a rate its peers' send queues keep up with.
+    #[test]
+    fn a_new_site_is_tried_again_within_seconds_and_records_are_paced() {
+        let mut wait = YOUNG_FIRST_WAIT;
+        let (mut at, mut tries) = (Duration::ZERO, 0);
+        while at < YOUNG_FOR {
+            at += wait;
+            wait = (wait * 2).min(YOUNG_RETRY_MAX);
+            tries += 1;
+        }
+        assert!(tries >= 15, "{tries} tries in the window");
+        assert!(YOUNG_FIRST_WAIT <= Duration::from_secs(5));
+        assert!(YOUNG_FOR < Duration::from_secs(600));
+        // 5,000 records: under a minute, and never more than a few
+        // hundred in any one second.
+        let lots = 5_000 / RECORDS_PER_BURST;
+        assert!(RECORDS_BURST_PAUSE * lots as u32 <= Duration::from_secs(60));
+        assert!(RECORDS_PER_BURST as f64 / RECORDS_BURST_PAUSE.as_secs_f64() <= 500.0);
+        // The backoff after one failure is one repair pass.
+        assert_eq!(retry_wait(1, Duration::from_secs(30), Duration::from_secs(21_600)), Duration::from_secs(30));
+    }
 
     /// c0mpute#919: one repair pass on a node holding hundreds of surplus
     /// copies. Every copy to take is started whatever the pass decided for
