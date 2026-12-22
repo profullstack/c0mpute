@@ -6,6 +6,17 @@ What the live server answered when the review cases in
 **The plugin is not published in OpenAI's directory.** This page records the
 server's side only: which tool a model picks for a prompt is not tested here.
 
+## 2026-12-22, 02:56 UTC, after c0mpute v0.3.210
+
+Same accounts, run by the script from start to finish. **18 of 19 checks
+passed; positive case 2 (free hosting) still fails.** v0.3.210 fixed the
+first cause in #919 (hosts never attempted new sites): this time a host tried
+the site five seconds after it was published, could not find who holds its
+bytes (`could not fetch chunk ...: no holders`) and did not try again before
+the publisher's ten minutes ran out. Every other row answered as in the run
+below. The follow-up is tracked in #919; the plugin is not ready to submit
+until this row passes.
+
 ## 2026-12-22, 01:08 UTC, server 1.1.0, 132 tools under `mcp`
 
 Reviewer account: a password account with no CoinPay link, no nodes, no
