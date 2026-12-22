@@ -7,7 +7,12 @@
 //! Noise already authenticates, so the peer id a message arrives from is the
 //! peer that sent it. Each message is one length-prefixed frame of at most
 //! [`MAX_FRAME`] bytes; a longer length closes the link before anything is
-//! allocated.
+//! allocated. A length of zero is a keepalive: it carries nothing, and
+//! each end of a link sends one when it has sent nothing else for
+//! [`KEEPALIVE_INTERVAL`]. A link heard nothing from for
+//! [`KEEPALIVE_TIMEOUT`] is closed, and its circuits are destroyed as for
+//! any closed link, so a hop that vanishes without closing its connections
+//! (power loss, a partition) is noticed in seconds, not when TCP gives up.
 //!
 //! Direction comes from who opened the stream: a stream a peer opened to us
 //! carries messages from the client side of a circuit (`Create`, forward
@@ -60,8 +65,17 @@ use crate::scallion_stream::{
 
 /// The libp2p protocol Scallion link messages travel on.
 /// v2 added the `early` flag on cells (bounded path length) and strict
-/// in-order sequence numbers; v1 peers do not negotiate it.
-pub const LINK_PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/scallion/link/2");
+/// in-order sequence numbers. v3 added the keepalive frame (a zero length),
+/// which a v2 peer treats as a bad frame and closes the link on, so the two
+/// do not negotiate each other.
+pub const LINK_PROTOCOL: StreamProtocol = StreamProtocol::new("/c0mpute/scallion/link/3");
+
+/// An end of a link that has sent nothing for this long sends a keepalive.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A link nothing was heard on for this long (three missed keepalives and a
+/// little) is taken for dead and closed.
+pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// Largest frame body: one encoded [`LinkMsg`].
 pub const MAX_FRAME: usize = MAX_LINK_MSG;
@@ -103,6 +117,11 @@ pub struct LinkLimits {
     pub idle_timeout: Duration,
     /// One frame that cannot be written within this closes the link.
     pub write_timeout: Duration,
+    /// A link this relay has sent nothing on for this long gets a keepalive.
+    pub keepalive_interval: Duration,
+    /// An open link nothing arrived on for this long is closed. Its circuits
+    /// are destroyed and their other neighbours told, as for any closed link.
+    pub keepalive_timeout: Duration,
 }
 
 impl Default for LinkLimits {
@@ -120,6 +139,8 @@ impl Default for LinkLimits {
             handshake_timeout: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(300),
             write_timeout: Duration::from_secs(30),
+            keepalive_interval: KEEPALIVE_INTERVAL,
+            keepalive_timeout: KEEPALIVE_TIMEOUT,
         }
     }
 }
@@ -156,6 +177,9 @@ pub struct RelayStats {
     pub links_refused: u64,
     pub links_closed_bad_frame: u64,
     pub handshake_timeouts: u64,
+    /// Links closed because nothing, not even a keepalive, arrived on them
+    /// for the keepalive timeout.
+    pub links_closed_silent: u64,
     pub idle_timeouts: u64,
     pub extend_failures: u64,
     pub cells_rejected: u64,
@@ -222,9 +246,37 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, msg: &LinkMsg) -> Res
     Ok(())
 }
 
-/// Read one link message. `Ok(None)` at a clean end of stream. A length of 0
-/// or above [`MAX_FRAME`] is an error, raised before reading the body.
+/// Write one keepalive: a length of zero and no body.
+pub async fn write_keepalive<W: AsyncWrite + Unpin>(w: &mut W) -> Result<()> {
+    w.write_all(&0u32.to_be_bytes()).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+/// What one frame on a link is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Frame {
+    Msg(LinkMsg),
+    /// The peer is there and has nothing to say.
+    Keepalive,
+}
+
+/// Read one link message, skipping keepalives. `Ok(None)` at a clean end of
+/// stream. A length above [`MAX_FRAME`] is an error, raised before reading
+/// the body.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<LinkMsg>> {
+    loop {
+        match read_any(r).await? {
+            Some(Frame::Msg(msg)) => return Ok(Some(msg)),
+            Some(Frame::Keepalive) => {}
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Read one frame, a message or a keepalive. `Ok(None)` at a clean end of
+/// stream.
+pub async fn read_any<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(()) => {}
@@ -232,15 +284,19 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<LinkMs
         Err(e) => return Err(e.into()),
     }
     let len = u32::from_be_bytes(len) as usize;
-    ensure!(len > 0 && len <= MAX_FRAME, "Scallion frame length {len} out of bounds");
+    if len == 0 {
+        return Ok(Some(Frame::Keepalive));
+    }
+    ensure!(len <= MAX_FRAME, "Scallion frame length {len} out of bounds");
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf).await?;
-    Ok(Some(LinkMsg::decode(&buf)?))
+    Ok(Some(Frame::Msg(LinkMsg::decode(&buf)?)))
 }
 
-/// A queued frame and the circuit it belongs to (`None` for frames that
-/// are not counted against a circuit, such as `Destroy`).
-type Queued = (LinkMsg, Option<CircuitKey>);
+/// A queued frame (`None` is a keepalive) and the circuit it belongs to
+/// (`None` for frames that are not counted against a circuit, such as
+/// `Destroy`).
+type Queued = (Option<LinkMsg>, Option<CircuitKey>);
 
 /// How many frames each circuit has queued on one link. When the link is
 /// full, the circuit holding the most frames there is destroyed, not
@@ -305,9 +361,12 @@ async fn write_loop(mut w: WriteHalf<Stream>, mut rx: mpsc::Receiver<Queued>, sh
         {
             continue;
         }
-        match tokio::time::timeout(write_timeout, write_frame(&mut w, &msg)).await {
-            Ok(Ok(())) => {}
-            _ => break,
+        let wrote = match &msg {
+            Some(msg) => tokio::time::timeout(write_timeout, write_frame(&mut w, msg)).await,
+            None => tokio::time::timeout(write_timeout, write_keepalive(&mut w)).await,
+        };
+        if !matches!(wrote, Ok(Ok(()))) {
+            break;
         }
     }
     let _ = tokio::time::timeout(write_timeout, w.close()).await;
@@ -340,6 +399,10 @@ struct Link {
     /// When it opened, or last carried a circuit. A link with no circuit
     /// for a handshake timeout is closed, however much it sends.
     last_used: Instant,
+    /// When anything last arrived on it, a keepalive included.
+    last_heard: Instant,
+    /// When this relay last queued anything on it, a keepalive included.
+    last_sent: Instant,
 }
 
 impl Drop for Link {
@@ -367,6 +430,7 @@ struct Circ {
 
 enum LinkEvent {
     Frame { conn: ConnId, msg: LinkMsg },
+    Keepalive { conn: ConnId },
     Closed { conn: ConnId, bad_frame: bool },
     Opened { conn: ConnId, result: std::result::Result<Stream, String> },
 }
@@ -389,6 +453,10 @@ struct Relay {
     /// Per peer: start of the current `Create` window and `Create`s in it.
     create_rate: HashMap<PeerId, (Instant, u32)>,
     next_conn: ConnId,
+    /// When the timeouts were last checked. A check that comes late means
+    /// this task was not running (a starved host), and silence measured
+    /// across that gap says nothing about the peers.
+    last_tick: Instant,
     events_tx: mpsc::Sender<LinkEvent>,
     exit_tx: mpsc::Sender<ExitEvent>,
     stats: Arc<Mutex<RelayStats>>,
@@ -429,6 +497,7 @@ fn spawn_relay(net: Arc<Libp2pNetwork>, options: RelayOptions, tap: Option<Tap>)
         by_next: HashMap::new(),
         create_rate: HashMap::new(),
         next_conn: 1,
+        last_tick: Instant::now(),
         events_tx,
         exit_tx,
         stats: stats.clone(),
@@ -457,6 +526,15 @@ impl Relay {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            // A test relay can stop dead: it handles nothing and sends
+            // nothing more, and its connections stay open. No other build
+            // has this.
+            #[cfg(test)]
+            {
+                if self.hostile.frozen() {
+                    std::future::pending::<()>().await;
+                }
+            }
             tokio::select! {
                 next = incoming.next() => match next {
                     Some((peer, stream)) => self.on_inbound(peer, stream),
@@ -526,6 +604,8 @@ impl Relay {
                 share,
                 reader: Some(reader),
                 last_used: now,
+                last_heard: now,
+                last_sent: now,
             },
         );
     }
@@ -564,14 +644,16 @@ impl Relay {
             return false;
         };
         let queued = match &link.tx {
-            Some(tx) => tx.try_send((msg, owner)).is_ok(),
+            Some(tx) => tx.try_send((Some(msg), owner)).is_ok(),
             None if link.pending.len() < channel_capacity(cap) => {
-                link.pending.push((msg, owner));
+                link.pending.push((Some(msg), owner));
                 true
             }
             None => false,
         };
-        if !queued && let Some(owner) = owner {
+        if queued {
+            link.last_sent = Instant::now();
+        } else if let Some(owner) = owner {
             lock_share(&link.share).take(&owner);
         }
         queued
@@ -623,6 +705,8 @@ impl Relay {
                 share: Share::default(),
                 reader: None,
                 last_used: now,
+                last_heard: now,
+                last_sent: now,
             },
         );
         self.out_by_peer.insert(peer, conn);
@@ -647,7 +731,19 @@ impl Relay {
 
     fn on_link_event(&mut self, ev: LinkEvent) {
         match ev {
-            LinkEvent::Frame { conn, msg } => self.on_frame(conn, msg),
+            LinkEvent::Frame { conn, msg } => {
+                if let Some(link) = self.links.get_mut(&conn) {
+                    link.last_heard = Instant::now();
+                }
+                self.on_frame(conn, msg);
+            }
+            // A keepalive says the peer is there and nothing else: it does
+            // not count as use of the link or of any circuit on it.
+            LinkEvent::Keepalive { conn } => {
+                if let Some(link) = self.links.get_mut(&conn) {
+                    link.last_heard = Instant::now();
+                }
+            }
             LinkEvent::Closed { conn, bad_frame } => {
                 if bad_frame {
                     self.stat(|s| s.links_closed_bad_frame += 1);
@@ -667,6 +763,10 @@ impl Relay {
                         }
                         link.tx = Some(tx);
                         link.reader = Some(reader);
+                        // The keepalive clock starts when the link opens.
+                        let now = Instant::now();
+                        link.last_heard = now;
+                        link.last_sent = now;
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -1030,6 +1130,37 @@ impl Relay {
             self.stat(|s| s.handshake_timeouts += 1);
             self.close_link(conn);
         }
+        // Keepalives: say something on every open link that has been quiet
+        // from our side, and close the ones the peer has been silent on. A
+        // late check means this task did not run for a while, so whatever
+        // the peers sent meanwhile is still waiting to be read: every link
+        // gets a fresh window instead of being judged across the gap.
+        let late = now.duration_since(self.last_tick) > TICK * 4;
+        self.last_tick = now;
+        let (every, silence) = (self.limits.keepalive_interval, self.limits.keepalive_timeout);
+        let mut silent = Vec::new();
+        for (conn, link) in self.links.iter_mut() {
+            if link.tx.is_none() {
+                continue; // still opening: the handshake timeout covers it
+            }
+            if late {
+                link.last_heard = now;
+            }
+            if now.duration_since(link.last_heard) >= silence {
+                silent.push(*conn);
+            } else if now.duration_since(link.last_sent) >= every {
+                link.last_sent = now;
+                // A full queue means frames are waiting to go out anyway.
+                if let Some(tx) = &link.tx {
+                    let _ = tx.try_send((None, None));
+                }
+            }
+        }
+        for conn in silent {
+            debug!(conn, "scallion: nothing heard on a link for the keepalive timeout; closing it");
+            self.stat(|s| s.links_closed_silent += 1);
+            self.close_link(conn);
+        }
         let (links, circuits) = (self.links.len(), self.circuits.len());
         self.stat(|s| {
             s.links = links;
@@ -1169,9 +1300,13 @@ impl Relay {
 
 async fn read_loop(mut r: ReadHalf<Stream>, conn: ConnId, events: mpsc::Sender<LinkEvent>) {
     loop {
-        match read_frame(&mut r).await {
-            Ok(Some(msg)) => {
-                if events.send(LinkEvent::Frame { conn, msg }).await.is_err() {
+        match read_any(&mut r).await {
+            Ok(Some(frame)) => {
+                let ev = match frame {
+                    Frame::Msg(msg) => LinkEvent::Frame { conn, msg },
+                    Frame::Keepalive => LinkEvent::Keepalive { conn },
+                };
+                if events.send(ev).await.is_err() {
                     return;
                 }
             }
@@ -1271,14 +1406,34 @@ impl ClientCircuit {
     }
 
     /// The next event from the circuit, within the timeout. Messages that
-    /// fail authentication are skipped.
+    /// fail authentication are skipped. While it waits it sends the guard a
+    /// keepalive every [`KEEPALIVE_INTERVAL`], so a slow build step does not
+    /// look like a dead client. A circuit nobody is waiting on sends none
+    /// and the guard closes its link after [`KEEPALIVE_TIMEOUT`]: hand it to
+    /// [`Self::into_session`] to keep it.
     pub async fn next_event(&mut self) -> Result<ClientEvent> {
         let deadline = Instant::now() + self.timeout;
+        let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
         loop {
-            let msg = tokio::time::timeout_at(deadline, read_frame(&mut self.reader))
-                .await
-                .map_err(|_| anyhow!("timed out waiting for the Scallion circuit"))??
-                .ok_or_else(|| anyhow!("the Scallion guard closed the link"))?;
+            let msg = {
+                // One read, kept across keepalives: a frame half read is not lost.
+                let read = read_frame(&mut self.reader);
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        got = tokio::time::timeout_at(deadline, &mut read) => {
+                            break got
+                                .map_err(|_| anyhow!("timed out waiting for the Scallion circuit"))??
+                                .ok_or_else(|| anyhow!("the Scallion guard closed the link"))?;
+                        }
+                        _ = keepalive.tick() => {
+                            tokio::time::timeout(self.timeout, write_keepalive(&mut self.writer))
+                                .await
+                                .map_err(|_| anyhow!("timed out writing to the Scallion guard"))??;
+                        }
+                    }
+                }
+            };
             match self.client.handle(&msg) {
                 Ok(ev) => return Ok(ev),
                 Err(e) if self.client.is_closed() => {
@@ -1327,15 +1482,16 @@ impl ClientCircuit {
             next_stream: 1,
             max_streams: LinkLimits::default().max_streams_per_circuit,
             failed: false,
+            last_written: Instant::now(),
         };
         let task = tokio::spawn(driver.run(cmd_rx, frames_rx, reader_task));
         Session { cmds: cmd_tx, task }
     }
 }
 
-async fn client_read_loop(mut reader: ReadHalf<Stream>, frames: mpsc::Sender<LinkMsg>) {
-    while let Ok(Some(msg)) = read_frame(&mut reader).await {
-        if frames.send(msg).await.is_err() {
+async fn client_read_loop(mut reader: ReadHalf<Stream>, frames: mpsc::Sender<Frame>) {
+    while let Ok(Some(frame)) = read_any(&mut reader).await {
+        if frames.send(frame).await.is_err() {
             return;
         }
     }
@@ -1553,15 +1709,23 @@ struct Driver {
     /// The circuit failed on our side (a relay dropped, reordered or altered
     /// cells): the guard still needs a `Destroy`.
     failed: bool,
+    /// When anything was last written to the guard, a keepalive included.
+    last_written: Instant,
 }
 
 impl Driver {
     async fn run(
         mut self,
         mut cmds: mpsc::Receiver<SessionCmd>,
-        mut frames: mpsc::Receiver<LinkMsg>,
+        mut frames: mpsc::Receiver<Frame>,
         reader_task: JoinHandle<()>,
     ) {
+        let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // When anything last arrived from the guard, and when the keepalive
+        // check last ran.
+        let mut last_heard = Instant::now();
+        let mut last_check = Instant::now();
         // Why the session ended, for the debug log only: when a hop dies the
         // interesting question is which of these the client saw, and when.
         let why = loop {
@@ -1571,9 +1735,35 @@ impl Driver {
                     None => (false, "the session was dropped"),
                 },
                 frame = frames.recv() => match frame {
-                    Some(msg) => (self.on_frame(msg).await, "a Destroy arrived, or a cell failed its checks"),
+                    Some(frame) => {
+                        last_heard = Instant::now();
+                        (self.heard(frame).await, "a Destroy arrived, or a cell failed its checks")
+                    }
                     None => (false, "the guard link closed (end of stream or error)"),
                 },
+                _ = keepalive.tick() => {
+                    let now = Instant::now();
+                    // A late check means this task did not run for a while
+                    // (a starved host, or a write that waited): what the
+                    // guard sent meanwhile may still be unread, so it gets a
+                    // fresh window instead of being judged across the gap.
+                    let late = now.duration_since(last_check) > KEEPALIVE_INTERVAL * 2;
+                    last_check = now;
+                    let mut ok = true;
+                    if let Ok(frame) = frames.try_recv() {
+                        // Something is waiting: the guard is not silent.
+                        last_heard = now;
+                        ok = self.heard(frame).await;
+                    } else if late {
+                        last_heard = now;
+                    } else if now.duration_since(last_heard) >= KEEPALIVE_TIMEOUT {
+                        ok = false;
+                    }
+                    if ok && now.duration_since(self.last_written) >= KEEPALIVE_INTERVAL {
+                        ok = self.keepalive().await;
+                    }
+                    (ok, "nothing heard from the guard for the keepalive timeout, or a keepalive could not be written")
+                }
             };
             if !keep_going {
                 break why;
@@ -1602,7 +1792,22 @@ impl Driver {
         let Ok(msg) = self.client.seal_data(HOPS - 1, &cell.encode()) else {
             return false;
         };
+        self.last_written = Instant::now();
         matches!(tokio::time::timeout(self.timeout, write_frame(&mut self.writer, &msg)).await, Ok(Ok(())))
+    }
+
+    /// Tell the guard this end is still there. False ends the session.
+    async fn keepalive(&mut self) -> bool {
+        self.last_written = Instant::now();
+        matches!(tokio::time::timeout(self.timeout, write_keepalive(&mut self.writer)).await, Ok(Ok(())))
+    }
+
+    /// One frame from the guard. False ends the session.
+    async fn heard(&mut self, frame: Frame) -> bool {
+        match frame {
+            Frame::Msg(msg) => self.on_frame(msg).await,
+            Frame::Keepalive => true,
+        }
     }
 
     fn alloc_stream(&mut self) -> Option<StreamId> {

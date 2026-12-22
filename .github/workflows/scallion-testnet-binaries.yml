@@ -1,0 +1,92 @@
+name: scallion-testnet-binaries
+
+# Builds the two binaries the Scallion multi-host test needs
+# (scripts/scallion-multihost-test.sh: SC_CLIENT_BIN and SC_RELAY_BIN) at a
+# given ref, as static Linux x86_64 binaries, and keeps them as an artifact
+# for one day. It exists so that nobody compiles Rust on a fleet host to run
+# that test: those hosts serve apps, and a cargo build on one has taken the
+# node on it down before.
+#
+#   gh workflow run scallion-testnet-binaries.yml -f ref=<branch, tag or sha>
+#   gh run download <run id> -n scallion-testnet-binaries
+#
+# Not a release: nothing here is signed or published. Scallion is
+# experimental, unreviewed, not a VPN and makes no anonymity claim.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build
+        required: true
+        default: master
+  # A pull request that changes this file builds its own head, so the
+  # workflow can be tried before it is on the default branch.
+  pull_request:
+    paths:
+      - ".github/workflows/scallion-testnet-binaries.yml"
+
+concurrency:
+  group: scallion-testnet-binaries-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  build:
+    name: client + testnet relay (linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.ref || github.event.pull_request.head.sha }}
+
+      - name: Resolve the pinned toolchain
+        id: toolchain
+        run: |
+          version=$(grep -E '^rust\s*=' .mise.toml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$version" ]; then
+            echo "::error::could not read the rust version from .mise.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.version }}
+          targets: ${{ env.TARGET }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ env.TARGET }}
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build the client
+        run: cargo build --release --locked --bin c0mpute --target "$TARGET"
+
+      - name: Build the testnet relay
+        run: cargo build --release --locked -p c0mpute-core --example scallion_testnet_relay --target "$TARGET"
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp "target/$TARGET/release/c0mpute" out/c0mpute
+          cp "target/$TARGET/release/examples/scallion_testnet_relay" out/scallion_testnet_relay
+          git rev-parse HEAD > out/COMMIT
+          (cd out && sha256sum c0mpute scallion_testnet_relay > SHA256SUMS)
+          ls -l out && cat out/COMMIT out/SHA256SUMS
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: scallion-testnet-binaries
+          path: out/
+          if-no-files-found: error
+          retention-days: 1

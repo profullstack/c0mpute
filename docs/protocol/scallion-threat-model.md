@@ -1,4 +1,4 @@
-# Scallion Network: threat model (v0.4, draft for review)
+# Scallion Network: threat model (v0.5, draft for review)
 
 **Status:** draft. Written before the data plane exists, so the design can be
 checked against it. It has not been reviewed by anyone outside the project.
@@ -26,6 +26,10 @@ them. It became worth naming when the client started to skip a middle or
 exit that just failed a build. See
 [Relay liveness and backoff](#relay-liveness-and-backoff). No goal or
 non-goal changed.
+
+v0.5 (issue #386, link keepalives) records what the keepalive frame of link
+protocol v3 shows an observer and what it lets a relay do; see
+[Link keepalives](#link-keepalives). No goal, non-goal or adversary changed.
 
 ## What Scallion is for
 
@@ -312,6 +316,47 @@ What is left, honestly:
 
 In-process tests cover the bounds (link spec, Tests). A hostile relay that
 fails extends has been tested in one process, not across hosts.
+
+### Link keepalives
+
+Since link protocol v3 each end of a link sends an empty frame when it has
+sent nothing for 2 s and closes the link when it has heard nothing for 7 s
+([link spec](scallion-link.md#keepalive)). It exists so that a hop that
+vanished is noticed in seconds. What it changes for an adversary:
+
+- **An observer of a connection** (the client's network, a relay's
+  network) sees, on a link with a circuit and no traffic, one small
+  encrypted write about every 2 s in each direction. That is a recognisable
+  pattern: it marks the connection as carrying an open Scallion link and
+  shows when the link is idle, which an observer could already infer from
+  the absence of traffic, and it marks when the link closed. It is not
+  padding and hides nothing: keepalives are sent only when nothing else is,
+  so traffic volume and timing are exactly as visible as before. Scallion
+  still has no defence against traffic analysis (not a goal, see above).
+- **A link exists only while it carries a circuit** (plus the handshake
+  timeout), so keepalives do not make a relay or client talk to peers it
+  would otherwise not be connected to.
+- **A hostile relay gains a faster way to end circuits it carries**: going
+  silent now ends them after 7 s where it could before hold them until a
+  write timed out. It could always end them at once with `Destroy`, so this
+  gives it nothing new. It cannot use keepalives to keep a circuit alive
+  (they do not refresh the idle timer) or to hide dropped cells (sequence
+  numbers catch those).
+- **Whoever can delay or drop packets between two hops for 7 s** ends the
+  circuits on that link. Before, the same attacker needed a longer
+  interruption. Each such failure is one failed stream for the user and,
+  through the backoff above when it hits a build, the same bounded steering
+  lever. The link is not retried: the next request builds a new circuit.
+- **A starved host** does not close links for silence it could not have
+  heard: a late check gives every link a fresh window. An attacker able to
+  starve a relay's process can therefore delay that relay's detection, not
+  cause closures.
+- Keepalives are not counted against any per-peer limit. A peer flooding
+  them costs the relay a 4-byte read and one queue slot each, the same as
+  flooding cells that fail authentication, and gains nothing.
+
+The numbers (2 s, 7 s) are judgment, not analysis, and have not been
+reviewed. Tested in one process (link spec, Tests).
 
 **Circuit rotation.** A circuit takes new streams for 10 minutes after it is
 built (Tor's `MaxCircuitDirtiness`); later streams go on a fresh circuit,

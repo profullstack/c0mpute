@@ -213,8 +213,22 @@ async fn frames_round_trip_and_oversized_lengths_are_refused() {
     let mut over = ((MAX_FRAME + 1) as u32).to_be_bytes().to_vec();
     over.extend_from_slice(&[0u8; 16]);
     assert!(read_frame(&mut futures::io::Cursor::new(over)).await.is_err());
-    let zero = 0u32.to_be_bytes().to_vec();
-    assert!(read_frame(&mut futures::io::Cursor::new(zero)).await.is_err());
+    // A length of zero is a keepalive: `read_any` reports it, `read_frame`
+    // passes over it to the next message.
+    let mut quiet = futures::io::Cursor::new(Vec::new());
+    write_keepalive(&mut quiet).await.unwrap();
+    write_keepalive(&mut quiet).await.unwrap();
+    write_frame(&mut quiet, &LinkMsg::Destroy { link: [9; 16] }).await.unwrap();
+    let bytes = quiet.into_inner();
+    assert_eq!(&bytes[..8], &[0u8; 8], "a keepalive is four zero bytes and nothing else");
+    let mut r = futures::io::Cursor::new(bytes.clone());
+    assert_eq!(read_any(&mut r).await.unwrap(), Some(Frame::Keepalive));
+    assert_eq!(read_any(&mut r).await.unwrap(), Some(Frame::Keepalive));
+    assert_eq!(read_any(&mut r).await.unwrap(), Some(Frame::Msg(LinkMsg::Destroy { link: [9; 16] })));
+    assert_eq!(read_any(&mut r).await.unwrap(), None);
+    let mut r = futures::io::Cursor::new(bytes);
+    assert_eq!(read_frame(&mut r).await.unwrap(), Some(LinkMsg::Destroy { link: [9; 16] }));
+    assert_eq!(read_frame(&mut r).await.unwrap(), None);
     let mut garbage = 5u32.to_be_bytes().to_vec();
     garbage.extend_from_slice(b"hello");
     assert!(read_frame(&mut futures::io::Cursor::new(garbage)).await.is_err());
@@ -637,6 +651,8 @@ struct HostileState {
     held: Option<LinkMsg>,
     /// Times the relay has misbehaved.
     acted: u32,
+    /// The relay has stopped dead (see [`Hostile::freeze`]).
+    frozen: bool,
 }
 
 /// A relay's misbehaviour switch. Honest until a test sets a mode. Cell
@@ -666,6 +682,18 @@ impl Hostile {
         let mut s = self.0.lock().unwrap();
         s.mode = None;
         s.held = None;
+    }
+
+    /// Stop dead, for good: the relay handles nothing and sends nothing
+    /// more, not even keepalives, while its connections stay open. This is
+    /// what its neighbours see of a host that lost power or fell off the
+    /// network, as far as the link layer can tell.
+    pub(crate) fn freeze(&self) {
+        self.0.lock().unwrap().frozen = true;
+    }
+
+    pub(super) fn frozen(&self) -> bool {
+        self.0.lock().unwrap().frozen
     }
 
     /// How often the relay actually misbehaved.
@@ -880,4 +908,95 @@ async fn a_hostile_guard_cannot_substitute_the_next_hop() {
     for r in &w.relays[1..] {
         assert_eq!(r.handle.stats().circuits_built, 0);
     }
+}
+
+/// A hop that vanishes without closing its connections (power loss, a
+/// partition): the relay at each position in turn stops dead mid-stream,
+/// with nothing in flight and the application writing nothing, which is the
+/// case a download leaves the client in. Before keepalives nothing noticed
+/// until a write timed out or the circuit idled out after five minutes.
+/// Now the stream ends within the keepalive timeout, the circuit is gone
+/// and takes no new stream, and the live relays drop their state.
+#[tokio::test]
+async fn a_hop_that_goes_silent_without_closing_is_noticed_by_keepalives() {
+    let cases = (0usize..3).map(|position| async move {
+        let case = format!("relay {position} silent");
+        let w = world(&format!("vanish-{position}"), LinkLimits::default()).await;
+        let session = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session();
+        let stream = session.open_stream("example.com", 443, TIMEOUT).await.unwrap();
+        let (mut reader, mut writer) = stream.split();
+        writer.write(b"before").await.unwrap();
+        let mut warm = Vec::new();
+        while warm.len() < 6 {
+            warm.extend(tokio::time::timeout(TIMEOUT, reader.read()).await.unwrap().expect(&case));
+        }
+        assert_eq!(warm, b"before", "{case}");
+
+        w.relays[position].handle.hostile.freeze();
+        let frozen_at = Instant::now();
+        // The application only reads from here on.
+        let ended = tokio::time::timeout(KEEPALIVE_TIMEOUT + Duration::from_secs(6), async {
+            let mut extra = 0usize;
+            while let Some(data) = reader.read().await {
+                extra += data.len();
+            }
+            extra
+        })
+        .await;
+        let took = frozen_at.elapsed();
+        assert_eq!(ended, Ok(0), "{case}: the stream stayed open, or delivered bytes nobody sent");
+        assert!(took >= KEEPALIVE_INTERVAL, "{case}: ended after {took:?}, before a keepalive could have been missed");
+        until(&format!("{case}: the circuit stayed open"), || !session.is_open()).await;
+        assert!(session.open_stream("example.com", 443, TIMEOUT).await.is_err(), "{case}");
+        // Each live neighbour of the silent relay closed its link to it for
+        // silence, and no live relay holds the circuit any more.
+        for (i, r) in w.relays.iter().enumerate() {
+            if i == position {
+                continue;
+            }
+            until(&format!("{case}: relay {i} kept the circuit"), || r.handle.stats().circuits == 0).await;
+            if i + 1 == position || i == position + 1 {
+                until(&format!("{case}: relay {i} never closed its silent link"), || {
+                    r.handle.stats().links_closed_silent >= 1
+                })
+                .await;
+            }
+        }
+        drop(writer);
+    });
+    futures::future::join_all(cases).await;
+}
+
+/// Keepalives keep a quiet link open and nothing else: a circuit that
+/// carries no traffic for longer than the keepalive timeout still works,
+/// no relay closes a link for silence, and a circuit past its idle timeout
+/// is destroyed although keepalives are flowing on its links.
+#[tokio::test]
+async fn keepalives_keep_a_quiet_link_open_but_not_an_idle_circuit_alive() {
+    let quiet = async {
+        let w = world("quiet", LinkLimits::default()).await;
+        let session = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session();
+        let mut stream = session.open_stream("example.com", 443, TIMEOUT).await.unwrap();
+        tokio::time::sleep(KEEPALIVE_TIMEOUT + Duration::from_secs(2)).await;
+        assert!(session.is_open(), "a quiet circuit was closed");
+        stream.write(b"after the quiet").await.unwrap();
+        let mut got = Vec::new();
+        while got.len() < 15 {
+            got.extend(tokio::time::timeout(TIMEOUT, stream.read()).await.unwrap().expect("the stream ended"));
+        }
+        assert_eq!(got, b"after the quiet");
+        for (i, r) in w.relays.iter().enumerate() {
+            assert_eq!(r.handle.stats().links_closed_silent, 0, "relay {i} closed a link that was only quiet");
+        }
+    };
+    let idle = async {
+        let idle_timeout = KEEPALIVE_INTERVAL * 2 + Duration::from_millis(500);
+        let w = world("quiet-idle", LinkLimits { idle_timeout, ..LinkLimits::default() }).await;
+        let session = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap().into_session();
+        // Only keepalives travel: the guard's idle timer is not refreshed.
+        until("keepalives kept an idle circuit alive", || !session.is_open()).await;
+        assert!(w.relays[0].handle.stats().idle_timeouts >= 1);
+        assert_eq!(w.relays[0].handle.stats().links_closed_silent, 0);
+    };
+    futures::future::join(quiet, idle).await;
 }

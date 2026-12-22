@@ -38,24 +38,68 @@ says.
 
 ## Links
 
-Protocol id `/c0mpute/scallion/link/2`, one libp2p stream per link, inside a
+Protocol id `/c0mpute/scallion/link/3`, one libp2p stream per link, inside a
 connection libp2p Noise already authenticates: the peer id a message arrives
 from is the peer that sent it.
 
-v2 (this version) added the `early` flag on cells, which lets relays bound
-path length, and strict in-order sequence numbers
-([handshake](scallion-handshake.md)). v1 nodes do not negotiate `link/2` and
-cannot decode v2 messages, so mixed versions fail to build circuits instead
-of misreading each other; every carrying node must run v2. The multi-host
-results predate v2 and need a re-run.
+v2 added the `early` flag on cells, which lets relays bound path length, and
+strict in-order sequence numbers ([handshake](scallion-handshake.md)). v3
+(this version) added the keepalive frame below and changed nothing else.
+The versions do not negotiate each other: a v1 node cannot decode v2
+messages, and a v2 node closes a link on a keepalive (it reads a length of
+0 as a bad frame). So mixed versions fail to build circuits instead of
+misreading each other, and every carrying node and every client must run
+v3. While a network is part v2 and part v3, a client only builds circuits
+through relays of its own version, and fails closed (no path, reply 3, or
+a failed build, reply 1) when there are not enough of them.
 
 ```
-frame = len(4, big-endian) | LinkMsg            1 <= len <= MAX_FRAME
+frame     = len(4, big-endian) | LinkMsg        1 <= len <= MAX_FRAME
+keepalive = len(4, big-endian) = 0              no body
 ```
 
 `MAX_FRAME` is the largest encoded `LinkMsg` (a 16 KiB payload cell plus three
-layers and headers). A length of 0 or above it closes the link before the body
-is read.
+layers and headers). A length above it closes the link before the body is
+read.
+
+### Keepalive
+
+Each end of a link sends a keepalive when it has sent nothing else on that
+link for 2 s, and closes the link when nothing at all, not even a keepalive,
+has arrived on it for 7 s. A relay then treats the link as it treats any
+closed link: the circuits on it are destroyed, the client side is told with
+`Destroy`, and the far side is torn down. A client whose guard goes silent
+ends the circuit's streams and builds nothing in its place until the next
+request, which takes a new circuit; nothing is sent directly.
+
+This is what notices a hop that vanishes without closing its connections
+(power loss, a partition, a firewall that starts dropping packets). Before
+v3 a neighbour noticed only when it wrote to the dead hop and the write
+timed out (30 s at a relay, 20 s at the client), or when TCP gave up; a
+client that was only reading could wait until the circuit's idle timeout.
+Now each live neighbour notices within 7 s (plus the relay's 250 ms check)
+and the client hears through the hops between.
+
+What a keepalive is not:
+
+- It is not authenticated beyond the libp2p connection it travels in, and
+  it carries no circuit. A hostile relay can keep answering keepalives while
+  it drops cells; the sequence numbers and the idle timeout are what deal
+  with that.
+- It does not refresh a circuit's idle timer, and it does not count as use
+  of a link: a link with no circuit is still closed after the handshake
+  timeout, and an idle circuit is still destroyed after 300 s.
+- A relay or client that was not scheduled for a while (a starved host)
+  does not judge silence across that gap: when its own check comes late,
+  every link gets a fresh 7 s. A stalled process therefore delays
+  detection; it does not cause false closures.
+- A client that is blocked writing to its guard (an upload into a full
+  link) still waits out its write timeout before it checks for silence.
+
+A link's first keepalive may come up to 2 s after it opens. Keepalives are
+visible to anyone watching the connection as small writes at a steady pace
+on an otherwise quiet link; see the
+[threat model](scallion-threat-model.md#link-keepalives).
 
 Direction follows who opened the stream. A stream a peer opened to us carries
 the client side of its circuits (`Create`, forward cells). A stream we opened
@@ -78,6 +122,7 @@ Every value a peer can make the relay hold or wait for is capped
 | handshake timeout (silent link, unopened next hop, unanswered extend) | 20 s |
 | idle timeout per circuit | 300 s |
 | write timeout per frame | 30 s |
+| keepalive after this long without sending / link closed after this long without hearing | 2 s / 7 s |
 
 Inbound links are capped below the total, so peers opening streams to a relay
 can never take the slots it needs to open outbound links and extend circuits.
@@ -197,6 +242,14 @@ three relays, with a TCP echo server on loopback:
 - exit refusals map to SOCKS replies (loopback, metadata, `localhost` and
   names resolving to loopback: 2; an unresolvable name: 4), and the circuit
   still carries a permitted stream afterwards;
+- keepalives: the relay at each position in turn stops dead mid-stream
+  (it handles and sends nothing more, its connections stay open) while the
+  application only reads: the stream ends within the keepalive timeout, the
+  circuit takes no new stream, each live neighbour counts a link closed for
+  silence and no live relay keeps the circuit; a circuit with no traffic
+  for longer than the keepalive timeout still works and no link is closed;
+  and a circuit past its idle timeout is destroyed although keepalives are
+  flowing;
 - the stream limit refuses the stream over it and frees a slot on close;
 - path selection: three distinct peers, an exit for the port, never the
   client, no shared declared operator;
@@ -511,10 +564,7 @@ denied". Results: [scallion-multihost-results.md](scallion-multihost-results.md)
 
 Leak and chaos tests across independent operators (ours used three hosts
 of one operator), a multi-host run of the liveness window, the backoff,
-several exits or a hostile relay (tested in one process only), a
-circuit-level keepalive (a hop that vanishes without closing its
-connections is noticed only when something is written to it or TCP gives
-up; see the [results page](scallion-multihost-results.md#still-open)),
+several exits or a hostile relay (tested in one process only),
 path-bias detection, verified family or
 ASN diversity, stream isolation by destination (isolation exists only by
 SOCKS credentials), padding or any traffic-analysis defence, a

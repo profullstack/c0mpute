@@ -47,7 +47,7 @@ Questions we most want answered:
 
 ## Threat model
 
-[scallion-threat-model.md](scallion-threat-model.md) (v0.4). Goals, non-goals
+[scallion-threat-model.md](scallion-threat-model.md) (v0.5). Goals, non-goals
 (a global passive adversary is explicitly out of scope; so is hiding that
 you use Scallion), adversaries with the current state of each answer, and
 what path measurement and guards reveal.
@@ -173,11 +173,16 @@ Implementation and operations:
   guard when another relay can take its place. The request that hit the
   dead relay is not retried on another path. Tested in one process, not
   across hosts.
-- **No circuit-level keepalive.** A hop that vanishes without closing its
-  connections (power loss, a network partition) is noticed only when a
-  neighbour writes to it and the write fails or times out, or when TCP
-  gives up. A download with nothing left to acknowledge can wait a long
-  time. Fixing it needs a new cell type, so a link protocol version.
+- **Keepalives are per link, not per circuit, and unauthenticated.** Since
+  link protocol v3 each end of a link sends a keepalive after 2 s without
+  sending and closes the link after 7 s without hearing anything, so a hop
+  that vanishes without closing its connections is noticed by its
+  neighbours ([link spec](scallion-link.md#keepalive)). A hostile relay can
+  keep answering keepalives while it drops cells. A client blocked on a
+  write to its guard still waits out the write timeout (20 s). The 2 s and
+  7 s are judgment, not analysis. The steady small writes are visible to an
+  observer of the connection
+  ([threat model](scallion-threat-model.md#link-keepalives)).
 - **Bandwidth and byte quotas per peer** are not implemented; circuits,
   links, streams, queues and timeouts are bounded.
 - **UDP is not carried** (`UDP ASSOCIATE` is refused), so apps that need
