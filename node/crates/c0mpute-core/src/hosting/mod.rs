@@ -236,6 +236,10 @@ const HOLDING_MESSAGE_BYTES: usize = 40 * 1024;
 /// A group short of copies for this long brings in one more candidate per
 /// period, so a chosen node that cannot take it does not stall the group.
 const WIDEN_AFTER: Duration = Duration::from_secs(180);
+/// How soon, and by how many candidates at most, the fill of a site that has
+/// just come up short is widened ahead of [`WIDEN_AFTER`] (see [`widen_by`]).
+const WIDEN_YOUNG_AFTER: Duration = Duration::from_secs(40);
+const WIDEN_YOUNG_MAX: usize = 2;
 /// The group number [`Hosting::trim_due`] keys a whole (unstriped) site on.
 const WHOLE: u32 = u32::MAX;
 /// Most hosting peers a node keeps itself connected to (see
@@ -2134,6 +2138,10 @@ impl Hosting {
             Ok(()) => {
                 let _ = h.note_replicate(&rec, true, Instant::now());
                 info!(site = %id, name = %rec.name, seq = rec.seq, "hosting: holding a copy");
+                // Pass the record on with the news: a host that never heard
+                // it from the publisher hears it from the first holder, over
+                // connections that have been up for a while.
+                h.publish(&HostingMsg::Record { record: rec.clone() }).await;
                 h.announce_holding().await;
                 true
             }
@@ -2189,6 +2197,48 @@ impl Hosting {
         (a == Action::Replicate).then(|| r.clone())
     }
 
+    /// Whether there is nothing left for [`Self::spawn_young`] to wait for:
+    /// the site is gone, striped, held here, or has its copies.
+    async fn young_settled(&self, site_id: &str) -> bool {
+        let map = self.0.map.read().await;
+        let Some(r) = map.records.get(site_id) else {
+            return true;
+        };
+        if stripe::is_striped(r.size) {
+            return true;
+        }
+        let holders = map.holders(site_id);
+        holders.iter().any(|p| *p == self.0.me) || map.distinct_holders(site_id).len() >= TARGET_REPLICAS
+    }
+
+    /// Gossip a record and this node's holding list again a few times in
+    /// the first minute after a publish.
+    ///
+    /// A publisher's swarm is seconds old when it publishes: its one record
+    /// message reached only the peers that had already exchanged
+    /// subscriptions with it. On 2026-12-22 one host heard a record 2 s
+    /// after publication and took its copy, and another first heard of the
+    /// site two minutes later, from a third node (c0mpute#919).
+    fn spread_new(&self, record: SiteRecord) {
+        let h = self.clone();
+        tokio::spawn(async move {
+            let mut last = Duration::ZERO;
+            for at in SPREAD_NEW_AT {
+                tokio::time::sleep(at.saturating_sub(last)).await;
+                last = at;
+                if h.is_stopped() {
+                    return;
+                }
+                // A newer version was published meanwhile: that one spreads.
+                if h.record_for(&record.site_id).await.as_ref() != Some(&record) {
+                    return;
+                }
+                h.publish(&HostingMsg::Record { record: record.clone() }).await;
+                h.announce_holding().await;
+            }
+        });
+    }
+
     /// Look at a site whose record has just been heard without waiting for
     /// the next repair pass, and keep trying for a few minutes.
     ///
@@ -2224,8 +2274,14 @@ impl Hosting {
                 if h.0.replicating.read().await.contains(&site_id) {
                     continue;
                 }
+                // Not this node's turn: it becomes its turn when a chosen
+                // node does not take its copy and the fill widens, so keep
+                // looking until the site has its copies.
                 let Some(rec) = h.take_due(&site_id).await else {
-                    break;
+                    if h.young_settled(&site_id).await {
+                        break;
+                    }
+                    continue;
                 };
                 if h.policy_refuses(&rec) || h.replicate_task(rec.clone()).await {
                     break;
@@ -3028,8 +3084,9 @@ impl Hosting {
             .sites
             .insert(record.site_id.clone(), record.clone());
         self.save_catalog().await;
-        self.publish(&HostingMsg::Record { record }).await;
+        self.publish(&HostingMsg::Record { record: record.clone() }).await;
         self.announce_holding().await;
+        self.spread_new(record);
         let _ = self.0.net.announce(&mh).await;
         Ok(())
     }
@@ -3058,8 +3115,9 @@ impl Hosting {
             .sites
             .insert(record.site_id.clone(), record.clone());
         self.save_catalog().await;
-        self.publish(&HostingMsg::Record { record }).await;
+        self.publish(&HostingMsg::Record { record: record.clone() }).await;
         self.announce_holding().await;
+        self.spread_new(record);
         let _ = self.0.net.announce(&mh).await;
         Ok(())
     }
@@ -4044,7 +4102,19 @@ impl Hosting {
                 && rec.site_id == site_id
                 && rec.verify()
             {
-                self.0.map.write().await.apply_record(rec);
+                let changed = {
+                    let mut map = self.0.map.write().await;
+                    let changed = map.apply_record(rec);
+                    if changed {
+                        map.note_heard_from(site_id, &p.to_base58(), Instant::now());
+                    }
+                    changed
+                };
+                // A record learned by asking (a gateway read of a site this
+                // node had not heard of) is as new to it as one from gossip.
+                if changed {
+                    self.spawn_young(site_id.to_string());
+                }
                 return self.record_for(site_id).await;
             }
         }
@@ -4468,12 +4538,17 @@ fn answer_passes(right_bytes: bool, read_from_us_meanwhile: bool) -> bool {
 /// [`Timing`] to seconds; there the period is three holder TTLs, long enough
 /// that a copy under way is not joined by a fourth node.
 fn widen_by(short_for: Duration, holder_ttl: Duration) -> usize {
-    let period = if holder_ttl >= Timing::default().holder_ttl {
-        WIDEN_AFTER
-    } else {
-        (holder_ttl * 3).max(Duration::from_secs(1))
-    };
-    (short_for.as_millis() / period.as_millis()) as usize
+    if holder_ttl < Timing::default().holder_ttl {
+        let period = (holder_ttl * 3).max(Duration::from_secs(1));
+        return (short_for.as_millis() / period.as_millis()) as usize;
+    }
+    // A site that has only just come up short is widened sooner, by up to
+    // [`WIDEN_YOUNG_MAX`]: its publisher is waiting for copies, and a chosen
+    // node that is going to take one has it within seconds (c0mpute#919: a
+    // chosen node on an older version, or one that never heard the record,
+    // held the third copy back for the full three minutes and a pass).
+    let young = ((short_for.as_millis() / WIDEN_YOUNG_AFTER.as_millis()) as usize).min(WIDEN_YOUNG_MAX);
+    young.max((short_for.as_millis() / WIDEN_AFTER.as_millis()) as usize)
 }
 
 /// [`Hosting::fill_due`] on its table of clocks: true once `site_id`'s clock
@@ -4697,10 +4772,16 @@ fn holds_each_group_on_arrival(previous: Option<&SiteRecord>, rec: &SiteRecord) 
 }
 
 /// Records handed to gossip in one go by [`Hosting::announce_records`], and
-/// the pause before the next lot: about 250 records a second, so a node
-/// with 5,000 sites takes 20 s over what it used to send in one burst.
-const RECORDS_PER_BURST: usize = 50;
-const RECORDS_BURST_PAUSE: Duration = Duration::from_millis(200);
+/// the pause before the next lot: 100 records a second, so a node with
+/// 5,000 sites takes 50 s over what it used to send in one burst. (At 250
+/// a second a peer under load still fell behind and was disconnected.)
+const RECORDS_PER_BURST: usize = 25;
+const RECORDS_BURST_PAUSE: Duration = Duration::from_millis(250);
+
+/// When, after a publish, the record and the holding list are gossiped again
+/// (see [`Hosting::spread_new`]).
+const SPREAD_NEW_AT: [Duration; 4] =
+    [Duration::from_secs(3), Duration::from_secs(8), Duration::from_secs(20), Duration::from_secs(45)];
 
 /// How long a site just heard of is tried between repair passes (see
 /// [`Hosting::spawn_young`]), how soon the first try comes (the
@@ -5661,8 +5742,13 @@ mod tests {
     fn a_whole_site_short_of_copies_lets_in_one_more_candidate_per_period() {
         let ttl = Timing::default().holder_ttl;
         assert_eq!(widen_by(Duration::from_secs(0), ttl), 0);
-        assert_eq!(widen_by(WIDEN_AFTER - Duration::from_secs(1), ttl), 0);
-        assert_eq!(widen_by(WIDEN_AFTER, ttl), 1);
+        // c0mpute#919: a site just come up short lets in the next ranked
+        // node after 40 s and one more after 80 s, then as before.
+        assert_eq!(widen_by(WIDEN_YOUNG_AFTER - Duration::from_secs(1), ttl), 0);
+        assert_eq!(widen_by(WIDEN_YOUNG_AFTER, ttl), 1);
+        assert_eq!(widen_by(WIDEN_YOUNG_AFTER * 2, ttl), 2);
+        assert_eq!(widen_by(WIDEN_AFTER, ttl), 2);
+        assert_eq!(widen_by(WIDEN_AFTER * 2, ttl), 2);
         assert_eq!(widen_by(WIDEN_AFTER * 3, ttl), 3);
         // Tests with a 2 s holder TTL: every 6 s.
         assert_eq!(widen_by(Duration::from_secs(5), Duration::from_secs(2)), 0);

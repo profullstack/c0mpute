@@ -101,8 +101,12 @@ settled, the default counts announcements for filling, as every version before d
   for a repair pass, and asks the peer the record came from for the chunks as well as
   the peers that announced the site (a record travels faster than its publisher's
   holding list). While the record is under 5 minutes old a failed copy is tried again
-  every 2 to 15 s. A node hands its own records to gossip about 250 a second, not all
-  at once.
+  every 2 to 15 s. A node hands its own records to gossip 100 a second, not all at
+  once. A publisher gossips a new record and its holding list again 3, 8, 20 and 45 s
+  after publishing (its swarm is seconds old and the first message reaches few peers),
+  and a host that takes a copy passes the record on. A site that has just come up short
+  lets in the next ranked host after 40 s and one more after 80 s, ahead of the usual
+  3 minutes, so a chosen host that does not take its copy costs under a minute.
 - **Relays.** A peer with no copy can pass a challenge by fetching the chunk from a real
   holder while it is being asked. If the holder it fetches from is the challenger, the
   challenger sees the chunk being read from its own store during the challenge and does
