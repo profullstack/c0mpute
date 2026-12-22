@@ -1,0 +1,19 @@
+node name: "future-argument"
+Shared resources:
+	cores:	3
+	memory:	42.87843778729439 GiB
+	disk:	294.8792449951172 GiB
+
+
+Pricing for preset "vm":
+
+	0.000000000000000000 GLM per cpu hour
+	0.400000000000000022 GLM per hour
+	0.000000000000000000 GLM for start
+
+
+Pricing for preset "wasmtime":
+
+	0.000000000000000000 GLM per cpu hour
+	0.400000000000000022 GLM per hour
+	0.000000000000000000 GLM for start

@@ -77,7 +77,10 @@ impl ResourceState {
 
     /// A state in which an external party or a native buyer can hold us to it.
     pub fn is_binding(self) -> bool {
-        matches!(self, ResourceState::Committed | ResourceState::Running | ResourceState::Draining)
+        matches!(
+            self,
+            ResourceState::Committed | ResourceState::Running | ResourceState::Draining
+        )
     }
 }
 
@@ -150,30 +153,64 @@ pub struct Transition {
 pub enum ResourceError {
     Unknown(String),
     /// Someone else moved it first.
-    Stale { resource: String, expected: u64, actual: u64 },
-    Illegal { resource: String, from: ResourceState, to: ResourceState },
+    Stale {
+        resource: String,
+        expected: u64,
+        actual: u64,
+    },
+    Illegal {
+        resource: String,
+        from: ResourceState,
+        to: ResourceState,
+    },
     /// A daemon with an old fencing epoch tried to act.
-    Fenced { have: u64, current: u64 },
+    Fenced {
+        have: u64,
+        current: u64,
+    },
     Protected(String),
     /// Another resource on the same host that excludes this one is in use.
-    HostConflict { resource: String, with: String },
-    NotOwner { resource: String },
+    HostConflict {
+        resource: String,
+        with: String,
+    },
+    NotOwner {
+        resource: String,
+    },
 }
 
 impl fmt::Display for ResourceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ResourceError::Unknown(r) => write!(f, "unknown resource {r}"),
-            ResourceError::Stale { resource, expected, actual } => {
-                write!(f, "{resource} changed (expected version {expected}, found {actual})")
+            ResourceError::Stale {
+                resource,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "{resource} changed (expected version {expected}, found {actual})"
+                )
             }
             ResourceError::Illegal { resource, from, to } => {
-                write!(f, "{resource} cannot go from {} to {}", from.as_str(), to.as_str())
+                write!(
+                    f,
+                    "{resource} cannot go from {} to {}",
+                    from.as_str(),
+                    to.as_str()
+                )
             }
-            ResourceError::Fenced { have, current } => write!(f, "fencing epoch {have} was superseded by {current}"),
+            ResourceError::Fenced { have, current } => {
+                write!(f, "fencing epoch {have} was superseded by {current}")
+            }
             ResourceError::Protected(r) => write!(f, "{r} is running protected work"),
-            ResourceError::HostConflict { resource, with } => write!(f, "{resource} shares a host with {with}, which is in use"),
-            ResourceError::NotOwner { resource } => write!(f, "{resource} is held by another owner"),
+            ResourceError::HostConflict { resource, with } => {
+                write!(f, "{resource} shares a host with {with}, which is in use")
+            }
+            ResourceError::NotOwner { resource } => {
+                write!(f, "{resource} is held by another owner")
+            }
         }
     }
 }
@@ -234,7 +271,8 @@ impl ResourceBook {
             if other.spec.id == me.spec.id || other.spec.node != me.spec.node {
                 continue;
             }
-            let exclusive = me.spec.kind == ResourceKind::Host || other.spec.kind == ResourceKind::Host;
+            let exclusive =
+                me.spec.kind == ResourceKind::Host || other.spec.kind == ResourceKind::Host;
             if exclusive && other.state != ResourceState::Free {
                 return Some(other.spec.id.clone());
             }
@@ -257,26 +295,52 @@ impl ResourceBook {
         note: &str,
     ) -> Result<u64, ResourceError> {
         if fence_epoch < self.epoch {
-            return Err(ResourceError::Fenced { have: fence_epoch, current: self.epoch });
+            return Err(ResourceError::Fenced {
+                have: fence_epoch,
+                current: self.epoch,
+            });
         }
-        let conflict = if to == ResourceState::Reserved { self.host_conflict(id) } else { None };
-        let r = self.resources.get_mut(id).ok_or_else(|| ResourceError::Unknown(id.to_string()))?;
+        let conflict = if to == ResourceState::Reserved {
+            self.host_conflict(id)
+        } else {
+            None
+        };
+        let r = self
+            .resources
+            .get_mut(id)
+            .ok_or_else(|| ResourceError::Unknown(id.to_string()))?;
         if r.version != expected_version {
-            return Err(ResourceError::Stale { resource: id.to_string(), expected: expected_version, actual: r.version });
+            return Err(ResourceError::Stale {
+                resource: id.to_string(),
+                expected: expected_version,
+                actual: r.version,
+            });
         }
         if !legal(r.state, to) {
-            return Err(ResourceError::Illegal { resource: id.to_string(), from: r.state, to });
+            return Err(ResourceError::Illegal {
+                resource: id.to_string(),
+                from: r.state,
+                to,
+            });
         }
         if r.protected && to != ResourceState::Quarantined && r.state == ResourceState::Free {
             return Err(ResourceError::Protected(id.to_string()));
         }
         if let Some(with) = conflict {
-            return Err(ResourceError::HostConflict { resource: id.to_string(), with });
+            return Err(ResourceError::HostConflict {
+                resource: id.to_string(),
+                with,
+            });
         }
         // Once owned, only the same owner (by reference) may advance it.
         if let (Some(cur), Some(new)) = (&r.owner, &owner) {
-            if r.state != ResourceState::Quarantined && r.state != ResourceState::Reserved && cur.venue != new.venue {
-                return Err(ResourceError::NotOwner { resource: id.to_string() });
+            if r.state != ResourceState::Quarantined
+                && r.state != ResourceState::Reserved
+                && cur.venue != new.venue
+            {
+                return Err(ResourceError::NotOwner {
+                    resource: id.to_string(),
+                });
             }
         }
         let from = r.state;
@@ -299,7 +363,10 @@ impl ResourceBook {
             r.healthy_reconciles = 0;
         }
         let version = r.version;
-        let owner_ref = r.owner.as_ref().map(|o| format!("{}:{}", o.venue, o.reference));
+        let owner_ref = r
+            .owner
+            .as_ref()
+            .map(|o| format!("{}:{}", o.venue, o.reference));
         self.epoch = self.epoch.max(fence_epoch);
         self.seq += 1;
         self.transitions.push(Transition {
@@ -332,7 +399,11 @@ impl ResourceBook {
     pub fn free(&self) -> Vec<&Resource> {
         self.resources
             .values()
-            .filter(|r| r.state == ResourceState::Free && !r.protected && self.host_conflict(&r.spec.id).is_none())
+            .filter(|r| {
+                r.state == ResourceState::Free
+                    && !r.protected
+                    && self.host_conflict(&r.spec.id).is_none()
+            })
             .collect()
     }
 
@@ -345,12 +416,25 @@ impl ResourceBook {
             let entry = last_binding.get(t.resource.as_str()).copied();
             if t.to.is_binding() || t.to == ResourceState::Offered {
                 if let Some((prev, open)) = entry {
-                    if open && prev.owner != t.owner && prev.to != ResourceState::Quarantined && t.from != ResourceState::Quarantined {
-                        out.push(format!("{}: {:?} then {:?}", t.resource, prev.owner, t.owner));
+                    if open
+                        && prev.owner != t.owner
+                        && prev.to != ResourceState::Quarantined
+                        && t.from != ResourceState::Quarantined
+                    {
+                        out.push(format!(
+                            "{}: {:?} then {:?}",
+                            t.resource, prev.owner, t.owner
+                        ));
                     }
                 }
                 last_binding.insert(t.resource.as_str(), (t, true));
-            } else if matches!(t.to, ResourceState::Free | ResourceState::Released | ResourceState::Reserved | ResourceState::Quarantined) {
+            } else if matches!(
+                t.to,
+                ResourceState::Free
+                    | ResourceState::Released
+                    | ResourceState::Reserved
+                    | ResourceState::Quarantined
+            ) {
                 last_binding.insert(t.resource.as_str(), (t, false));
             }
         }
@@ -376,8 +460,17 @@ mod tests {
     }
 
     fn owner(venue: Venue, reference: &str) -> Owner {
-        let route = if venue == Venue::C0mpute { RouteKey::new(Venue::C0mpute, Venue::C0mpute) } else { RouteKey::new(Venue::C0mpute, venue) };
-        Owner { venue, route, reference: reference.to_string(), op_id: format!("op-{reference}") }
+        let route = if venue == Venue::C0mpute {
+            RouteKey::new(Venue::C0mpute, Venue::C0mpute)
+        } else {
+            RouteKey::new(Venue::C0mpute, venue)
+        };
+        Owner {
+            venue,
+            route,
+            reference: reference.to_string(),
+            op_id: format!("op-{reference}"),
+        }
     }
 
     #[test]
@@ -395,7 +488,9 @@ mod tests {
             ResourceState::Released,
             ResourceState::Free,
         ] {
-            v = b.transition("gpu:0", v, to, Some(o.clone()), "op", 1, 10, "").unwrap();
+            v = b
+                .transition("gpu:0", v, to, Some(o.clone()), "op", 1, 10, "")
+                .unwrap();
         }
         assert_eq!(b.get("gpu:0").unwrap().state, ResourceState::Free);
         assert!(b.get("gpu:0").unwrap().owner.is_none());
@@ -408,17 +503,72 @@ mod tests {
         let mut b = ResourceBook::new();
         b.add(gpu("gpu:0"), 0);
         let v = b.get("gpu:0").unwrap().version;
-        assert!(b.transition("gpu:0", v, ResourceState::Reserved, Some(owner(Venue::Vast, "a")), "op-a", 1, 1, "").is_ok());
-        let err = b.transition("gpu:0", v, ResourceState::Reserved, Some(owner(Venue::Akash, "b")), "op-b", 1, 1, "").unwrap_err();
+        assert!(
+            b.transition(
+                "gpu:0",
+                v,
+                ResourceState::Reserved,
+                Some(owner(Venue::Vast, "a")),
+                "op-a",
+                1,
+                1,
+                ""
+            )
+            .is_ok()
+        );
+        let err = b
+            .transition(
+                "gpu:0",
+                v,
+                ResourceState::Reserved,
+                Some(owner(Venue::Akash, "b")),
+                "op-b",
+                1,
+                1,
+                "",
+            )
+            .unwrap_err();
         assert!(matches!(err, ResourceError::Stale { .. }));
         // Even with the fresh version, a reserved resource cannot be reserved again.
         let v2 = b.get("gpu:0").unwrap().version;
-        let err = b.transition("gpu:0", v2, ResourceState::Reserved, Some(owner(Venue::Akash, "b")), "op-b", 1, 1, "").unwrap_err();
+        let err = b
+            .transition(
+                "gpu:0",
+                v2,
+                ResourceState::Reserved,
+                Some(owner(Venue::Akash, "b")),
+                "op-b",
+                1,
+                1,
+                "",
+            )
+            .unwrap_err();
         assert!(matches!(err, ResourceError::Illegal { .. }));
         // Nor can another market take over an offer.
-        b.transition("gpu:0", v2, ResourceState::Offered, Some(owner(Venue::Vast, "a")), "op-a", 1, 2, "").unwrap();
+        b.transition(
+            "gpu:0",
+            v2,
+            ResourceState::Offered,
+            Some(owner(Venue::Vast, "a")),
+            "op-a",
+            1,
+            2,
+            "",
+        )
+        .unwrap();
         let v3 = b.get("gpu:0").unwrap().version;
-        let err = b.transition("gpu:0", v3, ResourceState::Committed, Some(owner(Venue::Akash, "b")), "op-b", 1, 3, "").unwrap_err();
+        let err = b
+            .transition(
+                "gpu:0",
+                v3,
+                ResourceState::Committed,
+                Some(owner(Venue::Akash, "b")),
+                "op-b",
+                1,
+                3,
+                "",
+            )
+            .unwrap_err();
         assert!(matches!(err, ResourceError::NotOwner { .. }));
     }
 
@@ -427,9 +577,36 @@ mod tests {
         let mut b = ResourceBook::new();
         b.add(gpu("gpu:0"), 0);
         b.add(gpu("gpu:1"), 0);
-        b.transition("gpu:0", 1, ResourceState::Reserved, Some(owner(Venue::Vast, "a")), "op", 5, 1, "").unwrap();
-        let err = b.transition("gpu:1", 1, ResourceState::Reserved, Some(owner(Venue::Vast, "b")), "op", 4, 2, "").unwrap_err();
-        assert_eq!(err, ResourceError::Fenced { have: 4, current: 5 });
+        b.transition(
+            "gpu:0",
+            1,
+            ResourceState::Reserved,
+            Some(owner(Venue::Vast, "a")),
+            "op",
+            5,
+            1,
+            "",
+        )
+        .unwrap();
+        let err = b
+            .transition(
+                "gpu:1",
+                1,
+                ResourceState::Reserved,
+                Some(owner(Venue::Vast, "b")),
+                "op",
+                4,
+                2,
+                "",
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ResourceError::Fenced {
+                have: 4,
+                current: 5
+            }
+        );
     }
 
     #[test]
@@ -439,15 +616,52 @@ mod tests {
         b.set_protected("gpu:0", true);
         assert!(b.free().is_empty());
         assert!(matches!(
-            b.transition("gpu:0", 1, ResourceState::Reserved, Some(owner(Venue::Vast, "a")), "op", 1, 1, ""),
+            b.transition(
+                "gpu:0",
+                1,
+                ResourceState::Reserved,
+                Some(owner(Venue::Vast, "a")),
+                "op",
+                1,
+                1,
+                ""
+            ),
             Err(ResourceError::Protected(_))
         ));
         b.set_protected("gpu:0", false);
-        let mut v = b.transition("gpu:0", 1, ResourceState::Reserved, Some(owner(Venue::Vast, "a")), "op", 1, 1, "").unwrap();
-        v = b.transition("gpu:0", v, ResourceState::Committed, Some(owner(Venue::Vast, "a")), "op", 1, 2, "").unwrap();
+        let mut v = b
+            .transition(
+                "gpu:0",
+                1,
+                ResourceState::Reserved,
+                Some(owner(Venue::Vast, "a")),
+                "op",
+                1,
+                1,
+                "",
+            )
+            .unwrap();
+        v = b
+            .transition(
+                "gpu:0",
+                v,
+                ResourceState::Committed,
+                Some(owner(Venue::Vast, "a")),
+                "op",
+                1,
+                2,
+                "",
+            )
+            .unwrap();
         // A committed resource cannot jump back to free: it must drain and be released.
-        assert!(matches!(b.transition("gpu:0", v, ResourceState::Free, None, "op", 1, 3, ""), Err(ResourceError::Illegal { .. })));
-        assert!(matches!(b.transition("gpu:0", v, ResourceState::Reserved, None, "op", 1, 3, ""), Err(ResourceError::Illegal { .. })));
+        assert!(matches!(
+            b.transition("gpu:0", v, ResourceState::Free, None, "op", 1, 3, ""),
+            Err(ResourceError::Illegal { .. })
+        ));
+        assert!(matches!(
+            b.transition("gpu:0", v, ResourceState::Reserved, None, "op", 1, 3, ""),
+            Err(ResourceError::Illegal { .. })
+        ));
     }
 
     #[test]
@@ -457,10 +671,32 @@ mod tests {
         let mut host = gpu("host");
         host.kind = ResourceKind::Host;
         b.add(host, 0);
-        b.transition("host", 1, ResourceState::Reserved, Some(owner(Venue::Vast, "m1")), "op", 1, 1, "").unwrap();
-        assert!(b.free().is_empty(), "the GPU on a reserved host is not free");
+        b.transition(
+            "host",
+            1,
+            ResourceState::Reserved,
+            Some(owner(Venue::Vast, "m1")),
+            "op",
+            1,
+            1,
+            "",
+        )
+        .unwrap();
+        assert!(
+            b.free().is_empty(),
+            "the GPU on a reserved host is not free"
+        );
         assert!(matches!(
-            b.transition("gpu:0", 1, ResourceState::Reserved, Some(owner(Venue::Livepeer, "r1")), "op", 1, 2, ""),
+            b.transition(
+                "gpu:0",
+                1,
+                ResourceState::Reserved,
+                Some(owner(Venue::Livepeer, "r1")),
+                "op",
+                1,
+                2,
+                ""
+            ),
             Err(ResourceError::HostConflict { .. })
         ));
     }
@@ -469,14 +705,57 @@ mod tests {
     fn unknown_state_quarantines_until_two_healthy_reconciliations() {
         let mut b = ResourceBook::new();
         b.add(gpu("gpu:0"), 0);
-        let mut v = b.transition("gpu:0", 1, ResourceState::Reserved, Some(owner(Venue::Vast, "a")), "op", 1, 1, "").unwrap();
-        v = b.transition("gpu:0", v, ResourceState::Offered, Some(owner(Venue::Vast, "a")), "op", 1, 2, "").unwrap();
-        v = b.transition("gpu:0", v, ResourceState::Quarantined, None, "op", 1, 3, "provider unreachable").unwrap();
+        let mut v = b
+            .transition(
+                "gpu:0",
+                1,
+                ResourceState::Reserved,
+                Some(owner(Venue::Vast, "a")),
+                "op",
+                1,
+                1,
+                "",
+            )
+            .unwrap();
+        v = b
+            .transition(
+                "gpu:0",
+                v,
+                ResourceState::Offered,
+                Some(owner(Venue::Vast, "a")),
+                "op",
+                1,
+                2,
+                "",
+            )
+            .unwrap();
+        v = b
+            .transition(
+                "gpu:0",
+                v,
+                ResourceState::Quarantined,
+                None,
+                "op",
+                1,
+                3,
+                "provider unreachable",
+            )
+            .unwrap();
         assert!(b.free().is_empty());
         assert_eq!(b.healthy_reconcile("gpu:0"), 1);
         assert_eq!(b.healthy_reconcile("gpu:0"), 2);
         // Provider truth: the offer was awarded while we could not see it.
-        b.transition("gpu:0", v, ResourceState::Committed, Some(owner(Venue::Vast, "a")), "op", 1, 4, "late award found").unwrap();
+        b.transition(
+            "gpu:0",
+            v,
+            ResourceState::Committed,
+            Some(owner(Venue::Vast, "a")),
+            "op",
+            1,
+            4,
+            "late award found",
+        )
+        .unwrap();
         assert_eq!(b.get("gpu:0").unwrap().state, ResourceState::Committed);
         assert!(b.double_allocations().is_empty());
     }

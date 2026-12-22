@@ -41,7 +41,11 @@ pub fn base_cfg(routes: &[&str]) -> AutoEarnConfig {
     };
     c.budget.daily = Some("25".to_string());
     for id in ["gpu:0", "gpu:1"] {
-        c.resources.push(ResourceConsent { id: id.to_string(), markets: c.markets.clone(), ..Default::default() });
+        c.resources.push(ResourceConsent {
+            id: id.to_string(),
+            markets: c.markets.clone(),
+            ..Default::default()
+        });
     }
     c
 }
@@ -65,13 +69,23 @@ pub fn node(cfg: &AutoEarnConfig, name: &str, ledger: SharedLedger, shadow: bool
 }
 
 pub fn inp(now: i64) -> TickInput {
-    TickInput { now, available_cash: Some(usd("1000")), ..TickInput::default() }
+    TickInput {
+        now,
+        available_cash: Some(usd("1000")),
+        ..TickInput::default()
+    }
 }
 
 /// A pass with native demand visible on one resource (0.40 an hour, 30% busy).
 pub fn native_inp(now: i64, resource: &str) -> TickInput {
     let mut i = inp(now);
-    i.native.insert(resource.to_string(), NativeView { rate_per_hour: usd("0.40"), utilization_bps: 3000 });
+    i.native.insert(
+        resource.to_string(),
+        NativeView {
+            rate_per_hour: usd("0.40"),
+            utilization_bps: 3000,
+        },
+    );
     i
 }
 

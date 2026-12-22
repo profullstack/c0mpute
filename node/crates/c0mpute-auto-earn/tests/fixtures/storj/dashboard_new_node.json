@@ -1,0 +1,23 @@
+{
+  "nodeID": "1AutoEarnFixtureNodeNotARealStorjNodeId11111111111",
+  "wallet": "0x00000000000000000000000000000000000000f1",
+  "walletFeatures": [],
+  "satellites": null,
+  "diskSpace": {
+    "used": 2500000000000,
+    "available": 1400000000000,
+    "overused": 0,
+    "allocated": 4000000000000,
+    "trash": 100000000000,
+    "reclaimable": 0
+  },
+  "bandwidth": { "used": 35000000000, "available": 0 },
+  "lastPinged": "2026-12-22T11:58:20.123456789Z",
+  "version": "1.168.0",
+  "allowedVersion": "1.160.3",
+  "upToDate": true,
+  "startedAt": "2026-12-16T08:00:00Z",
+  "configuredPort": "28967",
+  "quicStatus": "OK",
+  "lastQuicPingedAt": "2026-12-22T11:58:20.123456789Z"
+}

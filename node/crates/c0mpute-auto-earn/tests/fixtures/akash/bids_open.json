@@ -1,0 +1,21 @@
+{
+  "bids": [
+    {
+      "bid": {
+        "id": {"owner": "akash1tenant", "dseq": "21299713", "gseq": 1, "oseq": 1, "provider": "akash1rival", "bseq": 0},
+        "state": "open",
+        "price": {"denom": "uact", "amount": "9000.000000000000000000"},
+        "created_at": "21299714"
+      }
+    },
+    {
+      "bid": {
+        "id": {"owner": "akash1tenant", "dseq": "21299713", "gseq": 1, "oseq": 1, "provider": "akash1prov", "bseq": 0},
+        "state": "open",
+        "price": {"denom": "uact", "amount": "8500.000000000000000000"},
+        "created_at": "21299714"
+      }
+    }
+  ],
+  "pagination": {"next_key": null, "total": "2"}
+}

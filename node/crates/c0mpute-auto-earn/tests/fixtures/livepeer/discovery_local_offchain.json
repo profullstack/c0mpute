@@ -1,0 +1,7 @@
+[
+  {"address": "http://127.0.0.1:8935",
+   "runners": [
+     {"url": "http://127.0.0.1:8935/apps/local-runner/app", "app": "example", "observed_at": "2026-12-23T19:59:58Z",
+      "mode": "persistent", "capacity": 2, "capacity_used": 0, "capacity_available": 2}
+   ]}
+]

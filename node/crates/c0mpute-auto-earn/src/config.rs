@@ -62,7 +62,10 @@ impl Default for AutoEarnConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            markets: Venue::EXTERNAL.iter().map(|v| v.as_str().to_string()).collect(),
+            markets: Venue::EXTERNAL
+                .iter()
+                .map(|v| v.as_str().to_string())
+                .collect(),
             refresh_seconds: 60,
             max_quote_age_seconds: 180,
             min_net_margin_bps: 1500,
@@ -205,7 +208,11 @@ impl CostModel {
     pub fn price_at(&self, local_hour: u8) -> Micros {
         let h = local_hour % 24;
         for (from, to, price) in &self.windows {
-            let inside = if from <= to { h >= *from && h < *to } else { h >= *from || h < *to };
+            let inside = if from <= to {
+                h >= *from && h < *to
+            } else {
+                h >= *from || h < *to
+            };
             if inside {
                 return *price;
             }
@@ -217,7 +224,10 @@ impl CostModel {
     /// `hours`: a binding offer is priced for the worst hour it covers.
     pub fn peak_price(&self, local_hour: u8, hours: u64) -> Micros {
         let span = hours.clamp(1, 24);
-        (0..span).map(|i| self.price_at(((local_hour as u64 + i) % 24) as u8)).max().unwrap_or(0)
+        (0..span)
+            .map(|i| self.price_at(((local_hour as u64 + i) % 24) as u8))
+            .max()
+            .unwrap_or(0)
     }
 
     fn power_cost(&self, watts: u32, per_kwh: Micros) -> Micros {
@@ -231,7 +241,9 @@ impl CostModel {
     /// All-in cost of an hour under load: electricity at the term's peak
     /// tariff, wear and the rental allocation.
     pub fn run_cost_per_hour(&self, local_hour: u8, term_hours: u64) -> Micros {
-        self.power_cost(self.load_watts, self.peak_price(local_hour, term_hours)) + self.wear_per_hour + self.rental_per_hour
+        self.power_cost(self.load_watts, self.peak_price(local_hour, term_hours))
+            + self.wear_per_hour
+            + self.rental_per_hour
     }
 
     /// Cost of an hour doing nothing.
@@ -266,7 +278,11 @@ impl CostsConfig {
         let includes_power = self.rental_includes_power && self.rental_usd_per_hour.is_some();
         let has_tariff = !self.tariff.is_empty();
         let flat = if self.power_usd_per_kwh.is_some() || (!has_tariff && !includes_power) {
-            Some(amount("power_usd_per_kwh", &self.power_usd_per_kwh, !has_tariff && !includes_power))
+            Some(amount(
+                "power_usd_per_kwh",
+                &self.power_usd_per_kwh,
+                !has_tariff && !includes_power,
+            ))
         } else {
             None
         };
@@ -275,17 +291,30 @@ impl CostsConfig {
         let mut windows = Vec::new();
         for w in &self.tariff {
             match parse_usd(&w.usd_per_kwh) {
-                Ok(p) if w.from_hour < 24 && w.to_hour <= 24 => windows.push((w.from_hour, w.to_hour, p)),
-                Ok(_) => missing.push(format!("tariff window {}-{}: hours must be 0-23", w.from_hour, w.to_hour)),
+                Ok(p) if w.from_hour < 24 && w.to_hour <= 24 => {
+                    windows.push((w.from_hour, w.to_hour, p))
+                }
+                Ok(_) => missing.push(format!(
+                    "tariff window {}-{}: hours must be 0-23",
+                    w.from_hour, w.to_hour
+                )),
                 Err(e) => missing.push(format!("tariff window {}-{}: {e}", w.from_hour, w.to_hour)),
             }
         }
         if has_tariff && flat.is_none() {
             // A schedule must cover the whole day unless a flat rate backs it.
             for h in 0u8..24 {
-                let covered = windows.iter().any(|(f, t, _)| if f <= t { h >= *f && h < *t } else { h >= *f || h < *t });
+                let covered = windows.iter().any(|(f, t, _)| {
+                    if f <= t {
+                        h >= *f && h < *t
+                    } else {
+                        h >= *f || h < *t
+                    }
+                });
                 if !covered {
-                    missing.push(format!("tariff schedule has no price for hour {h} and power_usd_per_kwh is not set"));
+                    missing.push(format!(
+                        "tariff schedule has no price for hour {h} and power_usd_per_kwh is not set"
+                    ));
                     break;
                 }
             }
@@ -294,10 +323,12 @@ impl CostsConfig {
             (self.idle_watts.unwrap_or(0), self.load_watts.unwrap_or(0))
         } else {
             if self.idle_watts.is_none() {
-                missing.push("idle_watts is not set (measured or a conservative bound)".to_string());
+                missing
+                    .push("idle_watts is not set (measured or a conservative bound)".to_string());
             }
             if self.load_watts.is_none() {
-                missing.push("load_watts is not set (measured or a conservative bound)".to_string());
+                missing
+                    .push("load_watts is not set (measured or a conservative bound)".to_string());
             }
             (self.idle_watts.unwrap_or(0), self.load_watts.unwrap_or(0))
         };
@@ -371,19 +402,31 @@ impl AutoEarnConfig {
     pub fn budget_policy(&self, funding_account: &str) -> Result<BudgetPolicy, String> {
         let b = &self.budget;
         if !b.currency.trim().eq_ignore_ascii_case("USD") {
-            return Err(format!("budget currency {:?} is not supported (USD only)", b.currency));
+            return Err(format!(
+                "budget currency {:?} is not supported (USD only)",
+                b.currency
+            ));
         }
         if b.carry_forward {
-            return Err("budget.carry_forward is not supported: unused budget never carries over".to_string());
+            return Err(
+                "budget.carry_forward is not supported: unused budget never carries over"
+                    .to_string(),
+            );
         }
         if b.reinvest_revenue {
-            return Err("budget.reinvest_revenue is not supported: earnings never raise a limit".to_string());
+            return Err(
+                "budget.reinvest_revenue is not supported: earnings never raise a limit"
+                    .to_string(),
+            );
         }
-        let week_starts = Weekday::parse(&b.week_starts).ok_or_else(|| format!("budget.week_starts {:?} is not a weekday", b.week_starts))?;
+        let week_starts = Weekday::parse(&b.week_starts)
+            .ok_or_else(|| format!("budget.week_starts {:?} is not a weekday", b.week_starts))?;
         let parse = |name: &str, v: &Option<String>| -> Result<Option<Micros>, String> {
             match v {
                 None => Ok(None),
-                Some(s) => parse_usd(s).map(Some).map_err(|e| format!("budget.{name}: {e}")),
+                Some(s) => parse_usd(s)
+                    .map(Some)
+                    .map_err(|e| format!("budget.{name}: {e}")),
             }
         };
         let mut daily = parse("daily", &b.daily)?;
@@ -396,7 +439,8 @@ impl AutoEarnConfig {
                 None => legacy,
             });
         }
-        let collateral = parse_usd(&self.max_locked_collateral_usd).map_err(|e| format!("max_locked_collateral_usd: {e}"))?;
+        let collateral = parse_usd(&self.max_locked_collateral_usd)
+            .map_err(|e| format!("max_locked_collateral_usd: {e}"))?;
         if funding_account.trim().is_empty() {
             return Err("no funding account: link this node to an account or set budget.authority = \"local\"".to_string());
         }
@@ -417,7 +461,10 @@ impl AutoEarnConfig {
     /// routes are dropped (and reported by [`validate`]), never guessed.
     pub fn route_policy(&self) -> RoutePolicy {
         let venues = |list: &[String]| -> Vec<Venue> {
-            list.iter().filter_map(|s| Venue::parse(s)).filter(|v| v.is_external()).collect()
+            list.iter()
+                .filter_map(|s| Venue::parse(s))
+                .filter(|v| v.is_external())
+                .collect()
         };
         RoutePolicy {
             enabled: self.enabled,
@@ -425,7 +472,12 @@ impl AutoEarnConfig {
             enable_import: self.broker.enable_import,
             enable_export: self.broker.enable_export,
             enable_cross_market: self.broker.enable_cross_market,
-            approved: self.broker.approved_routes.iter().filter_map(|s| RouteKey::parse(s).ok()).collect(),
+            approved: self
+                .broker
+                .approved_routes
+                .iter()
+                .filter_map(|s| RouteKey::parse(s).ok())
+                .collect(),
             paused: venues(&self.paused),
             markets: venues(&self.markets),
             acknowledged: venues(&self.acknowledged),
@@ -435,13 +487,29 @@ impl AutoEarnConfig {
     pub fn validate(&self, funding_account: &str) -> Vec<ConfigIssue> {
         let mut out = Vec::new();
         let mut push = |field: &str, message: String, blocks: bool| {
-            out.push(ConfigIssue { field: field.to_string(), message, blocks_purchases: blocks });
+            out.push(ConfigIssue {
+                field: field.to_string(),
+                message,
+                blocks_purchases: blocks,
+            });
         };
         let mode = self.broker.mode.trim().to_ascii_lowercase();
         if mode != "shadow" && mode != "live" {
-            push("broker.mode", format!("{:?} is neither \"shadow\" nor \"live\"; treated as shadow", self.broker.mode), false);
+            push(
+                "broker.mode",
+                format!(
+                    "{:?} is neither \"shadow\" nor \"live\"; treated as shadow",
+                    self.broker.mode
+                ),
+                false,
+            );
         }
-        for m in self.markets.iter().chain(&self.paused).chain(&self.acknowledged) {
+        for m in self
+            .markets
+            .iter()
+            .chain(&self.paused)
+            .chain(&self.acknowledged)
+        {
             match Venue::parse(m) {
                 Some(v) if v.is_external() => {}
                 _ => push("markets", format!("unknown market {m:?}"), false),
@@ -449,35 +517,79 @@ impl AutoEarnConfig {
         }
         for r in &self.broker.approved_routes {
             match RouteKey::parse(r) {
-                Ok(k) if k.is_self_trade() => push("broker.approved_routes", format!("{r}: a market cannot trade with itself"), false),
+                Ok(k) if k.is_self_trade() => push(
+                    "broker.approved_routes",
+                    format!("{r}: a market cannot trade with itself"),
+                    false,
+                ),
                 Ok(_) => {}
                 Err(e) => push("broker.approved_routes", e.to_string(), false),
             }
         }
         if let Err(e) = self.budget_policy(funding_account) {
             push("budget", e, true);
-        } else if self.budget.daily.is_none() && self.budget.weekly.is_none() && self.budget.monthly.is_none() && self.daily_budget_usd.is_none() {
-            push("budget", "no daily, weekly or monthly limit is set: purchases are disabled".to_string(), true);
+        } else if self.budget.daily.is_none()
+            && self.budget.weekly.is_none()
+            && self.budget.monthly.is_none()
+            && self.daily_budget_usd.is_none()
+        {
+            push(
+                "budget",
+                "no daily, weekly or monthly limit is set: purchases are disabled".to_string(),
+                true,
+            );
         }
         if crate::tz::Zone::load(&self.budget.timezone).is_err() {
-            push("budget.timezone", format!("unknown time zone {:?}: purchases are disabled", self.budget.timezone), true);
+            push(
+                "budget.timezone",
+                format!(
+                    "unknown time zone {:?}: purchases are disabled",
+                    self.budget.timezone
+                ),
+                true,
+            );
         }
         let authority = self.budget.authority.trim().to_ascii_lowercase();
         if authority != "account" && authority != "local" {
-            push("budget.authority", format!("{:?} is neither \"account\" nor \"local\": purchases are disabled", self.budget.authority), true);
+            push(
+                "budget.authority",
+                format!(
+                    "{:?} is neither \"account\" nor \"local\": purchases are disabled",
+                    self.budget.authority
+                ),
+                true,
+            );
         }
         if self.broker.allow_speculative_rentals {
-            push("broker.allow_speculative_rentals", "speculative rentals are not implemented: every rental needs backed demand".to_string(), false);
+            push(
+                "broker.allow_speculative_rentals",
+                "speculative rentals are not implemented: every rental needs backed demand"
+                    .to_string(),
+                false,
+            );
         }
         if self.broker.allow_automatic_renewal {
-            push("broker.allow_automatic_renewal", "automatic renewal is not implemented: every extension is a new trade decision".to_string(), false);
+            push(
+                "broker.allow_automatic_renewal",
+                "automatic renewal is not implemented: every extension is a new trade decision"
+                    .to_string(),
+                false,
+            );
         }
         if !self.broker.require_backed_demand {
-            push("broker.require_backed_demand", "cannot be turned off: a rental without backed demand is refused".to_string(), false);
+            push(
+                "broker.require_backed_demand",
+                "cannot be turned off: a rental without backed demand is refused".to_string(),
+                false,
+            );
         }
         if let Err(missing) = self.costs.model() {
             for m in missing {
-                push("costs", format!("{m}: resources are ineligible until this is set"), false);
+                push(
+                    "costs",
+                    format!("{m}: resources are ineligible until this is set"),
+                    false,
+                );
             }
         }
         if self.refresh_seconds == 0 {
@@ -485,11 +597,19 @@ impl AutoEarnConfig {
         }
         for r in &self.resources {
             if r.id.trim().is_empty() {
-                push("resources", "a resource consent has no id".to_string(), false);
+                push(
+                    "resources",
+                    "a resource consent has no id".to_string(),
+                    false,
+                );
             }
             if let Some(p) = &r.min_payout_usd_per_hour {
                 if let Err(e) = parse_usd(p) {
-                    push("resources", format!("{}: min_payout_usd_per_hour: {e}", r.id), false);
+                    push(
+                        "resources",
+                        format!("{}: min_payout_usd_per_hour: {e}", r.id),
+                        false,
+                    );
                 }
             }
         }
@@ -582,9 +702,15 @@ mod tests {
     fn defaults_are_off_shadow_and_buy_nothing() {
         let c = AutoEarnConfig::default();
         assert!(!c.enabled && !c.is_live());
-        assert!(!c.broker.enable_import && !c.broker.enable_export && !c.broker.enable_cross_market);
+        assert!(
+            !c.broker.enable_import && !c.broker.enable_export && !c.broker.enable_cross_market
+        );
         assert!(c.broker.approved_routes.is_empty());
-        assert!(c.broker.require_backed_demand && !c.broker.allow_speculative_rentals && !c.broker.allow_automatic_renewal);
+        assert!(
+            c.broker.require_backed_demand
+                && !c.broker.allow_speculative_rentals
+                && !c.broker.allow_automatic_renewal
+        );
         assert_eq!(c.markets.len(), 7);
         let p = c.budget_policy("acct").unwrap();
         assert!(!p.has_any_cap());
@@ -602,12 +728,23 @@ mod tests {
         let mut c = AutoEarnConfig::default();
         c.budget.weekly = Some("100".to_string());
         let p = c.budget_policy("acct").unwrap();
-        assert_eq!((p.daily, p.weekly, p.monthly), (None, Some(100_000_000), None));
+        assert_eq!(
+            (p.daily, p.weekly, p.monthly),
+            (None, Some(100_000_000), None)
+        );
         c.budget.daily = Some("0.00".to_string());
         assert_eq!(c.budget_policy("acct").unwrap().daily, Some(0));
         c.budget.monthly = Some("12,5".to_string());
-        assert!(c.budget_policy("acct").unwrap_err().contains("budget.monthly"));
-        assert!(c.validate("acct").iter().any(|i| i.field == "budget" && i.blocks_purchases));
+        assert!(
+            c.budget_policy("acct")
+                .unwrap_err()
+                .contains("budget.monthly")
+        );
+        assert!(
+            c.validate("acct")
+                .iter()
+                .any(|i| i.field == "budget" && i.blocks_purchases)
+        );
     }
 
     #[test]
@@ -616,7 +753,11 @@ mod tests {
         c.daily_budget_usd = Some("10".to_string());
         assert_eq!(c.budget_policy("acct").unwrap().daily, Some(10_000_000));
         c.budget.daily = Some("25".to_string());
-        assert_eq!(c.budget_policy("acct").unwrap().daily, Some(10_000_000), "the old limit still binds");
+        assert_eq!(
+            c.budget_policy("acct").unwrap().daily,
+            Some(10_000_000),
+            "the old limit still binds"
+        );
         c.budget.daily = Some("5".to_string());
         assert_eq!(c.budget_policy("acct").unwrap().daily, Some(5_000_000));
         // It creates no weekly or monthly authority.
@@ -641,7 +782,11 @@ mod tests {
         c.budget.currency = "USD".to_string();
         assert!(c.budget_policy("").is_err());
         c.budget.timezone = "Mars/Olympus".to_string();
-        assert!(c.validate("acct").iter().any(|i| i.field == "budget.timezone" && i.blocks_purchases));
+        assert!(
+            c.validate("acct")
+                .iter()
+                .any(|i| i.field == "budget.timezone" && i.blocks_purchases)
+        );
     }
 
     #[test]
@@ -651,9 +796,16 @@ mod tests {
         assert!(c.model().is_ok());
         c.power_usd_per_kwh = None;
         let missing = c.model().unwrap_err();
-        assert!(missing.iter().any(|m| m.contains("power_usd_per_kwh")), "free power is never assumed: {missing:?}");
+        assert!(
+            missing.iter().any(|m| m.contains("power_usd_per_kwh")),
+            "free power is never assumed: {missing:?}"
+        );
         c.power_usd_per_kwh = Some("0".to_string());
-        assert_eq!(c.model().unwrap().run_cost_per_hour(12, 1), 10_000, "explicit zero power leaves only wear");
+        assert_eq!(
+            c.model().unwrap().run_cost_per_hour(12, 1),
+            10_000,
+            "explicit zero power leaves only wear"
+        );
         c.load_watts = None;
         assert!(c.model().is_err());
     }
@@ -661,7 +813,11 @@ mod tests {
     #[test]
     fn costs_use_the_peak_tariff_of_the_binding_term() {
         let mut c = costs();
-        c.tariff = vec![TariffWindow { from_hour: 16, to_hour: 21, usd_per_kwh: "0.60".to_string() }];
+        c.tariff = vec![TariffWindow {
+            from_hour: 16,
+            to_hour: 21,
+            usd_per_kwh: "0.60".to_string(),
+        }];
         let m = c.model().unwrap();
         assert_eq!(m.price_at(12), 300_000);
         assert_eq!(m.price_at(16), 600_000);
@@ -681,9 +837,17 @@ mod tests {
         // A schedule with a hole and no flat rate is incomplete.
         let mut holed = costs();
         holed.power_usd_per_kwh = None;
-        holed.tariff = vec![TariffWindow { from_hour: 0, to_hour: 12, usd_per_kwh: "0.20".to_string() }];
+        holed.tariff = vec![TariffWindow {
+            from_hour: 0,
+            to_hour: 12,
+            usd_per_kwh: "0.20".to_string(),
+        }];
         assert!(holed.model().is_err());
-        holed.tariff.push(TariffWindow { from_hour: 12, to_hour: 0, usd_per_kwh: "0.40".to_string() });
+        holed.tariff.push(TariffWindow {
+            from_hour: 12,
+            to_hour: 0,
+            usd_per_kwh: "0.40".to_string(),
+        });
         assert_eq!(holed.model().unwrap().price_at(23), 400_000);
     }
 
@@ -692,16 +856,38 @@ mod tests {
         let mut c = AutoEarnConfig::default();
         c.enabled = true;
         c.broker.enable_export = true;
-        c.broker.approved_routes = vec!["c0mpute->vast".to_string(), "nonsense".to_string(), "vast->moon".to_string()];
+        c.broker.approved_routes = vec![
+            "c0mpute->vast".to_string(),
+            "nonsense".to_string(),
+            "vast->moon".to_string(),
+        ];
         c.paused = vec!["golem".to_string()];
         let rp = c.route_policy();
         assert_eq!(rp.approved.len(), 1);
         assert_eq!(rp.paused, vec![Venue::Golem]);
-        assert!(c.validate("acct").iter().filter(|i| i.field == "broker.approved_routes").count() == 2);
-        assert!(c.consent_for("gpu:0").is_empty(), "no consent entry means no market");
+        assert!(
+            c.validate("acct")
+                .iter()
+                .filter(|i| i.field == "broker.approved_routes")
+                .count()
+                == 2
+        );
+        assert!(
+            c.consent_for("gpu:0").is_empty(),
+            "no consent entry means no market"
+        );
         c.resources = vec![
-            ResourceConsent { id: "gpu:0".to_string(), markets: vec!["vast".to_string(), "livepeer".to_string()], ..Default::default() },
-            ResourceConsent { id: "gpu:1".to_string(), markets: vec!["vast".to_string()], native_only: true, ..Default::default() },
+            ResourceConsent {
+                id: "gpu:0".to_string(),
+                markets: vec!["vast".to_string(), "livepeer".to_string()],
+                ..Default::default()
+            },
+            ResourceConsent {
+                id: "gpu:1".to_string(),
+                markets: vec!["vast".to_string()],
+                native_only: true,
+                ..Default::default()
+            },
         ];
         assert_eq!(c.consent_for("gpu:0"), vec![Venue::Vast, Venue::Livepeer]);
         assert!(c.consent_for("gpu:1").is_empty());

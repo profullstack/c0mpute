@@ -73,9 +73,13 @@ impl RouteKey {
     }
 
     pub fn parse(s: &str) -> Result<Self, RouteParseError> {
-        let (a, b) = s.split_once("->").ok_or_else(|| RouteParseError::Shape(s.to_string()))?;
-        let src = Venue::parse(a).ok_or_else(|| RouteParseError::UnknownVenue(a.trim().to_string()))?;
-        let dst = Venue::parse(b).ok_or_else(|| RouteParseError::UnknownVenue(b.trim().to_string()))?;
+        let (a, b) = s
+            .split_once("->")
+            .ok_or_else(|| RouteParseError::Shape(s.to_string()))?;
+        let src =
+            Venue::parse(a).ok_or_else(|| RouteParseError::UnknownVenue(a.trim().to_string()))?;
+        let dst =
+            Venue::parse(b).ok_or_else(|| RouteParseError::UnknownVenue(b.trim().to_string()))?;
         Ok(Self { src, dst })
     }
 
@@ -89,7 +93,10 @@ impl RouteKey {
     }
 
     pub fn reverse(self) -> Self {
-        Self { src: self.dst, dst: self.src }
+        Self {
+            src: self.dst,
+            dst: self.src,
+        }
     }
 
     pub fn is_self_trade(self) -> bool {
@@ -224,7 +231,9 @@ pub fn assess(route: RouteKey, qualified: bool) -> RouteAssessment {
                 if b.supply_accepts_rented == Some(false) {
                     reasons.push(Reason::TermsRequireOwnedHardware);
                 }
-                if a.demand.product == Product::ObjectStorage || b.supply.product == Product::ObjectStorage {
+                if a.demand.product == Product::ObjectStorage
+                    || b.supply.product == Product::ObjectStorage
+                {
                     reasons.push(Reason::StorageIsNotCompute);
                 } else if !can_host(a.demand_provides, b.supply_requires) {
                     reasons.push(Reason::TechnicallyIncompatible);
@@ -250,7 +259,11 @@ pub fn assess(route: RouteKey, qualified: bool) -> RouteAssessment {
     RouteAssessment {
         route,
         direction,
-        product: if blocked { product.filter(|_| !route.is_self_trade()) } else { product },
+        product: if blocked {
+            product.filter(|_| !route.is_self_trade())
+        } else {
+            product
+        },
         status,
         reasons,
         permission_basis,
@@ -374,12 +387,20 @@ impl RoutePolicy {
 
 /// Decide how a route runs right now. Approval of `a->b` is looked up
 /// exactly: the reverse route is a different key.
-pub fn activation(route: RouteKey, policy: &RoutePolicy, qualifications: &BTreeMap<RouteKey, Qualification>) -> Activation {
+pub fn activation(
+    route: RouteKey,
+    policy: &RoutePolicy,
+    qualifications: &BTreeMap<RouteKey, Qualification>,
+) -> Activation {
     let q = qualifications.get(&route).filter(|q| q.is_sufficient());
     let a = assess(route, q.is_some());
     let mut reasons: Vec<Reason> = Vec::new();
     if route.direction() == Direction::Native {
-        return Activation { route, mode: RouteMode::Live, reasons };
+        return Activation {
+            route,
+            mode: RouteMode::Live,
+            reasons,
+        };
     }
     if !policy.enabled || !policy.direction_on(a.direction) {
         reasons.push(Reason::DirectionDisabled);
@@ -394,17 +415,35 @@ pub fn activation(route: RouteKey, policy: &RoutePolicy, qualifications: &BTreeM
     }
     reasons.dedup();
     if !reasons.is_empty() {
-        return Activation { route, mode: RouteMode::Off, reasons };
+        return Activation {
+            route,
+            mode: RouteMode::Off,
+            reasons,
+        };
     }
-    let hard: Vec<Reason> = a.reasons.iter().copied().filter(|r| r.is_hard_block()).collect();
+    let hard: Vec<Reason> = a
+        .reasons
+        .iter()
+        .copied()
+        .filter(|r| r.is_hard_block())
+        .collect();
     if !hard.is_empty() {
-        return Activation { route, mode: RouteMode::Off, reasons: hard };
+        return Activation {
+            route,
+            mode: RouteMode::Off,
+            reasons: hard,
+        };
     }
-    let mut soft: Vec<Reason> = a.reasons.iter().copied().filter(|r| !r.is_hard_block()).collect();
+    let mut soft: Vec<Reason> = a
+        .reasons
+        .iter()
+        .copied()
+        .filter(|r| !r.is_hard_block())
+        .collect();
     soft.retain(|r| match r {
-        Reason::NeedsOperatorAcknowledgement => {
-            [route.src, route.dst].iter().any(|v| v.is_external() && !policy.acknowledged.contains(v) && needs_ack(*v, route))
-        }
+        Reason::NeedsOperatorAcknowledgement => [route.src, route.dst]
+            .iter()
+            .any(|v| v.is_external() && !policy.acknowledged.contains(v) && needs_ack(*v, route)),
         // A canary that produced paid work proves the account is verified
         // and economically eligible; the adapter's probe keeps checking both
         // on every pass and suspends the market if either lapses.
@@ -412,9 +451,17 @@ pub fn activation(route: RouteKey, policy: &RoutePolicy, qualifications: &BTreeM
         _ => true,
     });
     if policy.live && soft.is_empty() && a.status == RouteStatus::Qualified {
-        Activation { route, mode: RouteMode::Live, reasons: soft }
+        Activation {
+            route,
+            mode: RouteMode::Live,
+            reasons: soft,
+        }
     } else {
-        Activation { route, mode: RouteMode::Shadow, reasons: soft }
+        Activation {
+            route,
+            mode: RouteMode::Shadow,
+            reasons: soft,
+        }
     }
 }
 
@@ -446,16 +493,28 @@ mod tests {
         assert!(RouteKey::parse("vast->moon").is_err());
         let json = serde_json::to_string(&r("akash->livepeer")).unwrap();
         assert_eq!(json, "\"akash->livepeer\"");
-        assert_eq!(serde_json::from_str::<RouteKey>(&json).unwrap(), r("akash->livepeer"));
+        assert_eq!(
+            serde_json::from_str::<RouteKey>(&json).unwrap(),
+            r("akash->livepeer")
+        );
     }
 
     #[test]
     fn there_are_exactly_56_external_route_assessments() {
         let routes = all_routes();
         assert_eq!(routes.len(), 56);
-        let imports = routes.iter().filter(|x| x.direction() == Direction::Import).count();
-        let exports = routes.iter().filter(|x| x.direction() == Direction::Export).count();
-        let cross = routes.iter().filter(|x| x.direction() == Direction::CrossMarket).count();
+        let imports = routes
+            .iter()
+            .filter(|x| x.direction() == Direction::Import)
+            .count();
+        let exports = routes
+            .iter()
+            .filter(|x| x.direction() == Direction::Export)
+            .count();
+        let cross = routes
+            .iter()
+            .filter(|x| x.direction() == Direction::CrossMarket)
+            .count();
         assert_eq!((imports, exports, cross), (7, 7, 42));
         let mut seen = std::collections::BTreeSet::new();
         for route in &routes {
@@ -464,7 +523,10 @@ mod tests {
             let a = assess(*route, false);
             // Documentation alone never makes a route more than a candidate.
             assert_ne!(a.status, RouteStatus::Qualified, "{route}");
-            assert!(!a.reasons.is_empty(), "{route}: an unqualified route must say why");
+            assert!(
+                !a.reasons.is_empty(),
+                "{route}: an unqualified route must say why"
+            );
             assert!(!a.evidence.is_empty(), "{route}: no evidence");
             if a.status == RouteStatus::Candidate {
                 assert!(a.reasons.contains(&Reason::NotQualified));
@@ -489,7 +551,13 @@ mod tests {
         assert!(reasons("render->c0mpute").contains(&Reason::EnrollmentGated));
         assert!(reasons("golem->c0mpute").contains(&Reason::TermsUnverified));
         // Exports.
-        for s in ["c0mpute->livepeer", "c0mpute->golem", "c0mpute->vast", "c0mpute->akash", "c0mpute->storj"] {
+        for s in [
+            "c0mpute->livepeer",
+            "c0mpute->golem",
+            "c0mpute->vast",
+            "c0mpute->akash",
+            "c0mpute->storj",
+        ] {
             assert_eq!(status(s), RouteStatus::Candidate, "{s}");
         }
         assert!(reasons("c0mpute->render").contains(&Reason::NoUnattendedControl));
@@ -501,7 +569,10 @@ mod tests {
         assert_eq!(status("akash->livepeer"), RouteStatus::Candidate);
         let cross_candidates: Vec<String> = all_routes()
             .into_iter()
-            .filter(|x| x.direction() == Direction::CrossMarket && assess(*x, false).status == RouteStatus::Candidate)
+            .filter(|x| {
+                x.direction() == Direction::CrossMarket
+                    && assess(*x, false).status == RouteStatus::Candidate
+            })
             .map(|x| x.to_string())
             .collect();
         assert_eq!(cross_candidates, vec!["akash->livepeer".to_string()]);
@@ -513,7 +584,11 @@ mod tests {
         assert_eq!(a.status, RouteStatus::Blocked);
         let a = assess(r("akash->c0mpute"), true);
         assert_eq!(a.status, RouteStatus::Qualified);
-        assert!(assess(r("vast->vast"), true).reasons.contains(&Reason::SelfTrade));
+        assert!(
+            assess(r("vast->vast"), true)
+                .reasons
+                .contains(&Reason::SelfTrade)
+        );
         assert_eq!(assess(r("vast->vast"), true).status, RouteStatus::Blocked);
     }
 
@@ -551,7 +626,10 @@ mod tests {
         // Approved but unacknowledged and unqualified: shadow only.
         let a = activation(export, &policy, &none);
         assert_eq!(a.mode, RouteMode::Shadow);
-        assert!(a.reasons.contains(&Reason::NotQualified) && a.reasons.contains(&Reason::NeedsOperatorAcknowledgement));
+        assert!(
+            a.reasons.contains(&Reason::NotQualified)
+                && a.reasons.contains(&Reason::NeedsOperatorAcknowledgement)
+        );
         // The reverse was never approved.
         let a = activation(import, &policy, &none);
         assert_eq!(a.mode, RouteMode::Off);
@@ -574,15 +652,25 @@ mod tests {
         // A paused market, a disabled direction and a blocked route are off.
         policy.live = true;
         policy.paused.push(Venue::Akash);
-        assert_eq!(activation(export, &policy, &q).reasons, vec![Reason::MarketPaused]);
+        assert_eq!(
+            activation(export, &policy, &q).reasons,
+            vec![Reason::MarketPaused]
+        );
         policy.paused.clear();
         policy.enable_export = false;
-        assert_eq!(activation(export, &policy, &q).reasons, vec![Reason::DirectionDisabled]);
+        assert_eq!(
+            activation(export, &policy, &q).reasons,
+            vec![Reason::DirectionDisabled]
+        );
         policy.enable_export = true;
         policy.approved.push(r("vast->c0mpute"));
         let blocked = activation(r("vast->c0mpute"), &policy, &q);
         assert_eq!(blocked.mode, RouteMode::Off);
-        assert!(blocked.reasons.contains(&Reason::TermsProhibitServiceBureau));
+        assert!(
+            blocked
+                .reasons
+                .contains(&Reason::TermsProhibitServiceBureau)
+        );
         // A setup caveat (identity verification) is cleared by qualification.
         let vast = r("c0mpute->vast");
         policy.approved.push(vast);
@@ -590,6 +678,9 @@ mod tests {
         q.insert(vast, good_q(vast));
         assert_eq!(activation(vast, &policy, &q).mode, RouteMode::Live);
         // Native is never gated.
-        assert_eq!(activation(r("c0mpute->c0mpute"), &RoutePolicy::default(), &none).mode, RouteMode::Live);
+        assert_eq!(
+            activation(r("c0mpute->c0mpute"), &RoutePolicy::default(), &none).mode,
+            RouteMode::Live
+        );
     }
 }

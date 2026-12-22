@@ -15,11 +15,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterError, Call, CapabilityMatrix, Ctx, Enrollment, ExternalReceipt, ExternalReceiptKind, Health, Intent, MarketAdapter, MarketSide,
-    MatrixBuilder, Obligation, ObligationKind, Operation, Probe, Published, Quote, QuoteRequest, Reconciled, Reply, Transport, TransportError,
+    AdapterError, Call, CapabilityMatrix, Ctx, Enrollment, ExternalReceipt, ExternalReceiptKind,
+    Health, Intent, MarketAdapter, MarketSide, MatrixBuilder, Obligation, ObligationKind,
+    Operation, Probe, Published, Quote, QuoteRequest, Reconciled, Reply, Transport, TransportError,
     Withdrawn, require_bounded,
 };
-use crate::broker::{Broker, BrokerSettings, BrokerState, BuyerPayments, Destination, NativeView, TickInput};
+use crate::broker::{
+    Broker, BrokerSettings, BrokerState, BuyerPayments, Destination, NativeView, TickInput,
+};
 use crate::budget::{BudgetAuthority, BudgetLedger, BudgetStatus, SharedLedger};
 use crate::config::AutoEarnConfig;
 use crate::money::{BPS, Micros, bps_floor, format_signed, format_usd};
@@ -145,19 +148,39 @@ impl SimState {
 
     /// An outside buyer takes the open offer on `resource`.
     pub fn award(&mut self, resource: &str, now: i64) -> Option<String> {
-        let reference = self.listings.values().find(|l| l.resource == resource).map(|l| l.reference.clone())?;
+        let reference = self
+            .listings
+            .values()
+            .find(|l| l.resource == resource)
+            .map(|l| l.reference.clone())?;
         let l = self.listings.remove(&reference)?;
         self.awards.insert(
             reference.clone(),
-            SimAward { reference: reference.clone(), resource: l.resource, rate: l.ask.or(self.peer_ask).unwrap_or(0), started_at: now, op_id: l.op_id },
+            SimAward {
+                reference: reference.clone(),
+                resource: l.resource,
+                rate: l.ask.or(self.peer_ask).unwrap_or(0),
+                started_at: now,
+                op_id: l.op_id,
+            },
         );
         Some(reference)
     }
 
     /// The outside buyer's job on `resource` ends; the venue records what it
     /// owes for the hours worked.
-    pub fn finish(&mut self, resource: &str, now: i64, settled: bool, payout: Option<&str>) -> Option<String> {
-        let reference = self.awards.values().find(|a| a.resource == resource).map(|a| a.reference.clone())?;
+    pub fn finish(
+        &mut self,
+        resource: &str,
+        now: i64,
+        settled: bool,
+        payout: Option<&str>,
+    ) -> Option<String> {
+        let reference = self
+            .awards
+            .values()
+            .find(|a| a.resource == resource)
+            .map(|a| a.reference.clone())?;
         let a = self.awards.remove(&reference)?;
         let secs = (now - a.started_at).max(0) as u64;
         let usd = (a.rate as u128 * secs as u128 / 3600) as u64;
@@ -217,7 +240,8 @@ impl SimState {
     /// A charge that arrives after the rental was torn down (a volume that
     /// kept billing, an IP, a late invoice).
     pub fn late_charge(&mut self, rental_reference: &str, id: &str, usd: Micros, now: i64) {
-        self.receipts_demand.push(charge(self.venue, id, rental_reference, usd, now));
+        self.receipts_demand
+            .push(charge(self.venue, id, rental_reference, usd, now));
     }
 
     pub fn open_rentals(&self) -> usize {
@@ -254,20 +278,34 @@ impl SimVenue {
         let mut s = lock(&self.0);
         s.reads += 1;
         if s.outage {
-            return Err(TransportError::Unreachable { detail: "simulated outage".to_string() }.into());
+            return Err(TransportError::Unreachable {
+                detail: "simulated outage".to_string(),
+            }
+            .into());
         }
         if let Some(retry) = s.rate_limited {
-            return Err(TransportError::RateLimited { retry_after_secs: Some(retry) }.into());
+            return Err(TransportError::RateLimited {
+                retry_after_secs: Some(retry),
+            }
+            .into());
         }
         if s.auth_expired {
-            return Err(TransportError::Auth { detail: "simulated expired credentials".to_string() }.into());
+            return Err(TransportError::Auth {
+                detail: "simulated expired credentials".to_string(),
+            }
+            .into());
         }
         Ok(())
     }
 
     fn unsupported<T>(&self, operation: Operation, side: MarketSide) -> Result<T, AdapterError> {
         let venue = lock(&self.0).venue;
-        Err(AdapterError::Unsupported { venue, operation, side, reason: "this side of the simulated market is switched off".to_string() })
+        Err(AdapterError::Unsupported {
+            venue,
+            operation,
+            side,
+            reason: "this side of the simulated market is switched off".to_string(),
+        })
     }
 
     fn supported(&self, side: MarketSide) -> bool {
@@ -312,13 +350,20 @@ impl MarketAdapter for SimVenue {
     fn capabilities(&self, qualified: bool) -> CapabilityMatrix {
         let s = lock(&self.0);
         let mut b = MatrixBuilder::new(s.venue, "simulated", qualified);
-        for (side, on) in [(MarketSide::Supply, s.supply_supported), (MarketSide::Demand, s.demand_supported)] {
+        for (side, on) in [
+            (MarketSide::Supply, s.supply_supported),
+            (MarketSide::Demand, s.demand_supported),
+        ] {
             if !on {
                 b = b.block_rest(side, "switched off in this simulation");
                 continue;
             }
             for op in Operation::ALL {
-                b = if op.writes() { b.write(side, op, "simulated") } else { b.observe(side, op, "simulated") };
+                b = if op.writes() {
+                    b.write(side, op, "simulated")
+                } else {
+                    b.observe(side, op, "simulated")
+                };
             }
         }
         b.build()
@@ -336,14 +381,21 @@ impl MarketAdapter for SimVenue {
             enrollment: s.enrollment,
             account: Some("sim-account".to_string()),
             eligible: !pending,
-            blockers: if pending { vec!["enrollment is not approved".to_string()] } else { Vec::new() },
+            blockers: if pending {
+                vec!["enrollment is not approved".to_string()]
+            } else {
+                Vec::new()
+            },
             notes: Vec::new(),
         })
     }
 
     fn health(&mut self, _cx: &mut Ctx<'_>) -> Result<Health, AdapterError> {
         self.fault()?;
-        Ok(Health { ok: true, detail: String::new() })
+        Ok(Health {
+            ok: true,
+            detail: String::new(),
+        })
     }
 
     fn quote(&mut self, cx: &mut Ctx<'_>, req: &QuoteRequest) -> Result<Vec<Quote>, AdapterError> {
@@ -395,8 +447,15 @@ impl MarketAdapter for SimVenue {
             return self.unsupported(Operation::Plan, intent.side);
         }
         let venue = lock(&self.0).venue;
-        let what = if intent.side == MarketSide::Supply { "listings" } else { "rentals" };
-        Ok(vec![Call::http(venue, "POST", &format!("sim://{venue}/{what}"), None).writing(&intent.op_id)])
+        let what = if intent.side == MarketSide::Supply {
+            "listings"
+        } else {
+            "rentals"
+        };
+        Ok(vec![
+            Call::http(venue, "POST", &format!("sim://{venue}/{what}"), None)
+                .writing(&intent.op_id),
+        ])
     }
 
     fn publish(&mut self, cx: &mut Ctx<'_>, intent: &Intent) -> Result<Published, AdapterError> {
@@ -412,21 +471,37 @@ impl MarketAdapter for SimVenue {
                     let reference = s.next("L");
                     s.listings.insert(
                         reference.clone(),
-                        SimListing { reference: reference.clone(), resource: intent.resource_id.clone(), ask: intent.ask_per_hour, end_at: intent.end_at, op_id: intent.op_id.clone() },
+                        SimListing {
+                            reference: reference.clone(),
+                            resource: intent.resource_id.clone(),
+                            ask: intent.ask_per_hour,
+                            end_at: intent.end_at,
+                            op_id: intent.op_id.clone(),
+                        },
                     );
                     (reference, !s.publish_unverified)
                 };
                 self.ack()?;
-                Ok(Published { reference, verified, ask_per_hour: intent.ask_per_hour, note: String::new() })
+                Ok(Published {
+                    reference,
+                    verified,
+                    ask_per_hour: intent.ask_per_hour,
+                    note: String::new(),
+                })
             }
             MarketSide::Demand => {
                 let known = {
                     let s = lock(&self.0);
                     let id = intent.external_id.clone().unwrap_or_default();
-                    s.asks.iter().any(|q| q.external_id == id && cx.now < q.expires_at)
+                    s.asks
+                        .iter()
+                        .any(|q| q.external_id == id && cx.now < q.expires_at)
                 };
                 if !known {
-                    return Err(AdapterError::Refused { status: 404, detail: "the offer is gone".to_string() });
+                    return Err(AdapterError::Refused {
+                        status: 404,
+                        detail: "the offer is gone".to_string(),
+                    });
                 }
                 self.write(cx, &intent.op_id, "rentals")?;
                 let reference = {
@@ -447,12 +522,22 @@ impl MarketAdapter for SimVenue {
                     reference
                 };
                 self.ack()?;
-                Ok(Published { reference, verified: true, ask_per_hour: intent.ask_per_hour, note: String::new() })
+                Ok(Published {
+                    reference,
+                    verified: true,
+                    ask_per_hour: intent.ask_per_hour,
+                    note: String::new(),
+                })
             }
         }
     }
 
-    fn amend(&mut self, cx: &mut Ctx<'_>, reference: &str, intent: &Intent) -> Result<Published, AdapterError> {
+    fn amend(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        reference: &str,
+        intent: &Intent,
+    ) -> Result<Published, AdapterError> {
         if !self.supported(intent.side) {
             return self.unsupported(Operation::Amend, intent.side);
         }
@@ -462,15 +547,31 @@ impl MarketAdapter for SimVenue {
             let verified = !s.publish_unverified;
             match s.listings.get_mut(reference) {
                 Some(l) => l.ask = intent.ask_per_hour,
-                None => return Err(AdapterError::Refused { status: 404, detail: "no such listing".to_string() }),
+                None => {
+                    return Err(AdapterError::Refused {
+                        status: 404,
+                        detail: "no such listing".to_string(),
+                    });
+                }
             }
             verified
         };
         self.ack()?;
-        Ok(Published { reference: reference.to_string(), verified, ask_per_hour: intent.ask_per_hour, note: String::new() })
+        Ok(Published {
+            reference: reference.to_string(),
+            verified,
+            ask_per_hour: intent.ask_per_hour,
+            note: String::new(),
+        })
     }
 
-    fn withdraw(&mut self, cx: &mut Ctx<'_>, side: MarketSide, reference: &str, op_id: &str) -> Result<Withdrawn, AdapterError> {
+    fn withdraw(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        side: MarketSide,
+        reference: &str,
+        op_id: &str,
+    ) -> Result<Withdrawn, AdapterError> {
         if !self.supported(side) {
             return self.unsupported(Operation::Withdraw, side);
         }
@@ -479,7 +580,10 @@ impl MarketAdapter for SimVenue {
                 self.write(cx, op_id, "listings/withdraw")?;
                 let mut s = lock(&self.0);
                 if s.awards.contains_key(reference) {
-                    return Ok(Withdrawn { confirmed: false, late_award: Some(reference.to_string()) });
+                    return Ok(Withdrawn {
+                        confirmed: false,
+                        late_award: Some(reference.to_string()),
+                    });
                 }
                 if s.late_award_on_withdraw {
                     s.late_award_on_withdraw = false;
@@ -487,20 +591,38 @@ impl MarketAdapter for SimVenue {
                         let rate = l.ask.unwrap_or(0);
                         s.awards.insert(
                             reference.to_string(),
-                            SimAward { reference: reference.to_string(), resource: l.resource, rate, started_at: cx.now, op_id: l.op_id },
+                            SimAward {
+                                reference: reference.to_string(),
+                                resource: l.resource,
+                                rate,
+                                started_at: cx.now,
+                                op_id: l.op_id,
+                            },
                         );
-                        return Ok(Withdrawn { confirmed: false, late_award: Some(reference.to_string()) });
+                        return Ok(Withdrawn {
+                            confirmed: false,
+                            late_award: Some(reference.to_string()),
+                        });
                     }
                 }
                 if s.withdraw_unconfirmed {
-                    return Ok(Withdrawn { confirmed: false, late_award: None });
+                    return Ok(Withdrawn {
+                        confirmed: false,
+                        late_award: None,
+                    });
                 }
                 s.listings.remove(reference);
-                Ok(Withdrawn { confirmed: true, late_award: None })
+                Ok(Withdrawn {
+                    confirmed: true,
+                    late_award: None,
+                })
             }
             MarketSide::Demand => {
                 if lock(&self.0).teardown_fails {
-                    return Err(TransportError::Unreachable { detail: "simulated outage during shutdown".to_string() }.into());
+                    return Err(TransportError::Unreachable {
+                        detail: "simulated outage during shutdown".to_string(),
+                    }
+                    .into());
                 }
                 self.write(cx, op_id, "rentals/destroy")?;
                 let mut s = lock(&self.0);
@@ -509,20 +631,36 @@ impl MarketAdapter for SimVenue {
                 let billed = match s.rentals.get_mut(reference) {
                     Some(r) if !r.torn_down => {
                         r.torn_down = true;
-                        Some((format!("charge-{}", r.reference), bps_floor(r.max_total, bill_bps)))
+                        Some((
+                            format!("charge-{}", r.reference),
+                            bps_floor(r.max_total, bill_bps),
+                        ))
                     }
                     Some(_) => None,
-                    None => return Err(AdapterError::Refused { status: 404, detail: "no such rental".to_string() }),
+                    None => {
+                        return Err(AdapterError::Refused {
+                            status: 404,
+                            detail: "no such rental".to_string(),
+                        });
+                    }
                 };
                 if let Some((id, usd)) = billed {
-                    s.receipts_demand.push(charge(venue, &id, reference, usd, cx.now));
+                    s.receipts_demand
+                        .push(charge(venue, &id, reference, usd, cx.now));
                 }
-                Ok(Withdrawn { confirmed: true, late_award: None })
+                Ok(Withdrawn {
+                    confirmed: true,
+                    late_award: None,
+                })
             }
         }
     }
 
-    fn obligations(&mut self, _cx: &mut Ctx<'_>, side: MarketSide) -> Result<Vec<Obligation>, AdapterError> {
+    fn obligations(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+    ) -> Result<Vec<Obligation>, AdapterError> {
         if !self.supported(side) {
             return self.unsupported(Operation::Obligations, side);
         }
@@ -572,7 +710,11 @@ impl MarketAdapter for SimVenue {
                         ends_at: Some(r.end_at),
                         rate_per_hour: None,
                         // A rental with no label was not created by Auto Earn.
-                        owner_op: if r.op_id.is_empty() { None } else { Some(r.op_id.clone()) },
+                        owner_op: if r.op_id.is_empty() {
+                            None
+                        } else {
+                            Some(r.op_id.clone())
+                        },
                         detail: "running".to_string(),
                     });
                 }
@@ -581,7 +723,12 @@ impl MarketAdapter for SimVenue {
         Ok(out)
     }
 
-    fn receipts(&mut self, _cx: &mut Ctx<'_>, side: MarketSide, since: i64) -> Result<Vec<ExternalReceipt>, AdapterError> {
+    fn receipts(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+        since: i64,
+    ) -> Result<Vec<ExternalReceipt>, AdapterError> {
         if !self.supported(side) {
             return self.unsupported(Operation::Receipts, side);
         }
@@ -594,7 +741,12 @@ impl MarketAdapter for SimVenue {
         Ok(all.iter().filter(|r| r.at >= since).cloned().collect())
     }
 
-    fn reconcile(&mut self, _cx: &mut Ctx<'_>, side: MarketSide, op_id: &str) -> Result<Reconciled, AdapterError> {
+    fn reconcile(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+        op_id: &str,
+    ) -> Result<Reconciled, AdapterError> {
         if !self.supported(side) {
             return self.unsupported(Operation::Reconcile, side);
         }
@@ -606,10 +758,23 @@ impl MarketAdapter for SimVenue {
                 .values()
                 .find(|l| l.op_id == op_id)
                 .map(|l| l.reference.clone())
-                .or_else(|| s.awards.values().find(|a| a.op_id == op_id).map(|a| a.reference.clone())),
-            MarketSide::Demand => s.rentals.values().find(|r| r.op_id == op_id).map(|r| r.reference.clone()),
+                .or_else(|| {
+                    s.awards
+                        .values()
+                        .find(|a| a.op_id == op_id)
+                        .map(|a| a.reference.clone())
+                }),
+            MarketSide::Demand => s
+                .rentals
+                .values()
+                .find(|r| r.op_id == op_id)
+                .map(|r| r.reference.clone()),
         };
-        Ok(Reconciled { exists: reference.is_some(), reference, state: String::new() })
+        Ok(Reconciled {
+            exists: reference.is_some(),
+            reference,
+            state: String::new(),
+        })
     }
 }
 
@@ -648,7 +813,11 @@ impl PaymentsState {
 
     /// Holds still open: money a buyer cannot use and nobody charged.
     pub fn stranded(&self) -> Vec<String> {
-        self.holds.iter().filter(|(_, h)| h.2 == Some(HoldStatus::Held)).map(|(k, _)| k.clone()).collect()
+        self.holds
+            .iter()
+            .filter(|(_, h)| h.2 == Some(HoldStatus::Held))
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 }
 
@@ -658,7 +827,9 @@ pub struct SimPayments(pub Arc<Mutex<PaymentsState>>);
 
 impl SimPayments {
     pub fn hold(&self, id: &str, amount: Micros, expires_at: i64) {
-        lock(&self.0).holds.insert(id.to_string(), (amount, expires_at, Some(HoldStatus::Held)));
+        lock(&self.0)
+            .holds
+            .insert(id.to_string(), (amount, expires_at, Some(HoldStatus::Held)));
     }
 }
 
@@ -670,7 +841,13 @@ impl BuyerPayments for SimPayments {
         }
     }
 
-    fn charge(&mut self, hold_ref: &str, amount: Micros, idem_key: &str, _now: i64) -> Result<bool, String> {
+    fn charge(
+        &mut self,
+        hold_ref: &str,
+        amount: Micros,
+        idem_key: &str,
+        _now: i64,
+    ) -> Result<bool, String> {
         let mut s = lock(&self.0);
         if s.charges.iter().any(|c| c.0 == idem_key) {
             return Ok(false);
@@ -681,7 +858,8 @@ impl BuyerPayments for SimPayments {
             }
             _ => return Err(format!("hold {hold_ref} cannot be charged")),
         }
-        s.charges.push((idem_key.to_string(), hold_ref.to_string(), amount));
+        s.charges
+            .push((idem_key.to_string(), hold_ref.to_string(), amount));
         Ok(true)
     }
 
@@ -715,10 +893,14 @@ impl Destination for SimDestination {
                 return Err("the job is already bound to another allocation".to_string());
             }
         }
-        if s.bound.iter().any(|(job, alloc)| alloc == allocation_ref && job != &demand.id) {
+        if s.bound
+            .iter()
+            .any(|(job, alloc)| alloc == allocation_ref && job != &demand.id)
+        {
             return Err("the allocation is already bound to another job".to_string());
         }
-        s.bound.insert(demand.id.clone(), allocation_ref.to_string());
+        s.bound
+            .insert(demand.id.clone(), allocation_ref.to_string());
         Ok(format!("job:{}", demand.id))
     }
 
@@ -739,7 +921,16 @@ pub struct Sim {
 }
 
 pub fn gpu(node: &str, id: &str) -> ResourceSpec {
-    ResourceSpec { id: id.to_string(), node: node.to_string(), kind: ResourceKind::Gpu, gpu_uuid: Some(format!("GPU-{node}-{id}")), vram_mib: 24_576, cpu_milli: 0, ram_mib: 0, disk_gb: 0 }
+    ResourceSpec {
+        id: id.to_string(),
+        node: node.to_string(),
+        kind: ResourceKind::Gpu,
+        gpu_uuid: Some(format!("GPU-{node}-{id}")),
+        vram_mib: 24_576,
+        cpu_milli: 0,
+        ram_mib: 0,
+        disk_gb: 0,
+    }
 }
 
 /// Canary evidence, made up for a simulation. Never written to disk and
@@ -767,18 +958,35 @@ impl Sim {
         let payments = SimPayments::default();
         let destination = SimDestination::default();
         let transport = SimTransport::default();
-        let mut broker = Broker::new(settings, BrokerState::default(), Box::new(ledger.clone()), Box::new(payments.clone()), Box::new(destination.clone()));
+        let mut broker = Broker::new(
+            settings,
+            BrokerState::default(),
+            Box::new(ledger.clone()),
+            Box::new(payments.clone()),
+            Box::new(destination.clone()),
+        );
         let mut venues = BTreeMap::new();
         for v in Venue::EXTERNAL {
             let sim = SimVenue::new(v);
             venues.insert(v, Arc::clone(&sim.0));
             if shadow {
-                broker.add_venue(Box::new(sim), Box::new(crate::adapter::ShadowGuard::new(transport.clone())));
+                broker.add_venue(
+                    Box::new(sim),
+                    Box::new(crate::adapter::ShadowGuard::new(transport.clone())),
+                );
             } else {
                 broker.add_venue(Box::new(sim), Box::new(transport.clone()));
             }
         }
-        Sim { broker, venues, payments, destination, transport, ledger, shadow }
+        Sim {
+            broker,
+            venues,
+            payments,
+            destination,
+            transport,
+            ledger,
+            shadow,
+        }
     }
 
     /// Kill the daemon and start a new one from what was persisted: the
@@ -787,16 +995,33 @@ impl Sim {
         let json = serde_json::to_string(&self.broker.state).map_err(|e| e.to_string())?;
         let state: BrokerState = serde_json::from_str(&json).map_err(|e| e.to_string())?;
         let settings = self.broker.settings.clone();
-        let mut broker = Broker::new(settings, state, Box::new(self.ledger.clone()), Box::new(self.payments.clone()), Box::new(self.destination.clone()));
+        let mut broker = Broker::new(
+            settings,
+            state,
+            Box::new(self.ledger.clone()),
+            Box::new(self.payments.clone()),
+            Box::new(self.destination.clone()),
+        );
         for (_, arc) in self.venues.iter() {
             let sim = SimVenue(Arc::clone(arc));
             if self.shadow {
-                broker.add_venue(Box::new(sim), Box::new(crate::adapter::ShadowGuard::new(self.transport.clone())));
+                broker.add_venue(
+                    Box::new(sim),
+                    Box::new(crate::adapter::ShadowGuard::new(self.transport.clone())),
+                );
             } else {
                 broker.add_venue(Box::new(sim), Box::new(self.transport.clone()));
             }
         }
-        Ok(Sim { broker, venues: self.venues, payments: self.payments, destination: self.destination, transport: self.transport, ledger: self.ledger, shadow: self.shadow })
+        Ok(Sim {
+            broker,
+            venues: self.venues,
+            payments: self.payments,
+            destination: self.destination,
+            transport: self.transport,
+            ledger: self.ledger,
+            shadow: self.shadow,
+        })
     }
 
     pub fn venue(&self, v: Venue) -> MutexGuard<'_, SimState> {
@@ -809,7 +1034,10 @@ impl Sim {
 
     /// Writes that reached the (simulated) outside world.
     pub fn external_writes(&self) -> usize {
-        lock(&self.transport.calls).iter().filter(|c| c.write).count()
+        lock(&self.transport.calls)
+            .iter()
+            .filter(|c| c.write)
+            .count()
     }
 
     pub fn budget_status(&self, now: i64) -> BudgetStatus {
@@ -889,20 +1117,29 @@ impl SimReport {
             v.push(format!("{} double allocations", self.double_allocations));
         }
         if self.duplicate_buyer_charges > 0 {
-            v.push(format!("{} duplicate buyer charges", self.duplicate_buyer_charges));
+            v.push(format!(
+                "{} duplicate buyer charges",
+                self.duplicate_buyer_charges
+            ));
         }
         if self.leaked_rentals > 0 {
             v.push(format!("{} rentals left running", self.leaked_rentals));
         }
         if self.mode == "shadow" && self.external_writes > 0 {
-            v.push(format!("{} external writes in shadow mode", self.external_writes));
+            v.push(format!(
+                "{} external writes in shadow mode",
+                self.external_writes
+            ));
         }
         v
     }
 
     pub fn render(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("simulated {} hours in {} mode: {} passes, {} decisions\n", self.hours, self.mode, self.passes, self.decisions));
+        out.push_str(&format!(
+            "simulated {} hours in {} mode: {} passes, {} decisions\n",
+            self.hours, self.mode, self.passes, self.decisions
+        ));
         out.push_str(&format!(
             "trades: {} closed, {} unwound, {} open, {} no fill; native jobs: {} assigned, {} deferred\n",
             self.trades_closed, self.trades_unwound, self.trades_open, self.no_fills, self.native_jobs_assigned, self.native_jobs_deferred
@@ -914,11 +1151,25 @@ impl SimReport {
             format_signed(self.incremental_net),
             format_signed(self.platform_fees)
         ));
-        out.push_str(&format!("supplier spend posted {}, still reserved {}\n", format_usd(self.spend_posted), format_usd(self.spend_reserved)));
-        out.push_str(&format!("external writes: {} (simulated venues only)\n", self.external_writes));
+        out.push_str(&format!(
+            "supplier spend posted {}, still reserved {}\n",
+            format_usd(self.spend_posted),
+            format_usd(self.spend_reserved)
+        ));
+        out.push_str(&format!(
+            "external writes: {} (simulated venues only)\n",
+            self.external_writes
+        ));
         for r in &self.routes {
             if r.entries > 0 || r.status != "blocked" {
-                out.push_str(&format!("  {:<20} {:<10} net {:>10}  fee {:>8}  {}\n", r.route, r.status, format_signed(r.realized_net), format_signed(r.platform_fee), r.reasons.join(",")));
+                out.push_str(&format!(
+                    "  {:<20} {:<10} net {:>10}  fee {:>8}  {}\n",
+                    r.route,
+                    r.status,
+                    format_signed(r.realized_net),
+                    format_signed(r.platform_fee),
+                    r.reasons.join(",")
+                ));
             }
         }
         let v = self.violations();
@@ -927,7 +1178,10 @@ impl SimReport {
         } else {
             out.push_str(&format!("INVARIANT VIOLATIONS: {}\n", v.join("; ")));
         }
-        out.push_str(&format!("journal: {} events, digest {}\n", self.journal_len, self.journal_digest));
+        out.push_str(&format!(
+            "journal: {} events, digest {}\n",
+            self.journal_len, self.journal_digest
+        ));
         out
     }
 }
@@ -984,7 +1238,12 @@ fn import_ask(venue: Venue, id: &str, per_hour: Micros, now: i64) -> Quote {
 /// venues; without it the run is the shadow mode a real node starts in.
 ///
 /// The amounts are test data. Nothing here authorizes spending.
-pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qualified: bool) -> SimReport {
+pub fn run_standard(
+    cfg: &AutoEarnConfig,
+    hours: u64,
+    start_utc: i64,
+    assume_qualified: bool,
+) -> SimReport {
     let node = "sim-node";
     let mut cfg = cfg.clone();
     cfg.enabled = true;
@@ -1001,7 +1260,11 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
         // A simulation needs some cost inputs; these are stated as test data.
         cfg.costs = crate::config::CostsConfig {
             power_usd_per_kwh: Some("0.30".to_string()),
-            tariff: vec![crate::config::TariffWindow { from_hour: 16, to_hour: 21, usd_per_kwh: "0.55".to_string() }],
+            tariff: vec![crate::config::TariffWindow {
+                from_hour: 16,
+                to_hour: 21,
+                usd_per_kwh: "0.55".to_string(),
+            }],
             idle_watts: Some(50),
             load_watts: Some(350),
             bandwidth_usd_per_gb: Some("0".to_string()),
@@ -1058,7 +1321,16 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
     let step = cfg.refresh_seconds.max(60) as i64;
     let end = start_utc + hours as i64 * 3600;
     let mut now = start_utc;
-    let mut report = SimReport { hours, start_utc, mode: if live { "live (simulated venues)".to_string() } else { "shadow".to_string() }, ..SimReport::default() };
+    let mut report = SimReport {
+        hours,
+        start_utc,
+        mode: if live {
+            "live (simulated venues)".to_string()
+        } else {
+            "shadow".to_string()
+        },
+        ..SimReport::default()
+    };
     let mut native_only_net: i64 = 0;
     let mut native_job: BTreeMap<String, i64> = BTreeMap::new();
     let mut awards: BTreeMap<(Venue, String), i64> = BTreeMap::new();
@@ -1077,11 +1349,17 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
                 s.peer_ask = Some((base + swing).max(100_000) as u64 / 10_000 * 10_000);
                 // Fresh supplier offers to rent.
                 let ask = 180_000 + rng.below(120_000);
-                s.asks = vec![import_ask(v, &format!("{v}-ask-{}", now / 3600), ask / 10_000 * 10_000, now)];
+                s.asks = vec![import_ask(
+                    v,
+                    &format!("{v}-ask-{}", now / 3600),
+                    ask / 10_000 * 10_000,
+                    now,
+                )];
             }
             // Faults, rarely.
             let roll = rng.below(200);
-            let victim = [Venue::Vast, Venue::Akash, Venue::Golem, Venue::Livepeer][rng.below(4) as usize];
+            let victim =
+                [Venue::Vast, Venue::Akash, Venue::Golem, Venue::Livepeer][rng.below(4) as usize];
             {
                 let mut s = sim.venue(victim);
                 s.outage = roll == 0 || (s.outage && rng.below(3) != 0);
@@ -1097,12 +1375,17 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
                     let job = format!("native-{job_seq}");
                     let hours_long = 1 + rng.below(3) as i64;
                     // The native-only replay takes every one of these jobs.
-                    native_only_net += (native_rate as i64 - bps_floor(native_rate, 500) as i64 - native_cost) * hours_long;
+                    native_only_net +=
+                        (native_rate as i64 - bps_floor(native_rate, 500) as i64 - native_cost)
+                            * hours_long;
                     match sim.broker.native_request(id, &job, now) {
                         crate::broker::NativeAnswer::Assigned => {
                             report.native_jobs_assigned += 1;
                             native_job.insert(id.to_string(), now + hours_long * 3600);
-                            let net = (native_rate as i64 - bps_floor(native_rate, 500) as i64 - native_cost) * hours_long;
+                            let net = (native_rate as i64
+                                - bps_floor(native_rate, 500) as i64
+                                - native_cost)
+                                * hours_long;
                             let mut r = crate::earnings::Receipt {
                                 id: format!("native:{job}"),
                                 kind: crate::earnings::EntryKind::Receipt,
@@ -1134,7 +1417,9 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
                             r.operator_net = net;
                             let _ = sim.broker.state.earnings.record(r);
                         }
-                        crate::broker::NativeAnswer::Unavailable { .. } => report.native_jobs_deferred += 1,
+                        crate::broker::NativeAnswer::Unavailable { .. } => {
+                            report.native_jobs_deferred += 1
+                        }
                     }
                 }
             }
@@ -1164,7 +1449,11 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
                     firm: true,
                     hops: vec![Venue::C0mpute],
                 };
-                let input = TickInput { now, available_cash: Some(1_000_000_000), ..TickInput::default() };
+                let input = TickInput {
+                    now,
+                    available_cash: Some(1_000_000_000),
+                    ..TickInput::default()
+                };
                 match sim.broker.submit_demand(demand, None, &input) {
                     crate::broker::DemandAnswer::Matched { .. } => {
                         lock(&sim.destination.0).done.insert(id, true);
@@ -1188,15 +1477,29 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
                 }
             }
             // Native jobs end.
-            let finished: Vec<String> = native_job.iter().filter(|(_, until)| now >= **until).map(|(k, _)| k.clone()).collect();
+            let finished: Vec<String> = native_job
+                .iter()
+                .filter(|(_, until)| now >= **until)
+                .map(|(k, _)| k.clone())
+                .collect();
             for id in finished {
                 sim.broker.native_done(&id, now);
                 native_job.remove(&id);
             }
         }
-        let mut input = TickInput { now, available_cash: Some(1_000_000_000), ..TickInput::default() };
+        let mut input = TickInput {
+            now,
+            available_cash: Some(1_000_000_000),
+            ..TickInput::default()
+        };
         for id in ["gpu:0", "gpu:1"] {
-            input.native.insert(id.to_string(), NativeView { rate_per_hour: native_rate, utilization_bps: 3000 });
+            input.native.insert(
+                id.to_string(),
+                NativeView {
+                    rate_per_hour: native_rate,
+                    utilization_bps: 3000,
+                },
+            );
         }
         let r = sim.tick(&input);
         report.passes += 1;
@@ -1217,7 +1520,11 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
     }
     sim.broker.disable_all(now);
     for _ in 0..400 {
-        let input = TickInput { now, available_cash: Some(1_000_000_000), ..TickInput::default() };
+        let input = TickInput {
+            now,
+            available_cash: Some(1_000_000_000),
+            ..TickInput::default()
+        };
         sim.tick(&input);
         now += step;
     }
@@ -1247,14 +1554,31 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
     {
         let p = lock(&sim.payments.0);
         let mut seen = BTreeSet::new();
-        report.duplicate_buyer_charges = p.charges.iter().filter(|c| !seen.insert(c.1.clone())).count() as u64;
+        report.duplicate_buyer_charges = p
+            .charges
+            .iter()
+            .filter(|c| !seen.insert(c.1.clone()))
+            .count() as u64;
         report.stranded_holds = p.stranded().len() as u64;
     }
-    report.leaked_rentals = Venue::EXTERNAL.iter().map(|v| sim.venue(*v).open_rentals() as u64).sum();
-    report.alerts = sim.broker.state.alerts.iter().map(|a| a.message.clone()).collect();
+    report.leaked_rentals = Venue::EXTERNAL
+        .iter()
+        .map(|v| sim.venue(*v).open_rentals() as u64)
+        .sum();
+    report.alerts = sim
+        .broker
+        .state
+        .alerts
+        .iter()
+        .map(|a| a.message.clone())
+        .collect();
     for route in all_routes() {
         let a = assess(route, false);
-        let t = summary.by_route.get(&route.to_string()).cloned().unwrap_or_default();
+        let t = summary
+            .by_route
+            .get(&route.to_string())
+            .cloned()
+            .unwrap_or_default();
         report.routes.push(RouteResult {
             route: route.to_string(),
             status: match a.status {
@@ -1270,7 +1594,10 @@ pub fn run_standard(cfg: &AutoEarnConfig, hours: u64, start_utc: i64, assume_qua
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for e in &sim.broker.state.journal {
-        h = fnv(format!("{}|{}|{}|{}|{}", e.seq, e.at, e.kind, e.subject, e.detail).as_bytes(), h);
+        h = fnv(
+            format!("{}|{}|{}|{}|{}", e.seq, e.at, e.kind, e.subject, e.detail).as_bytes(),
+            h,
+        );
     }
     report.journal_len = sim.broker.state.journal.len() as u64;
     report.journal_digest = format!("{h:016x}");

@@ -1,0 +1,40 @@
+{
+  "cluster": {
+    "leases": 3,
+    "inventory": {
+      "active": [
+        {
+          "cpu": 8000,
+          "memory": 8589934592,
+          "storage_ephemeral": 5384815247360
+        },
+        {
+          "cpu": 100000,
+          "memory": 450971566080,
+          "storage_ephemeral": 982473768960
+        }
+      ],
+      "available": {
+        "nodes": [
+          {
+            "cpu": 111495,
+            "memory": 466163988480,
+            "storage_ephemeral": 2375935850345
+          },
+          {
+            "cpu": 118780,
+            "memory": 474497601536,
+            "storage_ephemeral": 7760751097705
+          }
+        ]
+      }
+    }
+  },
+  "bidengine": {
+    "orders": 0
+  },
+  "manifest": {
+    "deployments": 0
+  },
+  "cluster_public_hostname": "provider.example.com"
+}

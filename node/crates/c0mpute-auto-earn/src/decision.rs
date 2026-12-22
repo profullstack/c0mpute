@@ -22,7 +22,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::money::{BPS, Micros, bps_floor, gross_floor, margin_bps_rounded, margin_meets, operator_net};
+use crate::money::{
+    BPS, Micros, bps_floor, gross_floor, margin_bps_rounded, margin_meets, operator_net,
+};
 use crate::routes::RouteKey;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +57,12 @@ impl Default for DecisionPolicy {
 pub enum Pricing {
     /// We set the ask. `peer_ask` is the comparable price seen on the venue;
     /// the fill chances are observed (or conservative) win probabilities.
-    Configurable { tick: Micros, peer_ask: Option<Micros>, fill_at_or_below_peer_bps: u64, fill_above_peer_bps: u64 },
+    Configurable {
+        tick: Micros,
+        peer_ask: Option<Micros>,
+        fill_at_or_below_peer_bps: u64,
+        fill_above_peer_bps: u64,
+    },
     /// The venue pays a set rate; we can only take it or leave it.
     FixedReward { rate_per_hour: Micros },
     /// Native c0mpute demand at the price the node's own listing earns.
@@ -115,12 +122,26 @@ pub struct Scored {
 pub enum Action {
     /// No eligible opportunity: stay idle and keep watching.
     Idle,
-    Keep { route: RouteKey },
-    Offer { route: RouteKey, ask_per_hour: Option<Micros> },
-    Reprice { route: RouteKey, ask_per_hour: Micros },
+    Keep {
+        route: RouteKey,
+    },
+    Offer {
+        route: RouteKey,
+        ask_per_hour: Option<Micros>,
+    },
+    Reprice {
+        route: RouteKey,
+        ask_per_hour: Micros,
+    },
     /// Take an uncommitted offer down (it became unsafe or unprofitable).
-    Withdraw { route: RouteKey },
-    Switch { from: RouteKey, to: RouteKey, ask_per_hour: Option<Micros> },
+    Withdraw {
+        route: RouteKey,
+    },
+    Switch {
+        from: RouteKey,
+        to: RouteKey,
+        ask_per_hour: Option<Micros>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,7 +182,11 @@ pub struct Decision {
 }
 
 fn reject(route: RouteKey, code: &str, detail: String) -> Rejected {
-    Rejected { route, code: code.to_string(), detail }
+    Rejected {
+        route,
+        code: code.to_string(),
+        detail,
+    }
 }
 
 fn expected(net_if_filled: i64, fill_bps: u64, utilization_bps: u64) -> i64 {
@@ -169,7 +194,13 @@ fn expected(net_if_filled: i64, fill_bps: u64, utilization_bps: u64) -> i64 {
     (n / (BPS as i128 * BPS as i128)) as i64
 }
 
-fn score_at(c: &Candidate, gross: Micros, ask: Option<Micros>, floor: Option<Micros>, fill_bps: u64) -> Scored {
+fn score_at(
+    c: &Candidate,
+    gross: Micros,
+    ask: Option<Micros>,
+    floor: Option<Micros>,
+    fill_bps: u64,
+) -> Scored {
     let commission = bps_floor(gross, c.external_commission_bps);
     let fee = bps_floor(gross, c.c0mpute_fee_bps);
     let net = operator_net(gross, commission + fee, c.cost_per_hour);
@@ -196,14 +227,27 @@ pub fn score(c: &Candidate, policy: &DecisionPolicy, now: i64) -> Result<Scored,
         return Err(reject(c.route, code, "ineligible".to_string()));
     }
     if now - c.quote_at > policy.max_quote_age_secs {
-        return Err(reject(c.route, "quote_stale", format!("quote is {} s old", now - c.quote_at)));
+        return Err(reject(
+            c.route,
+            "quote_stale",
+            format!("quote is {} s old", now - c.quote_at),
+        ));
     }
     if !c.cash {
-        return Err(reject(c.route, "no_cash_value", "reward is not verified cash; excluded from cash optimization".to_string()));
+        return Err(reject(
+            c.route,
+            "no_cash_value",
+            "reward is not verified cash; excluded from cash optimization".to_string(),
+        ));
     }
     let fees = c.external_commission_bps + c.c0mpute_fee_bps;
     match &c.pricing {
-        Pricing::Configurable { tick, peer_ask, fill_at_or_below_peer_bps, fill_above_peer_bps } => {
+        Pricing::Configurable {
+            tick,
+            peer_ask,
+            fill_at_or_below_peer_bps,
+            fill_above_peer_bps,
+        } => {
             let floor = match gross_floor(c.cost_per_hour, fees, policy.min_net_margin_bps, *tick) {
                 Ok(f) => f,
                 Err(e) => return Err(reject(c.route, "invalid_denominator", e.to_string())),
@@ -212,7 +256,14 @@ pub fn score(c: &Candidate, policy: &DecisionPolicy, now: i64) -> Result<Scored,
             let mut asks: Vec<(Micros, u64)> = Vec::new();
             match peer_ask {
                 Some(peer) => {
-                    asks.push((floor, if floor <= *peer { *fill_at_or_below_peer_bps } else { *fill_above_peer_bps }));
+                    asks.push((
+                        floor,
+                        if floor <= *peer {
+                            *fill_at_or_below_peer_bps
+                        } else {
+                            *fill_above_peer_bps
+                        },
+                    ));
                     if *peer >= floor {
                         asks.push((*peer, *fill_at_or_below_peer_bps));
                     }
@@ -229,7 +280,8 @@ pub fn score(c: &Candidate, policy: &DecisionPolicy, now: i64) -> Result<Scored,
                     None => true,
                     Some(b) => {
                         s.expected_net_per_hour > b.expected_net_per_hour
-                            || (s.expected_net_per_hour == b.expected_net_per_hour && s.gross_per_hour > b.gross_per_hour)
+                            || (s.expected_net_per_hour == b.expected_net_per_hour
+                                && s.gross_per_hour > b.gross_per_hour)
                     }
                 };
                 if better {
@@ -241,20 +293,35 @@ pub fn score(c: &Candidate, policy: &DecisionPolicy, now: i64) -> Result<Scored,
                 None => return Err(reject(c.route, "no_eligible_tick", String::new())),
             };
             if s.operator_net_per_hour <= 0 || s.expected_net_per_hour <= 0 {
-                return Err(reject(c.route, "nonpositive_profit", format!("expected net {} per hour", s.expected_net_per_hour)));
+                return Err(reject(
+                    c.route,
+                    "nonpositive_profit",
+                    format!("expected net {} per hour", s.expected_net_per_hour),
+                ));
             }
             Ok(s)
         }
         Pricing::FixedReward { rate_per_hour } | Pricing::Native { rate_per_hour } => {
             let s = score_at(c, *rate_per_hour, None, None, BPS);
             if s.operator_net_per_hour <= 0 {
-                return Err(reject(c.route, "nonpositive_profit", format!("net {} per hour", s.operator_net_per_hour)));
+                return Err(reject(
+                    c.route,
+                    "nonpositive_profit",
+                    format!("net {} per hour", s.operator_net_per_hour),
+                ));
             }
-            if !margin_meets(s.operator_net_per_hour, s.gross_per_hour, policy.min_net_margin_bps) {
+            if !margin_meets(
+                s.operator_net_per_hour,
+                s.gross_per_hour,
+                policy.min_net_margin_bps,
+            ) {
                 return Err(reject(
                     c.route,
                     "below_margin_floor",
-                    format!("margin {} bps under the {} bps floor", s.margin_bps, policy.min_net_margin_bps),
+                    format!(
+                        "margin {} bps under the {} bps floor",
+                        s.margin_bps, policy.min_net_margin_bps
+                    ),
                 ));
             }
             Ok(s)
@@ -297,9 +364,18 @@ pub fn decide(
             .then_with(|| a.route.cmp(&b.route))
     });
     let best = considered.first().cloned();
-    let transition_cost = |route: RouteKey| candidates.iter().find(|c| c.route == route).map(|c| (c.transition_cost, c.term_hours.max(1)));
+    let transition_cost = |route: RouteKey| {
+        candidates
+            .iter()
+            .find(|c| c.route == route)
+            .map(|c| (c.transition_cost, c.term_hours.max(1)))
+    };
 
-    let make = |action: Action, reason: &str, chosen: Option<Scored>, considered: Vec<Scored>, rejected: Vec<Rejected>| Decision {
+    let make = |action: Action,
+                reason: &str,
+                chosen: Option<Scored>,
+                considered: Vec<Scored>,
+                rejected: Vec<Rejected>| Decision {
         resource: resource.to_string(),
         at: now,
         action,
@@ -315,10 +391,19 @@ pub fn decide(
         memory.fresh_samples = 0;
         return match best {
             Some(b) => {
-                let action = Action::Offer { route: b.route, ask_per_hour: b.ask_per_hour };
+                let action = Action::Offer {
+                    route: b.route,
+                    ask_per_hour: b.ask_per_hour,
+                };
                 make(action, "best_expected_net", Some(b), considered, rejected)
             }
-            None => make(Action::Idle, "no_eligible_opportunity", None, considered, rejected),
+            None => make(
+                Action::Idle,
+                "no_eligible_opportunity",
+                None,
+                considered,
+                rejected,
+            ),
         };
     };
 
@@ -328,8 +413,18 @@ pub fn decide(
         // Existing fixed contracts continue whatever the numbers say now.
         memory.challenger = None;
         memory.fresh_samples = 0;
-        let reason = if cur_scored.is_some() { "committed_honor_obligation" } else { "committed_unprofitable_no_renewal" };
-        return make(Action::Keep { route: cur.route }, reason, cur_scored, considered, rejected);
+        let reason = if cur_scored.is_some() {
+            "committed_honor_obligation"
+        } else {
+            "committed_unprofitable_no_renewal"
+        };
+        return make(
+            Action::Keep { route: cur.route },
+            reason,
+            cur_scored,
+            considered,
+            rejected,
+        );
     }
 
     let Some(cur_s) = cur_scored else {
@@ -337,22 +432,56 @@ pub fn decide(
         // withdraw it now, without waiting out the dwell time.
         memory.challenger = None;
         memory.fresh_samples = 0;
-        return make(Action::Withdraw { route: cur.route }, "current_offer_no_longer_eligible", None, considered, rejected);
+        return make(
+            Action::Withdraw { route: cur.route },
+            "current_offer_no_longer_eligible",
+            None,
+            considered,
+            rejected,
+        );
     };
 
     let Some(b) = best else {
-        return make(Action::Withdraw { route: cur.route }, "no_eligible_opportunity", None, considered, rejected);
+        return make(
+            Action::Withdraw { route: cur.route },
+            "no_eligible_opportunity",
+            None,
+            considered,
+            rejected,
+        );
     };
 
     if b.route == cur.route {
         memory.challenger = None;
         memory.fresh_samples = 0;
         return match (b.ask_per_hour, cur.ask_per_hour) {
-            (Some(new), Some(old)) if new != old => {
-                make(Action::Reprice { route: cur.route, ask_per_hour: new }, "price_inputs_changed", Some(b), considered, rejected)
-            }
-            (Some(new), None) => make(Action::Reprice { route: cur.route, ask_per_hour: new }, "price_inputs_changed", Some(b), considered, rejected),
-            _ => make(Action::Keep { route: cur.route }, "still_best", Some(b), considered, rejected),
+            (Some(new), Some(old)) if new != old => make(
+                Action::Reprice {
+                    route: cur.route,
+                    ask_per_hour: new,
+                },
+                "price_inputs_changed",
+                Some(b),
+                considered,
+                rejected,
+            ),
+            (Some(new), None) => make(
+                Action::Reprice {
+                    route: cur.route,
+                    ask_per_hour: new,
+                },
+                "price_inputs_changed",
+                Some(b),
+                considered,
+                rejected,
+            ),
+            _ => make(
+                Action::Keep { route: cur.route },
+                "still_best",
+                Some(b),
+                considered,
+                rejected,
+            ),
         };
     }
 
@@ -371,14 +500,28 @@ pub fn decide(
     let (t_cost, t_hours) = transition_cost(b.route).unwrap_or((0, 1));
     let amortized = (t_cost / t_hours) as i64;
     let gain = b.expected_net_per_hour - amortized - cur_s.expected_net_per_hour;
-    let needed = (cur_s.expected_net_per_hour.max(0) as i128 * policy.switch_gain_bps as i128 / BPS as i128) as i64;
+    let needed = (cur_s.expected_net_per_hour.max(0) as i128 * policy.switch_gain_bps as i128
+        / BPS as i128) as i64;
     let keep = |reason: &str, considered: Vec<Scored>, rejected: Vec<Rejected>| {
         // Staying put, but the ask may still need to follow the market.
         match (cur_s.ask_per_hour, cur.ask_per_hour) {
-            (Some(new), Some(old)) if new != old => {
-                make(Action::Reprice { route: cur.route, ask_per_hour: new }, reason, Some(cur_s.clone()), considered, rejected)
-            }
-            _ => make(Action::Keep { route: cur.route }, reason, Some(cur_s.clone()), considered, rejected),
+            (Some(new), Some(old)) if new != old => make(
+                Action::Reprice {
+                    route: cur.route,
+                    ask_per_hour: new,
+                },
+                reason,
+                Some(cur_s.clone()),
+                considered,
+                rejected,
+            ),
+            _ => make(
+                Action::Keep { route: cur.route },
+                reason,
+                Some(cur_s.clone()),
+                considered,
+                rejected,
+            ),
         }
     };
     if gain <= needed {
@@ -392,8 +535,18 @@ pub fn decide(
     }
     memory.challenger = None;
     memory.fresh_samples = 0;
-    let action = Action::Switch { from: cur.route, to: b.route, ask_per_hour: b.ask_per_hour };
-    make(action, "better_after_transition_costs", Some(b), considered, rejected)
+    let action = Action::Switch {
+        from: cur.route,
+        to: b.route,
+        ask_per_hour: b.ask_per_hour,
+    };
+    make(
+        action,
+        "better_after_transition_costs",
+        Some(b),
+        considered,
+        rejected,
+    )
 }
 
 /// Rank funded resale opportunities: expected incremental net per budget
@@ -441,7 +594,12 @@ mod tests {
     fn vast(cost: &str, peer: &str, at: i64) -> Candidate {
         Candidate {
             route: r("c0mpute->vast"),
-            pricing: Pricing::Configurable { tick: 10_000, peer_ask: Some(usd(peer)), fill_at_or_below_peer_bps: 8000, fill_above_peer_bps: 1000 },
+            pricing: Pricing::Configurable {
+                tick: 10_000,
+                peer_ask: Some(usd(peer)),
+                fill_at_or_below_peer_bps: 8000,
+                fill_above_peer_bps: 1000,
+            },
             utilization_bps: 10_000,
             external_commission_bps: 500,
             c0mpute_fee_bps: 500,
@@ -458,7 +616,9 @@ mod tests {
     fn native(rate: &str, cost: &str, at: i64) -> Candidate {
         Candidate {
             route: r("c0mpute->c0mpute"),
-            pricing: Pricing::Native { rate_per_hour: usd(rate) },
+            pricing: Pricing::Native {
+                rate_per_hour: usd(rate),
+            },
             utilization_bps: 10_000,
             external_commission_bps: 0,
             c0mpute_fee_bps: 500,
@@ -479,34 +639,82 @@ mod tests {
     fn the_prd_floor_fixture_reprices_or_withdraws_without_prompting() {
         let p = DecisionPolicy::default();
         let mut mem = SwitchMemory::default();
-        let d = decide("gpu:0", &[vast("0.28", "0.40", 100)], None, &mut mem, &p, 100);
+        let d = decide(
+            "gpu:0",
+            &[vast("0.28", "0.40", 100)],
+            None,
+            &mut mem,
+            &p,
+            100,
+        );
         let s = d.chosen.clone().unwrap();
         assert_eq!(s.floor_per_hour, Some(usd("0.38")));
         // Undercutting the 0.40 peer by a tick wins on expected net? No: same
         // fill chance at or below the peer, so the higher ask (the peer price) wins.
-        assert_eq!(d.action, Action::Offer { route: r("c0mpute->vast"), ask_per_hour: Some(usd("0.40")) });
+        assert_eq!(
+            d.action,
+            Action::Offer {
+                route: r("c0mpute->vast"),
+                ask_per_hour: Some(usd("0.40"))
+            }
+        );
         assert_eq!(s.operator_net_per_hour, 80_000);
         assert_eq!(s.margin_bps, 2000);
 
         // Costs rise to 0.34: the floor is 0.46, above the 0.40 peer.
-        let cur = Current { route: r("c0mpute->vast"), ask_per_hour: Some(usd("0.40")), since: 100, committed: false };
-        let d = decide("gpu:0", &[vast("0.34", "0.40", 160)], Some(&cur), &mut mem, &p, 160);
+        let cur = Current {
+            route: r("c0mpute->vast"),
+            ask_per_hour: Some(usd("0.40")),
+            since: 100,
+            committed: false,
+        };
+        let d = decide(
+            "gpu:0",
+            &[vast("0.34", "0.40", 160)],
+            Some(&cur),
+            &mut mem,
+            &p,
+            160,
+        );
         assert_eq!(d.chosen.as_ref().unwrap().floor_per_hour, Some(usd("0.46")));
-        assert_eq!(d.action, Action::Reprice { route: r("c0mpute->vast"), ask_per_hour: usd("0.46") });
+        assert_eq!(
+            d.action,
+            Action::Reprice {
+                route: r("c0mpute->vast"),
+                ask_per_hour: usd("0.46")
+            }
+        );
 
         // With a tariff spike to 0.60 the floor is above anything that fills: withdraw.
         let mut spike = vast("0.60", "0.40", 220);
-        if let Pricing::Configurable { fill_above_peer_bps, .. } = &mut spike.pricing {
+        if let Pricing::Configurable {
+            fill_above_peer_bps,
+            ..
+        } = &mut spike.pricing
+        {
             *fill_above_peer_bps = 0;
         }
         let d = decide("gpu:0", &[spike.clone()], Some(&cur), &mut mem, &p, 220);
-        assert_eq!(d.action, Action::Withdraw { route: r("c0mpute->vast") });
+        assert_eq!(
+            d.action,
+            Action::Withdraw {
+                route: r("c0mpute->vast")
+            }
+        );
         assert_eq!(d.rejected[0].code, "nonpositive_profit");
 
         // The same spike under a binding contract: the contract continues.
-        let committed = Current { committed: true, ..cur.clone() };
+        let committed = Current {
+            committed: true,
+            ..cur.clone()
+        };
         let d = decide("gpu:0", &[spike], Some(&committed), &mut mem, &p, 220);
-        assert_eq!(d.action, Action::Keep { route: r("c0mpute->vast") });
+        assert_eq!(
+            d.action,
+            Action::Keep {
+                route: r("c0mpute->vast")
+            }
+        );
         assert_eq!(d.reason, "committed_unprofitable_no_renewal");
     }
 
@@ -517,7 +725,10 @@ mod tests {
         // Peers sell at 0.30, under our 0.38 floor: we ask the floor or nothing.
         let d = decide("gpu:0", &[vast("0.28", "0.30", 0)], None, &mut mem, &p, 0);
         match d.action {
-            Action::Offer { ask_per_hour: Some(ask), .. } => assert!(ask >= usd("0.38")),
+            Action::Offer {
+                ask_per_hour: Some(ask),
+                ..
+            } => assert!(ask >= usd("0.38")),
             other => panic!("unexpected {other:?}"),
         }
         for s in &d.considered {
@@ -540,7 +751,10 @@ mod tests {
         assert_eq!(d.action, Action::Idle);
         assert_eq!(d.reason, "no_eligible_opportunity");
         let codes: Vec<&str> = d.rejected.iter().map(|x| x.code.as_str()).collect();
-        assert_eq!(codes, vec!["no_cash_value", "enrollment_gated", "quote_stale"]);
+        assert_eq!(
+            codes,
+            vec!["no_cash_value", "enrollment_gated", "quote_stale"]
+        );
     }
 
     #[test]
@@ -549,9 +763,24 @@ mod tests {
         let mut mem = SwitchMemory::default();
         let mut storj = native("0.40", "0.28", 0);
         storj.route = r("c0mpute->storj");
-        storj.pricing = Pricing::FixedReward { rate_per_hour: usd("0.40") };
-        let d = decide("disk", &[storj.clone(), native("0.40", "0.28", 0)], None, &mut mem, &p, 0);
-        assert_eq!(d.action, Action::Offer { route: r("c0mpute->c0mpute"), ask_per_hour: None });
+        storj.pricing = Pricing::FixedReward {
+            rate_per_hour: usd("0.40"),
+        };
+        let d = decide(
+            "disk",
+            &[storj.clone(), native("0.40", "0.28", 0)],
+            None,
+            &mut mem,
+            &p,
+            0,
+        );
+        assert_eq!(
+            d.action,
+            Action::Offer {
+                route: r("c0mpute->c0mpute"),
+                ask_per_hour: None
+            }
+        );
         // A fixed reward under the margin floor is not admitted.
         let mut thin = storj;
         thin.cost_per_hour = usd("0.34");
@@ -564,34 +793,101 @@ mod tests {
     fn switching_needs_the_gain_two_fresh_samples_and_the_dwell_time() {
         let p = DecisionPolicy::default();
         let mut mem = SwitchMemory::default();
-        let cur = Current { route: r("c0mpute->c0mpute"), ask_per_hour: None, since: 0, committed: false };
+        let cur = Current {
+            route: r("c0mpute->c0mpute"),
+            ask_per_hour: None,
+            since: 0,
+            committed: false,
+        };
         let nat = |at| native("0.40", "0.28", at);
         // Vast would net more than 10% above native: 0.50 peer.
         let better = |at| vast("0.28", "0.50", at);
         // First sample: not yet.
-        let d = decide("gpu:0", &[nat(1000), better(1000)], Some(&cur), &mut mem, &p, 1000);
-        assert_eq!(d.action, Action::Keep { route: r("c0mpute->c0mpute") });
+        let d = decide(
+            "gpu:0",
+            &[nat(1000), better(1000)],
+            Some(&cur),
+            &mut mem,
+            &p,
+            1000,
+        );
+        assert_eq!(
+            d.action,
+            Action::Keep {
+                route: r("c0mpute->c0mpute")
+            }
+        );
         assert_eq!(d.reason, "awaiting_second_fresh_sample");
         // The same quote seen again is not a fresh sample.
-        let d = decide("gpu:0", &[nat(1030), better(1000)], Some(&cur), &mut mem, &p, 1030);
+        let d = decide(
+            "gpu:0",
+            &[nat(1030), better(1000)],
+            Some(&cur),
+            &mut mem,
+            &p,
+            1030,
+        );
         assert_eq!(d.reason, "awaiting_second_fresh_sample");
         // A second fresh sample, and the dwell time (900 s since 0) has passed: switch.
-        let d = decide("gpu:0", &[nat(1060), better(1060)], Some(&cur), &mut mem, &p, 1060);
-        assert_eq!(d.action, Action::Switch { from: r("c0mpute->c0mpute"), to: r("c0mpute->vast"), ask_per_hour: Some(usd("0.50")) });
+        let d = decide(
+            "gpu:0",
+            &[nat(1060), better(1060)],
+            Some(&cur),
+            &mut mem,
+            &p,
+            1060,
+        );
+        assert_eq!(
+            d.action,
+            Action::Switch {
+                from: r("c0mpute->c0mpute"),
+                to: r("c0mpute->vast"),
+                ask_per_hour: Some(usd("0.50"))
+            }
+        );
 
         // Inside the dwell time nothing moves, however good it looks.
         let mut mem = SwitchMemory::default();
-        let young = Current { since: 900, ..cur.clone() };
-        decide("gpu:0", &[nat(1000), better(1000)], Some(&young), &mut mem, &p, 1000);
-        let d = decide("gpu:0", &[nat(1060), better(1060)], Some(&young), &mut mem, &p, 1060);
+        let young = Current {
+            since: 900,
+            ..cur.clone()
+        };
+        decide(
+            "gpu:0",
+            &[nat(1000), better(1000)],
+            Some(&young),
+            &mut mem,
+            &p,
+            1000,
+        );
+        let d = decide(
+            "gpu:0",
+            &[nat(1060), better(1060)],
+            Some(&young),
+            &mut mem,
+            &p,
+            1060,
+        );
         assert_eq!(d.reason, "dwell_time_not_elapsed");
 
         // A gain under 10% never switches: no oscillation between near-equals.
         let mut mem = SwitchMemory::default();
         let slight = |at| vast("0.28", "0.46", at);
         for at in [2000, 2060, 2120, 2180] {
-            let d = decide("gpu:0", &[nat(at), slight(at)], Some(&cur), &mut mem, &p, at);
-            assert_eq!(d.action, Action::Keep { route: r("c0mpute->c0mpute") });
+            let d = decide(
+                "gpu:0",
+                &[nat(at), slight(at)],
+                Some(&cur),
+                &mut mem,
+                &p,
+                at,
+            );
+            assert_eq!(
+                d.action,
+                Action::Keep {
+                    route: r("c0mpute->c0mpute")
+                }
+            );
             assert_eq!(d.reason, "switch_gain_below_threshold");
         }
     }
@@ -599,13 +895,32 @@ mod tests {
     #[test]
     fn transition_costs_count_against_a_switch() {
         let p = DecisionPolicy::default();
-        let cur = Current { route: r("c0mpute->c0mpute"), ask_per_hour: None, since: 0, committed: false };
+        let cur = Current {
+            route: r("c0mpute->c0mpute"),
+            ask_per_hour: None,
+            since: 0,
+            committed: false,
+        };
         let mut mem = SwitchMemory::default();
         let mut pricey = vast("0.28", "0.50", 5000);
         pricey.transition_cost = usd("0.20");
-        decide("gpu:0", &[native("0.40", "0.28", 5000), pricey.clone()], Some(&cur), &mut mem, &p, 5000);
+        decide(
+            "gpu:0",
+            &[native("0.40", "0.28", 5000), pricey.clone()],
+            Some(&cur),
+            &mut mem,
+            &p,
+            5000,
+        );
         pricey.quote_at = 5060;
-        let d = decide("gpu:0", &[native("0.40", "0.28", 5060), pricey], Some(&cur), &mut mem, &p, 5060);
+        let d = decide(
+            "gpu:0",
+            &[native("0.40", "0.28", 5060), pricey],
+            Some(&cur),
+            &mut mem,
+            &p,
+            5060,
+        );
         assert_eq!(d.reason, "switch_gain_below_threshold");
     }
 
@@ -613,7 +928,14 @@ mod tests {
     fn every_decision_records_its_inputs_and_alternatives() {
         let p = DecisionPolicy::default();
         let mut mem = SwitchMemory::default();
-        let d = decide("gpu:0", &[native("0.40", "0.28", 0), vast("0.28", "0.40", 0)], None, &mut mem, &p, 0);
+        let d = decide(
+            "gpu:0",
+            &[native("0.40", "0.28", 0), vast("0.28", "0.40", 0)],
+            None,
+            &mut mem,
+            &p,
+            0,
+        );
         assert_eq!(d.inputs.len(), 2);
         assert_eq!(d.considered.len(), 2);
         let json = serde_json::to_string(&d).unwrap();
@@ -630,7 +952,12 @@ mod tests {
             budget_cost: usd(cost),
             resource_hours: hours,
         };
-        let ranked = rank_resale(vec![op("a", 180_000, "0.45", 2), op("b", 300_000, "2.00", 2), op("c", -1, "0.10", 1), op("d", 180_000, "0.45", 1)]);
+        let ranked = rank_resale(vec![
+            op("a", 180_000, "0.45", 2),
+            op("b", 300_000, "2.00", 2),
+            op("c", -1, "0.10", 1),
+            op("d", 180_000, "0.45", 1),
+        ]);
         let ids: Vec<&str> = ranked.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, vec!["d", "a", "b"]);
     }

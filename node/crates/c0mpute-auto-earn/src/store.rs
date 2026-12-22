@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::budget::{BudgetAuthority, BudgetLedger, BudgetPolicy, BudgetStatus, Fence, Hold, LedgerError, PolicyAuthor, Refusal, ReleaseEvidence, ReserveRequest};
+use crate::budget::{
+    BudgetAuthority, BudgetLedger, BudgetPolicy, BudgetStatus, Fence, Hold, LedgerError,
+    PolicyAuthor, Refusal, ReleaseEvidence, ReserveRequest,
+};
 use crate::money::Micros;
 use crate::tz::Zone;
 
@@ -47,7 +50,9 @@ impl StateDir {
         fs::create_dir_all(&self.root)?;
         let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
         let target = self.path(name);
-        let tmp = self.root.join(format!(".{name}.tmp-{}", std::process::id()));
+        let tmp = self
+            .root
+            .join(format!(".{name}.tmp-{}", std::process::id()));
         let written = (|| {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(&bytes)?;
@@ -68,7 +73,12 @@ impl StateDir {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        serde_json::from_str(&text).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+        serde_json::from_str(&text).map(Some).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        })
     }
 }
 
@@ -82,7 +92,11 @@ struct LockFile {
 impl LockFile {
     fn acquire(path: PathBuf) -> Option<LockFile> {
         for _ in 0..100 {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
                 Ok(mut f) => {
                     let _ = writeln!(f, "{}", std::process::id());
                     return Some(LockFile { path });
@@ -133,8 +147,14 @@ impl FileLedger {
                 Ok(l) => (l, true),
                 Err(e) => (BudgetLedger::disabled(&e.to_string()), false),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (BudgetLedger::disabled("no budget policy has been set"), true),
-            Err(e) => (BudgetLedger::disabled(&format!("budget ledger unreadable: {e}")), false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                BudgetLedger::disabled("no budget policy has been set"),
+                true,
+            ),
+            Err(e) => (
+                BudgetLedger::disabled(&format!("budget ledger unreadable: {e}")),
+                false,
+            ),
         }
     }
 
@@ -161,7 +181,11 @@ impl FileLedger {
     /// Make the stored policy match the operator's config. The config file is
     /// the operator's authority on a local ledger: whoever can edit it can
     /// set the limits. Spend history is never touched.
-    pub fn sync_policy(&self, policy: Result<BudgetPolicy, String>, now: i64) -> Result<(), String> {
+    pub fn sync_policy(
+        &self,
+        policy: Result<BudgetPolicy, String>,
+        now: i64,
+    ) -> Result<(), String> {
         self.with(|l| match policy {
             Ok(p) => {
                 let same = l.policy().map(|cur| {
@@ -174,7 +198,10 @@ impl FileLedger {
                 }
                 let zone = Zone::load(&p.timezone).map_err(|e| e.to_string());
                 match zone {
-                    Ok(z) => l.set_policy(p, z, PolicyAuthor::Operator, now).map(|_| ()).map_err(|e| e.to_string()),
+                    Ok(z) => l
+                        .set_policy(p, z, PolicyAuthor::Operator, now)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
                     Err(e) => {
                         l.disable(&e, now);
                         Err(e)
@@ -191,30 +218,59 @@ impl FileLedger {
 }
 
 fn unavailable() -> Refusal {
-    Refusal::NoPolicy { reason: "the budget ledger is locked or cannot be written".to_string() }
+    Refusal::NoPolicy {
+        reason: "the budget ledger is locked or cannot be written".to_string(),
+    }
 }
 
 impl BudgetAuthority for FileLedger {
     fn acquire(&mut self, holder: &str, now: i64, lease_secs: i64) -> Result<Fence, Refusal> {
-        self.with(|l| l.acquire(holder, now, lease_secs)).unwrap_or_else(|| Err(unavailable()))
+        self.with(|l| l.acquire(holder, now, lease_secs))
+            .unwrap_or_else(|| Err(unavailable()))
     }
     fn reserve(&mut self, req: &ReserveRequest, fence: &Fence, now: i64) -> Result<Hold, Refusal> {
-        self.with(|l| l.reserve(req, fence, now)).unwrap_or_else(|| Err(unavailable()))
+        self.with(|l| l.reserve(req, fence, now))
+            .unwrap_or_else(|| Err(unavailable()))
     }
     fn mark_uncertain(&mut self, op_id: &str, now: i64) -> Result<(), LedgerError> {
-        self.with(|l| l.mark_uncertain(op_id, now)).unwrap_or_else(|| Err(LedgerError::Refused(unavailable())))
+        self.with(|l| l.mark_uncertain(op_id, now))
+            .unwrap_or_else(|| Err(LedgerError::Refused(unavailable())))
     }
     fn mark_confirmed(&mut self, op_id: &str, now: i64) -> Result<(), LedgerError> {
-        self.with(|l| l.mark_confirmed(op_id, now)).unwrap_or_else(|| Err(LedgerError::Refused(unavailable())))
+        self.with(|l| l.mark_confirmed(op_id, now))
+            .unwrap_or_else(|| Err(LedgerError::Refused(unavailable())))
     }
-    fn post(&mut self, op_id: &str, charge_id: &str, amount: Micros, finality: Option<ReleaseEvidence>, now: i64) -> Result<Micros, LedgerError> {
-        self.with(|l| l.post(op_id, charge_id, amount, finality, now)).unwrap_or_else(|| Err(LedgerError::Refused(unavailable())))
+    fn post(
+        &mut self,
+        op_id: &str,
+        charge_id: &str,
+        amount: Micros,
+        finality: Option<ReleaseEvidence>,
+        now: i64,
+    ) -> Result<Micros, LedgerError> {
+        self.with(|l| l.post(op_id, charge_id, amount, finality, now))
+            .unwrap_or_else(|| Err(LedgerError::Refused(unavailable())))
     }
-    fn post_unreserved(&mut self, charge_id: &str, amount: Micros, at_utc: i64, note: &str, now: i64) -> bool {
-        self.with(|l| l.post_unreserved(charge_id, amount, at_utc, note, now)).unwrap_or(false)
+    fn post_unreserved(
+        &mut self,
+        charge_id: &str,
+        amount: Micros,
+        at_utc: i64,
+        note: &str,
+        now: i64,
+    ) -> bool {
+        self.with(|l| l.post_unreserved(charge_id, amount, at_utc, note, now))
+            .unwrap_or(false)
     }
-    fn release(&mut self, op_id: &str, evidence: ReleaseEvidence, fence: &Fence, now: i64) -> Result<Micros, LedgerError> {
-        self.with(|l| l.release(op_id, evidence, fence, now)).unwrap_or_else(|| Err(LedgerError::Refused(unavailable())))
+    fn release(
+        &mut self,
+        op_id: &str,
+        evidence: ReleaseEvidence,
+        fence: &Fence,
+        now: i64,
+    ) -> Result<Micros, LedgerError> {
+        self.with(|l| l.release(op_id, evidence, fence, now))
+            .unwrap_or_else(|| Err(LedgerError::Refused(unavailable())))
     }
     fn status(&self, now: i64) -> BudgetStatus {
         self.read().status(now)
@@ -228,7 +284,10 @@ mod tests {
     use crate::tz::{Weekday, utc};
 
     fn temp(name: &str) -> StateDir {
-        let root = std::env::temp_dir().join(format!("c0mpute-auto-earn-test-{}-{name}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "c0mpute-auto-earn-test-{}-{name}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&root);
         StateDir::new(root)
     }
@@ -253,7 +312,11 @@ mod tests {
             trade_id: op.to_string(),
             route: "akash->c0mpute".to_string(),
             node: "n1".to_string(),
-            lines: vec![ChargeLine { at_utc: 0, amount, kind: ChargeKind::Prepaid }],
+            lines: vec![ChargeLine {
+                at_utc: 0,
+                amount,
+                kind: ChargeKind::Prepaid,
+            }],
             collateral: 0,
             available_cash: Some(1_000_000_000),
         }
@@ -264,12 +327,19 @@ mod tests {
         let dir = temp("json");
         assert_eq!(dir.read_json::<Vec<u32>>("a.json").unwrap(), None);
         dir.write_json("a.json", &vec![1u32, 2, 3]).unwrap();
-        assert_eq!(dir.read_json::<Vec<u32>>("a.json").unwrap(), Some(vec![1, 2, 3]));
+        assert_eq!(
+            dir.read_json::<Vec<u32>>("a.json").unwrap(),
+            Some(vec![1, 2, 3])
+        );
         dir.write_json("a.json", &vec![9u32]).unwrap();
         assert_eq!(dir.read_json::<Vec<u32>>("a.json").unwrap(), Some(vec![9]));
         fs::write(dir.path("bad.json"), "{").unwrap();
         assert!(dir.read_json::<Vec<u32>>("bad.json").is_err());
-        let leftovers: Vec<_> = fs::read_dir(dir.root()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+        let leftovers: Vec<_> = fs::read_dir(dir.root())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
         assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(dir.root());
     }
@@ -281,14 +351,22 @@ mod tests {
         let mut a = FileLedger::open(dir.clone());
         // No policy yet: nothing can be bought.
         let fence = a.acquire("n1#1", now, 600).unwrap();
-        assert_eq!(a.reserve(&req("op-0", 1), &fence, now).unwrap_err().code(), "budget_no_policy");
+        assert_eq!(
+            a.reserve(&req("op-0", 1), &fence, now).unwrap_err().code(),
+            "budget_no_policy"
+        );
         a.sync_policy(Ok(policy(3_000_000)), now).unwrap();
         assert!(a.reserve(&req("op-1", 2_000_000), &fence, now).is_ok());
         // A second handle (an operator command, or the daemon after a restart) sees the same state.
         let mut b = FileLedger::open(dir.clone());
         assert_eq!(b.status(now).reserved_total, 2_000_000);
         let other = b.acquire("n2#1", now, 600).unwrap();
-        assert_eq!(b.reserve(&req("op-2", 2_000_000), &other, now).unwrap_err().code(), "budget_daily_exhausted");
+        assert_eq!(
+            b.reserve(&req("op-2", 2_000_000), &other, now)
+                .unwrap_err()
+                .code(),
+            "budget_daily_exhausted"
+        );
         assert!(b.reserve(&req("op-2", 1_000_000), &other, now).is_ok());
         assert_eq!(a.status(now).remaining_authority, Some(0));
         // Syncing an unchanged policy does not bump the version; a changed one does.
@@ -296,9 +374,16 @@ mod tests {
         assert_eq!(a.status(now).policy_version, 1);
         a.sync_policy(Ok(policy(5_000_000)), now).unwrap();
         assert_eq!(a.status(now).policy_version, 2);
-        assert_eq!(a.status(now).remaining_authority, Some(2_000_000), "what was held is still held");
+        assert_eq!(
+            a.status(now).remaining_authority,
+            Some(2_000_000),
+            "what was held is still held"
+        );
         // A malformed config disables purchases and keeps the history.
-        assert!(a.sync_policy(Err("budget.daily: not a USD amount".to_string()), now).is_err());
+        assert!(
+            a.sync_policy(Err("budget.daily: not a USD amount".to_string()), now)
+                .is_err()
+        );
         assert!(!a.status(now).purchases_enabled);
         assert_eq!(a.status(now).reserved_total, 3_000_000);
         let _ = fs::remove_dir_all(dir.root());
@@ -314,7 +399,11 @@ mod tests {
         assert!(!l.status(now).purchases_enabled);
         let fence = l.acquire("n1#1", now, 600).unwrap();
         assert!(l.reserve(&req("op", 1), &fence, now).is_err());
-        assert_eq!(fs::read_to_string(dir.path(BUDGET_FILE)).unwrap(), "not a ledger", "kept for the operator to inspect");
+        assert_eq!(
+            fs::read_to_string(dir.path(BUDGET_FILE)).unwrap(),
+            "not a ledger",
+            "kept for the operator to inspect"
+        );
         let _ = fs::remove_dir_all(dir.root());
     }
 }

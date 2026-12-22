@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use c0mpute_auto_earn as ae;
-use c0mpute_auto_earn::adapter::{Call, CallKind, Ctx, MarketAdapter, Reply, Transport, TransportError};
+use c0mpute_auto_earn::adapter::{
+    Call, CallKind, Ctx, MarketAdapter, Reply, Transport, TransportError,
+};
 use c0mpute_auto_earn::venue::Venue;
 use c0mpute_core::config::Config;
 use clap::{Args, Subcommand};
@@ -197,11 +199,16 @@ pub struct SetupArgs {
 }
 
 fn now_secs() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn state_dir() -> ae::store::StateDir {
-    let root = c0mpute_core::config::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("auto-earn");
+    let root = c0mpute_core::config::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("auto-earn");
     ae::store::StateDir::new(root)
 }
 
@@ -216,7 +223,9 @@ fn node_id() -> String {
 
 /// The funding account: the linked c0mpute account, else this node alone.
 fn funding_account(node: &str) -> String {
-    crate::account_cli::load_link().map(|l| l.account_id).unwrap_or_else(|| format!("local:{node}"))
+    crate::account_cli::load_link()
+        .map(|l| l.account_id)
+        .unwrap_or_else(|| format!("local:{node}"))
 }
 
 /// `c0mpute node start --auto-earn` is `c0mpute worker start` with Auto Earn
@@ -250,13 +259,22 @@ pub const AUTO_EARN_ENV: &str = "C0MPUTE_AUTO_EARN";
 
 /// Was Auto Earn asked for on this run's command line?
 pub fn forced_by_flag() -> bool {
-    std::env::var(AUTO_EARN_ENV).map(|v| v == "1").unwrap_or(false)
+    std::env::var(AUTO_EARN_ENV)
+        .map(|v| v == "1")
+        .unwrap_or(false)
 }
 
 // ---- transport -------------------------------------------------------------
 
 /// Programs an adapter may run. Anything else is refused, whatever asked.
-const ALLOWED_PROGRAMS: &[&str] = &["livepeer", "vastai", "akt", "golemsp", "yagna", "storagenode"];
+const ALLOWED_PROGRAMS: &[&str] = &[
+    "livepeer",
+    "vastai",
+    "akt",
+    "golemsp",
+    "yagna",
+    "storagenode",
+];
 
 /// How long one external call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -264,14 +282,20 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// A secret reference: `file:<path>` or `env:<VARIABLE>`. Never a secret.
 fn resolve_secret(reference: &str) -> Option<String> {
     if let Some(var) = reference.strip_prefix("env:") {
-        return std::env::var(var.trim()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        return std::env::var(var.trim())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
     let path = reference.strip_prefix("file:")?.trim();
     let expanded = match path.strip_prefix("~/") {
         Some(rest) => PathBuf::from(std::env::var("HOME").ok()?).join(rest),
         None => PathBuf::from(path),
     };
-    std::fs::read_to_string(expanded).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    std::fs::read_to_string(expanded)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// The real door: runs a supported CLI as an argv (never through a shell)
@@ -286,13 +310,22 @@ pub struct ProcessTransport {
 
 impl ProcessTransport {
     pub fn new(handle: tokio::runtime::Handle, credentials: BTreeMap<String, String>) -> Self {
-        let client = reqwest::Client::builder().timeout(CALL_TIMEOUT).build().unwrap_or_default();
-        Self { handle, client, credentials }
+        let client = reqwest::Client::builder()
+            .timeout(CALL_TIMEOUT)
+            .build()
+            .unwrap_or_default();
+        Self {
+            handle,
+            client,
+            credentials,
+        }
     }
 
     fn exec(&self, program: &str, args: &[String]) -> Result<Reply, TransportError> {
         if !ALLOWED_PROGRAMS.contains(&program) {
-            return Err(TransportError::NotAllowed { detail: format!("{program} is not a supported provider program") });
+            return Err(TransportError::NotAllowed {
+                detail: format!("{program} is not a supported provider program"),
+            });
         }
         let mut child = match std::process::Command::new(program)
             .args(args)
@@ -302,8 +335,16 @@ impl ProcessTransport {
             .spawn()
         {
             Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(TransportError::NotInstalled { program: program.to_string() }),
-            Err(e) => return Err(TransportError::Unreachable { detail: e.kind().to_string() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(TransportError::NotInstalled {
+                    program: program.to_string(),
+                });
+            }
+            Err(e) => {
+                return Err(TransportError::Unreachable {
+                    detail: e.kind().to_string(),
+                });
+            }
         };
         // Drain stdout on its own thread: a reply larger than the pipe buffer
         // would otherwise block the child and look like a timeout.
@@ -325,38 +366,77 @@ impl ProcessTransport {
                     return Err(TransportError::Timeout);
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => return Err(TransportError::Unreachable { detail: e.kind().to_string() }),
+                Err(e) => {
+                    return Err(TransportError::Unreachable {
+                        detail: e.kind().to_string(),
+                    });
+                }
             }
         };
         let body = reader.and_then(|r| r.join().ok()).unwrap_or_default();
-        Ok(Reply { status: status.code().unwrap_or(-1), body: String::from_utf8_lossy(&body).into_owned() })
+        Ok(Reply {
+            status: status.code().unwrap_or(-1),
+            body: String::from_utf8_lossy(&body).into_owned(),
+        })
     }
 
-    fn http(&self, method: &str, url: &str, body: Option<&str>, credential: Option<&str>) -> Result<Reply, TransportError> {
+    fn http(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+        credential: Option<&str>,
+    ) -> Result<Reply, TransportError> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(TransportError::NotAllowed { detail: "only http and https endpoints are called".to_string() });
+            return Err(TransportError::NotAllowed {
+                detail: "only http and https endpoints are called".to_string(),
+            });
         }
-        let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| TransportError::NotAllowed { detail: "unknown HTTP method".to_string() })?;
+        let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| {
+            TransportError::NotAllowed {
+                detail: "unknown HTTP method".to_string(),
+            }
+        })?;
         let mut req = self.client.request(method, url);
         if let Some(name) = credential {
-            let secret = self.credentials.get(name).and_then(|r| resolve_secret(r)).ok_or_else(|| TransportError::Auth { detail: format!("credential {name} is not configured") })?;
+            let secret = self
+                .credentials
+                .get(name)
+                .and_then(|r| resolve_secret(r))
+                .ok_or_else(|| TransportError::Auth {
+                    detail: format!("credential {name} is not configured"),
+                })?;
             req = req.bearer_auth(secret);
         }
         if let Some(b) = body {
-            req = req.header("content-type", "application/json").body(b.to_string());
+            req = req
+                .header("content-type", "application/json")
+                .body(b.to_string());
         }
         let sent = self.handle.block_on(async move {
             let resp = req.send().await?;
             let status = resp.status().as_u16() as i32;
-            let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
             let text = resp.text().await?;
             Ok::<_, reqwest::Error>((status, retry_after, text))
         });
         match sent {
-            Ok((429, retry_after, _)) => Err(TransportError::RateLimited { retry_after_secs: retry_after }),
+            Ok((429, retry_after, _)) => Err(TransportError::RateLimited {
+                retry_after_secs: retry_after,
+            }),
             Ok((status, _, body)) => Ok(Reply { status, body }),
             Err(e) if e.is_timeout() => Err(TransportError::Timeout),
-            Err(e) => Err(TransportError::Unreachable { detail: if e.is_connect() { "connection failed".to_string() } else { "request failed".to_string() } }),
+            Err(e) => Err(TransportError::Unreachable {
+                detail: if e.is_connect() {
+                    "connection failed".to_string()
+                } else {
+                    "request failed".to_string()
+                },
+            }),
         }
     }
 }
@@ -365,18 +445,27 @@ impl Transport for ProcessTransport {
     fn call(&mut self, call: &Call) -> Result<Reply, TransportError> {
         match &call.kind {
             CallKind::Exec { program, args } => self.exec(program, args),
-            CallKind::Http { method, url, body } => self.http(method, url, body.as_deref(), call.credential.as_deref()),
+            CallKind::Http { method, url, body } => {
+                self.http(method, url, body.as_deref(), call.credential.as_deref())
+            }
         }
     }
 }
 
 // ---- commands --------------------------------------------------------------
 
-fn budget_status_now(cfg: &ae::config::AutoEarnConfig, dir: &ae::store::StateDir, now: i64) -> ae::budget::BudgetStatus {
+fn budget_status_now(
+    cfg: &ae::config::AutoEarnConfig,
+    dir: &ae::store::StateDir,
+    now: i64,
+) -> ae::budget::BudgetStatus {
     if cfg.budget.authority.trim().eq_ignore_ascii_case("local") {
         ae::store::FileLedger::open(dir.clone()).read().status(now)
     } else {
-        ae::budget::BudgetLedger::disabled("the account budget authority is not connected on this node; see docs/auto-earn.md").status(now)
+        ae::budget::BudgetLedger::disabled(
+            "the account budget authority is not connected on this node; see docs/auto-earn.md",
+        )
+        .status(now)
     }
 }
 
@@ -386,7 +475,11 @@ fn probe_markets(
     credentials: BTreeMap<String, String>,
     only: Option<Venue>,
     now: i64,
-) -> Vec<(Venue, std::result::Result<ae::adapter::Probe, String>, std::result::Result<ae::adapter::Health, String>)> {
+) -> Vec<(
+    Venue,
+    std::result::Result<ae::adapter::Probe, String>,
+    std::result::Result<ae::adapter::Health, String>,
+)> {
     let mut out = Vec::new();
     for mut adapter in ae::daemon::adapters() {
         let v = adapter.venue();
@@ -394,7 +487,10 @@ fn probe_markets(
             continue;
         }
         // Reads only: the shadow guard refuses any write an adapter might attempt.
-        let mut transport = ae::adapter::ShadowGuard::new(ProcessTransport::new(handle.clone(), credentials.clone()));
+        let mut transport = ae::adapter::ShadowGuard::new(ProcessTransport::new(
+            handle.clone(),
+            credentials.clone(),
+        ));
         let probe = {
             let mut cx = Ctx::read_only(&mut transport, now);
             adapter.probe(&mut cx).map_err(|e| e.to_string())
@@ -413,7 +509,11 @@ fn matrices(qualified: &[ae::routes::Qualification]) -> Vec<ae::adapter::Capabil
         .iter()
         .map(|a: &Box<dyn MarketAdapter>| {
             let v = a.venue();
-            a.capabilities(qualified.iter().any(|q| q.route.src == v || q.route.dst == v))
+            a.capabilities(
+                qualified
+                    .iter()
+                    .any(|q| q.route.src == v || q.route.dst == v),
+            )
         })
         .collect()
 }
@@ -427,20 +527,45 @@ pub async fn run(cmd: MarketsCmd, config_path: &Path) -> Result<()> {
     let qualifications = ae::daemon::load_qualifications(&dir);
     match cmd {
         MarketsCmd::List { json } => {
-            println!("{}", ae::ops::list(&cfg.auto_earn, &matrices(&qualifications)).render(json));
+            println!(
+                "{}",
+                ae::ops::list(&cfg.auto_earn, &matrices(&qualifications)).render(json)
+            );
         }
-        MarketsCmd::Doctor { market, all: _, json } => {
+        MarketsCmd::Doctor {
+            market,
+            all: _,
+            json,
+        } => {
             let only = match market {
-                Some(m) => Some(Venue::parse(&m).filter(|v| v.is_external()).with_context(|| format!("unknown market {m:?}"))?),
+                Some(m) => Some(
+                    Venue::parse(&m)
+                        .filter(|v| v.is_external())
+                        .with_context(|| format!("unknown market {m:?}"))?,
+                ),
                 None => None,
             };
             let handle = tokio::runtime::Handle::current();
             let credentials = cfg.auto_earn.credentials.clone();
-            let probes = tokio::task::spawn_blocking(move || probe_markets(handle, credentials, only, now)).await.context("probe task")?;
-            println!("{}", ae::ops::doctor(&cfg.auto_earn, &account, &probes).render(json));
+            let probes =
+                tokio::task::spawn_blocking(move || probe_markets(handle, credentials, only, now))
+                    .await
+                    .context("probe task")?;
+            println!(
+                "{}",
+                ae::ops::doctor(&cfg.auto_earn, &account, &probes).render(json)
+            );
         }
         MarketsCmd::Setup(a) => {
-            let pick = |on: bool, off: bool| if on { Some(true) } else if off { Some(false) } else { None };
+            let pick = |on: bool, off: bool| {
+                if on {
+                    Some(true)
+                } else if off {
+                    Some(false)
+                } else {
+                    None
+                }
+            };
             let req = ae::ops::SetupRequest {
                 enable: a.enable,
                 approve_routes: a.approve.clone(),
@@ -462,14 +587,24 @@ pub async fn run(cmd: MarketsCmd, config_path: &Path) -> Result<()> {
             let mut next = cfg.auto_earn.clone();
             let changes = match ae::ops::apply_setup(&mut next, &req) {
                 Ok(c) => c,
-                Err(errors) => bail!("setup refused, nothing was saved:\n  {}", errors.join("\n  ")),
+                Err(errors) => bail!(
+                    "setup refused, nothing was saved:\n  {}",
+                    errors.join("\n  ")
+                ),
             };
             let issues = next.validate(&account);
             if a.json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "dry_run": a.dry_run, "changes": changes, "issues": issues, "config": next }))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "dry_run": a.dry_run, "changes": changes, "issues": issues, "config": next })
+                    )?
+                );
             } else {
                 if changes.is_empty() {
-                    println!("nothing to change. Flags: --approve <route>, --enable-export, --enable-import, --resource gpu:0=vast,livepeer, --power-usd-per-kwh, --idle-watts, --load-watts, --wear-usd-per-hour, --bandwidth-usd-per-gb, --ack <market>, --credential name=file:<path>, --enable. `c0mpute markets routes` lists what can be approved.");
+                    println!(
+                        "nothing to change. Flags: --approve <route>, --enable-export, --enable-import, --resource gpu:0=vast,livepeer, --power-usd-per-kwh, --idle-watts, --load-watts, --wear-usd-per-hour, --bandwidth-usd-per-gb, --ack <market>, --credential name=file:<path>, --enable. `c0mpute markets routes` lists what can be approved."
+                    );
                 }
                 for c in &changes {
                     println!("{}{c}", if a.dry_run { "would save: " } else { "saved: " });
@@ -477,7 +612,9 @@ pub async fn run(cmd: MarketsCmd, config_path: &Path) -> Result<()> {
                 for i in &issues {
                     println!("still open: {}: {}", i.field, i.message);
                 }
-                println!("Setup never posts an offer. The broker stays in shadow mode until a route has canary evidence and [auto_earn.broker] mode is \"live\".");
+                println!(
+                    "Setup never posts an offer. The broker stays in shadow mode until a route has canary evidence and [auto_earn.broker] mode is \"live\"."
+                );
             }
             if !a.dry_run && !changes.is_empty() {
                 cfg.auto_earn = next;
@@ -485,18 +622,49 @@ pub async fn run(cmd: MarketsCmd, config_path: &Path) -> Result<()> {
             }
         }
         MarketsCmd::Routes { json } => {
-            println!("{}", ae::ops::routes(&cfg.auto_earn, &qualifications).render(json));
+            println!(
+                "{}",
+                ae::ops::routes(&cfg.auto_earn, &qualifications).render(json)
+            );
         }
-        MarketsCmd::Budget { cmd: BudgetCmd::Status { json } } => {
-            let zone = ae::tz::Zone::load(&cfg.auto_earn.budget.timezone).unwrap_or_else(|_| ae::tz::Zone::utc());
+        MarketsCmd::Budget {
+            cmd: BudgetCmd::Status { json },
+        } => {
+            let zone = ae::tz::Zone::load(&cfg.auto_earn.budget.timezone)
+                .unwrap_or_else(|_| ae::tz::Zone::utc());
             let status = budget_status_now(&cfg.auto_earn, &dir, now);
-            println!("{}", ae::ops::budget_status(&status, &zone, &cfg.auto_earn.budget.authority).render(json));
+            println!(
+                "{}",
+                ae::ops::budget_status(&status, &zone, &cfg.auto_earn.budget.authority)
+                    .render(json)
+            );
         }
-        MarketsCmd::Budget { cmd: BudgetCmd::Set { daily, weekly, monthly, timezone, week_starts, dry_run } } => {
+        MarketsCmd::Budget {
+            cmd:
+                BudgetCmd::Set {
+                    daily,
+                    weekly,
+                    monthly,
+                    timezone,
+                    week_starts,
+                    dry_run,
+                },
+        } => {
             let mut next = cfg.auto_earn.clone();
-            let changes = match ae::ops::set_budget(&mut next, daily.as_deref(), weekly.as_deref(), monthly.as_deref(), timezone.as_deref(), week_starts.as_deref(), &account) {
+            let changes = match ae::ops::set_budget(
+                &mut next,
+                daily.as_deref(),
+                weekly.as_deref(),
+                monthly.as_deref(),
+                timezone.as_deref(),
+                week_starts.as_deref(),
+                &account,
+            ) {
                 Ok(c) => c,
-                Err(errors) => bail!("budget refused, nothing was saved:\n  {}", errors.join("\n  ")),
+                Err(errors) => bail!(
+                    "budget refused, nothing was saved:\n  {}",
+                    errors.join("\n  ")
+                ),
             };
             for c in &changes {
                 println!("{}{c}", if dry_run { "would set " } else { "set " });
@@ -514,13 +682,34 @@ pub async fn run(cmd: MarketsCmd, config_path: &Path) -> Result<()> {
                     bail!("the config was saved but the local ledger refused the policy: {e}");
                 }
             } else {
-                println!("This node uses the account budget authority: set the same limits for the whole account at c0mpute.com/dashboard/auto-earn. Until this node can reach that authority it buys nothing.");
+                println!(
+                    "This node uses the account budget authority: set the same limits for the whole account at c0mpute.com/dashboard/auto-earn. Until this node can reach that authority it buys nothing."
+                );
             }
         }
-        MarketsCmd::Simulate { hours, daily, weekly, monthly, live, start, json } => {
-            let req = ae::ops::SimulateRequest { hours, daily, weekly, monthly, assume_qualified: live, start_utc: start.unwrap_or(SIMULATION_START) };
+        MarketsCmd::Simulate {
+            hours,
+            daily,
+            weekly,
+            monthly,
+            live,
+            start,
+            json,
+        } => {
+            let req = ae::ops::SimulateRequest {
+                hours,
+                daily,
+                weekly,
+                monthly,
+                assume_qualified: live,
+                start_utc: start.unwrap_or(SIMULATION_START),
+            };
             let auto = cfg.auto_earn.clone();
-            let result = tokio::task::spawn_blocking(move || ae::ops::simulate(&auto, &req).map(|(out, _)| out)).await.context("simulation task")?;
+            let result = tokio::task::spawn_blocking(move || {
+                ae::ops::simulate(&auto, &req).map(|(out, _)| out)
+            })
+            .await
+            .context("simulation task")?;
             match result {
                 Ok(out) => println!("{}", out.render(json)),
                 Err(errors) => bail!("simulation refused:\n  {}", errors.join("\n  ")),
@@ -529,11 +718,24 @@ pub async fn run(cmd: MarketsCmd, config_path: &Path) -> Result<()> {
         MarketsCmd::Status { json } => {
             let state = ae::daemon::load_state(&dir);
             let budget = budget_status_now(&cfg.auto_earn, &dir, now);
-            println!("{}", ae::ops::status(&cfg.auto_earn, state.as_ref(), &budget, &qualifications, now).render(json));
+            println!(
+                "{}",
+                ae::ops::status(
+                    &cfg.auto_earn,
+                    state.as_ref(),
+                    &budget,
+                    &qualifications,
+                    now
+                )
+                .render(json)
+            );
         }
         MarketsCmd::Explain { resource, json } => {
             let state = ae::daemon::load_state(&dir);
-            println!("{}", ae::ops::explain(state.as_ref(), &resource).render(json));
+            println!(
+                "{}",
+                ae::ops::explain(state.as_ref(), &resource).render(json)
+            );
         }
         MarketsCmd::Earnings { period, json, csv } => {
             let secs = ae::ops::parse_period(&period).map_err(anyhow::Error::msg)?;
@@ -541,13 +743,19 @@ pub async fn run(cmd: MarketsCmd, config_path: &Path) -> Result<()> {
             if csv {
                 print!("{}", ae::ops::earnings_csv(state.as_ref()));
             } else {
-                println!("{}", ae::ops::earnings(state.as_ref(), secs, now).render(json));
+                println!(
+                    "{}",
+                    ae::ops::earnings(state.as_ref(), secs, now).render(json)
+                );
             }
         }
         MarketsCmd::Pause { market, drain: _ } => {
             let msg = ae::ops::pause(&mut cfg.auto_earn, &market).map_err(anyhow::Error::msg)?;
             cfg.save(config_path)?;
-            println!("{msg}\nA running worker applies it on its next pass (within {} s).", cfg.auto_earn.refresh_seconds);
+            println!(
+                "{msg}\nA running worker applies it on its next pass (within {} s).",
+                cfg.auto_earn.refresh_seconds
+            );
         }
         MarketsCmd::Resume { market } => {
             let msg = ae::ops::resume(&mut cfg.auto_earn, &market).map_err(anyhow::Error::msg)?;
@@ -610,23 +818,45 @@ fn daemon_loop(config_path: PathBuf, forced: bool, handle: tokio::runtime::Handl
             let account = funding_account(&node);
             let credentials = cfg.credentials.clone();
             let handle = handle.clone();
-            let mut transport_for = move |_v: Venue| -> Box<dyn Transport> { Box::new(ProcessTransport::new(handle.clone(), credentials.clone())) };
-            daemon = Some(ae::daemon::Daemon::start(&cfg, &node, &account, state_dir(), discover_resources(&node), &mut transport_for, now));
+            let mut transport_for = move |_v: Venue| -> Box<dyn Transport> {
+                Box::new(ProcessTransport::new(handle.clone(), credentials.clone()))
+            };
+            daemon = Some(ae::daemon::Daemon::start(
+                &cfg,
+                &node,
+                &account,
+                state_dir(),
+                discover_resources(&node),
+                &mut transport_for,
+                now,
+            ));
         }
         if let Some(d) = daemon.as_mut() {
             if !announced {
                 announced = true;
                 eprintln!(
                     "auto earn: {} mode; budget: {}; `c0mpute markets status` shows what it is doing",
-                    if d.shadow { "shadow (decisions are journaled, nothing is written to any market)" } else { "live" },
+                    if d.shadow {
+                        "shadow (decisions are journaled, nothing is written to any market)"
+                    } else {
+                        "live"
+                    },
                     d.authority_note
                 );
             }
             // Cash on the funding account is not known to this build, and an
             // unknown balance refuses every purchase by design.
-            let input = ae::broker::TickInput { now, ..Default::default() };
+            let input = ae::broker::TickInput {
+                now,
+                ..Default::default()
+            };
             let report = d.pass(&cfg, &input);
-            tracing::debug!("auto earn: pass at {} made {} decisions, {} events", report.at, report.decisions.len(), report.events);
+            tracing::debug!(
+                "auto earn: pass at {} made {} decisions, {} events",
+                report.at,
+                report.decisions.len(),
+                report.events
+            );
         }
         // Poll with a little per-process jitter so a fleet does not hit a
         // provider in step.
@@ -640,7 +870,9 @@ fn daemon_loop(config_path: PathBuf, forced: bool, handle: tokio::runtime::Handl
 /// thread never holds up the runtime's shutdown). Does nothing, at the cost
 /// of one config read a minute, while Auto Earn is off.
 pub fn spawn_daemon(config_path: PathBuf, forced: bool, handle: tokio::runtime::Handle) {
-    let spawned = std::thread::Builder::new().name("auto-earn".to_string()).spawn(move || daemon_loop(config_path, forced, handle));
+    let spawned = std::thread::Builder::new()
+        .name("auto-earn".to_string())
+        .spawn(move || daemon_loop(config_path, forced, handle));
     if let Err(e) = spawned {
         tracing::warn!("auto earn: could not start its thread: {e}");
     }
@@ -656,23 +888,49 @@ mod tests {
 
     #[test]
     fn node_start_is_worker_start_and_the_flag_is_lifted_off() {
-        assert_eq!(rewrite_args(argv("c0mpute node start --auto-earn")), (argv("c0mpute worker start"), true));
-        assert_eq!(rewrite_args(argv("c0mpute worker start --auto-earn --gpu")), (argv("c0mpute worker start --gpu"), true));
-        assert_eq!(rewrite_args(argv("c0mpute --config /x/c.toml node start -d")), (argv("c0mpute --config /x/c.toml worker start -d"), false));
+        assert_eq!(
+            rewrite_args(argv("c0mpute node start --auto-earn")),
+            (argv("c0mpute worker start"), true)
+        );
+        assert_eq!(
+            rewrite_args(argv("c0mpute worker start --auto-earn --gpu")),
+            (argv("c0mpute worker start --gpu"), true)
+        );
+        assert_eq!(
+            rewrite_args(argv("c0mpute --config /x/c.toml node start -d")),
+            (argv("c0mpute --config /x/c.toml worker start -d"), false)
+        );
         // Everything else is left exactly as typed.
-        assert_eq!(rewrite_args(argv("c0mpute node status")), (argv("c0mpute node status"), false));
-        assert_eq!(rewrite_args(argv("c0mpute node link --token c0e_x")), (argv("c0mpute node link --token c0e_x"), false));
-        assert_eq!(rewrite_args(argv("c0mpute markets status --json")), (argv("c0mpute markets status --json"), false));
+        assert_eq!(
+            rewrite_args(argv("c0mpute node status")),
+            (argv("c0mpute node status"), false)
+        );
+        assert_eq!(
+            rewrite_args(argv("c0mpute node link --token c0e_x")),
+            (argv("c0mpute node link --token c0e_x"), false)
+        );
+        assert_eq!(
+            rewrite_args(argv("c0mpute markets status --json")),
+            (argv("c0mpute markets status --json"), false)
+        );
         assert_eq!(rewrite_args(argv("c0mpute")), (argv("c0mpute"), false));
     }
 
     #[test]
     fn secrets_come_from_references_only() {
-        assert_eq!(resolve_secret("sk-live-123"), None, "a bare value is not a reference");
+        assert_eq!(
+            resolve_secret("sk-live-123"),
+            None,
+            "a bare value is not a reference"
+        );
         assert_eq!(resolve_secret("env:C0MPUTE_TEST_NO_SUCH_VARIABLE"), None);
-        let path = std::env::temp_dir().join(format!("c0mpute-markets-secret-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("c0mpute-markets-secret-{}", std::process::id()));
         std::fs::write(&path, "  token-value\n").unwrap();
-        assert_eq!(resolve_secret(&format!("file:{}", path.display())).as_deref(), Some("token-value"));
+        assert_eq!(
+            resolve_secret(&format!("file:{}", path.display())).as_deref(),
+            Some("token-value")
+        );
         let _ = std::fs::remove_file(&path);
     }
 

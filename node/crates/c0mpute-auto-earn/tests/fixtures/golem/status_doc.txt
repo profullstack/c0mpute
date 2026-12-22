@@ -1,0 +1,33 @@
+┌───────────────────────────────────────────────────┐
+│  Status                                           │
+│                                                   │
+│  Service    is running                            │
+│  Version    0.17.9                                │
+│  Commit     4575190df                             │
+│  Date       2026-07-31                            │
+│  Build      1468                                  │
+│                                                   │
+│  Node Name  my-golem-provider                     │
+│  Subnet     public                                │
+│  VM         valid                                 │
+│                                                   │
+│  Driver     Ok                                    │
+├───────────────────────────────────────────────────┤
+│  Wallet                                           │
+│  0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69       │
+│                                                   │
+│  network                mainnet                   │
+│  amount (total)         0 GLM                     │
+│      (on-chain)         0 GLM                     │
+│      (polygon)          0 GLM                     │
+│                                                   │
+│  pending                0 GLM (0)                 │
+│  issued                 0 GLM (0)                 │
+├───────────────────────────────────────────────────┤
+│  Tasks                                            │
+│                                                   │
+│  last 1h processed     0                          │
+│  last 1h in progress   0                          │
+│  total processed       0                          │
+│  (including failures)                             │
+└───────────────────────────────────────────────────┘

@@ -1,0 +1,14 @@
+{
+  "leases": [
+    {
+      "lease": {
+        "id": {"owner": "akash1me", "dseq": "12345", "gseq": 1, "oseq": 1, "provider": "akash1provider", "bseq": 0},
+        "state": "active",
+        "price": {"denom": "uact", "amount": "8500.000000000000000000"},
+        "created_at": "12350",
+        "closed_on": "0"
+      }
+    }
+  ],
+  "pagination": {"next_key": null, "total": "1"}
+}

@@ -1,0 +1,11 @@
+[
+  {
+    "satelliteID": "12EayRS2V1kEsWESU9QMRseFhdxYxKicsiFmxrsLZHeLUtdps3S", "satelliteURL": "us1.storj.io:7777", "age": 20, "earned": 2746000, "surge": 2746000, "surgePercent": 100,
+    "held": 0, "heldPercent": 0, "afterHeld": 2746000, "disposed": 0, "paid": 2746000, "receipt": "eth:0x1111111111111111111111111111111111111111111111111111111111111111", "isExitComplete": false, "distributed": 2746000
+  }
+,
+  {
+    "satelliteID": "12L9ZFwhzVpuEKMUNUqkaTLGzwY9G24tbiigLiXpmZWKwmcNDDs", "satelliteURL": "eu1.storj.io:7777", "age": 2, "earned": 800000, "surge": 800000, "surgePercent": 100,
+    "held": 600000, "heldPercent": 75, "afterHeld": 200000, "disposed": 0, "paid": 200000, "receipt": "", "isExitComplete": false, "distributed": 0
+  }
+]

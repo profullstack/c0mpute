@@ -1,0 +1,2 @@
+{"workflow":"deploy","id":"wf_a1b2c3","step":"create-deployment","result":"completed","errors":[],"txs":[{"hash":"ABCD...","height":12345,"gas_used":150000,"code":0}]}
+{"workflow":"deploy","id":"wf_a1b2c3","step":"wait-for-bids","result":"failed","errors":["no bids received before the bid timeout"],"txs":[]}

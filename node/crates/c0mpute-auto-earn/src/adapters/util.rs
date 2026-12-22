@@ -10,7 +10,9 @@ use crate::money::{MICROS_PER_USD, Micros};
 /// Parse a provider reply as JSON. A body that is not JSON is a parse error:
 /// the caller quarantines what depends on it and guesses nothing.
 pub fn json(reply: &Reply) -> Result<Value, AdapterError> {
-    serde_json::from_str(reply.body.trim()).map_err(|e| AdapterError::Parse { detail: format!("not JSON: {e}") })
+    serde_json::from_str(reply.body.trim()).map_err(|e| AdapterError::Parse {
+        detail: format!("not JSON: {e}"),
+    })
 }
 
 /// The first of `keys` present on an object, as a string (numbers are rendered).
@@ -121,8 +123,12 @@ impl Fx {
 pub fn fresh_fx(fx: Option<Fx>, asset: &str, now: i64) -> Result<Fx, AdapterError> {
     match fx {
         Some(f) if f.is_fresh(now) => Ok(f),
-        Some(_) => Err(AdapterError::Unsafe { detail: format!("the {asset} conversion rate is stale") }),
-        None => Err(AdapterError::Unsafe { detail: format!("no {asset} conversion rate is configured") }),
+        Some(_) => Err(AdapterError::Unsafe {
+            detail: format!("the {asset} conversion rate is stale"),
+        }),
+        None => Err(AdapterError::Unsafe {
+            detail: format!("no {asset} conversion rate is configured"),
+        }),
     }
 }
 
@@ -133,8 +139,15 @@ pub fn safe_id(s: &str) -> Result<&str, AdapterError> {
     let ok = !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('-')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
-    if ok { Ok(s) } else { Err(AdapterError::Unsafe { detail: format!("refusing to use {s:?} as an argument") }) }
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+    if ok {
+        Ok(s)
+    } else {
+        Err(AdapterError::Unsafe {
+            detail: format!("refusing to use {s:?} as an argument"),
+        })
+    }
 }
 
 /// A provider id that must be a plain decimal number.
@@ -142,7 +155,9 @@ pub fn numeric_id(s: &str) -> Result<&str, AdapterError> {
     if !s.is_empty() && s.len() <= 20 && s.chars().all(|c| c.is_ascii_digit()) {
         Ok(s)
     } else {
-        Err(AdapterError::Unsafe { detail: format!("{s:?} is not a numeric id") })
+        Err(AdapterError::Unsafe {
+            detail: format!("{s:?} is not a numeric id"),
+        })
     }
 }
 
@@ -150,7 +165,11 @@ pub fn numeric_id(s: &str) -> Result<&str, AdapterError> {
 /// Versions are dotted numbers with an optional leading `v`.
 pub fn version_supported(found: &str, pinned: &str) -> bool {
     fn parts(s: &str) -> Vec<u64> {
-        s.trim().trim_start_matches('v').split(['.', '-', '+']).map_while(|p| p.parse::<u64>().ok()).collect()
+        s.trim()
+            .trim_start_matches('v')
+            .split(['.', '-', '+'])
+            .map_while(|p| p.parse::<u64>().ok())
+            .collect()
     }
     let (f, p) = (parts(found), parts(pinned));
     if f.is_empty() || p.is_empty() || f[0] != p[0] {
@@ -165,7 +184,10 @@ mod tests {
 
     #[test]
     fn readers_are_strict_and_tolerant_of_numbers_as_strings() {
-        let v: Value = serde_json::from_str(r#"{"id": 42, "name": "box", "price": "0.4", "n": 3.0, "on": true, "items": [1,2]}"#).unwrap();
+        let v: Value = serde_json::from_str(
+            r#"{"id": 42, "name": "box", "price": "0.4", "n": 3.0, "on": true, "items": [1,2]}"#,
+        )
+        .unwrap();
         assert_eq!(text(&v, &["missing", "id"]).as_deref(), Some("42"));
         assert_eq!(text(&v, &["name"]).as_deref(), Some("box"));
         assert_eq!(number(&v, &["price"]), Some(0.4));
@@ -205,7 +227,10 @@ mod tests {
         assert!(!version_supported("1.0.13", "1.0.14"));
         assert!(!version_supported("2.0.0", "1.0.14"));
         assert!(!version_supported("garbage", "1.0.14"));
-        let fx = Fx { usd_micros_per_unit: 250_000, observed_at: 1000 };
+        let fx = Fx {
+            usd_micros_per_unit: 250_000,
+            observed_at: 1000,
+        };
         assert!(fresh_fx(Some(fx), "GLM", 1600).is_ok());
         assert!(fresh_fx(Some(fx), "GLM", 1601).is_err());
         assert!(fresh_fx(None, "GLM", 0).is_err());

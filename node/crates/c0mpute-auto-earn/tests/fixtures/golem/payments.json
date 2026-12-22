@@ -1,0 +1,6 @@
+[
+  {"paymentId": "pay-0001", "payerId": "0x9f5b6832e221585266836271a5023b6745aa9409", "payeeId": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69",
+   "payerAddr": "0x9f5b6832e221585266836271a5023b6745aa9409", "payeeAddr": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69",
+   "paymentPlatform": "erc20-polygon-glm", "amount": "1.250000000000000000", "timestamp": "2026-12-23T18:20:00Z",
+   "agreementPayments": [{"agreementId": "agr-aaaa", "amount": "1.250000000000000000"}], "activityPayments": [], "details": "AA=="}
+]

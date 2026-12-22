@@ -21,12 +21,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterError, Backoff, Ctx, Enrollment, ExternalReceipt, ExternalReceiptKind, Intent, MarketAdapter, MarketSide, Obligation,
-    QuoteRequest, Transport,
+    AdapterError, Backoff, Ctx, Enrollment, ExternalReceipt, ExternalReceiptKind, Intent,
+    MarketAdapter, MarketSide, Obligation, QuoteRequest, Transport,
 };
-use crate::budget::{BudgetAuthority, ChargeKind, ChargeLine, Fence, ReleaseEvidence, ReserveRequest};
+use crate::budget::{
+    BudgetAuthority, ChargeKind, ChargeLine, Fence, ReleaseEvidence, ReserveRequest,
+};
 use crate::config::{AutoEarnConfig, CostModel};
-use crate::decision::{Action, Candidate, Current, Decision, DecisionPolicy, Pricing, SwitchMemory, decide};
+use crate::decision::{
+    Action, Candidate, Current, Decision, DecisionPolicy, Pricing, SwitchMemory, decide,
+};
 use crate::earnings::{EarningsLedger, EntryKind, Payee, Payout, Receipt, ReceiptStatus};
 use crate::money::{CENT, Micros, NATIVE_FEE_BPS, bps_floor};
 use crate::resource::{Owner, ResourceBook, ResourceKind, ResourceSpec, ResourceState};
@@ -41,7 +45,13 @@ pub trait BuyerPayments {
     fn hold_is_valid(&self, hold_ref: &str, amount: Micros, now: i64) -> bool;
     /// Charge the hold. `idem_key` makes a repeat harmless; returns whether
     /// this call is the one that charged.
-    fn charge(&mut self, hold_ref: &str, amount: Micros, idem_key: &str, now: i64) -> Result<bool, String>;
+    fn charge(
+        &mut self,
+        hold_ref: &str,
+        amount: Micros,
+        idem_key: &str,
+        now: i64,
+    ) -> Result<bool, String>;
     fn release(&mut self, hold_ref: &str, now: i64);
 }
 
@@ -186,7 +196,11 @@ impl BrokerSettings {
                     external_ids.insert((v, r.id.clone()), ext.clone());
                 }
             }
-            if let Some(Ok(m)) = r.min_payout_usd_per_hour.as_ref().map(|s| crate::money::parse_usd(s)) {
+            if let Some(Ok(m)) = r
+                .min_payout_usd_per_hour
+                .as_ref()
+                .map(|s| crate::money::parse_usd(s))
+            {
                 min_payout.insert(r.id.clone(), m);
             }
         }
@@ -258,7 +272,9 @@ pub struct TickReport {
 pub enum NativeAnswer {
     Assigned,
     /// The resource cannot take the job: route native demand elsewhere.
-    Unavailable { reason: String },
+    Unavailable {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,7 +285,11 @@ pub enum DemandAnswer {
     /// A native offer is at least as good: keep it local.
     NativePreferred,
     /// Shadow mode: this is what would have been traded.
-    WouldMatch { route: RouteKey, expected_net: i64, supplier_cost: Micros },
+    WouldMatch {
+        route: RouteKey,
+        expected_net: i64,
+        supplier_cost: Micros,
+    },
     /// Nothing qualifies; the buyer's hold was released.
     NoFill { reasons: Vec<(String, String)> },
 }
@@ -317,13 +337,19 @@ fn call_venue<R>(
             reason: "no adapter is installed for this market".to_string(),
         });
     };
-    let mut cx = Ctx { transport: slot.transport.as_mut(), now, write_enabled };
+    let mut cx = Ctx {
+        transport: slot.transport.as_mut(),
+        now,
+        write_enabled,
+    };
     f(slot.adapter.as_mut(), &mut cx)
 }
 
 fn retry_after(e: &AdapterError) -> Option<u64> {
     match e {
-        AdapterError::Transport { error: crate::adapter::TransportError::RateLimited { retry_after_secs } } => *retry_after_secs,
+        AdapterError::Transport {
+            error: crate::adapter::TransportError::RateLimited { retry_after_secs },
+        } => *retry_after_secs,
         _ => None,
     }
 }
@@ -349,7 +375,17 @@ impl Broker {
         for rt in state.venues.values_mut() {
             rt.reconciled = 0;
         }
-        Broker { settings, state, venues: BTreeMap::new(), budget, payments, destination, fence: None, last_epoch: 0, cash: None }
+        Broker {
+            settings,
+            state,
+            venues: BTreeMap::new(),
+            budget,
+            payments,
+            destination,
+            fence: None,
+            last_epoch: 0,
+            cash: None,
+        }
     }
 
     pub fn add_venue(&mut self, adapter: Box<dyn MarketAdapter>, transport: Box<dyn Transport>) {
@@ -379,13 +415,23 @@ impl Broker {
 
     fn audit(&mut self, at: i64, kind: &str, subject: &str, detail: String) {
         let seq = self.next_seq();
-        self.state.journal.push(AuditEvent { seq, at, kind: kind.to_string(), subject: subject.to_string(), detail });
+        self.state.journal.push(AuditEvent {
+            seq,
+            at,
+            kind: kind.to_string(),
+            subject: subject.to_string(),
+            detail,
+        });
     }
 
     /// Raise an alert once per blocker; repeats are dropped until it clears.
     fn alert_once(&mut self, key: &str, at: i64, message: String) {
         if self.state.active_alerts.insert(key.to_string()) {
-            self.state.alerts.push(Alert { key: key.to_string(), at, message });
+            self.state.alerts.push(Alert {
+                key: key.to_string(),
+                at,
+                message,
+            });
         }
     }
 
@@ -394,7 +440,10 @@ impl Broker {
     }
 
     fn epoch(&self) -> u64 {
-        self.fence.as_ref().map(|f| f.epoch).unwrap_or(self.last_epoch)
+        self.fence
+            .as_ref()
+            .map(|f| f.epoch)
+            .unwrap_or(self.last_epoch)
     }
 
     pub fn mode(&self, route: RouteKey) -> RouteMode {
@@ -402,6 +451,17 @@ impl Broker {
             return RouteMode::Off;
         }
         activation(route, &self.settings.routes, &self.settings.qualifications).mode
+    }
+
+    /// Can this market's adapter perform `op` on `side` at all? An adapter
+    /// that reports the operation as blocked is never asked to do it.
+    fn adapter_can(&self, v: Venue, side: MarketSide, op: crate::adapter::Operation) -> bool {
+        let Some(slot) = self.venues.get(&v) else {
+            return false;
+        };
+        let qualified = self.settings.qualifications.keys().any(|r| r.src == v || r.dst == v);
+        let matrix = slot.adapter.capabilities(qualified);
+        matrix.status(side, op).map(|c| c.status != crate::adapter::OpStatus::Blocked).unwrap_or(false)
     }
 
     fn venue_may_work(&self, v: Venue) -> Result<(), String> {
@@ -423,12 +483,24 @@ impl Broker {
         Ok(())
     }
 
-    fn step_resource(&mut self, id: &str, to: ResourceState, owner: Option<Owner>, op: &str, now: i64, note: &str) -> bool {
+    fn step_resource(
+        &mut self,
+        id: &str,
+        to: ResourceState,
+        owner: Option<Owner>,
+        op: &str,
+        now: i64,
+        note: &str,
+    ) -> bool {
         let Some(version) = self.state.resources.get(id).map(|r| r.version) else {
             return false;
         };
         let epoch = self.epoch();
-        match self.state.resources.transition(id, version, to, owner, op, epoch, now, note) {
+        match self
+            .state
+            .resources
+            .transition(id, version, to, owner, op, epoch, now, note)
+        {
             Ok(_) => true,
             Err(e) => {
                 self.audit(now, "resource_move_refused", id, e.to_string());
@@ -437,7 +509,15 @@ impl Broker {
         }
     }
 
-    fn walk(&mut self, id: &str, path: &[ResourceState], owner: Option<Owner>, op: &str, now: i64, note: &str) -> bool {
+    fn walk(
+        &mut self,
+        id: &str,
+        path: &[ResourceState],
+        owner: Option<Owner>,
+        op: &str,
+        now: i64,
+        note: &str,
+    ) -> bool {
         for to in path {
             if !self.step_resource(id, *to, owner.clone(), op, now, note) {
                 return false;
@@ -495,7 +575,11 @@ impl Broker {
             }
             Err(r) => {
                 self.fence = None;
-                self.alert_once("authority", now, format!("no budget authority ({}): no new obligations", r.code()));
+                self.alert_once(
+                    "authority",
+                    now,
+                    format!("no budget authority ({}): no new obligations", r.code()),
+                );
             }
         }
 
@@ -514,7 +598,11 @@ impl Broker {
             let drop = self.state.decisions.len() - cap;
             self.state.decisions.drain(0..drop);
         }
-        TickReport { at: now, decisions, events: self.state.journal.len() - journal_before }
+        TickReport {
+            at: now,
+            decisions,
+            events: self.state.journal.len() - journal_before,
+        }
     }
 
     fn venue_failed(&mut self, v: Venue, now: i64, code: &str, detail: &str, retry: Option<u64>) {
@@ -524,7 +612,12 @@ impl Broker {
             rt.reconciled = 0;
             rt.backoff.fail(now, code, retry, seed)
         };
-        self.audit(now, "market_failed", v.as_str(), format!("{code}: {detail}; next retry in {delay} s"));
+        self.audit(
+            now,
+            "market_failed",
+            v.as_str(),
+            format!("{code}: {detail}; next retry in {delay} s"),
+        );
         self.alert_once(&format!("market:{v}"), now, format!("{v}: {code}"));
         // Uncommitted offers there are in an unknown state: nothing else may
         // schedule those resources until provider truth is read again.
@@ -537,7 +630,14 @@ impl Broker {
             .collect();
         for id in unknown {
             if self.state.resources.get(&id).map(|r| r.state) == Some(ResourceState::Offered) {
-                self.step_resource(&id, ResourceState::Quarantined, None, "quarantine", now, "provider state unknown");
+                self.step_resource(
+                    &id,
+                    ResourceState::Quarantined,
+                    None,
+                    "quarantine",
+                    now,
+                    "provider state unknown",
+                );
             }
         }
     }
@@ -556,13 +656,30 @@ impl Broker {
             Ok(p) => {
                 let key = format!("enrollment:{v}");
                 if p.enrollment == Enrollment::Pending || p.enrollment == Enrollment::NotEnrolled {
-                    let why = if p.enrollment == Enrollment::Pending { "enrollment_pending" } else { "not_enrolled" };
+                    let why = if p.enrollment == Enrollment::Pending {
+                        "enrollment_pending"
+                    } else {
+                        "not_enrolled"
+                    };
                     self.state.venues.entry(v).or_default().suspended = Some(why.to_string());
                     // Reported once; rechecked every pass; resumed when it clears.
                     self.alert_once(&key, now, format!("{v}: {why}: {}", p.blockers.join("; ")));
                 } else {
-                    if self.state.venues.entry(v).or_default().suspended.take().is_some() {
-                        self.audit(now, "market_resumed", v.as_str(), "enrollment cleared".to_string());
+                    if self
+                        .state
+                        .venues
+                        .entry(v)
+                        .or_default()
+                        .suspended
+                        .take()
+                        .is_some()
+                    {
+                        self.audit(
+                            now,
+                            "market_resumed",
+                            v.as_str(),
+                            "enrollment cleared".to_string(),
+                        );
                     }
                     self.clear_alert(&key);
                 }
@@ -570,22 +687,37 @@ impl Broker {
             Err(e) if is_unsupported(&e) => {}
             Err(e) => return self.venue_failed(v, now, e.code(), &e.to_string(), retry_after(&e)),
         }
-        match call_venue(&mut self.venues, v, now, false, |a, cx| a.obligations(cx, MarketSide::Supply)) {
+        match call_venue(&mut self.venues, v, now, false, |a, cx| {
+            a.obligations(cx, MarketSide::Supply)
+        }) {
             Ok(obs) => self.reconcile_exports(v, &obs, now),
             Err(e) if is_unsupported(&e) => {}
             Err(e) => return self.venue_failed(v, now, e.code(), &e.to_string(), retry_after(&e)),
         }
-        match call_venue(&mut self.venues, v, now, false, |a, cx| a.obligations(cx, MarketSide::Demand)) {
+        match call_venue(&mut self.venues, v, now, false, |a, cx| {
+            a.obligations(cx, MarketSide::Demand)
+        }) {
             Ok(obs) => self.reconcile_rentals(v, &obs, now),
             Err(e) if is_unsupported(&e) => {}
             Err(e) => return self.venue_failed(v, now, e.code(), &e.to_string(), retry_after(&e)),
         }
-        let since = self.state.venues.get(&v).map(|rt| rt.last_ok).unwrap_or(0).saturating_sub(3600).max(0);
+        let since = self
+            .state
+            .venues
+            .get(&v)
+            .map(|rt| rt.last_ok)
+            .unwrap_or(0)
+            .saturating_sub(3600)
+            .max(0);
         for side in [MarketSide::Supply, MarketSide::Demand] {
-            match call_venue(&mut self.venues, v, now, false, |a, cx| a.receipts(cx, side, since)) {
+            match call_venue(&mut self.venues, v, now, false, |a, cx| {
+                a.receipts(cx, side, since)
+            }) {
                 Ok(rs) => self.ingest(v, side, rs, now),
                 Err(e) if is_unsupported(&e) => {}
-                Err(e) => return self.venue_failed(v, now, e.code(), &e.to_string(), retry_after(&e)),
+                Err(e) => {
+                    return self.venue_failed(v, now, e.code(), &e.to_string(), retry_after(&e));
+                }
             }
         }
         let resumed = {
@@ -597,15 +729,32 @@ impl Broker {
             was_down && ok
         };
         if resumed {
-            self.audit(now, "market_resumed", v.as_str(), "two healthy reconciliations".to_string());
+            self.audit(
+                now,
+                "market_resumed",
+                v.as_str(),
+                "two healthy reconciliations".to_string(),
+            );
         }
-        if self.state.venues.get(&v).map(|rt| rt.backoff.may_work()).unwrap_or(false) {
+        if self
+            .state
+            .venues
+            .get(&v)
+            .map(|rt| rt.backoff.may_work())
+            .unwrap_or(false)
+        {
             self.clear_alert(&format!("market:{v}"));
         }
     }
 
     fn reconcile_exports(&mut self, v: Venue, obs: &[Obligation], now: i64) {
-        let ours: Vec<ExportOffer> = self.state.exports.values().filter(|e| e.route.dst == v && !e.shadow).cloned().collect();
+        let ours: Vec<ExportOffer> = self
+            .state
+            .exports
+            .values()
+            .filter(|e| e.route.dst == v && !e.shadow)
+            .cloned()
+            .collect();
         for ex in ours {
             // A venue that cannot label what we create (Vast) is matched on
             // the provider's own id for the machine.
@@ -628,27 +777,60 @@ impl Broker {
                     self.release_resource(&id, now, "external work ended");
                     self.state.exports.remove(&id);
                     self.state.memory.remove(&id);
-                    self.audit(now, "export_released", &id, format!("{} ended; resource restored to the free pool", ex.route));
+                    self.audit(
+                        now,
+                        "export_released",
+                        &id,
+                        format!("{} ended; resource restored to the free pool", ex.route),
+                    );
                 }
                 (_, Some(a), _) => {
-                    self.state.export_refs.insert(format!("{v}:{}", a.reference), (id.clone(), ex.op_id.clone()));
-                    let owner = Owner { venue: v, route: ex.route, reference: a.reference.clone(), op_id: ex.op_id.clone() };
+                    self.state.export_refs.insert(
+                        format!("{v}:{}", a.reference),
+                        (id.clone(), ex.op_id.clone()),
+                    );
+                    let owner = Owner {
+                        venue: v,
+                        route: ex.route,
+                        reference: a.reference.clone(),
+                        op_id: ex.op_id.clone(),
+                    };
                     self.commit_resource(&id, owner, now, "external award");
                     if let Some(e) = self.state.exports.get_mut(&id) {
                         e.phase = ExportPhase::Committed;
                         e.reference = Some(a.reference.clone());
                         e.unconfirmed_write = false;
                     }
-                    self.audit(now, "export_awarded", &id, format!("{} award {}", ex.route, a.reference));
+                    self.audit(
+                        now,
+                        "export_awarded",
+                        &id,
+                        format!("{} award {}", ex.route, a.reference),
+                    );
                 }
                 (ExportPhase::Withdrawing, None, Some(_)) => {}
                 (_, None, Some(l)) => {
                     // The offer is on the book: recover from quarantine or an uncertain publish.
-                    self.state.export_refs.insert(format!("{v}:{}", l.reference), (id.clone(), ex.op_id.clone()));
+                    self.state.export_refs.insert(
+                        format!("{v}:{}", l.reference),
+                        (id.clone(), ex.op_id.clone()),
+                    );
                     let state = self.state.resources.get(&id).map(|r| r.state);
                     if state == Some(ResourceState::Quarantined) {
-                        let owner = Owner { venue: v, route: ex.route, reference: l.reference.clone(), op_id: ex.op_id.clone() };
-                        self.step_resource(&id, ResourceState::Offered, Some(owner), &ex.op_id, now, "offer found on the provider");
+                        let owner = Owner {
+                            venue: v,
+                            route: ex.route,
+                            reference: l.reference.clone(),
+                            op_id: ex.op_id.clone(),
+                        };
+                        self.step_resource(
+                            &id,
+                            ResourceState::Offered,
+                            Some(owner),
+                            &ex.op_id,
+                            now,
+                            "offer found on the provider",
+                        );
                     }
                     if let Some(e) = self.state.exports.get_mut(&id) {
                         e.phase = ExportPhase::Offered;
@@ -662,7 +844,12 @@ impl Broker {
                     // Neither awarded nor listed: expired, withdrawn or never created.
                     self.release_resource(&id, now, "offer no longer on the provider");
                     self.state.exports.remove(&id);
-                    self.audit(now, "export_gone", &id, format!("{} offer is no longer listed", ex.route));
+                    self.audit(
+                        now,
+                        "export_gone",
+                        &id,
+                        format!("{} offer is no longer listed", ex.route),
+                    );
                 }
             }
         }
@@ -674,11 +861,24 @@ impl Broker {
                 // Not labeled as ours: reported once, never touched.
                 let key = format!("unrecognized:{v}:{}", o.reference);
                 if self.state.active_alerts.insert(key.clone()) {
-                    self.audit(now, "unrecognized_obligation", v.as_str(), format!("{} is on the account and was not created by Auto Earn", o.reference));
+                    self.audit(
+                        now,
+                        "unrecognized_obligation",
+                        v.as_str(),
+                        format!(
+                            "{} is on the account and was not created by Auto Earn",
+                            o.reference
+                        ),
+                    );
                 }
                 continue;
             };
-            let known = self.state.trades.values().find(|t| &t.rent_op == op).map(|t| (t.id.clone(), t.state, t.torn_down));
+            let known = self
+                .state
+                .trades
+                .values()
+                .find(|t| &t.rent_op == op)
+                .map(|t| (t.id.clone(), t.state, t.torn_down));
             // A rental still running for a trade of ours that already ended,
             // or labeled as this node's and matching no trade, is stranded.
             // Another node's rental on a shared account is not ours to end.
@@ -694,14 +894,30 @@ impl Broker {
             let reference = o.reference.clone();
             let sweep_op = format!("sweep:{op}");
             let live = self.settings.routes.live;
-            match call_venue(&mut self.venues, v, now, live, |a, cx| a.withdraw(cx, MarketSide::Demand, &reference, &sweep_op)) {
+            match call_venue(&mut self.venues, v, now, live, |a, cx| {
+                a.withdraw(cx, MarketSide::Demand, &reference, &sweep_op)
+            }) {
                 Ok(w) if w.confirmed => {
-                    self.audit(now, "orphan_swept", v.as_str(), format!("{reference} (from {op}) terminated"));
+                    self.audit(
+                        now,
+                        "orphan_swept",
+                        v.as_str(),
+                        format!("{reference} (from {op}) terminated"),
+                    );
                 }
                 Ok(_) => self.audit(now, "orphan_sweep_pending", v.as_str(), reference.clone()),
-                Err(e) => self.audit(now, "orphan_sweep_failed", v.as_str(), format!("{reference}: {}", e.code())),
+                Err(e) => self.audit(
+                    now,
+                    "orphan_sweep_failed",
+                    v.as_str(),
+                    format!("{reference}: {}", e.code()),
+                ),
             }
-            self.alert_once(&format!("orphan:{v}:{reference}"), now, format!("{v}: stranded rental {reference} found and terminated"));
+            self.alert_once(
+                &format!("orphan:{v}:{reference}"),
+                now,
+                format!("{v}: stranded rental {reference} found and terminated"),
+            );
         }
     }
 
@@ -716,16 +932,30 @@ impl Broker {
                 | (MarketSide::Supply, ExternalReceiptKind::Held)
                 | (MarketSide::Supply, ExternalReceiptKind::Reward) => {
                     let route = RouteKey::new(Venue::C0mpute, v);
-                    let export = self.state.export_refs.get(&format!("{v}:{}", r.reference)).cloned();
+                    let export = self
+                        .state
+                        .export_refs
+                        .get(&format!("{v}:{}", r.reference))
+                        .cloned();
                     let resource = export.as_ref().map(|e| e.0.clone()).unwrap_or_default();
                     let cash = r.kind == ExternalReceiptKind::Earning && r.usd.is_some();
-                    let gross = if r.kind == ExternalReceiptKind::Reward { 0 } else { r.usd.unwrap_or(0) as i64 };
-                    let commission = bps_floor(gross as u64, self.settings.commission_bps.get(&v).copied().unwrap_or(0)) as i64;
+                    let gross = if r.kind == ExternalReceiptKind::Reward {
+                        0
+                    } else {
+                        r.usd.unwrap_or(0) as i64
+                    };
+                    let commission = bps_floor(
+                        gross as u64,
+                        self.settings.commission_bps.get(&v).copied().unwrap_or(0),
+                    ) as i64;
                     let fee = bps_floor(gross as u64, self.settings.export_fee_bps) as i64;
                     let cost = match (&self.settings.costs, r.billable_secs) {
                         (Some(c), secs) if secs > 0 && r.kind == ExternalReceiptKind::Earning => {
-                            let hour = ((r.at + self.settings.zone.offset_at(r.at)).rem_euclid(86_400) / 3600) as u8;
-                            (c.run_cost_per_hour(hour, 1) as u128 * secs as u128).div_ceil(3600) as i64
+                            let hour = ((r.at + self.settings.zone.offset_at(r.at))
+                                .rem_euclid(86_400)
+                                / 3600) as u8;
+                            (c.run_cost_per_hour(hour, 1) as u128 * secs as u128).div_ceil(3600)
+                                as i64
                         }
                         _ => 0,
                     };
@@ -768,14 +998,27 @@ impl Broker {
                         self.audit(now, "receipt_refused", v.as_str(), e.to_string());
                     }
                     if let Some(p) = &r.payout_ref {
-                        self.state.awaiting_payout.entry(format!("{v}:{p}")).or_default().push(key.clone());
+                        self.state
+                            .awaiting_payout
+                            .entry(format!("{v}:{p}"))
+                            .or_default()
+                            .push(key.clone());
                     }
                 }
                 (MarketSide::Supply, ExternalReceiptKind::Payout) => {
                     let ids = self.state.awaiting_payout.remove(&key).unwrap_or_default();
-                    let payout = Payout { id: key.clone(), market: v, at: r.at, usd: r.usd.unwrap_or(0) as i64, receipt_ids: ids };
+                    let payout = Payout {
+                        id: key.clone(),
+                        market: v,
+                        at: r.at,
+                        usd: r.usd.unwrap_or(0) as i64,
+                        receipt_ids: ids,
+                    };
                     for id in &payout.receipt_ids {
-                        let _ = self.state.earnings.advance(id, ReceiptStatus::Confirmed, now);
+                        let _ = self
+                            .state
+                            .earnings
+                            .advance(id, ReceiptStatus::Confirmed, now);
                     }
                     match self.state.earnings.link_payout(payout) {
                         Ok(_) => self.audit(now, "payout_reconciled", v.as_str(), r.id.clone()),
@@ -785,13 +1028,22 @@ impl Broker {
                 (_, ExternalReceiptKind::Reversal) => {
                     let target = format!("{v}:{}", r.reference);
                     match self.state.earnings.reverse(&target, &key, now) {
-                        Ok(_) => self.audit(now, "receipt_reversed", v.as_str(), r.reference.clone()),
+                        Ok(_) => {
+                            self.audit(now, "receipt_reversed", v.as_str(), r.reference.clone())
+                        }
                         Err(e) => self.audit(now, "reversal_unmatched", v.as_str(), e.to_string()),
                     }
                 }
-                (MarketSide::Demand, ExternalReceiptKind::Charge) => self.ingest_charge(v, &r, &key, now),
+                (MarketSide::Demand, ExternalReceiptKind::Charge) => {
+                    self.ingest_charge(v, &r, &key, now)
+                }
                 _ => {
-                    self.audit(now, "receipt_ignored", v.as_str(), format!("{:?} {}", r.kind, r.id));
+                    self.audit(
+                        now,
+                        "receipt_ignored",
+                        v.as_str(),
+                        format!("{:?} {}", r.kind, r.id),
+                    );
                 }
             }
         }
@@ -799,17 +1051,38 @@ impl Broker {
 
     fn ingest_charge(&mut self, v: Venue, r: &ExternalReceipt, key: &str, now: i64) {
         let amount = r.usd.unwrap_or(0);
-        let trade = self.state.trades.values().find(|t| t.supplier_ref.as_deref() == Some(r.reference.as_str())).map(|t| t.id.clone());
+        let trade = self
+            .state
+            .trades
+            .values()
+            .find(|t| t.supplier_ref.as_deref() == Some(r.reference.as_str()))
+            .map(|t| t.id.clone());
         let Some(tid) = trade else {
             // A charge no trade explains is still real spend.
-            self.budget.post_unreserved(key, amount, r.at, "charge with no matching trade", now);
-            self.alert_once(&format!("charge:{key}"), now, format!("{v}: charge {} matches no trade", r.id));
+            self.budget
+                .post_unreserved(key, amount, r.at, "charge with no matching trade", now);
+            self.alert_once(
+                &format!("charge:{key}"),
+                now,
+                format!("{v}: charge {} matches no trade", r.id),
+            );
             return;
         };
         let (terminal, rent_op, reserved_at, receipt_id, route) = {
             let t = &self.state.trades[&tid];
-            let reserved_at = t.history.iter().find(|h| h.to == TradeState::Reserved).map(|h| h.at).unwrap_or(r.at);
-            (t.state.is_terminal(), t.rent_op.clone(), reserved_at, t.receipt_id.clone(), t.plan.route)
+            let reserved_at = t
+                .history
+                .iter()
+                .find(|h| h.to == TradeState::Reserved)
+                .map(|h| h.at)
+                .unwrap_or(r.at);
+            (
+                t.state.is_terminal(),
+                t.rent_op.clone(),
+                reserved_at,
+                t.receipt_id.clone(),
+                t.plan.route,
+            )
         };
         if !terminal {
             if let Err(e) = self.budget.post(&rent_op, key, amount, None, now) {
@@ -822,7 +1095,8 @@ impl Broker {
         }
         // A late invoice after the trade closed: it keeps the trade's original
         // budget period, and the earnings get a compensating entry.
-        self.budget.post_unreserved(key, amount, reserved_at, "late invoice", now);
+        self.budget
+            .post_unreserved(key, amount, reserved_at, "late invoice", now);
         if let Some(t) = self.state.trades.get_mut(&tid) {
             t.supplier_charged += amount;
         }
@@ -840,8 +1114,20 @@ impl Broker {
             c.updated_at = now;
             let _ = self.state.earnings.record(c);
         }
-        self.audit(now, "late_invoice", &tid, format!("{route}: {} posted to the trade's original period", crate::money::format_usd(amount)));
-        self.alert_once(&format!("late:{key}"), now, format!("{v}: late charge on closed trade {tid}"));
+        self.audit(
+            now,
+            "late_invoice",
+            &tid,
+            format!(
+                "{route}: {} posted to the trade's original period",
+                crate::money::format_usd(amount)
+            ),
+        );
+        self.alert_once(
+            &format!("late:{key}"),
+            now,
+            format!("{v}: late charge on closed trade {tid}"),
+        );
     }
 
     // ---- exports ---------------------------------------------------------
@@ -849,7 +1135,11 @@ impl Broker {
     fn external_request(spec: &ResourceSpec, hours: u64) -> QuoteRequest {
         QuoteRequest {
             side: MarketSide::Supply,
-            gpus: if spec.kind == ResourceKind::Gpu || spec.kind == ResourceKind::Host { 1 } else { 0 },
+            gpus: if spec.kind == ResourceKind::Gpu || spec.kind == ResourceKind::Host {
+                1
+            } else {
+                0
+            },
             min_vram_mib: spec.vram_mib,
             cpu_cores: (spec.cpu_milli / 1000) as u32,
             ram_mib: spec.ram_mib,
@@ -869,7 +1159,9 @@ impl Broker {
         if let Some(nv) = input.native.get(&spec.id) {
             out.push(Candidate {
                 route: native_route(),
-                pricing: Pricing::Native { rate_per_hour: nv.rate_per_hour },
+                pricing: Pricing::Native {
+                    rate_per_hour: nv.rate_per_hour,
+                },
                 utilization_bps: nv.utilization_bps,
                 external_commission_bps: 0,
                 c0mpute_fee_bps: NATIVE_FEE_BPS,
@@ -882,7 +1174,12 @@ impl Broker {
                 blocked: None,
             });
         }
-        let consented = self.settings.consent.get(&spec.id).cloned().unwrap_or_default();
+        let consented = self
+            .settings
+            .consent
+            .get(&spec.id)
+            .cloned()
+            .unwrap_or_default();
         for v in consented {
             let route = RouteKey::new(Venue::C0mpute, v);
             let act = activation(route, &self.settings.routes, &self.settings.qualifications);
@@ -891,12 +1188,20 @@ impl Broker {
                 blocked = Some("stopped".to_string());
             } else if act.mode == RouteMode::Off {
                 blocked = act.reasons.first().map(|r| r.code().to_string());
+            } else if !self.adapter_can(v, MarketSide::Supply, crate::adapter::Operation::Publish) {
+                // The provider documents no way to list or price from outside.
+                blocked = Some(crate::venue::Reason::AdapterBlocked.code().to_string());
             } else if let Err(why) = self.venue_may_work(v) {
                 blocked = Some(why);
             } else if input.clock_drift {
                 blocked = Some("clock_drift".to_string());
             }
-            let mut pricing = Pricing::Configurable { tick: CENT, peer_ask: None, fill_at_or_below_peer_bps: 0, fill_above_peer_bps: 0 };
+            let mut pricing = Pricing::Configurable {
+                tick: CENT,
+                peer_ask: None,
+                fill_at_or_below_peer_bps: 0,
+                fill_above_peer_bps: 0,
+            };
             let mut quote_at = now;
             let mut cash = true;
             if blocked.is_none() {
@@ -910,7 +1215,9 @@ impl Broker {
                                 blocked = Some("fx_stale".to_string());
                             }
                             pricing = if q.fixed_reward {
-                                Pricing::FixedReward { rate_per_hour: q.price_per_hour }
+                                Pricing::FixedReward {
+                                    rate_per_hour: q.price_per_hour,
+                                }
                             } else {
                                 Pricing::Configurable {
                                     tick: CENT,
@@ -946,7 +1253,12 @@ impl Broker {
 
     fn run_exports(&mut self, input: &TickInput, decisions: &mut Vec<Decision>) {
         let now = input.now;
-        let ids: Vec<String> = self.state.resources.all().map(|r| r.spec.id.clone()).collect();
+        let ids: Vec<String> = self
+            .state
+            .resources
+            .all()
+            .map(|r| r.spec.id.clone())
+            .collect();
         for id in ids {
             let Some(res) = self.state.resources.get(&id).cloned() else {
                 continue;
@@ -972,13 +1284,30 @@ impl Broker {
             if res.state == ResourceState::Quarantined {
                 continue;
             }
-            let native_busy = res.owner.as_ref().map(|o| o.venue == Venue::C0mpute).unwrap_or(false) && res.state != ResourceState::Free;
+            let native_busy = res
+                .owner
+                .as_ref()
+                .map(|o| o.venue == Venue::C0mpute)
+                .unwrap_or(false)
+                && res.state != ResourceState::Free;
             if native_busy {
                 continue;
             }
             if self.settings.costs.is_none() {
-                if !self.settings.consent.get(&id).map(|c| c.is_empty()).unwrap_or(true) {
-                    self.alert_once(&format!("costs:{id}"), now, format!("{id}: cost inputs are missing, so it is not eligible for any market"));
+                if !self
+                    .settings
+                    .consent
+                    .get(&id)
+                    .map(|c| c.is_empty())
+                    .unwrap_or(true)
+                {
+                    self.alert_once(
+                        &format!("costs:{id}"),
+                        now,
+                        format!(
+                            "{id}: cost inputs are missing, so it is not eligible for any market"
+                        ),
+                    );
                 }
                 continue;
             }
@@ -994,13 +1323,29 @@ impl Broker {
             });
             let policy = self.settings.decision.clone();
             let mut memory = self.state.memory.remove(&id).unwrap_or_default();
-            let mut d = decide(&id, &candidates, current.as_ref(), &mut memory, &policy, now);
+            let mut d = decide(
+                &id,
+                &candidates,
+                current.as_ref(),
+                &mut memory,
+                &policy,
+                now,
+            );
             self.state.memory.insert(id.clone(), memory);
             // The operator's minimum payout is a second floor under any ask.
             if let Some(min) = self.settings.min_payout.get(&id).copied() {
                 match &mut d.action {
-                    Action::Offer { ask_per_hour: Some(a), .. } | Action::Switch { ask_per_hour: Some(a), .. } => *a = (*a).max(min),
-                    Action::Reprice { ask_per_hour, .. } => *ask_per_hour = (*ask_per_hour).max(min),
+                    Action::Offer {
+                        ask_per_hour: Some(a),
+                        ..
+                    }
+                    | Action::Switch {
+                        ask_per_hour: Some(a),
+                        ..
+                    } => *a = (*a).max(min),
+                    Action::Reprice { ask_per_hour, .. } => {
+                        *ask_per_hour = (*ask_per_hour).max(min)
+                    }
                     _ => {}
                 }
             }
@@ -1012,12 +1357,20 @@ impl Broker {
     fn execute(&mut self, id: &str, d: &Decision, now: i64) {
         match &d.action {
             Action::Idle | Action::Keep { .. } => {}
-            Action::Offer { route, ask_per_hour } => self.publish_export(id, *route, *ask_per_hour, now),
-            Action::Reprice { route, ask_per_hour } => self.reprice_export(id, *route, *ask_per_hour, now),
+            Action::Offer {
+                route,
+                ask_per_hour,
+            } => self.publish_export(id, *route, *ask_per_hour, now),
+            Action::Reprice {
+                route,
+                ask_per_hour,
+            } => self.reprice_export(id, *route, *ask_per_hour, now),
             Action::Withdraw { .. } => {
                 self.withdraw_export(id, now, &d.reason);
             }
-            Action::Switch { to, ask_per_hour, .. } => {
+            Action::Switch {
+                to, ask_per_hour, ..
+            } => {
                 // Leave the current venue first; the new offer goes out only
                 // once the withdrawal is confirmed and the resource is free.
                 if self.withdraw_export(id, now, "switch") == WithdrawOutcome::Freed {
@@ -1028,7 +1381,11 @@ impl Broker {
     }
 
     fn external_id(&self, v: Venue, id: &str) -> String {
-        self.settings.external_ids.get(&(v, id.to_string())).cloned().unwrap_or_else(|| id.to_string())
+        self.settings
+            .external_ids
+            .get(&(v, id.to_string()))
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
     }
 
     fn intent_for(&self, v: Venue, id: &str, ask: Option<Micros>, now: i64, op_id: &str) -> Intent {
@@ -1045,7 +1402,12 @@ impl Broker {
     }
 
     fn publish_export(&mut self, id: &str, route: RouteKey, ask: Option<Micros>, now: i64) {
-        let offer = |shadow: bool, phase: ExportPhase, reference: Option<String>, op_id: &str, end_at: i64, unconfirmed: bool| ExportOffer {
+        let offer = |shadow: bool,
+                     phase: ExportPhase,
+                     reference: Option<String>,
+                     op_id: &str,
+                     end_at: i64,
+                     unconfirmed: bool| ExportOffer {
             resource: id.to_string(),
             route,
             reference,
@@ -1060,7 +1422,10 @@ impl Broker {
         if route == native_route() {
             // Native work goes through the existing scheduler. This only
             // records the stance, so a later switch can be measured against it.
-            self.state.exports.insert(id.to_string(), offer(true, ExportPhase::Offered, None, "native", now, false));
+            self.state.exports.insert(
+                id.to_string(),
+                offer(true, ExportPhase::Offered, None, "native", now, false),
+            );
             return;
         }
         let v = route.dst;
@@ -1070,15 +1435,39 @@ impl Broker {
         if self.mode(route) != RouteMode::Live {
             let plan = call_venue(&mut self.venues, v, now, false, |a, _cx| a.plan(&intent));
             let detail = match plan {
-                Ok(calls) => calls.iter().map(|c| c.signature()).collect::<Vec<_>>().join(" && "),
+                Ok(calls) => calls
+                    .iter()
+                    .map(|c| c.signature())
+                    .collect::<Vec<_>>()
+                    .join(" && "),
                 Err(e) => format!("no plan: {}", e.code()),
             };
-            self.audit(now, "shadow_publish", id, format!("{route} ask {:?}: {detail}", ask));
-            self.state.exports.insert(id.to_string(), offer(true, ExportPhase::Offered, None, &op_id, intent.end_at, false));
+            self.audit(
+                now,
+                "shadow_publish",
+                id,
+                format!("{route} ask {:?}: {detail}", ask),
+            );
+            self.state.exports.insert(
+                id.to_string(),
+                offer(
+                    true,
+                    ExportPhase::Offered,
+                    None,
+                    &op_id,
+                    intent.end_at,
+                    false,
+                ),
+            );
             return;
         }
         let Some(fence) = self.fence.clone() else {
-            self.audit(now, "publish_skipped", id, "no budget authority: a fenced-out daemon creates no obligations".to_string());
+            self.audit(
+                now,
+                "publish_skipped",
+                id,
+                "no budget authority: a fenced-out daemon creates no obligations".to_string(),
+            );
             return;
         };
         let collateral = self.settings.collateral.get(&v).copied().unwrap_or(0);
@@ -1093,35 +1482,111 @@ impl Broker {
                 available_cash: self.cash,
             };
             if let Err(r) = self.budget.reserve(&req, &fence, now) {
-                self.audit(now, "publish_refused", id, format!("{route}: collateral: {}", r.code()));
+                self.audit(
+                    now,
+                    "publish_refused",
+                    id,
+                    format!("{route}: collateral: {}", r.code()),
+                );
                 return;
             }
         }
-        if !self.step_resource(id, ResourceState::Reserved, None, &op_id, now, "reserved for an external offer") {
+        if !self.step_resource(
+            id,
+            ResourceState::Reserved,
+            None,
+            &op_id,
+            now,
+            "reserved for an external offer",
+        ) {
             return;
         }
         // The intent is on record before the external write.
-        self.audit(now, "intent", id, format!("{op_id}: publish on {route} at {:?}", ask));
-        match call_venue(&mut self.venues, v, now, true, |a, cx| a.publish(cx, &intent)) {
+        self.audit(
+            now,
+            "intent",
+            id,
+            format!("{op_id}: publish on {route} at {:?}", ask),
+        );
+        match call_venue(&mut self.venues, v, now, true, |a, cx| {
+            a.publish(cx, &intent)
+        }) {
             Ok(p) => {
-                let owner = Owner { venue: v, route, reference: p.reference.clone(), op_id: op_id.clone() };
-                self.state.export_refs.insert(format!("{v}:{}", p.reference), (id.to_string(), op_id.clone()));
-                self.step_resource(id, ResourceState::Offered, Some(owner), &op_id, now, "offer published");
+                let owner = Owner {
+                    venue: v,
+                    route,
+                    reference: p.reference.clone(),
+                    op_id: op_id.clone(),
+                };
+                self.state.export_refs.insert(
+                    format!("{v}:{}", p.reference),
+                    (id.to_string(), op_id.clone()),
+                );
+                self.step_resource(
+                    id,
+                    ResourceState::Offered,
+                    Some(owner),
+                    &op_id,
+                    now,
+                    "offer published",
+                );
                 if !p.verified {
-                    self.audit(now, "delayed_confirmation", id, format!("{route}: publish not yet readable on the provider"));
+                    self.audit(
+                        now,
+                        "delayed_confirmation",
+                        id,
+                        format!("{route}: publish not yet readable on the provider"),
+                    );
                 }
-                self.state.exports.insert(id.to_string(), offer(false, ExportPhase::Offered, Some(p.reference), &op_id, intent.end_at, !p.verified));
+                self.state.exports.insert(
+                    id.to_string(),
+                    offer(
+                        false,
+                        ExportPhase::Offered,
+                        Some(p.reference),
+                        &op_id,
+                        intent.end_at,
+                        !p.verified,
+                    ),
+                );
                 self.audit(now, "export_published", id, format!("{route} at {:?}", ask));
             }
             Err(e) if e.is_uncertain() => {
-                self.step_resource(id, ResourceState::Quarantined, None, &op_id, now, "publish outcome unknown");
-                self.state.exports.insert(id.to_string(), offer(false, ExportPhase::PublishUncertain, None, &op_id, intent.end_at, true));
-                self.audit(now, "publish_uncertain", id, format!("{route}: {}; will reconcile before any retry", e.code()));
+                self.step_resource(
+                    id,
+                    ResourceState::Quarantined,
+                    None,
+                    &op_id,
+                    now,
+                    "publish outcome unknown",
+                );
+                self.state.exports.insert(
+                    id.to_string(),
+                    offer(
+                        false,
+                        ExportPhase::PublishUncertain,
+                        None,
+                        &op_id,
+                        intent.end_at,
+                        true,
+                    ),
+                );
+                self.audit(
+                    now,
+                    "publish_uncertain",
+                    id,
+                    format!("{route}: {}; will reconcile before any retry", e.code()),
+                );
             }
             Err(e) => {
                 self.step_resource(id, ResourceState::Free, None, &op_id, now, "publish failed");
                 if collateral > 0 {
-                    let _ = self.budget.release(&op_id, ReleaseEvidence::ConfirmedNotCreated, &fence, now);
+                    let _ = self.budget.release(
+                        &op_id,
+                        ReleaseEvidence::ConfirmedNotCreated,
+                        &fence,
+                        now,
+                    );
                 }
                 self.audit(now, "publish_failed", id, format!("{route}: {}", e.code()));
                 if e.is_transient() {
@@ -1137,25 +1602,51 @@ impl Broker {
         };
         let v = ex.route.dst;
         let op = ex.op_id.clone();
-        match call_venue(&mut self.venues, v, now, false, |a, cx| a.reconcile(cx, MarketSide::Supply, &op)) {
+        match call_venue(&mut self.venues, v, now, false, |a, cx| {
+            a.reconcile(cx, MarketSide::Supply, &op)
+        }) {
             Ok(r) if r.exists => {
                 let reference = r.reference.unwrap_or_default();
-                let owner = Owner { venue: v, route: ex.route, reference: reference.clone(), op_id: op.clone() };
-                self.step_resource(id, ResourceState::Offered, Some(owner), &op, now, "reconciled: the offer exists");
+                let owner = Owner {
+                    venue: v,
+                    route: ex.route,
+                    reference: reference.clone(),
+                    op_id: op.clone(),
+                };
+                self.step_resource(
+                    id,
+                    ResourceState::Offered,
+                    Some(owner),
+                    &op,
+                    now,
+                    "reconciled: the offer exists",
+                );
                 if let Some(e) = self.state.exports.get_mut(id) {
                     e.phase = ExportPhase::Offered;
                     e.reference = Some(reference);
                     e.unconfirmed_write = false;
                 }
-                self.audit(now, "publish_reconciled", id, "the provider holds the offer; no second one is sent".to_string());
+                self.audit(
+                    now,
+                    "publish_reconciled",
+                    id,
+                    "the provider holds the offer; no second one is sent".to_string(),
+                );
             }
             Ok(_) => {
                 self.release_resource(id, now, "reconciled: no offer was created");
                 self.state.exports.remove(id);
                 if let Some(f) = self.fence.clone() {
-                    let _ = self.budget.release(&op, ReleaseEvidence::ConfirmedNotCreated, &f, now);
+                    let _ = self
+                        .budget
+                        .release(&op, ReleaseEvidence::ConfirmedNotCreated, &f, now);
                 }
-                self.audit(now, "publish_reconciled", id, "the provider holds nothing for this operation".to_string());
+                self.audit(
+                    now,
+                    "publish_reconciled",
+                    id,
+                    "the provider holds nothing for this operation".to_string(),
+                );
             }
             Err(e) => self.audit(now, "reconcile_pending", id, e.code().to_string()),
         }
@@ -1169,23 +1660,40 @@ impl Broker {
             if let Some(e) = self.state.exports.get_mut(id) {
                 e.ask_per_hour = Some(ask);
             }
-            self.audit(now, "shadow_reprice", id, format!("{route} to {}", crate::money::format_usd(ask)));
+            self.audit(
+                now,
+                "shadow_reprice",
+                id,
+                format!("{route} to {}", crate::money::format_usd(ask)),
+            );
             return;
         }
         let (Some(reference), ExportPhase::Offered) = (ex.reference.clone(), ex.phase) else {
             return;
         };
         let intent = self.intent_for(route.dst, id, Some(ask), now, &ex.op_id);
-        match call_venue(&mut self.venues, route.dst, now, true, |a, cx| a.amend(cx, &reference, &intent)) {
+        match call_venue(&mut self.venues, route.dst, now, true, |a, cx| {
+            a.amend(cx, &reference, &intent)
+        }) {
             Ok(p) => {
                 if let Some(e) = self.state.exports.get_mut(id) {
                     e.ask_per_hour = Some(ask);
                     e.unconfirmed_write = !p.verified;
                 }
                 if !p.verified {
-                    self.audit(now, "delayed_confirmation", id, format!("{route}: new price not yet readable on the provider"));
+                    self.audit(
+                        now,
+                        "delayed_confirmation",
+                        id,
+                        format!("{route}: new price not yet readable on the provider"),
+                    );
                 }
-                self.audit(now, "export_repriced", id, format!("{route} to {}", crate::money::format_usd(ask)));
+                self.audit(
+                    now,
+                    "export_repriced",
+                    id,
+                    format!("{route} to {}", crate::money::format_usd(ask)),
+                );
             }
             Err(e) => {
                 // The old ask stays on record, so the next pass decides the
@@ -1218,22 +1726,42 @@ impl Broker {
         };
         let v = ex.route.dst;
         let op = format!("{}:withdraw", ex.op_id);
-        match call_venue(&mut self.venues, v, now, true, |a, cx| a.withdraw(cx, MarketSide::Supply, &reference, &op)) {
+        match call_venue(&mut self.venues, v, now, true, |a, cx| {
+            a.withdraw(cx, MarketSide::Supply, &reference, &op)
+        }) {
             Ok(w) => {
                 if let Some(award) = w.late_award {
-                    let owner = Owner { venue: v, route: ex.route, reference: award.clone(), op_id: ex.op_id.clone() };
+                    let owner = Owner {
+                        venue: v,
+                        route: ex.route,
+                        reference: award.clone(),
+                        op_id: ex.op_id.clone(),
+                    };
                     self.commit_resource(id, owner, now, "late award found on withdrawal");
                     if let Some(e) = self.state.exports.get_mut(id) {
                         e.phase = ExportPhase::Committed;
                         e.reference = Some(award.clone());
                     }
-                    self.audit(now, "late_award", id, format!("{}: {award} was awarded before the withdrawal took effect", ex.route));
+                    self.audit(
+                        now,
+                        "late_award",
+                        id,
+                        format!(
+                            "{}: {award} was awarded before the withdrawal took effect",
+                            ex.route
+                        ),
+                    );
                     WithdrawOutcome::LateAward
                 } else if w.confirmed {
                     self.release_resource(id, now, "offer withdrawn");
                     self.state.exports.remove(id);
                     if let Some(f) = self.fence.clone() {
-                        let _ = self.budget.release(&ex.op_id, ReleaseEvidence::ConfirmedCancelled, &f, now);
+                        let _ = self.budget.release(
+                            &ex.op_id,
+                            ReleaseEvidence::ConfirmedCancelled,
+                            &f,
+                            now,
+                        );
                     }
                     self.audit(now, "export_withdrawn", id, format!("{} ({why})", ex.route));
                     WithdrawOutcome::Freed
@@ -1249,7 +1777,12 @@ impl Broker {
                 if let Some(x) = self.state.exports.get_mut(id) {
                     x.phase = ExportPhase::Withdrawing;
                 }
-                self.audit(now, "withdraw_failed", id, format!("{}: {}", ex.route, e.code()));
+                self.audit(
+                    now,
+                    "withdraw_failed",
+                    id,
+                    format!("{}: {}", ex.route, e.code()),
+                );
                 if e.is_transient() {
                     self.venue_failed(v, now, e.code(), &e.to_string(), retry_after(&e));
                 }
@@ -1265,44 +1798,83 @@ impl Broker {
     /// no late award exists.
     pub fn native_request(&mut self, id: &str, job: &str, now: i64) -> NativeAnswer {
         let Some(res) = self.state.resources.get(id).cloned() else {
-            return NativeAnswer::Unavailable { reason: "unknown_resource".to_string() };
+            return NativeAnswer::Unavailable {
+                reason: "unknown_resource".to_string(),
+            };
         };
-        let owner = Owner { venue: Venue::C0mpute, route: native_route(), reference: job.to_string(), op_id: format!("native:{job}") };
+        let owner = Owner {
+            venue: Venue::C0mpute,
+            route: native_route(),
+            reference: job.to_string(),
+            op_id: format!("native:{job}"),
+        };
         match res.state {
             ResourceState::Free => {
-                if self.state.exports.get(id).map(|e| e.shadow).unwrap_or(false) {
+                if self
+                    .state
+                    .exports
+                    .get(id)
+                    .map(|e| e.shadow)
+                    .unwrap_or(false)
+                {
                     self.state.exports.remove(id);
                 }
                 if self.commit_resource(id, owner, now, "native job") {
                     self.audit(now, "native_assigned", id, job.to_string());
                     NativeAnswer::Assigned
                 } else {
-                    NativeAnswer::Unavailable { reason: "busy".to_string() }
+                    NativeAnswer::Unavailable {
+                        reason: "busy".to_string(),
+                    }
                 }
             }
             ResourceState::Offered => match self.withdraw_export(id, now, "native job arrived") {
                 WithdrawOutcome::Freed => {
                     if self.commit_resource(id, owner, now, "native job") {
-                        self.audit(now, "native_assigned", id, format!("{job} after confirmed withdrawal"));
+                        self.audit(
+                            now,
+                            "native_assigned",
+                            id,
+                            format!("{job} after confirmed withdrawal"),
+                        );
                         NativeAnswer::Assigned
                     } else {
-                        NativeAnswer::Unavailable { reason: "busy".to_string() }
+                        NativeAnswer::Unavailable {
+                            reason: "busy".to_string(),
+                        }
                     }
                 }
-                WithdrawOutcome::LateAward => NativeAnswer::Unavailable { reason: "external_award_binding".to_string() },
-                WithdrawOutcome::Pending => NativeAnswer::Unavailable { reason: "withdrawal_unconfirmed".to_string() },
+                WithdrawOutcome::LateAward => NativeAnswer::Unavailable {
+                    reason: "external_award_binding".to_string(),
+                },
+                WithdrawOutcome::Pending => NativeAnswer::Unavailable {
+                    reason: "withdrawal_unconfirmed".to_string(),
+                },
             },
-            ResourceState::Quarantined => NativeAnswer::Unavailable { reason: "state_unknown".to_string() },
+            ResourceState::Quarantined => NativeAnswer::Unavailable {
+                reason: "state_unknown".to_string(),
+            },
             _ => {
-                let reason = if res.owner.as_ref().map(|o| o.venue) == Some(Venue::C0mpute) { "busy_native" } else { "external_commitment" };
-                NativeAnswer::Unavailable { reason: reason.to_string() }
+                let reason = if res.owner.as_ref().map(|o| o.venue) == Some(Venue::C0mpute) {
+                    "busy_native"
+                } else {
+                    "external_commitment"
+                };
+                NativeAnswer::Unavailable {
+                    reason: reason.to_string(),
+                }
             }
         }
     }
 
     /// The native job on this resource ended.
     pub fn native_done(&mut self, id: &str, now: i64) {
-        let native = self.state.resources.get(id).and_then(|r| r.owner.as_ref().map(|o| o.venue)) == Some(Venue::C0mpute);
+        let native = self
+            .state
+            .resources
+            .get(id)
+            .and_then(|r| r.owner.as_ref().map(|o| o.venue))
+            == Some(Venue::C0mpute);
         if native {
             self.release_resource(id, now, "native job ended");
             self.state.memory.remove(id);
@@ -1313,7 +1885,12 @@ impl Broker {
 
     /// Backed demand asks for capacity. `native_price` is the best native
     /// offer for the same job, if one exists.
-    pub fn submit_demand(&mut self, demand: Demand, native_price: Option<Micros>, input: &TickInput) -> DemandAnswer {
+    pub fn submit_demand(
+        &mut self,
+        demand: Demand,
+        native_price: Option<Micros>,
+        input: &TickInput,
+    ) -> DemandAnswer {
         let now = input.now;
         let mut reasons: Vec<(String, String)> = Vec::new();
         let no_fill = |me: &mut Self, reasons: Vec<(String, String)>| {
@@ -1348,7 +1925,12 @@ impl Broker {
         // Native wins a tie: an equal or cheaper native offer keeps the job local.
         if let Some(p) = native_price {
             if p <= demand.accepted_price {
-                self.audit(now, "native_preferred", &demand.id, format!("native {} <= external {}", p, demand.accepted_price));
+                self.audit(
+                    now,
+                    "native_preferred",
+                    &demand.id,
+                    format!("native {} <= external {}", p, demand.accepted_price),
+                );
                 return DemandAnswer::NativePreferred;
             }
         }
@@ -1366,6 +1948,10 @@ impl Broker {
                 }
                 continue;
             }
+            if !self.adapter_can(src, MarketSide::Demand, crate::adapter::Operation::Publish) {
+                reasons.push((route.to_string(), crate::venue::Reason::AdapterBlocked.code().to_string()));
+                continue;
+            }
             if let Err(why) = self.venue_may_work(src) {
                 reasons.push((route.to_string(), why));
                 continue;
@@ -1379,13 +1965,14 @@ impl Broker {
                 disk_gb: 0,
                 hours: demand.hours,
             };
-            let quotes = match call_venue(&mut self.venues, src, now, false, |a, cx| a.quote(cx, &req)) {
-                Ok(q) => q,
-                Err(e) => {
-                    reasons.push((route.to_string(), e.code().to_string()));
-                    continue;
-                }
-            };
+            let quotes =
+                match call_venue(&mut self.venues, src, now, false, |a, cx| a.quote(cx, &req)) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        reasons.push((route.to_string(), e.code().to_string()));
+                        continue;
+                    }
+                };
             if quotes.is_empty() {
                 reasons.push((route.to_string(), "no_supply".to_string()));
             }
@@ -1400,7 +1987,8 @@ impl Broker {
                         let better = match &best {
                             None => true,
                             Some((b, _, _)) => {
-                                (p.expected_net as i128) * (b.supplier_cost as i128) > (b.expected_net as i128) * (p.supplier_cost as i128)
+                                (p.expected_net as i128) * (b.supplier_cost as i128)
+                                    > (b.expected_net as i128) * (p.supplier_cost as i128)
                             }
                         };
                         if better {
@@ -1419,9 +2007,19 @@ impl Broker {
                 now,
                 "shadow_trade",
                 &demand.id,
-                format!("{}: would rent {} for {} and net {}", p.route, q.external_id, crate::money::format_usd(p.supplier_cost), crate::money::format_signed(p.expected_net)),
+                format!(
+                    "{}: would rent {} for {} and net {}",
+                    p.route,
+                    q.external_id,
+                    crate::money::format_usd(p.supplier_cost),
+                    crate::money::format_signed(p.expected_net)
+                ),
             );
-            return DemandAnswer::WouldMatch { route: p.route, expected_net: p.expected_net, supplier_cost: p.supplier_cost };
+            return DemandAnswer::WouldMatch {
+                route: p.route,
+                expected_net: p.expected_net,
+                supplier_cost: p.supplier_cost,
+            };
         }
         let seq = self.next_seq();
         let id = format!("trade-{}-{}", self.settings.node, seq);
@@ -1429,19 +2027,37 @@ impl Broker {
         let trade = Trade::new(&id, p, demand.clone(), q, now);
         self.state.brokered_jobs.insert(demand.id.clone());
         self.state.trades.insert(id.clone(), trade);
-        self.audit(now, "trade_matched", &id, format!("{route} for job {}", demand.id));
+        self.audit(
+            now,
+            "trade_matched",
+            &id,
+            format!("{route} for job {}", demand.id),
+        );
         self.step_trade(&id, input);
         // A trade that could not even be reserved is a no fill.
         if self.state.trades.get(&id).map(|t| t.state) == Some(TradeState::Unwound) {
-            let why = self.state.trades[&id].history.last().map(|h| h.note.clone()).unwrap_or_default();
+            let why = self.state.trades[&id]
+                .history
+                .last()
+                .map(|h| h.note.clone())
+                .unwrap_or_default();
             reasons.push((route.to_string(), why));
             return DemandAnswer::NoFill { reasons };
         }
-        DemandAnswer::Matched { trade_id: id, route }
+        DemandAnswer::Matched {
+            trade_id: id,
+            route,
+        }
     }
 
     fn step_trades(&mut self, input: &TickInput) {
-        let open: Vec<String> = self.state.trades.values().filter(|t| !t.state.is_terminal()).map(|t| t.id.clone()).collect();
+        let open: Vec<String> = self
+            .state
+            .trades
+            .values()
+            .filter(|t| !t.state.is_terminal())
+            .map(|t| t.id.clone())
+            .collect();
         for id in open {
             self.step_trade(&id, input);
         }
@@ -1451,7 +2067,13 @@ impl Broker {
         if let Some(t) = self.state.trades.get_mut(id) {
             if t.go(to, now, note) {
                 let seq = self.next_seq();
-                self.state.journal.push(AuditEvent { seq, at: now, kind: format!("trade_{}", to.as_str()), subject: id.to_string(), detail: note.to_string() });
+                self.state.journal.push(AuditEvent {
+                    seq,
+                    at: now,
+                    kind: format!("trade_{}", to.as_str()),
+                    subject: id.to_string(),
+                    detail: note.to_string(),
+                });
             }
         }
     }
@@ -1488,7 +2110,11 @@ impl Broker {
                     trade_id: t.id.clone(),
                     route: t.plan.route.to_string(),
                     node: self.settings.node.clone(),
-                    lines: vec![ChargeLine { at_utc: now, amount: t.plan.supplier_cost, kind: ChargeKind::Prepaid }],
+                    lines: vec![ChargeLine {
+                        at_utc: now,
+                        amount: t.plan.supplier_cost,
+                        kind: ChargeKind::Prepaid,
+                    }],
                     collateral: 0,
                     available_cash: self.cash,
                 };
@@ -1501,14 +2127,31 @@ impl Broker {
             }
             TradeState::Reserved => {
                 // Recheck both sides immediately before binding.
-                let hold_ok = t.demand.hold_ref.as_ref().map(|h| self.payments.hold_is_valid(h, t.demand.accepted_price, now)).unwrap_or(false);
+                let hold_ok = t
+                    .demand
+                    .hold_ref
+                    .as_ref()
+                    .map(|h| self.payments.hold_is_valid(h, t.demand.accepted_price, now))
+                    .unwrap_or(false);
                 if !hold_ok {
                     return self.abandon(id, now, "hold_invalid", Some(ReleaseEvidence::NeverSent));
                 }
-                let req = QuoteRequest { side: MarketSide::Demand, gpus: t.demand.gpus, min_vram_mib: t.demand.min_vram_mib, cpu_cores: 0, ram_mib: 0, disk_gb: 0, hours: t.demand.hours };
-                let quotes = match call_venue(&mut self.venues, src, now, false, |a, cx| a.quote(cx, &req)) {
+                let req = QuoteRequest {
+                    side: MarketSide::Demand,
+                    gpus: t.demand.gpus,
+                    min_vram_mib: t.demand.min_vram_mib,
+                    cpu_cores: 0,
+                    ram_mib: 0,
+                    disk_gb: 0,
+                    hours: t.demand.hours,
+                };
+                let quotes = match call_venue(&mut self.venues, src, now, false, |a, cx| {
+                    a.quote(cx, &req)
+                }) {
                     Ok(q) => q,
-                    Err(e) => return self.abandon(id, now, e.code(), Some(ReleaseEvidence::NeverSent)),
+                    Err(e) => {
+                        return self.abandon(id, now, e.code(), Some(ReleaseEvidence::NeverSent));
+                    }
                 };
                 // The same offer at today's price, else any other that still
                 // fits the buyer's accepted price and the amount already held.
@@ -1531,7 +2174,12 @@ impl Broker {
                     return self.abandon(id, now, &why, Some(ReleaseEvidence::NeverSent));
                 };
                 if q.external_id != t.quote.external_id {
-                    self.audit(now, "trade_rematched", id, format!("{} replaced by {}", t.quote.external_id, q.external_id));
+                    self.audit(
+                        now,
+                        "trade_rematched",
+                        id,
+                        format!("{} replaced by {}", t.quote.external_id, q.external_id),
+                    );
                 }
                 let intent = Intent {
                     side: MarketSide::Demand,
@@ -1544,48 +2192,100 @@ impl Broker {
                     workload: Some(t.demand.id.clone()),
                 };
                 if let Some(tr) = self.state.trades.get_mut(id) {
-                    tr.plan = crate::trade::TradePlan { supplier_cost: t.plan.supplier_cost, ..p.clone() };
+                    tr.plan = crate::trade::TradePlan {
+                        supplier_cost: t.plan.supplier_cost,
+                        ..p.clone()
+                    };
                     tr.quote = q.clone();
                 }
-                self.audit(now, "intent", id, format!("{}: rent {} until {}", t.rent_op, q.external_id, p.rent_until));
-                match call_venue(&mut self.venues, src, now, true, |a, cx| a.publish(cx, &intent)) {
+                self.audit(
+                    now,
+                    "intent",
+                    id,
+                    format!(
+                        "{}: rent {} until {}",
+                        t.rent_op, q.external_id, p.rent_until
+                    ),
+                );
+                match call_venue(&mut self.venues, src, now, true, |a, cx| {
+                    a.publish(cx, &intent)
+                }) {
                     Ok(pb) => {
                         let _ = self.budget.mark_confirmed(&t.rent_op, now);
                         if let Some(tr) = self.state.trades.get_mut(id) {
                             tr.supplier_ref = Some(pb.reference.clone());
                         }
-                        self.trade_go(id, TradeState::SupplierBound, now, &format!("rented {}", pb.reference));
+                        self.trade_go(
+                            id,
+                            TradeState::SupplierBound,
+                            now,
+                            &format!("rented {}", pb.reference),
+                        );
                     }
                     Err(e) if e.is_uncertain() => {
                         let _ = self.budget.mark_uncertain(&t.rent_op, now);
-                        self.trade_go(id, TradeState::SupplierUncertain, now, "rent call got no answer; hold kept");
+                        self.trade_go(
+                            id,
+                            TradeState::SupplierUncertain,
+                            now,
+                            "rent call got no answer; hold kept",
+                        );
                     }
-                    Err(e) => self.abandon(id, now, e.code(), Some(ReleaseEvidence::ConfirmedNotCreated)),
+                    Err(e) => self.abandon(
+                        id,
+                        now,
+                        e.code(),
+                        Some(ReleaseEvidence::ConfirmedNotCreated),
+                    ),
                 }
             }
             TradeState::SupplierUncertain => {
                 let op = t.rent_op.clone();
-                match call_venue(&mut self.venues, src, now, false, |a, cx| a.reconcile(cx, MarketSide::Demand, &op)) {
+                match call_venue(&mut self.venues, src, now, false, |a, cx| {
+                    a.reconcile(cx, MarketSide::Demand, &op)
+                }) {
                     Ok(r) if r.exists => {
                         let _ = self.budget.mark_confirmed(&t.rent_op, now);
                         if let Some(tr) = self.state.trades.get_mut(id) {
                             tr.supplier_ref = r.reference.clone();
                         }
-                        self.trade_go(id, TradeState::SupplierBound, now, "reconciled: the rental exists; no second one is funded");
+                        self.trade_go(
+                            id,
+                            TradeState::SupplierBound,
+                            now,
+                            "reconciled: the rental exists; no second one is funded",
+                        );
                     }
-                    Ok(_) => self.abandon(id, now, "reconciled_not_created", Some(ReleaseEvidence::ConfirmedNotCreated)),
+                    Ok(_) => self.abandon(
+                        id,
+                        now,
+                        "reconciled_not_created",
+                        Some(ReleaseEvidence::ConfirmedNotCreated),
+                    ),
                     Err(e) => self.audit(now, "reconcile_pending", id, e.code().to_string()),
                 }
             }
             TradeState::SupplierBound => {
                 let reference = t.supplier_ref.clone().unwrap_or_default();
-                match call_venue(&mut self.venues, src, now, false, |a, cx| a.obligations(cx, MarketSide::Demand)) {
+                match call_venue(&mut self.venues, src, now, false, |a, cx| {
+                    a.obligations(cx, MarketSide::Demand)
+                }) {
                     Ok(obs) => {
                         if obs.iter().any(|o| o.reference == reference && o.binding) {
-                            self.trade_go(id, TradeState::Verified, now, "allocation attested and healthy");
+                            self.trade_go(
+                                id,
+                                TradeState::Verified,
+                                now,
+                                "allocation attested and healthy",
+                            );
                             self.step_trade(id, input);
                         } else if now > t.plan.rent_until {
-                            self.trade_go(id, TradeState::Unwinding, now, "allocation never came up");
+                            self.trade_go(
+                                id,
+                                TradeState::Unwinding,
+                                now,
+                                "allocation never came up",
+                            );
                         }
                     }
                     Err(e) => self.audit(now, "verify_pending", id, e.code().to_string()),
@@ -1593,7 +2293,12 @@ impl Broker {
             }
             TradeState::Verified => {
                 let reference = t.supplier_ref.clone().unwrap_or_default();
-                let hold_ok = t.demand.hold_ref.as_ref().map(|h| self.payments.hold_is_valid(h, t.demand.accepted_price, now)).unwrap_or(false);
+                let hold_ok = t
+                    .demand
+                    .hold_ref
+                    .as_ref()
+                    .map(|h| self.payments.hold_is_valid(h, t.demand.accepted_price, now))
+                    .unwrap_or(false);
                 if !hold_ok {
                     return self.trade_go(id, TradeState::Unwinding, now, "hold_invalid");
                 }
@@ -1602,14 +2307,29 @@ impl Broker {
                         if let Some(tr) = self.state.trades.get_mut(id) {
                             tr.destination_ref = Some(dest);
                         }
-                        self.trade_go(id, TradeState::Running, now, "bound exclusively to the purchasing job");
+                        self.trade_go(
+                            id,
+                            TradeState::Running,
+                            now,
+                            "bound exclusively to the purchasing job",
+                        );
                     }
-                    Err(e) => self.trade_go(id, TradeState::Unwinding, now, &format!("destination_refused: {e}")),
+                    Err(e) => self.trade_go(
+                        id,
+                        TradeState::Unwinding,
+                        now,
+                        &format!("destination_refused: {e}"),
+                    ),
                 }
             }
             TradeState::Running => match self.destination.delivered(&t.demand.id, now) {
                 Some(true) => {
-                    self.trade_go(id, TradeState::Delivered, now, "output delivered and accepted");
+                    self.trade_go(
+                        id,
+                        TradeState::Delivered,
+                        now,
+                        "output delivered and accepted",
+                    );
                     self.step_trade(id, input);
                 }
                 Some(false) => self.trade_go(id, TradeState::Unwinding, now, "delivery_failed"),
@@ -1636,7 +2356,10 @@ impl Broker {
         if delivered && !t.buyer_charged {
             let key = format!("{}:charge", t.id);
             let hold = t.demand.hold_ref.clone().unwrap_or_default();
-            match self.payments.charge(&hold, t.demand.accepted_price, &key, now) {
+            match self
+                .payments
+                .charge(&hold, t.demand.accepted_price, &key, now)
+            {
                 Ok(_) => {
                     if let Some(tr) = self.state.trades.get_mut(id) {
                         tr.buyer_charged = true;
@@ -1650,7 +2373,9 @@ impl Broker {
         }
         if let (Some(reference), false) = (t.supplier_ref.clone(), t.torn_down) {
             let op = t.teardown_op.clone();
-            match call_venue(&mut self.venues, src, now, true, |a, cx| a.withdraw(cx, MarketSide::Demand, &reference, &op)) {
+            match call_venue(&mut self.venues, src, now, true, |a, cx| {
+                a.withdraw(cx, MarketSide::Demand, &reference, &op)
+            }) {
                 Ok(w) if w.confirmed => {
                     if let Some(tr) = self.state.trades.get_mut(id) {
                         tr.torn_down = true;
@@ -1658,12 +2383,23 @@ impl Broker {
                     self.clear_alert(&format!("teardown:{id}"));
                 }
                 Ok(_) => {
-                    self.alert_once(&format!("teardown:{id}"), now, format!("{id}: teardown of {reference} is not confirmed yet"));
+                    self.alert_once(
+                        &format!("teardown:{id}"),
+                        now,
+                        format!("{id}: teardown of {reference} is not confirmed yet"),
+                    );
                     return;
                 }
                 Err(e) => {
                     self.audit(now, "teardown_failed", id, e.code().to_string());
-                    self.alert_once(&format!("teardown:{id}"), now, format!("{id}: teardown of {reference} failed ({}); retrying", e.code()));
+                    self.alert_once(
+                        &format!("teardown:{id}"),
+                        now,
+                        format!(
+                            "{id}: teardown of {reference} failed ({}); retrying",
+                            e.code()
+                        ),
+                    );
                     if e.is_transient() {
                         self.venue_failed(src, now, e.code(), &e.to_string(), retry_after(&e));
                     }
@@ -1674,7 +2410,9 @@ impl Broker {
         // Final charges: everything the supplier billed for this rental.
         let reference = t.supplier_ref.clone().unwrap_or_default();
         if !reference.is_empty() {
-            match call_venue(&mut self.venues, src, now, false, |a, cx| a.receipts(cx, MarketSide::Demand, 0)) {
+            match call_venue(&mut self.venues, src, now, false, |a, cx| {
+                a.receipts(cx, MarketSide::Demand, 0)
+            }) {
                 Ok(rs) => self.ingest(src, MarketSide::Demand, rs, now),
                 Err(e) => {
                     self.audit(now, "final_charges_pending", id, e.code().to_string());
@@ -1682,13 +2420,28 @@ impl Broker {
                 }
             }
         }
-        let charged = self.state.trades.get(id).map(|t| t.supplier_charged).unwrap_or(0);
+        let charged = self
+            .state
+            .trades
+            .get(id)
+            .map(|t| t.supplier_charged)
+            .unwrap_or(0);
         // Close the hold: whatever was not billed is released on finality.
-        let closed = self.budget.post(&t.rent_op, &format!("{}:final", t.id), 0, Some(ReleaseEvidence::ConfirmedFinal), now);
+        let closed = self.budget.post(
+            &t.rent_op,
+            &format!("{}:final", t.id),
+            0,
+            Some(ReleaseEvidence::ConfirmedFinal),
+            now,
+        );
         if let Err(e) = closed {
             self.audit(now, "hold_close_failed", id, e.to_string());
         }
-        let (gross, fee) = if delivered { (t.plan.sale as i64, t.plan.fee as i64) } else { (0, 0) };
+        let (gross, fee) = if delivered {
+            (t.plan.sale as i64, t.plan.fee as i64)
+        } else {
+            (0, 0)
+        };
         if !delivered {
             if let Some(h) = &t.demand.hold_ref {
                 self.payments.release(h, now);
@@ -1730,9 +2483,19 @@ impl Broker {
             tr.receipt_id = Some(receipt_id);
         }
         if delivered {
-            self.trade_go(id, TradeState::Closed, now, "buyer charged once, supplier bill posted, rental torn down");
+            self.trade_go(
+                id,
+                TradeState::Closed,
+                now,
+                "buyer charged once, supplier bill posted, rental torn down",
+            );
         } else {
-            self.trade_go(id, TradeState::Unwound, now, "stranded capacity terminated and accounted");
+            self.trade_go(
+                id,
+                TradeState::Unwound,
+                now,
+                "stranded capacity terminated and accounted",
+            );
         }
     }
 
@@ -1744,7 +2507,13 @@ impl Broker {
         if !self.settings.routes.paused.contains(&v) {
             self.settings.routes.paused.push(v);
         }
-        let ids: Vec<String> = self.state.exports.values().filter(|e| e.route.dst == v).map(|e| e.resource.clone()).collect();
+        let ids: Vec<String> = self
+            .state
+            .exports
+            .values()
+            .filter(|e| e.route.dst == v)
+            .map(|e| e.resource.clone())
+            .collect();
         for id in ids {
             self.withdraw_export(&id, now, "market paused");
         }
@@ -1771,17 +2540,34 @@ impl Broker {
     pub fn unresolved(&self) -> Vec<Unresolved> {
         let mut out = Vec::new();
         for e in self.state.exports.values().filter(|e| !e.shadow) {
-            out.push(Unresolved { subject: e.resource.clone(), kind: format!("export_{:?}", e.phase).to_lowercase(), earliest_release: Some(e.end_at) });
+            out.push(Unresolved {
+                subject: e.resource.clone(),
+                kind: format!("export_{:?}", e.phase).to_lowercase(),
+                earliest_release: Some(e.end_at),
+            });
         }
-        for t in self.state.trades.values().filter(|t| !t.state.is_terminal()) {
-            out.push(Unresolved { subject: t.id.clone(), kind: format!("trade_{}", t.state.as_str()), earliest_release: Some(t.plan.rent_until) });
+        for t in self
+            .state
+            .trades
+            .values()
+            .filter(|t| !t.state.is_terminal())
+        {
+            out.push(Unresolved {
+                subject: t.id.clone(),
+                kind: format!("trade_{}", t.state.as_str()),
+                earliest_release: Some(t.plan.rent_until),
+            });
         }
         out
     }
 
     /// The last decision made for a resource (`c0mpute markets explain`).
     pub fn explain(&self, resource: &str) -> Option<&Decision> {
-        self.state.decisions.iter().rev().find(|d| d.resource == resource)
+        self.state
+            .decisions
+            .iter()
+            .rev()
+            .find(|d| d.resource == resource)
     }
 
     /// Record canary evidence for a route. Insufficient evidence is refused.

@@ -78,7 +78,10 @@ impl Operation {
 
     /// Does the operation change provider state?
     pub fn writes(self) -> bool {
-        matches!(self, Operation::Publish | Operation::Amend | Operation::Withdraw | Operation::Drain)
+        matches!(
+            self,
+            Operation::Publish | Operation::Amend | Operation::Withdraw | Operation::Drain
+        )
     }
 }
 
@@ -137,7 +140,9 @@ pub struct CapabilityMatrix {
 
 impl CapabilityMatrix {
     pub fn status(&self, side: MarketSide, op: Operation) -> Option<&OpCapability> {
-        self.entries.iter().find(|e| e.side == side && e.operation == op)
+        self.entries
+            .iter()
+            .find(|e| e.side == side && e.operation == op)
     }
 
     pub fn any_live(&self) -> bool {
@@ -156,12 +161,18 @@ pub struct MatrixBuilder {
 
 impl MatrixBuilder {
     pub fn new(venue: Venue, pinned: &str, qualified: bool) -> Self {
-        Self { venue, pinned: pinned.to_string(), qualified, entries: BTreeMap::new() }
+        Self {
+            venue,
+            pinned: pinned.to_string(),
+            qualified,
+            entries: BTreeMap::new(),
+        }
     }
 
     /// A read operation backed by a documented interface.
     pub fn observe(mut self, side: MarketSide, op: Operation, how: &str) -> Self {
-        self.entries.insert((side, op), (OpStatus::ObserveOnly, how.to_string()));
+        self.entries
+            .insert((side, op), (OpStatus::ObserveOnly, how.to_string()));
         self
     }
 
@@ -171,21 +182,27 @@ impl MatrixBuilder {
         let (status, reason) = if self.qualified {
             (OpStatus::Live, how.to_string())
         } else {
-            (OpStatus::Disabled, format!("{how}; disabled until a canary qualifies this market"))
+            (
+                OpStatus::Disabled,
+                format!("{how}; disabled until a canary qualifies this market"),
+            )
         };
         self.entries.insert((side, op), (status, reason));
         self
     }
 
     pub fn blocked(mut self, side: MarketSide, op: Operation, why: &str) -> Self {
-        self.entries.insert((side, op), (OpStatus::Blocked, why.to_string()));
+        self.entries
+            .insert((side, op), (OpStatus::Blocked, why.to_string()));
         self
     }
 
     /// Block every operation on a side that has not been set yet.
     pub fn block_rest(mut self, side: MarketSide, why: &str) -> Self {
         for op in Operation::ALL {
-            self.entries.entry((side, op)).or_insert((OpStatus::Blocked, why.to_string()));
+            self.entries
+                .entry((side, op))
+                .or_insert((OpStatus::Blocked, why.to_string()));
         }
         self
     }
@@ -193,15 +210,27 @@ impl MatrixBuilder {
     pub fn build(mut self) -> CapabilityMatrix {
         for side in [MarketSide::Supply, MarketSide::Demand] {
             for op in Operation::ALL {
-                self.entries.entry((side, op)).or_insert((OpStatus::Blocked, "not implemented".to_string()));
+                self.entries
+                    .entry((side, op))
+                    .or_insert((OpStatus::Blocked, "not implemented".to_string()));
             }
         }
         let entries = self
             .entries
             .into_iter()
-            .map(|((side, operation), (status, reason))| OpCapability { operation, side, status, reason })
+            .map(|((side, operation), (status, reason))| OpCapability {
+                operation,
+                side,
+                status,
+                reason,
+            })
             .collect();
-        CapabilityMatrix { venue: self.venue, pinned: self.pinned, verified: self.qualified, entries }
+        CapabilityMatrix {
+            venue: self.venue,
+            pinned: self.pinned,
+            verified: self.qualified,
+            entries,
+        }
     }
 }
 
@@ -214,7 +243,11 @@ pub enum CallKind {
     /// `args` is an argv, never a shell string.
     Exec { program: String, args: Vec<String> },
     /// An HTTP request to a documented endpoint.
-    Http { method: String, url: String, body: Option<String> },
+    Http {
+        method: String,
+        url: String,
+        body: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,7 +267,10 @@ impl Call {
     pub fn exec(venue: Venue, program: &str, args: &[&str]) -> Self {
         Call {
             venue,
-            kind: CallKind::Exec { program: program.to_string(), args: args.iter().map(|a| a.to_string()).collect() },
+            kind: CallKind::Exec {
+                program: program.to_string(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+            },
             write: false,
             op_id: None,
             credential: None,
@@ -242,11 +278,31 @@ impl Call {
     }
 
     pub fn get(venue: Venue, url: &str) -> Self {
-        Call { venue, kind: CallKind::Http { method: "GET".to_string(), url: url.to_string(), body: None }, write: false, op_id: None, credential: None }
+        Call {
+            venue,
+            kind: CallKind::Http {
+                method: "GET".to_string(),
+                url: url.to_string(),
+                body: None,
+            },
+            write: false,
+            op_id: None,
+            credential: None,
+        }
     }
 
     pub fn http(venue: Venue, method: &str, url: &str, body: Option<String>) -> Self {
-        Call { venue, kind: CallKind::Http { method: method.to_string(), url: url.to_string(), body }, write: false, op_id: None, credential: None }
+        Call {
+            venue,
+            kind: CallKind::Http {
+                method: method.to_string(),
+                url: url.to_string(),
+                body,
+            },
+            write: false,
+            op_id: None,
+            credential: None,
+        }
     }
 
     pub fn writing(mut self, op_id: &str) -> Self {
@@ -279,11 +335,17 @@ pub struct Reply {
 
 impl Reply {
     pub fn ok(body: &str) -> Self {
-        Reply { status: 0, body: body.to_string() }
+        Reply {
+            status: 0,
+            body: body.to_string(),
+        }
     }
 
     pub fn http(status: i32, body: &str) -> Self {
-        Reply { status, body: body.to_string() }
+        Reply {
+            status,
+            body: body.to_string(),
+        }
     }
 
     pub fn succeeded(&self) -> bool {
@@ -297,16 +359,26 @@ pub enum TransportError {
     /// No answer in time. For a write, the outcome is unknown: reconcile
     /// before any retry.
     Timeout,
-    Unreachable { detail: String },
-    RateLimited { retry_after_secs: Option<u64> },
+    Unreachable {
+        detail: String,
+    },
+    RateLimited {
+        retry_after_secs: Option<u64>,
+    },
     /// Credentials rejected or expired.
-    Auth { detail: String },
+    Auth {
+        detail: String,
+    },
     /// A write was attempted in shadow mode. This is a bug in the caller.
     ShadowWriteBlocked,
     /// The program or host is not on the adapter's allowlist.
-    NotAllowed { detail: String },
+    NotAllowed {
+        detail: String,
+    },
     /// The program is not installed on this host.
-    NotInstalled { program: String },
+    NotInstalled {
+        program: String,
+    },
 }
 
 impl fmt::Display for TransportError {
@@ -331,7 +403,12 @@ impl std::error::Error for TransportError {}
 impl TransportError {
     /// Worth retrying with backoff.
     pub fn is_transient(&self) -> bool {
-        matches!(self, TransportError::Timeout | TransportError::Unreachable { .. } | TransportError::RateLimited { .. })
+        matches!(
+            self,
+            TransportError::Timeout
+                | TransportError::Unreachable { .. }
+                | TransportError::RateLimited { .. }
+        )
     }
 }
 
@@ -354,7 +431,11 @@ pub struct ShadowGuard<T: Transport> {
 
 impl<T: Transport> ShadowGuard<T> {
     pub fn new(inner: T) -> Self {
-        Self { inner, refused_writes: 0, reads: 0 }
+        Self {
+            inner,
+            refused_writes: 0,
+            reads: 0,
+        }
     }
 
     pub fn into_inner(self) -> T {
@@ -389,7 +470,10 @@ impl ScriptedTransport {
     /// Queue a reply for calls whose signature starts with `prefix`. Several
     /// replies for one prefix are served in order; the last one repeats.
     pub fn on(mut self, prefix: &str, reply: Result<Reply, TransportError>) -> Self {
-        self.replies.entry(prefix.to_string()).or_default().push(reply);
+        self.replies
+            .entry(prefix.to_string())
+            .or_default()
+            .push(reply);
         self
     }
 
@@ -403,13 +487,24 @@ impl Transport for ScriptedTransport {
         self.calls.push(call.clone());
         let sig = call.signature();
         // Longest matching prefix wins, so a specific script beats a general one.
-        let key = self.replies.keys().filter(|k| sig.starts_with(k.as_str())).max_by_key(|k| k.len()).cloned();
+        let key = self
+            .replies
+            .keys()
+            .filter(|k| sig.starts_with(k.as_str()))
+            .max_by_key(|k| k.len())
+            .cloned();
         match key {
             Some(k) => {
                 let queue = self.replies.get_mut(&k).expect("key exists");
-                if queue.len() > 1 { queue.remove(0) } else { queue[0].clone() }
+                if queue.len() > 1 {
+                    queue.remove(0)
+                } else {
+                    queue[0].clone()
+                }
             }
-            None => Err(TransportError::Unreachable { detail: format!("no scripted reply for: {sig}") }),
+            None => Err(TransportError::Unreachable {
+                detail: format!("no scripted reply for: {sig}"),
+            }),
         }
     }
 }
@@ -621,29 +716,59 @@ pub struct Health {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AdapterError {
     /// The provider has no supported way to do this.
-    Unsupported { venue: Venue, operation: Operation, side: MarketSide, reason: String },
+    Unsupported {
+        venue: Venue,
+        operation: Operation,
+        side: MarketSide,
+        reason: String,
+    },
     /// Writes are off for this market (shadow mode, paused, or not qualified).
-    WriteDisabled { venue: Venue, operation: Operation },
-    Transport { error: TransportError },
+    WriteDisabled {
+        venue: Venue,
+        operation: Operation,
+    },
+    Transport {
+        error: TransportError,
+    },
     /// The provider answered in a shape the adapter does not recognize. The
     /// affected resources are quarantined; nothing is guessed.
-    Parse { detail: String },
+    Parse {
+        detail: String,
+    },
     /// The provider refused the request.
-    Refused { status: i32, detail: String },
+    Refused {
+        status: i32,
+        detail: String,
+    },
     /// The intent itself is unsafe (no end date, no cap).
-    Unsafe { detail: String },
+    Unsafe {
+        detail: String,
+    },
 }
 
 impl fmt::Display for AdapterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AdapterError::Unsupported { venue, operation, side, reason } => {
-                write!(f, "{venue} does not support {} ({side:?}): {reason}", operation.as_str())
+            AdapterError::Unsupported {
+                venue,
+                operation,
+                side,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "{venue} does not support {} ({side:?}): {reason}",
+                    operation.as_str()
+                )
             }
-            AdapterError::WriteDisabled { venue, operation } => write!(f, "{venue}: {} is disabled", operation.as_str()),
+            AdapterError::WriteDisabled { venue, operation } => {
+                write!(f, "{venue}: {} is disabled", operation.as_str())
+            }
             AdapterError::Transport { error } => write!(f, "{error}"),
             AdapterError::Parse { detail } => write!(f, "unrecognized provider answer: {detail}"),
-            AdapterError::Refused { status, detail } => write!(f, "provider refused ({status}): {detail}"),
+            AdapterError::Refused { status, detail } => {
+                write!(f, "provider refused ({status}): {detail}")
+            }
             AdapterError::Unsafe { detail } => write!(f, "unsafe request: {detail}"),
         }
     }
@@ -679,7 +804,12 @@ impl AdapterError {
 
     /// The outcome of a write is unknown: reconcile before retrying.
     pub fn is_uncertain(&self) -> bool {
-        matches!(self, AdapterError::Transport { error: TransportError::Timeout })
+        matches!(
+            self,
+            AdapterError::Transport {
+                error: TransportError::Timeout
+            }
+        )
     }
 
     pub fn is_transient(&self) -> bool {
@@ -698,12 +828,19 @@ pub struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub fn read_only(transport: &'a mut dyn Transport, now: i64) -> Self {
-        Ctx { transport, now, write_enabled: false }
+        Ctx {
+            transport,
+            now,
+            write_enabled: false,
+        }
     }
 
     pub fn call(&mut self, call: &Call) -> Result<Reply, AdapterError> {
         if call.write && !self.write_enabled {
-            return Err(AdapterError::WriteDisabled { venue: call.venue, operation: Operation::Publish });
+            return Err(AdapterError::WriteDisabled {
+                venue: call.venue,
+                operation: Operation::Publish,
+            });
         }
         Ok(self.transport.call(call)?)
     }
@@ -714,19 +851,35 @@ impl<'a> Ctx<'a> {
         if reply.succeeded() {
             Ok(reply)
         } else if reply.status == 401 || reply.status == 403 {
-            Err(AdapterError::Transport { error: TransportError::Auth { detail: format!("status {}", reply.status) } })
+            Err(AdapterError::Transport {
+                error: TransportError::Auth {
+                    detail: format!("status {}", reply.status),
+                },
+            })
         } else if reply.status == 429 {
-            Err(AdapterError::Transport { error: TransportError::RateLimited { retry_after_secs: None } })
+            Err(AdapterError::Transport {
+                error: TransportError::RateLimited {
+                    retry_after_secs: None,
+                },
+            })
         } else {
             let mut detail = reply.body.clone();
             detail.truncate(200);
-            Err(AdapterError::Refused { status: reply.status, detail })
+            Err(AdapterError::Refused {
+                status: reply.status,
+                detail,
+            })
         }
     }
 }
 
 fn unsupported<T>(venue: Venue, operation: Operation, side: MarketSide) -> Result<T, AdapterError> {
-    Err(AdapterError::Unsupported { venue, operation, side, reason: "not provided by this adapter".to_string() })
+    Err(AdapterError::Unsupported {
+        venue,
+        operation,
+        side,
+        reason: "not provided by this adapter".to_string(),
+    })
 }
 
 /// One marketplace. Every method that is not overridden reports
@@ -742,7 +895,11 @@ pub trait MarketAdapter {
 
     fn health(&mut self, cx: &mut Ctx<'_>) -> Result<Health, AdapterError>;
 
-    fn inventory(&mut self, _cx: &mut Ctx<'_>, side: MarketSide) -> Result<Vec<InventoryItem>, AdapterError> {
+    fn inventory(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+    ) -> Result<Vec<InventoryItem>, AdapterError> {
         unsupported(self.venue(), Operation::Inventory, side)
     }
 
@@ -760,29 +917,59 @@ pub trait MarketAdapter {
         unsupported(self.venue(), Operation::Publish, intent.side)
     }
 
-    fn amend(&mut self, _cx: &mut Ctx<'_>, _reference: &str, intent: &Intent) -> Result<Published, AdapterError> {
+    fn amend(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        _reference: &str,
+        intent: &Intent,
+    ) -> Result<Published, AdapterError> {
         unsupported(self.venue(), Operation::Amend, intent.side)
     }
 
-    fn withdraw(&mut self, _cx: &mut Ctx<'_>, side: MarketSide, _reference: &str, _op_id: &str) -> Result<Withdrawn, AdapterError> {
+    fn withdraw(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+        _reference: &str,
+        _op_id: &str,
+    ) -> Result<Withdrawn, AdapterError> {
         unsupported(self.venue(), Operation::Withdraw, side)
     }
 
-    fn obligations(&mut self, _cx: &mut Ctx<'_>, side: MarketSide) -> Result<Vec<Obligation>, AdapterError> {
+    fn obligations(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+    ) -> Result<Vec<Obligation>, AdapterError> {
         unsupported(self.venue(), Operation::Obligations, side)
     }
 
-    fn drain(&mut self, _cx: &mut Ctx<'_>, side: MarketSide, _op_id: &str) -> Result<DrainStatus, AdapterError> {
+    fn drain(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+        _op_id: &str,
+    ) -> Result<DrainStatus, AdapterError> {
         unsupported(self.venue(), Operation::Drain, side)
     }
 
-    fn receipts(&mut self, _cx: &mut Ctx<'_>, side: MarketSide, _since: i64) -> Result<Vec<ExternalReceipt>, AdapterError> {
+    fn receipts(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+        _since: i64,
+    ) -> Result<Vec<ExternalReceipt>, AdapterError> {
         unsupported(self.venue(), Operation::Receipts, side)
     }
 
     /// After an uncertain write: does the provider hold anything for this
     /// operation id? Never retried blind.
-    fn reconcile(&mut self, _cx: &mut Ctx<'_>, side: MarketSide, _op_id: &str) -> Result<Reconciled, AdapterError> {
+    fn reconcile(
+        &mut self,
+        _cx: &mut Ctx<'_>,
+        side: MarketSide,
+        _op_id: &str,
+    ) -> Result<Reconciled, AdapterError> {
         unsupported(self.venue(), Operation::Reconcile, side)
     }
 }
@@ -790,13 +977,19 @@ pub trait MarketAdapter {
 /// Refuse an intent that would create an unbounded commitment.
 pub fn require_bounded(intent: &Intent, now: i64, max_hours: u64) -> Result<(), AdapterError> {
     if intent.end_at <= now {
-        return Err(AdapterError::Unsafe { detail: "the commitment has no end in the future".to_string() });
+        return Err(AdapterError::Unsafe {
+            detail: "the commitment has no end in the future".to_string(),
+        });
     }
     if (intent.end_at - now) as u64 > max_hours * 3600 {
-        return Err(AdapterError::Unsafe { detail: format!("the commitment runs past the {max_hours} hour limit") });
+        return Err(AdapterError::Unsafe {
+            detail: format!("the commitment runs past the {max_hours} hour limit"),
+        });
     }
     if intent.side == MarketSide::Demand && intent.max_total == 0 {
-        return Err(AdapterError::Unsafe { detail: "a purchase needs a spending cap".to_string() });
+        return Err(AdapterError::Unsafe {
+            detail: "a purchase needs a spending cap".to_string(),
+        });
     }
     Ok(())
 }
@@ -829,7 +1022,10 @@ impl Backoff {
         self.last_error = Some(error.to_string());
         let exp = Self::BASE_SECS.saturating_mul(1i64 << self.failures.min(10).saturating_sub(1));
         let capped = exp.min(Self::MAX_SECS);
-        let jitter = (seed.wrapping_mul(6364136223846793005).wrapping_add(self.failures as u64) % (capped as u64 / 4 + 1)) as i64;
+        let jitter = (seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(self.failures as u64)
+            % (capped as u64 / 4 + 1)) as i64;
         let mut delay = capped + jitter;
         if let Some(r) = retry_after {
             delay = delay.max(r as i64);
@@ -880,7 +1076,11 @@ mod tests {
         assert_eq!(guard.call(&write), Err(TransportError::ShadowWriteBlocked));
         assert_eq!((guard.reads, guard.refused_writes), (1, 1));
         let inner = guard.into_inner();
-        assert_eq!(inner.calls.len(), 1, "the refused write never reached the provider");
+        assert_eq!(
+            inner.calls.len(),
+            1,
+            "the refused write never reached the provider"
+        );
         assert!(inner.writes().is_empty());
     }
 
@@ -901,29 +1101,90 @@ mod tests {
             .on("GET https://x/500", Ok(Reply::http(500, "boom")))
             .on("GET https://x/slow", Err(TransportError::Timeout));
         let mut cx = Ctx::read_only(&mut t, 0);
-        assert_eq!(cx.call_ok(&Call::get(Venue::Salad, "https://x/401")).unwrap_err().code(), "credentials_expired");
-        assert_eq!(cx.call_ok(&Call::get(Venue::Salad, "https://x/429")).unwrap_err().code(), "rate_limited");
-        assert_eq!(cx.call_ok(&Call::get(Venue::Salad, "https://x/500")).unwrap_err().code(), "provider_refused");
-        let slow = cx.call_ok(&Call::get(Venue::Salad, "https://x/slow")).unwrap_err();
+        assert_eq!(
+            cx.call_ok(&Call::get(Venue::Salad, "https://x/401"))
+                .unwrap_err()
+                .code(),
+            "credentials_expired"
+        );
+        assert_eq!(
+            cx.call_ok(&Call::get(Venue::Salad, "https://x/429"))
+                .unwrap_err()
+                .code(),
+            "rate_limited"
+        );
+        assert_eq!(
+            cx.call_ok(&Call::get(Venue::Salad, "https://x/500"))
+                .unwrap_err()
+                .code(),
+            "provider_refused"
+        );
+        let slow = cx
+            .call_ok(&Call::get(Venue::Salad, "https://x/slow"))
+            .unwrap_err();
         assert!(slow.is_uncertain() && slow.is_transient());
-        assert_eq!(cx.call_ok(&Call::get(Venue::Salad, "https://x/none")).unwrap_err().code(), "provider_unreachable");
+        assert_eq!(
+            cx.call_ok(&Call::get(Venue::Salad, "https://x/none"))
+                .unwrap_err()
+                .code(),
+            "provider_unreachable"
+        );
     }
 
     #[test]
     fn an_unnamed_operation_is_blocked_and_writes_wait_for_qualification() {
         let m = MatrixBuilder::new(Venue::Vast, "vastai 1.15.1", false)
-            .observe(MarketSide::Supply, Operation::Inventory, "vastai show machines --raw")
-            .write(MarketSide::Supply, Operation::Publish, "vastai list machine")
+            .observe(
+                MarketSide::Supply,
+                Operation::Inventory,
+                "vastai show machines --raw",
+            )
+            .write(
+                MarketSide::Supply,
+                Operation::Publish,
+                "vastai list machine",
+            )
             .block_rest(MarketSide::Demand, "terms prohibit resale")
             .build();
         assert_eq!(m.entries.len(), 26);
-        assert_eq!(m.status(MarketSide::Supply, Operation::Inventory).unwrap().status, OpStatus::ObserveOnly);
-        assert_eq!(m.status(MarketSide::Supply, Operation::Publish).unwrap().status, OpStatus::Disabled);
-        assert_eq!(m.status(MarketSide::Supply, Operation::Amend).unwrap().status, OpStatus::Blocked);
-        assert_eq!(m.status(MarketSide::Supply, Operation::Amend).unwrap().reason, "not implemented");
-        assert_eq!(m.status(MarketSide::Demand, Operation::Publish).unwrap().reason, "terms prohibit resale");
+        assert_eq!(
+            m.status(MarketSide::Supply, Operation::Inventory)
+                .unwrap()
+                .status,
+            OpStatus::ObserveOnly
+        );
+        assert_eq!(
+            m.status(MarketSide::Supply, Operation::Publish)
+                .unwrap()
+                .status,
+            OpStatus::Disabled
+        );
+        assert_eq!(
+            m.status(MarketSide::Supply, Operation::Amend)
+                .unwrap()
+                .status,
+            OpStatus::Blocked
+        );
+        assert_eq!(
+            m.status(MarketSide::Supply, Operation::Amend)
+                .unwrap()
+                .reason,
+            "not implemented"
+        );
+        assert_eq!(
+            m.status(MarketSide::Demand, Operation::Publish)
+                .unwrap()
+                .reason,
+            "terms prohibit resale"
+        );
         assert!(!m.verified && !m.any_live());
-        let q = MatrixBuilder::new(Venue::Vast, "vastai 1.15.1", true).write(MarketSide::Supply, Operation::Publish, "vastai list machine").build();
+        let q = MatrixBuilder::new(Venue::Vast, "vastai 1.15.1", true)
+            .write(
+                MarketSide::Supply,
+                Operation::Publish,
+                "vastai list machine",
+            )
+            .build();
         assert!(q.verified && q.any_live());
     }
 
@@ -945,7 +1206,10 @@ mod tests {
         intent.end_at = 100 + 24 * 3600;
         assert!(require_bounded(&intent, 100, 24).is_ok());
         intent.side = MarketSide::Demand;
-        assert!(require_bounded(&intent, 100, 24).is_err(), "a purchase with no cap is refused");
+        assert!(
+            require_bounded(&intent, 100, 24).is_err(),
+            "a purchase with no cap is refused"
+        );
         intent.max_total = 450_000;
         assert!(require_bounded(&intent, 100, 24).is_ok());
     }
@@ -966,7 +1230,10 @@ mod tests {
         assert!(!b.succeed(), "one healthy pass is not enough");
         assert!(b.succeed());
         assert!(b.may_work() && b.ready(0));
-        assert!(b.should_report(), "a new failure after recovery is reported again");
+        assert!(
+            b.should_report(),
+            "a new failure after recovery is reported again"
+        );
         for i in 0..40 {
             b.fail(i, "x", None, i as u64);
         }

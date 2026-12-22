@@ -1,0 +1,15 @@
+{
+  "id": "12EayRS2V1kEsWESU9QMRseFhdxYxKicsiFmxrsLZHeLUtdps3S",
+  "storageDaily": [],
+  "bandwidthDaily": [],
+  "storageSummary": 1032000000000000,
+  "averageUsageBytes": 2000000000000,
+  "bandwidthSummary": 40000000000,
+  "egressSummary": 35000000000,
+  "ingressSummary": 5000000000,
+  "audits": { "auditScore": 1, "suspensionScore": 1, "onlineScore": 0.998, "satelliteName": "us1.storj.io:7777" },
+  "auditHistory": { "score": 0.998, "windows": [] },
+  "priceModel": { "EgressBandwidth": 100, "RepairBandwidth": 100, "AuditBandwidth": 100, "DiskSpace": 135 },
+  "nodeJoinedAt": "2025-03-10T00:00:00Z",
+  "vettedAt": "2025-04-20T00:00:00Z"
+}

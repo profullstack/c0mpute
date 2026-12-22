@@ -28,8 +28,15 @@ pub enum Venue {
 
 impl Venue {
     /// The seven external marketplaces, in the PRD's delivery order.
-    pub const EXTERNAL: [Venue; 7] =
-        [Venue::Livepeer, Venue::Vast, Venue::Akash, Venue::Golem, Venue::Render, Venue::Storj, Venue::Salad];
+    pub const EXTERNAL: [Venue; 7] = [
+        Venue::Livepeer,
+        Venue::Vast,
+        Venue::Akash,
+        Venue::Golem,
+        Venue::Render,
+        Venue::Storj,
+        Venue::Salad,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -132,7 +139,10 @@ pub enum LiabilityBound {
 impl LiabilityBound {
     /// A provider-enforced hard maximum (PRD section 3.1). A local timer does not count.
     pub fn is_enforceable(self) -> bool {
-        matches!(self, LiabilityBound::Escrow | LiabilityBound::IsolatedPrepaidWallet)
+        matches!(
+            self,
+            LiabilityBound::Escrow | LiabilityBound::IsolatedPrepaidWallet
+        )
     }
 }
 
@@ -253,11 +263,19 @@ pub struct Evidence {
 }
 
 const fn ev(url: &'static str, finding: &'static str) -> Evidence {
-    Evidence { url, finding, verified: true }
+    Evidence {
+        url,
+        finding,
+        verified: true,
+    }
 }
 
 const fn unverified(url: &'static str, finding: &'static str) -> Evidence {
-    Evidence { url, finding, verified: false }
+    Evidence {
+        url,
+        finding,
+        verified: false,
+    }
 }
 
 /// One side of a venue: us as supplier (export destination) or as buyer (import source).
@@ -304,7 +322,10 @@ pub const LIVEPEER: VenueFacts = VenueFacts {
         control: Control::Daemon,
         bound: LiabilityBound::NotApplicable,
         blockers: &[],
-        caveats: &[Reason::NeedsOperatorAcknowledgement, Reason::EconomicEligibilityUnproven],
+        caveats: &[
+            Reason::NeedsOperatorAcknowledgement,
+            Reason::EconomicEligibilityUnproven,
+        ],
         payee: "the operator's own orchestrator address (operator-direct)",
         payout: "ETH from winning probabilistic tickets redeemed on Arbitrum; LPT inflation rewards tracked apart and never counted as cash",
         evidence: &[
@@ -328,9 +349,14 @@ pub const LIVEPEER: VenueFacts = VenueFacts {
                 "https://docs.livepeer.org/network/guides/orchestrator-activate",
                 "active set is the top 100 by stake, no fixed minimum, 1 LPT self-bond, joins next round; the node does not call reward itself",
             ),
-            ev("https://www.livepeer.org/terms-of-service", "site terms only; no terms document governs protocol use; node repos are MIT"),
+            ev(
+                "https://www.livepeer.org/terms-of-service",
+                "site terms only; no terms document governs protocol use; node repos are MIT",
+            ),
         ],
         missing: &[
+            "a documented way for an outside controller to change a runner's price or capacity: the heartbeat is the runner's own snapshot and a RunnerConfig change needs a restart that ends every session, so the adapter observes only; exporting to Livepeer needs c0mpute itself to act as a runner",
+            "documented field names for `livepeer chain ... --output json` and an output format for redemptions (receipts cannot be read yet)",
             "measured paid sessions, ETH fees and ticket redemption cost on a canary orchestrator",
             "a documented pool or payout-split policy (none found): pooled third-party capacity stays unsupported",
         ],
@@ -355,7 +381,10 @@ pub const LIVEPEER: VenueFacts = VenueFacts {
                 "https://daydream.live/terms",
                 "the hosted Daydream API forbids sharing, reselling or sublicensing API access and competing products: the import path uses a self-run signer only, never a hosted gateway",
             ),
-            ev("https://livepeer.studio/terms-of-service", "Livepeer Studio shut down in December 2026"),
+            ev(
+                "https://livepeer.studio/terms-of-service",
+                "Livepeer Studio shut down in December 2026",
+            ),
         ],
         missing: &["the TicketBroker unlock period (not on the protocol-parameters page)"],
     },
@@ -387,8 +416,14 @@ pub const VAST: VenueFacts = VenueFacts {
                 "https://cloud.vast.ai/host/agreement",
                 "provider warrants it is the sole owner of the hardware; hardware stays at the provider; host accounts must be separate from client accounts; KYC is mandatory",
             ),
-            ev("https://docs.vast.ai/api-reference/permissions.md", "API keys can be scoped to machine_read and machine_write only"),
-            ev("https://docs.vast.ai/host/payment.md", "payout cadence, minimum and methods"),
+            ev(
+                "https://docs.vast.ai/api-reference/permissions.md",
+                "API keys can be scoped to machine_read and machine_write only",
+            ),
+            ev(
+                "https://docs.vast.ai/host/payment.md",
+                "payout cadence, minimum and methods",
+            ),
             unverified(
                 "https://vast.ai/terms",
                 "item 18 bars automated access except as authorized in a separate written agreement, while the host CLI and API are officially documented: confirm in writing that host automation through the official CLI is authorized",
@@ -407,7 +442,11 @@ pub const VAST: VenueFacts = VenueFacts {
         product: Product::RawCapacity,
         control: Control::Api,
         bound: LiabilityBound::PrepaidWithOverage,
-        blockers: &[Reason::TermsProhibitServiceBureau, Reason::TermsRequireWrittenAgreement, Reason::NoEnforceableSpendCap],
+        blockers: &[
+            Reason::TermsProhibitServiceBureau,
+            Reason::TermsRequireWrittenAgreement,
+            Reason::NoEnforceableSpendCap,
+        ],
         caveats: &[],
         payee: "Vast.ai, from prepaid credit",
         payout: "n/a (we pay)",
@@ -420,7 +459,10 @@ pub const VAST: VenueFacts = VenueFacts {
                 "https://docs.vast.ai/guides/reference/billing.md",
                 "prepaid credits; instances stop at zero but a short grace period lets the balance go negative and stopped instances keep accruing storage",
             ),
-            ev("https://docs.vast.ai/guides/instances/manage-instances.md", "stopped instances continue incurring storage charges; destroy to end billing"),
+            ev(
+                "https://docs.vast.ai/guides/instances/manage-instances.md",
+                "stopped instances continue incurring storage charges; destroy to end billing",
+            ),
         ],
         missing: &["a written reseller agreement with Vast.ai"],
     },
@@ -452,7 +494,10 @@ pub const AKASH: VenueFacts = VenueFacts {
                 "https://akash.network/docs/learn/core-concepts/deployments/",
                 "a lease runs until its escrow is empty; there is no provider-side maximum duration other than closing the lease",
             ),
-            ev("https://akash.network/docs/getting-started/should-i-run-a-provider", "spare compute may be physical or cloud"),
+            ev(
+                "https://akash.network/docs/getting-started/should-i-run-a-provider",
+                "spare compute may be physical or cloud",
+            ),
             unverified(
                 "https://akash.network/roadmap/aep-76/",
                 "the settlement asset is stated as ACT in the docs and AKT in AEP-76: read it from chain state before pricing",
@@ -483,9 +528,15 @@ pub const AKASH: VenueFacts = VenueFacts {
                 "https://raw.githubusercontent.com/akash-network/console/main/apps/deploy-web/src/pages/terms-of-service/index.tsx",
                 "the managed Console forbids resale and service-bureau use: the import path uses a self-custody wallet on chain, never the Console API",
             ),
-            ev("https://akash.network/llms.txt", "no terms page governs direct chain use"),
+            ev(
+                "https://akash.network/llms.txt",
+                "no terms page governs direct chain use",
+            ),
         ],
-        missing: &["the Akash Console Air terms for self-custody use (not fetched)"],
+        missing: &[
+            "the Akash Console Air terms for self-custody use (not fetched)",
+            "transaction fees are paid on top of the escrow deposit (the deposit caps lease payments, not total spend): each fee must be inside the reserved worst case",
+        ],
     },
     demand_provides: Provides::ContainerDeployment,
 };
@@ -515,7 +566,10 @@ pub const GOLEM: VenueFacts = VenueFacts {
                 "https://github.com/golemfactory/ya-client/blob/master/specs/payment-api.yaml",
                 "REST /payment-api/v1 exposes invoices, debitNotes, payments and allocations behind an app-key",
             ),
-            ev("https://www.golem.network/uig", "the contractual relationship arises only between the Provider and the Requestor"),
+            ev(
+                "https://www.golem.network/uig",
+                "the contractual relationship arises only between the Provider and the Requestor",
+            ),
         ],
         missing: &[
             "golemsp has no documented JSON output; status parsing is text and unverified",
@@ -538,13 +592,18 @@ pub const GOLEM: VenueFacts = VenueFacts {
                 "https://github.com/golemfactory/ya-client/blob/master/specs/payment-api.yaml",
                 "allocations are purely virtual objects in the requestor's database and their timeout is ignored: only a dedicated wallet's balance bounds spend",
             ),
-            ev("https://www.golem.network/disclaimer", "outputs are fully owned by the Requestor"),
+            ev(
+                "https://www.golem.network/disclaimer",
+                "outputs are fully owned by the Requestor",
+            ),
             unverified(
                 "https://www.golem.network/uig",
                 "a clause about using, processing or distributing digital resources received from the network was seen only in a summary: read the original before any resale",
             ),
         ],
-        missing: &["the full text of the User Interaction Guidelines clause on distributing received resources"],
+        missing: &[
+            "the full text of the User Interaction Guidelines clause on distributing received resources",
+        ],
     },
     demand_provides: Provides::VmCpuRuntime,
 };
@@ -557,7 +616,11 @@ pub const RENDER: VenueFacts = VenueFacts {
         product: Product::OutputSale,
         control: Control::GuiOnly,
         bound: LiabilityBound::NotApplicable,
-        blockers: &[Reason::EnrollmentGated, Reason::NoUnattendedControl, Reason::TermsProhibitThirdPartyCompute],
+        blockers: &[
+            Reason::EnrollmentGated,
+            Reason::NoUnattendedControl,
+            Reason::TermsProhibitThirdPartyCompute,
+        ],
         caveats: &[],
         payee: "the operator's own wallet",
         payout: "RENDER per epoch (about a week); the price per tier is set by the network",
@@ -587,7 +650,11 @@ pub const RENDER: VenueFacts = VenueFacts {
         product: Product::OutputSale,
         control: Control::Gated,
         bound: LiabilityBound::IsolatedPrepaidWallet,
-        blockers: &[Reason::EnrollmentGated, Reason::TermsUnverified, Reason::TermsProhibitResale],
+        blockers: &[
+            Reason::EnrollmentGated,
+            Reason::TermsUnverified,
+            Reason::TermsProhibitResale,
+        ],
         caveats: &[],
         payee: "the Render Network, in prepaid Render Credits (1 EUR each, not withdrawable)",
         payout: "n/a (we pay)",
@@ -601,7 +668,10 @@ pub const RENDER: VenueFacts = VenueFacts {
                 "users may not permit access by any third party or use the network for any commercial purpose except as expressly contemplated",
             ),
         ],
-        missing: &["API whitelisting", "the Render Network terms and conditions"],
+        missing: &[
+            "API whitelisting",
+            "the Render Network terms and conditions",
+        ],
     },
     demand_provides: Provides::RenderJobs,
 };
@@ -623,7 +693,10 @@ pub const STORJ: VenueFacts = VenueFacts {
                 "https://storj.dev/node/payouts",
                 "rates are set by Storj: 1.35 USD per TB-month stored, 1.00 per TB egress, 1.00 per TB audit and repair (as of 2026-09-01); there is no price control",
             ),
-            ev("https://storj.dev/node/faq/held-back-amount", "held-back schedule and release"),
+            ev(
+                "https://storj.dev/node/faq/held-back-amount",
+                "held-back schedule and release",
+            ),
             ev(
                 "https://storj.dev/node/faq/graceful-exit-guide",
                 "storagenode exit-satellite needs a node age of 15 months (temporarily 6), takes about 30 days and cannot be cancelled; a failed exit forfeits the held amount",
@@ -637,7 +710,10 @@ pub const STORJ: VenueFacts = VenueFacts {
                 "the local read-only API (/api/sno, /api/sno/satellites, /api/sno/estimated-payout, /api/heldamount/...) is in source, not in the documentation; response fields are unverified",
             ),
         ],
-        missing: &["documented response fields of the local node API", "whether new-node onboarding is open"],
+        missing: &[
+            "documented response fields of the local node API",
+            "whether new-node onboarding is open",
+        ],
     },
     supply_requires: Requires::PersistentDisk,
     supply_accepts_rented: Some(false),
@@ -646,7 +722,10 @@ pub const STORJ: VenueFacts = VenueFacts {
         product: Product::ObjectStorage,
         control: Control::Api,
         bound: LiabilityBound::Postpaid,
-        blockers: &[Reason::NoEnforceableSpendCap, Reason::TermsRequireWrittenAgreement],
+        blockers: &[
+            Reason::NoEnforceableSpendCap,
+            Reason::TermsRequireWrittenAgreement,
+        ],
         caveats: &[],
         payee: "Storj, billed monthly in arrears",
         payout: "n/a (we pay)",
@@ -660,7 +739,10 @@ pub const STORJ: VenueFacts = VenueFacts {
                 "7 USD per TB-month standard, 7 per TB egress, 5 USD minimum monthly fee, 30-day minimum retention",
             ),
         ],
-        missing: &["a customer-set hard spending cap", "a partner (reseller) agreement"],
+        missing: &[
+            "a customer-set hard spending cap",
+            "a partner (reseller) agreement",
+        ],
     },
     demand_provides: Provides::ObjectBuckets,
 };
@@ -673,7 +755,11 @@ pub const SALAD: VenueFacts = VenueFacts {
         product: Product::ManagedExecution,
         control: Control::GuiOnly,
         bound: LiabilityBound::NotApplicable,
-        blockers: &[Reason::NoUnattendedControl, Reason::NoCashPayout, Reason::TermsProhibitCommercialUse],
+        blockers: &[
+            Reason::NoUnattendedControl,
+            Reason::NoCashPayout,
+            Reason::TermsProhibitCommercialUse,
+        ],
         caveats: &[],
         payee: "the operator's own Salad account",
         payout: "Salad Balance: reward points with no cash value, redeemable for gift cards, PayPal or prepaid cards within daily limits",
@@ -691,7 +777,10 @@ pub const SALAD: VenueFacts = VenueFacts {
                 "the only controls are GUI settings (auto start, pause, workload preferences); no CLI or API is documented",
             ),
         ],
-        missing: &["any documented unattended control", "a verified cash redemption path"],
+        missing: &[
+            "any documented unattended control",
+            "a verified cash redemption path",
+        ],
     },
     supply_requires: Requires::WindowsDesktopClient,
     supply_accepts_rented: Some(false),
@@ -700,7 +789,11 @@ pub const SALAD: VenueFacts = VenueFacts {
         product: Product::RawCapacity,
         control: Control::Api,
         bound: LiabilityBound::PrepaidWithOverage,
-        blockers: &[Reason::TermsProhibitResale, Reason::NoEnforceableSpendCap, Reason::InterruptibleSupply],
+        blockers: &[
+            Reason::TermsProhibitResale,
+            Reason::NoEnforceableSpendCap,
+            Reason::InterruptibleSupply,
+        ],
         caveats: &[],
         payee: "SaladCloud, from prepaid credit",
         payout: "n/a (we pay)",
@@ -718,7 +811,10 @@ pub const SALAD: VenueFacts = VenueFacts {
                 "nodes are individually owned PCs; lower-priority instances can be replaced and restart with an empty disk",
             ),
         ],
-        missing: &["a provider-enforced spending cap", "a written agreement for any resale under our brand"],
+        missing: &[
+            "a provider-enforced spending cap",
+            "a written agreement for any resale under our brand",
+        ],
     },
     demand_provides: Provides::ContainerDeployment,
 };
@@ -740,7 +836,8 @@ pub fn facts(venue: Venue) -> Option<&'static VenueFacts> {
 pub fn can_host(provides: Provides, requires: Requires) -> bool {
     matches!(
         (provides, requires),
-        (Provides::DockerGpuInstance, Requires::LinuxGpuRunner) | (Provides::ContainerDeployment, Requires::LinuxGpuRunner)
+        (Provides::DockerGpuInstance, Requires::LinuxGpuRunner)
+            | (Provides::ContainerDeployment, Requires::LinuxGpuRunner)
     )
 }
 
@@ -754,8 +851,14 @@ mod tests {
             let f = facts(v).unwrap();
             assert_eq!(f.venue, v);
             assert!(!f.pinned.is_empty());
-            assert!(!f.supply.evidence.is_empty(), "{v}: supply side has no evidence");
-            assert!(!f.demand.evidence.is_empty(), "{v}: demand side has no evidence");
+            assert!(
+                !f.supply.evidence.is_empty(),
+                "{v}: supply side has no evidence"
+            );
+            assert!(
+                !f.demand.evidence.is_empty(),
+                "{v}: demand side has no evidence"
+            );
             for e in f.supply.evidence.iter().chain(f.demand.evidence) {
                 assert!(e.url.starts_with("https://"), "{v}: {}", e.url);
                 assert!(!e.finding.is_empty());
@@ -772,9 +875,15 @@ mod tests {
         for v in Venue::EXTERNAL {
             let d = &facts(v).unwrap().demand;
             if !d.bound.is_enforceable() {
-                assert!(d.blockers.contains(&Reason::NoEnforceableSpendCap), "{v}: an uncapped buying side must be blocked");
+                assert!(
+                    d.blockers.contains(&Reason::NoEnforceableSpendCap),
+                    "{v}: an uncapped buying side must be blocked"
+                );
             }
-            assert_eq!(facts(v).unwrap().supply.bound, LiabilityBound::NotApplicable);
+            assert_eq!(
+                facts(v).unwrap().supply.bound,
+                LiabilityBound::NotApplicable
+            );
         }
     }
 

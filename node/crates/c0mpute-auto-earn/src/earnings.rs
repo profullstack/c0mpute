@@ -147,12 +147,22 @@ pub struct Payout {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EarningsError {
-    Unbalanced { id: String, difference: i64 },
+    Unbalanced {
+        id: String,
+        difference: i64,
+    },
     /// A second fee-bearing receipt for one contract.
-    FeeTwice { contract: String, first: String },
+    FeeTwice {
+        contract: String,
+        first: String,
+    },
     Unknown(String),
     /// Status only moves forward.
-    Backwards { id: String, from: ReceiptStatus, to: ReceiptStatus },
+    Backwards {
+        id: String,
+        from: ReceiptStatus,
+        to: ReceiptStatus,
+    },
     EmptyId,
 }
 
@@ -160,11 +170,23 @@ impl fmt::Display for EarningsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EarningsError::Unbalanced { id, difference } => {
-                write!(f, "receipt {id} does not balance (off by {})", format_signed(*difference))
+                write!(
+                    f,
+                    "receipt {id} does not balance (off by {})",
+                    format_signed(*difference)
+                )
             }
-            EarningsError::FeeTwice { contract, first } => write!(f, "contract {contract} already carries the c0mpute fee on receipt {first}"),
+            EarningsError::FeeTwice { contract, first } => write!(
+                f,
+                "contract {contract} already carries the c0mpute fee on receipt {first}"
+            ),
             EarningsError::Unknown(id) => write!(f, "no receipt {id}"),
-            EarningsError::Backwards { id, from, to } => write!(f, "receipt {id} cannot go from {} back to {}", from.as_str(), to.as_str()),
+            EarningsError::Backwards { id, from, to } => write!(
+                f,
+                "receipt {id} cannot go from {} back to {}",
+                from.as_str(),
+                to.as_str()
+            ),
             EarningsError::EmptyId => write!(f, "a receipt needs an id"),
         }
     }
@@ -274,14 +296,24 @@ impl EarningsLedger {
             return Ok(false);
         }
         if !r.balances() {
-            let difference = r.gross - (r.external_commission + r.c0mpute_fee + r.cost + r.operator_net);
-            return Err(EarningsError::Unbalanced { id: r.id.clone(), difference });
+            let difference =
+                r.gross - (r.external_commission + r.c0mpute_fee + r.cost + r.operator_net);
+            return Err(EarningsError::Unbalanced {
+                id: r.id.clone(),
+                difference,
+            });
         }
         if r.kind == EntryKind::Receipt && r.c0mpute_fee != 0 && !r.contract_ref.is_empty() {
             if let Some(first) = self.receipts.values().find(|x| {
-                x.kind == EntryKind::Receipt && x.c0mpute_fee != 0 && x.market == r.market && x.contract_ref == r.contract_ref
+                x.kind == EntryKind::Receipt
+                    && x.c0mpute_fee != 0
+                    && x.market == r.market
+                    && x.contract_ref == r.contract_ref
             }) {
-                return Err(EarningsError::FeeTwice { contract: r.contract_ref.clone(), first: first.id.clone() });
+                return Err(EarningsError::FeeTwice {
+                    contract: r.contract_ref.clone(),
+                    first: first.id.clone(),
+                });
             }
         }
         self.receipts.insert(r.id.clone(), r);
@@ -289,13 +321,25 @@ impl EarningsLedger {
     }
 
     /// Move an entry forward. Moving to the status it already has is a no-op.
-    pub fn advance(&mut self, id: &str, to: ReceiptStatus, now: i64) -> Result<bool, EarningsError> {
-        let r = self.receipts.get_mut(id).ok_or_else(|| EarningsError::Unknown(id.to_string()))?;
+    pub fn advance(
+        &mut self,
+        id: &str,
+        to: ReceiptStatus,
+        now: i64,
+    ) -> Result<bool, EarningsError> {
+        let r = self
+            .receipts
+            .get_mut(id)
+            .ok_or_else(|| EarningsError::Unknown(id.to_string()))?;
         if r.status == to {
             return Ok(false);
         }
         if to.rank() < r.status.rank() || r.status == ReceiptStatus::Reversed {
-            return Err(EarningsError::Backwards { id: id.to_string(), from: r.status, to });
+            return Err(EarningsError::Backwards {
+                id: id.to_string(),
+                from: r.status,
+                to,
+            });
         }
         r.status = to;
         r.updated_at = now;
@@ -303,11 +347,20 @@ impl EarningsLedger {
     }
 
     /// Reverse an entry with a compensating one. Idempotent by `reversal_id`.
-    pub fn reverse(&mut self, id: &str, reversal_id: &str, now: i64) -> Result<bool, EarningsError> {
+    pub fn reverse(
+        &mut self,
+        id: &str,
+        reversal_id: &str,
+        now: i64,
+    ) -> Result<bool, EarningsError> {
         if self.receipts.contains_key(reversal_id) {
             return Ok(false);
         }
-        let orig = self.receipts.get(id).cloned().ok_or_else(|| EarningsError::Unknown(id.to_string()))?;
+        let orig = self
+            .receipts
+            .get(id)
+            .cloned()
+            .ok_or_else(|| EarningsError::Unknown(id.to_string()))?;
         let mut c = orig.clone();
         c.id = reversal_id.to_string();
         c.kind = EntryKind::Correction;
@@ -338,7 +391,10 @@ impl EarningsLedger {
         }
         let mut settled: i64 = 0;
         for id in &payout.receipt_ids {
-            let r = self.receipts.get_mut(id).ok_or_else(|| EarningsError::Unknown(id.clone()))?;
+            let r = self
+                .receipts
+                .get_mut(id)
+                .ok_or_else(|| EarningsError::Unknown(id.clone()))?;
             if r.status != ReceiptStatus::Paid && r.status != ReceiptStatus::Reversed {
                 r.status = ReceiptStatus::Paid;
                 r.payout_ref = Some(payout.id.clone());
@@ -381,7 +437,10 @@ impl EarningsLedger {
                     && r.kind == EntryKind::Receipt
                     && r.status == ReceiptStatus::Confirmed
                     && !self.transferred.contains_key(&r.id)
-                    && !self.receipts.values().any(|c| c.corrects.as_deref() == Some(r.id.as_str()))
+                    && !self
+                        .receipts
+                        .values()
+                        .any(|c| c.corrects.as_deref() == Some(r.id.as_str()))
             })
             .collect()
     }
@@ -393,7 +452,8 @@ impl EarningsLedger {
         if self.transferred.contains_key(id) {
             return false;
         }
-        self.transferred.insert(id.to_string(), transfer_key.to_string());
+        self.transferred
+            .insert(id.to_string(), transfer_key.to_string());
         true
     }
 
@@ -404,19 +464,37 @@ impl EarningsLedger {
     }
 
     pub fn summary(&self, since: i64, until: i64) -> Summary {
-        let mut s = Summary { since, until, ..Summary::default() };
+        let mut s = Summary {
+            since,
+            until,
+            ..Summary::default()
+        };
         for r in self.receipts.values() {
             if r.at < since || r.at >= until {
                 continue;
             }
             let eff = self.effective(r);
             s.total.add(r, eff);
-            s.by_direction.entry(r.direction().as_str().to_string()).or_default().add(r, eff);
-            s.by_market.entry(r.market.as_str().to_string()).or_default().add(r, eff);
-            s.by_route.entry(r.route.to_string()).or_default().add(r, eff);
+            s.by_direction
+                .entry(r.direction().as_str().to_string())
+                .or_default()
+                .add(r, eff);
+            s.by_market
+                .entry(r.market.as_str().to_string())
+                .or_default()
+                .add(r, eff);
+            s.by_route
+                .entry(r.route.to_string())
+                .or_default()
+                .add(r, eff);
             s.by_node.entry(r.node.clone()).or_default().add(r, eff);
         }
-        s.unmatched_usd = self.unmatched.iter().filter(|u| u.seen_at >= since && u.seen_at < until).map(|u| u.usd).sum();
+        s.unmatched_usd = self
+            .unmatched
+            .iter()
+            .filter(|u| u.seen_at >= since && u.seen_at < until)
+            .map(|u| u.usd)
+            .sum();
         s.native_only_baseline = self.native_only_baseline;
         s.incremental_net = self.native_only_baseline.map(|b| s.total.realized_net - b);
         s
@@ -432,7 +510,11 @@ impl EarningsLedger {
         for r in rows {
             let fields = [
                 r.id.clone(),
-                if r.kind == EntryKind::Receipt { "receipt".to_string() } else { "correction".to_string() },
+                if r.kind == EntryKind::Receipt {
+                    "receipt".to_string()
+                } else {
+                    "correction".to_string()
+                },
                 r.corrects.clone().unwrap_or_default(),
                 r.at.to_string(),
                 r.market.to_string(),
@@ -455,7 +537,11 @@ impl EarningsLedger {
                 r.converted_at.map(|t| t.to_string()).unwrap_or_default(),
                 r.status.as_str().to_string(),
                 r.payout_ref.clone().unwrap_or_default(),
-                if r.payee == Payee::Pooled { "pooled".to_string() } else { "operator_direct".to_string() },
+                if r.payee == Payee::Pooled {
+                    "pooled".to_string()
+                } else {
+                    "operator_direct".to_string()
+                },
             ];
             let line: Vec<String> = fields.iter().map(|f| csv_field(f)).collect();
             out.push_str(&line.join(","));
@@ -477,9 +563,20 @@ fn csv_field(s: &str) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn receipt(id: &str, route: &str, gross: i64, commission: i64, fee: i64, cost: i64) -> Receipt {
+    pub(crate) fn receipt(
+        id: &str,
+        route: &str,
+        gross: i64,
+        commission: i64,
+        fee: i64,
+        cost: i64,
+    ) -> Receipt {
         let route = RouteKey::parse(route).unwrap();
-        let market = if route.dst.is_external() { route.dst } else { route.src };
+        let market = if route.dst.is_external() {
+            route.dst
+        } else {
+            route.src
+        };
         Receipt {
             id: id.to_string(),
             kind: EntryKind::Receipt,
@@ -513,9 +610,33 @@ pub(crate) mod tests {
     #[test]
     fn a_repeated_delivery_changes_nothing() {
         let mut l = EarningsLedger::new();
-        assert!(l.record(receipt("vast:ext-1:c1", "c0mpute->vast", 400_000, 20_000, 20_000, 280_000)).unwrap());
-        assert!(!l.record(receipt("vast:ext-1:c1", "c0mpute->vast", 400_000, 20_000, 20_000, 280_000)).unwrap());
-        assert!(!l.record(receipt("vast:ext-1:c1", "c0mpute->vast", 999_000, 0, 0, 0)).unwrap(), "same key, different content: still ignored");
+        assert!(
+            l.record(receipt(
+                "vast:ext-1:c1",
+                "c0mpute->vast",
+                400_000,
+                20_000,
+                20_000,
+                280_000
+            ))
+            .unwrap()
+        );
+        assert!(
+            !l.record(receipt(
+                "vast:ext-1:c1",
+                "c0mpute->vast",
+                400_000,
+                20_000,
+                20_000,
+                280_000
+            ))
+            .unwrap()
+        );
+        assert!(
+            !l.record(receipt("vast:ext-1:c1", "c0mpute->vast", 999_000, 0, 0, 0))
+                .unwrap(),
+            "same key, different content: still ignored"
+        );
         assert_eq!(l.receipts().count(), 1);
         assert_eq!(l.get("vast:ext-1:c1").unwrap().operator_net, 80_000);
     }
@@ -525,12 +646,29 @@ pub(crate) mod tests {
         let mut l = EarningsLedger::new();
         let mut bad = receipt("r1", "c0mpute->vast", 400_000, 20_000, 20_000, 280_000);
         bad.operator_net += 1;
-        assert_eq!(l.record(bad), Err(EarningsError::Unbalanced { id: "r1".to_string(), difference: -1 }));
-        l.record(receipt("r1", "c0mpute->vast", 400_000, 20_000, 20_000, 280_000)).unwrap();
+        assert_eq!(
+            l.record(bad),
+            Err(EarningsError::Unbalanced {
+                id: "r1".to_string(),
+                difference: -1
+            })
+        );
+        l.record(receipt(
+            "r1",
+            "c0mpute->vast",
+            400_000,
+            20_000,
+            20_000,
+            280_000,
+        ))
+        .unwrap();
         // A second fee-bearing receipt for the same contract is refused.
         let mut twice = receipt("r2", "c0mpute->vast", 100_000, 5_000, 5_000, 0);
         twice.contract_ref = "contract-r1".to_string();
-        assert!(matches!(l.record(twice.clone()), Err(EarningsError::FeeTwice { .. })));
+        assert!(matches!(
+            l.record(twice.clone()),
+            Err(EarningsError::FeeTwice { .. })
+        ));
         // The same later accrual with no fee is fine.
         twice.operator_net += twice.c0mpute_fee;
         twice.c0mpute_fee = 0;
@@ -546,7 +684,14 @@ pub(crate) mod tests {
         let mut held = receipt("storj:held", "c0mpute->storj", 300_000, 0, 0, 100_000);
         held.status = ReceiptStatus::Held;
         l.record(held).unwrap();
-        let mut done = receipt("vast:done", "c0mpute->vast", 400_000, 20_000, 20_000, 280_000);
+        let mut done = receipt(
+            "vast:done",
+            "c0mpute->vast",
+            400_000,
+            20_000,
+            20_000,
+            280_000,
+        );
         done.status = ReceiptStatus::Confirmed;
         l.record(done).unwrap();
         let s = l.summary(0, 1000);
@@ -561,10 +706,21 @@ pub(crate) mod tests {
     #[test]
     fn status_only_moves_forward() {
         let mut l = EarningsLedger::new();
-        l.record(receipt("r1", "c0mpute->vast", 400_000, 20_000, 20_000, 280_000)).unwrap();
+        l.record(receipt(
+            "r1",
+            "c0mpute->vast",
+            400_000,
+            20_000,
+            20_000,
+            280_000,
+        ))
+        .unwrap();
         assert!(l.advance("r1", ReceiptStatus::Confirmed, 200).unwrap());
         assert!(!l.advance("r1", ReceiptStatus::Confirmed, 201).unwrap());
-        assert!(matches!(l.advance("r1", ReceiptStatus::Accrued, 202), Err(EarningsError::Backwards { .. })));
+        assert!(matches!(
+            l.advance("r1", ReceiptStatus::Accrued, 202),
+            Err(EarningsError::Backwards { .. })
+        ));
         assert!(l.advance("r1", ReceiptStatus::Paid, 203).unwrap());
         assert!(l.advance("nope", ReceiptStatus::Paid, 204).is_err());
     }
@@ -578,9 +734,18 @@ pub(crate) mod tests {
             l.record(r).unwrap();
         }
         // The venue owes gross less its commission: 380,000 for each receipt.
-        let payout = Payout { id: "wise-123".to_string(), market: Venue::Vast, at: 500, usd: 770_000, receipt_ids: vec!["r1".to_string(), "r2".to_string()] };
+        let payout = Payout {
+            id: "wise-123".to_string(),
+            market: Venue::Vast,
+            at: 500,
+            usd: 770_000,
+            receipt_ids: vec!["r1".to_string(), "r2".to_string()],
+        };
         assert!(l.link_payout(payout.clone()).unwrap());
-        assert!(!l.link_payout(payout).unwrap(), "the same transfer delivered twice");
+        assert!(
+            !l.link_payout(payout).unwrap(),
+            "the same transfer delivered twice"
+        );
         let s = l.summary(0, 1000);
         assert_eq!(s.total.realized_net, 160_000);
         assert_eq!(s.total.unpaid_net, 0);
@@ -598,9 +763,16 @@ pub(crate) mod tests {
         l.record(r).unwrap();
         assert!(l.reverse("r1", "r1:reversal", 600).unwrap());
         assert!(!l.reverse("r1", "r1:reversal", 601).unwrap());
-        assert_eq!(l.get("r1").unwrap().gross, 400_000, "the original amount is untouched");
+        assert_eq!(
+            l.get("r1").unwrap().gross,
+            400_000,
+            "the original amount is untouched"
+        );
         assert_eq!(l.get("r1:reversal").unwrap().gross, -400_000);
-        assert_eq!(l.get("r1:reversal").unwrap().corrects.as_deref(), Some("r1"));
+        assert_eq!(
+            l.get("r1:reversal").unwrap().corrects.as_deref(),
+            Some("r1")
+        );
         let s = l.summary(0, 1000);
         assert_eq!(s.total.realized_net, 0);
         assert_eq!(s.total.realized_platform_fee, 0);
@@ -622,9 +794,16 @@ pub(crate) mod tests {
         unconfirmed.contract_ref = "other".to_string();
         l.record(unconfirmed).unwrap();
         let payable: Vec<&str> = l.payable().iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(payable, vec!["pooled"], "only confirmed, attributable, pooled funds");
+        assert_eq!(
+            payable,
+            vec!["pooled"],
+            "only confirmed, attributable, pooled funds"
+        );
         assert!(l.mark_transferred("pooled", "split-1"));
-        assert!(!l.mark_transferred("pooled", "split-2"), "never transferred twice");
+        assert!(
+            !l.mark_transferred("pooled", "split-2"),
+            "never transferred twice"
+        );
         assert!(l.payable().is_empty());
     }
 

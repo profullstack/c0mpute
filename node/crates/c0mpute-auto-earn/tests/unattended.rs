@@ -30,19 +30,33 @@ fn import_node(daily: &str) -> Sim {
 }
 
 fn open_trade(sim: &mut Sim, job: &str, at: i64) -> String {
-    sim.payments.hold(&format!("hold-{job}"), usd("0.70"), at + 900);
-    match sim.broker.submit_demand(demand(job, "0.70", 2, at), None, &inp(at)) {
+    sim.payments
+        .hold(&format!("hold-{job}"), usd("0.70"), at + 900);
+    match sim
+        .broker
+        .submit_demand(demand(job, "0.70", 2, at), None, &inp(at))
+    {
         DemandAnswer::Matched { trade_id, .. } => trade_id,
         other => panic!("expected a match, got {other:?}"),
     }
 }
 
 fn kinds(sim: &Sim) -> Vec<String> {
-    sim.broker.state.journal.iter().map(|e| e.kind.clone()).collect()
+    sim.broker
+        .state
+        .journal
+        .iter()
+        .map(|e| e.kind.clone())
+        .collect()
 }
 
 fn alerts(sim: &Sim, key_prefix: &str) -> usize {
-    sim.broker.state.alerts.iter().filter(|a| a.key.starts_with(key_prefix)).count()
+    sim.broker
+        .state
+        .alerts
+        .iter()
+        .filter(|a| a.key.starts_with(key_prefix))
+        .count()
 }
 
 /// PRD 8.1: two hours at 0.20 plus 0.05 mandatory charges for a backed 0.70
@@ -67,9 +81,26 @@ fn the_prd_resale_numbers_end_to_end() {
     sim.tick(&inp(T0 + 7200));
     let t = sim.broker.state.trades[&id].clone();
     assert_eq!(t.state, TradeState::Closed);
-    let r = sim.broker.state.earnings.get(t.receipt_id.as_deref().unwrap()).unwrap();
-    assert_eq!((r.gross, r.c0mpute_fee, r.cost, r.operator_net), (700_000, 70_000, 450_000, 180_000));
-    assert_eq!(sim.broker.state.earnings.receipts().filter(|x| x.c0mpute_fee != 0).count(), 1, "one fee");
+    let r = sim
+        .broker
+        .state
+        .earnings
+        .get(t.receipt_id.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(
+        (r.gross, r.c0mpute_fee, r.cost, r.operator_net),
+        (700_000, 70_000, 450_000, 180_000)
+    );
+    assert_eq!(
+        sim.broker
+            .state
+            .earnings
+            .receipts()
+            .filter(|x| x.c0mpute_fee != 0)
+            .count(),
+        1,
+        "one fee"
+    );
 
     // The same trade at 0.25 an hour is never opened.
     let mut cfg = base_cfg(&["akash->c0mpute"]);
@@ -79,12 +110,24 @@ fn the_prd_resale_numbers_end_to_end() {
     sim.venue(Venue::Akash).asks = vec![ask(Venue::Akash, "bid-1", "0.25", "0.05", T0)];
     sim.tick(&inp(T0));
     sim.payments.hold("hold-job-1", usd("0.70"), T0 + 900);
-    let DemandAnswer::NoFill { reasons } = sim.broker.submit_demand(demand("job-1", "0.70", 2, T0), None, &inp(T0)) else {
+    let DemandAnswer::NoFill { reasons } =
+        sim.broker
+            .submit_demand(demand("job-1", "0.70", 2, T0), None, &inp(T0))
+    else {
         panic!("expected no fill");
     };
-    assert!(reasons.contains(&("akash->c0mpute".to_string(), "below_margin_floor".to_string())), "{reasons:?}");
+    assert!(
+        reasons.contains(&(
+            "akash->c0mpute".to_string(),
+            "below_margin_floor".to_string()
+        )),
+        "{reasons:?}"
+    );
     assert!(sim.venue(Venue::Akash).rentals.is_empty());
-    assert_eq!(lock_pay(&sim).status("hold-job-1"), Some(HoldStatus::Released));
+    assert_eq!(
+        lock_pay(&sim).status("hold-job-1"),
+        Some(HoldStatus::Released)
+    );
     assert_eq!(sim.external_writes(), 0);
 }
 
@@ -95,17 +138,32 @@ fn a_lost_acknowledgment_never_funds_a_second_rental() {
     let id = open_trade(&mut sim, "job-1", T0);
     sim.venue(Venue::Akash).lose_next_ack = true;
     sim.tick(&inp(T0 + 60));
-    assert_eq!(sim.broker.state.trades[&id].state, TradeState::SupplierUncertain);
+    assert_eq!(
+        sim.broker.state.trades[&id].state,
+        TradeState::SupplierUncertain
+    );
     let b = sim.budget_status(T0 + 60);
-    assert_eq!((b.uncertain_holds, b.reserved_total), (1, usd("0.45")), "the hold persists through the timeout");
+    assert_eq!(
+        (b.uncertain_holds, b.reserved_total),
+        (1, usd("0.45")),
+        "the hold persists through the timeout"
+    );
     sim.tick(&inp(T0 + 120));
-    assert_eq!(sim.broker.state.trades[&id].state, TradeState::SupplierBound, "reconciled by operation id, not retried");
+    assert_eq!(
+        sim.broker.state.trades[&id].state,
+        TradeState::SupplierBound,
+        "reconciled by operation id, not retried"
+    );
     assert_eq!(sim.venue(Venue::Akash).rentals.len(), 1);
     sim.tick(&inp(T0 + 180));
     lock_dest(&sim).done.insert("job-1".to_string(), true);
     sim.tick(&inp(T0 + 7200));
     assert_eq!(sim.broker.state.trades[&id].state, TradeState::Closed);
-    assert_eq!(sim.venue(Venue::Akash).rentals.len(), 1, "exactly one rental was ever funded");
+    assert_eq!(
+        sim.venue(Venue::Akash).rentals.len(),
+        1,
+        "exactly one rental was ever funded"
+    );
     assert_eq!(lock_pay(&sim).charges.len(), 1);
 
     // The call timed out before anything was created.
@@ -113,14 +171,24 @@ fn a_lost_acknowledgment_never_funds_a_second_rental() {
     let id = open_trade(&mut sim, "job-1", T0);
     sim.venue(Venue::Akash).drop_next_write = true;
     sim.tick(&inp(T0 + 60));
-    assert_eq!(sim.broker.state.trades[&id].state, TradeState::SupplierUncertain);
+    assert_eq!(
+        sim.broker.state.trades[&id].state,
+        TradeState::SupplierUncertain
+    );
     sim.tick(&inp(T0 + 120));
     let t = &sim.broker.state.trades[&id];
     assert_eq!(t.state, TradeState::Unwound);
     assert_eq!(t.history.last().unwrap().note, "reconciled_not_created");
     assert!(sim.venue(Venue::Akash).rentals.is_empty());
-    assert_eq!(sim.budget_status(T0 + 120).reserved_total, 0, "released only once the provider confirmed nothing exists");
-    assert_eq!(lock_pay(&sim).status("hold-job-1"), Some(HoldStatus::Released));
+    assert_eq!(
+        sim.budget_status(T0 + 120).reserved_total,
+        0,
+        "released only once the provider confirmed nothing exists"
+    );
+    assert_eq!(
+        lock_pay(&sim).status("hold-job-1"),
+        Some(HoldStatus::Released)
+    );
     assert!(lock_pay(&sim).charges.is_empty());
 }
 
@@ -136,10 +204,22 @@ fn an_upstream_outage_during_shutdown_is_retried_and_the_buyer_is_charged_once()
         sim.tick(&inp(T0 + 7200 + i * 60));
     }
     let t = sim.broker.state.trades[&id].clone();
-    assert_eq!(t.state, TradeState::Delivered, "the trade stays open while the rental may still be running");
+    assert_eq!(
+        t.state,
+        TradeState::Delivered,
+        "the trade stays open while the rental may still be running"
+    );
     assert!(t.buyer_charged && !t.torn_down);
-    assert_eq!(lock_pay(&sim).charges.len(), 1, "retries never charge the buyer again");
-    assert_eq!(alerts(&sim, "teardown:"), 1, "one alert for the stuck teardown");
+    assert_eq!(
+        lock_pay(&sim).charges.len(),
+        1,
+        "retries never charge the buyer again"
+    );
+    assert_eq!(
+        alerts(&sim, "teardown:"),
+        1,
+        "one alert for the stuck teardown"
+    );
     assert_eq!(sim.venue(Venue::Akash).open_rentals(), 1);
     assert_eq!(sim.broker.unresolved().len(), 1);
     // The provider comes back; nobody does anything.
@@ -171,19 +251,44 @@ fn a_late_charge_after_teardown_keeps_its_original_period_and_corrects_the_books
     // Two days later a volume that kept billing shows up on an invoice.
     let later = T0 + 2 * 86_400;
     sim.tick(&inp(later - 60));
-    sim.venue(Venue::Akash).late_charge(&reference, "volume-tail-1", usd("0.03"), later);
+    sim.venue(Venue::Akash)
+        .late_charge(&reference, "volume-tail-1", usd("0.03"), later);
     sim.tick(&inp(later));
     sim.tick(&inp(later + 60));
-    assert_eq!(lock_ledger(&sim).posted_total(), usd("0.48"), "the charge is real spend");
+    assert_eq!(
+        lock_ledger(&sim).posted_total(),
+        usd("0.48"),
+        "the charge is real spend"
+    );
     let today = sim.budget_status(later + 60);
-    assert_eq!(today.periods[0].posted, 0, "it is booked in the trade's original day, not today's");
-    assert_eq!(sim.budget_status(T0 + 3600).periods[0].key, today.periods[0].key, "the status clock never goes back");
-    let day_one: u64 = lock_ledger(&sim).posted_entries().iter().filter(|e| e.at_utc < T0 + 86_400 - 12 * 3600).map(|e| e.amount).sum();
+    assert_eq!(
+        today.periods[0].posted, 0,
+        "it is booked in the trade's original day, not today's"
+    );
+    assert_eq!(
+        sim.budget_status(T0 + 3600).periods[0].key,
+        today.periods[0].key,
+        "the status clock never goes back"
+    );
+    let day_one: u64 = lock_ledger(&sim)
+        .posted_entries()
+        .iter()
+        .filter(|e| e.at_utc < T0 + 86_400 - 12 * 3600)
+        .map(|e| e.amount)
+        .sum();
     assert_eq!(day_one, usd("0.48"));
     let s = sim.broker.state.earnings.summary(0, i64::MAX);
     assert_eq!(s.total.realized_cost, 480_000);
     assert_eq!(s.total.realized_net, 215_000 - 30_000);
-    assert_eq!(sim.broker.state.earnings.receipts().filter(|r| r.kind == EntryKind::Correction).count(), 1);
+    assert_eq!(
+        sim.broker
+            .state
+            .earnings
+            .receipts()
+            .filter(|r| r.kind == EntryKind::Correction)
+            .count(),
+        1
+    );
     assert_eq!(alerts(&sim, "late:"), 1);
     // Delivered again, it changes nothing.
     sim.tick(&inp(later + 120));
@@ -203,19 +308,38 @@ fn a_destination_refusal_unwinds_and_accounts_for_what_it_cost() {
     let t = sim.broker.state.trades[&id].clone();
     assert_eq!(t.state, TradeState::Unwound);
     assert!(t.torn_down && !t.buyer_charged);
-    assert_eq!(sim.venue(Venue::Akash).open_rentals(), 0, "stranded capacity was terminated");
-    assert!(lock_pay(&sim).charges.is_empty(), "the buyer pays nothing for a job that never ran");
-    assert_eq!(lock_pay(&sim).status("hold-job-1"), Some(HoldStatus::Released));
-    assert_eq!(lock_ledger(&sim).posted_total(), usd("0.045"), "the few minutes the supplier billed are posted");
+    assert_eq!(
+        sim.venue(Venue::Akash).open_rentals(),
+        0,
+        "stranded capacity was terminated"
+    );
+    assert!(
+        lock_pay(&sim).charges.is_empty(),
+        "the buyer pays nothing for a job that never ran"
+    );
+    assert_eq!(
+        lock_pay(&sim).status("hold-job-1"),
+        Some(HoldStatus::Released)
+    );
+    assert_eq!(
+        lock_ledger(&sim).posted_total(),
+        usd("0.045"),
+        "the few minutes the supplier billed are posted"
+    );
     assert_eq!(sim.budget_status(T0 + 180).reserved_total, 0);
     let s = sim.broker.state.earnings.summary(0, i64::MAX);
-    assert_eq!(s.total.realized_net, -45_000, "the loss is on the books, not hidden");
+    assert_eq!(
+        s.total.realized_net, -45_000,
+        "the loss is on the books, not hidden"
+    );
     assert_eq!(s.total.realized_platform_fee, 0);
 }
 
 #[test]
 fn unsafe_unapproved_or_unsupported_supply_is_refused_with_a_reason() {
-    let reasons_for = |setup: &dyn Fn(&mut Sim), tweak: &dyn Fn(&mut c0mpute_auto_earn::trade::Demand), fx_stale: bool| {
+    let reasons_for = |setup: &dyn Fn(&mut Sim),
+                       tweak: &dyn Fn(&mut c0mpute_auto_earn::trade::Demand),
+                       fx_stale: bool| {
         let mut cfg = base_cfg(&["akash->c0mpute", "vast->c0mpute"]);
         cfg.broker.enable_import = true;
         let mut sim = node(&cfg, "n1", ledger_for(&cfg), false);
@@ -230,11 +354,23 @@ fn unsafe_unapproved_or_unsupported_supply_is_refused_with_a_reason() {
         let mut input = inp(T0);
         input.fx_stale = fx_stale;
         let answer = sim.broker.submit_demand(d, None, &input);
-        let rentals: usize = Venue::EXTERNAL.iter().map(|v| sim.venue(*v).rentals.len()).sum();
-        (answer, rentals, sim.external_writes(), lock_pay(&sim).status("hold-job-1"))
+        let rentals: usize = Venue::EXTERNAL
+            .iter()
+            .map(|v| sim.venue(*v).rentals.len())
+            .sum();
+        (
+            answer,
+            rentals,
+            sim.external_writes(),
+            lock_pay(&sim).status("hold-job-1"),
+        )
     };
     let code = |answer: &DemandAnswer, route: &str| match answer {
-        DemandAnswer::NoFill { reasons } => reasons.iter().find(|(r, _)| r == route).map(|(_, c)| c.clone()).unwrap_or_default(),
+        DemandAnswer::NoFill { reasons } => reasons
+            .iter()
+            .find(|(r, _)| r == route)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default(),
         other => panic!("expected no fill, got {other:?}"),
     };
 
@@ -243,35 +379,61 @@ fn unsafe_unapproved_or_unsupported_supply_is_refused_with_a_reason() {
     // operator approved it.
     let (answer, ..) = reasons_for(&|s| s.venue(Venue::Akash).asks.clear(), &|_| {}, false);
     assert_eq!(code(&answer, "golem->c0mpute"), "route_not_approved");
-    assert_eq!(code(&answer, "vast->c0mpute"), "terms_prohibit_service_bureau");
+    assert_eq!(
+        code(&answer, "vast->c0mpute"),
+        "terms_prohibit_service_bureau"
+    );
     assert_eq!(code(&answer, "akash->c0mpute"), "no_supply");
 
     // Stale FX: nothing priced in a token is bought on an old rate.
-    let (answer, rentals, writes, hold) = reasons_for(&|s| s.venue(Venue::Akash).asks[0].asset = "AKT".to_string(), &|_| {}, true);
+    let (answer, rentals, writes, hold) = reasons_for(
+        &|s| s.venue(Venue::Akash).asks[0].asset = "AKT".to_string(),
+        &|_| {},
+        true,
+    );
     assert_eq!(code(&answer, "akash->c0mpute"), "fx_stale");
     assert_eq!((rentals, writes, hold), (0, 0, Some(HoldStatus::Released)));
 
     // Unsupported API: the provider has no buying interface.
-    let (answer, rentals, ..) = reasons_for(&|s| s.venue(Venue::Akash).demand_supported = false, &|_| {}, false);
-    assert_eq!(code(&answer, "akash->c0mpute"), "unsupported_operation");
+    let (answer, rentals, ..) = reasons_for(
+        &|s| s.venue(Venue::Akash).demand_supported = false,
+        &|_| {},
+        false,
+    );
+    assert_eq!(code(&answer, "akash->c0mpute"), "adapter_blocked");
     assert_eq!(rentals, 0);
 
     // Unbounded egress: the supplier bills per GB and the job has no bound.
-    let (answer, rentals, ..) = reasons_for(&|s| s.venue(Venue::Akash).asks[0].egress_per_gb = 10_000, &|_| {}, false);
+    let (answer, rentals, ..) = reasons_for(
+        &|s| s.venue(Venue::Akash).asks[0].egress_per_gb = 10_000,
+        &|_| {},
+        false,
+    );
     assert_eq!(code(&answer, "akash->c0mpute"), "unbounded_egress");
     assert_eq!(rentals, 0);
 
     // No provider-enforced expiry: a local timer is not enough.
-    let (answer, ..) = reasons_for(&|s| s.venue(Venue::Akash).asks[0].hard_end_at = None, &|_| {}, false);
+    let (answer, ..) = reasons_for(
+        &|s| s.venue(Venue::Akash).asks[0].hard_end_at = None,
+        &|_| {},
+        false,
+    );
     assert_eq!(code(&answer, "akash->c0mpute"), "no_enforceable_expiry");
 
     // Interruptible supply for a firm delivery.
-    let (answer, ..) = reasons_for(&|s| s.venue(Venue::Akash).asks[0].interruptible = true, &|_| {}, false);
+    let (answer, ..) = reasons_for(
+        &|s| s.venue(Venue::Akash).asks[0].interruptible = true,
+        &|_| {},
+        false,
+    );
     assert_eq!(code(&answer, "akash->c0mpute"), "interruptible_supply");
 
     // The buyer keeps the job on c0mpute.
     let (answer, ..) = reasons_for(&|_| {}, &|d| d.external_ok = false, false);
-    assert_eq!(code(&answer, "akash->c0mpute"), "external_processing_not_allowed");
+    assert_eq!(
+        code(&answer, "akash->c0mpute"),
+        "external_processing_not_allowed"
+    );
 }
 
 #[test]
@@ -288,35 +450,57 @@ fn losing_budget_authority_stops_new_obligations_and_nothing_else() {
     sim.venue(Venue::Vast).award("gpu:0", T0 + 30).unwrap();
     sim.tick(&inp(T0 + 60));
     // A native job takes gpu:1, so its offer is gone when authority is lost.
-    assert_eq!(sim.broker.native_request("gpu:1", "native-1", T0 + 90), NativeAnswer::Assigned);
+    assert_eq!(
+        sim.broker.native_request("gpu:1", "native-1", T0 + 90),
+        NativeAnswer::Assigned
+    );
 
     // The daemon is partitioned past its lease; a replacement takes over.
     let later = T0 + 600;
-    lock_ledger(&sim).acquire("n1#replacement", later, 86_400).unwrap();
+    lock_ledger(&sim)
+        .acquire("n1#replacement", later, 86_400)
+        .unwrap();
     sim.venue(Venue::Akash).asks = vec![ask(Venue::Akash, "bid-1", "0.20", "0.05", later)];
     sim.broker.native_done("gpu:1", later);
     sim.tick(&inp(later));
     assert_eq!(alerts(&sim, "authority"), 1);
     // No new purchase...
     sim.payments.hold("hold-job-1", usd("0.70"), later + 900);
-    let DemandAnswer::NoFill { reasons } = sim.broker.submit_demand(demand("job-1", "0.70", 2, later), None, &inp(later)) else {
+    let DemandAnswer::NoFill { reasons } =
+        sim.broker
+            .submit_demand(demand("job-1", "0.70", 2, later), None, &inp(later))
+    else {
         panic!("expected no fill");
     };
-    assert!(reasons.iter().any(|(_, c)| c == "no_budget_authority"), "{reasons:?}");
+    assert!(
+        reasons.iter().any(|(_, c)| c == "no_budget_authority"),
+        "{reasons:?}"
+    );
     assert!(sim.venue(Venue::Akash).rentals.is_empty());
-    assert_eq!(lock_pay(&sim).status("hold-job-1"), Some(HoldStatus::Released));
+    assert_eq!(
+        lock_pay(&sim).status("hold-job-1"),
+        Some(HoldStatus::Released)
+    );
     // ...and no new offer for the freed GPU...
     for i in 1..10 {
         sim.tick(&inp(later + i * 60));
     }
-    assert!(sim.venue(Venue::Vast).listings.is_empty(), "a fenced-out daemon lists nothing new");
+    assert!(
+        sim.venue(Venue::Vast).listings.is_empty(),
+        "a fenced-out daemon lists nothing new"
+    );
     assert!(kinds(&sim).contains(&"publish_skipped".to_string()));
     // ...while the obligation it already had is served to the end and accounted.
     let end = later + 3600;
-    sim.venue(Venue::Vast).finish("gpu:0", end, true, None).unwrap();
+    sim.venue(Venue::Vast)
+        .finish("gpu:0", end, true, None)
+        .unwrap();
     sim.tick(&inp(end));
     assert_eq!(sim.broker.state.earnings.receipts().count(), 1);
-    assert_eq!(sim.broker.state.resources.get("gpu:0").unwrap().state, ResourceState::Free);
+    assert_eq!(
+        sim.broker.state.resources.get("gpu:0").unwrap().state,
+        ResourceState::Free
+    );
     assert_eq!(alerts(&sim, "authority"), 1, "reported once");
 }
 
@@ -335,22 +519,45 @@ fn stranded_rentals_are_swept_and_anything_else_on_the_account_is_left_alone() {
     {
         let mut a = sim.venue(Venue::Akash);
         // Ours by label, with no trade behind it (a crash between rent and record).
-        a.rentals.insert("akash-R90".to_string(), rental("akash-R90", "trade-n1-90:rent"));
+        a.rentals.insert(
+            "akash-R90".to_string(),
+            rental("akash-R90", "trade-n1-90:rent"),
+        );
         // Another node's rental on the same account.
-        a.rentals.insert("akash-R91".to_string(), rental("akash-R91", "trade-n2-7:rent"));
+        a.rentals.insert(
+            "akash-R91".to_string(),
+            rental("akash-R91", "trade-n2-7:rent"),
+        );
         // Something the operator started by hand.
-        a.rentals.insert("akash-R92".to_string(), rental("akash-R92", ""));
+        a.rentals
+            .insert("akash-R92".to_string(), rental("akash-R92", ""));
     }
     for i in 1..6 {
         sim.tick(&inp(T0 + i * 60));
     }
     let a = sim.venue(Venue::Akash);
-    assert!(a.rentals["akash-R90"].torn_down, "the stranded rental was terminated");
-    assert!(!a.rentals["akash-R91"].torn_down, "another node's rental is not ours to end");
-    assert!(!a.rentals["akash-R92"].torn_down, "an unlabeled resource is never touched");
+    assert!(
+        a.rentals["akash-R90"].torn_down,
+        "the stranded rental was terminated"
+    );
+    assert!(
+        !a.rentals["akash-R91"].torn_down,
+        "another node's rental is not ours to end"
+    );
+    assert!(
+        !a.rentals["akash-R92"].torn_down,
+        "an unlabeled resource is never touched"
+    );
     drop(a);
     assert_eq!(alerts(&sim, "orphan:"), 1);
-    assert_eq!(kinds(&sim).iter().filter(|k| *k == "unrecognized_obligation").count(), 1, "reported once, not every pass");
+    assert_eq!(
+        kinds(&sim)
+            .iter()
+            .filter(|k| *k == "unrecognized_obligation")
+            .count(),
+        1,
+        "reported once, not every pass"
+    );
     // What the orphan cost is posted as spend even though no trade explains it.
     assert_eq!(lock_ledger(&sim).posted_total(), usd("0.45"));
     assert_eq!(alerts(&sim, "charge:"), 1);
@@ -369,15 +576,26 @@ fn two_nodes_on_one_budget_cannot_both_spend_what_only_one_can() {
         sim.tick(&inp(T0));
         sim.payments.hold("hold-job-1", usd("0.70"), T0 + 900);
     }
-    let first = a.broker.submit_demand(demand("job-1", "0.70", 2, T0), None, &inp(T0));
-    let second = b.broker.submit_demand(demand("job-1", "0.70", 2, T0), None, &inp(T0));
+    let first = a
+        .broker
+        .submit_demand(demand("job-1", "0.70", 2, T0), None, &inp(T0));
+    let second = b
+        .broker
+        .submit_demand(demand("job-1", "0.70", 2, T0), None, &inp(T0));
     assert!(matches!(first, DemandAnswer::Matched { .. }));
     let DemandAnswer::NoFill { reasons } = second else {
         panic!("the second node must be refused");
     };
-    assert!(reasons.iter().any(|(_, c)| c == "budget_daily_exhausted"), "{reasons:?}");
+    assert!(
+        reasons.iter().any(|(_, c)| c == "budget_daily_exhausted"),
+        "{reasons:?}"
+    );
     assert_eq!(ledger.status(T0).reserved_total, usd("0.45"));
-    assert_eq!(ledger.status(T0).authorities.len(), 2, "each node has its own lease on the one ledger");
+    assert_eq!(
+        ledger.status(T0).authorities.len(),
+        2,
+        "each node has its own lease on the one ledger"
+    );
     assert!(b.venue(Venue::Akash).rentals.is_empty());
 }
 
@@ -402,10 +620,24 @@ fn storj_data_is_preserved_through_pause_and_disable() {
     cfg.broker.enable_export = true;
     cfg.costs = storage_costs();
     cfg.resources.clear();
-    cfg.resources.push(c0mpute_auto_earn::config::ResourceConsent { id: "disk:/mnt/storj".to_string(), markets: vec!["storj".to_string(), "vast".to_string()], ..Default::default() });
+    cfg.resources
+        .push(c0mpute_auto_earn::config::ResourceConsent {
+            id: "disk:/mnt/storj".to_string(),
+            markets: vec!["storj".to_string(), "vast".to_string()],
+            ..Default::default()
+        });
     let mut sim = node(&cfg, "n1", ledger_for(&cfg), false);
     sim.broker.add_resource(
-        ResourceSpec { id: "disk:/mnt/storj".to_string(), node: "n1".to_string(), kind: ResourceKind::Disk, gpu_uuid: None, vram_mib: 0, cpu_milli: 0, ram_mib: 0, disk_gb: 4000 },
+        ResourceSpec {
+            id: "disk:/mnt/storj".to_string(),
+            node: "n1".to_string(),
+            kind: ResourceKind::Disk,
+            gpu_uuid: None,
+            vram_mib: 0,
+            cpu_milli: 0,
+            ram_mib: 0,
+            disk_gb: 4000,
+        },
         T0,
     );
     {
@@ -414,16 +646,31 @@ fn storj_data_is_preserved_through_pause_and_disable() {
         s.fixed_reward = true;
     }
     sim.tick(&inp(T0));
-    assert_eq!(sim.venue(Venue::Storj).listings.len(), 1, "the fixed reward clears the margin floor, so the disk is enrolled");
+    assert_eq!(
+        sim.venue(Venue::Storj).listings.len(),
+        1,
+        "the fixed reward clears the margin floor, so the disk is enrolled"
+    );
     // Satellites start storing data on it.
-    sim.venue(Venue::Storj).award("disk:/mnt/storj", T0 + 60).unwrap();
+    sim.venue(Venue::Storj)
+        .award("disk:/mnt/storj", T0 + 60)
+        .unwrap();
     sim.tick(&inp(T0 + 60));
-    assert_eq!(sim.broker.state.exports["disk:/mnt/storj"].phase, ExportPhase::Committed);
+    assert_eq!(
+        sim.broker.state.exports["disk:/mnt/storj"].phase,
+        ExportPhase::Committed
+    );
     // A much better spot price appears elsewhere: the occupied disk stays put.
     sim.venue(Venue::Vast).peer_ask = Some(usd("5.00"));
     for i in 2..40 {
         let r = sim.tick(&inp(T0 + i * 60));
-        assert!(r.decisions.iter().all(|d| matches!(d.action, Action::Keep { .. })), "{:?}", r.decisions.iter().map(|d| &d.action).collect::<Vec<_>>());
+        assert!(
+            r.decisions
+                .iter()
+                .all(|d| matches!(d.action, Action::Keep { .. })),
+            "{:?}",
+            r.decisions.iter().map(|d| &d.action).collect::<Vec<_>>()
+        );
     }
     assert!(sim.venue(Venue::Vast).listings.is_empty());
     // Pause, then the global stop: the node keeps serving.
@@ -432,12 +679,38 @@ fn storj_data_is_preserved_through_pause_and_disable() {
     for i in 0..20 {
         sim.tick(&inp(T0 + 3120 + i * 60));
     }
-    assert_eq!(sim.venue(Venue::Storj).awards.len(), 1, "entrusted data is still being served");
-    assert_eq!(sim.broker.state.resources.get("disk:/mnt/storj").unwrap().state, ResourceState::Running);
+    assert_eq!(
+        sim.venue(Venue::Storj).awards.len(),
+        1,
+        "entrusted data is still being served"
+    );
+    assert_eq!(
+        sim.broker
+            .state
+            .resources
+            .get("disk:/mnt/storj")
+            .unwrap()
+            .state,
+        ResourceState::Running
+    );
     let unresolved = sim.broker.unresolved();
-    assert_eq!(unresolved.len(), 1, "the standing obligation is surfaced: {unresolved:?}");
-    let destroys = sim.transport.calls.lock().unwrap().iter().filter(|c| c.signature().contains("withdraw") || c.signature().contains("destroy")).count();
-    assert_eq!(destroys, 0, "nothing was withdrawn or destroyed to chase yield");
+    assert_eq!(
+        unresolved.len(),
+        1,
+        "the standing obligation is surfaced: {unresolved:?}"
+    );
+    let destroys = sim
+        .transport
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.signature().contains("withdraw") || c.signature().contains("destroy"))
+        .count();
+    assert_eq!(
+        destroys, 0,
+        "nothing was withdrawn or destroyed to chase yield"
+    );
 }
 
 /// Render: enrollment may be queued. Salad: balance is not cash.
@@ -445,10 +718,23 @@ fn storj_data_is_preserved_through_pause_and_disable() {
 fn pending_enrollment_and_noncash_balances() {
     // A pending enrollment suspends only that market, is reported once and
     // clears on its own.
-    let mut cfg = base_cfg(&["c0mpute->vast", "c0mpute->render", "c0mpute->salad", "c0mpute->akash"]);
+    let mut cfg = base_cfg(&[
+        "c0mpute->vast",
+        "c0mpute->render",
+        "c0mpute->salad",
+        "c0mpute->akash",
+    ]);
     cfg.broker.enable_export = true;
     for r in cfg.resources.iter_mut() {
-        r.markets = if r.id == "gpu:0" { vec!["vast".to_string(), "render".to_string(), "salad".to_string()] } else { vec!["akash".to_string()] };
+        r.markets = if r.id == "gpu:0" {
+            vec![
+                "vast".to_string(),
+                "render".to_string(),
+                "salad".to_string(),
+            ]
+        } else {
+            vec!["akash".to_string()]
+        };
     }
     let mut sim = node(&cfg, "n1", ledger_for(&cfg), false);
     sim.broker.add_resource(gpu("n1", "gpu:0"), T0);
@@ -462,48 +748,89 @@ fn pending_enrollment_and_noncash_balances() {
     for i in 0..120 {
         sim.tick(&inp(T0 + i * 60));
     }
-    assert!(sim.venue(Venue::Vast).listings.is_empty(), "nothing is listed while identity verification is pending");
-    assert_eq!(sim.venue(Venue::Akash).listings.len(), 1, "other markets are unaffected");
-    assert_eq!(alerts(&sim, "enrollment:vast"), 1, "the blocker is reported once in two hours");
+    assert!(
+        sim.venue(Venue::Vast).listings.is_empty(),
+        "nothing is listed while identity verification is pending"
+    );
+    assert_eq!(
+        sim.venue(Venue::Akash).listings.len(),
+        1,
+        "other markets are unaffected"
+    );
+    assert_eq!(
+        alerts(&sim, "enrollment:vast"),
+        1,
+        "the blocker is reported once in two hours"
+    );
     let d = sim.broker.explain("gpu:0").unwrap().clone();
     assert_eq!(d.action, Action::Idle);
-    let code = |route: &str| d.rejected.iter().find(|r| r.route.to_string() == route).map(|r| r.code.clone()).unwrap_or_default();
+    let code = |route: &str| {
+        d.rejected
+            .iter()
+            .find(|r| r.route.to_string() == route)
+            .map(|r| r.code.clone())
+            .unwrap_or_default()
+    };
     assert_eq!(code("c0mpute->vast"), "enrollment_pending");
     // Render and Salad never get a bid, whatever they appear to pay.
-    assert_eq!(code("c0mpute->render"), "terms_prohibit_third_party_compute");
+    assert_eq!(
+        code("c0mpute->render"),
+        "terms_prohibit_third_party_compute"
+    );
     assert_eq!(code("c0mpute->salad"), "terms_prohibit_commercial_use");
-    assert!(sim.venue(Venue::Render).listings.is_empty() && sim.venue(Venue::Salad).listings.is_empty());
-    assert_eq!(sim.venue(Venue::Render).writes + sim.venue(Venue::Salad).writes, 0);
+    assert!(
+        sim.venue(Venue::Render).listings.is_empty() && sim.venue(Venue::Salad).listings.is_empty()
+    );
+    assert_eq!(
+        sim.venue(Venue::Render).writes + sim.venue(Venue::Salad).writes,
+        0
+    );
     // Verification clears; the market resumes with nobody touching it.
     sim.venue(Venue::Vast).enrollment = Enrollment::Approved;
     sim.tick(&inp(T0 + 7200));
     sim.tick(&inp(T0 + 7260));
     assert_eq!(sim.venue(Venue::Vast).listings.len(), 1);
-    assert!(sim.broker.state.journal.iter().any(|e| e.kind == "market_resumed" && e.subject == "vast"));
+    assert!(
+        sim.broker
+            .state
+            .journal
+            .iter()
+            .any(|e| e.kind == "market_resumed" && e.subject == "vast")
+    );
 
     // Salad Balance and projected earnings are recorded apart and never
     // counted as realized income.
     use c0mpute_auto_earn::adapter::{ExternalReceipt, ExternalReceiptKind};
-    sim.venue(Venue::Salad).receipts_supply.push(ExternalReceipt {
-        id: "salad-balance-1".to_string(),
-        venue: Venue::Salad,
-        kind: ExternalReceiptKind::Reward,
-        reference: "chopping".to_string(),
-        asset: "points".to_string(),
-        amount_raw: "1250 Salad Balance (projected)".to_string(),
-        usd: Some(usd("12.50")),
-        converted_at: None,
-        at: T0 + 7300,
-        billable_secs: 3600,
-        settled: false,
-        payout_ref: None,
-    });
+    sim.venue(Venue::Salad)
+        .receipts_supply
+        .push(ExternalReceipt {
+            id: "salad-balance-1".to_string(),
+            venue: Venue::Salad,
+            kind: ExternalReceiptKind::Reward,
+            reference: "chopping".to_string(),
+            asset: "points".to_string(),
+            amount_raw: "1250 Salad Balance (projected)".to_string(),
+            usd: Some(usd("12.50")),
+            converted_at: None,
+            at: T0 + 7300,
+            billable_secs: 3600,
+            settled: false,
+            payout_ref: None,
+        });
     sim.tick(&inp(T0 + 7320));
-    let r = sim.broker.state.earnings.get("salad:salad-balance-1").unwrap();
+    let r = sim
+        .broker
+        .state
+        .earnings
+        .get("salad:salad-balance-1")
+        .unwrap();
     assert_eq!(r.status, ReceiptStatus::Estimate);
     assert_eq!(r.gross, 0, "no cash value is inferred");
     assert_eq!(r.amount_raw, "1250 Salad Balance (projected)");
-    assert_eq!(sim.broker.state.earnings.summary(0, i64::MAX).by_market["salad"].realized_net, 0);
+    assert_eq!(
+        sim.broker.state.earnings.summary(0, i64::MAX).by_market["salad"].realized_net,
+        0
+    );
 }
 
 /// Every price change is decided within one refresh interval, confirmed at
@@ -517,14 +844,26 @@ fn price_changes_are_decided_within_one_refresh_without_oscillation() {
     sim.venue(Venue::Vast).peer_ask = Some(usd("0.40"));
     sim.venue(Venue::Akash).peer_ask = Some(usd("0.39"));
     sim.tick(&inp(T0));
-    assert_eq!(sim.venue(Venue::Vast).listings.values().next().unwrap().ask, Some(usd("0.40")));
+    assert_eq!(
+        sim.venue(Venue::Vast).listings.values().next().unwrap().ask,
+        Some(usd("0.40"))
+    );
 
     // The market moves; the very next pass reprices, and reads it back.
     sim.venue(Venue::Vast).peer_ask = Some(usd("0.44"));
     let r = sim.tick(&inp(T0 + 60));
-    assert_eq!(r.decisions[0].action, Action::Reprice { route: RouteKey::parse("c0mpute->vast").unwrap(), ask_per_hour: usd("0.44") });
+    assert_eq!(
+        r.decisions[0].action,
+        Action::Reprice {
+            route: RouteKey::parse("c0mpute->vast").unwrap(),
+            ask_per_hour: usd("0.44")
+        }
+    );
     assert_eq!(r.decisions[0].at, T0 + 60);
-    assert_eq!(sim.venue(Venue::Vast).listings.values().next().unwrap().ask, Some(usd("0.44")));
+    assert_eq!(
+        sim.venue(Venue::Vast).listings.values().next().unwrap().ask,
+        Some(usd("0.44"))
+    );
     assert!(!sim.broker.state.exports["gpu:0"].unconfirmed_write);
 
     // A write the provider does not show yet is flagged, then cleared once it reads back.
@@ -535,23 +874,43 @@ fn price_changes_are_decided_within_one_refresh_without_oscillation() {
     assert!(kinds(&sim).contains(&"delayed_confirmation".to_string()));
     sim.venue(Venue::Vast).publish_unverified = false;
     sim.tick(&inp(T0 + 180));
-    assert!(!sim.broker.state.exports["gpu:0"].unconfirmed_write, "confirmed at the next read");
+    assert!(
+        !sim.broker.state.exports["gpu:0"].unconfirmed_write,
+        "confirmed at the next read"
+    );
 
     // Two venues trade places by a cent every pass for five hours: the offer never moves.
-    let before = kinds(&sim).iter().filter(|k| *k == "export_withdrawn").count();
+    let before = kinds(&sim)
+        .iter()
+        .filter(|k| *k == "export_withdrawn")
+        .count();
     for i in 0..300 {
-        let (v, a) = if i % 2 == 0 { ("0.45", "0.46") } else { ("0.46", "0.45") };
+        let (v, a) = if i % 2 == 0 {
+            ("0.45", "0.46")
+        } else {
+            ("0.46", "0.45")
+        };
         sim.venue(Venue::Vast).peer_ask = Some(usd(v));
         sim.venue(Venue::Akash).peer_ask = Some(usd(a));
         sim.tick(&inp(T0 + 240 + i * 60));
     }
-    assert_eq!(kinds(&sim).iter().filter(|k| *k == "export_withdrawn").count(), before, "no oscillation between near-equal venues");
+    assert_eq!(
+        kinds(&sim)
+            .iter()
+            .filter(|k| *k == "export_withdrawn")
+            .count(),
+        before,
+        "no oscillation between near-equal venues"
+    );
     assert_eq!(sim.venue(Venue::Vast).listings.len(), 1);
     assert!(sim.venue(Venue::Akash).listings.is_empty());
     // A real, lasting improvement does move it, after the dwell time and two samples.
     sim.venue(Venue::Akash).peer_ask = Some(usd("0.90"));
     sim.tick(&inp(T0 + 240 + 300 * 60));
-    assert!(sim.venue(Venue::Akash).listings.is_empty(), "one sample is not enough");
+    assert!(
+        sim.venue(Venue::Akash).listings.is_empty(),
+        "one sample is not enough"
+    );
     sim.tick(&inp(T0 + 240 + 301 * 60));
     assert_eq!(sim.venue(Venue::Akash).listings.len(), 1);
     assert!(sim.venue(Venue::Vast).listings.is_empty());
@@ -564,11 +923,20 @@ fn price_changes_are_decided_within_one_refresh_without_oscillation() {
 /// credentials.
 #[test]
 fn twenty_four_hours_unattended() {
-    let mut cfg = base_cfg(&["c0mpute->vast", "c0mpute->akash", "c0mpute->livepeer", "akash->c0mpute"]);
+    let mut cfg = base_cfg(&[
+        "c0mpute->vast",
+        "c0mpute->akash",
+        "c0mpute->livepeer",
+        "akash->c0mpute",
+    ]);
     cfg.broker.enable_export = true;
     cfg.broker.enable_import = true;
     for r in cfg.resources.iter_mut() {
-        r.markets = if r.id == "gpu:0" { vec!["vast".to_string(), "akash".to_string()] } else { vec!["livepeer".to_string()] };
+        r.markets = if r.id == "gpu:0" {
+            vec!["vast".to_string(), "akash".to_string()]
+        } else {
+            vec!["livepeer".to_string()]
+        };
     }
     let mut sim = node(&cfg, "n1", ledger_for(&cfg), false);
     sim.broker.settings.fill_bps = (5000, 0);
@@ -593,7 +961,8 @@ fn twenty_four_hours_unattended() {
         match m {
             // A buyer imports a GPU three times during the day.
             30 | 500 | 1000 => {
-                sim.venue(Venue::Akash).asks = vec![ask(Venue::Akash, &format!("bid-{m}"), "0.20", "0.05", now)];
+                sim.venue(Venue::Akash).asks =
+                    vec![ask(Venue::Akash, &format!("bid-{m}"), "0.20", "0.05", now)];
                 let job = format!("job-{m}");
                 imports.push(open_trade(&mut sim, &job, now));
                 lock_dest(&sim).done.insert(job, true);
@@ -608,7 +977,10 @@ fn twenty_four_hours_unattended() {
             }
             180 => sim.broker.settings.costs = normal_costs.clone(),
             // A native job takes gpu:0 for an hour.
-            300 => assert_eq!(sim.broker.native_request("gpu:0", "native-1", now), NativeAnswer::Assigned),
+            300 => assert_eq!(
+                sim.broker.native_request("gpu:0", "native-1", now),
+                NativeAnswer::Assigned
+            ),
             360 => sim.broker.native_done("gpu:0", now),
             // Akash goes down for half an hour.
             420 => sim.venue(Venue::Akash).outage = true,
@@ -618,18 +990,28 @@ fn twenty_four_hours_unattended() {
             545 => sim.venue(Venue::Vast).rate_limited = None,
             // The next publish on Akash loses its answer.
             600 => {
-                assert_eq!(sim.broker.native_request("gpu:0", "native-2", now), NativeAnswer::Assigned);
+                assert_eq!(
+                    sim.broker.native_request("gpu:0", "native-2", now),
+                    NativeAnswer::Assigned
+                );
                 sim.venue(Venue::Akash).lose_next_ack = true;
                 sim.broker.native_done("gpu:0", now);
             }
             // An outside buyer rents gpu:0 for two hours; the payout arrives twice.
             660 => {
-                sim.venue(Venue::Akash).award("gpu:0", now).expect("an open offer to award");
+                sim.venue(Venue::Akash)
+                    .award("gpu:0", now)
+                    .expect("an open offer to award");
             }
             780 => {
-                earning_id = sim.venue(Venue::Akash).finish("gpu:0", now, true, Some("payout-1")).unwrap();
-                sim.venue(Venue::Akash).pay_out("payout-1", usd("0.76"), now);
-                sim.venue(Venue::Akash).pay_out("payout-1", usd("0.76"), now);
+                earning_id = sim
+                    .venue(Venue::Akash)
+                    .finish("gpu:0", now, true, Some("payout-1"))
+                    .unwrap();
+                sim.venue(Venue::Akash)
+                    .pay_out("payout-1", usd("0.76"), now);
+                sim.venue(Venue::Akash)
+                    .pay_out("payout-1", usd("0.76"), now);
             }
             // The venue later reverses that payment.
             840 => sim.venue(Venue::Akash).reverse(&earning_id, now),
@@ -646,54 +1028,116 @@ fn twenty_four_hours_unattended() {
 
         match m {
             0 => {
-                assert_eq!((listed(&sim, Venue::Vast), listed(&sim, Venue::Livepeer)), (1, 1));
+                assert_eq!(
+                    (listed(&sim, Venue::Vast), listed(&sim, Venue::Livepeer)),
+                    (1, 1)
+                );
             }
             // The undercut is decided on the first pass after it was seen.
             60 => {
                 assert!(report.decisions.iter().any(|d| matches!(d.action, Action::Reprice { ask_per_hour, .. } if ask_per_hour == usd("0.30"))), "{:?}", report.decisions.iter().map(|d| (&d.action, &d.reason)).collect::<Vec<_>>());
-                assert_eq!(sim.venue(Venue::Vast).listings.values().next().unwrap().ask, Some(usd("0.30")));
+                assert_eq!(
+                    sim.venue(Venue::Vast).listings.values().next().unwrap().ask,
+                    Some(usd("0.30"))
+                );
             }
             // Two fresh samples later it has moved to the better venue.
-            62 => assert_eq!((listed(&sim, Venue::Vast), listed(&sim, Venue::Akash)), (0, 1)),
+            62 => assert_eq!(
+                (listed(&sim, Venue::Vast), listed(&sim, Venue::Akash)),
+                (0, 1)
+            ),
             // The spike withdraws every uncommitted offer at once, without a prompt.
             120 => {
-                assert_eq!(listed(&sim, Venue::Vast) + listed(&sim, Venue::Akash) + listed(&sim, Venue::Livepeer), 0);
-                assert!(report.decisions.iter().all(|d| matches!(d.action, Action::Withdraw { .. })));
+                assert_eq!(
+                    listed(&sim, Venue::Vast)
+                        + listed(&sim, Venue::Akash)
+                        + listed(&sim, Venue::Livepeer),
+                    0
+                );
+                assert!(
+                    report
+                        .decisions
+                        .iter()
+                        .all(|d| matches!(d.action, Action::Withdraw { .. }))
+                );
             }
-            181 => assert_eq!((listed(&sim, Venue::Akash), listed(&sim, Venue::Livepeer)), (1, 1)),
+            181 => assert_eq!(
+                (listed(&sim, Venue::Akash), listed(&sim, Venue::Livepeer)),
+                (1, 1)
+            ),
             // Stale FX: the ETH-priced offer comes down, the USD one stays.
-            241 => assert_eq!((listed(&sim, Venue::Akash), listed(&sim, Venue::Livepeer)), (1, 0)),
+            241 => assert_eq!(
+                (listed(&sim, Venue::Akash), listed(&sim, Venue::Livepeer)),
+                (1, 0)
+            ),
             272 => assert_eq!(listed(&sim, Venue::Livepeer), 1),
-            301 => assert_eq!(sim.broker.state.resources.get("gpu:0").unwrap().state, ResourceState::Running),
+            301 => assert_eq!(
+                sim.broker.state.resources.get("gpu:0").unwrap().state,
+                ResourceState::Running
+            ),
             362 => assert_eq!(listed(&sim, Venue::Akash), 1),
             // During the outage the offer's state is unknown: nobody schedules that GPU.
-            425 => assert_eq!(sim.broker.state.resources.get("gpu:0").unwrap().state, ResourceState::Quarantined),
-            500 => assert_eq!(sim.broker.state.resources.get("gpu:0").unwrap().state, ResourceState::Offered, "back by itself after the outage"),
+            425 => assert_eq!(
+                sim.broker.state.resources.get("gpu:0").unwrap().state,
+                ResourceState::Quarantined
+            ),
+            500 => assert_eq!(
+                sim.broker.state.resources.get("gpu:0").unwrap().state,
+                ResourceState::Offered,
+                "back by itself after the outage"
+            ),
             541 => {
-                let next = sim.broker.state.venues[&Venue::Vast].backoff.next_attempt_at;
-                assert!(next >= at(540) + 600, "the provider's retry-after is honored");
+                let next = sim.broker.state.venues[&Venue::Vast]
+                    .backoff
+                    .next_attempt_at;
+                assert!(
+                    next >= at(540) + 600,
+                    "the provider's retry-after is honored"
+                );
             }
             // The lost acknowledgment is reconciled: one offer, not two.
             605 => assert_eq!(listed(&sim, Venue::Akash), 1),
             700 => {
-                assert_eq!(sim.venue(Venue::Akash).awards.len(), 1, "the binding job runs undisturbed");
-                assert_eq!(sim.broker.state.resources.get("gpu:0").unwrap().state, ResourceState::Running);
+                assert_eq!(
+                    sim.venue(Venue::Akash).awards.len(),
+                    1,
+                    "the binding job runs undisturbed"
+                );
+                assert_eq!(
+                    sim.broker.state.resources.get("gpu:0").unwrap().state,
+                    ResourceState::Running
+                );
             }
             781 => {
-                let r = sim.broker.state.earnings.get(&format!("akash:{earning_id}")).unwrap();
+                let r = sim
+                    .broker
+                    .state
+                    .earnings
+                    .get(&format!("akash:{earning_id}"))
+                    .unwrap();
                 assert_eq!(r.status, ReceiptStatus::Paid);
                 assert_eq!(r.gross, 760_000);
-                assert!(sim.broker.state.earnings.unmatched().is_empty(), "the duplicated payout was counted once");
+                assert!(
+                    sim.broker.state.earnings.unmatched().is_empty(),
+                    "the duplicated payout was counted once"
+                );
                 assert_eq!(sim.broker.state.earnings.payouts().count(), 1);
             }
             841 => {
                 let s = sim.broker.state.earnings.summary(0, i64::MAX);
-                assert_eq!(s.by_direction["export"].realized_net, 0, "the reversal is a compensating entry");
+                assert_eq!(
+                    s.by_direction["export"].realized_net, 0,
+                    "the reversal is a compensating entry"
+                );
                 assert_eq!(s.by_direction["export"].entries, 2);
             }
             // After the reboot provider truth is read before anything is scheduled.
             965 => {
-                assert_eq!(listed(&sim, Venue::Akash) + listed(&sim, Venue::Vast), 1, "no duplicate offer after a restart");
+                assert_eq!(
+                    listed(&sim, Venue::Akash) + listed(&sim, Venue::Vast),
+                    1,
+                    "no duplicate offer after a restart"
+                );
                 assert_eq!(listed(&sim, Venue::Livepeer), 1);
             }
             _ => {}
@@ -702,9 +1146,16 @@ fn twenty_four_hours_unattended() {
 
     // The day ends clean.
     for id in &imports {
-        assert_eq!(sim.broker.state.trades[id].state, TradeState::Closed, "{id}");
+        assert_eq!(
+            sim.broker.state.trades[id].state,
+            TradeState::Closed,
+            "{id}"
+        );
     }
-    assert!(sim.broker.state.resources.double_allocations().is_empty(), "no duplicate allocation");
+    assert!(
+        sim.broker.state.resources.double_allocations().is_empty(),
+        "no duplicate allocation"
+    );
     {
         let p = lock_pay(&sim);
         assert_eq!(p.charges.len(), 3);
@@ -714,17 +1165,43 @@ fn twenty_four_hours_unattended() {
         assert_eq!(holds.len(), 3, "no buyer was charged twice");
         assert!(p.stranded().is_empty(), "no stranded hold");
     }
-    assert_eq!(lock_ledger(&sim).posted_total(), usd("1.35"), "three rentals at 0.45, nothing else");
-    assert!(lock_ledger(&sim).over_cap().is_empty(), "no unauthorized spend");
+    assert_eq!(
+        lock_ledger(&sim).posted_total(),
+        usd("1.35"),
+        "three rentals at 0.45, nothing else"
+    );
+    assert!(
+        lock_ledger(&sim).over_cap().is_empty(),
+        "no unauthorized spend"
+    );
     assert_eq!(sim.budget_status(at(1440)).reserved_total, 0);
     for v in Venue::EXTERNAL {
-        assert_eq!(sim.venue(v).open_rentals(), 0, "{v}: a rental was left running");
+        assert_eq!(
+            sim.venue(v).open_rentals(),
+            0,
+            "{v}: a rental was left running"
+        );
     }
     // Each blocker raised one alert when it happened, not one per pass.
-    assert_eq!(alerts(&sim, "market:akash"), 2, "the outage and the expired credentials");
+    assert_eq!(
+        alerts(&sim, "market:akash"),
+        2,
+        "the outage and the expired credentials"
+    );
     assert_eq!(alerts(&sim, "market:vast"), 1, "the rate limit");
-    assert_eq!(sim.broker.state.alerts.len(), 3, "{:?}", sim.broker.state.alerts);
-    let resumed = sim.broker.state.journal.iter().filter(|e| e.kind == "market_resumed").count();
+    assert_eq!(
+        sim.broker.state.alerts.len(),
+        3,
+        "{:?}",
+        sim.broker.state.alerts
+    );
+    let resumed = sim
+        .broker
+        .state
+        .journal
+        .iter()
+        .filter(|e| e.kind == "market_resumed")
+        .count();
     assert!(resumed >= 3, "every failed market resumed on its own");
 }
 
@@ -749,13 +1226,24 @@ fn every_one_of_the_56_routes_has_a_deterministic_demo() {
             s.asks = vec![ask(v, &format!("{v}-offer"), "0.20", "0.05", T0)];
         }
         sim.tick(&inp(T0));
-        let first_block = a.reasons.iter().find(|r| r.is_hard_block()).map(|r| r.code().to_string());
+        let first_block = a
+            .reasons
+            .iter()
+            .find(|r| r.is_hard_block())
+            .map(|r| r.code().to_string());
         let did_trade = match route.direction() {
             Direction::Export => {
                 let listed = sim.venue(route.dst).listings.len() == 1;
                 if !listed {
                     let d = sim.broker.explain("gpu:0").unwrap();
-                    assert_eq!(d.rejected.iter().find(|r| r.route == route).map(|r| r.code.clone()), first_block, "{name}");
+                    assert_eq!(
+                        d.rejected
+                            .iter()
+                            .find(|r| r.route == route)
+                            .map(|r| r.code.clone()),
+                        first_block,
+                        "{name}"
+                    );
                 }
                 listed
             }
@@ -770,12 +1258,19 @@ fn every_one_of_the_56_routes_has_a_deterministic_demo() {
                         sim.tick(&inp(T0 + 120));
                         lock_dest(&sim).done.insert("job-1".to_string(), true);
                         sim.tick(&inp(T0 + 7200));
-                        assert_eq!(sim.broker.state.trades.values().next().unwrap().state, TradeState::Closed, "{name}");
+                        assert_eq!(
+                            sim.broker.state.trades.values().next().unwrap().state,
+                            TradeState::Closed,
+                            "{name}"
+                        );
                         assert_eq!(sim.venue(route.src).open_rentals(), 0, "{name}: teardown");
                         true
                     }
                     DemandAnswer::NoFill { reasons } => {
-                        let code = reasons.iter().find(|(r, _)| *r == name).map(|(_, c)| c.clone());
+                        let code = reasons
+                            .iter()
+                            .find(|(r, _)| *r == name)
+                            .map(|(_, c)| c.clone());
                         assert_eq!(code, first_block, "{name}: {reasons:?}");
                         false
                     }
@@ -784,9 +1279,19 @@ fn every_one_of_the_56_routes_has_a_deterministic_demo() {
             }
             Direction::Native => unreachable!(),
         };
-        assert_eq!(did_trade, a.status == RouteStatus::Candidate, "{name}: status {:?}, reasons {:?}", a.status, a.reasons);
+        assert_eq!(
+            did_trade,
+            a.status == RouteStatus::Candidate,
+            "{name}: status {:?}, reasons {:?}",
+            a.status,
+            a.reasons
+        );
         if !did_trade {
-            assert_eq!(sim.external_writes(), 0, "{name}: a blocked route wrote to a provider");
+            assert_eq!(
+                sim.external_writes(),
+                0,
+                "{name}: a blocked route wrote to a provider"
+            );
             assert!(!a.evidence.is_empty(), "{name}: blocked without evidence");
         } else {
             traded.push(name);
@@ -796,7 +1301,16 @@ fn every_one_of_the_56_routes_has_a_deterministic_demo() {
     traded.sort();
     assert_eq!(
         traded,
-        vec!["akash->c0mpute", "akash->livepeer", "c0mpute->akash", "c0mpute->golem", "c0mpute->livepeer", "c0mpute->storj", "c0mpute->vast", "livepeer->c0mpute"],
+        vec![
+            "akash->c0mpute",
+            "akash->livepeer",
+            "c0mpute->akash",
+            "c0mpute->golem",
+            "c0mpute->livepeer",
+            "c0mpute->storj",
+            "c0mpute->vast",
+            "livepeer->c0mpute"
+        ],
         "exactly the candidate routes trade in simulation; every other route is blocked with evidence"
     );
 }
@@ -815,7 +1329,8 @@ fn cross_market_resale_closes_in_simulation_and_stays_unverified_in_reality() {
     sim.payments.hold("hold-order-1", usd("0.70"), T0 + 900);
     let mut order = demand("order-1", "0.70", 2, T0);
     order.venue = Venue::Livepeer;
-    let DemandAnswer::Matched { trade_id, route } = sim.broker.submit_demand(order, None, &inp(T0)) else {
+    let DemandAnswer::Matched { trade_id, route } = sim.broker.submit_demand(order, None, &inp(T0))
+    else {
         panic!("expected a match");
     };
     assert_eq!(route.direction(), Direction::CrossMarket);
@@ -831,8 +1346,16 @@ fn cross_market_resale_closes_in_simulation_and_stays_unverified_in_reality() {
     let s = sim.broker.state.earnings.summary(0, i64::MAX);
     assert_eq!(s.by_direction["cross_market"].realized_platform_fee, 35_000);
     assert_eq!(s.by_direction["cross_market"].realized_net, 215_000);
-    let journal: Vec<String> = lock_ledger(&sim).journal().iter().map(|j| j.kind.clone()).collect();
-    assert!(journal.contains(&"reserved".to_string()) && journal.contains(&"posted".to_string()) && journal.contains(&"released".to_string()));
+    let journal: Vec<String> = lock_ledger(&sim)
+        .journal()
+        .iter()
+        .map(|j| j.kind.clone())
+        .collect();
+    assert!(
+        journal.contains(&"reserved".to_string())
+            && journal.contains(&"posted".to_string())
+            && journal.contains(&"released".to_string())
+    );
     assert_eq!(sim.venue(Venue::Akash).open_rentals(), 0);
     // An import or an export is not satisfied by this trade.
     assert!(!s.by_direction.contains_key("import") && !s.by_direction.contains_key("export"));
@@ -846,7 +1369,14 @@ fn cross_market_resale_closes_in_simulation_and_stays_unverified_in_reality() {
 /// with every invariant intact in shadow and in simulated-live mode.
 #[test]
 fn the_standard_840_hour_replay_is_reproducible_and_clean() {
-    let mut cfg = base_cfg(&["c0mpute->vast", "c0mpute->akash", "c0mpute->golem", "c0mpute->livepeer", "akash->c0mpute", "vast->c0mpute"]);
+    let mut cfg = base_cfg(&[
+        "c0mpute->vast",
+        "c0mpute->akash",
+        "c0mpute->golem",
+        "c0mpute->livepeer",
+        "akash->c0mpute",
+        "vast->c0mpute",
+    ]);
     cfg.broker.enable_import = true;
     cfg.broker.enable_export = true;
     cfg.budget.daily = Some("25".to_string());
@@ -855,15 +1385,31 @@ fn the_standard_840_hour_replay_is_reproducible_and_clean() {
     cfg.refresh_seconds = 300;
     let start = T0;
     let live = run_standard(&cfg, 840, start, true);
-    assert!(live.violations().is_empty(), "{:?}\n{}", live.violations(), live.render());
+    assert!(
+        live.violations().is_empty(),
+        "{:?}\n{}",
+        live.violations(),
+        live.render()
+    );
     assert!(live.trades_closed > 0, "{}", live.render());
     assert_eq!(live.trades_open, 0, "{}", live.render());
     assert_eq!(live.stranded_holds, 0, "{}", live.render());
-    assert!(live.spend_posted > 0 && live.spend_reserved == 0, "{}", live.render());
+    assert!(
+        live.spend_posted > 0 && live.spend_reserved == 0,
+        "{}",
+        live.render()
+    );
     assert!(live.realized_net > 0, "{}", live.render());
     // The blocked import route never traded even though it was approved.
-    let vast_import = live.routes.iter().find(|r| r.route == "vast->c0mpute").unwrap();
-    assert_eq!((vast_import.status.as_str(), vast_import.entries), ("blocked", 0));
+    let vast_import = live
+        .routes
+        .iter()
+        .find(|r| r.route == "vast->c0mpute")
+        .unwrap();
+    assert_eq!(
+        (vast_import.status.as_str(), vast_import.entries),
+        ("blocked", 0)
+    );
     assert_eq!(live.routes.len(), 56);
 
     // The same inputs give the same journal, event for event.

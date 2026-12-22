@@ -17,7 +17,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::Quote;
-use crate::money::{Micros, bps_floor, margin_bps_rounded, margin_meets, metered_cost, operator_net};
+use crate::money::{
+    Micros, bps_floor, margin_bps_rounded, margin_meets, metered_cost, operator_net,
+};
 use crate::routes::RouteKey;
 use crate::venue::Venue;
 
@@ -109,69 +111,144 @@ impl fmt::Display for TradeRejection {
 }
 
 fn no(code: &str, detail: String) -> TradeRejection {
-    TradeRejection { code: code.to_string(), detail }
+    TradeRejection {
+        code: code.to_string(),
+        detail,
+    }
 }
 
 /// Can this demand be served from this quote, at a margin that clears the floor?
-pub fn plan(route: RouteKey, demand: &Demand, quote: &Quote, policy: &TradePolicy, now: i64) -> Result<TradePlan, TradeRejection> {
+pub fn plan(
+    route: RouteKey,
+    demand: &Demand,
+    quote: &Quote,
+    policy: &TradePolicy,
+    now: i64,
+) -> Result<TradePlan, TradeRejection> {
     if route.is_self_trade() || route.src != quote.venue || route.dst != demand.venue {
-        return Err(no("route_mismatch", format!("{route} does not connect {} to {}", quote.venue, demand.venue)));
+        return Err(no(
+            "route_mismatch",
+            format!(
+                "{route} does not connect {} to {}",
+                quote.venue, demand.venue
+            ),
+        ));
     }
     if demand.hops.contains(&route.src) {
-        return Err(no("circular_route", format!("demand {} already passed through {:?}", demand.id, demand.hops)));
+        return Err(no(
+            "circular_route",
+            format!(
+                "demand {} already passed through {:?}",
+                demand.id, demand.hops
+            ),
+        ));
     }
     if demand.hops.len() > 1 {
-        return Err(no("re_export_chain", format!("demand {} was already resold once", demand.id)));
+        return Err(no(
+            "re_export_chain",
+            format!("demand {} was already resold once", demand.id),
+        ));
     }
     if demand.native_only {
-        return Err(no("native_only", "the buyer asked for native capacity".to_string()));
+        return Err(no(
+            "native_only",
+            "the buyer asked for native capacity".to_string(),
+        ));
     }
     if !demand.external_ok {
-        return Err(no("external_processing_not_allowed", "the buyer's policy keeps this job on c0mpute".to_string()));
+        return Err(no(
+            "external_processing_not_allowed",
+            "the buyer's policy keeps this job on c0mpute".to_string(),
+        ));
     }
     if demand.hold_ref.is_none() {
-        return Err(no("demand_not_backed", "no payment hold or conditional order backs this demand".to_string()));
+        return Err(no(
+            "demand_not_backed",
+            "no payment hold or conditional order backs this demand".to_string(),
+        ));
     }
     if now >= demand.hold_expires_at {
-        return Err(no("hold_expired", "the buyer's hold has lapsed".to_string()));
+        return Err(no(
+            "hold_expired",
+            "the buyer's hold has lapsed".to_string(),
+        ));
     }
     if now - quote.observed_at > policy.max_quote_age_secs {
-        return Err(no("quote_stale", format!("quote is {} s old", now - quote.observed_at)));
+        return Err(no(
+            "quote_stale",
+            format!("quote is {} s old", now - quote.observed_at),
+        ));
     }
     if now >= quote.expires_at {
-        return Err(no("quote_expired", "the supplier's offer is gone".to_string()));
+        return Err(no(
+            "quote_expired",
+            "the supplier's offer is gone".to_string(),
+        ));
     }
     if quote.interruptible && demand.firm {
-        return Err(no("interruptible_supply", "interruptible supply cannot back a firm delivery".to_string()));
+        return Err(no(
+            "interruptible_supply",
+            "interruptible supply cannot back a firm delivery".to_string(),
+        ));
     }
     if let (Some(want), false) = (&demand.region, quote.region.is_empty()) {
         if !want.eq_ignore_ascii_case(&quote.region) {
-            return Err(no("region_mismatch", format!("buyer wants {want}, supplier is in {}", quote.region)));
+            return Err(no(
+                "region_mismatch",
+                format!("buyer wants {want}, supplier is in {}", quote.region),
+            ));
         }
     }
     if demand.hours == 0 || demand.hours > policy.max_external_lease_hours {
-        return Err(no("duration_out_of_bounds", format!("{} hours is outside 1..={}", demand.hours, policy.max_external_lease_hours)));
+        return Err(no(
+            "duration_out_of_bounds",
+            format!(
+                "{} hours is outside 1..={}",
+                demand.hours, policy.max_external_lease_hours
+            ),
+        ));
     }
     let run_secs = demand.hours * 3600 + policy.verify_secs;
     let rent_until = now + run_secs as i64 + policy.cleanup_buffer_secs;
     if now + run_secs as i64 > demand.deliver_by {
-        return Err(no("deadline_unreachable", "the job cannot finish inside the delivery window".to_string()));
+        return Err(no(
+            "deadline_unreachable",
+            "the job cannot finish inside the delivery window".to_string(),
+        ));
     }
     match quote.hard_end_at {
         // The upstream end must lie beyond downstream completion plus cleanup.
         Some(end) if end < rent_until => {
-            return Err(no("supplier_ends_too_early", "the supplier's offer ends before the job plus cleanup".to_string()));
+            return Err(no(
+                "supplier_ends_too_early",
+                "the supplier's offer ends before the job plus cleanup".to_string(),
+            ));
         }
         Some(_) => {}
-        None => return Err(no("no_enforceable_expiry", "the supplier enforces no end date: a local timer is not enough".to_string())),
+        None => {
+            return Err(no(
+                "no_enforceable_expiry",
+                "the supplier enforces no end date: a local timer is not enough".to_string(),
+            ));
+        }
     }
     let billed_secs = run_secs + policy.cleanup_buffer_secs as u64;
-    let mut cost = metered_cost(quote.price_per_hour, run_secs, quote.billing_increment_secs) + quote.setup;
-    cost += metered_cost(quote.storage_per_hour, billed_secs, quote.billing_increment_secs);
+    let mut cost =
+        metered_cost(quote.price_per_hour, run_secs, quote.billing_increment_secs) + quote.setup;
+    cost += metered_cost(
+        quote.storage_per_hour,
+        billed_secs,
+        quote.billing_increment_secs,
+    );
     if quote.egress_per_gb > 0 {
         match demand.max_egress_gb {
             Some(gb) => cost += quote.egress_per_gb.saturating_mul(gb),
-            None => return Err(no("unbounded_egress", "the supplier bills egress and the job has no egress bound".to_string())),
+            None => {
+                return Err(no(
+                    "unbounded_egress",
+                    "the supplier bills egress and the job has no egress bound".to_string(),
+                ));
+            }
         }
     }
     let sale = demand.accepted_price;
@@ -182,7 +259,13 @@ pub fn plan(route: RouteKey, demand: &Demand, quote: &Quote, policy: &TradePolic
         return Err(no("nonpositive_profit", format!("net {net} micro-USD")));
     }
     if !margin_meets(net, sale, policy.min_net_margin_bps) {
-        return Err(no("below_margin_floor", format!("margin {margin} bps under the {} bps floor", policy.min_net_margin_bps)));
+        return Err(no(
+            "below_margin_floor",
+            format!(
+                "margin {margin} bps under the {} bps floor",
+                policy.min_net_margin_bps
+            ),
+        ));
     }
     Ok(TradePlan {
         route,
@@ -319,7 +402,12 @@ impl Trade {
             torn_down: false,
             supplier_charged: 0,
             receipt_id: None,
-            history: vec![TradeEvent { at: now, from: TradeState::Matched, to: TradeState::Matched, note: "matched".to_string() }],
+            history: vec![TradeEvent {
+                at: now,
+                from: TradeState::Matched,
+                to: TradeState::Matched,
+                note: "matched".to_string(),
+            }],
         }
     }
 
@@ -329,7 +417,12 @@ impl Trade {
         if !legal(self.state, to) {
             return false;
         }
-        self.history.push(TradeEvent { at: now, from: self.state, to, note: note.to_string() });
+        self.history.push(TradeEvent {
+            at: now,
+            from: self.state,
+            to,
+            note: note.to_string(),
+        });
         self.state = to;
         true
     }
@@ -394,7 +487,11 @@ pub(crate) mod tests {
     }
 
     fn policy() -> TradePolicy {
-        TradePolicy { fee_bps: 1000, cleanup_buffer_secs: 0, ..TradePolicy::default() }
+        TradePolicy {
+            fee_bps: 1000,
+            cleanup_buffer_secs: 0,
+            ..TradePolicy::default()
+        }
     }
 
     fn akash() -> RouteKey {
@@ -408,13 +505,27 @@ pub(crate) mod tests {
     fn the_prd_resale_trade() {
         let now = 1_000_000;
         let d = demand("job-1", "0.70", 2, now);
-        let p = plan(akash(), &d, &quote(Venue::Akash, "bid-1", "0.20", "0.05", now), &policy(), now).unwrap();
+        let p = plan(
+            akash(),
+            &d,
+            &quote(Venue::Akash, "bid-1", "0.20", "0.05", now),
+            &policy(),
+            now,
+        )
+        .unwrap();
         assert_eq!(p.supplier_cost, usd("0.45"));
         assert_eq!(p.fee, usd("0.07"));
         assert_eq!(p.expected_net, 180_000);
         assert_eq!(format_bps(p.margin_bps), "25.71%");
         // The quote rises before purchase: net 0.08, margin 11.43%, rejected.
-        let r = plan(akash(), &d, &quote(Venue::Akash, "bid-1", "0.25", "0.05", now), &policy(), now).unwrap_err();
+        let r = plan(
+            akash(),
+            &d,
+            &quote(Venue::Akash, "bid-1", "0.25", "0.05", now),
+            &policy(),
+            now,
+        )
+        .unwrap_err();
         assert_eq!(r.code, "below_margin_floor");
         assert!(r.detail.contains("1143 bps"), "{}", r.detail);
     }
@@ -423,7 +534,8 @@ pub(crate) mod tests {
     fn unbacked_stale_expired_and_private_demand_never_triggers_a_rental() {
         let now = 1_000_000;
         let q = quote(Venue::Akash, "bid-1", "0.20", "0.05", now);
-        let code = |d: &Demand, q: &Quote, at: i64| plan(akash(), d, q, &policy(), at).unwrap_err().code;
+        let code =
+            |d: &Demand, q: &Quote, at: i64| plan(akash(), d, q, &policy(), at).unwrap_err().code;
         let mut d = demand("job-1", "0.70", 2, now);
         d.hold_ref = None;
         assert_eq!(code(&d, &q, now), "demand_not_backed");
@@ -457,17 +569,30 @@ pub(crate) mod tests {
         let d = demand("job-1", "0.70", 2, now);
         let mut open = quote(Venue::Akash, "bid-1", "0.20", "0.05", now);
         open.hard_end_at = None;
-        assert_eq!(plan(akash(), &d, &open, &policy(), now).unwrap_err().code, "no_enforceable_expiry");
+        assert_eq!(
+            plan(akash(), &d, &open, &policy(), now).unwrap_err().code,
+            "no_enforceable_expiry"
+        );
         let mut short = quote(Venue::Akash, "bid-1", "0.20", "0.05", now);
         short.hard_end_at = Some(now + 3600);
-        assert_eq!(plan(akash(), &d, &short, &policy(), now).unwrap_err().code, "supplier_ends_too_early");
+        assert_eq!(
+            plan(akash(), &d, &short, &policy(), now).unwrap_err().code,
+            "supplier_ends_too_early"
+        );
         let mut egress = quote(Venue::Akash, "bid-1", "0.20", "0.05", now);
         egress.egress_per_gb = usd("0.01");
-        assert_eq!(plan(akash(), &d, &egress, &policy(), now).unwrap_err().code, "unbounded_egress");
+        assert_eq!(
+            plan(akash(), &d, &egress, &policy(), now).unwrap_err().code,
+            "unbounded_egress"
+        );
         let mut bounded = demand("job-1", "0.70", 2, now);
         bounded.max_egress_gb = Some(5);
         let p = plan(akash(), &bounded, &egress, &policy(), now).unwrap();
-        assert_eq!(p.supplier_cost, usd("0.50"), "bounded egress is inside the reserve");
+        assert_eq!(
+            p.supplier_cost,
+            usd("0.50"),
+            "bounded egress is inside the reserve"
+        );
         // Storage is billed through the cleanup buffer too.
         let mut stored = quote(Venue::Akash, "bid-1", "0.20", "0.05", now);
         stored.storage_per_hour = usd("0.01");
@@ -484,12 +609,21 @@ pub(crate) mod tests {
         let q = quote(Venue::Akash, "bid-1", "0.20", "0.05", now);
         let mut d = demand("job-1", "0.70", 2, now);
         d.hops = vec![Venue::Akash];
-        assert_eq!(plan(akash(), &d, &q, &policy(), now).unwrap_err().code, "circular_route");
+        assert_eq!(
+            plan(akash(), &d, &q, &policy(), now).unwrap_err().code,
+            "circular_route"
+        );
         d.hops = vec![Venue::Vast, Venue::Golem];
-        assert_eq!(plan(akash(), &d, &q, &policy(), now).unwrap_err().code, "re_export_chain");
+        assert_eq!(
+            plan(akash(), &d, &q, &policy(), now).unwrap_err().code,
+            "re_export_chain"
+        );
         let d = demand("job-1", "0.70", 2, now);
         let wrong = RouteKey::parse("vast->c0mpute").unwrap();
-        assert_eq!(plan(wrong, &d, &q, &policy(), now).unwrap_err().code, "route_mismatch");
+        assert_eq!(
+            plan(wrong, &d, &q, &policy(), now).unwrap_err().code,
+            "route_mismatch"
+        );
     }
 
     #[test]
@@ -499,7 +633,10 @@ pub(crate) mod tests {
         let q = quote(Venue::Akash, "bid-1", "0.20", "0.05", now);
         let p = plan(akash(), &d, &q, &policy(), now).unwrap();
         let mut t = Trade::new("trade-1", p, d, q, now);
-        assert!(!t.go(TradeState::Running, now, "skip"), "cannot run before renting");
+        assert!(
+            !t.go(TradeState::Running, now, "skip"),
+            "cannot run before renting"
+        );
         for (to, note) in [
             (TradeState::Reserved, "budget held"),
             (TradeState::SupplierUncertain, "rent timed out"),

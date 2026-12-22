@@ -1,0 +1,8 @@
+# TYPE livepeer_build_info gauge
+livepeer_build_info{component="signer",revision="0123abc",version="1.0.14"} 1
+# TYPE livepeer_signer_up gauge
+livepeer_signer_up 1
+# TYPE livepeer_signer_deposit_eth gauge
+livepeer_signer_deposit_eth 0.25
+# TYPE livepeer_signer_reserve_eth gauge
+livepeer_signer_reserve_eth 0.05

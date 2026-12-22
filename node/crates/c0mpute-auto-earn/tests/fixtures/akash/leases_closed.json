@@ -1,0 +1,45 @@
+{
+  "leases": [
+    {
+      "lease": {
+        "id": {"owner": "akash1tenant", "dseq": "21200000", "gseq": 1, "oseq": 1, "provider": "akash1prov", "bseq": 0},
+        "state": "closed",
+        "price": {"denom": "uact", "amount": "8500.000000000000000000"},
+        "created_at": "21200010",
+        "closed_on": "21205010"
+      },
+      "escrow_payment": {
+        "id": {"aid": {"scope": "deployment", "xid": "akash1tenant/21200000"}, "xid": "1/1/akash1prov"},
+        "state": {
+          "owner": "akash1prov",
+          "state": "closed",
+          "rate": {"denom": "uact", "amount": "8500.000000000000000000"},
+          "balance": {"denom": "uact", "amount": "0.000000000000000000"},
+          "unsettled": {"denom": "uact", "amount": "0.000000000000000000"},
+          "withdrawn": {"denom": "uact", "amount": "42500000"}
+        }
+      }
+    },
+    {
+      "lease": {
+        "id": {"owner": "akash1other", "dseq": "20000000", "gseq": 1, "oseq": 1, "provider": "akash1prov", "bseq": 0},
+        "state": "closed",
+        "price": {"denom": "uakt", "amount": "21.000000000000000000"},
+        "created_at": "20000010",
+        "closed_on": "20001010"
+      },
+      "escrow_payment": {
+        "id": {"aid": {"scope": "deployment", "xid": "akash1other/20000000"}, "xid": "1/1/akash1prov"},
+        "state": {
+          "owner": "akash1prov",
+          "state": "closed",
+          "rate": {"denom": "uakt", "amount": "21.000000000000000000"},
+          "balance": {"denom": "uakt", "amount": "0.000000000000000000"},
+          "unsettled": {"denom": "uakt", "amount": "0.000000000000000000"},
+          "withdrawn": {"denom": "uakt", "amount": "21000"}
+        }
+      }
+    }
+  ],
+  "pagination": {"next_key": null, "total": "2"}
+}

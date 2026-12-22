@@ -1,0 +1,12 @@
+# TYPE livepeer_build_info gauge
+livepeer_build_info{component="orchestrator",revision="0123abc",version="1.0.14"} 1
+# TYPE livepeer_runners gauge
+livepeer_runners{component="orchestrator"} 1
+# TYPE livepeer_sessions gauge
+livepeer_sessions{component="orchestrator"} 3
+# TYPE livepeer_runner_sessions gauge
+livepeer_runner_sessions{app="sdxl",app_id="sdxl-1",component="orchestrator",mode="persistent",runner_id="runner-1",state="active"} 2
+livepeer_runner_sessions{app="sdxl",app_id="sdxl-1",component="orchestrator",mode="persistent",runner_id="runner-1",state="pending"} 1
+livepeer_runner_sessions{app="caption",app_id="caption-1",component="orchestrator",mode="single-shot",runner_id="runner-1",state="active"} 0
+livepeer_runner_sessions{app="caption",app_id="caption-1",component="orchestrator",mode="single-shot",runner_id="runner-1",state="pending"} 0
+livepeer_runner_sessions{app="upscale",app_id="upscale-1",component="orchestrator",mode="persistent",runner_id="runner-2",state="pending"} 1

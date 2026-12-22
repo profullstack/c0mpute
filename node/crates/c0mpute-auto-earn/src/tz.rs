@@ -47,7 +47,11 @@ impl Date {
 
     /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
     pub fn to_days(self) -> i64 {
-        let y = if self.month <= 2 { self.year as i64 - 1 } else { self.year as i64 };
+        let y = if self.month <= 2 {
+            self.year as i64 - 1
+        } else {
+            self.year as i64
+        };
         let era = if y >= 0 { y } else { y - 399 } / 400;
         let yoe = y - era * 400;
         let m = self.month as i64;
@@ -67,7 +71,11 @@ impl Date {
         let d = doy - (153 * mp + 2) / 5 + 1;
         let m = if mp < 10 { mp + 3 } else { mp - 9 };
         let year = if m <= 2 { y + 1 } else { y };
-        Self { year: year as i32, month: m as u32, day: d as u32 }
+        Self {
+            year: year as i32,
+            month: m as u32,
+            day: d as u32,
+        }
     }
 
     pub fn weekday(self) -> Weekday {
@@ -80,14 +88,26 @@ impl Date {
     }
 
     pub fn first_of_month(self) -> Self {
-        Self { year: self.year, month: self.month, day: 1 }
+        Self {
+            year: self.year,
+            month: self.month,
+            day: 1,
+        }
     }
 
     pub fn first_of_next_month(self) -> Self {
         if self.month == 12 {
-            Self { year: self.year + 1, month: 1, day: 1 }
+            Self {
+                year: self.year + 1,
+                month: 1,
+                day: 1,
+            }
         } else {
-            Self { year: self.year, month: self.month + 1, day: 1 }
+            Self {
+                year: self.year,
+                month: self.month + 1,
+                day: 1,
+            }
         }
     }
 }
@@ -190,7 +210,11 @@ impl Rule {
     /// Local wall-clock seconds since the epoch at which the rule fires in `year`.
     fn local_secs(&self, year: i32) -> i64 {
         let days = match self.day {
-            RuleDay::MonthWeekDay { month, week, weekday } => {
+            RuleDay::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            } => {
                 let first = Date::new(year, month, 1);
                 let first_wd = first.weekday().index();
                 let mut d = 1 + (7 + weekday - first_wd) % 7 + (week - 1) * 7;
@@ -326,7 +350,11 @@ impl<'a> Cursor<'a> {
             if !(1..=12).contains(&month) || !(1..=5).contains(&week) || weekday > 6 {
                 return None;
             }
-            RuleDay::MonthWeekDay { month, week, weekday }
+            RuleDay::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            }
         } else if self.eat(b'J') {
             let n = self.number()? as u32;
             if !(1..=365).contains(&n) {
@@ -398,7 +426,11 @@ const BUILTIN: &[(&str, &str)] = &[
 
 impl Zone {
     pub fn utc() -> Self {
-        Self { name: "UTC".to_string(), std_offset: 0, dst: None }
+        Self {
+            name: "UTC".to_string(),
+            std_offset: 0,
+            dst: None,
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -409,12 +441,19 @@ impl Zone {
     /// offsets are hours *west* of UTC; they are stored here east-positive.
     pub fn from_posix(name: &str, rule: &str) -> Result<Self, TzError> {
         let bad = || TzError::BadRule(rule.to_string());
-        let mut c = Cursor { s: rule.as_bytes(), i: 0 };
+        let mut c = Cursor {
+            s: rule.as_bytes(),
+            i: 0,
+        };
         c.name().ok_or_else(bad)?;
         let std_west = c.time().ok_or_else(bad)?;
         let std_offset = -std_west;
         if c.done() {
-            return Ok(Self { name: name.to_string(), std_offset, dst: None });
+            return Ok(Self {
+                name: name.to_string(),
+                std_offset,
+                dst: None,
+            });
         }
         c.name().ok_or_else(bad)?;
         let dst_offset = match c.peek() {
@@ -432,7 +471,15 @@ impl Zone {
         if !c.done() || std_offset.abs() > 26 * 3600 || dst_offset.abs() > 26 * 3600 {
             return Err(bad());
         }
-        Ok(Self { name: name.to_string(), std_offset, dst: Some(Dst { offset: dst_offset, start, end }) })
+        Ok(Self {
+            name: name.to_string(),
+            std_offset,
+            dst: Some(Dst {
+                offset: dst_offset,
+                start,
+                end,
+            }),
+        })
     }
 
     /// The built-in rule for `name`, if the table has one.
@@ -519,12 +566,19 @@ fn valid_zone_name(name: &str) -> bool {
         && name.len() <= 64
         && !name.starts_with('/')
         && !name.contains("..")
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
 }
 
 /// The POSIX rule in the footer of the system's TZif file for `name`.
 fn system_zone(name: &str) -> Option<Zone> {
-    for root in ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/etc/zoneinfo"] {
+    for root in [
+        "/usr/share/zoneinfo",
+        "/usr/lib/zoneinfo",
+        "/usr/share/lib/zoneinfo",
+        "/etc/zoneinfo",
+    ] {
         let path = std::path::Path::new(root).join(name);
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
@@ -592,10 +646,19 @@ pub fn bucket_at(zone: &Zone, week_starts: Weekday, period: Period, utc: i64) ->
         }
         Period::Monthly => {
             let first = date.first_of_month();
-            (first, date.first_of_next_month(), format!("monthly:{:04}-{:02}", first.year, first.month))
+            (
+                first,
+                date.first_of_next_month(),
+                format!("monthly:{:04}-{:02}", first.year, first.month),
+            )
         }
     };
-    Bucket { period, key, start_utc: zone.midnight_utc(first), end_utc: zone.midnight_utc(next) }
+    Bucket {
+        period,
+        key,
+        start_utc: zone.midnight_utc(first),
+        end_utc: zone.midnight_utc(next),
+    }
 }
 
 /// Seconds since the epoch for a UTC civil time (tests and fixtures).
@@ -615,7 +678,18 @@ mod tests {
     fn civil_dates_round_trip() {
         assert_eq!(Date::new(1970, 1, 1).to_days(), 0);
         assert_eq!(Date::new(2000, 3, 1).to_days(), 11_017);
-        for d in [-800_000i64, -1, 0, 59, 60, 11_016, 11_017, 20_000, 20_809, 60_000] {
+        for d in [
+            -800_000i64,
+            -1,
+            0,
+            59,
+            60,
+            11_016,
+            11_017,
+            20_000,
+            20_809,
+            60_000,
+        ] {
             assert_eq!(Date::from_days(d).to_days(), d);
         }
         assert_eq!(Date::new(2026, 12, 22).weekday(), Weekday::Tuesday);
@@ -665,16 +739,31 @@ mod tests {
         let z = la();
         // 2026-12-22 20:00 UTC is Tuesday 12:00 in Los Angeles.
         let now = utc(2026, 12, 22, 20, 0);
-        assert_eq!(bucket_at(&z, Weekday::Monday, Period::Weekly, now).key, "weekly:2026-12-21");
-        assert_eq!(bucket_at(&z, Weekday::Sunday, Period::Weekly, now).key, "weekly:2026-12-20");
+        assert_eq!(
+            bucket_at(&z, Weekday::Monday, Period::Weekly, now).key,
+            "weekly:2026-12-21"
+        );
+        assert_eq!(
+            bucket_at(&z, Weekday::Sunday, Period::Weekly, now).key,
+            "weekly:2026-12-20"
+        );
         let month = bucket_at(&z, Weekday::Monday, Period::Monthly, now);
         assert_eq!(month.key, "monthly:2026-12");
         assert_eq!(month.start_utc, utc(2026, 12, 1, 8, 0));
         assert_eq!(month.end_utc, utc(2027, 1, 1, 8, 0));
         // 07:59 UTC on January 1 is still December 31 in Los Angeles.
-        assert_eq!(bucket_at(&z, Weekday::Monday, Period::Monthly, utc(2027, 1, 1, 7, 59)).key, "monthly:2026-12");
-        assert_eq!(bucket_at(&z, Weekday::Monday, Period::Monthly, utc(2027, 1, 1, 8, 0)).key, "monthly:2027-01");
-        assert_eq!(bucket_at(&z, Weekday::Monday, Period::Daily, utc(2028, 3, 1, 7, 59)).key, "daily:2028-02-29");
+        assert_eq!(
+            bucket_at(&z, Weekday::Monday, Period::Monthly, utc(2027, 1, 1, 7, 59)).key,
+            "monthly:2026-12"
+        );
+        assert_eq!(
+            bucket_at(&z, Weekday::Monday, Period::Monthly, utc(2027, 1, 1, 8, 0)).key,
+            "monthly:2027-01"
+        );
+        assert_eq!(
+            bucket_at(&z, Weekday::Monday, Period::Daily, utc(2028, 3, 1, 7, 59)).key,
+            "daily:2028-02-29"
+        );
     }
 
     #[test]
@@ -690,7 +779,13 @@ mod tests {
 
     #[test]
     fn every_instant_falls_in_exactly_the_bucket_that_claims_it() {
-        for name in ["America/Los_Angeles", "Europe/Berlin", "Australia/Sydney", "Asia/Kolkata", "UTC"] {
+        for name in [
+            "America/Los_Angeles",
+            "Europe/Berlin",
+            "Australia/Sydney",
+            "Asia/Kolkata",
+            "UTC",
+        ] {
             let z = Zone::builtin(name).unwrap();
             let mut t = utc(2026, 12, 1, 0, 0);
             let end = utc(2028, 4, 1, 0, 0);

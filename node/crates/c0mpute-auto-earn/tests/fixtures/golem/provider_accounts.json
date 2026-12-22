@@ -1,0 +1,4 @@
+[
+  {"platform": "erc20-polygon-glm", "address": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "driver": "erc20", "network": "polygon", "token": "GLM", "send": false, "receive": true},
+  {"platform": "erc20-holesky-tglm", "address": "0x2a14f8ae0272bd4c38ed1b40c66e88ed719dab69", "driver": "erc20", "network": "holesky", "token": "tGLM", "send": false, "receive": true}
+]

@@ -1,0 +1,1 @@
+{"params":{"bid_min_deposit":{"denom":"uakt","amount":"500000"},"order_max_bids":20,"bid_min_deposits":[{"denom":"uact","amount":"500000"},{"denom":"uakt","amount":"500000"}],"min_reclamation_window":"3600s","max_reclamation_window":"2592000s"}}

@@ -1,0 +1,17 @@
+{ "deployments": [
+    {
+      "deployment": {"id": {"owner": "akash1me", "dseq": "12000"}, "state": "closed", "hash": "q83vEjRWeJA=", "created_at": "12000"},
+      "groups": [],
+      "escrow_account": {
+        "id": {"scope": "deployment", "xid": "akash1me/12000"},
+        "state": {
+          "owner": "akash1me",
+          "state": "closed",
+          "transferred": [{"denom": "uact", "amount": "1250000.000000000000000000"}],
+          "settled_at": "12400",
+          "funds": [{"denom": "uact", "amount": "0.000000000000000000"}],
+          "deposits": []
+        }
+      }
+    }
+  ], "pagination": {"next_key": null, "total": "1"} }

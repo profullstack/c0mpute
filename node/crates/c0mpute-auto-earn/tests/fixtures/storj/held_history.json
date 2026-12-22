@@ -1,0 +1,4 @@
+[
+  { "satelliteID": "12EayRS2V1kEsWESU9QMRseFhdxYxKicsiFmxrsLZHeLUtdps3S", "satelliteName": "us1.storj.io:7777", "holdForFirstPeriod": 150000, "holdForSecondPeriod": 100000, "holdForThirdPeriod": 50000, "totalHeld": 300000, "totalDisposed": 150000, "joinedAt": "2025-03-10T00:00:00Z" },
+  { "satelliteID": "12L9ZFwhzVpuEKMUNUqkaTLGzwY9G24tbiigLiXpmZWKwmcNDDs", "satelliteName": "eu1.storj.io:7777", "holdForFirstPeriod": 900000, "holdForSecondPeriod": 0, "holdForThirdPeriod": 0, "totalHeld": 900000, "totalDisposed": 0, "joinedAt": "2026-10-02T00:00:00Z" }
+]

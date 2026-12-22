@@ -27,7 +27,10 @@ pub enum MoneyError {
     TooManyDecimals(String),
     Overflow,
     /// `1 - fee - margin` is zero or negative: no price satisfies the target.
-    InvalidDenominator { fee_bps: u64, margin_bps: u64 },
+    InvalidDenominator {
+        fee_bps: u64,
+        margin_bps: u64,
+    },
     ZeroTick,
 }
 
@@ -35,9 +38,14 @@ impl fmt::Display for MoneyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MoneyError::NotAnAmount(s) => write!(f, "not a USD amount: {s:?}"),
-            MoneyError::TooManyDecimals(s) => write!(f, "USD amounts have at most 6 decimals: {s:?}"),
+            MoneyError::TooManyDecimals(s) => {
+                write!(f, "USD amounts have at most 6 decimals: {s:?}")
+            }
             MoneyError::Overflow => write!(f, "amount too large"),
-            MoneyError::InvalidDenominator { fee_bps, margin_bps } => write!(
+            MoneyError::InvalidDenominator {
+                fee_bps,
+                margin_bps,
+            } => write!(
                 f,
                 "fee {fee_bps} bps plus margin {margin_bps} bps leaves nothing: no price reaches the target"
             ),
@@ -68,12 +76,18 @@ pub fn parse_usd(s: &str) -> Result<Micros, MoneyError> {
     if frac.len() > 6 {
         return Err(MoneyError::TooManyDecimals(s.to_string()));
     }
-    let whole: u64 = if int.is_empty() { 0 } else { int.parse().map_err(|_| MoneyError::Overflow)? };
+    let whole: u64 = if int.is_empty() {
+        0
+    } else {
+        int.parse().map_err(|_| MoneyError::Overflow)?
+    };
     let mut padded = frac.to_string();
     while padded.len() < 6 {
         padded.push('0');
     }
-    let frac_micros: u64 = padded.parse().map_err(|_| MoneyError::NotAnAmount(s.to_string()))?;
+    let frac_micros: u64 = padded
+        .parse()
+        .map_err(|_| MoneyError::NotAnAmount(s.to_string()))?;
     whole
         .checked_mul(MICROS_PER_USD)
         .and_then(|w| w.checked_add(frac_micros))
@@ -138,10 +152,20 @@ pub fn round_up_to_tick(amount: Micros, tick: Micros) -> Result<Micros, MoneyErr
 ///
 /// Example (the PRD fixture): cost 0.28, fee 10%, margin 15% gives
 /// 0.28 / 0.75 = 0.3733.., which is 0.38 at a one-cent tick.
-pub fn gross_floor(cost: Micros, fee_bps: u64, margin_bps: u64, tick: Micros) -> Result<Micros, MoneyError> {
-    let taken = fee_bps.checked_add(margin_bps).ok_or(MoneyError::Overflow)?;
+pub fn gross_floor(
+    cost: Micros,
+    fee_bps: u64,
+    margin_bps: u64,
+    tick: Micros,
+) -> Result<Micros, MoneyError> {
+    let taken = fee_bps
+        .checked_add(margin_bps)
+        .ok_or(MoneyError::Overflow)?;
     if taken >= BPS {
-        return Err(MoneyError::InvalidDenominator { fee_bps, margin_bps });
+        return Err(MoneyError::InvalidDenominator {
+            fee_bps,
+            margin_bps,
+        });
     }
     let raw = mul_div_ceil(cost, BPS, BPS - taken);
     round_up_to_tick(raw, tick)
@@ -171,7 +195,11 @@ pub fn margin_bps_rounded(net: i64, gross: Micros) -> i64 {
     let n = (net as i128) * (BPS as i128) * 2;
     let d = gross as i128;
     let twice = n / d;
-    let rounded = if twice >= 0 { (twice + 1) / 2 } else { (twice - 1) / 2 };
+    let rounded = if twice >= 0 {
+        (twice + 1) / 2
+    } else {
+        (twice - 1) / 2
+    };
     rounded as i64
 }
 
@@ -226,25 +254,46 @@ mod tests {
         assert_eq!(net, 80_000);
         assert_eq!(margin_bps_rounded(net, gross), 2000);
         assert!(margin_meets(net, gross, 1500));
-        assert_eq!(gross_floor(usd("0.28"), 1000, 1500, CENT).unwrap(), usd("0.38"));
-        assert_eq!(gross_floor(usd("0.34"), 1000, 1500, CENT).unwrap(), usd("0.46"));
+        assert_eq!(
+            gross_floor(usd("0.28"), 1000, 1500, CENT).unwrap(),
+            usd("0.38")
+        );
+        assert_eq!(
+            gross_floor(usd("0.34"), 1000, 1500, CENT).unwrap(),
+            usd("0.46")
+        );
     }
 
     #[test]
     fn a_floor_price_always_meets_its_own_target() {
         for cost in [1u64, 999, 280_000, 340_000, 1_234_567, 99_999_999] {
-            for (fee, margin) in [(0u64, 0u64), (500, 1500), (1000, 1500), (2500, 5000), (0, 9999)] {
+            for (fee, margin) in [
+                (0u64, 0u64),
+                (500, 1500),
+                (1000, 1500),
+                (2500, 5000),
+                (0, 9999),
+            ] {
                 let g = gross_floor(cost, fee, margin, 1).unwrap();
                 let net = operator_net(g, bps_floor(g, fee), cost);
-                assert!(margin_meets(net, g, margin) || margin == 0 && net >= 0, "cost {cost} fee {fee} margin {margin} gross {g} net {net}");
+                assert!(
+                    margin_meets(net, g, margin) || margin == 0 && net >= 0,
+                    "cost {cost} fee {fee} margin {margin} gross {g} net {net}"
+                );
             }
         }
     }
 
     #[test]
     fn invalid_denominators_are_refused() {
-        assert!(matches!(gross_floor(1, 5000, 5000, CENT), Err(MoneyError::InvalidDenominator { .. })));
-        assert!(matches!(gross_floor(1, 9000, 2000, CENT), Err(MoneyError::InvalidDenominator { .. })));
+        assert!(matches!(
+            gross_floor(1, 5000, 5000, CENT),
+            Err(MoneyError::InvalidDenominator { .. })
+        ));
+        assert!(matches!(
+            gross_floor(1, 9000, 2000, CENT),
+            Err(MoneyError::InvalidDenominator { .. })
+        ));
         assert!(matches!(gross_floor(1, 0, 0, 0), Err(MoneyError::ZeroTick)));
     }
 

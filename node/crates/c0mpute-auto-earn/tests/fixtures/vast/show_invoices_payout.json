@@ -1,0 +1,18 @@
+{
+  "success": true,
+  "count": 1,
+  "total": 1,
+  "next_token": null,
+  "results": [
+    {
+      "start": 1892900000,
+      "end": 1892990000,
+      "type": "payout",
+      "source": "paypal",
+      "description": "Weekly payout",
+      "amount": 41.5,
+      "metadata": {"invoice_id": 2672597, "service": "paypal_manual"},
+      "items": []
+    }
+  ]
+}
