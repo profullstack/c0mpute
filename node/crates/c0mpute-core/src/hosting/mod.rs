@@ -434,6 +434,8 @@ struct Inner {
     /// A batch of surplus copies is being let go (see [`Hosting::spawn_drops`]).
     dropping: std::sync::atomic::AtomicBool,
     fetch_slots: Semaphore,
+    /// Fetch slots for copies of sites just published (see [`YOUNG_LANE`]).
+    young_slots: Semaphore,
     /// Bytes of copies being fetched right now: admitted by [`Hosting::check_room`]
     /// but not in the catalog yet, so the next admission must count them.
     reserving: std::sync::atomic::AtomicU64,
@@ -760,6 +762,7 @@ impl Hosting {
             young: std::sync::Mutex::new(HashSet::new()),
             born: Instant::now(),
             fetch_slots: Semaphore::new(128),
+            young_slots: Semaphore::new(YOUNG_FETCH_SLOTS),
             reserving: std::sync::atomic::AtomicU64::new(0),
             admit: tokio::sync::Mutex::new(()),
             stats: fetch::Stats::default(),
@@ -1490,7 +1493,12 @@ impl Hosting {
                 // A site short of copies (on distinct machines) for a while
                 // lets in one more candidate per period, so a chosen node
                 // that never takes its copy does not stall it.
-                let widen = self.widen_whole(&r.site_id, map.distinct_holders(&r.site_id).len(), now);
+                let widen = self.widen_whole(
+                    &r.site_id,
+                    map.distinct_holders(&r.site_id).len(),
+                    map.heard_from.contains_key(&r.site_id),
+                    now,
+                );
                 // An announced holder fills a slot once it has proven its
                 // copy; announcing alone is free.
                 let proven = |p: &str| p == self.0.me || map.proven(&r.site_id, p, now, now_secs, ttl);
@@ -2006,7 +2014,12 @@ impl Hosting {
     /// copy now: one more for every [`WIDEN_AFTER`] it has stayed under
     /// [`TARGET_REPLICAS`] `copies` without a break (as for a group of a
     /// striped site).
-    fn widen_whole(&self, site_id: &str, copies: usize, now: Instant) -> usize {
+    ///
+    /// `young`: the site's record was heard as new a short while ago (see
+    /// [`widen_by`]). A site that is merely short when this node starts is
+    /// not: after a restart every short site looked new at once, and every
+    /// host went for all of them together (c0mpute#919).
+    fn widen_whole(&self, site_id: &str, copies: usize, young: bool, now: Instant) -> usize {
         let mut short = self.0.short_since.lock().expect("short_since");
         let key = (site_id.to_string(), WHOLE);
         if copies >= TARGET_REPLICAS {
@@ -2014,7 +2027,7 @@ impl Hosting {
             return 0;
         }
         let since = *short.entry(key).or_insert(now);
-        widen_by(now.duration_since(since), self.0.timing.holder_ttl)
+        widen_by(now.duration_since(since), self.0.timing.holder_ttl, young)
     }
 
     /// Whether a site ([`WHOLE`]) or one group of a striped site, now at
@@ -2134,7 +2147,15 @@ impl Hosting {
             }
         }
         let id = rec.site_id.clone();
-        let done = match h.replicate(&rec).await {
+        // A site just published is fetched in its own lane, whichever of
+        // the repair pass and the fast path got here first.
+        let young = h.0.young.lock().unwrap_or_else(|e| e.into_inner()).contains(&rec.site_id);
+        let copied = if young {
+            YOUNG_LANE.scope((), h.replicate(&rec)).await
+        } else {
+            h.replicate(&rec).await
+        };
+        let done = match copied {
             Ok(()) => {
                 let _ = h.note_replicate(&rec, true, Instant::now());
                 info!(site = %id, name = %rec.name, seq = rec.seq, "hosting: holding a copy");
@@ -2182,7 +2203,12 @@ impl Hosting {
         if stripe::is_striped(r.size) {
             return None;
         }
-        let widen = self.widen_whole(site_id, map.distinct_holders(site_id).len(), Instant::now());
+        let widen = self.widen_whole(
+            site_id,
+            map.distinct_holders(site_id).len(),
+            map.heard_from.contains_key(site_id),
+            Instant::now(),
+        );
         let a = replicas::decide_widening(
             &map,
             site_id,
@@ -3902,7 +3928,16 @@ impl Hosting {
         if let Some(bytes) = seed::read_async(hash).await {
             return Ok(bytes);
         }
-        let _slot = self.0.fetch_slots.acquire().await?;
+        // A copy of a site just published has its own slots: the shared
+        // ones are held for up to a minute each by fetches that are waiting
+        // on a busy source or failing over to the DHT, and with a few
+        // hundred of those under way a new site's first request sat in the
+        // queue for minutes (c0mpute#919).
+        let _slot = if YOUNG_LANE.try_with(|_| ()).is_ok() {
+            self.0.young_slots.acquire().await?
+        } else {
+            self.0.fetch_slots.acquire().await?
+        };
         let turn = self.0.turn.fetch_add(1, Ordering::Relaxed);
         fetch::fetch_one(
             &self.0.net,
@@ -4537,7 +4572,7 @@ fn answer_passes(right_bytes: bool, read_from_us_meanwhile: bool) -> bool {
 /// widened: by one more candidate per [`WIDEN_AFTER`]. Tests shrink
 /// [`Timing`] to seconds; there the period is three holder TTLs, long enough
 /// that a copy under way is not joined by a fourth node.
-fn widen_by(short_for: Duration, holder_ttl: Duration) -> usize {
+fn widen_by(short_for: Duration, holder_ttl: Duration, young: bool) -> usize {
     if holder_ttl < Timing::default().holder_ttl {
         let period = (holder_ttl * 3).max(Duration::from_secs(1));
         return (short_for.as_millis() / period.as_millis()) as usize;
@@ -4547,8 +4582,12 @@ fn widen_by(short_for: Duration, holder_ttl: Duration) -> usize {
     // node that is going to take one has it within seconds (c0mpute#919: a
     // chosen node on an older version, or one that never heard the record,
     // held the third copy back for the full three minutes and a pass).
+    let slow = (short_for.as_millis() / WIDEN_AFTER.as_millis()) as usize;
+    if !young {
+        return slow;
+    }
     let young = ((short_for.as_millis() / WIDEN_YOUNG_AFTER.as_millis()) as usize).min(WIDEN_YOUNG_MAX);
-    young.max((short_for.as_millis() / WIDEN_AFTER.as_millis()) as usize)
+    young.max(slow)
 }
 
 /// [`Hosting::fill_due`] on its table of clocks: true once `site_id`'s clock
@@ -4777,6 +4816,14 @@ fn holds_each_group_on_arrival(previous: Option<&SiteRecord>, rec: &SiteRecord) 
 /// a second a peer under load still fell behind and was disconnected.)
 const RECORDS_PER_BURST: usize = 25;
 const RECORDS_BURST_PAUSE: Duration = Duration::from_millis(250);
+
+tokio::task_local! {
+    /// Set around a copy taken by [`Hosting::spawn_young`]: its chunk
+    /// fetches use their own slots, apart from the node's other fetches.
+    static YOUNG_LANE: ();
+}
+/// Chunk fetches under way at once for copies of sites just published.
+const YOUNG_FETCH_SLOTS: usize = 32;
 
 /// When, after a publish, the record and the holding list are gossiped again
 /// (see [`Hosting::spread_new`]).
@@ -5741,18 +5788,23 @@ mod tests {
     #[test]
     fn a_whole_site_short_of_copies_lets_in_one_more_candidate_per_period() {
         let ttl = Timing::default().holder_ttl;
-        assert_eq!(widen_by(Duration::from_secs(0), ttl), 0);
+        assert_eq!(widen_by(Duration::from_secs(0), ttl, true), 0);
         // c0mpute#919: a site just come up short lets in the next ranked
         // node after 40 s and one more after 80 s, then as before.
-        assert_eq!(widen_by(WIDEN_YOUNG_AFTER - Duration::from_secs(1), ttl), 0);
-        assert_eq!(widen_by(WIDEN_YOUNG_AFTER, ttl), 1);
-        assert_eq!(widen_by(WIDEN_YOUNG_AFTER * 2, ttl), 2);
-        assert_eq!(widen_by(WIDEN_AFTER, ttl), 2);
-        assert_eq!(widen_by(WIDEN_AFTER * 2, ttl), 2);
-        assert_eq!(widen_by(WIDEN_AFTER * 3, ttl), 3);
+        assert_eq!(widen_by(WIDEN_YOUNG_AFTER - Duration::from_secs(1), ttl, true), 0);
+        assert_eq!(widen_by(WIDEN_YOUNG_AFTER, ttl, true), 1);
+        assert_eq!(widen_by(WIDEN_YOUNG_AFTER * 2, ttl, true), 2);
+        assert_eq!(widen_by(WIDEN_AFTER, ttl, true), 2);
+        assert_eq!(widen_by(WIDEN_AFTER * 2, ttl, true), 2);
+        assert_eq!(widen_by(WIDEN_AFTER * 3, ttl, true), 3);
         // Tests with a 2 s holder TTL: every 6 s.
-        assert_eq!(widen_by(Duration::from_secs(5), Duration::from_secs(2)), 0);
-        assert_eq!(widen_by(Duration::from_secs(13), Duration::from_secs(2)), 2);
+        assert_eq!(widen_by(Duration::from_secs(5), Duration::from_secs(2), true), 0);
+        assert_eq!(widen_by(Duration::from_secs(13), Duration::from_secs(2), true), 2);
+        // A site that was not just published keeps the three minutes: after
+        // a restart every short site would otherwise widen at once.
+        assert_eq!(widen_by(WIDEN_AFTER - Duration::from_secs(1), ttl, false), 0);
+        assert_eq!(widen_by(WIDEN_AFTER, ttl, false), 1);
+        assert_eq!(widen_by(WIDEN_AFTER * 3, ttl, false), 3);
     }
 
     #[test]
