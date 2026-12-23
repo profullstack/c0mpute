@@ -234,3 +234,31 @@ Set the variable for the worker and restart it.
 
 Not there yet: a `config.toml` key, a scheduled scrub, and repacking of sparse slab files. Design:
 [DIP-0059](../dips/0059-slab-chunk-store.md).
+
+### Auto Earn
+
+Needs c0mpute v0.3.216 or later.
+
+A broker inside the worker that can sell idle hardware on outside marketplaces (export), rent from them
+for c0mpute buyers (import) and resell between them (cross-market), inside daily, weekly and monthly
+spending caps. Native c0mpute jobs are never brokered and run the same with it on or off.
+
+It ships off and, once enabled, in shadow mode: every decision is recorded and nothing is sent to a
+marketplace. No adapter has been run against a live account, so no route can go live yet.
+
+```sh
+c0mpute markets routes                      # 56 routes: 48 blocked, 8 candidates, with reasons
+c0mpute markets simulate --hours 840 --daily 25 --weekly 100 --monthly 300
+c0mpute markets setup --enable --enable-export --approve 'c0mpute->vast' --resource gpu:0=vast \
+  --power-usd-per-kwh 0.31 --idle-watts 60 --load-watts 320 --wear-usd-per-hour 0.01 --bandwidth-usd-per-gb 0
+c0mpute worker start --auto-earn
+c0mpute markets status
+c0mpute markets disable --all --drain       # roll back
+```
+
+- The budget is a hard cap checked before any purchase; a daily reset never lifts the weekly or monthly cap.
+- The price floor comes from the power, wear and bandwidth costs given at setup, and it never lists below it.
+- Approving a route never approves its reverse.
+
+Full guide: [auto-earn.md](auto-earn.md). Per-market capability: [auto-earn-providers.md](auto-earn-providers.md).
+Site API: [auto-earn-api.md](auto-earn-api.md). Design: [DIP-0060](../dips/0060-auto-earn.md).

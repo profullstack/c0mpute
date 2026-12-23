@@ -1475,6 +1475,33 @@ C0MPUTE_SLAB_SYNC=0                # optional: skip the syncs (faster, less safe
           <a href="https://github.com/profullstack/c0mpute/blob/master/dips/0059-slab-chunk-store.md">DIP-0059</a>
           . The operator handbook has the full chapter: <Link href="/book">c0mpute.com/book</Link>.
         </P>
+        <P>
+          <b>Auto Earn</b> (v0.3.216+). A broker inside the worker that can sell idle hardware on outside
+          marketplaces, rent from them for c0mpute buyers and resell between them, inside daily, weekly and
+          monthly spending caps. It ships off and, once enabled, runs in <b>shadow mode</b>: every decision is
+          recorded and nothing is sent to a marketplace. No adapter has been run against a live account yet, so
+          no route can go live. Native c0mpute jobs are never brokered.
+        </P>
+        <Code>
+{`c0mpute markets routes                      # 56 routes: 48 blocked, 8 candidates, with reasons
+c0mpute markets simulate --hours 840 --daily 25 --weekly 100 --monthly 300
+c0mpute markets setup --enable --enable-export --approve 'c0mpute->vast' --resource gpu:0=vast \\
+  --power-usd-per-kwh 0.31 --idle-watts 60 --load-watts 320 --wear-usd-per-hour 0.01 --bandwidth-usd-per-gb 0
+c0mpute worker start --auto-earn
+c0mpute markets status
+c0mpute markets disable --all --drain       # roll back`}
+        </Code>
+        <ul className="space-y-1 pl-5 text-sm leading-6 list-disc">
+          <li>The budget is a hard cap checked before any purchase; a daily reset never lifts the weekly or monthly cap.</li>
+          <li>The price floor comes from the power, wear and bandwidth costs given at setup.</li>
+          <li>Approving a route never approves its reverse.</li>
+        </ul>
+        <P>
+          Operator guide:{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/docs/auto-earn.md">docs/auto-earn.md</a>.
+          Design:{" "}
+          <a href="https://github.com/profullstack/c0mpute/blob/master/dips/0060-auto-earn.md">DIP-0060</a>.
+        </P>
       </Section>
 
       <p className="text-xs text-[var(--color-dim)] rule pt-6">

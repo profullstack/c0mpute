@@ -92,7 +92,10 @@ export const BOOKS: Book[] = [
       },
       {
         title: "Experimental features",
-        chapters: ["The slab chunk store: stored chunks packed into a few large files, with synced writes"],
+        chapters: [
+          "The slab chunk store: stored chunks packed into a few large files, with synced writes",
+          "Auto Earn: a broker for outside marketplaces, inside a spending cap, in shadow mode",
+        ],
       },
     ],
   },
