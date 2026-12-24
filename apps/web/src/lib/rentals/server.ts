@@ -8,6 +8,9 @@ import { nodeKey } from "../earnings/store";
 import { charge } from "./charge";
 import { createRentalsService, DESKTOP_FREE_MINUTES_PER_DAY, parseHosts, RentalError, type RentalsService } from "./service";
 import { createRentalsStore } from "./store";
+import { createAlertStore } from "../accounts/alerts";
+import { resendMailer } from "../gallery/email";
+import { renderRentalMail } from "./mail";
 
 export { charge };
 
@@ -89,7 +92,21 @@ export const rentalsService = () =>
       return raw !== "" && Number.isFinite(n) && n >= 0 ? n : DESKTOP_FREE_MINUTES_PER_DAY;
     },
     topUpUrl: `${siteUrl()}/checkout`,
+    // The login details when a box is up: to the address given with the order, else the
+    // renter's confirmed alert address. Never an unconfirmed CoinPay address.
+    notifyRunning: async (r, details) => {
+      const to = r.notify_email ?? (await confirmedEmail(r.user_id));
+      if (!to) return;
+      await resendMailer(await renderRentalMail(to, r, details, siteUrl()));
+    },
   }));
+
+let _alerts: ReturnType<typeof createAlertStore> | null = null;
+/** The account's fleet alert address, when its owner confirmed it (double opt-in). */
+async function confirmedEmail(userId: string): Promise<string | null> {
+  const s = await (_alerts ??= createAlertStore(cloudSql)).get(userId).catch(() => null);
+  return s?.email && s.email_verified ? s.email : null;
+}
 
 /** A RentalError (or anything) as the API's error envelope. */
 export function rentalErrorResponse(e: unknown) {

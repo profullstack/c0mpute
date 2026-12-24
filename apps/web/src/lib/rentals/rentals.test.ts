@@ -5,8 +5,9 @@ import type { Sql } from "../chat/store";
 import { accessToken } from "./desktop";
 import { enabledSlugs, parsePrefs, readPrefs } from "./extensions";
 import { RENTAL_TOOLS, rentalTool } from "./mcp";
-import { chunks, createRentalsService, macPriceUsdPerDay, parseHosts, parseHostState, RentalError, validSshKey, type Charger } from "./service";
+import { chunks, createRentalsService, macPriceUsdPerDay, parseHosts, parseHostState, RentalError, rentalUser, validNotifyEmail, validSshKey, type Charger } from "./service";
 import { createRentalsStore } from "./store";
+import { renderRentalMail, rentalMailLines } from "./mail";
 
 function memSql(): Sql {
   const db = new Database(":memory:");
@@ -26,6 +27,7 @@ const buyer = { id: "u1", coinpay_sub: "cp_sub_1" };
 const PEER = "12D3KooWPeerMacPeerMacPeerMacPeerMacPeerMacPeerMac1";
 
 function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boolean; macLeasing?: boolean; macCost?: string; linked?: Record<string, string> } = {}) {
+  const mails: { id: string; to: string | null; user: string; password?: string; connect?: string }[] = [];
   let t = Date.parse("2026-12-01T00:00:00Z");
   const charges: { subject: string; idem_key: string; kind: string; cost_usd: number; provider?: string; meta?: Record<string, unknown> }[] = [];
   const seen = new Set<string>();
@@ -50,8 +52,11 @@ function setup(opts: { balance?: number | null; fundsFor?: number; admin?: boole
     peerOwner: async (peer) => opts.linked?.[peer] ?? null,
     topUpUrl: "https://c0mpute.com/checkout",
     now: () => new Date(t),
+    notifyRunning: async (r, v) => {
+      mails.push({ id: r.id, to: r.notify_email, user: v.user, password: v.password ?? undefined, connect: v.connect ?? undefined });
+    },
   });
-  return { svc, charges, advance: (ms: number) => (t += ms), now: () => t };
+  return { svc, charges, mails, advance: (ms: number) => (t += ms), now: () => t };
 }
 
 describe("rentals", () => {
@@ -200,27 +205,31 @@ describe("rentals", () => {
     expect(notReady.rentals).toHaveLength(1);
   });
 
-  test("a renter gets a user name of their own on a host that makes them, never a shared c0", async () => {
+  test("a renter gets a random user name of their own on a host that makes them, never a shared c0", async () => {
     const { svc } = setup();
     const alice = { ...buyer, name: "Alice" };
     const sh = await svc.create(alice, { kind: "shell", days: 1, ssh_key: KEY });
     const host = { ready: true, kinds: ["shell", "mac"], free: 4, mac_free: 1, users: true, rentals: [] as { id: string; status: string; address?: string }[] };
     const got = await svc.hostPoll(HOST, parseHostState(host)!);
-    expect(got.rentals).toEqual([expect.objectContaining({ id: sh.id, kind: "shell", user: "alice" })]);
+    expect(sh.user).toMatch(/^c0[a-z0-9]{6}$/);
+    expect(got.rentals).toEqual([expect.objectContaining({ id: sh.id, kind: "shell", user: sh.user })]);
     await svc.hostPoll(HOST, parseHostState({ ...host, rentals: [{ id: sh.id, status: "running", address: "203.0.113.9:28000" }] })!);
-    expect(await svc.get(alice, sh.id)).toMatchObject({ status: "running", user: "alice", connect: "ssh -p 28000 alice@203.0.113.9" });
-    // Two renters never share a name: one with no usable username gets c0- and their account's tail.
+    expect(await svc.get(alice, sh.id)).toMatchObject({ status: "running", user: sh.user, connect: `ssh -p 28000 ${sh.user}@203.0.113.9` });
+    // Every rental gets a fresh name, so two rentals never share one.
+    const sh2 = await svc.create(alice, { kind: "shell", days: 1, ssh_key: KEY });
+    expect(sh2.user).not.toBe(sh.user);
     const bob = { id: "u_94eca8e12d8c5d465430b610", coinpay_sub: "cp9", name: "root" };
     const macs = setup({ macLeasing: true });
     const macHost = { ready: true, kinds: ["mac"], free: 4, mac_free: 1, users: true, rentals: [] };
     await macs.svc.hostPoll(HOST, parseHostState(macHost)!);
     const mac = await macs.svc.create(bob, { kind: "mac", days: 1, accept_apple_sla: true });
     const m = await macs.svc.hostPoll(HOST, parseHostState(macHost)!);
-    expect(m.rentals).toEqual([expect.objectContaining({ id: mac.id, kind: "mac", user: "c0-30b610" })]);
+    expect(m.rentals).toEqual([expect.objectContaining({ id: mac.id, kind: "mac", user: mac.user })]);
     await macs.svc.hostPoll(HOST, parseHostState({ ...macHost, mac_free: 0, rentals: [{ id: mac.id, status: "running" }] })!);
     const upMac = await macs.svc.get(bob, mac.id);
-    expect(upMac).toMatchObject({ status: "running", user: "c0-30b610", desktop: { user: "c0-30b610" } });
-    expect(JSON.parse(Buffer.from(upMac.connect!.split("#d=")[1]!, "base64url").toString())).toMatchObject({ u: "c0-30b610" });
+    expect(mac.user).toMatch(/^c0[a-z0-9]{6}$/);
+    expect(upMac).toMatchObject({ status: "running", user: mac.user, desktop: { user: mac.user } });
+    expect(JSON.parse(Buffer.from(upMac.connect!.split("#d=")[1]!, "base64url").toString())).toMatchObject({ u: mac.user });
     // An older host (no users): the order keeps c0, and the renter is told c0, the name that works there.
     const old = setup();
     const o = await old.svc.create(alice, { kind: "shell", days: 1, ssh_key: KEY });
@@ -228,6 +237,50 @@ describe("rentals", () => {
     expect(og.rentals[0]).not.toHaveProperty("user");
     await old.svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell"], free: 4, rentals: [{ id: o.id, status: "running", address: "203.0.113.9:28001" }] })!);
     expect(await old.svc.get(alice, o.id)).toMatchObject({ user: "c0", connect: "ssh -p 28001 c0@203.0.113.9" });
+  });
+
+  test("a renter is emailed their login once, when the box comes up", async () => {
+    const { svc, mails } = setup();
+    const err = async (p: Promise<unknown>) => p.then(() => null, (e: RentalError) => [e.status, e.code]);
+    expect(await err(svc.create(buyer, { kind: "shell", days: 1, ssh_key: KEY, email: "not an email" }))).toEqual([400, "bad_request"]);
+    const r = await svc.create(buyer, { kind: "shell", days: 1, ssh_key: KEY, email: " Renter@Example.com " });
+    const host = { ready: true, kinds: ["shell"], free: 4, users: true, rentals: [] as { id: string; status: string; address?: string }[] };
+    await svc.hostPoll(HOST, parseHostState(host)!);
+    expect(mails).toHaveLength(0);
+    const up = { ...host, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28000" }] };
+    await svc.hostPoll(HOST, parseHostState(up)!);
+    expect(mails).toEqual([{ id: r.id, to: "renter@example.com", user: r.user, password: undefined, connect: `ssh -p 28000 ${r.user}@203.0.113.9` }]);
+    await svc.hostPoll(HOST, parseHostState(up)!);
+    expect(mails).toHaveLength(1);
+    // No address given: the server falls back to the account's confirmed alert email (null here).
+    const r2 = await svc.create(buyer, { kind: "shell", days: 1, ssh_key: KEY });
+    await svc.hostPoll(HOST, parseHostState(up)!);
+    await svc.hostPoll(HOST, parseHostState({ ...host, rentals: [...up.rentals, { id: r2.id, status: "running", address: "203.0.113.9:28001" }] })!);
+    expect(mails.map((m) => [m.id, m.to])).toEqual([[r.id, "renter@example.com"], [r2.id, null]]);
+  });
+
+  test("the login email has the user name, password, address and how to connect", async () => {
+    expect(rentalUser()).toMatch(/^c0[a-z0-9]{6}$/);
+    expect(new Set(Array.from({ length: 50 }, rentalUser)).size).toBe(50);
+    expect(validNotifyEmail("a@b.co")).toBe(true);
+    for (const bad of ["", "a@b", "a b@c.co", "a@b..co", `${"x".repeat(250)}@b.co`, 5]) expect(validNotifyEmail(bad)).toBe(false);
+    const base = { id: "r_desk1", kind: "desktop", desktop: "kde", vm_user: "c0ab12cd", expires_at: "2026-12-25T10:00:00.000Z" };
+    const view = { user: "c0ab12cd", password: "pw-Secret-1", address: "203.0.113.9:5901", connect: "https://c0mpute.com/desktop#d=x" };
+    const l = rentalMailLines(base as never, view as never, "https://c0mpute.com/");
+    expect(l.subject).toBe("Your c0mpute KDE desktop is ready: r_desk1");
+    expect(l.rows).toEqual([["Rental", "r_desk1"], ["User name", "c0ab12cd"], ["Password", "pw-Secret-1"], ["Address", "203.0.113.9:5901"], ["Ends", "Fri, 25 Dec 2026 10:00:00 UTC"]]);
+    expect(l.steps.join("\n")).toContain("c0mpute rent connect r_desk1");
+    expect(l.steps.at(-1)).toBe("Extend it, stop it or see these details again: https://c0mpute.com/rent");
+    const m = await renderRentalMail("renter@example.com", base as never, view as never, "https://c0mpute.com");
+    expect(m.to).toBe("renter@example.com");
+    for (const s of ["c0ab12cd", "pw-Secret-1", "203.0.113.9:5901"]) {
+      expect(m.text).toContain(s);
+      expect(m.html).toContain(s);
+    }
+    // A shell gets no password line: the renter signs in with their own SSH key.
+    const sh = rentalMailLines({ id: "r_sh1", kind: "shell", vm_user: "c0zz99yy", expires_at: null } as never, { user: "c0zz99yy", password: "x", connect: "ssh -p 28000 c0zz99yy@203.0.113.9" } as never, "https://c0mpute.com");
+    expect(sh.rows.map((r) => r[0])).toEqual(["Rental", "User name", "Ends"]);
+    expect(sh.steps[0]).toContain("ssh -p 28000 c0zz99yy@203.0.113.9");
   });
 
   test("our own (admin) accounts run house boxes without a balance or a charge", async () => {
@@ -261,7 +314,8 @@ describe("rentals", () => {
     expect(await svc.macStatus()).toMatchObject({ available: true, hosts: 1, free: 1 });
     const r = await svc.create(buyer, { kind: "mac", days: 9, accept_apple_sla: true });
     // The order carries the renter's own name; this host is from before own names, so it is dropped when the host takes it.
-    expect(r).toMatchObject({ kind: "mac", status: "pending", price_usd_per_day: 12, user: "c0-u1" });
+    expect(r.user).toMatch(/^c0[a-z0-9]{6}$/);
+    expect(r).toMatchObject({ kind: "mac", status: "pending", price_usd_per_day: 12 });
     // The one free Mac is spoken for by the pending order: the next buyer waits.
     expect(await err(svc.create({ id: "u2", coinpay_sub: "cp2" }, { kind: "mac", days: 1, accept_apple_sla: true }))).toEqual([409, "no_mac_available"]);
     // A host without mac, or a Mac host that is leased, does not get it.
