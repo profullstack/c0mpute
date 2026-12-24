@@ -1,5 +1,7 @@
 // Renderer: a small DOM UI over the main process (window.c0).
 
+import { parseDiskInput } from "../main/fleet";
+
 type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 declare global {
   interface Window {
@@ -711,7 +713,7 @@ async function settingsView() {
         : h("div", {}, h("p", {}, "Not signed in. Sign-in opens c0mpute.com in your browser: approve the code with CoinPay, a passkey or a password. The CLI and TUI read the key from ~/.c0mpute/chat.json (readable only by you); this app keeps its copy encrypted in your OS keychain."), btn("Sign in", () => call("account:login"), "b primary")),
       loginLog,
     ),
-    acct?.signedIn ? await fleetCard() : "",
+    acct?.signedIn ? h("div", { class: "card row spread" }, h("span", {}, "Your machines, their earnings and remote controls are in the Fleet tab."), btn("Open Fleet", () => show("fleet"))) : "",
     acct?.signedIn ? await pluginsCard() : "",
     h("h1", {}, "App"),
     h(
@@ -734,45 +736,356 @@ async function settingsView() {
 
 // Chat plugins: remote MCP servers the account's chats (here, the web chat,
 // the CLI) can use. Not the Agent tab's local MCP servers.
-// The operator's nodes, as on c0mpute.com/dashboard/nodes: status, version,
-// earnings, and the common actions on a selection.
-async function fleetCard() {
-  const f = await call("fleet:list");
-  if (!f) return "";
-  const picked = new Set<string>();
-  const usd = (n: number) => `$${(n ?? 0).toFixed(4)}`;
-  const run = async (action: string) => {
-    if (!picked.size) return toast("select nodes first", true);
-    const r = await call("fleet:action", action, [...picked]);
-    if (r) toast(`${action}: ${r.ok} ok${r.failed ? `, ${r.failed} refused` : ""}${["pause", "resume", "update", "restart"].includes(action) ? " (runs on each node within a minute)" : ""}`);
+// ── fleet ──────────────────────────────────────────────────────────────
+//
+// Every machine on the account, as on c0mpute.com/dashboard/nodes: status,
+// hardware, jobs and earnings, actions on a selection, saved setting
+// profiles, and this machine's own sharing rules.
+
+const usd = (n: number | null | undefined) => `$${(n ?? 0).toFixed(4)}`;
+const gib = (b: number | null | undefined) => (b == null ? "?" : `${(b / 2 ** 30).toFixed(b >= 10 * 2 ** 30 ? 0 : 1)} GiB`);
+const seen = (s: number | null) => (s == null ? "never seen" : s < 90 ? "just now" : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 172800 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`);
+const QUEUED = new Set(["pause", "resume", "update", "restart", "models", "house-models", "uncensored", "hosting", "storage", "disk", "name"]);
+
+/** Selection and open rows survive the view redrawing itself on a background refresh. */
+const fleetUi = { picked: new Set<string>(), open: new Set<string>(), filter: "" };
+
+async function fleetView() {
+  main.append(h("h1", {}, "Fleet"));
+  const [acct, rs, info] = await Promise.all([call("account:state"), call("rules:get"), call("app:info")]);
+  const setup = h("div");
+  const body = h("div");
+  main.append(setup, body);
+
+  let fleet: Any = null;
+  let failed = "";
+  const load = async () => {
+    if (!acct?.signedIn) return;
+    try {
+      fleet = await c0.invoke("fleet:list");
+      failed = "";
+    } catch (e) {
+      failed = e instanceof Error ? e.message : String(e);
+    }
   };
-  const t = f.totals;
+  await load();
+
+  // ── setup: the few steps from a fresh install to a machine that earns ──
+  const drawSetup = async () => {
+    const ns = await c0.invoke("node:status").catch(() => null);
+    const running = !!ns?.status?.worker.running;
+    const linked = !!fleet?.local;
+    const auto = !!rs?.autostart && !!rs?.startNodeOnLaunch;
+    const steps: [boolean, string, string, HTMLElement | null][] = [
+      [!!acct?.signedIn, "Sign in", "Opens c0mpute.com in your browser: approve the code with CoinPay, a passkey or a password.", acct?.signedIn ? null : btn("Sign in", () => call("account:login"), "b primary")],
+      [running, "Start this machine's node", ns?.status ? "It joins the network and starts taking work it can do." : "The c0mpute CLI was not found (Account tab shows where the app looked).", running || !ns?.status ? null : btn("Start", async () => (toast((await call("node:start")) ?? ""), show("fleet")), "b primary")],
+      [linked, "Add it to your account", "Links this node to you, so its earnings are yours and you can manage it from any of your machines.", linked || !acct?.signedIn || !running ? null : btn("Link this machine", async () => (toast((await call("fleet:linkThis")) ?? ""), show("fleet")), "b primary")],
+      [auto, "Keep it running", "Open c0mpute when you sign in to this computer and start the node, so a reboot does not stop it.", auto ? null : btn("Turn on", async () => {
+        await call("rules:setAutostart", true);
+        await call("settings:set", { startNodeOnLaunch: true });
+        show("fleet");
+      }, "b primary")],
+    ];
+    const done = steps.every((s) => s[0]);
+    if (done || info?.settings?.onboarded) return setup.replaceChildren();
+    setup.replaceChildren(
+      h(
+        "div",
+        { class: "card" },
+        h("div", { class: "row spread" }, h("b", {}, "Set up this machine"), btn("Hide", async () => (await call("settings:set", { onboarded: true }), setup.replaceChildren()), "b small")),
+        h("div", { class: "steps" }, steps.map(([ok, title, text, action], i) => h("div", { class: `step${ok ? " done" : ""}` }, h("div", { class: "n" }, ok ? "✓" : String(i + 1)), h("div", {}, h("b", {}, title), h("div", { class: "dim" }, text)), action ?? h("span", {})))),
+      ),
+    );
+  };
+  await drawSetup();
+  cleanup.push(c0.on("account:login", (p: Any) => p.done && show("fleet")));
+
+  if (!acct?.signedIn) {
+    body.append(h("div", { class: "card" }, h("p", { class: "dim" }, "Sign in to see every machine on your account in one place.")));
+    main.append(await thisMachineCard(rs));
+    return;
+  }
+
+  const act = async (action: string, args: Record<string, unknown> = {}, nodes = [...fleetUi.picked]) => {
+    if (!nodes.length) return toast("select machines first", true);
+    const r = await call("fleet:action", action, nodes, args);
+    if (!r) return;
+    const refused = (r.results ?? []).filter((x: Any) => !x.ok);
+    toast(`${action}: ${r.ok} ok${r.failed ? `, ${r.failed} refused (${refused[0]?.detail ?? ""})` : ""}${QUEUED.has(action) && r.ok ? "\nEach machine picks it up within a minute." : ""}`, r.ok === 0);
+    await load();
+    draw();
+  };
+
+  const detail = (n: Any) => {
+    const st = n.node_state;
+    const models: string[] = st?.effective?.served_models ?? [];
+    const setting = (v: boolean | null | undefined) => (v == null ? "node default" : v ? "on" : "off");
+    return h(
+      "tr",
+      { class: "detail" },
+      h(
+        "td",
+        { colspan: "9" },
+        h("dl", { class: "kv" },
+          h("dt", {}, "node id"), h("dd", { class: "mono" }, n.peer_id ?? n.node),
+          h("dt", {}, "hardware"), h("dd", {}, [n.class, n.cores ? `${n.cores} cores` : null, n.ram_bytes ? `${gib(n.ram_bytes)} RAM` : null].filter(Boolean).join(", ") || "not reported yet"),
+          h("dt", {}, "disk"), h("dd", {}, st?.disk ? `${gib(st.disk.free_bytes)} free of ${gib(st.disk.total_bytes)}` : "not reported yet", st?.effective?.disk_share_bytes != null ? `, shares up to ${gib(st.effective.disk_share_bytes)}` : ""),
+          h("dt", {}, "serves"), h("dd", {}, models.length ? models.join(", ") : "no models reported"),
+          h("dt", {}, "hosting / storage"), h("dd", {}, `${setting(st?.effective?.hosting)} / ${setting(st?.effective?.storage)}`),
+          h("dt", {}, "earned"), h("dd", {}, `24h ${usd(n.earned_usd.h24)} · 30d ${usd(n.earned_usd.d30)} · all time ${usd(n.earned_usd.all)}`, n.cost_usd_per_hour != null ? ` · costs ${usd(n.cost_usd_per_hour)}/h` : ""),
+          st?.update_error ? [h("dt", {}, "last update"), h("dd", { class: "bad" }, `failed (${st.update_error.version}): ${st.update_error.error}`)] : null,
+          n.verified ? null : [h("dt", {}, "not verified"), h("dd", { class: "warn" }, "Run `c0mpute node link` on that machine (or Link this machine above) before it can take commands.")],
+        ),
+        h("div", { class: "row", style: "margin-top:10px" },
+          btn("Rename", async () => {
+            const input = h("input", { value: n.label ?? "", placeholder: "name", style: "flex:1" }) as HTMLInputElement;
+            const close = modal(h("div", {}, h("b", {}, `Rename ${n.node}`), h("div", { class: "row", style: "margin-top:12px" }, input, btn("Save", async () => (close(), await act("rename", { label: input.value.trim() }, [n.node])), "b primary"), btn("Cancel", () => close()))));
+            input.focus();
+          }),
+          btn("Tags", async () => {
+            const input = h("input", { value: n.tags.join(", "), placeholder: "rack-a, gpu", style: "flex:1" }) as HTMLInputElement;
+            const close = modal(h("div", {}, h("b", {}, `Tags for ${n.label ?? n.node}`), h("p", { class: "dim" }, "Short lowercase words, comma separated. Type one in the filter box to pick every machine that has it."), h("div", { class: "row" }, input, btn("Save", async () => (close(), await act("set-tags", { tags: input.value }, [n.node])), "b primary"), btn("Cancel", () => close()))));
+            input.focus();
+          }),
+          btn("Remove from account", async () => {
+            if (confirm(`Remove ${n.label ?? n.node} from your account? The machine keeps running; it just stops being yours to manage until it is linked again.`)) await act("unlink", {}, [n.node]);
+          }, "b danger"),
+        ),
+      ),
+    );
+  };
+
+  const settingsDialog = () => {
+    if (!fleetUi.picked.size) return toast("select machines first", true);
+    const tri = (label: string) => {
+      const sel = h("select", {}, h("option", { value: "" }, "leave as is"), h("option", { value: "on" }, "on"), h("option", { value: "off" }, "off"), h("option", { value: "default" }, "node default")) as HTMLSelectElement;
+      return { el: h("label", { class: "stack" }, label, sel), value: () => (sel.value === "" ? undefined : sel.value === "default" ? null : sel.value === "on") };
+    };
+    const hosting = tri("Hold sites (hosting)");
+    const storage = tri("Storage");
+    const house = tri("House models");
+    const unc = tri("Uncensored models");
+    const disk = h("input", { placeholder: "leave as is" }) as HTMLInputElement;
+    const models = h("input", { placeholder: "leave as is", style: "width:100%" }) as HTMLInputElement;
+    const name = h("input", { placeholder: "profile name" }) as HTMLInputElement;
+    const build = (): Record<string, unknown> | null => {
+      const p: Record<string, unknown> = {};
+      for (const [k, t] of [["hosting", hosting], ["storage", storage], ["houseModels", house], ["uncensored", unc]] as const) if (t.value() !== undefined) p[k] = t.value();
+      const d = disk.value.trim().toLowerCase();
+      if (d) {
+        const share = parseDiskInput(d);
+        if (share === undefined) return toast("disk: a size of at least 1 GiB like 500 or 2TiB, all, or default", true), null;
+        p.diskShare = share;
+      }
+      const ms = models.value.trim();
+      if (ms) p.models = ms.toLowerCase() === "all" ? [] : ms.split(/[\s,]+/).filter(Boolean);
+      if (!Object.keys(p).length) return toast("nothing chosen", true), null;
+      return p;
+    };
+    const close = modal(
+      h(
+        "div",
+        {},
+        h("b", {}, `Settings for ${fleetUi.picked.size} machine${fleetUi.picked.size === 1 ? "" : "s"}`),
+        h("p", { class: "dim" }, "Only what you change here is sent. Hosting, storage and disk restart the node after the jobs it is running finish."),
+        h("div", { class: "grid" }, hosting.el, storage.el, house.el, unc.el, h("label", { class: "stack" }, "Disk to share (GiB, 2TiB, all, default)", disk)),
+        h("label", { class: "stack", style: "margin-top:10px" }, "Models to serve (ids separated by commas; all = every model it has)", models),
+        h("div", { class: "row", style: "margin-top:14px" },
+          btn("Apply", async () => {
+            const p = build();
+            if (!p) return;
+            close();
+            report(await call("fleet:applyProfile", p, [...fleetUi.picked]));
+          }, "b primary"),
+          name,
+          btn("Save as profile", async () => {
+            const p = build();
+            if (!p) return;
+            if (!name.value.trim()) return toast("give the profile a name", true);
+            if (await call("fleet:saveProfile", { ...p, name: name.value.trim() })) (close(), toast(`saved profile ${name.value.trim()}`), show("fleet"));
+          }),
+          btn("Cancel", () => close()),
+        ),
+      ),
+    );
+  };
+
+  const report = async (steps: Any[] | undefined) => {
+    if (!steps) return;
+    const bad = steps.filter((s) => s.failed);
+    toast(steps.map((s) => `${s.action}: ${s.ok} ok${s.failed ? `, ${s.failed} refused${s.error ? ` (${s.error})` : ""}` : ""}`).join("\n") + "\nEach machine picks it up within a minute.", bad.length === steps.length);
+    await load();
+    draw();
+  };
+
+  const profiles: Any[] = (await call("fleet:profiles")) ?? [];
+  const audit = await c0.invoke("fleet:audit").catch(() => null);
+
+  const draw = () => {
+    if (!fleet) return body.replaceChildren(h("div", { class: "card" }, h("p", { class: "bad" }, failed || "Could not read your fleet."), btn("Try again", () => show("fleet"))));
+    const t = fleet.totals;
+    const q = fleetUi.filter.trim().toLowerCase();
+    const nodes: Any[] = fleet.nodes.filter((n: Any) => !q || [n.node, n.label ?? "", n.version ?? "", n.class ?? "", ...n.tags].some((v: string) => v.toLowerCase().includes(q)));
+    const known = new Set(fleet.nodes.map((n: Any) => n.node));
+    for (const id of [...fleetUi.picked]) if (!known.has(id)) fleetUi.picked.delete(id);
+    const count = h("span", { class: "dim" });
+    const recount = () => (count.textContent = fleetUi.picked.size ? `${fleetUi.picked.size} selected` : "none selected");
+    const filter = h("input", { value: fleetUi.filter, placeholder: "filter by name, tag, version", style: "flex:1;min-width:180px" }) as HTMLInputElement;
+    filter.addEventListener("input", () => {
+      fleetUi.filter = filter.value;
+      draw();
+      const f = body.querySelector("input[placeholder^=filter]") as HTMLInputElement | null;
+      f?.focus();
+      f?.setSelectionRange(f.value.length, f.value.length);
+    });
+    const profileSel = h("select", {}, h("option", { value: "" }, profiles.length ? "profile…" : "no profiles yet"), profiles.map((p) => h("option", { value: p.name }, p.name))) as HTMLSelectElement;
+    const all = h("input", { type: "checkbox", checked: nodes.length > 0 && nodes.every((n) => fleetUi.picked.has(n.node)), title: "select all shown" }) as HTMLInputElement;
+    all.addEventListener("change", () => {
+      for (const n of nodes) all.checked ? fleetUi.picked.add(n.node) : fleetUi.picked.delete(n.node);
+      draw();
+    });
+    const rows = nodes.flatMap((n) => {
+      const box = h("input", { type: "checkbox", checked: fleetUi.picked.has(n.node) }) as HTMLInputElement;
+      box.addEventListener("click", (e) => e.stopPropagation());
+      box.addEventListener("change", () => (box.checked ? fleetUi.picked.add(n.node) : fleetUi.picked.delete(n.node), recount()));
+      const state = !n.verified ? h("span", { class: "tag bad" }, "not verified") : n.paused ? h("span", { class: "tag" }, "paused") : n.online ? h("span", { class: "tag ok" }, "sharing") : h("span", { class: "tag" }, `offline · ${seen(n.last_seen_s)}`);
+      const row = h(
+        "tr",
+        { class: "node" },
+        h("td", {}, box),
+        h("td", { class: n.online ? "ok" : "dim" }, n.online ? "●" : "○"),
+        h("td", {}, h("b", {}, n.label ?? n.node), n.node === fleet.local ? h("span", { class: "tag ok", style: "margin-left:6px" }, "this machine") : null, n.label ? h("div", { class: "dim mono" }, n.node) : null),
+        h("td", {}, state, n.pending_commands ? h("span", { class: "tag", style: "margin-left:4px" }, `${n.pending_commands} queued`) : null, n.node_state?.update_error ? h("span", { class: "tag bad", style: "margin-left:4px" }, "update failed") : null),
+        h("td", { class: "dim" }, n.version ?? "?"),
+        h("td", { class: "dim" }, [n.class, n.cores ? `${n.cores}c` : null, n.ram_bytes ? gib(n.ram_bytes) : null].filter(Boolean).join(" · ")),
+        h("td", {}, String(n.jobs_24h)),
+        h("td", {}, usd(n.earned_usd.h24), h("div", { class: "dim" }, `30d ${usd(n.earned_usd.d30)}`)),
+        h("td", { class: "dim" }, n.tags.join(", ")),
+      );
+      row.addEventListener("click", () => {
+        fleetUi.open.has(n.node) ? fleetUi.open.delete(n.node) : fleetUi.open.add(n.node);
+        draw();
+      });
+      return fleetUi.open.has(n.node) ? [row, detail(n)] : [row];
+    });
+    const stat = (v: string, label: string) => h("div", { class: "stat" }, h("b", {}, v), h("span", {}, label));
+    const parts: (HTMLElement | null)[] = [
+      h("div", { class: "card stats" }, stat(`${t.online} / ${t.nodes}`, "machines online"), stat(String(t.jobs_24h), "jobs in 24h"), stat(usd(t.earned_usd.h24), "earned in 24h"), stat(usd(t.earned_usd.d30), "earned in 30 days"), stat(usd(t.earned_usd.all), "earned all time")),
+      fleet.payouts_ready ? null : h("div", { class: "card" }, h("span", { class: "warn" }, "Connect CoinPay on c0mpute.com/account to get paid. "), btn("Open", () => call("app:openExternal", "https://c0mpute.com/account"), "b small")),
+      failed ? h("div", { class: "card" }, h("span", { class: "warn" }, `Showing the last read: ${failed}`)) : null,
+      h(
+        "div",
+        { class: "card" },
+        h("div", { class: "row" }, filter, count, btn("Pause", () => act("pause")), btn("Resume", () => act("resume")), btn("Update", () => act("update")), btn("Restart", () => confirm(`Restart ${fleetUi.picked.size} machine(s)? Each restarts after the jobs it is running finish.`) && act("restart")), btn("Settings…", settingsDialog)),
+        h("div", { class: "row", style: "margin-top:8px" }, profileSel,
+          btn("Apply profile", async () => {
+            const p = profiles.find((x) => x.name === profileSel.value);
+            if (!p) return toast("choose a profile", true);
+            if (!fleetUi.picked.size) return toast("select machines first", true);
+            if (confirm(`Apply "${p.name}" to ${fleetUi.picked.size} machine(s)?`)) report(await call("fleet:applyProfile", p.name, [...fleetUi.picked]));
+          }),
+          btn("Delete profile", async () => {
+            if (profileSel.value && confirm(`Delete profile "${profileSel.value}"?`)) (await call("fleet:deleteProfile", profileSel.value), show("fleet"));
+          }),
+          h("span", { class: "dim" }, "A profile is a saved set of settings: choose machines, Settings…, Save as profile."),
+        ),
+        nodes.length
+          ? h("table", { class: "fleet", style: "margin-top:10px" }, h("tr", {}, h("th", {}, all), h("th", {}), h("th", {}, "machine"), h("th", {}, "state"), h("th", {}, "version"), h("th", {}, "hardware"), h("th", {}, "jobs 24h"), h("th", {}, "earned 24h"), h("th", {}, "tags")), rows)
+          : h("p", { class: "dim", style: "margin-top:10px" }, fleet.nodes.length ? "No machine matches the filter." : "No machines yet. Link this one above, or on another machine run: c0mpute login && c0mpute node link"),
+        t.archived ? h("p", { class: "dim" }, `${t.archived} machine(s) offline for more than 48 hours are hidden; c0mpute.com/dashboard/nodes lists them.`) : null,
+      ),
+    ];
+    body.replaceChildren(...parts.filter((p): p is HTMLElement => p !== null));
+    recount();
+  };
+  draw();
+
+  main.append(await thisMachineCard(rs));
+
+  const cmds: Any[] = (audit?.commands ?? []).slice(0, 25);
+  const label = new Map<string, string>((fleet?.nodes ?? []).map((n: Any) => [n.node, n.label ?? n.node]));
+  main.append(
+    h("h2", {}, "Recent commands"),
+    h(
+      "div",
+      { class: "card" },
+      cmds.length
+        ? h("table", {}, h("tr", {}, h("th", {}, "when"), h("th", {}, "machine"), h("th", {}, "command"), h("th", {}, "outcome")), cmds.map((c) => h("tr", {}, h("td", { class: "dim" }, ago(Date.parse(c.created_at))), h("td", {}, label.get(c.node) ?? c.node), h("td", {}, c.action, c.args && c.args !== "{}" ? h("span", { class: "dim mono" }, ` ${c.args}`) : null), h("td", { class: c.status === "failed" ? "bad" : c.status === "done" ? "ok" : "dim" }, c.status, c.result ? h("span", { class: "dim" }, `: ${String(c.result).slice(0, 140)}`) : null))))
+        : h("p", { class: "dim" }, "Nothing sent yet."),
+    ),
+  );
+
+  // A background read (once a minute) redraws the list in place; a dialog or a text field in use is left alone.
+  cleanup.push(
+    c0.on("fleet:update", async () => {
+      if (tab !== "fleet" || !$("#modal").hidden || document.activeElement?.tagName === "INPUT") return;
+      await load();
+      draw();
+    }),
+  );
+}
+
+/** When this machine shares: the three rules, and what keeps it running across reboots. */
+async function thisMachineCard(rs: Any) {
+  if (!rs) return h("div");
+  const r = rs.rules;
+  const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const chk = (on: boolean) => h("input", { type: "checkbox", checked: on }) as HTMLInputElement;
+  const sch = chk(r.schedule.enabled);
+  const days = DAYS.map((_, i) => chk(r.schedule.days.includes(i)));
+  const from = h("input", { type: "time", value: r.schedule.from }) as HTMLInputElement;
+  const to = h("input", { type: "time", value: r.schedule.to }) as HTMLInputElement;
+  const idle = chk(r.idleOnly.enabled);
+  const minutes = h("input", { type: "number", min: "1", max: "240", value: String(r.idleOnly.minutes), style: "width:70px" }) as HTMLInputElement;
+  const battery = chk(r.notOnBattery);
+  const status = h("p", {});
+  const showState = (s: Any) => {
+    status.className = s.error ? "bad" : s.held ? "warn" : "dim";
+    status.textContent = s.error ? `Rule could not be applied: ${s.error}` : s.held ? `Held now: ${s.reason}. ${s.how === "stop" ? "The node is stopped and starts again when the rule allows." : "The node is paused: it finishes what it has and takes nothing new."}` : "No rule is holding this machine.";
+  };
+  showState(rs.state);
+  cleanup.push(c0.on("rules:update", showState));
+  const save = async () => {
+    const out = await call("rules:set", {
+      schedule: { enabled: sch.checked, days: days.map((d, i) => (d.checked ? i : -1)).filter((i) => i >= 0), from: from.value, to: to.value },
+      idleOnly: { enabled: idle.checked, minutes: Number(minutes.value) },
+      notOnBattery: battery.checked,
+    });
+    if (out) (showState(out.state), toast("rules saved"));
+  };
+  const auto = chk(rs.autostart);
+  auto.addEventListener("change", async () => {
+    const on = await call("rules:setAutostart", auto.checked);
+    if (on !== undefined) auto.checked = !!on;
+  });
+  const startNode = chk(rs.startNodeOnLaunch);
+  startNode.addEventListener("change", () => call("settings:set", { startNodeOnLaunch: startNode.checked }));
+  const notes = chk(rs.fleetNotifications);
+  notes.addEventListener("change", () => call("settings:set", { fleetNotifications: notes.checked }));
   return h(
     "div",
-    { class: "card" },
-    h("div", { class: "row spread" }, h("b", {}, "Fleet"), h("span", { class: "dim" }, `${t.nodes} nodes · ${t.online} online · earned 24h ${usd(t.earned_usd.h24)} · 30d ${usd(t.earned_usd.d30)}`)),
-    f.payouts_ready ? null : h("p", { class: "bad" }, "Connect CoinPay on c0mpute.com/account to get paid."),
-    f.nodes.length
-      ? h(
-          "table",
-          { class: "fleet" },
-          ...f.nodes.map((n: Any) =>
-            h(
-              "tr",
-              {},
-              h("td", {}, h("input", { type: "checkbox", onchange: (e: Event) => ((e.target as HTMLInputElement).checked ? picked.add(n.node) : picked.delete(n.node)) })),
-              h("td", { class: n.online ? "ok" : "dim" }, n.online ? "●" : "○"),
-              h("td", { class: "mono" }, n.node),
-              h("td", {}, n.label ?? ""),
-              h("td", { class: "dim" }, n.version ?? "?"),
-              h("td", {}, `24h ${usd(n.earned_usd.h24)}`),
-              h("td", { class: "dim" }, n.tags.join(", ")),
-              h("td", { class: n.verified ? "dim" : "bad" }, n.verified ? (n.paused ? "paused" : "") : "unverified"),
-            ),
-          ),
-        )
-      : h("p", { class: "dim" }, "No nodes linked yet. On each node: c0mpute login && c0mpute node link"),
-    h("div", { class: "row", style: "margin-top:8px" }, ...["pause", "resume", "update", "restart"].map((a) => btn(a, () => run(a)))),
+    {},
+    h("h2", {}, "This machine"),
+    h(
+      "div",
+      { class: "card" },
+      h("b", {}, "When it shares"),
+      h("p", { class: "dim" }, "Rules only hold a node that is sharing, and only release a hold they placed: a node you stopped or paused yourself stays that way. They apply while this app is open (it can sit in the tray)."),
+      h("div", { class: "row", style: "margin:6px 0" }, h("label", {}, sch, "Only between"), from, "and", to, h("span", { class: "row days" }, days.map((d, i) => h("label", {}, d, DAYS[i])))),
+      h("div", { class: "row", style: "margin:6px 0" }, h("label", {}, idle, "Only when I have been away for"), minutes, "minutes"),
+      h("div", { class: "row", style: "margin:6px 0" }, h("label", {}, battery, "Not while on battery")),
+      h("div", { class: "row", style: "margin-top:10px" }, btn("Save rules", save, "b primary")),
+      status,
+    ),
+    h(
+      "div",
+      { class: "card" },
+      h("b", {}, "Keep it running"),
+      h("div", { class: "row", style: "margin:8px 0" }, h("label", {}, auto, `Open c0mpute when I sign in to this computer${rs.tray ? " (in the tray)" : ""}`)),
+      h("div", { class: "row", style: "margin:8px 0" }, h("label", {}, startNode, "Start the node when c0mpute opens")),
+      h("div", { class: "row", style: "margin:8px 0" }, h("label", {}, notes, "Tell me when a machine goes offline, comes back, or fails to update")),
+      h("p", { class: "dim" }, "For a machine nobody signs in to (a server), use Node > Run as a service instead: it starts at boot with no desktop session."),
+    ),
   );
 }
 
@@ -818,7 +1131,7 @@ async function pluginsCard() {
   );
 }
 
-const views: Record<string, () => unknown> = { chat: chatView, agent: agentView, node: nodeView, hosting: hostingView, tasks: tasksView, mcp: mcpView, skills: skillsView, settings: settingsView };
+const views: Record<string, () => unknown> = { chat: chatView, agent: agentView, fleet: fleetView, node: nodeView, hosting: hostingView, tasks: tasksView, mcp: mcpView, skills: skillsView, settings: settingsView };
 
 // node pill
 async function pill() {
@@ -830,6 +1143,8 @@ async function pill() {
 }
 pill();
 setInterval(pill, 15_000);
-show("chat");
+// The tray and notifications open the window on a tab (the Fleet tab).
+c0.on("app:tab", (t: Any) => typeof t === "string" && views[t] && show(t));
+c0.invoke("app:pendingTab").then((t: Any) => show(typeof t === "string" && views[t] ? t : "chat"), () => show("chat"));
 
 export {};
