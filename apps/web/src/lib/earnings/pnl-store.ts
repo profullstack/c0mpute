@@ -3,6 +3,7 @@
 // is, and free allowances used. Plain SQL over the two-method `Sql`, so tests
 // run it on bun:sqlite.
 
+import { statsSince } from "./stats-from";
 import type { Sql } from "../chat/store";
 import { MARKET_SCHEMA, ownerLookup } from "../market/settle";
 import type { BuyerIdentity, LedgerGroup } from "./pnl";
@@ -39,7 +40,7 @@ export function createPnlStore(sql: Sql) {
              FROM node_jobs j LEFT JOIN market_usage m ON m.job_id = j.job_id
             WHERE j.completed_at >= ? AND j.node IN (${chunk.map(() => "?").join(", ")})
             GROUP BY j.node, m.state, m.reason, m.buyer_user, COALESCE(j.buyer_peer, m.buyer_peer), j.billed_elsewhere`,
-          [sinceMs, ...chunk],
+          [statsSince(sinceMs), ...chunk],
         );
         for (const r of rows) {
           out.push({

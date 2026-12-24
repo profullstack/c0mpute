@@ -25,6 +25,7 @@
 //     gateway bought has no such payment behind it.
 //
 // No "server-only" import: the recorder loads this from instrumentation.ts.
+import { statsSince } from "../earnings/stats-from";
 import type { Row, Sql } from "../chat/store";
 import { nodeKey, type AggregatorJob } from "../earnings/store";
 import type { Charge, ChargeResult } from "../live/settle";
@@ -130,7 +131,7 @@ export function createMarketStore(sql: Sql) {
     /** Totals since `since`, for the public pages: what was paid, and what closed unpaid. */
     async totals(since = 0) {
       await init();
-      const rows = await sql.all(`SELECT state, COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS usd FROM market_usage WHERE at >= ? GROUP BY state`, [since]);
+      const rows = await sql.all(`SELECT state, COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS usd FROM market_usage WHERE at >= ? GROUP BY state`, [statsSince(since)]);
       const by = new Map(rows.map((r) => [Number(r.state), { n: Number(r.n), usd: Number(r.usd) }]));
       const of = (state: number) => by.get(state) ?? { n: 0, usd: 0 };
       return {

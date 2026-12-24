@@ -37,3 +37,19 @@ describe("can this buyer pay before a node works for it", () => {
     expect(isPeerId(null)).toBe(false);
   });
 });
+
+describe("stats start fresh", () => {
+  test("windows never reach back before the stats start", async () => {
+    const { statsSince } = await import("../earnings/stats-from");
+    const prev = process.env.C0MPUTE_STATS_FROM;
+    process.env.C0MPUTE_STATS_FROM = "2026-12-24T18:30:00Z";
+    try {
+      const start = Date.parse("2026-12-24T18:30:00Z");
+      expect(statsSince(0)).toBe(start);
+      expect(statsSince(start + 1000)).toBe(start + 1000);
+    } finally {
+      if (prev === undefined) delete process.env.C0MPUTE_STATS_FROM;
+      else process.env.C0MPUTE_STATS_FROM = prev;
+    }
+  });
+});
