@@ -72,6 +72,18 @@ export interface LiveMachine {
   value_24h_usd: number;
 }
 
+/** A key the account buys jobs with (a gateway or worker's buyer identity), tagged `buyer`: not a machine. */
+export interface LiveBuyer {
+  node: string;
+  label: string | null;
+  /** Jobs it bought in the last hour, on any node, and their agreed value. */
+  jobs_1h: number;
+  value_1h_usd: number;
+}
+
+/** The fleet tag that marks a buying key instead of a machine. */
+export const BUYER_TAG = "buyer";
+
 export interface Live {
   now: number;
   window_ms: number;
@@ -89,6 +101,8 @@ export interface Live {
   by_who: { kind: Who["kind"]; jobs: number; value_usd: number }[];
   per_minute: { t: number; jobs: number }[];
   machines: LiveMachine[];
+  /** Buying keys (tagged `buyer`): kept out of machines and totals. */
+  buyers: LiveBuyer[];
   feed: LiveJob[];
   /** Money the account's machines earned that it can spend: null when billing could not be asked. */
   earned_usd: number | null;
@@ -174,8 +188,17 @@ export function buildLive(input: {
     (j): LiveJob => ({ job_id: j.job_id, node: j.node, type: j.type, at: j.completed_at_ms, busy_s: j.busy_s, value_usd: j.paid_usd, who: whoFor(j, own, input.ownerOf ?? (() => undefined), input.userId ?? "") }),
   );
 
+  const isBuyer = (n: FleetNode) => n.tags.includes(BUYER_TAG);
+  const buyers = nodes
+    .filter((n) => !n.archived && isBuyer(n))
+    .map((n): LiveBuyer => {
+      const bought = n.peer_id ? input.jobs.filter((j) => j.buyer === n.peer_id && j.completed_at_ms >= from && j.completed_at_ms <= now + 60_000) : [];
+      return { node: n.node, label: n.label, jobs_1h: bought.length, value_1h_usd: round(bought.reduce((s, j) => s + j.paid_usd, 0)) };
+    })
+    .sort((a, b) => b.jobs_1h - a.jobs_1h || (a.label ?? a.node).localeCompare(b.label ?? b.node));
+
   const machines = nodes
-    .filter((n) => !n.archived)
+    .filter((n) => !n.archived && !isBuyer(n))
     .map((n): LiveMachine => {
       const js = live.filter((j) => j.node === n.node);
       const last = js[0];
@@ -237,6 +260,7 @@ export function buildLive(input: {
     by_who: group((j) => j.who.kind).map(({ k, jobs, value_usd }) => ({ kind: k, jobs, value_usd })),
     per_minute,
     machines,
+    buyers,
     feed: live.filter((j) => j.at > since).slice(0, FEED_MAX),
     earned_usd: input.earnedUsd,
     fresh: input.fresh,

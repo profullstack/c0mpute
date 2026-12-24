@@ -225,6 +225,38 @@ export function FleetLive() {
         )}
       </section>
 
+      {(live.buyers?.length ?? 0) > 0 && (
+        <section className="space-y-2">
+          <h2 className="font-bold">buying for users</h2>
+          <p className="text-[var(--color-dim)]">
+            Keys your gateways and workers buy jobs with. They are not machines, so they are not counted above.
+          </p>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="text-[var(--color-dim)]">
+                <tr>
+                  <th className="text-left font-normal py-1">key</th>
+                  <th className="text-right font-normal">jobs bought 1h</th>
+                  <th className="text-right font-normal">value 1h</th>
+                </tr>
+              </thead>
+              <tbody>
+                {live.buyers.map((b) => (
+                  <tr key={b.node} className="border-t border-[var(--color-rule)]">
+                    <td className="py-2 pr-2">
+                      <div className="font-bold">{b.label ?? b.node}</div>
+                      <div className="text-[var(--color-dim)]">{b.node}</div>
+                    </td>
+                    <td className="text-right">{b.jobs_1h.toLocaleString()}</td>
+                    <td className="text-right text-[var(--color-dim)]">{usd(b.value_1h_usd)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       <div className="grid sm:grid-cols-2 gap-6">
         <Split title="what, last hour" rows={live.by_type.map((x) => ({ k: what(x.type), jobs: x.jobs, value: x.value_usd }))} />
         <Split title="who for, last hour" rows={live.by_who.map((x) => ({ k: WHO_KIND[x.kind], jobs: x.jobs, value: x.value_usd }))} />
