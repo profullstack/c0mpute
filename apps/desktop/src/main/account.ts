@@ -220,7 +220,9 @@ export async function api<T = unknown>(path: string, init: RequestInit & { creds
   const body = type.includes("json") ? await res.json().catch(() => ({})) : await res.text();
   if (!res.ok && res.status !== 202) {
     const msg = (body as { error?: { message?: string } | string })?.error;
-    throw new ApiError(typeof msg === "string" ? msg : (msg?.message ?? `HTTP ${res.status} from ${path}`), res.status);
+    // A fleet action every node refused answers 409 with the reason per node.
+    const refused = (body as { results?: { ok: boolean; detail?: string }[] })?.results?.find?.((r) => !r.ok)?.detail;
+    throw new ApiError(typeof msg === "string" ? msg : (msg?.message ?? refused ?? `HTTP ${res.status} from ${path}`), res.status);
   }
   return body as T;
 }

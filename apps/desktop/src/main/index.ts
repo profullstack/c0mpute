@@ -6,7 +6,7 @@
 // web. Everything that touches the machine goes through this process: the
 // bundled CLI, ~/mcps, ~/skills and config.toml.
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, safeStorage, session, shell, Tray, WebContentsView } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, safeStorage, session, shell, Tray, WebContentsView } from "electron";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -24,6 +24,9 @@ import {
   type Me,
 } from "./account";
 import { AgentSession, type AgentEvent, type Decision } from "./agent";
+import { autostartEnabled, HIDDEN_FLAG, setAutostart, type AutostartEnv } from "./autostart";
+import { cleanProfile, collapseEvents, fleetEvents, fleetSummary, localNode, profileActions, type Fleet } from "./fleet";
+import { cleanRules, RulesRunner } from "./rules";
 import { buildTools } from "./agent-tools";
 import { Cli, cliOutput, locateCli, onPath, planShim, shimScript } from "./cli";
 import { matchMediaPoll, pollJob, type MediaJob } from "./jobs";
@@ -78,6 +81,9 @@ let tray: Tray | null = null;
 let quitting = false;
 let lastStatus: NodeStatus | null = null;
 let lastMe: Me | null = null;
+let lastFleet: Fleet | null = null;
+/** Opened by the login item: stay in the tray, no window. */
+const startHidden = process.argv.includes(HIDDEN_FLAG);
 
 const iconPath = () => join(__dirname, "..", "renderer", "icon.png");
 
@@ -187,16 +193,123 @@ async function refreshStatus() {
   updateTray();
 }
 
+// ── fleet: every machine on the account ────────────────────────────────
+
+function notify(title: string, body: string) {
+  try {
+    const n = new Notification({ title, body });
+    n.on("click", () => showWindow("fleet"));
+    n.show();
+  } catch {
+    /* no notification service on this desktop */
+  }
+}
+
+/** Read the fleet; tell the operator what changed since the last read. Null when signed out or unreachable. */
+async function refreshFleet(): Promise<Fleet | null> {
+  if (!readCreds().key) {
+    lastFleet = null;
+    updateTray();
+    return null;
+  }
+  let next: Fleet;
+  try {
+    next = await api<Fleet>("/api/v1/fleet");
+  } catch {
+    return lastFleet; // keep the last read: an unreachable site is not a fleet of offline machines
+  }
+  if (!next || !Array.isArray(next.nodes)) return lastFleet;
+  if (settings.fleetNotifications) for (const e of collapseEvents(fleetEvents(lastFleet, next))) notify(e.title, e.body);
+  lastFleet = next;
+  updateTray();
+  send("fleet:update", null);
+  return next;
+}
+
+type ActionResult = { results?: { node: string; ok: boolean; detail: string }[]; ok: number; failed: number };
+const fleetAction = (action: string, nodes: string[], args: Record<string, unknown> = {}) =>
+  api<ActionResult>("/api/v1/fleet/actions", { method: "POST", body: JSON.stringify({ action, nodes, args }) });
+
+// ── sharing rules for this machine ─────────────────────────────────────
+
+const rulesRunner = new RulesRunner(
+  {
+    rules: () => settings.rules,
+    context: () => ({ now: new Date(), idleSeconds: powerMonitor.getSystemIdleTime(), onBattery: powerMonitor.isOnBatteryPower() }),
+    // A node the operator stopped or paused is theirs to resume: rules hold only a node that is sharing.
+    running: async () => {
+      lastStatus = await nodeMgr.status();
+      return lastStatus.worker.running && !localNode(lastFleet, lastStatus.peer_id)?.paused;
+    },
+    // A linked node is paused (it finishes the jobs it has and keeps hosting);
+    // one that is not linked to an account can only be stopped.
+    hold: async () => {
+      const me = localNode(lastFleet, lastStatus?.peer_id);
+      if (me?.verified && readCreds().key) {
+        await fleetAction("pause", [me.node]);
+        return "pause";
+      }
+      await nodeMgr.stop();
+      return "stop";
+    },
+    release: async (how) => {
+      if (how === "stop") {
+        await nodeMgr.start(settings.worker);
+        return;
+      }
+      const me = localNode(lastFleet ?? (await refreshFleet()), lastStatus?.peer_id ?? (await nodeMgr.status()).peer_id);
+      if (!me) throw new Error("this machine is paused by a rule but is no longer linked to your account: link it again (Fleet), then resume it");
+      await fleetAction("resume", [me.node]);
+    },
+    onChange: (s) => {
+      settings.rulesHold = { held: s.held, reason: s.reason, how: s.how };
+      persist();
+      send("rules:update", s);
+      updateTray();
+    },
+  },
+  settings.rulesHold,
+);
+
+const autostartEnv = (): AutostartEnv => ({
+  platform: process.platform,
+  home: process.env.HOME || homedir(),
+  xdgConfigHome: process.env.XDG_CONFIG_HOME,
+  exe: process.env.APPIMAGE || app.getPath("exe"),
+  app,
+});
+
 function updateTray() {
   if (!tray) return;
   const running = lastStatus?.worker.running ?? false;
   const earned = lastMe?.balance?.earned_spendable_usd;
-  tray.setToolTip(`c0mpute: node ${running ? "running" : "stopped"}${earned ? `, earned $${Number(earned).toFixed(4)}` : ""}`);
+  const held = rulesRunner.state.held;
+  const me = localNode(lastFleet, lastStatus?.peer_id);
+  tray.setToolTip(`c0mpute: node ${held ? `held (${rulesRunner.state.reason})` : running ? "running" : "stopped"}${lastFleet?.nodes.length ? `, fleet ${fleetSummary(lastFleet)}` : ""}${earned ? `, earned $${Number(earned).toFixed(4)}` : ""}`);
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: `Node: ${lastStatus ? (running ? `running (pid ${lastStatus.worker.pid})` : "stopped") : "CLI unavailable"}`, enabled: false },
+      ...(held ? [{ label: `Held by a rule: ${rulesRunner.state.reason}`, enabled: false }] : []),
       { label: `Earned: ${earned ? `$${Number(earned).toFixed(4)}` : "sign in to see"}`, enabled: false },
+      { label: `Fleet: ${lastFleet ? fleetSummary(lastFleet) : "sign in to see"}`, click: () => showWindow("fleet") },
       { type: "separator" },
+      // Pause keeps the node up (hosting, jobs it already has) and only stops new work.
+      ...(me?.verified && running
+        ? [
+            {
+              label: me.paused ? "Resume sharing" : "Pause sharing",
+              click: async () => {
+                try {
+                  await fleetAction(me.paused ? "resume" : "pause", [me.node]);
+                  notify("c0mpute", me.paused ? "Resuming: this machine takes new work again within a minute." : "Pausing: this machine stops taking new work within a minute.");
+                } catch (e) {
+                  notify("c0mpute", e instanceof Error ? e.message : String(e));
+                }
+                setTimeout(refreshFleet, 75_000);
+              },
+            },
+          ]
+        : []),
       {
         label: running ? "Stop node" : "Start node",
         enabled: !!lastStatus,
@@ -234,11 +347,16 @@ function createTray() {
   }
 }
 
-function showWindow() {
-  if (!win) createWindow();
+function showWindow(tab?: string) {
+  if (!win) {
+    pendingTab = tab ?? null;
+    createWindow();
+  } else if (tab) send("app:tab", tab);
   win?.show();
   win?.focus();
 }
+/** The tab a window not yet created should open on. */
+let pendingTab: string | null = null;
 
 function createWindow() {
   win = new BrowserWindow({
@@ -397,7 +515,7 @@ const handlers: Record<string, Handler> = {
   },
   "app:openPath": (p: string) => shell.openPath(p),
   "settings:set": (patch: Partial<Settings>) => {
-    const allowed: (keyof Settings)[] = ["shellEnabled", "skillScriptsAllowed", "agentModel", "worker"];
+    const allowed: (keyof Settings)[] = ["shellEnabled", "skillScriptsAllowed", "agentModel", "worker", "startNodeOnLaunch", "fleetNotifications", "onboarded"];
     for (const k of allowed) if (k in patch) (settings as unknown as Record<string, unknown>)[k] = patch[k];
     persist();
     if (patch.agentModel !== undefined) agent.model = patch.agentModel || undefined;
@@ -524,9 +642,74 @@ const handlers: Record<string, Handler> = {
   "account:nodes": () => api("/api/v1/hosting/nodes"),
   // The operator's fleet: the same c0mpute.com endpoints as /dashboard/nodes,
   // the CLI (`c0mpute fleet`) and MCP, with the account key.
-  "fleet:list": () => api("/api/v1/fleet"),
-  "fleet:action": (action: string, nodes: string[], args: Record<string, unknown> = {}) =>
-    api("/api/v1/fleet/actions", { method: "POST", body: JSON.stringify({ action, nodes, args }) }),
+  "fleet:list": async () => {
+    // Throws (and the view says why) when the site cannot be reached; the background refresh keeps the last read instead.
+    const f = await api<Fleet>("/api/v1/fleet");
+    lastFleet = f;
+    updateTray();
+    const status = lastStatus ?? (await nodeMgr.status().catch(() => null));
+    return { ...f, local: localNode(f, status?.peer_id)?.node ?? null, local_peer_id: status?.peer_id ?? null, local_running: status?.worker.running ?? false };
+  },
+  "fleet:action": (action: string, nodes: string[], args: Record<string, unknown> = {}) => fleetAction(String(action), nodes, args),
+  "fleet:audit": () => api("/api/v1/fleet/audit?limit=60"),
+  // Link this machine's node to the signed-in account (the node signs the link with its identity key).
+  "fleet:linkThis": async () => {
+    const r = await cli.run(["node", "link"], { timeoutMs: 60_000 });
+    if (r.code !== 0) throw new Error(cliOutput(r) || `node link exited ${r.code}`);
+    await refreshFleet();
+    return cliOutput(r);
+  },
+  "fleet:profiles": () => settings.profiles,
+  "fleet:saveProfile": (raw: unknown) => {
+    const p = cleanProfile(raw);
+    if (!p) throw new Error("a profile needs a name");
+    settings.profiles = [...settings.profiles.filter((x) => x.name !== p.name), p].slice(-50);
+    persist();
+    return settings.profiles;
+  },
+  "fleet:deleteProfile": (name: string) => {
+    settings.profiles = settings.profiles.filter((p) => p.name !== name);
+    persist();
+    return settings.profiles;
+  },
+  // A profile is pushed as ordinary fleet actions, one after the other, so each lands in the audit log.
+  "fleet:applyProfile": async (which: unknown, nodes: string[]) => {
+    // A saved profile by name, or settings just chosen in the dialog (not saved).
+    const p = typeof which === "string" ? settings.profiles.find((x) => x.name === which) : cleanProfile({ ...(which as object), name: "unsaved" });
+    if (!p) throw new Error(typeof which === "string" ? `no profile ${which}` : "nothing to apply");
+    if (!Array.isArray(nodes) || nodes.length === 0) throw new Error("select machines first");
+    const steps: { action: string; ok: number; failed: number; error?: string }[] = [];
+    for (const a of profileActions(p)) {
+      try {
+        const r = await fleetAction(a.action, nodes, a.args);
+        steps.push({ action: a.action, ok: r.ok, failed: r.failed });
+      } catch (e) {
+        steps.push({ action: a.action, ok: 0, failed: nodes.length, error: e instanceof Error ? e.message : String(e) });
+      }
+    }
+    return steps;
+  },
+
+  "rules:get": () => ({
+    rules: settings.rules,
+    state: rulesRunner.state,
+    autostart: autostartEnabled(autostartEnv()),
+    startNodeOnLaunch: settings.startNodeOnLaunch,
+    fleetNotifications: settings.fleetNotifications,
+    tray: !!tray,
+  }),
+  "rules:set": async (raw: unknown) => {
+    settings.rules = cleanRules(raw);
+    persist();
+    await rulesRunner.tick();
+    return { rules: settings.rules, state: rulesRunner.state };
+  },
+  "rules:setAutostart": (on: boolean) => setAutostart(autostartEnv(), !!on),
+  "app:pendingTab": () => {
+    const t = pendingTab;
+    pendingTab = null;
+    return t;
+  },
   // Chat plugins (remote MCP servers the account's chats use): the same
   // c0mpute.com endpoints as the web chat and the CLI. Sign-in opens in an
   // app window on a one-time link, so no cookie or key is handed over.
@@ -682,10 +865,27 @@ app.whenReady().then(async () => {
   }
   registerIpc();
   watchChatSession();
-  createWindow();
   createTray();
-  refreshStatus();
+  // Opened at login: the tray is the whole app until it is clicked. With no tray there is nothing to click, so the window opens.
+  if (!startHidden || !tray) createWindow();
+  refreshStatus().then(async () => {
+    // After a reboot the node comes back by itself, unless a rule is holding it.
+    if (settings.startNodeOnLaunch && lastStatus && !lastStatus.worker.running && !rulesRunner.state.held) {
+      try {
+        await nodeMgr.start(settings.worker);
+      } catch (e) {
+        notify("c0mpute: the node did not start", e instanceof Error ? e.message : String(e));
+      }
+      await refreshStatus();
+    }
+    await refreshFleet();
+    await rulesRunner.tick();
+  });
   setInterval(refreshStatus, 30_000);
+  setInterval(refreshFleet, 60_000);
+  setInterval(() => void rulesRunner.tick(), 30_000);
+  powerMonitor.on("on-battery", () => void rulesRunner.tick());
+  powerMonitor.on("on-ac", () => void rulesRunner.tick());
   setInterval(pollMedia, 10_000);
   for (const j of settings.mediaJobs) mediaState.set(j.id, { ...(j as { kind: MediaJob["kind"]; id: string; at: number }), status: "running" });
   if (settings.connectHosting.enabled) bridge.setEnabled(true, settings.connectHosting.name);

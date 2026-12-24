@@ -2,7 +2,7 @@
 
 The desktop app (`apps/desktop`, Electron) bundles the c0mpute CLI and adds
 chat, the agent with your MCP servers and skills, the node manager, hosting and
-tasks. This page covers how it keeps your account key.
+tasks. This page covers how it keeps your account key, and the Fleet tab.
 
 ## Account key: OS keychain on the desktop, chat.json for the CLI and TUI
 
@@ -40,3 +40,66 @@ store, runs `c0mpute chat logout`, and if a key is still in chat.json (the CLI
 is missing or failed) removes it from the file directly, keeping the URL.
 Otherwise the next read would import the key again. The CLI and TUI are signed
 out too, since they share chat.json.
+
+## Fleet: every machine on the account
+
+The Fleet tab is the desktop view of `c0mpute fleet` and
+c0mpute.com/dashboard/nodes, on the same endpoints with the account key.
+
+- **Set up this machine:** four steps from a fresh install: sign in, start the
+  node, link it to the account (`c0mpute node link`), and keep it running.
+  The card goes away when all four are done, or with Hide.
+- **Machines:** state (sharing, paused, offline and when last seen, not
+  verified), version, hardware, jobs in 24 hours, earnings (24 hours, 30 days;
+  all time in the row's details), tags and queued commands. Click a row for
+  its details, rename, tags and remove. The filter box matches name, id, tag,
+  version and class.
+- **Actions on a selection:** pause, resume, update, restart, and Settings
+  (hosting, storage, house models, uncensored models, disk to share, models to
+  serve). Only what you change is sent. Each machine picks a command up on its
+  next poll, about a minute. Recent commands and their outcome are listed at
+  the bottom.
+- **Profiles:** a saved set of those settings, kept in
+  `~/.c0mpute/desktop.json` on this machine. Applying one sends its settings as
+  ordinary fleet actions, one after the other, so each is in the audit log.
+
+The tray shows how many machines are online and opens the Fleet tab; when this
+machine is linked and running it also has Pause sharing / Resume sharing.
+
+### Notifications
+
+While the app is open (the tray counts) it reads the fleet once a minute and
+tells you when a machine goes offline, comes back, or fails an update. More
+than three changes in one read become one summary. A read that fails is
+ignored: an unreachable site is not a fleet of offline machines. Turn them off
+under Fleet > This machine. Email alerts (c0mpute.com/dashboard/nodes) do not
+need the app open.
+
+### When this machine shares
+
+Three rules, each off by default, under Fleet > This machine:
+
+- **Only between two times**, on chosen days. A window that ends before it
+  starts runs past midnight and belongs to the day it starts on.
+- **Only when you have been away** for N minutes (no keyboard or mouse input).
+- **Not while on battery.**
+
+When a rule says no, a linked node is paused (it finishes the jobs it has,
+keeps hosting, and takes nothing new); a node that is not linked to an account
+is stopped, and started again when the rule allows. Rules only hold a node
+that is sharing and only release a hold they placed, so a node you stopped or
+paused yourself stays that way. They are applied by this app every 30 seconds,
+so they need it open (in the tray is enough); a hold is remembered across a
+restart of the app.
+
+### Keep it running
+
+- **Open c0mpute when I sign in to this computer:** a login item on macOS and
+  Windows, `~/.config/autostart/c0mpute-desktop.desktop` on Linux. The app
+  starts with `--hidden`: tray only, no window.
+- **Start the node when c0mpute opens:** with the option above, a reboot
+  brings the node back without anyone opening the app. A node a rule is
+  holding is not started.
+
+For a machine nobody signs in to, use Node > Run as a service (systemd, Linux)
+instead: it starts at boot with no desktop session.

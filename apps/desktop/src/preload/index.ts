@@ -3,8 +3,8 @@
 
 import { contextBridge, ipcRenderer } from "electron";
 
-const INVOKE = /^(app|settings|chat|cli|node|hosting|connect|account|tasks|agent|mcp|skills):[A-Za-z]+$/;
-const EVENTS = new Set(["agent:event", "agent:confirm", "hosting:update", "connect:update", "mcp:update", "tasks:update", "account:login"]);
+const INVOKE = /^(app|settings|chat|cli|node|hosting|connect|account|fleet|rules|tasks|agent|mcp|skills):[A-Za-z]+$/;
+const EVENTS = new Set(["agent:event", "agent:confirm", "hosting:update", "connect:update", "mcp:update", "tasks:update", "account:login", "fleet:update", "rules:update", "app:tab"]);
 
 contextBridge.exposeInMainWorld("c0", {
   invoke: async (channel: string, ...args: unknown[]) => {

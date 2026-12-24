@@ -75,3 +75,16 @@ th { color: var(--dim); font-weight: 500; }
 .composer textarea { min-height: 64px; font-family: inherit; font-size: 14px; }
 .b.small, button.b.small { padding: 2px 8px; font-size: 11px; margin-left: 4px; }
 .queued .msg { opacity: .75; }
+/* fleet */
+table.fleet td { vertical-align: middle; }
+table.fleet tr.node { cursor: pointer; }
+table.fleet tr.node:hover { background: #151b22; }
+table.fleet tr.detail td { background: #0e1318; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+.stat b { display: block; font-size: 20px; }
+.stat span { color: var(--dim); font-size: 12px; }
+.steps { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.step { display: grid; grid-template-columns: 26px 1fr auto; gap: 10px; align-items: center; }
+.step .n { width: 24px; height: 24px; border-radius: 99px; display: grid; place-items: center; background: #1d2530; color: var(--dim); font-size: 12px; }
+.step.done .n { background: var(--accent); color: #04130c; }
+.days label { gap: 3px; }
