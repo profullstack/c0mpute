@@ -53,3 +53,26 @@ describe("stats start fresh", () => {
     }
   });
 });
+
+describe("house buyers", () => {
+  test("a node key file gives the peer id nodes print", async () => {
+    const { peerIdOfKey } = await import("./house-buyers");
+    // Built from a public peer id: the file's last 32 bytes are the public key; no secret is needed.
+    const PEER = "12D3KooWRwgYFbz7R8XVR6yM529NqpxThS6L87rc9VFs6jYg3eS8";
+    const A = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let n = 0n;
+    for (const c of PEER) n = n * 58n + BigInt(A.indexOf(c));
+    const id = Buffer.from(n.toString(16).padStart(76, "0"), "hex");
+    const raw = Buffer.concat([Buffer.from([0x08, 0x01, 0x12, 0x40]), Buffer.alloc(32), id.subarray(6)]);
+    expect(peerIdOfKey(raw)).toBe(PEER);
+    expect(peerIdOfKey(new Uint8Array(10))).toBeNull();
+  });
+  test("listed gateways are house", async () => {
+    const { isHouseBuyer } = await import("./house-buyers");
+    process.env.C0MPUTE_HOUSE_BUYERS = "12D3KooWRwgYFbz7R8XVR6yM529NqpxThS6L87rc9VFs6jYg3eS8";
+    try {
+      expect(isHouseBuyer("12D3KooWRwgYFbz7R8XVR6yM529NqpxThS6L87rc9VFs6jYg3eS8")).toBe(true);
+      expect(isHouseBuyer("12D3KooWRBhwfeP2Y7TCx1SM6s8rWoXGvYUiYqfGNs6S1ujzBn7m")).toBe(false);
+    } finally { delete process.env.C0MPUTE_HOUSE_BUYERS; }
+  });
+});

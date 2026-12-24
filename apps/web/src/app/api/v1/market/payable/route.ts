@@ -3,6 +3,7 @@ import { balanceFor, cloudSql } from "@/lib/chat/server";
 import { isHouseSubject } from "@/lib/earnings/recorder";
 import { ownerLookup } from "@/lib/market/settle";
 import { isPeerId, payableFor, type Payable } from "@/lib/market/payable";
+import { isHouseBuyer } from "@/lib/market/house-buyers";
 
 export const dynamic = "force-dynamic";
 
@@ -34,7 +35,9 @@ export async function GET(req: Request) {
   const now = Date.now();
   const hit = cache.get(key);
   if (hit && now - hit.at < TTL_MS) return NextResponse.json(hit.value, { headers: { "cache-control": "public, max-age=30" } });
-  const value = await payableFor(buyer, worker, { ownerOf: ownerLookup(cloudSql), isHouse: isHouseSubject, spendable });
+  const value: Payable = isHouseBuyer(buyer)
+    ? { payable: true, reason: "house" }
+    : await payableFor(buyer, worker, { ownerOf: ownerLookup(cloudSql), isHouse: isHouseSubject, spendable });
   if (cache.size > 5_000) cache.clear();
   if (value.reason !== "unknown") cache.set(key, { at: now, value });
   return NextResponse.json(value, { headers: { "cache-control": value.reason === "unknown" ? "no-store" : "public, max-age=30" } });
