@@ -226,6 +226,9 @@ export function scopedUser<T extends { token_kind: string; token_scope?: string 
   return null;
 }
 
+/** The key a request carries in its Authorization header, if any. */
+export const bearerToken = (req: Request) => bearer(req);
+
 export function sessionToken(req: Request) {
   return cookie(req, SESSION_COOKIE);
 }

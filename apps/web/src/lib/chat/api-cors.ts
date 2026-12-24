@@ -4,6 +4,9 @@
  * A static site (no server to hide a key on) signs the person in with
  * OAuth 2.1 + PKCE and then calls these from the browser.
  *
+ * The fleet routes and the device sign-in carry them too: the c0mpute Fleet app
+ * (web, phone and desktop web views) calls those with the key a person approved.
+ *
  * Any origin may call, because the key in the Authorization header is the
  * whole credential. Cookies are not part of it: there is no
  * allow-credentials here, so a browser never attaches our session cookie to a
@@ -12,7 +15,7 @@
  */
 export const API_CORS: Record<string, string> = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
   "access-control-allow-headers": "authorization, content-type",
   "access-control-expose-headers": "x-c0mpute-route, x-c0mpute-run, x-c0mpute-mosh, retry-after, www-authenticate",
   "access-control-max-age": "86400",

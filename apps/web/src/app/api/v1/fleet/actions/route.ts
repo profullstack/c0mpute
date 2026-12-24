@@ -1,3 +1,4 @@
+import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
 import { isFleetAction, runAction, selectNodes } from "@/lib/accounts/fleet";
 import { accountStore, fleetFor, fleetService } from "@/lib/accounts/server";
 import { currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
@@ -20,7 +21,7 @@ export const dynamic = "force-dynamic";
  *   rename {label} | tag {tags} | untag {tags} | set-tags {tags} | cost {cost_usd_per_hour} | unlink
  * Every action is written to the audit log (GET /api/v1/fleet/audit).
  */
-export async function POST(req: Request) {
+async function post(req: Request) {
   const user = await currentUser(req);
   if (!user) return unauthorized();
   if (!sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
@@ -45,3 +46,8 @@ export async function POST(req: Request) {
   if ("error" in r) return json({ error: { message: r.error, code: 400 } }, 400);
   return json(r, r.ok > 0 ? 200 : 409);
 }
+
+export const POST = async (req: Request) => withApiCors(await post(req));
+
+/** Browser preflight (lib/chat/api-cors.ts). */
+export const OPTIONS = () => apiPreflight();

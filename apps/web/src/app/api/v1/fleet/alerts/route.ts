@@ -1,3 +1,4 @@
+import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
 import { alertsView, saveAlerts, testAlert } from "@/lib/accounts/alerts-api";
 import { currentUser, json, rateLimit, sameOrigin, unauthorized } from "@/lib/chat/server";
 
@@ -15,7 +16,7 @@ export const dynamic = "force-dynamic";
  * disk_min_gb (10) and disk_min_pct (5) (0 turns one off), cooldown_minutes
  * (60), kinds {offline, earnings, update, disk}.
  */
-export async function GET(req: Request) {
+async function get(req: Request) {
   const user = await currentUser(req);
   if (!user) return unauthorized();
   try {
@@ -27,7 +28,7 @@ export async function GET(req: Request) {
 }
 
 /** PUT /api/v1/fleet/alerts {any of the settings}: change them. A new email gets a confirmation link. */
-export async function PUT(req: Request) {
+async function put(req: Request) {
   const user = await currentUser(req);
   if (!user) return unauthorized();
   if (!sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
@@ -40,7 +41,7 @@ export async function PUT(req: Request) {
 }
 
 /** POST /api/v1/fleet/alerts {test: true}: send a test notice to every channel the account has. */
-export async function POST(req: Request) {
+async function post(req: Request) {
   const user = await currentUser(req);
   if (!user) return unauthorized();
   if (!sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
@@ -55,3 +56,10 @@ export async function POST(req: Request) {
     return json({ error: { message: "could not send the test right now", code: 503 } }, 503);
   }
 }
+
+export const GET = async (req: Request) => withApiCors(await get(req));
+export const PUT = async (req: Request) => withApiCors(await put(req));
+export const POST = async (req: Request) => withApiCors(await post(req));
+
+/** Browser preflight (lib/chat/api-cors.ts). */
+export const OPTIONS = () => apiPreflight();

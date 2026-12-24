@@ -1,3 +1,4 @@
+import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
 import { visibleNodes } from "@/lib/accounts/fleet";
 import { fleetFor, fleetService } from "@/lib/accounts/server";
 import { currentUser, json, unauthorized } from "@/lib/chat/server";
@@ -11,7 +12,7 @@ export const dynamic = "force-dynamic";
  * totals. Nodes offline for 48h (or never seen 48h after linking) are archived
  * and left out unless archived=1; totals.archived counts them. Same data as `c0mpute fleet ls --json` and the MCP tool fleet_list.
  */
-export async function GET(req: Request) {
+async function get(req: Request) {
   const user = await currentUser(req);
   if (!user) return unauthorized();
   const q = new URL(req.url).searchParams;
@@ -27,3 +28,8 @@ export async function GET(req: Request) {
     return json({ error: { message: "could not read your fleet right now", code: 503 } }, 503);
   }
 }
+
+export const GET = async (req: Request) => withApiCors(await get(req));
+
+/** Browser preflight (lib/chat/api-cors.ts). */
+export const OPTIONS = () => apiPreflight();
