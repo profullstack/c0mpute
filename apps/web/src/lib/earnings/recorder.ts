@@ -25,7 +25,7 @@ export const marketSettlementOn = () => (process.env.C0MPUTE_MARKET_SETTLE ?? ""
  * never charges these. Throws when Infernet cannot be asked, so the job is retried
  * instead of being charged to an account that might be ours.
  */
-async function isHouseSubject(sub: string): Promise<boolean> {
+export async function isHouseSubject(sub: string): Promise<boolean> {
   if ((process.env.C0MPUTE_ADMIN_SUBS ?? "").split(",").map((x) => x.trim()).includes(sub)) return true;
   const b = (await balanceFor(sub)) as { admin?: unknown } | null;
   if (!b) throw new Error("balance unavailable");

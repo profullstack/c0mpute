@@ -5,6 +5,7 @@
 //! for each role.
 
 pub mod activity;
+pub mod payable;
 pub mod link_speed;
 pub mod agent_swarm;
 pub mod apps;
