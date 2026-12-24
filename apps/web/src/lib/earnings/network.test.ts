@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import type { Sql } from "../chat/store";
 import { createEarningsStore } from "./store";
 import { splitPrice } from "../market";
-import { SETTLED_IN_INFERNET_TYPES, parseInfernetEarnings, summariseNodeTotals } from "./network";
+import { SETTLED_IN_INFERNET_TYPES, parseInfernetEarnings, summariseNodeTotals, moneyFlow } from "./network";
 
 function memSql(): Sql {
   const db = new Database(":memory:");
@@ -14,6 +14,22 @@ function memSql(): Sql {
     },
   };
 }
+
+describe("money that moved", () => {
+  const infernet = parseInfernetEarnings({ all_time: { billed_usd: 2.037849, earned_usd: 1.935781, jobs: 1224, paid_out_usd: 0.950655 }, windows: {} });
+  const none = { unpaid_usd: 672.47, unpaid_jobs: 663_333, own_usd: 5, own_jobs: 5_000, open_usd: 66.59, open_jobs: 66_127 };
+  const market = { "24h": none, "7d": none, "30d": none, all: none };
+
+  test("in, earned and fees come from the ledger and add up; agreed prices stay apart", () => {
+    const m = moneyFlow({ infernet, market }, "all")!;
+    expect(m.in_usd).toBeCloseTo(m.earned_usd + m.fees_usd, 9);
+    expect(m).toMatchObject({ in_usd: 2.037849, earned_usd: 1.935781, out_usd: 0.950655, own_usd: 5, unsettled_jobs: 729_460 });
+    expect(m.unsettled_usd).toBeCloseTo(739.06, 6);
+    // A day nobody was charged reads zero, however much was agreed.
+    expect(moneyFlow({ infernet, market }, "24h")).toMatchObject({ in_usd: 0, earned_usd: 0, out_usd: null });
+  });
+  test("no ledger is no figure, not a zero", () => expect(moneyFlow({ infernet: null, market }, "all")).toBeNull());
+});
 
 describe("summariseNodeTotals", () => {
   test("totals after the market fee, best and median, free jobs counted but unpaid", () => {

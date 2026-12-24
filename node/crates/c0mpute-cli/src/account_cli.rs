@@ -856,7 +856,7 @@ pub async fn fleet(cmd: FleetCmd) -> Result<()> {
             }
             let t = &v["totals"];
             println!(
-                "{} nodes, {} online, {} verified, {} jobs 24h; earned 24h {} 30d {} all {} (buyer-agreed, before the 5% fee)",
+                "{} nodes, {} online, {} verified, {} jobs 24h; job value 24h {} 30d {} all {} (price buyers agreed, not money paid)",
                 t["nodes"], t["online"], t["verified"], t["jobs_24h"], usd(&t["earned_usd"]["h24"]), usd(&t["earned_usd"]["d30"]), usd(&t["earned_usd"]["all"])
             );
             if let Some(a) = t["archived"].as_u64().filter(|a| *a > 0 && !archived) {
@@ -965,7 +965,7 @@ pub async fn fleet(cmd: FleetCmd) -> Result<()> {
                 return Ok(());
             }
             let t = &v["totals"]["earned_usd"];
-            println!("fleet: 24h {}  30d {}  all {}  (buyer-agreed, before the 5% fee)", usd(&t["h24"]), usd(&t["d30"]), usd(&t["all"]));
+            println!("fleet job value: 24h {}  30d {}  all {}  (price buyers agreed, not money paid; money: c0mpute.com/dashboard/earnings)", usd(&t["h24"]), usd(&t["d30"]), usd(&t["all"]));
             println!("{}", if v["payouts_ready"].as_bool() == Some(true) { "payouts: to your CoinPay account".to_string() } else { format!("payouts: not set up; connect CoinPay at {}/account", base_url(None)) });
             for r in rows {
                 println!("  {:8} {:18} 24h {:>9}  30d {:>9}  all {:>9}", r["node"].as_str().unwrap_or(""), r["label"].as_str().unwrap_or(""), usd(&r["earned_usd"]["h24"]), usd(&r["earned_usd"]["d30"]), usd(&r["earned_usd"]["all"]));

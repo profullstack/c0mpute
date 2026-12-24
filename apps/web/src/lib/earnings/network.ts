@@ -57,7 +57,40 @@ export interface InfernetEarnings {
   paid_out_usd?: number;
 }
 
+/** How the auction jobs of a window closed (market/settle.ts). */
+export interface MarketTotals {
+  /** Agreed price of jobs closed with nobody charged. */
+  unpaid_usd: number;
+  unpaid_jobs: number;
+  /** Jobs an account bought from its own nodes: out and back in, net zero. */
+  own_usd: number;
+  own_jobs: number;
+  /** Filed, not settled yet. */
+  open_usd: number;
+  open_jobs: number;
+}
+
+/**
+ * Money that moved, from the ledger only. In: what buyers' balances were
+ * charged. Earned: what nodes were credited of it. Fees: the rest, so the
+ * three always add up. Out: what left for wallets (all time only: the ledger
+ * does not date it). An agreed price is none of these until its buyer is
+ * charged.
+ */
+export interface MoneyFlow {
+  in_usd: number;
+  earned_usd: number;
+  fees_usd: number;
+  out_usd: number | null;
+  jobs: number;
+  own_usd: number;
+  own_jobs: number;
+  unsettled_usd: number;
+  unsettled_jobs: number;
+}
+
 export interface NetworkEarnings {
+  market: Record<WindowKey, MarketTotals> | null;
   generated_at: string;
   /** Earliest c0mpute job on file: c0mpute history does not reach further back. */
   history_from: number | null;
@@ -94,6 +127,24 @@ export function summariseNodeTotals(rows: NodeTotalRow[]): C0mputeEarnings {
     earning_nodes: n,
     best_node_usd: kept[n - 1] ?? 0,
     median_node_usd: round(median),
+  };
+}
+
+/** The money of one window, or null when the ledger could not be read (never a guess). */
+export function moneyFlow(e: Pick<NetworkEarnings, "infernet" | "market"> | null | undefined, k: WindowKey): MoneyFlow | null {
+  const l = e?.infernet?.[k];
+  if (!l) return null;
+  const m = e?.market?.[k];
+  return {
+    in_usd: l.billed_usd,
+    earned_usd: l.earned_usd,
+    fees_usd: round(Math.max(0, l.billed_usd - l.earned_usd)),
+    out_usd: k === "all" ? (l.paid_out_usd ?? null) : null,
+    jobs: l.jobs,
+    own_usd: m?.own_usd ?? 0,
+    own_jobs: m?.own_jobs ?? 0,
+    unsettled_usd: round((m?.unpaid_usd ?? 0) + (m?.open_usd ?? 0)),
+    unsettled_jobs: (m?.unpaid_jobs ?? 0) + (m?.open_jobs ?? 0),
   };
 }
 

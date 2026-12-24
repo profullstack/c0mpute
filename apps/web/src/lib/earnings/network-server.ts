@@ -2,8 +2,10 @@
 // Infernet's public network earnings. Pure math is in ./network.
 import "server-only";
 import { infernet } from "../chat/server";
+import { cloudSql } from "../chat/server";
+import { createMarketStore } from "../market/settle";
 import { earningsStore } from "./recorder";
-import { SETTLED_IN_INFERNET_TYPES, WINDOWS, parseInfernetEarnings, summariseNodeTotals, type C0mputeEarnings, type NetworkEarnings, type WindowKey } from "./network";
+import { SETTLED_IN_INFERNET_TYPES, WINDOWS, parseInfernetEarnings, summariseNodeTotals, type C0mputeEarnings, type MarketTotals, type NetworkEarnings, type WindowKey } from "./network";
 
 let cache: { at: number; value: NetworkEarnings } | null = null;
 
@@ -47,12 +49,20 @@ export async function getNetworkEarnings(now = Date.now()): Promise<NetworkEarni
     return parseInfernetEarnings(await r.json());
   })().catch(() => null);
 
-  const [c0mpute, inf, historyFrom] = await Promise.all([c0mputeP, infernetP, store.firstJobAt().catch(() => null)]);
+  const marketP = (async () => {
+    const market = createMarketStore(cloudSql);
+    const out = {} as Record<WindowKey, MarketTotals>;
+    for (const k of keys) out[k] = await market.totals(k === "all" ? 0 : now - WINDOWS[k]);
+    return out;
+  })().catch(() => null);
+
+  const [c0mpute, inf, market, historyFrom] = await Promise.all([c0mputeP, infernetP, marketP, store.firstJobAt().catch(() => null)]);
   const value: NetworkEarnings = {
     generated_at: new Date(now).toISOString(),
     history_from: historyFrom,
     c0mpute,
     infernet: inf,
+    market,
   };
   cache = { at: now, value };
   return value;

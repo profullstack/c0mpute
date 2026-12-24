@@ -8,7 +8,7 @@ import { getNodesPayload } from "../nodes";
 import { getStatusPayload } from "../status";
 import { earningsStore } from "../earnings/recorder";
 import { getNetworkEarnings } from "../earnings/network-server";
-import { SETTLED_IN_INFERNET_TYPES } from "../earnings/network";
+import { SETTLED_IN_INFERNET_TYPES, moneyFlow, type MoneyFlow } from "../earnings/network";
 import { leaderboardSecret, personToken, piiFindings, scrubPii } from "./anon";
 import { WINDOW_KEYS, WINDOW_MS, buildLeaderboard, type InfernetWindow, type LeaderboardPayload, type UsageRow, type Window } from "./build";
 import { createLeaderboardStore, nodeWindowStats, type LeaderboardStore } from "./store";
@@ -93,12 +93,9 @@ async function build(now: number): Promise<LeaderboardPayload> {
     earningsStore().firstJobAt().catch(() => null),
   ]);
 
-  const paid =
-    earnings && (earnings.c0mpute || earnings.infernet)
-      ? (Object.fromEntries(
-          WINDOW_KEYS.map((w) => [w, Math.round(((earnings.c0mpute?.[w]?.earned_usd ?? 0) + (earnings.infernet?.[w]?.earned_usd ?? 0)) * 1e6) / 1e6]),
-        ) as Record<Window, number>)
-      : null;
+  // Settled money only. The agreed price of auction jobs used to be added
+  // here, so the page said $160 was paid on a day nobody was (2026-12-24).
+  const money = earnings?.infernet ? (Object.fromEntries(WINDOW_KEYS.map((w) => [w, moneyFlow(earnings, w)])) as Record<Window, MoneyFlow>) : null;
 
   const payload = buildLeaderboard({
     generatedAt: new Date(now).toISOString(),
@@ -109,7 +106,7 @@ async function build(now: number): Promise<LeaderboardPayload> {
     nodeStats,
     infernet: clientKey ? infernetBoards : null,
     usage,
-    paidToOperators: paid,
+    money,
     hiddenTokens: new Set(hidden.subs.map(tokenOf).filter((t): t is string => !!t)),
     hiddenNodes: new Set(hidden.nodes),
     history: { node_jobs_from: jobsFrom ? new Date(jobsFrom).toISOString().slice(0, 10) : null, usage_from: usageFrom },
