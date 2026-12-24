@@ -358,7 +358,7 @@ pub fn spawn_tts_runner(
                         publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
                     }
                     Err(error) => {
-                        warn!(%job_id, err = %error, "tts runner: job failed");
+                        warn!(%job_id, err = %format!("{error:#}"), "tts runner: job failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }
@@ -394,7 +394,7 @@ pub fn spawn_stt_runner(
                         publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
                     }
                     Err(error) => {
-                        warn!(%job_id, err = %error, "stt runner: job failed");
+                        warn!(%job_id, err = %format!("{error:#}"), "stt runner: job failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }
@@ -626,7 +626,7 @@ pub fn spawn_transcode_runner(
                             .await;
                     }
                     Err(e) => {
-                        warn!(%job_id, %buyer_peer_id, err = %e, "transcode runner: job failed");
+                        warn!(%job_id, %buyer_peer_id, err = %format!("{e:#}"), "transcode runner: job failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }

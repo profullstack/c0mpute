@@ -237,6 +237,11 @@ pub fn run_worker_subscriber_with_load(
                     debug!(job_id = %offer.job_id, "dispatch: no runner wired, not bidding");
                     continue;
                 };
+                // Nowhere to put a result: winning would only waste the work.
+                if crate::activity::no_room_for_results() {
+                    debug!(job_id = %offer.job_id, "dispatch: the disk is too full to keep a result, not bidding");
+                    continue;
+                }
                 // This node's recent jobs of this workload failed: let other
                 // nodes take it for a while (see `activity::note_outcome`).
                 if let Some(left) = crate::activity::bid_paused(&workload_type) {

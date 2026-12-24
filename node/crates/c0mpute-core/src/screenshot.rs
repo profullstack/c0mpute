@@ -1340,7 +1340,7 @@ pub fn spawn_screenshot_runner(net: Arc<Libp2pNetwork>, store: ChunkStore, load:
                         publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
                     }
                     Err(error) => {
-                        warn!(%job_id, err = %error, "screenshot runner: failed");
+                        warn!(%job_id, err = %format!("{error:#}"), "screenshot runner: failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }

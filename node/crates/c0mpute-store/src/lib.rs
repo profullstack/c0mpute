@@ -48,6 +48,19 @@ use tracing::{debug, instrument};
 /// one large publish; Postgres and Redis on the same disk crashed).
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
+/// The floor for a job's result: 2 GiB, never more than the store's own floor.
+///
+/// The 20 GiB floor keeps bulk data (sites, shards) from filling a disk. A
+/// result is kilobytes to a few megabytes that a buyer is waiting for, and
+/// refusing it threw the finished work away: with 13 GiB free, dev2 failed
+/// every job it won and then stopped bidding for hours (2026-12-24).
+pub const RESULT_MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The free space a disk of `total` bytes needs to take a job's result.
+pub fn result_floor(total: u64) -> u64 {
+    RESULT_MIN_FREE_BYTES.min(min_free_floor(total))
+}
+
 /// How long a free-space reading is trusted before the disk is asked again.
 const FREE_SPACE_TTL: Duration = Duration::from_secs(5);
 
@@ -60,6 +73,8 @@ pub struct ChunkStore {
     /// Writes that would leave less than this free are refused. 0 = no
     /// floor; `None` = the default (20 GiB or a tenth of the disk).
     min_free: Option<u64>,
+    /// Writes are a job's result (see [`ChunkStore::for_job_results`]).
+    result: bool,
     probe: FreeSpaceProbe,
     /// Last reading: when, and bytes free then minus what was written since.
     free_cache: Arc<Mutex<Option<(Instant, u64, u64)>>>,
@@ -251,6 +266,7 @@ impl ChunkStore {
             slab,
             root,
             min_free: min_free_from_env(),
+            result: false,
             probe: Arc::new(free_space_at),
             free_cache: Arc::new(Mutex::new(None)),
             watches: Arc::new(Mutex::new(Vec::new())),
@@ -291,6 +307,14 @@ impl ChunkStore {
         self
     }
 
+    /// This store as a job's result is written to it: the same chunks, under
+    /// the lower floor of [`RESULT_MIN_FREE_BYTES`].
+    pub fn for_job_results(&self) -> Self {
+        let mut s = self.clone();
+        s.result = true;
+        s
+    }
+
     /// Replace how free space is measured (tests).
     pub fn with_free_space_probe(
         mut self,
@@ -303,8 +327,8 @@ impl ChunkStore {
 
     /// The floor in force for a disk of `total` bytes.
     fn floor_for(&self, total: u64) -> u64 {
-        self.min_free
-            .unwrap_or_else(|| DEFAULT_MIN_FREE_BYTES.min(total / 10))
+        let floor = self.min_free.unwrap_or_else(|| DEFAULT_MIN_FREE_BYTES.min(total / 10));
+        if self.result { floor.min(RESULT_MIN_FREE_BYTES) } else { floor }
     }
 
     /// Would a write of `incoming` bytes be accepted right now (the same
@@ -679,6 +703,25 @@ mod tests {
             .with_free_space_probe(|_| (1 << 20, 100 << 30));
         let err = store.put(b"no room").await.unwrap_err().to_string();
         assert!(err.contains("storage full"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_job_result_is_kept_under_the_bulk_floor_but_not_on_a_full_disk() {
+        let dir = tempdir();
+        let at = |free_gib: u64| {
+            let dir = dir.clone();
+            async move { ChunkStore::open(&dir).await.unwrap().with_min_free_bytes(20 << 30).with_free_space_probe(move |_| (free_gib << 30, 1800 << 30)) }
+        };
+        // 13 GiB free, as dev2 had: no shard, but the result a buyer waits for.
+        let store = at(13).await;
+        assert!(store.put(b"a shard").await.is_err());
+        let h = store.for_job_results().put(b"a result").await.unwrap();
+        assert_eq!(store.get(&h).await.unwrap(), b"a result");
+        // 1 GiB free: nothing more goes on that disk.
+        assert!(at(1).await.for_job_results().put(b"another").await.is_err());
+        // An operator's lower floor is not raised.
+        assert_eq!(result_floor(8 << 30), (8 << 30) / 10);
+        assert_eq!(result_floor(1800 << 30), RESULT_MIN_FREE_BYTES);
     }
 
     #[tokio::test]

@@ -468,7 +468,7 @@ pub fn spawn_ocr_runner(
                         publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
                     }
                     Err(error) => {
-                        warn!(%job_id, err = %error, "ocr runner: job failed");
+                        warn!(%job_id, err = %format!("{error:#}"), "ocr runner: job failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }

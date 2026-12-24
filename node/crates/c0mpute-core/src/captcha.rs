@@ -766,7 +766,7 @@ pub fn spawn_captcha_runner(
                         publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
                     }
                     Err(error) => {
-                        warn!(%job_id, err = %error, "captcha runner: job failed");
+                        warn!(%job_id, err = %format!("{error:#}"), "captcha runner: job failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }
