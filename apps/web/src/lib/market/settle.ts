@@ -144,6 +144,30 @@ export function createMarketStore(sql: Sql) {
         open_usd: of(0).usd,
       };
     },
+    /** How each of these jobs settled, by job id (absent: never filed). */
+    async states(jobIds: string[]): Promise<Map<string, { state: number; reason: string | null; cost_usd: number }>> {
+      await init();
+      const out = new Map<string, { state: number; reason: string | null; cost_usd: number }>();
+      for (let i = 0; i < jobIds.length; i += 200) {
+        const ids = jobIds.slice(i, i + 200);
+        for (const r of await sql.all(`SELECT job_id, state, reason, cost_usd FROM market_usage WHERE job_id IN (${ids.map(() => "?").join(", ")})`, ids)) {
+          out.set(String(r.job_id), { state: Number(r.state), reason: r.reason == null ? null : String(r.reason), cost_usd: Number(r.cost_usd) });
+        }
+      }
+      return out;
+    },
+    /** Jobs of `types` that these nodes ran since `since`, by buyer node and how they settled. */
+    async byBuyer(nodes: string[], typePrefix: string, since: number): Promise<{ buyer_peer: string; state: number; reason: string | null; jobs: number; usd: number }[]> {
+      await init();
+      if (!nodes.length) return [];
+      return (
+        await sql.all(
+          `SELECT buyer_peer, state, reason, COUNT(*) AS jobs, COALESCE(SUM(cost_usd), 0) AS usd FROM market_usage
+            WHERE node IN (${nodes.map(() => "?").join(", ")}) AND type LIKE ? AND at >= ? GROUP BY buyer_peer, state, reason ORDER BY jobs DESC LIMIT 200`,
+          [...nodes, `${typePrefix}%`, since],
+        )
+      ).map((r) => ({ buyer_peer: String(r.buyer_peer), state: Number(r.state), reason: r.reason == null ? null : String(r.reason), jobs: Number(r.jobs), usd: Number(r.usd) }));
+    },
     async get(jobId: string): Promise<{ state: number; reason: string | null; buyer_user: string | null; cost_usd: number } | null> {
       await init();
       const [r] = await sql.all(`SELECT state, reason, buyer_user, cost_usd FROM market_usage WHERE job_id = ?`, [jobId]);

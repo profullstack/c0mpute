@@ -3,7 +3,9 @@ import { fleetFor } from "../accounts/server";
 import { aggregatorUrls } from "../aggregators";
 import { balanceFor, cloudSql } from "../chat/server";
 import { cleanJob, type AggregatorJob } from "../earnings/store";
-import { buildLive, createLiveJobs, type Live } from "./live";
+import { marketStore } from "../earnings/recorder";
+import { settledElsewhere } from "../market/settle";
+import { buildLive, createLiveJobs, SETTLE_STATE, webFetchRows, whoFor, type Live } from "./live";
 
 const source = {
   async page(base: string, since: number) {
@@ -49,5 +51,24 @@ export async function liveFor(user: { id: string; coinpay_sub: string | null }, 
   const [{ nodes }, { jobs, fresh }, earnedUsd] = await Promise.all([fleetFor(user.id), liveJobs().read(), earnedFor(user.coinpay_sub)]);
   const mine = new Set(nodes.map((n) => n.node));
   await lookUpOwners([...new Set(jobs.filter((j) => mine.has(j.node) && j.buyer).map((j) => j.buyer!))]);
-  return buildLive({ nodes, jobs, now: Date.now(), since, earnedUsd, fresh, userId: user.id, ownerOf: (p) => owners.get(p)?.user });
+  const ownerOf = (p: string) => owners.get(p)?.user;
+  const live = buildLive({ nodes, jobs, now: Date.now(), since, earnedUsd, fresh, userId: user.id, ownerOf });
+  // How each job in the feed settled, and web fetch by buyer for the day. Both are extras: the page works without them.
+  const market = marketStore();
+  const [states, groups] = await Promise.all([
+    market.states(live.feed.map((j) => j.job_id)).catch(() => null),
+    market.byBuyer([...mine], "crawl.", Date.now() - 86_400_000).catch(() => null),
+  ]);
+  if (states) {
+    for (const j of live.feed) {
+      const s = states.get(j.job_id);
+      j.paid = s ? { state: SETTLE_STATE[s.state] ?? "open", reason: s.reason } : { state: settledElsewhere(j.type) ? "elsewhere" : "none" };
+    }
+  }
+  if (groups) {
+    await lookUpOwners([...new Set(groups.map((g) => g.buyer_peer))]);
+    const own = new Map(nodes.filter((n) => n.peer_id).map((n) => [n.peer_id!, { node: n.node, label: n.label }]));
+    live.web_fetch = webFetchRows(groups, (peer) => whoFor({ job_id: "", node: "", type: "crawl.fetch", completed_at_ms: 0, seen_at_ms: 0, busy_s: 0, paid_usd: 0, buyer: peer }, own, ownerOf, user.id));
+  }
+  return live;
 }

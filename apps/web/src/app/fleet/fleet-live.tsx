@@ -5,7 +5,9 @@ import { SignInOptions } from "@/components/sign-in-options";
 
 // Mirrors lib/fleet-live/live.ts Live (loose: this is a client file).
 type Who = { kind: "yours"; node: string; label: string | null } | { kind: "account"; peer: string } | { kind: "chat" } | { kind: "unlinked"; peer: string } | { kind: "unknown" };
-type Job = { job_id: string; node: string; type: string; at: number; busy_s: number; value_usd: number; who: Who };
+type Paid = { state: "charged" | "unpaid" | "own" | "open" | "elsewhere" | "none"; reason?: string | null };
+type WebFetchRow = { who: Who; jobs: number; charged_jobs: number; charged_usd: number; unpaid_jobs: number; unpaid_usd: number; open_jobs: number; own_jobs: number; unpaid_reason: string | null };
+type Job = { paid?: Paid; job_id: string; node: string; type: string; at: number; busy_s: number; value_usd: number; who: Who };
 type Machine = {
   node: string;
   label: string | null;
@@ -35,6 +37,16 @@ type Live = {
   feed: Job[];
   earned_usd: number | null;
   fresh: boolean;
+  web_fetch?: WebFetchRow[];
+};
+
+const PAID: Record<Paid["state"], { text: string; tone: string }> = {
+  charged: { text: "paid", tone: "accent" },
+  unpaid: { text: "not paid", tone: "text-[var(--color-warn)]" },
+  own: { text: "your own job", tone: "text-[var(--color-dim)]" },
+  open: { text: "settling…", tone: "text-[var(--color-dim)]" },
+  elsewhere: { text: "billed by chat", tone: "text-[var(--color-dim)]" },
+  none: { text: "not billed", tone: "text-[var(--color-warn)]" },
 };
 
 const EVERY_MS = 5_000;
@@ -218,6 +230,8 @@ export function FleetLive() {
         <Split title="who for, last hour" rows={live.by_who.map((x) => ({ k: WHO_KIND[x.kind], jobs: x.jobs, value: x.value_usd }))} />
       </div>
 
+      <WebFetch rows={live.web_fetch} />
+
       <section className="space-y-2" aria-label="jobs as they finish">
         <h2 className="font-bold">jobs as they finish</h2>
         <div className="overflow-x-auto">
@@ -230,6 +244,7 @@ export function FleetLive() {
                 <th className="text-left font-normal">who for</th>
                 <th className="text-right font-normal">took</th>
                 <th className="text-right font-normal">value</th>
+                <th className="text-left font-normal pl-3">paid?</th>
               </tr>
             </thead>
             <tbody>
@@ -245,6 +260,9 @@ export function FleetLive() {
                     <td className={j.who.kind === "account" ? "accent" : "text-[var(--color-dim)]"}>{whoText(j.who)}</td>
                     <td className="text-right">{secs(j.busy_s)}</td>
                     <td className="text-right text-[var(--color-dim)]">{usd(j.value_usd)}</td>
+                    <td className={`pl-3 ${j.paid ? PAID[j.paid.state].tone : "text-[var(--color-dim)]"}`} title={j.paid?.reason ?? undefined}>
+                      {j.paid ? PAID[j.paid.state].text : "?"}
+                    </td>
                   </tr>
                 );
               })}
@@ -260,6 +278,62 @@ export function FleetLive() {
         billed there. Jobs come from the status aggregators within seconds. <a href="/dashboard/nodes">Manage your machines</a>.
       </p>
     </div>
+  );
+}
+
+function WebFetch({ rows }: { rows?: WebFetchRow[] }) {
+  if (!rows) return null;
+  const sum = (f: (r: WebFetchRow) => number) => rows.reduce((s, r) => s + f(r), 0);
+  const jobs = sum((r) => r.jobs);
+  const paidJobs = sum((r) => r.charged_jobs);
+  return (
+    <section className="space-y-2" aria-label="web fetch, last 24 hours">
+      <h2 className="font-bold">web fetch, last 24 hours</h2>
+      <p className="text-xs">
+        {jobs === 0 ? (
+          <span className="text-[var(--color-dim)]">No web fetch jobs on your machines.</span>
+        ) : (
+          <>
+            {jobs.toLocaleString()} fetches on your machines:{" "}
+            <span className={paidJobs ? "accent" : "text-[var(--color-warn)]"}>
+              {paidJobs.toLocaleString()} paid ({usd(sum((r) => r.charged_usd))})
+            </span>
+            , <span className="text-[var(--color-warn)]">{sum((r) => r.unpaid_jobs).toLocaleString()} not paid ({usd(sum((r) => r.unpaid_usd))})</span>
+            {sum((r) => r.open_jobs) ? `, ${sum((r) => r.open_jobs).toLocaleString()} still settling` : ""}.
+          </>
+        )}
+      </p>
+      {rows.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[720px] text-xs">
+            <thead className="text-[var(--color-dim)]">
+              <tr>
+                <th className="text-left font-normal py-1">who</th>
+                <th className="text-right font-normal">fetches</th>
+                <th className="text-right font-normal">paid</th>
+                <th className="text-right font-normal">not paid</th>
+                <th className="text-left font-normal pl-3">why not paid</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.slice(0, 20).map((r, i) => (
+                <tr key={i} className="border-t border-[var(--color-rule)]">
+                  <td className="py-1">{whoText(r.who)}</td>
+                  <td className="text-right">{r.jobs.toLocaleString()}</td>
+                  <td className={`text-right ${r.charged_jobs ? "accent" : "text-[var(--color-dim)]"}`}>
+                    {r.charged_jobs.toLocaleString()} · {usd(r.charged_usd)}
+                  </td>
+                  <td className={`text-right ${r.unpaid_jobs ? "text-[var(--color-warn)]" : "text-[var(--color-dim)]"}`}>
+                    {r.unpaid_jobs.toLocaleString()} · {usd(r.unpaid_usd)}
+                  </td>
+                  <td className="pl-3 text-[var(--color-dim)]">{r.own_jobs ? `${r.own_jobs.toLocaleString()} your own; ` : ""}{r.unpaid_reason ?? ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
   );
 }
 
