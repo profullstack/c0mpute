@@ -150,6 +150,7 @@ POST /api/v1/rentals {"kind": "desktop", "desktop": "kde", "minutes": 120}
         <Code>
 {`c0mpute fleet ls [--tag rack-a] [--json]
 c0mpute fleet show <node>
+c0mpute fleet peers [--tag rack-a] [--offline]   # your nodes' peer ids, for --workers "$(c0mpute fleet peers)"
 c0mpute fleet plan --tag rack-a [--json]
 c0mpute fleet pause|resume|update|restart <node...> | --tag rack-a | --all
 c0mpute fleet tag <node...> --set vast,home  c0mpute fleet untag <node...> --set home
