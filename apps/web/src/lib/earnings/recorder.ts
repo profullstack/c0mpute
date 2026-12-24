@@ -26,7 +26,10 @@ export const marketSettlementOn = () => (process.env.C0MPUTE_MARKET_SETTLE ?? ""
  * instead of being charged to an account that might be ours.
  */
 export async function isHouseSubject(sub: string): Promise<boolean> {
-  if ((process.env.C0MPUTE_ADMIN_SUBS ?? "").split(",").map((x) => x.trim()).includes(sub)) return true;
+  const listed = (name: string) => (process.env[name] ?? "").split(",").map((x) => x.trim()).includes(sub);
+  // C0MPUTE_HOUSE_SUBS: our own buying accounts (the Happy Hour crawler) that are
+  // not admins. House for market jobs only: never charged, still served.
+  if (listed("C0MPUTE_ADMIN_SUBS") || listed("C0MPUTE_HOUSE_SUBS")) return true;
   const b = (await balanceFor(sub)) as { admin?: unknown } | null;
   if (!b) throw new Error("balance unavailable");
   return b.admin === true;
