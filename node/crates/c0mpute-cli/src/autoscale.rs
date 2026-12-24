@@ -283,6 +283,12 @@ pub struct ReplaceCfg {
     /// The node's identity.key, so the replacement keeps the node id.
     #[serde(default)]
     pub identity_file: Option<String>,
+    /// The node's account link (`account.json`, written by `c0mpute node link`),
+    /// sent as $C0MPUTE_ACCOUNT_JSON_B64 so the replacement keeps taking fleet
+    /// commands without being linked again. Not secret: it holds the site, the
+    /// account id, the peer id and the site's public fleet key.
+    #[serde(default)]
+    pub account_file: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
 }
@@ -366,8 +372,8 @@ pub fn parse_config(text: &str) -> Result<Config> {
         if !(p.rent.max_usd_per_hour.is_finite() && p.rent.max_usd_per_hour > 0.0) || p.rent.gpus.is_empty() {
             bail!("pool {:?}: [pool.rent] needs max_usd_per_hour and gpus", p.name);
         }
-        if p.rent.identity_file.is_some() {
-            bail!("pool {:?}: [pool.rent] identity_file is not allowed (each slot gets its own)", p.name);
+        if p.rent.identity_file.is_some() || p.rent.account_file.is_some() {
+            bail!("pool {:?}: [pool.rent] identity_file and account_file are not allowed (each slot gets its own)", p.name);
         }
         if p.max_nodes == 0 || p.max_nodes > 16 {
             bail!("pool {:?}: max_nodes must be 1..=16", p.name);
@@ -417,6 +423,7 @@ boot_timeout_minutes = 8
 # image = "nvidia/cuda:12.4.1-runtime-ubuntu22.04"
 # onstart_file = "~/.config/c0mpute/vast-onstart.sh"
 # identity_file = "~/.config/c0mpute/node-identity.key"
+# account_file = "~/.config/c0mpute/node-account.json"   # its account.json: keeps fleet commands after a move
 
 # [billing]              # prepaid (crypto) balance guard: nothing is rented below it
 # api_key_file = "~/.config/c0mpute/vast.key"
@@ -1332,6 +1339,11 @@ async fn replacing(ctx: &Ctx, n: &NodeCfg, st: &mut NodeState, prov: &Provider, 
                 let k = std::fs::read(expand(f)).with_context(|| format!("read {f}"))?;
                 env.insert("C0MPUTE_IDENTITY_KEY_B64".to_string(), base64::engine::general_purpose::STANDARD.encode(k));
             }
+            if let Some(f) = &r.account_file {
+                use base64::Engine;
+                let a = std::fs::read(expand(f)).with_context(|| format!("read {f}"))?;
+                env.insert("C0MPUTE_ACCOUNT_JSON_B64".to_string(), base64::engine::general_purpose::STANDARD.encode(a));
+            }
             let label = r.label.clone().unwrap_or_else(|| format!("c0mpute-autoscale {}", n.name));
             let id = prov.vast_create(offer, r, env, &label).await?;
             log(ctx, &n.name, &format!("rented replacement {id} (offer {offer}, {desc}, ${price:.4}/h)"));
@@ -2208,6 +2220,7 @@ onstart_file = "~/on.sh"
         assert_eq!((p.scale_out_minutes, p.idle_minutes, p.payback_multiple), (3, 15, 0.0));
         assert!(parse_config(&POOL.replace("max_usd_per_day = 3", "max_usd_per_day = 0")).is_err());
         assert!(parse_config(&POOL.replace("onstart_file = \"~/on.sh\"", "onstart_file = \"~/on.sh\"\nidentity_file = \"x\"")).is_err());
+        assert!(parse_config(&POOL.replace("onstart_file = \"~/on.sh\"", "onstart_file = \"~/on.sh\"\naccount_file = \"x\"")).is_err());
         assert!(parse_config(&POOL.replace("max_nodes = 2", "max_nodes = 0")).is_err());
         // A pool may not share a node's name.
         let dup = format!("{POOL}\n[[node]]\nname='burst'\nprovider='vast'\ninstance='1'\nnode='sdNT3kCN'\nmodels=['m']");
