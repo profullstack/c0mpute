@@ -23,6 +23,14 @@ export const LEADERBOARD_SCHEMA = [
      user_id    TEXT PRIMARY KEY,
      created_at TEXT NOT NULL
    )`,
+  // Running totals of what the Infernet ledger billed outside the auction
+  // (chat, API), once an hour: that ledger only publishes rolling windows, so
+  // this is the only record of which day a charge fell on.
+  `CREATE TABLE IF NOT EXISTS billed_hourly (
+     hour INTEGER PRIMARY KEY,
+     usd  REAL NOT NULL,
+     jobs INTEGER NOT NULL
+   )`,
 ];
 
 export type Surface = "chat" | "api" | "mcp";
@@ -76,6 +84,22 @@ export function createLeaderboardStore(sql: Sql) {
       return typeof r?.d === "string" ? r.d : null;
     },
 
+    // ── charts ───────────────────────────────────────────────────────────────
+    /** Keep the latest running total for this hour. */
+    async recordBilled(usd: number, jobs: number, at = Date.now()): Promise<void> {
+      await init();
+      await sql.run(`INSERT INTO billed_hourly (hour, usd, jobs) VALUES (?, ?, ?) ON CONFLICT(hour) DO UPDATE SET usd = excluded.usd, jobs = excluded.jobs`, [
+        Math.floor(at / 3_600_000),
+        usd,
+        jobs,
+      ]);
+    },
+
+    async billedHours(): Promise<{ hour: number; usd: number; jobs: number }[]> {
+      await init();
+      return (await sql.all(`SELECT hour, usd, jobs FROM billed_hourly ORDER BY hour`)).map((r) => ({ hour: Number(r.hour), usd: Number(r.usd) || 0, jobs: Number(r.jobs) || 0 }));
+    },
+
     // ── opt-out ──────────────────────────────────────────────────────────────
     async isOptedOut(userId: string): Promise<boolean> {
       await init();
@@ -115,6 +139,14 @@ export function createLeaderboardStore(sql: Sql) {
 }
 
 export type LeaderboardStore = ReturnType<typeof createLeaderboardStore>;
+
+/** Jobs nodes completed per hour since `sinceMs`, from the node_jobs ledger. */
+export async function jobsByHour(sql: Sql, sinceMs: number): Promise<{ hour: number; jobs: number }[]> {
+  const rows = await sql.all(`SELECT completed_at / 3600000 AS hour, COUNT(*) AS jobs FROM node_jobs WHERE completed_at >= ? GROUP BY completed_at / 3600000`, [
+    statsSince(sinceMs),
+  ]);
+  return rows.map((r) => ({ hour: Number(r.hour), jobs: Number(r.jobs) || 0 }));
+}
 
 /**
  * Per-node job history since `sinceMs` from the node_jobs ledger (the table

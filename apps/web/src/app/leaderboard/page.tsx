@@ -5,6 +5,8 @@ import type { OverviewCard } from "@/components/overview-grid";
 import ResourceTable from "@/components/resource-table";
 import { CodeBlock } from "@/components/CodeBlock";
 import { getLeaderboard } from "@/lib/leaderboard/server";
+import { DAY_MS, type ActivityPoint, type ForecastPoint, type Metric } from "@/lib/leaderboard/forecast";
+import ActivityChart, { type ChartPoint } from "./activity-chart";
 import { WINDOW_KEYS, type Board, type Window } from "@/lib/leaderboard/build";
 import { usd } from "@/lib/nodes";
 import { pageOg } from "@/lib/og";
@@ -25,6 +27,8 @@ export const dynamic = "force-dynamic";
 
 const WINDOW_LABEL: Record<Window, string> = { "24h": "24h", "7d": "7 days", "30d": "30 days", all: "all time" };
 const SECTIONS = [
+  ["activity", "charts"],
+  ["projections", "next 30 days"],
   ["nodes", "top nodes"],
   ["earners", "top earners"],
   ["affiliates", "top affiliates"],
@@ -32,6 +36,15 @@ const SECTIONS = [
   ["api", "API"],
   ["agents", "agents"],
 ] as const;
+
+const dayLabel = (iso: string) => new Date(iso).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+const point = (p: ActivityPoint, m: Metric, hourly: boolean): ChartPoint =>
+  hourly
+    ? { label: `${dayLabel(p.start)}, ${p.start.slice(11, 16)} UTC`, tick: p.start.slice(11, 16), value: p[m] }
+    : { label: dayLabel(p.start), tick: dayLabel(p.start), value: p[m] };
+const projected = (p: ForecastPoint): ChartPoint => ({ label: dayLabel(p.day), tick: dayLabel(p.day), value: p.value, low: p.low, high: p.high, projected: true });
+const DAYS: Record<Window, number> = { "24h": 1, "7d": 7, "30d": 30, all: Infinity };
+const NO_SALES = "No outside buyer has been charged yet.";
 
 const n = (v: number) => v.toLocaleString("en-US");
 const empty = (b: Board<unknown>, none: string) => b.withheld ?? none;
@@ -51,6 +64,18 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
 
   const b = lb.boards[w];
   const h = lb.headline;
+  const a = lb.activity;
+  const f = lb.forecast;
+  const hourly = w === "24h";
+  const shown = a ? (hourly ? a.hourly : a.daily.filter((d) => Date.parse(d.start) > Date.parse(lb.generated_at) - DAYS[w] * DAY_MS)) : [];
+  const per = hourly ? "per hour, UTC" : "per day, UTC";
+  const houseUsd = a ? a.daily.reduce((s, d) => s + d.house_usd, 0) : 0;
+  const total = (m: Metric, show: (v: number) => string) => {
+    const x = f!.metrics[m];
+    return x.low !== null && x.high !== null ? `80% range ${show(x.low)} to ${show(x.high)}` : "flat run rate, no growth assumed";
+  };
+  const dollars = (v: number) => v.toLocaleString("en-US", { style: "currency", currency: "USD" });
+  const whole = (v: number) => n(Math.round(v));
   const cards: OverviewCard[] = [
     { label: "Workers online", value: n(h.workers_online), note: "right now" },
     { label: "Jobs served", value: n(h.jobs_served[w]), note: WINDOW_LABEL[w] },
@@ -76,7 +101,7 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
           The network&apos;s top performers: nodes, operators, referrers, users, API and agents. Nobody is
           named. Nodes show their public id and the nickname their operator chose, as on{" "}
           <Link href="/nodes">/nodes</Link>; everyone else is an anon handle that can&apos;t be traced back.
-          Money is real recorded pay, never an estimate.
+          Money is real recorded pay; only the 30-day projection is an estimate.
         </>
       }
     >
@@ -91,6 +116,10 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
             {WINDOW_LABEL[k]}
           </Link>
         ))}
+        <span className="flex flex-wrap gap-x-4 gap-y-1 sm:ml-auto">
+          <a href={`/api/leaderboard?format=csv&w=${w}`} download className="accent">Export CSV ({WINDOW_LABEL[w]})</a>
+          <a href="/api/leaderboard?format=csv" download className="accent">Export CSV (all windows)</a>
+        </span>
       </nav>
 
       <OverviewGrid cards={cards} />
@@ -102,6 +131,47 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
           </a>
         ))}
       </nav>
+
+      <div id="activity" className="scroll-mt-24 space-y-4">
+        <h2 className="text-base font-semibold text-[var(--color-accent)]">[ charts · {WINDOW_LABEL[w]} ]</h2>
+        {a ? (
+          <div className="grid gap-6 xl:grid-cols-2">
+            <ActivityChart title="Jobs completed" note={`By every node, paid or not, ${per}.`} unit="count" points={shown.map((p) => point(p, "jobs", hourly))} empty="No jobs in this window yet." />
+            <ActivityChart title="Revenue" note={`Charged to outside buyers, ${per}.`} unit="usd" points={shown.map((p) => point(p, "revenue_usd", hourly))} empty={NO_SALES} />
+          </div>
+        ) : (
+          <p className="text-sm text-[var(--color-dim)]">The billing ledger can&apos;t be read right now, so there are no charts. Try again in a few minutes.</p>
+        )}
+      </div>
+
+      {a && f && (
+        <div id="projections" className="scroll-mt-24 space-y-4">
+          <div>
+            <h2 className="text-base font-semibold text-[var(--color-accent)]">[ next {f.horizon_days} days · projected ]</h2>
+            <p className="mt-1 text-xs text-[var(--color-dim)]">
+              {f.method === "trend"
+                ? `A straight-line trend over the last ${f.full_days} full days, with the range 8 in 10 outcomes should fall in if the trend holds.`
+                : `Early estimate: the average per day since counting began on ${dayLabel(a.from)}, held flat. There ${f.full_days === 1 ? "is 1 full day" : `are ${f.full_days} full days`} of history; a growth trend starts at ${f.trend_min_days}.`}{" "}
+              Not a promise of earnings.
+              {houseUsd > 0 && ` Revenue and sales leave out ${usd(houseUsd)} charged to c0mpute's own accounts.`}
+            </p>
+          </div>
+          <div className="grid gap-4 md:grid-cols-3">
+            {([["Projected revenue", "revenue_usd", dollars], ["Projected sales", "sales", whole], ["Projected jobs", "jobs", whole]] as const).map(([label, m, show]) => (
+              <article key={m} className="rounded-2xl border border-[var(--color-rule)] bg-[var(--color-card)] p-5">
+                <p className="text-xs uppercase tracking-[0.2em] text-[var(--color-dim)]">{label}</p>
+                <p className="mt-4 text-3xl font-bold tracking-tight text-[var(--color-accent)]">{show(f.metrics[m].total)}</p>
+                <p className="mt-2 text-xs text-[var(--color-dim)]">{total(m, show)}</p>
+              </article>
+            ))}
+          </div>
+          <div className="grid gap-6 xl:grid-cols-2">
+            <ActivityChart title="Revenue per day" note="Charged to outside buyers, UTC days. Today is still filling." unit="usd" points={[...a.daily.slice(-30).map((p) => point(p, "revenue_usd", false)), ...f.metrics.revenue_usd.days.map(projected)]} empty={`${NO_SALES} The projection starts with the first sale.`} />
+            <ActivityChart title="Sales per day" note="Jobs an outside buyer was charged for." unit="count" points={[...a.daily.slice(-30).map((p) => point(p, "sales", false)), ...f.metrics.sales.days.map(projected)]} empty={`${NO_SALES} The projection starts with the first sale.`} />
+            <ActivityChart title="Jobs per day" note="Every completed job, paid or not." unit="count" points={[...a.daily.slice(-30).map((p) => point(p, "jobs", false)), ...f.metrics.jobs.days.map(projected)]} empty="No jobs yet." />
+          </div>
+        </div>
+      )}
 
       <div id="nodes" className="scroll-mt-24">
         <ResourceTable
@@ -288,7 +358,7 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
           {lb.history.node_jobs_from ? ` (since ${lb.history.node_jobs_from})` : ""}, the Infernet earnings and
           billing ledgers, and c0mpute.com call counters
           {lb.history.usage_from ? ` (since ${lb.history.usage_from})` : " (new: they start filling now)"}. Rebuilt every 5
-          minutes; generated {lb.generated_at}. JSON: <a href="/api/leaderboard">/api/leaderboard</a>.
+          minutes; generated {lb.generated_at}. JSON: <a href="/api/leaderboard">/api/leaderboard</a>. CSV: <a href="/api/leaderboard?format=csv">/api/leaderboard?format=csv</a>.
         </p>
         <p>
           &rarr; <Link href="/status">network status</Link> · <Link href="/nodes">nodes online</Link> ·{" "}

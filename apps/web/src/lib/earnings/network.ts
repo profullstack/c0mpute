@@ -59,6 +59,9 @@ export interface InfernetEarnings {
 
 /** How the auction jobs of a window closed (market/settle.ts). */
 export interface MarketTotals {
+  /** Charged to a buyer. */
+  charged_usd?: number;
+  charged_jobs?: number;
   /** Agreed price of jobs closed with nobody charged. */
   unpaid_usd: number;
   unpaid_jobs: number;

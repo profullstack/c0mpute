@@ -9,6 +9,7 @@
 import type { MoneyFlow } from "../earnings/network";
 import { MARKET_FEE_PCT } from "../market";
 import { cleanNodeName } from "../node-name";
+import { buildActivity, buildForecast, type Activity, type Forecast, type HourInput } from "./forecast";
 import {
   MIN_PARTICIPANTS,
   TOP_N,
@@ -88,6 +89,8 @@ export interface LeaderboardInputs {
   /** Nodes whose owner asked to be left out (claimed from the node itself). */
   hiddenNodes: Set<string>;
   history: { node_jobs_from: string | null; usage_from: string | null };
+  /** Jobs and charges per hour for the charts, and when counting starts. Null: a ledger could not be read. */
+  hours?: { from_ms: number; now_ms: number; rows: HourInput[] } | null;
 }
 
 // ── output ───────────────────────────────────────────────────────────────────
@@ -172,6 +175,10 @@ export interface LeaderboardPayload {
   /** Public C0MPUTE_REF handles by online nodes referred (as on /nodes), current. */
   referral_handles: { rank: number; handle: string; nodes: number }[];
   history: { node_jobs_from: string | null; usage_from: string | null };
+  /** Jobs, sales and revenue over time; null when a ledger could not be read. */
+  activity: Activity | null;
+  /** The next 30 days, projected from `activity`. */
+  forecast: Forecast | null;
   privacy: { min_participants: number; top_n: number; market_fee_pct: number };
 }
 
@@ -361,6 +368,8 @@ export function buildLeaderboard(inp: LeaderboardInputs): LeaderboardPayload {
     };
   }
 
+  const activity = inp.hours ? buildActivity(inp.hours.rows, inp.hours.from_ms, inp.hours.now_ms) : null;
+
   return {
     schema_version: 1,
     generated_at: inp.generatedAt,
@@ -379,6 +388,8 @@ export function buildLeaderboard(inp: LeaderboardInputs): LeaderboardPayload {
       .slice(0, TOP_N)
       .map((r, i) => ({ rank: i + 1, handle: r.ref, nodes: r.nodes })),
     history: inp.history,
+    activity,
+    forecast: activity && inp.hours ? buildForecast(activity, inp.hours.now_ms) : null,
     privacy: { min_participants: MIN_PARTICIPANTS, top_n: TOP_N, market_fee_pct: MARKET_FEE_PCT },
   };
 }

@@ -6,12 +6,14 @@ import "server-only";
 import { cloudSql, env, infernet } from "../chat/server";
 import { getNodesPayload } from "../nodes";
 import { getStatusPayload } from "../status";
-import { earningsStore } from "../earnings/recorder";
+import { earningsStore, isHouseSubject, marketStore } from "../earnings/recorder";
+import { statsFromMs } from "../earnings/stats-from";
 import { getNetworkEarnings } from "../earnings/network-server";
-import { SETTLED_IN_INFERNET_TYPES, moneyFlow, type MoneyFlow } from "../earnings/network";
+import { SETTLED_IN_INFERNET_TYPES, moneyFlow, type MoneyFlow, type NetworkEarnings } from "../earnings/network";
 import { leaderboardSecret, personToken, piiFindings, scrubPii } from "./anon";
 import { WINDOW_KEYS, WINDOW_MS, buildLeaderboard, type InfernetWindow, type LeaderboardPayload, type UsageRow, type Window } from "./build";
-import { createLeaderboardStore, nodeWindowStats, type LeaderboardStore } from "./store";
+import { DAY_MS, HISTORY_DAYS, hourlyFromCumulative, type HourInput } from "./forecast";
+import { createLeaderboardStore, jobsByHour, nodeWindowStats, type LeaderboardStore } from "./store";
 
 let _store: LeaderboardStore | null = null;
 export const leaderboardStore = () => (_store ??= createLeaderboardStore(cloudSql));
@@ -57,6 +59,35 @@ async function readInfernet(): Promise<Record<Window, InfernetWindow> | null> {
   }
 }
 
+/**
+ * Jobs and charges per hour for the charts. Charges to our own accounts are
+ * kept apart from revenue. Throws when a ledger or the house check cannot be
+ * read: no chart is better than one that calls our own spend a sale.
+ */
+async function readHours(now: number, earnings: NetworkEarnings | null): Promise<{ from_ms: number; now_ms: number; rows: HourInput[] }> {
+  const from = statsFromMs();
+  const since = Math.max(from, (Math.floor(now / DAY_MS) - HISTORY_DAYS + 1) * DAY_MS);
+  const store = leaderboardStore();
+  const billed = earnings?.infernet?.all;
+  const market = earnings?.market?.all;
+  if (!billed || market?.charged_usd === undefined) throw new Error("billing ledger unavailable");
+  await earningsStore().init();
+  // What the ledger billed beyond auction jobs (chat, API), as a running total.
+  await store.recordBilled(Math.max(0, billed.billed_usd - market.charged_usd), Math.max(0, billed.jobs - (market.charged_jobs ?? 0)), now);
+  const [jobs, charged, other] = await Promise.all([jobsByHour(cloudSql, since), marketStore().chargedByHour(since), store.billedHours()]);
+  const house = new Map<string, boolean>();
+  for (const sub of new Set(charged.flatMap((c) => c.coinpay_sub ?? []))) house.set(sub, await isHouseSubject(sub));
+  return {
+    from_ms: from,
+    now_ms: now,
+    rows: [
+      ...jobs,
+      ...charged.map((c) => (c.coinpay_sub && house.get(c.coinpay_sub) ? { hour: c.hour, house_usd: c.usd } : { hour: c.hour, sales: c.jobs, revenue_usd: c.usd })),
+      ...hourlyFromCumulative(other),
+    ],
+  };
+}
+
 async function build(now: number): Promise<LeaderboardPayload> {
   const clientKey = env("INFERNET_CLIENT_KEY");
   const secret = leaderboardSecret({ LEADERBOARD_SECRET: env("LEADERBOARD_SECRET"), INFERNET_CLIENT_KEY: clientKey });
@@ -97,6 +128,11 @@ async function build(now: number): Promise<LeaderboardPayload> {
   // here, so the page said $160 was paid on a day nobody was (2026-12-24).
   const money = earnings?.infernet ? (Object.fromEntries(WINDOW_KEYS.map((w) => [w, moneyFlow(earnings, w)])) as Record<Window, MoneyFlow>) : null;
 
+  const hours = await readHours(now, earnings).catch((e) => {
+    console.error("leaderboard: no charts this time", e);
+    return null;
+  });
+
   const payload = buildLeaderboard({
     generatedAt: new Date(now).toISOString(),
     secret,
@@ -107,6 +143,7 @@ async function build(now: number): Promise<LeaderboardPayload> {
     infernet: clientKey ? infernetBoards : null,
     usage,
     money,
+    hours,
     hiddenTokens: new Set(hidden.subs.map(tokenOf).filter((t): t is string => !!t)),
     hiddenNodes: new Set(hidden.nodes),
     history: { node_jobs_from: jobsFrom ? new Date(jobsFrom).toISOString().slice(0, 10) : null, usage_from: usageFrom },
