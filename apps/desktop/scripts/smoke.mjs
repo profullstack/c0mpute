@@ -67,7 +67,12 @@ function evaluate(wsUrl, expression) {
 const IN_RENDERER = `(async () => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const err = (p) => p.then(() => null, (e) => String(e.message ?? e));
-  document.querySelector('#nav button[data-tab="fleet"]').click();
+  // The debugger can attach before the page has loaded: wait for the nav and the bridge.
+  const fleetTab = () => document.querySelector('#nav button[data-tab="fleet"]');
+  for (let i = 0; i < 75 && !(fleetTab() && window.c0 && document.readyState === "complete"); i++) await sleep(200);
+  if (!fleetTab() || !window.c0) throw new Error("the window never finished loading (readyState " + document.readyState + ", url " + location.href + ")");
+  await sleep(500);
+  fleetTab().click();
   for (let i = 0; i < 75 && !document.querySelector("#main").innerText.includes("Keep it running"); i++) await sleep(200);
   const text = document.querySelector("#main").innerText;
   const before = await window.c0.invoke("rules:get");
