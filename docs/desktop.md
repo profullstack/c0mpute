@@ -92,6 +92,23 @@ paused yourself stays that way. They are applied by this app every 30 seconds,
 so they need it open (in the tray is enough); a hold is remembered across a
 restart of the app.
 
+### Limits
+
+What the node may use of this machine, under Fleet > This machine. An empty
+field leaves the node's own choice. Restart the node to apply a change.
+
+- **CPU threads one job may use:** the node's default is half the machine.
+  Passed as `C0MPUTE_JOB_CPU_THREADS` when this app starts the node.
+- **GPUs it may use:** indexes such as `0` or `0,1`. Passed as
+  `CUDA_VISIBLE_DEVICES`.
+- **RAM to keep free for you:** `[inference] min_free_ram_gb` in config.toml.
+  Chat is served only while that much RAM is free.
+- **Chat answers at once:** `[inference] max_concurrent`.
+
+The first two hold for a node this app starts. A node run as a service takes
+them from its own environment, so set them in its unit. There is no cap on GPU
+memory.
+
 ### Keep it running
 
 - **Open c0mpute when I sign in to this computer:** a login item on macOS and

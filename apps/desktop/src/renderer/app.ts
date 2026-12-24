@@ -1062,6 +1062,49 @@ async function thisMachineCard(rs: Any) {
   startNode.addEventListener("change", () => call("settings:set", { startNodeOnLaunch: startNode.checked }));
   const notes = chk(rs.fleetNotifications);
   notes.addEventListener("change", () => call("settings:set", { fleetNotifications: notes.checked }));
+  // Limits: what the node may use of this machine. Two are flags the worker
+  // reads when this app starts it, two are lines in its config.toml.
+  const [cfg, info] = await Promise.all([c0.invoke("node:config").catch(() => null), c0.invoke("app:info").catch(() => null)]);
+  const w = info?.settings?.worker ?? {};
+  const num = (v: number | undefined, ph: string) => h("input", { type: "number", min: "0", value: v ? String(v) : "", placeholder: ph, style: "width:110px" }) as HTMLInputElement;
+  const threads = num(w.cpuThreads, "half");
+  const gpus = h("input", { value: w.gpus ?? "", placeholder: "all", style: "width:110px" }) as HTMLInputElement;
+  const freeRam = num(cfg?.settings.keepFreeRamGb, "0");
+  if (cfg && cfg.settings.keepFreeRamGb === 0) freeRam.value = "0";
+  const chats = num(cfg?.settings.maxChats, "auto");
+  const saveLimits = async () => {
+    const whole = (el: HTMLInputElement) => (el.value.trim() === "" ? 0 : Number(el.value));
+    if (![threads, freeRam, chats].every((el) => Number.isInteger(whole(el)) && whole(el) >= 0)) return toast("limits are whole numbers", true);
+    if (gpus.value.trim() && !/^\d{1,2}([\s,]+\d{1,2})*$/.test(gpus.value.trim())) return toast("GPUs: indexes like 0 or 0,1 (empty for all)", true);
+    if (!(await call("settings:set", { worker: { ...w, cpuThreads: whole(threads), gpus: gpus.value.trim() } }))) return;
+    if (cfg) {
+      try {
+        await c0.invoke("node:saveSettings", { keepFreeRamGb: whole(freeRam), maxChats: whole(chats) });
+      } catch (e) {
+        return toast(e instanceof Error ? e.message : String(e), true);
+      }
+    }
+    toast("limits saved: restart the node to apply them");
+  };
+  const restart = async () => {
+    await c0.invoke("node:stop").catch(() => null);
+    const out = await call("node:start");
+    if (out !== undefined) toast(out || "node restarted");
+  };
+  const limits = h(
+    "div",
+    { class: "card" },
+    h("b", {}, "Limits"),
+    h("p", { class: "dim" }, "What the node may use of this machine. Leave a field empty for the node's own choice."),
+    h("div", { class: "grid" },
+      h("label", { class: "stack" }, "CPU threads one job may use", threads),
+      h("label", { class: "stack" }, "GPUs it may use (by index)", gpus),
+      cfg ? h("label", { class: "stack" }, "RAM to keep free for you (GB)", freeRam) : null,
+      cfg ? h("label", { class: "stack" }, "Chat answers at once", chats) : null,
+    ),
+    h("div", { class: "row", style: "margin-top:10px" }, btn("Save limits", saveLimits, "b primary"), btn("Restart node", restart)),
+    h("p", { class: "dim" }, "CPU threads and GPUs apply to a node this app starts; a node run as a service takes them from its own environment (C0MPUTE_JOB_CPU_THREADS, CUDA_VISIBLE_DEVICES). There is no cap on GPU memory yet."),
+  );
   return h(
     "div",
     {},
@@ -1077,6 +1120,7 @@ async function thisMachineCard(rs: Any) {
       h("div", { class: "row", style: "margin-top:10px" }, btn("Save rules", save, "b primary")),
       status,
     ),
+    limits,
     h(
       "div",
       { class: "card" },

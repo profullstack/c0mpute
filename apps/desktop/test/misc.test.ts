@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { readCreds } from "../src/main/account";
 import { cliError, cliOutput, locateCli, parseJsonOutput, planShim, shimScript } from "../src/main/cli";
 import { matchMediaPoll, summarize } from "../src/main/jobs";
-import { gatewayUrl, tailFile, workerStartArgs } from "../src/main/node";
+import { cleanGpuList, gatewayUrl, tailFile, workerStartArgs, workerStartEnv } from "../src/main/node";
 import { isNewer, pickAsset } from "../src/main/updater";
 import { interpreterFor } from "../src/main/agent-tools";
 
@@ -30,6 +30,16 @@ describe("CLI output", () => {
     const stderr = "\x1b[2m2026-11-11T00:24:33.287301Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mc0mpute_core\x1b[0m: tracing initialised\nError: GET http://127.0.0.1:7997/hosting/v1/sites\n";
     expect(cliError({ code: 1, stdout: "", stderr })).toBe("Error: GET http://127.0.0.1:7997/hosting/v1/sites");
     expect(cliOutput({ code: 0, stdout: "saved to /h/.c0mpute/name\n", stderr })).toBe("saved to /h/.c0mpute/name\nError: GET http://127.0.0.1:7997/hosting/v1/sites");
+  });
+
+  test("worker limits become environment, and junk becomes nothing", () => {
+    expect(workerStartEnv({})).toEqual({});
+    expect(workerStartEnv({ cpuThreads: 0, gpus: "" })).toEqual({});
+    expect(workerStartEnv({ cpuThreads: 6, gpus: " 0, 2 " })).toEqual({ C0MPUTE_JOB_CPU_THREADS: "6", CUDA_VISIBLE_DEVICES: "0,2" });
+    expect(workerStartEnv({ cpuThreads: 3.9 })).toEqual({ C0MPUTE_JOB_CPU_THREADS: "3" });
+    expect(workerStartEnv({ cpuThreads: -1, gpus: "all; rm -rf" })).toEqual({});
+    expect(cleanGpuList("1 1,01")).toBe("1");
+    expect(cleanGpuList("GPU-abc")).toBe("");
   });
 
   test("gateway url from the bind address", () => {
