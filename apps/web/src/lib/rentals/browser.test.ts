@@ -165,6 +165,25 @@ describe("browser sessions (DIP 0041)", () => {
     expect((await svc.hostPoll(HOST, state)).rentals.map((x) => x.id)).toEqual([r.id]);
   });
 
+  test("a host with a public address takes browsers without being listed; one behind NAT does not", async () => {
+    const PUBLIC = "12D3KooWPublicHostPublicHostPublicHostPublicHo1";
+    const HOME = "12D3KooWHomeHostHomeHostHomeHostHomeHostHomeHo1";
+    const store = createRentalsStore(memSql());
+    const svc = createRentalsService({
+      store,
+      charge: async () => ({ charged: true, balance_usd: 10 }),
+      balance: async () => 10,
+      hosts: () => [HOST, PUBLIC, HOME],
+      browserHosts: () => [HOST],
+      topUpUrl: "https://c0mpute.com/checkout",
+    });
+    const r = await svc.create(buyer, { kind: "browser" });
+    const home = parseHostState({ ready: true, kinds: ["browser"], free: 4, rentals: [], ssh_net: true })!;
+    const pub = parseHostState({ ready: true, kinds: ["browser"], free: 4, rentals: [], host: "203.0.113.7" })!;
+    expect((await svc.hostPoll(HOME, home)).rentals).toHaveLength(0);
+    expect((await svc.hostPoll(PUBLIC, pub)).rentals.map((x) => x.id)).toEqual([r.id]);
+  });
+
   test("MCP: start_browser needs confirm_charge; driving needs a running browser", async () => {
     const { svc } = setup();
     expect((await rentalTool("start_browser", {}, buyer, svc)).isError).toBe(true);

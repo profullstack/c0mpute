@@ -268,7 +268,7 @@ export type RentalsDeps = {
   houseFeeRate?: () => number;
   /** Peer ids allowed to host (C0MPUTE_RENT_HOSTS). */
   hosts: () => string[];
-  /** The hosts that take browser sessions (default: every host). */
+  /** Extra hosts that take browser sessions; any host with a public address takes them anyway. */
   browserHosts?: () => string[];
   /** Profullstack's own accounts (by CoinPay sub): house boxes, never charged. */
   isAdmin?: (subject: string) => Promise<boolean>;
@@ -1043,7 +1043,10 @@ export function createRentalsService(d: RentalsDeps) {
         for (const p of await d.store.withStatus(["pending"])) {
           if (free <= 0) break;
           if (!state.kinds.includes(p.kind)) continue;
-          if (p.kind === "browser" && d.browserHosts && !d.browserHosts().includes(peer)) continue;
+          // Browsers go to any of our hosts with a public address (it reports `host`), with no
+          // list to keep: renters browse from that address, so a home node behind NAT (no host)
+          // never takes one. C0MPUTE_BROWSER_HOSTS still adds hosts by peer id.
+          if (p.kind === "browser" && !state.host && d.browserHosts && !d.browserHosts().includes(peer)) continue;
           if (p.kind === "mac" && macFree <= 0) continue;
           // A host with no public address (it reports ssh_net and no host) takes a shell only
           // with the secret that admits the renter over the c0mpute network (issue #725):
