@@ -140,3 +140,17 @@ describe("createLiveJobs", () => {
     expect((await live.read()).fresh).toBe(false);
   });
 });
+
+test("buying keys are not machines: kept out of the list and totals, counted as buyers", () => {
+  const now = 1_800_000_000_000;
+  const gw = node("GATEWAY1", { tags: ["buyer"], label: "dev2 web gateway", online: false });
+  const m = node("MACHINE1");
+  const jobs = [
+    { job_id: "j1", node: "MACHINE1", type: "crawl.fetch", completed_at_ms: now - 1000, busy_s: 1, paid_usd: 0.001, buyer: gw.peer_id! },
+    { job_id: "j2", node: "MACHINE1", type: "crawl.fetch", completed_at_ms: now - 2000, busy_s: 1, paid_usd: 0.001, buyer: "someone-else" },
+  ] as unknown as AggregatorJob[];
+  const live = buildLive({ nodes: [gw, m], jobs, now, earnedUsd: null, fresh: true });
+  expect(live.machines.map((x) => x.node)).toEqual(["MACHINE1"]);
+  expect(live.totals.machines).toBe(1);
+  expect(live.buyers).toEqual([{ node: "GATEWAY1", label: "dev2 web gateway", jobs_1h: 1, value_1h_usd: 0.001 }]);
+});
