@@ -26,6 +26,7 @@ export interface FleetNode {
     settings?: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes: number | null; disk_all: boolean | null };
     effective?: { served_models: string[]; hosting: boolean | null; storage: boolean | null; disk_share_bytes: number | null };
     disk?: { free_bytes: number; total_bytes: number } | null;
+    net?: { down_bytes_per_s: number } | null;
     update_error?: { version: string; error: string; at: number } | null;
   } | null;
 }

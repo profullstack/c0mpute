@@ -276,6 +276,9 @@ pub async fn fetch_one(
             done = inflight.next() => {
                 let Some((peer, got, took)) = done else { break };
                 pending.done(&peer);
+                if let Ok(b) = &got {
+                    crate::link_speed::received(b.len());
+                }
                 match got {
                     Ok(bytes) if Hash::of(&bytes) == *hash => {
                         stats.finish(&peer, Some((took, bytes.len())), timeout);

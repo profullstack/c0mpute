@@ -830,6 +830,7 @@ async function fleetView() {
           h("dt", {}, "node id"), h("dd", { class: "mono" }, n.peer_id ?? n.node),
           h("dt", {}, "hardware"), h("dd", {}, [n.class, n.cores ? `${n.cores} cores` : null, n.ram_bytes ? `${gib(n.ram_bytes)} RAM` : null].filter(Boolean).join(", ") || "not reported yet"),
           h("dt", {}, "disk"), h("dd", {}, st?.disk ? `${gib(st.disk.free_bytes)} free of ${gib(st.disk.total_bytes)}` : "not reported yet", st?.effective?.disk_share_bytes != null ? `, shares up to ${gib(st.effective.disk_share_bytes)}` : ""),
+          st?.net ? [h("dt", {}, "download"), h("dd", {}, `at least ${((st.net.down_bytes_per_s * 8) / 1e6).toFixed(0)} Mbit/s`, h("span", { class: "dim" }, " (seen in its own transfers in the last day)"))] : null,
           h("dt", {}, "serves"), h("dd", {}, models.length ? models.join(", ") : "no models reported"),
           h("dt", {}, "hosting / storage"), h("dd", {}, `${setting(st?.effective?.hosting)} / ${setting(st?.effective?.storage)}`),
           h("dt", {}, "earned"), h("dd", {}, `24h ${usd(n.earned_usd.h24)} · 30d ${usd(n.earned_usd.d30)} · all time ${usd(n.earned_usd.all)}`, n.cost_usd_per_hour != null ? ` · costs ${usd(n.cost_usd_per_hour)}/h` : ""),

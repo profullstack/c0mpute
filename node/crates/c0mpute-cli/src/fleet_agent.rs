@@ -77,6 +77,8 @@ pub fn node_state() -> Value {
             "disk_share_bytes": eff.as_ref().and_then(|e| e.disk_share_bytes),
         },
         "disk": disk,
+        // Measured from real transfers, never probed; null until one was big enough.
+        "net": c0mpute_core::link_speed::down_bytes_per_s().map(|b| json!({"down_bytes_per_s": b})),
         "update_error": update_error,
     })
 }

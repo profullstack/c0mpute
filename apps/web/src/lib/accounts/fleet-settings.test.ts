@@ -201,6 +201,9 @@ describe("node state on the poll", () => {
     expect(f.state_at).not.toBeNull();
     expect(JSON.stringify(f.node_state)).not.toContain("junk");
     expect(cleanNodeState("nope")).toBeNull();
+    expect(cleanNodeState({ net: { down_bytes_per_s: 12_500_000, junk: 1 } })?.net).toEqual({ down_bytes_per_s: 12_500_000 });
+    expect(cleanNodeState({ net: { down_bytes_per_s: "fast" } })?.net).toBeNull();
+    expect(cleanNodeState({})?.net).toBeNull();
     expect(cleanNodeState({ disk: { free_bytes: -1, total_bytes: 5 } })?.disk).toBeNull();
     // unlink forgets it
     await runAction({ userId: env.u.id, actor: "test", action: "unlink", args: {}, targets: (await env.view()).nodes, fleet: env.fleet, accounts: env.accounts, earnings: env.earnings });
