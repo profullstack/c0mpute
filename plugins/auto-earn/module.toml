@@ -12,7 +12,7 @@
 [module]
 id          = "auto-earn"
 name        = "Auto Earn"
-version     = "0.3.219"
+version     = "0.3.220"
 kind        = "service"
 category    = "infrastructure"
 status      = "partial"
