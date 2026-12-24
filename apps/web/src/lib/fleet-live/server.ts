@@ -1,7 +1,7 @@
 import "server-only";
 import { fleetFor } from "../accounts/server";
 import { aggregatorUrls } from "../aggregators";
-import { balanceFor } from "../chat/server";
+import { balanceFor, cloudSql } from "../chat/server";
 import { cleanJob, type AggregatorJob } from "../earnings/store";
 import { buildLive, createLiveJobs, type Live } from "./live";
 
@@ -30,7 +30,24 @@ async function earnedFor(sub: string | null): Promise<number | null> {
   return usd;
 }
 
+/** Which account each buyer node is linked to (null: nobody), kept 10 minutes; the full peer id must match. */
+const owners = new Map<string, { at: number; user: string | null }>();
+async function lookUpOwners(peers: string[]): Promise<void> {
+  const now = Date.now();
+  const todo = peers.filter((p) => (owners.get(p)?.at ?? 0) < now - 600_000).slice(0, 200);
+  if (!todo.length) return;
+  try {
+    const rows = await cloudSql.all(`SELECT node, peer_id, user_id FROM fleet_node_meta WHERE node IN (${todo.map(() => "?").join(", ")})`, todo.map((p) => p.slice(-8)));
+    const linked = new Map(rows.filter((r) => r.peer_id).map((r) => [String(r.peer_id), String(r.user_id)]));
+    for (const p of todo) owners.set(p, { at: now, user: linked.get(p) ?? null });
+  } catch {
+    // No answer: these buyers stay "not looked up" and show as linked to nobody this time.
+  }
+}
+
 export async function liveFor(user: { id: string; coinpay_sub: string | null }, since?: number): Promise<Live> {
   const [{ nodes }, { jobs, fresh }, earnedUsd] = await Promise.all([fleetFor(user.id), liveJobs().read(), earnedFor(user.coinpay_sub)]);
-  return buildLive({ nodes, jobs, now: Date.now(), since, earnedUsd, fresh });
+  const mine = new Set(nodes.map((n) => n.node));
+  await lookUpOwners([...new Set(jobs.filter((j) => mine.has(j.node) && j.buyer).map((j) => j.buyer!))]);
+  return buildLive({ nodes, jobs, now: Date.now(), since, earnedUsd, fresh, userId: user.id, ownerOf: (p) => owners.get(p)?.user });
 }

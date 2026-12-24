@@ -31,10 +31,33 @@ describe("buildLive", () => {
     expect(live.totals.jobs_1h).toBe(3);
   });
 
-  test("who each job was for", () => {
-    expect(live.feed.map((j) => j.who.kind)).toEqual(["yours", "account", "chat"]);
-    expect(live.feed[1].who).toEqual({ kind: "account", peer: "zzzzzzzz" });
-    expect(live.by_who.find((w) => w.kind === "account")?.jobs).toBe(1);
+  test("with no owner looked up, another node is never called another account", () => {
+    expect(live.feed.map((j) => j.who.kind)).toEqual(["yours", "unlinked", "chat"]);
+    expect(live.feed[1].who).toEqual({ kind: "unlinked", peer: "zzzzzzzz" });
+  });
+
+  test("who each job was for, from the buyer's account link", () => {
+    const other = "12D3KooWsomeoneelse11111111111111111111111zzzzzzzz";
+    const gateway = "12D3KooWgateway1111111111111111111111111111gggggggg";
+    const myOther = "12D3KooWmyothernode1111111111111111111111111mmmmmmmm";
+    const owners: Record<string, string | null> = { [other]: "u_other", [gateway]: null, [myOther]: "u_me" };
+    const l = buildLive({
+      nodes: [a],
+      jobs: [
+        job("1", "aaaaaaaa", 1000, { buyer: other }),
+        job("2", "aaaaaaaa", 2000, { buyer: gateway, type: "infernet.inference" }),
+        job("3", "aaaaaaaa", 3000, { buyer: gateway, type: "crawl.fetch" }),
+        job("4", "aaaaaaaa", 4000, { buyer: myOther }),
+        job("5", "aaaaaaaa", 5000),
+      ],
+      now: NOW,
+      earnedUsd: null,
+      fresh: true,
+      userId: "u_me",
+      ownerOf: (p) => owners[p],
+    });
+    expect(l.feed.map((j) => j.who.kind)).toEqual(["account", "chat", "unlinked", "yours", "unknown"]);
+    expect(l.by_who.find((w) => w.kind === "account")?.jobs).toBe(1);
   });
 
   test("what each machine is doing", () => {
