@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { API_CORS, apiPreflight, withApiCors } from "./api-cors";
 
 describe("api cors", () => {
@@ -41,5 +43,19 @@ describe("api cors", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe("https://c0mpute.com/x");
     expect(res.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
+  // The c0mpute Fleet app calls these from its own origin: a handler exported
+  // without the wrapper, or a method the preflight leaves out, fails only there.
+  test("every fleet app route is wrapped and answers the preflight", () => {
+    for (const r of ["fleet", "fleet/actions", "fleet/audit", "fleet/alerts", "cli/device", "cli/token", "me"]) {
+      const src = readFileSync(join(import.meta.dir, "../../app/api/v1", r, "route.ts"), "utf8");
+      const methods = [...src.matchAll(/^export (?:const|async function|function) (GET|POST|PUT|DELETE|OPTIONS)\b.*$/gm)];
+      expect(methods.map((m) => m[1])).toContain("OPTIONS");
+      for (const m of methods.filter((x) => x[1] !== "OPTIONS")) {
+        expect(API_CORS["access-control-allow-methods"]).toContain(m[1]);
+        expect(src.slice(m.index, m.index! + 200)).toContain("withApiCors(");
+      }
+    }
   });
 });
