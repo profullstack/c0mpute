@@ -154,3 +154,13 @@ test("buying keys are not machines: kept out of the list and totals, counted as 
   expect(live.totals.machines).toBe(1);
   expect(live.buyers).toEqual([{ node: "GATEWAY1", label: "dev2 web gateway", jobs_1h: 1, value_1h_usd: 0.001 }]);
 });
+
+describe("cost and profit", () => {
+  test("a set cost wins; otherwise power from the hardware, nothing when offline", async () => {
+    const { costPerHour, POWER_USD_PER_KWH } = await import("./live");
+    expect(costPerHour({ cost_usd_per_hour: 0.0711, cores: 5, class: "gpu:nvidia", online: true })).toEqual({ usd: 0.0711, estimated: false });
+    expect(costPerHour({ cost_usd_per_hour: null, cores: 16, class: "cpu", online: true }).usd).toBeCloseTo((25 + 48) / 1000 * POWER_USD_PER_KWH, 9);
+    expect(costPerHour({ cost_usd_per_hour: null, cores: 20, class: "gpu:nvidia", online: true }).usd).toBeCloseTo((25 + 60 + 120) / 1000 * POWER_USD_PER_KWH, 9);
+    expect(costPerHour({ cost_usd_per_hour: null, cores: 16, class: "cpu", online: false })).toEqual({ usd: 0, estimated: true });
+  });
+});

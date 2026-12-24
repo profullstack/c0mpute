@@ -1,4 +1,5 @@
 import "server-only";
+import { MARKET_FEE_PCT } from "../market";
 import { fleetFor } from "../accounts/server";
 import { aggregatorUrls } from "../aggregators";
 import { balanceFor, cloudSql } from "../chat/server";
@@ -52,7 +53,9 @@ export async function liveFor(user: { id: string; coinpay_sub: string | null }, 
   const mine = new Set(nodes.map((n) => n.node));
   await lookUpOwners([...new Set(jobs.filter((j) => mine.has(j.node) && j.buyer).map((j) => j.buyer!))]);
   const ownerOf = (p: string) => owners.get(p)?.user;
-  const live = buildLive({ nodes, jobs, now: Date.now(), since, earnedUsd, fresh, userId: user.id, ownerOf });
+  const charged = await marketStore().chargedOn([...mine], Date.now() - 86_400_000).catch(() => null);
+  const realized24hUsd = charged == null ? null : charged * (1 - MARKET_FEE_PCT / 100);
+  const live = buildLive({ nodes, jobs, now: Date.now(), since, earnedUsd, realized24hUsd, fresh, userId: user.id, ownerOf });
   // How each job in the feed settled, and web fetch by buyer for the day. Both are extras: the page works without them.
   const market = marketStore();
   const [states, groups] = await Promise.all([

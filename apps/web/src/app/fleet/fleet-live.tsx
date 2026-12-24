@@ -29,7 +29,7 @@ type Machine = {
 };
 type Live = {
   now: number;
-  totals: { machines: number; online: number; working: number; paused: number; jobs_1h: number; value_1h_usd: number; jobs_24h: number; value_24h_usd: number };
+  totals: { machines: number; online: number; working: number; paused: number; jobs_1h: number; value_1h_usd: number; jobs_24h: number; value_24h_usd: number; cost_1h_usd: number; cost_24h_usd: number; cost_estimated: number; profit_estimate_24h_usd: number; realized_24h_usd: number | null; realized_profit_24h_usd: number | null };
   by_type: { type: string; jobs: number; value_usd: number; busy_s: number }[];
   by_who: { kind: Who["kind"]; jobs: number; value_usd: number }[];
   per_minute: { t: number; jobs: number }[];
@@ -51,6 +51,11 @@ const PAID: Record<Paid["state"], { text: string; tone: string }> = {
 };
 
 const EVERY_MS = 5_000;
+
+/** A profit or loss: "-$1.23" for a loss, "+$0.40" for a profit. */
+function signed(n: number): string {
+  return n < 0 ? `-${usd(-n)}` : `+${usd(n)}`;
+}
 
 function usd(n: number | null | undefined): string {
   const v = Number(n) || 0;
@@ -177,6 +182,9 @@ export function FleetLive() {
         <Tile k="machines working now" v={`${t.working} / ${t.machines}`} sub={`${t.online} online${t.paused ? `, ${t.paused} paused` : ""}`} />
         <Tile k="jobs in the last hour" v={t.jobs_1h.toLocaleString()} sub={`${t.jobs_24h.toLocaleString()} in 24 hours`} />
         <Tile k="job value, last hour" v={usd(t.value_1h_usd)} sub={`${usd(t.value_24h_usd)} in 24 hours. Agreed prices, not money`} dim />
+        <Tile k="cost, 24 hours" v={usd(t.cost_24h_usd)} sub={`${usd(t.cost_1h_usd)} an hour${t.cost_estimated ? `. ${t.cost_estimated} of ${t.online} machines estimated from hardware at $0.15/kWh; set real costs on /dashboard/earnings` : ""}`} dim />
+        <Tile k="profit or loss if paid, 24 hours" v={signed(t.profit_estimate_24h_usd)} sub="job value after the 5% fee, minus cost. An estimate, not money" dim />
+        <Tile k="realized profit or loss, 24 hours" v={t.realized_profit_24h_usd == null ? "?" : signed(t.realized_profit_24h_usd)} sub={t.realized_24h_usd == null ? "billing did not answer" : `${usd(t.realized_24h_usd)} really earned, minus cost`} />
         <Tile k="earned, yours to spend" v={live.earned_usd == null ? "?" : usd(live.earned_usd)} sub={live.earned_usd == null ? "billing did not answer" : "money from other people's jobs"} />
       </section>
 

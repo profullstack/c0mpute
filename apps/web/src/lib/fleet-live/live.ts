@@ -2,6 +2,7 @@
 // machines finished in the last hour, who it was for, and what each machine is
 // doing, from the status aggregators' live job lists (seconds old, where the
 // database copy is up to two minutes behind). No "server-only": tests import it.
+import { MARKET_FEE_PCT } from "../market";
 import type { FleetNode } from "../accounts/fleet";
 import type { AggregatorJob } from "../earnings/store";
 
@@ -70,6 +71,25 @@ export interface LiveMachine {
   busy_1h: number;
   jobs_24h: number;
   value_24h_usd: number;
+  /** What it costs to run, $/hour: the cost set for it, else a power estimate from its hardware. */
+  cost_1h_usd: number;
+  cost_estimated: boolean;
+}
+
+/** Electricity price behind the hardware estimate, $/kWh. */
+export const POWER_USD_PER_KWH = 0.15;
+
+/**
+ * A machine's running cost per hour. The cost the operator set (rent includes
+ * power) when there is one; otherwise an estimate of its power draw from its
+ * hardware (25 W base, 3 W a core, 120 W for a GPU) at POWER_USD_PER_KWH, and
+ * nothing for an offline machine that has no cost set.
+ */
+export function costPerHour(n: Pick<FleetNode, "cost_usd_per_hour" | "cores" | "class" | "online">): { usd: number; estimated: boolean } {
+  if (n.cost_usd_per_hour != null && Number.isFinite(n.cost_usd_per_hour)) return { usd: Math.max(0, n.cost_usd_per_hour), estimated: false };
+  if (!n.online) return { usd: 0, estimated: true };
+  const watts = 25 + 3 * (n.cores ?? 4) + (n.class?.startsWith("gpu") ? 120 : 0);
+  return { usd: (watts / 1000) * POWER_USD_PER_KWH, estimated: true };
 }
 
 /** A key the account buys jobs with (a gateway or worker's buyer identity), tagged `buyer`: not a machine. */
@@ -96,6 +116,17 @@ export interface Live {
     value_1h_usd: number;
     jobs_24h: number;
     value_24h_usd: number;
+    /** Running cost: per hour now, and that rate over a day. */
+    cost_1h_usd: number;
+    cost_24h_usd: number;
+    /** Machines whose cost is a hardware estimate, not one the operator set. */
+    cost_estimated: number;
+    /** If every job's agreed price were paid: job value after the market fee, minus cost (24 h). Not money. */
+    profit_estimate_24h_usd: number;
+    /** Money really earned in 24 h (charged auction jobs, after the fee); null when it could not be read. */
+    realized_24h_usd: number | null;
+    /** realized_24h_usd minus cost. */
+    realized_profit_24h_usd: number | null;
   };
   by_type: { type: string; jobs: number; value_usd: number; busy_s: number }[];
   by_who: { kind: Who["kind"]; jobs: number; value_usd: number }[];
@@ -170,6 +201,8 @@ export function buildLive(input: {
   now: number;
   since?: number;
   earnedUsd: number | null;
+  /** Money earned in the last 24 h after the fee (charged auction jobs); null when unknown. */
+  realized24hUsd?: number | null;
   fresh: boolean;
   userId?: string;
   ownerOf?: OwnerOf;
@@ -202,6 +235,7 @@ export function buildLive(input: {
     .map((n): LiveMachine => {
       const js = live.filter((j) => j.node === n.node);
       const last = js[0];
+      const cost = costPerHour(n);
       return {
         node: n.node,
         label: n.label,
@@ -220,6 +254,8 @@ export function buildLive(input: {
         busy_1h: Math.round((js.reduce((s, j) => s + j.busy_s, 0) / (LIVE_WINDOW_MS / 1000)) * 1000) / 1000,
         jobs_24h: n.jobs_24h,
         value_24h_usd: n.earned_usd.h24,
+        cost_1h_usd: round(cost.usd),
+        cost_estimated: cost.estimated,
       };
     })
     // Working first, then online, then by jobs in the hour.
@@ -243,6 +279,9 @@ export function buildLive(input: {
   const per_minute = Array.from({ length: Math.ceil((now - start) / minute) }, (_, i) => ({ t: start + i * minute, jobs: counts.get(start + i * minute) ?? 0 }));
 
   const since = input.since ?? 0;
+  const cost1h = machines.reduce((s, m) => s + m.cost_1h_usd, 0);
+  const value24h = machines.reduce((s, m) => s + m.value_24h_usd, 0);
+  const realized = input.realized24hUsd ?? null;
   return {
     now,
     window_ms: LIVE_WINDOW_MS,
@@ -255,6 +294,12 @@ export function buildLive(input: {
       value_1h_usd: round(live.reduce((s, j) => s + j.value_usd, 0)),
       jobs_24h: machines.reduce((s, m) => s + m.jobs_24h, 0),
       value_24h_usd: round(machines.reduce((s, m) => s + m.value_24h_usd, 0)),
+      cost_1h_usd: round(cost1h),
+      cost_24h_usd: round(cost1h * 24),
+      cost_estimated: machines.filter((m) => m.cost_estimated && m.cost_1h_usd > 0).length,
+      profit_estimate_24h_usd: round(value24h * (1 - MARKET_FEE_PCT / 100) - cost1h * 24),
+      realized_24h_usd: realized == null ? null : round(realized),
+      realized_profit_24h_usd: realized == null ? null : round(realized - cost1h * 24),
     },
     by_type: group((j) => j.type).map(({ k, ...g }) => ({ type: k, ...g })),
     by_who: group((j) => j.who.kind).map(({ k, jobs, value_usd }) => ({ kind: k, jobs, value_usd })),
