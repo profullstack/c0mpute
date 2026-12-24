@@ -58,7 +58,9 @@ function evaluate(wsUrl, expression) {
       if (msg.id !== 1) return;
       clearTimeout(timer);
       ws.close();
-      if (msg.result?.exceptionDetails) reject(new Error(msg.result.exceptionDetails.exception?.description ?? "the renderer threw"));
+      // The page was replaced while we asked (it was still loading): nothing ran, so ask again.
+      if (msg.error) reject(Object.assign(new Error(msg.error.message), { retry: true }));
+      else if (msg.result?.exceptionDetails) reject(new Error(msg.result.exceptionDetails.exception?.description ?? "the renderer threw"));
       else resolve(msg.result.result.value);
     };
   });
@@ -91,7 +93,15 @@ const IN_RENDERER = `(async () => {
 })()`;
 
 try {
-  const r = await evaluate(await rendererTarget(), IN_RENDERER);
+  let r;
+  for (let i = 0; !r; i++) {
+    try {
+      r = await evaluate(await rendererTarget(), IN_RENDERER);
+    } catch (e) {
+      if (!e.retry || i >= 5) throw e;
+      await sleep(1000);
+    }
+  }
   for (const s of ["Fleet", "Set up this machine", "Sign in", "When it shares", "Limits", "Keep it running"]) check(r.text.includes(s), `the Fleet tab shows "${s}"`);
   check(r.before.rules.notOnBattery === false && r.before.state.held === false, "rules start off and hold nothing");
   check(r.saved.rules.notOnBattery === true && r.saved.rules.schedule.from === "09:00" && r.saved.rules.idleOnly.minutes === 240, "rules:set saves cleaned rules");
