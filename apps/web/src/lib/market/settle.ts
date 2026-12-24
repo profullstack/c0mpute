@@ -128,6 +128,19 @@ export function createMarketStore(sql: Sql) {
       const [r] = await sql.all(`SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM market_usage WHERE buyer_user = ? AND state = 1 AND at >= ?`, [buyerUser, since]);
       return Number(r?.usd ?? 0);
     },
+    /** What each buyer account was charged per hour since `since`, with its CoinPay sub so the caller can tell our own accounts. */
+    async chargedByHour(since = 0): Promise<{ hour: number; coinpay_sub: string | null; jobs: number; usd: number }[]> {
+      await init();
+      return (
+        await sql.all(
+          `SELECT m.hour AS hour, u.coinpay_sub AS coinpay_sub, m.jobs AS jobs, m.usd AS usd
+             FROM (SELECT at / 3600000 AS hour, buyer_user, COUNT(*) AS jobs, SUM(cost_usd) AS usd
+                     FROM market_usage WHERE state = ? AND at >= ? GROUP BY at / 3600000, buyer_user) m
+             LEFT JOIN chat_users u ON u.id = m.buyer_user`,
+          [CHARGED, statsSince(since)],
+        )
+      ).map((r) => ({ hour: Number(r.hour), coinpay_sub: r.coinpay_sub == null ? null : String(r.coinpay_sub), jobs: Number(r.jobs) || 0, usd: Number(r.usd) || 0 }));
+    },
     /** Totals since `since`, for the public pages: what was paid, and what closed unpaid. */
     async totals(since = 0) {
       await init();
