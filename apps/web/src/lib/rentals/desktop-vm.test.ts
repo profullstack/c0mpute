@@ -70,18 +70,19 @@ describe("picking a desktop", () => {
     await s.poll(KVM, { desktops: ["xfce", "kde"] });
     expect((await s.svc.desktopStatus(buyer)).desktops).toEqual(["xfce", "kde"]);
     const r = await s.svc.create(buyer, { kind: "desktop", desktop: "kde", minutes: 30 });
-    expect(r).toMatchObject({ desktop_env: "kde", vm: true, sudo: true, user: "anthony", status: "pending" });
+    const user = r.user;
+    expect(r).toMatchObject({ desktop_env: "kde", vm: true, sudo: true, user: expect.stringMatching(/^c0[a-z0-9]{6}$/), status: "pending" });
     // The host with no VM desktops polls first and gets nothing.
     expect((await s.poll(PLAIN)).rentals).toEqual([]);
     const got = (await s.poll(KVM, { desktops: ["xfce", "kde"] })).rentals;
     expect(got).toHaveLength(1);
-    expect(got[0]).toMatchObject({ id: r.id, kind: "desktop", action: "run", desktop: "kde", user: "anthony" });
+    expect(got[0]).toMatchObject({ id: r.id, kind: "desktop", action: "run", desktop: "kde", user });
     expect(typeof got[0]!.password).toBe("string");
     await s.poll(KVM, { desktops: ["xfce", "kde"], rentals: [{ id: r.id, status: "running" }] });
     const up = await s.svc.get(buyer, r.id);
     expect(up.status).toBe("running");
     expect(up.connect).toContain("https://c0mpute.com/desktop#d=");
-    expect(up.user).toBe("anthony");
+    expect(up.user).toBe(user);
   });
 
   test("no host has that desktop: refused at once with what is on offer, nothing queued", async () => {

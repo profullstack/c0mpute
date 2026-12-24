@@ -86,6 +86,9 @@ export const RENTALS_MIGRATIONS = [
   `ALTER TABLE rent_hosts ADD COLUMN desktops TEXT NOT NULL DEFAULT ''`,
   // Whether peers can dial the host directly (1), only through a relay (0), or unknown (null), issue #799.
   `ALTER TABLE rent_hosts ADD COLUMN direct INTEGER`,
+  // Where the login details go when the rental is up, and when they went.
+  `ALTER TABLE rentals ADD COLUMN notify_email TEXT`,
+  `ALTER TABLE rentals ADD COLUMN notified_at TEXT`,
 ];
 
 /** w3bs: a W3BS OS box, the shell contract on the w3bs.org/os:shell image. */
@@ -132,8 +135,12 @@ export type Rental = {
   extensions: string | null;
   /** VM desktops (DIP 0049): "xfce", "kde" or "gnome"; null is the container desktop. */
   desktop: string | null;
-  /** VM desktops: the renter's user name in the VM (passwordless sudo). */
+  /** The renter's user name on the box: random for each rental (shells, Macs, VM desktops). */
   vm_user: string | null;
+  /** The address the renter gave for the login details (null: their confirmed alert address, if any). */
+  notify_email: string | null;
+  /** When the login details were emailed (null: not yet). */
+  notified_at: string | null;
   ssh_key: string | null;
   password: string | null;
   host_peer: string | null;
@@ -169,6 +176,8 @@ const toRental = (r: Row): Rental => ({
   extensions: s(r.extensions),
   desktop: s(r.desktop),
   vm_user: s(r.vm_user),
+  notify_email: s(r.notify_email),
+  notified_at: s(r.notified_at),
   ssh_key: s(r.ssh_key),
   password: s(r.password),
   host_peer: s(r.host_peer),
@@ -182,7 +191,7 @@ const toRental = (r: Row): Rental => ({
   updated_at: String(r.updated_at),
 });
 
-const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "usd_per_hour", "max_usd_per_hour", "free_minutes", "ip_bucket", "egress", "price_usd_per_day", "terms", "extensions", "desktop", "vm_user", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
+const COLS = ["user_id", "coinpay_sub", "kind", "status", "days", "days_paid", "charged_usd", "minutes", "minutes_paid", "usd_per_hour", "max_usd_per_hour", "free_minutes", "ip_bucket", "egress", "price_usd_per_day", "terms", "extensions", "desktop", "vm_user", "notify_email", "notified_at", "ssh_key", "password", "host_peer", "address", "error", "created_at", "assigned_at", "started_at", "expires_at", "ended_at", "updated_at"] as const;
 
 export type RentHost = { peer: string; ready: boolean; kinds: string[]; free: number; mac_free: number; seen_at: string; /** Asking price for a desktop, USD per hour (null: the default). */ desktop_usd_per_hour?: number | null; /** One of ours: listed in C0MPUTE_RENT_HOSTS or linked to one of our accounts. */ house?: boolean; /** VM desktops ready on it (DIP 0049). */ desktops?: string[]; /** Dialable directly (true), only through a relay (false), unknown (null): issue #799. */ direct?: boolean | null };
 

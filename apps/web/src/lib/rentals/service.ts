@@ -137,6 +137,18 @@ export const RESERVED_USERS = new Set([
  * letters, digits, _ or -, at most 32, not a reserved account), else `c0-` and six
  * characters of their account id. Never the host owner's account, never shared.
  */
+/**
+ * A user name for one rental: `c0` and six random letters and digits. Random, so
+ * no two renters share a name and the host never learns who rented the box.
+ */
+export function rentalUser(): string {
+  const abc = "abcdefghijklmnopqrstuvwxyz0123456789";
+  return "c0" + Array.from(randomBytes(6), (b) => abc[b % abc.length]).join("");
+}
+/** An address for the login details: one plain address, at most 254 characters. */
+export function validNotifyEmail(v: unknown): v is string {
+  return typeof v === "string" && v.length <= 254 && /^[^\s@<>(),;:"]{1,64}@[a-z0-9.-]+\.[a-z]{2,}$/i.test(v.trim()) && !v.includes("..");
+}
 export function vmUser(name: string | null | undefined, userId: string): string {
   const clean = (name ?? "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
   if (/^[a-z]/.test(clean) && !RESERVED_USERS.has(clean)) return clean;
@@ -268,6 +280,11 @@ export type RentalsDeps = {
    * linked, so the Mac's owner is known and credited.
    */
   peerOwner?: (peer: string) => Promise<string | null>;
+  /**
+   * Email the renter their login details once the rental is up: the random user name,
+   * the password, the address and how to connect. Called once per rental (notified_at).
+   */
+  notifyRunning?: (r: Rental, details: RentalView) => Promise<void>;
   /**
    * True when this node is linked (`c0mpute node link`) to one of our own (admin) accounts.
    * Such a node is a house host without being listed in C0MPUTE_RENT_HOSTS, so setting up a
@@ -713,6 +730,9 @@ export function createRentalsService(d: RentalsDeps) {
   return {
     async create(user: Buyer, body: unknown): Promise<RentalView> {
       const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+      if (b.email !== undefined && b.email !== null && b.email !== "" && !validNotifyEmail(b.email)) {
+        throw new RentalError(400, "bad_request", "email: one email address, where the login details are sent when the box is up");
+      }
       const kind = b.kind;
       // A desktop can start on today's free minutes with no CoinPay account (DIP 0048); it is checked below.
       if (!user.coinpay_sub && kind !== "desktop") throw new RentalError(402, "no_account", "rentals are paid from your c0mpute balance: sign in with CoinPay first", { top_up_url: d.topUpUrl });
@@ -815,8 +835,10 @@ export function createRentalsService(d: RentalsDeps) {
         terms: mac ? `${MAC_TERMS_VERSION}:${t}` : null,
         extensions: extensions && (extensions.on.length || extensions.off.length) ? JSON.stringify(extensions) : null,
         desktop: flavor ?? null,
-        // The renter's own user name wherever they log in: VM desktops, Macs and shells.
-        vm_user: flavor || mac || sshKind(kind) ? vmUser(user.name, user.id) : null,
+        // A random user name of the renter's own wherever they log in: VM desktops, Macs and shells.
+        vm_user: flavor || mac || sshKind(kind) ? rentalUser() : null,
+        notify_email: validNotifyEmail(b.email) ? (b.email as string).trim().toLowerCase() : null,
+        notified_at: null,
         host_peer: null,
         address: null,
         error: null,
@@ -1046,6 +1068,17 @@ export function createRentalsService(d: RentalsDeps) {
             free--;
             if (p.kind === "mac") macFree--;
           }
+        }
+      }
+      // Rentals of this host that came up since the last poll: send the login details, once.
+      if (d.notifyRunning) {
+        for (const r of await d.store.forHost(peer)) {
+          if (r.status !== "running" || r.notified_at) continue;
+          const marked = await d.store.update(r.id, { notified_at: iso(t) }, ["running"]);
+          if (!marked?.notified_at) continue;
+          await d.notifyRunning(marked, view(marked)).catch(() => {
+            // The details are on the renter's rentals page too; a failed email does not stop the rental.
+          });
         }
       }
       const out: Desired[] = [];

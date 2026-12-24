@@ -66,6 +66,8 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
   const [deskEnvs, setDeskEnvs] = useState<string[]>([]);
   const [key, setKey] = useState("");
   const [sla, setSla] = useState(false);
+  // Where the login details are emailed when the box is up (empty: the confirmed alert address, if any).
+  const [email, setEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<ApiError | null>(null);
 
@@ -193,6 +195,12 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
             </span>
           </label>
         )}
+        {!browser && (
+          <label className="block text-sm space-y-1">
+            <span>email for the login details (optional): we send the user name, password, address and how to connect when it is up</span>
+            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" placeholder="you@example.com" className="w-full bg-transparent border border-[var(--color-rule)] px-2 py-1" />
+          </label>
+        )}
         {sshKind(kind) && (
           <label className="block text-sm space-y-1">
             <span>your SSH public key (the contents of ~/.ssh/id_ed25519.pub)</span>
@@ -217,7 +225,7 @@ export function RentPanel(p: { kind?: Kind; price: number; prices?: Partial<Reco
           <button
             className={btn}
             disabled={busy || (sshKind(kind) && !key.trim()) || (mac && !sla)}
-            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : desk ? { kind, minutes: deskMinutes, ...(deskEnvs.includes(deskEnv) ? { desktop: deskEnv } : {}) } : { kind, days, ...(sshKind(kind) ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}) })}
+            onClick={() => call("/api/v1/rentals", browser ? { kind, minutes } : desk ? { kind, minutes: deskMinutes, ...(deskEnvs.includes(deskEnv) ? { desktop: deskEnv } : {}), ...(email.trim() ? { email: email.trim() } : {}) } : { kind, days, ...(sshKind(kind) ? { ssh_key: key.trim() } : {}), ...(mac ? { accept_apple_sla: true } : {}), ...(email.trim() ? { email: email.trim() } : {}) })}
           >
             {busy ? "working…" : browser ? `start a browser (up to $${cap})` : desk ? "start a desktop" : `rent a ${label(kind)} for $${total}`}
           </button>
