@@ -350,6 +350,17 @@ pub enum FleetCmd {
         #[arg(long)]
         json: bool,
     },
+    /// The peer ids of your verified nodes on one line, comma separated: run a
+    /// job on your own machines with `--workers "$(c0mpute fleet peers)"`. A
+    /// job your own node serves is settled free (no charge, no fee).
+    Peers {
+        /// Only nodes with this tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Include nodes that are offline right now.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Preview model coverage and rolling maintenance batches. Sends no worker commands.
     Plan(TargetArgs),
     /// Stop bidding on new jobs (running jobs finish). Queued; runs on the node's next poll.
@@ -708,6 +719,24 @@ pub(crate) async fn api(method: reqwest::Method, path: &str, body: Option<Value>
     Ok(v)
 }
 
+/// Peer ids of the account's verified nodes in a `GET /api/v1/fleet` answer:
+/// the nodes whose identity key signed the link, so the id is theirs. Only
+/// online ones unless `offline` is set.
+fn own_peer_ids(fleet: &Value, offline: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in fleet["nodes"].as_array().map(Vec::as_slice).unwrap_or_default() {
+        if n["verified"].as_bool() != Some(true) || (!offline && n["online"].as_bool() != Some(true)) {
+            continue;
+        }
+        if let Some(p) = n["peer_id"].as_str().filter(|p| !p.is_empty()) {
+            if !out.iter().any(|x| x == p) {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn usd(v: &Value) -> String {
     format!("${:.4}", v.as_f64().unwrap_or(0.0))
 }
@@ -846,6 +875,19 @@ pub async fn fleet(cmd: FleetCmd) -> Result<()> {
             let key = node.trim().chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>();
             let n = v["nodes"].as_array().and_then(|a| a.iter().find(|n| n["node"].as_str() == Some(key.as_str())).cloned()).ok_or_else(|| anyhow!("not one of your nodes: {node}"))?;
             println!("{}", if json { serde_json::to_string_pretty(&n)? } else { serde_json::to_string_pretty(&n)? });
+            Ok(())
+        }
+        FleetCmd::Peers { tag, offline } => {
+            let path = match &tag {
+                Some(t) => format!("/api/v1/fleet?tag={}", urlencode(t)),
+                None => "/api/v1/fleet".into(),
+            };
+            let v = api(Method::GET, &path, None).await?;
+            let peers = own_peer_ids(&v, offline);
+            if peers.is_empty() {
+                bail!("no verified node of yours is {}: link one with `c0mpute node link` (see `c0mpute fleet ls`)", if offline { "linked" } else { "online" });
+            }
+            println!("{}", peers.join(","));
             Ok(())
         }
         FleetCmd::Plan(a) => {
@@ -1006,6 +1048,20 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_peer_ids_are_verified_and_online() {
+        let fleet = serde_json::json!({"nodes": [
+            {"node": "aaaaaaaa", "peer_id": "12D3KooWa", "verified": true, "online": true},
+            {"node": "bbbbbbbb", "peer_id": "12D3KooWb", "verified": true, "online": false},
+            {"node": "cccccccc", "peer_id": "12D3KooWc", "verified": false, "online": true},
+            {"node": "dddddddd", "peer_id": null, "verified": true, "online": true},
+            {"node": "aaaaaaaa", "peer_id": "12D3KooWa", "verified": true, "online": true},
+        ]});
+        assert_eq!(own_peer_ids(&fleet, false), vec!["12D3KooWa".to_string()]);
+        assert_eq!(own_peer_ids(&fleet, true), vec!["12D3KooWa".to_string(), "12D3KooWb".to_string()]);
+        assert!(own_peer_ids(&serde_json::json!({}), true).is_empty());
+    }
 
     #[test]
     fn link_message_matches_the_site() {
