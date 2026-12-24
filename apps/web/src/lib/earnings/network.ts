@@ -65,6 +65,9 @@ export interface MarketTotals {
   /** Jobs an account bought from its own nodes: out and back in, net zero. */
   own_usd: number;
   own_jobs: number;
+  /** Our own traffic (house accounts and buyers): free on purpose. */
+  house_usd?: number;
+  house_jobs?: number;
   /** Filed, not settled yet. */
   open_usd: number;
   open_jobs: number;
@@ -85,6 +88,8 @@ export interface MoneyFlow {
   jobs: number;
   own_usd: number;
   own_jobs: number;
+  house_usd: number;
+  house_jobs: number;
   unsettled_usd: number;
   unsettled_jobs: number;
 }
@@ -143,6 +148,8 @@ export function moneyFlow(e: Pick<NetworkEarnings, "infernet" | "market"> | null
     jobs: l.jobs,
     own_usd: m?.own_usd ?? 0,
     own_jobs: m?.own_jobs ?? 0,
+    house_usd: m?.house_usd ?? 0,
+    house_jobs: m?.house_jobs ?? 0,
     unsettled_usd: round((m?.unpaid_usd ?? 0) + (m?.open_usd ?? 0)),
     unsettled_jobs: (m?.unpaid_jobs ?? 0) + (m?.open_jobs ?? 0),
   };

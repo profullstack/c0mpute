@@ -43,8 +43,9 @@ export default async function StatusPage() {
         {
           label: "Agreed, not settled",
           value: usd(all.unsettled_usd),
-          note: `${all.unsettled_jobs.toLocaleString()} jobs · nobody was charged and nobody was paid, mostly because the buyer's node is not linked to an account`,
+          note: `${all.unsettled_jobs.toLocaleString()} jobs · outside buyers who could not be charged · nodes now skip such buyers`,
         },
+        { label: "House traffic", value: usd(all.house_usd), note: `${all.house_jobs.toLocaleString()} jobs our own crawler and site bought · free on purpose, not money` },
         { label: "Own-node trades", value: usd(all.own_usd), note: `${all.own_jobs.toLocaleString()} jobs an account bought from its own nodes · same money out and back in, not counted as earned` },
       ]
     : [];

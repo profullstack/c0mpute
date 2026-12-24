@@ -248,6 +248,12 @@ pub fn run_worker_subscriber_with_load(
                     debug!(job_id = %offer.job_id, left_secs = left.as_secs(), "dispatch: recent jobs failed here, backing off");
                     continue;
                 }
+                // The buyer cannot be charged for this job (no account, or no
+                // money): do not work for it. See `payable`.
+                if !crate::payable::may_bid(&offer, &our_peer_id) {
+                    debug!(job_id = %offer.job_id, buyer = %offer.buyer_peer_id, "dispatch: buyer cannot pay for this job, not bidding");
+                    continue;
+                }
                 // Another process runs this identity and is newer: let it
                 // take the work, so no job is split between the two.
                 crate::twin::log_resume_if_cleared(net.instance_id(), &mut twin_yielding);

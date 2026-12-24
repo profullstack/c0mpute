@@ -10,6 +10,7 @@
 // Operators say which nodes are theirs (operator_nodes) and what a node costs
 // them to run; the dashboard prices spend from that ($0 when unset).
 
+import { statsSince } from "./stats-from";
 import type { Row, Sql } from "../chat/store";
 
 export const EARNINGS_SCHEMA = [
@@ -248,7 +249,7 @@ export function createEarningsStore(sql: Sql) {
         `SELECT node, type, (completed_at / ?) AS bucket, COUNT(*) AS jobs, SUM(busy_s) AS busy_s, SUM(paid_usd) AS paid_usd
            FROM node_jobs WHERE completed_at >= ? ${where}
           GROUP BY node, type, bucket`,
-        [bucketMs, sinceMs, ...(nodes ?? [])],
+        [bucketMs, statsSince(sinceMs), ...(nodes ?? [])],
       );
       return rows.map((r) => ({
         node: String(r.node),
@@ -274,7 +275,7 @@ export function createEarningsStore(sql: Sql) {
       const not = excludeTypes.length ? `AND type NOT IN (${excludeTypes.map(() => "?").join(", ")})` : "";
       const rows = await sql.all(
         `SELECT node, COUNT(*) AS jobs, SUM(paid_usd) AS paid_usd FROM node_jobs WHERE completed_at >= ? ${not} GROUP BY node`,
-        [sinceMs, ...excludeTypes],
+        [statsSince(sinceMs), ...excludeTypes],
       );
       return rows.map((r) => ({ node: String(r.node), jobs: Number(r.jobs) || 0, paid_usd: Number(r.paid_usd) || 0 }));
     },
@@ -285,7 +286,7 @@ export function createEarningsStore(sql: Sql) {
       const rows = await sql.all(
         `SELECT node, type, COUNT(*) AS jobs, SUM(busy_s) AS busy_s, SUM(paid_usd) AS paid_usd
            FROM node_jobs WHERE completed_at >= ? GROUP BY node, type`,
-        [sinceMs],
+        [statsSince(sinceMs)],
       );
       return rows.map((r) => ({
         node: String(r.node),
@@ -305,7 +306,7 @@ export function createEarningsStore(sql: Sql) {
         const rows = await sql.all(
           `SELECT node, COUNT(*) AS jobs, SUM(paid_usd) AS paid_usd FROM node_jobs
             WHERE completed_at >= ? AND node IN (${chunk.map(() => "?").join(", ")}) GROUP BY node`,
-          [sinceMs, ...chunk],
+          [statsSince(sinceMs), ...chunk],
         );
         for (const r of rows) out.set(String(r.node), { jobs: Number(r.jobs) || 0, paid_usd: Number(r.paid_usd) || 0 });
       }

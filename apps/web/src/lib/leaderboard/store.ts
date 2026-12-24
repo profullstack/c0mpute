@@ -5,6 +5,7 @@
 //    shipped (chat runs themselves are deleted an hour after they finish).
 //  - leaderboard_optout: accounts that asked to be left off /leaderboard.
 // Written against the two-method Sql interface so tests run on bun:sqlite.
+import { statsSince } from "../earnings/stats-from";
 import type { Sql } from "../chat/store";
 import { cleanLabel } from "./anon";
 
@@ -136,7 +137,7 @@ export async function nodeWindowStats(
             SUM(CASE WHEN type IN (${inList}) THEN 0 ELSE paid_usd END) AS native_paid_usd,
             COUNT(DISTINCT completed_at / 86400000) AS active_days
        FROM node_jobs WHERE completed_at >= ? GROUP BY node`,
-    [...settledElsewhere, ...settledElsewhere, sinceMs],
+    [...settledElsewhere, ...settledElsewhere, statsSince(sinceMs)],
   );
   return rows.map((r) => ({
     node: String(r.node),
