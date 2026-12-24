@@ -92,7 +92,7 @@ const IN_RENDERER = `(async () => {
 
 try {
   const r = await evaluate(await rendererTarget(), IN_RENDERER);
-  for (const s of ["Fleet", "Set up this machine", "Sign in", "When it shares", "Keep it running"]) check(r.text.includes(s), `the Fleet tab shows "${s}"`);
+  for (const s of ["Fleet", "Set up this machine", "Sign in", "When it shares", "Limits", "Keep it running"]) check(r.text.includes(s), `the Fleet tab shows "${s}"`);
   check(r.before.rules.notOnBattery === false && r.before.state.held === false, "rules start off and hold nothing");
   check(r.saved.rules.notOnBattery === true && r.saved.rules.schedule.from === "09:00" && r.saved.rules.idleOnly.minutes === 240, "rules:set saves cleaned rules");
   check(Array.isArray(r.profiles) && r.profiles.length === 1 && r.profiles[0].name === "smoke" && r.profiles[0].hosting === false && !("bogus" in r.profiles[0]), "fleet:saveProfile keeps a cleaned profile");

@@ -20,7 +20,7 @@ export interface Settings {
   /** `c0mpute chat connect hosting --name <node>` kept running. */
   connectHosting: { enabled: boolean; name: string };
   /** Worker start flags the Node tab uses. */
-  worker: { noStorage: boolean; noHosting: boolean; private: boolean; roles: string };
+  worker: { noStorage: boolean; noHosting: boolean; private: boolean; roles: string; cpuThreads: number; gpus: string };
   /** Media job ids seen in the chat, to keep polling across restarts. */
   mediaJobs: { kind: string; id: string; at: number }[];
   /** When this machine may take new work (schedule, only while idle, not on battery). */
@@ -44,7 +44,7 @@ export const DEFAULT_SETTINGS: Settings = {
   shellEnabled: false,
   agentModel: "",
   connectHosting: { enabled: false, name: "" },
-  worker: { noStorage: false, noHosting: false, private: false, roles: "" },
+  worker: { noStorage: false, noHosting: false, private: false, roles: "", cpuThreads: 0, gpus: "" },
   mediaJobs: [],
   rules: DEFAULT_RULES,
   rulesHold: { held: false, reason: "", how: null },

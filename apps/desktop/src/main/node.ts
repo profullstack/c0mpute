@@ -53,6 +53,29 @@ export function workerStartArgs(o: { roles?: string; noStorage?: boolean; noHost
   return args;
 }
 
+/**
+ * Limits the worker reads from its environment when this app starts it:
+ * CPU threads one job may use (the node's default is half the machine) and
+ * which GPUs it may see, by index. Empty or 0 leaves the node's own default.
+ * They hold for a worker started here; one run as a service has its own
+ * environment (set them in its unit).
+ */
+export function workerStartEnv(o: { cpuThreads?: number; gpus?: string }): Record<string, string> {
+  const env: Record<string, string> = {};
+  const threads = Math.floor(Number(o.cpuThreads));
+  if (Number.isFinite(threads) && threads >= 1 && threads <= 1024) env.C0MPUTE_JOB_CPU_THREADS = String(threads);
+  const gpus = cleanGpuList(o.gpus ?? "");
+  if (gpus) env.CUDA_VISIBLE_DEVICES = gpus;
+  return env;
+}
+
+/** "0, 2" to "0,2"; anything that is not a list of GPU indexes to "". */
+export function cleanGpuList(raw: string): string {
+  const parts = String(raw).split(/[\s,]+/).filter(Boolean);
+  if (!parts.length || !parts.every((p) => /^\d{1,2}$/.test(p))) return "";
+  return [...new Set(parts.map((p) => String(Number(p))))].join(",");
+}
+
 /** Last `bytes` of a file as lines. */
 export function tailFile(path: string, bytes = 64 * 1024): string[] {
   let fd: number;
@@ -81,8 +104,8 @@ export class NodeManager {
     return this.cli.json<NodeStatus>(["status", "--json"]);
   }
 
-  async start(o: Parameters<typeof workerStartArgs>[0]) {
-    const r = await this.cli.run(workerStartArgs(o), { timeoutMs: 120_000 });
+  async start(o: Parameters<typeof workerStartArgs>[0] & Parameters<typeof workerStartEnv>[0]) {
+    const r = await this.cli.run(workerStartArgs(o), { timeoutMs: 120_000, env: workerStartEnv(o) });
     if (r.code !== 0) throw new Error(cliError(r) || `worker start exited ${r.code}`);
     return cliOutput(r);
   }

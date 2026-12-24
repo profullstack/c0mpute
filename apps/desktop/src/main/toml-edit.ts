@@ -156,6 +156,10 @@ export interface NodeSettings {
   recipientEmail: string;
   payoutWallet: string;
   payoutCoin: string;
+  /** `[inference] min_free_ram_gb`: chat is served only while this much RAM is free. */
+  keepFreeRamGb: number;
+  /** `[inference] max_concurrent`: chat answers at once; 0 leaves it to the node. */
+  maxChats: number;
 }
 
 export function readNodeSettings(cfg: Record<string, unknown>): NodeSettings {
@@ -164,6 +168,7 @@ export function readNodeSettings(cfg: Record<string, unknown>): NodeSettings {
   const coinpay = (payments.coinpay as Record<string, unknown> | undefined) ?? {};
   const bool = (v: unknown, d: boolean) => (typeof v === "boolean" ? v : d);
   const str = (v: unknown, d: string) => (typeof v === "string" ? v : d);
+  const int = (v: unknown, d: number) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : d);
   return {
     storage: bool(sec("storage").enabled, true),
     hosting: bool(sec("hosting").enabled, true),
@@ -176,6 +181,8 @@ export function readNodeSettings(cfg: Record<string, unknown>): NodeSettings {
     recipientEmail: str(coinpay.recipient_email, ""),
     payoutWallet: str(sec("hosting").payout_wallet, ""),
     payoutCoin: str(sec("hosting").payout_coin, ""),
+    keepFreeRamGb: int(sec("inference").min_free_ram_gb, 4),
+    maxChats: int(sec("inference").max_concurrent, 0),
   };
 }
 
@@ -209,6 +216,14 @@ export function applyNodeSettings(text: string, s: Partial<NodeSettings>): strin
     t = s.payoutWallet ? setTomlValue(t, "hosting", "payout_wallet", s.payoutWallet.trim()) : unsetTomlValue(t, "hosting", "payout_wallet");
   }
   if (s.payoutCoin !== undefined && s.payoutCoin) t = setTomlValue(t, "hosting", "payout_coin", s.payoutCoin.trim());
+  if (s.keepFreeRamGb !== undefined) {
+    if (!Number.isInteger(s.keepFreeRamGb) || s.keepFreeRamGb < 0 || s.keepFreeRamGb > 4096) throw new Error("RAM to keep free: a whole number of GB from 0 to 4096");
+    t = setTomlValue(t, "inference", "min_free_ram_gb", s.keepFreeRamGb);
+  }
+  if (s.maxChats !== undefined) {
+    if (!Number.isInteger(s.maxChats) || s.maxChats < 0 || s.maxChats > 256) throw new Error("chats at once: a whole number from 1 to 256, or 0 for the node's own choice");
+    t = s.maxChats ? setTomlValue(t, "inference", "max_concurrent", s.maxChats) : unsetTomlValue(t, "inference", "max_concurrent");
+  }
   const check = checkConfigText(t);
   if (!check.ok) throw new Error(check.error);
   return t;

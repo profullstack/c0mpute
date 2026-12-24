@@ -123,4 +123,19 @@ describe("node settings form", () => {
   test("bad gateway bind is refused", () => {
     expect(() => applyNodeSettings(CONFIG, { gatewayBind: "not a bind" })).toThrow();
   });
+
+  test("inference limits: RAM to keep free and chats at once", () => {
+    expect(readNodeSettings({})).toMatchObject({ keepFreeRamGb: 4, maxChats: 0 });
+    expect(readNodeSettings({ inference: { min_free_ram_gb: 16, max_concurrent: 2 } })).toMatchObject({ keepFreeRamGb: 16, maxChats: 2 });
+    let t = applyNodeSettings("[storage]\nenabled = true\n", { keepFreeRamGb: 12, maxChats: 3 });
+    expect(t).toContain("[inference]");
+    expect(t).toContain("min_free_ram_gb = 12");
+    expect(t).toContain("max_concurrent = 3");
+    // 0 chats hands the choice back to the node; 0 GB is a real value.
+    t = applyNodeSettings(t, { keepFreeRamGb: 0, maxChats: 0 });
+    expect(t).toContain("min_free_ram_gb = 0");
+    expect(t).not.toContain("max_concurrent");
+    expect(() => applyNodeSettings("", { keepFreeRamGb: 1.5 })).toThrow("whole number");
+    expect(() => applyNodeSettings("", { maxChats: 999 })).toThrow("chats at once");
+  });
 });
