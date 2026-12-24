@@ -210,8 +210,6 @@ impl WorkerLoad {
         }
     }
 
-    /// Fold a completed job's wall time into the average (weight 0.3 on the
-    /// newest, so one outlier does not swing the quote).
     /// True when no job was measured within `within` (or none since start):
     /// the average may describe a slowness that is long gone.
     pub fn estimate_stale(&self, within: Duration) -> bool {
@@ -223,7 +221,12 @@ impl WorkerLoad {
         at == 0 || now.saturating_sub(at) > within.as_millis() as u64
     }
 
+    /// Fold a completed job's wall time into the average (weight 0.3 on the
+    /// newest, so one outlier does not swing the quote). A faster job than a
+    /// stale average replaces it: a node that quotes an old slow time wins
+    /// too rarely for the average to come down by thirds.
     pub fn record_job(&self, took: Duration) {
+        let stale = self.estimate_stale(crate::dispatch::STALE_ESTIMATE);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -233,7 +236,7 @@ impl WorkerLoad {
         let _ = self
             .recent_job_ms
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                Some(if old == 0 {
+                Some(if old == 0 || (stale && ms < old) {
                     ms
                 } else {
                     (old * 7 + ms * 3) / 10

@@ -666,8 +666,7 @@ async fn store_manifest(
     pieces: &Pieces,
 ) -> Result<String> {
     let manifest = ResultManifest::of(pieces, RESULT_PIECE_BYTES).encode();
-    let hash = store
-        .put(&manifest)
+    let hash = put_or_hold(store, &manifest)
         .await
         .context("store result manifest")?;
     net.announce(&hash)
@@ -921,12 +920,12 @@ async fn push_result_to_buyer(net: &Libp2pNetwork, store: &ChunkStore, accept: &
         return;
     }
     let Ok(root) = Hash::from_hex(hash) else { return };
-    let Ok(root_bytes) = store.get(&root).await else { return };
+    let Ok(root_bytes) = stored_or_held(store, &root).await else { return };
     let mut chunks = vec![root_bytes];
     if let Some(Ok(manifest)) = ResultManifest::decode(&chunks[0]) {
         for piece in &manifest.pieces {
             match Hash::from_hex(piece) {
-                Ok(h) => match store.get(&h).await {
+                Ok(h) => match stored_or_held(store, &h).await {
                     Ok(b) => chunks.push(b),
                     Err(_) => return,
                 },
@@ -984,6 +983,26 @@ async fn push_result_to_buyer(net: &Libp2pNetwork, store: &ChunkStore, accept: &
     tracing::debug!(%buyer, job_id = %accept.job_id, "result pushed to the buyer");
 }
 
+/// Store a result chunk, or hold it in memory (for [`RESULT_PUSH_TTL`]) when
+/// the disk is at its free-space floor. The floor is there to stop shards
+/// filling the disk; a finished job's few KB must still reach its buyer. Two
+/// nodes under the floor failed every crawl they won and backed off for hours
+/// (2026-12-24).
+async fn put_or_hold(store: &ChunkStore, bytes: &[u8]) -> Result<Hash> {
+    if store.has_room(bytes.len() as u64) || bytes.len() > RESULT_PUSH_CACHE_BYTES {
+        return store.put(bytes).await;
+    }
+    Ok(hold_pushed_chunk(bytes.to_vec()))
+}
+
+/// A result chunk from the store, or from memory (see [`put_or_hold`]).
+async fn stored_or_held(store: &ChunkStore, hash: &Hash) -> Result<Vec<u8>> {
+    match store.get(hash).await {
+        Ok(b) => Ok(b),
+        Err(e) => pushed_chunk(hash).ok_or(e),
+    }
+}
+
 /// Store and announce `bytes` exactly as given (no sealing). Runners use
 /// [`publish_result_bytes`], which seals e2e results first.
 pub async fn publish_stored_bytes(net: &Libp2pNetwork, store: &ChunkStore, bytes: &[u8]) -> Result<String> {
@@ -991,13 +1010,13 @@ pub async fn publish_stored_bytes(net: &Libp2pNetwork, store: &ChunkStore, bytes
         bail!("cannot publish an empty result");
     }
     if bytes.len() <= RESULT_SINGLE_CHUNK_MAX {
-        let hash = store.put(bytes).await.context("store result")?;
+        let hash = put_or_hold(store, bytes).await.context("store result")?;
         net.announce(&hash).await.context("announce result")?;
         return Ok(hash.to_hex());
     }
     let mut pieces = Vec::with_capacity(piece_count(bytes.len() as u64, RESULT_PIECE_BYTES));
     for piece in bytes.chunks(RESULT_PIECE_BYTES) {
-        let hash = store.put(piece).await.context("store result piece")?;
+        let hash = put_or_hold(store, piece).await.context("store result piece")?;
         net.announce(&hash).await.context("announce result piece")?;
         pieces.push(hash.to_hex());
     }
@@ -1103,6 +1122,21 @@ pub async fn fetch_manifest_pieces_to_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_result_is_held_in_memory_when_the_disk_is_at_its_floor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gib = 1024 * 1024 * 1024u64;
+        let full = ChunkStore::open(tmp.path()).await.unwrap()
+            .with_min_free_bytes(20 * gib)
+            .with_free_space_probe(move |_| (12 * gib, 1800 * gib));
+        let bytes = b"a crawl result on a full disk".to_vec();
+        assert!(full.put(&bytes).await.is_err(), "the floor still holds for everything else");
+        let hash = put_or_hold(&full, &bytes).await.unwrap();
+        assert_eq!(hash, Hash::of(&bytes));
+        assert!(full.get(&hash).await.is_err(), "nothing was written");
+        assert_eq!(stored_or_held(&full, &hash).await.unwrap(), bytes);
+    }
 
     #[test]
     fn result_manifests_round_trip_and_check() {

@@ -139,6 +139,8 @@ pub struct Hints {
     /// one instead of [`NEAR_BEST_ETA_RATIO`], so the fastest node does not
     /// take every such job while the others sit idle.
     pub patient: bool,
+    /// The time of the auction (unix ms), for [`probe_pick`]; 0 = no probes.
+    pub now_ms: u64,
 }
 
 /// A bid from a preferred bidder that is not a smaller alternative.
@@ -259,6 +261,43 @@ pub const NEAR_BEST_ETA_RATIO: f64 = 1.5;
 /// The same, for a job nobody waits on by the second ([`Hints::patient`]).
 pub const PATIENT_ETA_RATIO: f64 = 6.0;
 
+/// GPUs whose ETA is within this many seconds of the top GPU's share chats
+/// too, whatever the ratio. An ETA is the average of a node's recent jobs, so
+/// the card that gets all the short ones quotes 2 s and a 1.5x ratio then
+/// shuts out every other card: 1655 of 1849 chats went to one of four GPUs
+/// (2026-12-24). The draw still weighs by speed, load and price.
+pub const GPU_SHARE_SLACK_SECS: u64 = 15;
+
+/// A bidder that has not won from this buyer for this long may be probed.
+pub const PROBE_AFTER_MS: u64 = 10 * 60 * 1000;
+/// Share of auctions that probe, while some bidder is due one.
+pub const PROBE_CHANCE: f64 = 0.1;
+
+/// Now and then, a bidder the ETA keeps shutting out gets one job. Its ETA
+/// is its own past: an old slow average, or the 60 s placeholder of a node
+/// that never ran this workload. Without a job it is never measured again
+/// (2026-12-24: one node bid 34,314 times at a stale 70 s and won 10). Only
+/// jobs nobody waits on, never an overloaded or smaller-model bid, never one
+/// that needs over half the deadline, the longest-waiting bidder first.
+pub fn probe_pick(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64, hints: &Hints, mut rnd: impl FnMut() -> f64) -> Option<usize> {
+    let top = ranked.first()?;
+    if policy != SelectionPolicy::Smart || !hints.patient || hints.now_ms == 0 || is_preferred(top, hints) {
+        return None;
+    }
+    let pool = near_best(ranked, policy, deadline_secs, hints);
+    let due = (0..ranked.len())
+        .filter(|i| !pool.contains(i))
+        .filter(|&i| {
+            let b = &ranked[i];
+            !is_overloaded(b, deadline_secs)
+                && !is_downgrade(b, hints)
+                && b.eta_seconds <= deadline_secs / 2
+                && hints.now_ms.saturating_sub(last_won(b, hints)) >= PROBE_AFTER_MS
+        })
+        .min_by_key(|&i| last_won(&ranked[i], hints))?;
+    (rnd() < PROBE_CHANCE).then_some(due)
+}
+
 /// The least a pricier bid keeps of its draw weight next to the cheapest bid
 /// in the draw: price moves the odds, it never shuts a bidder out.
 const PRICE_WEIGHT_FLOOR: f64 = 0.25;
@@ -287,7 +326,10 @@ pub fn near_best(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64,
             *i == 0
                 || (!is_overloaded(b, deadline_secs)
                     && (top_down || !is_downgrade(b, hints))
-                    && b.eta_seconds.max(1) as f64 <= top_eta * ratio)
+                    && (b.eta_seconds.max(1) as f64 <= top_eta * ratio
+                        || (!not_gpu(top)
+                            && !not_gpu(b)
+                            && b.eta_seconds <= top.eta_seconds.saturating_add(GPU_SHARE_SLACK_SECS))))
         })
         .map(|(i, _)| i)
         .collect()
@@ -431,6 +473,42 @@ mod spread_tests {
         // Nobody warm (another workload, older workers): nothing changes.
         let wins = tally(vec![bid("a", 10, None, Some(0.0)), bid("b", 10, None, Some(0.0))], 900, &Hints::default());
         assert!(wins["a"] > 350 && wins["b"] > 350, "{wins:?}");
+    }
+
+    #[test]
+    fn the_2026_12_24_gpus_share_chats() {
+        // The 3060 (all the short jobs, so eta 2) against a P4000 at 15 and
+        // a card far past the slack; the CPU node still gets no chat.
+        let priced = |p: &str, eta, gpu, load, price| JobBid { price_usd: price, ..bid(p, eta, gpu, Some(load)) };
+        let bids = vec![
+            priced("3060", 2, Some(true), 0.12, 0.0067),
+            priced("p4000", 15, Some(true), 0.04, 0.0029),
+            priced("slow-gpu", 40, Some(true), 0.03, 0.0031),
+            priced("cpu", 77, None, 0.09, 0.0029),
+        ];
+        let wins = tally(bids, 1000, &Hints::default());
+        assert!(wins["p4000"] > 150, "{wins:?}");
+        assert!(wins["3060"] > wins["p4000"], "the faster card still leads: {wins:?}");
+        assert_eq!((wins.get("slow-gpu"), wins.get("cpu")), (None, None), "{wins:?}");
+    }
+
+    #[test]
+    fn a_shut_out_node_is_probed_now_and_then() {
+        let now = 100 * PROBE_AFTER_MS;
+        let mut b = vec![bid("fast", 3, None, Some(0.0)), bid("stale", 70, None, Some(0.0)), bid("busy", 70, None, Some(0.95))];
+        let mut h = Hints { patient: true, now_ms: now, ..Hints::default() };
+        rank_with(&mut b, SelectionPolicy::Smart, 600, &h);
+        let probe = |h: &Hints, r: f64| probe_pick(&b, SelectionPolicy::Smart, 600, h, || r).map(|i| b[i].bidder_peer_id.clone());
+        assert_eq!(probe(&h, 0.01).as_deref(), Some("stale"));
+        assert_eq!(probe(&h, 0.5), None, "most auctions do not probe");
+        h.last_won_ms.insert("stale".into(), now - 1000);
+        assert_eq!(probe(&h, 0.01), None, "it was just measured");
+        h.last_won_ms.clear();
+        h.patient = false;
+        assert_eq!(probe(&h, 0.01), None, "never a chat somebody waits on");
+        // A 70 s node cannot take a job due in 100 s.
+        h.patient = true;
+        assert_eq!(probe_pick(&b, SelectionPolicy::Smart, 100, &h, || 0.01), None);
     }
 
     #[test]
@@ -689,6 +767,7 @@ mod tests {
             last_won_ms: won.iter().map(|(p, t)| (p.to_string(), *t)).collect(),
             preferred: Vec::new(),
             patient: false,
+            now_ms: 0,
         }
     }
 
