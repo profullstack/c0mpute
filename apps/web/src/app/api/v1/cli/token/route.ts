@@ -1,5 +1,5 @@
 import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
-import { bearerToken, clientIp, currentUser, json, rateLimit, store, unauthorized } from "@/lib/chat/server";
+import { bearer, clientIp, currentUser, json, rateLimit, store, unauthorized } from "@/lib/chat/server";
 
 export const dynamic = "force-dynamic";
 
@@ -16,7 +16,7 @@ async function post(req: Request) {
 
 /** Sign out: revoke the key this request carries, and only that one. Never the browser's cookie session. */
 async function del(req: Request) {
-  const token = bearerToken(req);
+  const token = bearer(req);
   if (!token || !(await currentUser(req))) return unauthorized();
   await store().revokeToken(token);
   return json({ ok: true });
