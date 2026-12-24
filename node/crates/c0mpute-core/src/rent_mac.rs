@@ -5,11 +5,12 @@
 //! fresh macOS VM cloned from a base image the operator prepared, run with
 //! Apple's Virtualization.framework through a VM tool CLI (Lume by default,
 //! MIT licensed; Tart also works where its license fits). The renter signs in
-//! as `c0` with the rental password; the VM is deleted when the rental ends.
+//! as a user of their own (named from their account, `c0` for older orders)
+//! with the rental password; the VM is deleted when the rental ends.
 //!
 //! The way in is the same as rent-a-desktop ([`crate::desktop`]): the VM's
 //! own Screen Sharing (RFB on port 5900, Apple Remote Desktop auth with the
-//! `c0` user and password) is reachable only on the host's VM network
+//! renter's user and password) is reachable only on the host's VM network
 //! (Virtualization.framework NAT, 192.168.64.0/24 by default), and the host
 //! admits `/c0mpute/desktop/1` streams to it. Nothing about a Mac listens on
 //! the internet.
@@ -54,8 +55,13 @@ use tokio::io::AsyncWriteExt;
 pub const VMS_PER_HOST: u32 = 1;
 /// Screen Sharing inside the guest.
 pub const VNC_PORT: u16 = 5900;
-/// The account the renter signs in as (an administrator of their own VM).
+/// The account a renter signs in as when the order names none (an administrator of their own VM).
 pub const GUEST_USER: &str = "c0";
+/// The renter's account in their VM: their own name, never the base image's setup admin or a reserved account.
+pub fn guest_user(cfg: &MacConfig, raw: Option<&str>) -> String {
+    let u = crate::rent::vm_user(raw);
+    if u == cfg.admin_user { GUEST_USER.to_string() } else { u }
+}
 /// Every rented VM's name starts with this, so a sweep can find strays.
 pub const VM_PREFIX: &str = "c0mpute-rent_";
 /// The VM network Virtualization.framework's NAT hands out by default.
@@ -321,9 +327,10 @@ async fn reachable(addr: SocketAddr, within: Duration) -> bool {
 /// stdin so it is never in an argv on the host): create the renter as an
 /// administrator of their own VM, turn Screen Sharing on, and take this
 /// host's key back out so the host cannot log in to the renter's machine.
-pub const PROVISION: &str = "set -eu; IFS= read -r PW; \
-    id c0 >/dev/null 2>&1 || sysadminctl -addUser c0 -fullName c0mpute -password \"$PW\" -admin >/dev/null 2>&1; \
-    id c0 >/dev/null; \
+pub const PROVISION: &str = "set -eu; IFS= read -r PW; IFS= read -r U; \
+    case \"$U\" in \"\"|*[!a-z0-9_-]*) echo bad-user-name >&2; exit 3;; esac; \
+    id \"$U\" >/dev/null 2>&1 || sysadminctl -addUser \"$U\" -fullName \"$U\" -password \"$PW\" -admin >/dev/null 2>&1; \
+    id \"$U\" >/dev/null; \
     launchctl enable system/com.apple.screensharing; \
     launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist 2>/dev/null || true; \
     rm -f \"/Users/${SUDO_USER:-admin}/.ssh/authorized_keys\"";
@@ -346,7 +353,7 @@ pub fn ssh_argv(key: &Path, user: &str, ip: IpAddr) -> Vec<String> {
 }
 
 /// Clone, boot and provision one VM. Returns the VNC address on the VM network.
-pub async fn start(cfg: &MacConfig, id: &str, password: &str) -> Result<SocketAddr> {
+pub async fn start(cfg: &MacConfig, id: &str, password: &str, user: &str) -> Result<SocketAddr> {
     let name = vm_name(id);
     remove(cfg, &name).await;
     tool(cfg, &cfg.runtime.clone_argv(&cfg.base_image, &name), Duration::from_secs(600)).await?;
@@ -378,7 +385,7 @@ pub async fn start(cfg: &MacConfig, id: &str, password: &str) -> Result<SocketAd
         if !reachable(SocketAddr::new(ip, 22), Duration::from_secs(240)).await {
             bail!("the VM booted but its SSH never answered");
         }
-        provision(cfg, ip, password).await?;
+        provision(cfg, ip, password, user).await?;
         let vnc = SocketAddr::new(ip, VNC_PORT);
         if !reachable(vnc, Duration::from_secs(120)).await {
             bail!("Screen Sharing did not come up in the VM");
@@ -405,9 +412,12 @@ async fn wait_ip(cfg: &MacConfig, name: &str, within: Duration) -> Result<IpAddr
     bail!("the VM did not get an address")
 }
 
-async fn provision(cfg: &MacConfig, ip: IpAddr, password: &str) -> Result<()> {
+async fn provision(cfg: &MacConfig, ip: IpAddr, password: &str, user: &str) -> Result<()> {
     if !crate::rent::valid_password(password) {
         bail!("bad password");
+    }
+    if crate::rent::vm_user(Some(user)) != user || user == cfg.admin_user {
+        bail!("bad user name");
     }
     let key = cfg.key_path().ok_or_else(|| anyhow!("no guest SSH key"))?;
     let mut child = tokio::process::Command::new("ssh")
@@ -419,7 +429,8 @@ async fn provision(cfg: &MacConfig, ip: IpAddr, password: &str) -> Result<()> {
         .spawn()
         .context("run ssh")?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(format!("{password}\n").as_bytes()).await?;
+        // Both on stdin, so neither is in an argv on the host or in the guest.
+        stdin.write_all(format!("{password}\n{user}\n").as_bytes()).await?;
     }
     let out = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()).await.context("provisioning the VM timed out")??;
     if !out.status.success() {
@@ -509,6 +520,18 @@ mod tests {
         assert!(a.last().unwrap().contains("IFS= read -r PW"), "the password comes on stdin");
         // The script travels wrapped in single quotes: it must not contain any.
         assert!(!PROVISION.contains('\''));
+        assert!(PROVISION.contains("IFS= read -r U") && PROVISION.contains("sysadminctl -addUser \"$U\""), "the renter's own name, from stdin");
+        assert!(!PROVISION.contains("addUser c0"), "no shared account");
+    }
+
+    #[test]
+    fn a_renter_never_gets_the_setup_admin() {
+        let cfg = MacConfig::default();
+        assert_eq!(guest_user(&cfg, Some("alice")), "alice");
+        assert_eq!(guest_user(&cfg, Some("admin")), "c0");
+        assert_eq!(guest_user(&cfg, None), "c0");
+        let other = MacConfig { admin_user: "setup".into(), ..MacConfig::default() };
+        assert_eq!(guest_user(&other, Some("setup")), "c0");
     }
 
     #[test]

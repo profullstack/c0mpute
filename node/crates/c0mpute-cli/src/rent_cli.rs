@@ -192,7 +192,7 @@ enum Sub {
         ssh_args: Vec<String>,
     },
     /// For ssh's ProxyCommand: carry stdin/stdout to a rented shell's sshd over
-    /// the c0mpute network. `ssh -o ProxyCommand='c0mpute rent ssh-proxy <id>' c0@<id>`.
+    /// the c0mpute network. `ssh -o ProxyCommand='c0mpute rent ssh-proxy <id>' <your user>@<id>`.
     /// Bytes only: ssh logs in end to end with your own key.
     #[command(name = "ssh-proxy")]
     SshProxy {

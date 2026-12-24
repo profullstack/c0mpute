@@ -6,7 +6,7 @@ Status: live, waitlist only (2026-11-30). No Mac host exists yet; c0mpute.com/re
 
 c0mpute.com rents a macOS VM on a dedicated Apple silicon Mac by the day, for software development, building and
 testing. The renter opens it from a phone or any browser with the c0mpute.com/desktop app (noVNC), or with any VNC
-client or macOS Screen Sharing through `c0mpute rent connect`, and signs in to macOS as `c0` with the rental's
+client or macOS Screen Sharing through `c0mpute rent connect`, and signs in to macOS as a user of their own (named from their c0mpute account; `c0` on hosts from before own user names) with the rental's
 password. Billed from the c0mpute balance at **2x our cost per day**.
 
 Surfaces: web `/rent/mac`, `/solutions/mac`; API `GET /api/v1/rentals/mac` (is one free, the price) and
@@ -68,7 +68,8 @@ Per rental:
    `lume set` for `[rent.mac] cpus` / `memory_gb`.
 2. `lume run <vm> --no-display`, in its own process group so a worker restart does not take the VM down.
 3. Wait for the guest's address (`lume get --format json` `ipAddress`), then its SSH.
-4. Provision over SSH as the base image's admin (the password on stdin, never in an argv on the host): create `c0`
+4. Provision over SSH as the base image's admin (the password and user name on stdin, never in an argv on the host):
+   create the renter's own user (never the setup admin or a system account; `c0` for older orders)
    as an administrator of their own VM with the rental password, turn Screen Sharing on, and delete the host's key
    from the guest so the host cannot log in to the renter's machine.
 5. Wait for Screen Sharing on `<guest ip>:5900`. The desktop admit list (`desktop::Admit::set_targets`) now maps

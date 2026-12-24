@@ -76,8 +76,8 @@ pub fn proxy_command(rental_id: &str) -> String {
 }
 
 /// A plain `ssh` command line that reaches a shell over the c0mpute network.
-pub fn ssh_command(rental_id: &str) -> String {
-    format!("ssh -o ProxyCommand='{}' -o ServerAliveInterval=30 {}@{rental_id}", proxy_command(rental_id), crate::rent::USER)
+pub fn ssh_command(rental_id: &str, user: &str) -> String {
+    format!("ssh -o ProxyCommand='{}' -o ServerAliveInterval=30 {user}@{rental_id}", proxy_command(rental_id))
 }
 
 fn now_secs() -> u64 {
@@ -509,7 +509,8 @@ mod tests {
     #[test]
     fn commands_and_bridge_url() {
         assert_eq!(proxy_command(ID), "c0mpute rent ssh-proxy rent_shel0001");
-        assert_eq!(ssh_command(ID), "ssh -o ProxyCommand='c0mpute rent ssh-proxy rent_shel0001' -o ServerAliveInterval=30 c0@rent_shel0001");
+        assert_eq!(ssh_command(ID, "c0"), "ssh -o ProxyCommand='c0mpute rent ssh-proxy rent_shel0001' -o ServerAliveInterval=30 c0@rent_shel0001");
+        assert_eq!(ssh_command(ID, "alice"), "ssh -o ProxyCommand='c0mpute rent ssh-proxy rent_shel0001' -o ServerAliveInterval=30 alice@rent_shel0001");
         assert_eq!(bridge_url("https://gateway.c0mpute.com").unwrap(), "https://gateway.c0mpute.com/shell/v1/ws");
         assert_eq!(bridge_url("http://127.0.0.1:7777/x?y").unwrap(), "http://127.0.0.1:7777/shell/v1/ws");
         assert!(bridge_url("ftp://x").is_err());

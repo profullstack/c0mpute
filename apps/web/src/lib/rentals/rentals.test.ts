@@ -200,6 +200,36 @@ describe("rentals", () => {
     expect(notReady.rentals).toHaveLength(1);
   });
 
+  test("a renter gets a user name of their own on a host that makes them, never a shared c0", async () => {
+    const { svc } = setup();
+    const alice = { ...buyer, name: "Alice" };
+    const sh = await svc.create(alice, { kind: "shell", days: 1, ssh_key: KEY });
+    const host = { ready: true, kinds: ["shell", "mac"], free: 4, mac_free: 1, users: true, rentals: [] as { id: string; status: string; address?: string }[] };
+    const got = await svc.hostPoll(HOST, parseHostState(host)!);
+    expect(got.rentals).toEqual([expect.objectContaining({ id: sh.id, kind: "shell", user: "alice" })]);
+    await svc.hostPoll(HOST, parseHostState({ ...host, rentals: [{ id: sh.id, status: "running", address: "203.0.113.9:28000" }] })!);
+    expect(await svc.get(alice, sh.id)).toMatchObject({ status: "running", user: "alice", connect: "ssh -p 28000 alice@203.0.113.9" });
+    // Two renters never share a name: one with no usable username gets c0- and their account's tail.
+    const bob = { id: "u_94eca8e12d8c5d465430b610", coinpay_sub: "cp9", name: "root" };
+    const macs = setup({ macLeasing: true });
+    const macHost = { ready: true, kinds: ["mac"], free: 4, mac_free: 1, users: true, rentals: [] };
+    await macs.svc.hostPoll(HOST, parseHostState(macHost)!);
+    const mac = await macs.svc.create(bob, { kind: "mac", days: 1, accept_apple_sla: true });
+    const m = await macs.svc.hostPoll(HOST, parseHostState(macHost)!);
+    expect(m.rentals).toEqual([expect.objectContaining({ id: mac.id, kind: "mac", user: "c0-30b610" })]);
+    await macs.svc.hostPoll(HOST, parseHostState({ ...macHost, mac_free: 0, rentals: [{ id: mac.id, status: "running" }] })!);
+    const upMac = await macs.svc.get(bob, mac.id);
+    expect(upMac).toMatchObject({ status: "running", user: "c0-30b610", desktop: { user: "c0-30b610" } });
+    expect(JSON.parse(Buffer.from(upMac.connect!.split("#d=")[1]!, "base64url").toString())).toMatchObject({ u: "c0-30b610" });
+    // An older host (no users): the order keeps c0, and the renter is told c0, the name that works there.
+    const old = setup();
+    const o = await old.svc.create(alice, { kind: "shell", days: 1, ssh_key: KEY });
+    const og = await old.svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell"], free: 4, rentals: [] })!);
+    expect(og.rentals[0]).not.toHaveProperty("user");
+    await old.svc.hostPoll(HOST, parseHostState({ ready: true, kinds: ["shell"], free: 4, rentals: [{ id: o.id, status: "running", address: "203.0.113.9:28001" }] })!);
+    expect(await old.svc.get(alice, o.id)).toMatchObject({ user: "c0", connect: "ssh -p 28001 c0@203.0.113.9" });
+  });
+
   test("our own (admin) accounts run house boxes without a balance or a charge", async () => {
     const { svc, charges } = setup({ admin: true, balance: 0, fundsFor: 0 });
     const r = await svc.create(buyer, { kind: "shell", days: 2, ssh_key: KEY });
@@ -230,7 +260,8 @@ describe("rentals", () => {
     await svc.hostPoll(HOST, parseHostState({ ...MAC })!);
     expect(await svc.macStatus()).toMatchObject({ available: true, hosts: 1, free: 1 });
     const r = await svc.create(buyer, { kind: "mac", days: 9, accept_apple_sla: true });
-    expect(r).toMatchObject({ kind: "mac", status: "pending", price_usd_per_day: 12, user: "c0" });
+    // The order carries the renter's own name; this host is from before own names, so it is dropped when the host takes it.
+    expect(r).toMatchObject({ kind: "mac", status: "pending", price_usd_per_day: 12, user: "c0-u1" });
     // The one free Mac is spoken for by the pending order: the next buyer waits.
     expect(await err(svc.create({ id: "u2", coinpay_sub: "cp2" }, { kind: "mac", days: 1, accept_apple_sla: true }))).toEqual([409, "no_mac_available"]);
     // A host without mac, or a Mac host that is leased, does not get it.

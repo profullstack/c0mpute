@@ -54,7 +54,9 @@ describe("picking a desktop", () => {
 
   test("the VM user is the account's username when the guest would accept it, else c0- and the account's tail", () => {
     expect(vmUser("Anthony", "u_1")).toBe("anthony");
-    expect(vmUser("a.b c", "u_1")).toBe("abc");
+    expect(vmUser("a.b d", "u_1")).toBe("abd");
+    expect(vmUser("abc", "u_94eca8e12d8c5d465430b610")).toBe("c0-30b610");
+    expect(vmUser("Admin", "u_94eca8e12d8c5d465430b610")).toBe("c0-30b610");
     expect(vmUser(null, "u_94eca8e12d8c5d465430b610")).toBe("c0-30b610");
     expect(vmUser("root", "u_94eca8e12d8c5d465430b610")).toBe("c0-30b610");
     expect(vmUser("9lives", "u_abcdef123456")).toBe("c0-123456");
