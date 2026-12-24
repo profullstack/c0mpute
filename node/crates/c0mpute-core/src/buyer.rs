@@ -113,6 +113,11 @@ pub struct JobAuction {
     /// bridge): the failure comes back and the job goes through the queue
     /// again, so no hand-off skips the jobs waiting ahead of it.
     pub reawards: bool,
+    /// While waiting for the receipt, ask the winner now and then whether it
+    /// still holds the job (default). A worker that restarted or never got
+    /// the accept says it does not know the job, and the wait ends then
+    /// instead of at the receipt timeout.
+    pub lease: bool,
 }
 
 impl JobAuction {
@@ -136,7 +141,13 @@ impl JobAuction {
             on_accept: None,
             bidder_check: None,
             reawards: true,
+            lease: true,
         }
+    }
+
+    pub fn with_lease(mut self, lease: bool) -> Self {
+        self.lease = lease;
+        self
     }
 
     pub fn with_reawards(mut self, reawards: bool) -> Self {
@@ -606,9 +617,89 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
     let awarded_at = Instant::now();
     let mut reawards = 0usize;
     let mut failed_workers: Vec<String> = Vec::new();
+    // The winner's lease on the job: it is asked over job control whether it
+    // still holds it. The question runs in its own task and answers through
+    // this channel, so the receipt stream is never left unread while a
+    // worker is slow to answer.
+    let (lease_tx, mut lease_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<crate::job_control::Response>)>();
+    let mut lease = Lease::start(&winner.bidder_peer_id);
+    let mut lease_lost = false;
     'receipts: loop {
     while Instant::now() < recv_deadline {
-        let remaining = recv_deadline.saturating_duration_since(Instant::now());
+        if auction.lease {
+            if lease.peer != winner.bidder_peer_id {
+                lease = Lease::start(&winner.bidder_peer_id);
+            }
+            while let Ok((peer, answer)) = lease_rx.try_recv() {
+                if peer != lease.peer {
+                    continue;
+                }
+                lease.asking = false;
+                // The worker finished and still has the receipt: the copy sent
+                // over gossip was lost on the way.
+                let finished = answer
+                    .as_ref()
+                    .filter(|r| r.state == crate::job_control::State::Done)
+                    .and_then(|r| r.receipt.clone())
+                    .and_then(|v| serde_json::from_value::<JobReceipt>(v).ok())
+                    .filter(|r| {
+                        r.job_id == job_id
+                            && r.worker_peer_id == lease.peer
+                            && receipt_ref_matches(auction.external_ref.as_deref(), r.external_ref.as_deref())
+                    });
+                if let Some(receipt) = finished {
+                    if receipt.status != JobStatus::Completed {
+                        // It failed the job and the receipt saying so never arrived.
+                        lease_lost = true;
+                        continue;
+                    }
+                    if let Some(i) = awards.iter().position(|a| a.bid.bidder_peer_id == receipt.worker_peer_id)
+                        && !is_twin_receipt(&receipt, &awards[i].bid)
+                    {
+                        let a = awards.swap_remove(i);
+                        info!(%job_id, reawards, "buyer: receipt collected from the worker (the gossiped one was lost)");
+                        return Ok(AuctionOutcome {
+                            job_id,
+                            accepted_bid: a.bid,
+                            receipt,
+                            external_ref: auction.external_ref.clone(),
+                            result_key: a.result_key,
+                            failed_workers: failed_workers.clone(),
+                            considered: considered.clone(),
+                        });
+                    }
+                    continue;
+                }
+                lease.strikes = lease_strikes(lease.strikes, answer.as_ref().map(|r| &r.state));
+                if lease.strikes >= LEASE_LOST_AFTER {
+                    lease_lost = true;
+                }
+            }
+            if lease_lost {
+                warn!(%job_id, worker = %lease.peer, "buyer: the winner no longer holds the job; not waiting out the receipt timeout");
+                break;
+            }
+            if !lease.asking && Instant::now() >= lease.next_check {
+                lease.next_check = Instant::now() + LEASE_POLL;
+                if let Ok(peer) = lease.peer.parse::<c0mpute_net::PeerId>() {
+                    lease.asking = true;
+                    let (net, tx, id, name) = (net.clone(), lease_tx.clone(), job_id.clone(), lease.peer.clone());
+                    tokio::spawn(async move {
+                        let answer = tokio::time::timeout(LEASE_ASK_TIMEOUT, crate::job_control::ask(&net, peer, crate::job_control::Op::Status, &id))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok());
+                        let _ = tx.send((name, answer));
+                    });
+                }
+            }
+        }
+        let mut remaining = recv_deadline.saturating_duration_since(Instant::now());
+        if auction.lease {
+            // Wake for the next question, or soon when an answer is on its way.
+            let wake = if lease.asking { Duration::from_secs(1) } else { lease.next_check.saturating_duration_since(Instant::now()) };
+            remaining = remaining.min(wake.max(Duration::from_millis(50)));
+        }
         match tokio::time::timeout(remaining, rx.recv()).await {
             Ok(Ok(msg)) if msg.topic == topic => {
                 let Ok(receipt) = serde_json::from_slice::<JobReceipt>(&msg.data) else {
@@ -739,7 +830,12 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
                 warn!(skipped = n, "buyer: receipt stream lagged");
             }
             Ok(Err(_)) => break 'receipts,
-            Err(_) => break,
+            // Woken for the lease, or the receipt wait is over.
+            Err(_) => {
+                if Instant::now() >= recv_deadline {
+                    break;
+                }
+            }
         }
     }
     // No receipt in time from the current winner: the next bidder, if any,
@@ -761,6 +857,7 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
                 recv_deadline = Instant::now() + receipt_wait(auction.receipt_timeout, &next);
                 winner = next;
                 awards.push(a);
+                lease_lost = false;
                 continue 'receipts;
             }
             Err(e) => warn!(%job_id, err = %e, "buyer: re-award failed"),
@@ -769,12 +866,57 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
     break 'receipts;
     }
 
+    if lease_lost {
+        return Err(AuctionFailure::NoReceipt(format!(
+            "winner {} no longer holds the job (it restarted, dropped it or failed it without a receipt)",
+            winner.bidder_peer_id
+        ))
+        .into());
+    }
     Err(AuctionFailure::NoReceipt(format!(
         "no receipt from winner {} within {:?}",
         winner.bidder_peer_id,
         receipt_wait(auction.receipt_timeout, &winner)
     ))
     .into())
+}
+
+/// How long a winner has after the award before it is first asked whether it
+/// holds the job: the accept travels over gossip and the worker registers the
+/// job when it arrives.
+const LEASE_GRACE: Duration = Duration::from_secs(30);
+/// How often the winner is asked after that.
+const LEASE_POLL: Duration = Duration::from_secs(20);
+const LEASE_ASK_TIMEOUT: Duration = Duration::from_secs(8);
+/// This many answers in a row of "I do not have that job" end the wait.
+const LEASE_LOST_AFTER: u32 = 2;
+
+/// The current winner's hold on the job, as the buyer knows it.
+struct Lease {
+    peer: String,
+    strikes: u32,
+    next_check: Instant,
+    asking: bool,
+}
+
+impl Lease {
+    fn start(peer: &str) -> Self {
+        Self { peer: peer.to_string(), strikes: 0, next_check: Instant::now() + LEASE_GRACE, asking: false }
+    }
+}
+
+/// Strikes against a lease after one answer. Only a worker that answers and
+/// says it does not have the job (or that it was cancelled) counts: that is
+/// a restart or a lost accept. A worker that cannot be reached proves
+/// nothing (it may sit behind NAT, or be too busy to answer), so the count
+/// stays where it is and the receipt timeout remains the limit.
+pub(crate) fn lease_strikes(strikes: u32, state: Option<&crate::job_control::State>) -> u32 {
+    use crate::job_control::State;
+    match state {
+        Some(State::Unknown | State::Cancelled) => strikes.saturating_add(1),
+        Some(State::Running | State::Done) => 0,
+        None => strikes,
+    }
 }
 
 /// One awarded worker: its bid, the key its result opens with, and its
@@ -1380,5 +1522,24 @@ mod reaward_tests {
         assert!(!should_reaward(MAX_REAWARDS, true, Duration::from_secs(60), d), "budget spent");
         assert!(!should_reaward(0, false, Duration::from_secs(60), d), "nobody else bid");
         assert!(!should_reaward(0, true, Duration::from_secs(301), d), "past the job deadline");
+    }
+
+    #[test]
+    fn a_lease_is_lost_only_on_the_workers_own_word() {
+        use crate::job_control::State;
+        // Two answers in a row of "unknown" lose it.
+        let one = lease_strikes(0, Some(&State::Unknown));
+        assert_eq!(one, 1);
+        assert!(one < LEASE_LOST_AFTER);
+        assert!(lease_strikes(one, Some(&State::Unknown)) >= LEASE_LOST_AFTER);
+        assert_eq!(lease_strikes(1, Some(&State::Cancelled)), 2);
+        // A worker that says it is running (or done) holds it again.
+        assert_eq!(lease_strikes(1, Some(&State::Running)), 0);
+        assert_eq!(lease_strikes(1, Some(&State::Done)), 0);
+        // No answer at all changes nothing, however often.
+        assert_eq!(lease_strikes(0, None), 0);
+        assert_eq!(lease_strikes(1, None), 1);
+        // The first question waits for the accept to arrive.
+        assert!(Lease::start("12D3KooWx").next_check > Instant::now() + Duration::from_secs(20));
     }
 }
