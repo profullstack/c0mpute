@@ -765,6 +765,10 @@ pub async fn prepare(cfg: &crate::Config) -> Readiness {
                 let have = docker(&sv(&["image", "inspect", "--format", "{{.Id}}", k.image()]), Duration::from_secs(20)).await.is_ok();
                 if have || docker(&sv(&["pull", "-q", k.image()]), Duration::from_secs(1800)).await.is_ok() {
                     r.kinds.push(*k);
+                } else {
+                    // Say so: a pinned image the registry no longer has (w3bs.org pruned the
+                    // W3BS digest, 12-24) otherwise drops the kind here without a trace.
+                    tracing::warn!(kind = k.name(), image = k.image(), "rent: the image could not be pulled; not offering this kind");
                 }
             }
             // VM desktops: only with the desktop kind, a usable /dev/kvm and the image here.
