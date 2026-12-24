@@ -7,9 +7,8 @@ import LiveBadge from "@/components/live-badge";
 import { getStatusPayload } from "@/lib/status";
 import type { StatusPayload } from "@/lib/status";
 import { getNetworkEarnings } from "@/lib/earnings/network-server";
-import type { NetworkEarnings, WindowKey } from "@/lib/earnings/network";
+import { moneyFlow, type MoneyFlow, type NetworkEarnings, type WindowKey } from "@/lib/earnings/network";
 import { BookCallout } from "@/components/book-callout";
-import { MARKET_FEE_PCT } from "@/lib/market";
 
 export const metadata = { title: "status — c0mpute" };
 // Always render fresh against the aggregator. A live status surface must not
@@ -28,53 +27,39 @@ export default async function StatusPage() {
   // ── earnings: c0mpute jobs + Infernet inference, never double counted ──
   const usd = (n: number) => (n >= 100 ? `$${n.toFixed(0)}` : n >= 0.01 || n === 0 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
   const windowLabel: Record<WindowKey, string> = { "24h": "last 24h", "7d": "last 7 days", "30d": "last 30 days", all: "all time" };
-  // "Paid" is settled money only: Infernet credits. c0mpute auction prices are
-  // agreed; settled only for buyers with a linked account and a balance (same split as the
-  // operator dashboard), so they get their own card and column.
-  const earned = (k: WindowKey) => earnings?.infernet?.[k]?.earned_usd ?? 0;
-  const agreed = (k: WindowKey) => earnings?.c0mpute?.[k]?.earned_usd ?? 0;
+  // Money that moved, from the ledger. An agreed auction price is shown apart,
+  // as unsettled, until its buyer is charged.
+  const flow = (k: WindowKey) => moneyFlow(earnings, k);
+  const all = flow("all");
   const allInf = earnings?.infernet?.all;
-  const allC0 = earnings?.c0mpute?.all;
-  const earningCards: OverviewCard[] = earnings && (earnings.c0mpute || earnings.infernet)
+  const windows = (f: (m: MoneyFlow) => number) =>
+    (["30d", "7d", "24h"] as WindowKey[]).map((k) => `${usd(f(flow(k)!))} ${k === "24h" ? "in 24h" : `in ${k.slice(0, -1)} days`}`).join(" · ");
+  const earningCards: OverviewCard[] = all
     ? [
+        { label: "Total in", value: usd(all.in_usd), note: `charged to buyers, all time · ${windows((m) => m.in_usd)}` },
+        { label: "Earned by nodes", value: usd(all.earned_usd), note: `credited to ${allInf?.earning_nodes ?? 0} nodes, all time · ${windows((m) => m.earned_usd)}` },
+        { label: "Total out", value: all.out_usd == null ? "—" : usd(all.out_usd), note: "paid out to operators' wallets, all time" },
+        { label: "Fees", value: usd(all.fees_usd), note: `in minus earned · ${usd(allInf?.commissions_usd ?? 0)} of it went to ${allInf?.earning_referrers ?? 0} referrers` },
         {
-          label: "Paid to node operators",
-          value: usd(earned("all")),
-          note: `settled, all time · ${usd(earned("30d"))} in 30 days · ${usd(earned("7d"))} in 7 days · ${usd(earned("24h"))} in 24h`,
+          label: "Agreed, not settled",
+          value: usd(all.unsettled_usd),
+          note: `${all.unsettled_jobs.toLocaleString()} jobs · nobody was charged and nobody was paid, mostly because the buyer's node is not linked to an account`,
         },
-        {
-          label: "Agreed on c0mpute jobs",
-          value: usd(agreed("all")),
-          note: `${(allC0?.paid_jobs ?? 0).toLocaleString()} priced jobs after the ${MARKET_FEE_PCT}% fee · paid when the buyer has a linked account and a balance`,
-        },
-        {
-          label: "House commission",
-          value: usd(allInf?.house_fee_usd ?? 0),
-          note: allInf && allInf.billed_usd > 0
-            ? `${allInf.house_fee_pct}% of ${usd(allInf.billed_usd)} billed inference · operators keep the rest`
-            : "no billed inference yet",
-        },
-        {
-          label: "Referral commissions",
-          value: usd(allInf?.commissions_usd ?? 0),
-          note: `${allInf?.earning_referrers ?? 0} referrers earning · paid from the house fee, never the operator's share`,
-        },
-        {
-          label: "Operators who were paid",
-          value: allInf?.earning_nodes ?? 0,
-          note: `best node ${usd(allInf?.best_node_usd ?? 0)} · paid out ${usd(allInf?.paid_out_usd ?? 0)} to wallets`,
-        },
+        { label: "Own-node trades", value: usd(all.own_usd), note: `${all.own_jobs.toLocaleString()} jobs an account bought from its own nodes · same money out and back in, not counted as earned` },
       ]
     : [];
-  const earningRows = (["24h", "7d", "30d", "all"] as WindowKey[]).map((k) => ({
-    id: k,
-    window: windowLabel[k],
-    infernet: earnings?.infernet ? `${usd(earned(k))} · ${earnings.infernet[k].jobs.toLocaleString()} jobs` : "—",
-    c0mpute: earnings?.c0mpute ? `${usd(agreed(k))} · ${earnings.c0mpute[k].paid_jobs.toLocaleString()} jobs` : "—",
-    commission: earnings?.infernet ? usd(earnings.infernet[k].house_fee_usd) : "—",
-    referral: earnings?.infernet ? usd(earnings.infernet[k].commissions_usd) : "—",
-    median: usd(earnings?.infernet?.[k]?.median_node_usd ?? 0),
-  }));
+  const earningRows = (["24h", "7d", "30d", "all"] as WindowKey[]).map((k) => {
+    const m = flow(k);
+    return {
+      id: k,
+      window: windowLabel[k],
+      in: m ? `${usd(m.in_usd)} · ${m.jobs.toLocaleString()} jobs` : "—",
+      earned: m ? usd(m.earned_usd) : "—",
+      fees: m ? usd(m.fees_usd) : "—",
+      unsettled: m ? `${usd(m.unsettled_usd)} · ${m.unsettled_jobs.toLocaleString()} jobs` : "—",
+      median: earnings?.infernet ? usd(earnings.infernet[k].median_node_usd) : "—",
+    };
+  });
 
   const overviewCards: OverviewCard[] = [
     {
@@ -202,14 +187,14 @@ export default async function StatusPage() {
             <OverviewGrid cards={earningCards} />
             <ResourceTable
               title="[ earnings by window ]"
-              description="Paid is settled money in the operator's balance. Agreed is what c0mpute buyers accepted; it is paid when the buyer's node is linked to an account with a balance (chat is paid through Infernet either way). Median is the typical paid node in that window."
+              description="Total in is what buyers were charged. Earned is what nodes were credited of it; fees are the rest. Agreed, not settled is job value nobody was charged for: it is not money."
               columns={[
                 { key: "window", label: "Window" },
-                { key: "infernet", label: "Paid (Infernet inference)" },
-                { key: "c0mpute", label: "Agreed (c0mpute jobs)" },
-                { key: "commission", label: "House commission" },
-                { key: "referral", label: "Referral commissions" },
-                { key: "median", label: "Median paid node" },
+                { key: "in", label: "Total in" },
+                { key: "earned", label: "Earned by nodes" },
+                { key: "fees", label: "Fees" },
+                { key: "unsettled", label: "Agreed, not settled" },
+                { key: "median", label: "Median earning node" },
               ]}
               rows={earningRows}
               emptyMessage="No earnings yet."
@@ -217,17 +202,12 @@ export default async function StatusPage() {
           </>
         )}
         <p className="text-xs text-[var(--color-dim)] leading-6">
-          Paid is real, settled money: the operator&apos;s net from the{" "}
+          Total in, earned and total out come from the{" "}
           <a href="https://infernetprotocol.com/api/v1/network/earnings">Infernet earnings ledger</a>, with
-          house subsidies and voided jobs left out. That includes LLM chat a c0mpute node
-          serves, which is paid through Infernet only. Agreed is the price c0mpute buyers
-          accepted on speech, image, music and other jobs, from the signed accept and receipt
-          each node gossips
-          {earnings?.history_from ? ` (on file since ${new Date(earnings.history_from).toISOString().slice(0, 10)})` : ""},
-          after the {MARKET_FEE_PCT}% fee, as on <Link href="/nodes#jobs">/nodes</Link>. A job is paid out
-          when its buyer&apos;s node is linked to an account with a balance; the rest stays agreed. Referral commissions come out of the house
-          commission. No node, account or wallet is named. Demand is early: these are real
-          numbers, not a promise.
+          house subsidies and voided jobs left out. It holds chat, live relays and every auction job whose
+          buyer was charged. A job settles when its buyer&apos;s node is linked to an account with a balance;
+          until then its price is only agreed. Money spent, earned and spent again counts each time it moves.
+          No node, account or wallet is named. Demand is early: these are real numbers, not a promise.
         </p>
       </section>
 

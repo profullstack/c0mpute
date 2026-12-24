@@ -36,6 +36,12 @@ export const MAX_BUYER_USD_PER_HOUR = 50;
 /** An open job older than this is closed unpaid instead of retried forever. */
 export const MAX_OPEN_MS = 7 * 86_400_000;
 
+/**
+ * Jobs settled per pass (every two minutes). 200 closed 144,000 a day while
+ * 166,000 came in (2026-12-24), so the backlog only grew.
+ */
+export const PASS_JOBS = 1_000;
+
 /** Closed states of a filed job. 0 is open (not yet settled). */
 export const CHARGED = 1;
 export const UNPAID = 2;
@@ -122,11 +128,21 @@ export function createMarketStore(sql: Sql) {
       return Number(r?.usd ?? 0);
     },
     /** Totals since `since`, for the public pages: what was paid, and what closed unpaid. */
-    async totals(since = 0): Promise<{ charged_jobs: number; charged_usd: number; unpaid_jobs: number; open_jobs: number }> {
+    async totals(since = 0) {
       await init();
       const rows = await sql.all(`SELECT state, COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS usd FROM market_usage WHERE at >= ? GROUP BY state`, [since]);
       const by = new Map(rows.map((r) => [Number(r.state), { n: Number(r.n), usd: Number(r.usd) }]));
-      return { charged_jobs: by.get(CHARGED)?.n ?? 0, charged_usd: by.get(CHARGED)?.usd ?? 0, unpaid_jobs: by.get(UNPAID)?.n ?? 0, open_jobs: by.get(0)?.n ?? 0 };
+      const of = (state: number) => by.get(state) ?? { n: 0, usd: 0 };
+      return {
+        charged_jobs: of(CHARGED).n,
+        charged_usd: of(CHARGED).usd,
+        unpaid_jobs: of(UNPAID).n,
+        unpaid_usd: of(UNPAID).usd,
+        own_jobs: of(OWN_NODE).n,
+        own_usd: of(OWN_NODE).usd,
+        open_jobs: of(0).n,
+        open_usd: of(0).usd,
+      };
     },
     async get(jobId: string): Promise<{ state: number; reason: string | null; buyer_user: string | null; cost_usd: number } | null> {
       await init();
@@ -187,14 +203,21 @@ export async function settleMarketPass(
   isHouse: (coinpaySub: string) => Promise<boolean> = async () => false,
 ): Promise<{ charged: number; unpaid: number; own: number; retry: number }> {
   const out = { charged: 0, unpaid: 0, own: 0, retry: 0 };
-  for (const u of await store.open()) {
-    const buyer = await ownerOf(u.buyer_peer);
+  // A few peers make most jobs: look each one up once a pass.
+  const owners = new Map<string, Promise<Owner | null>>();
+  const owner = (peer: string) => {
+    let o = owners.get(peer);
+    if (!o) owners.set(peer, (o = ownerOf(peer)));
+    return o;
+  };
+  for (const u of await store.open(PASS_JOBS)) {
+    const buyer = await owner(u.buyer_peer);
     if (!buyer) {
       await store.close(u.job_id, UNPAID, "the buyer's node is not linked to an account", null);
       out.unpaid++;
       continue;
     }
-    const seller = await ownerOf(u.peer);
+    const seller = await owner(u.peer);
     if (seller && seller.user_id === buyer.user_id) {
       await store.close(u.job_id, OWN_NODE, "the buyer's own node ran it", buyer.user_id);
       out.own++;

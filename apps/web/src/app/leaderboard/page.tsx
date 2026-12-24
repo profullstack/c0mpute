@@ -57,7 +57,12 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
     {
       label: "Paid to operators",
       value: h.paid_to_operators_usd ? usd(h.paid_to_operators_usd[w]) : "—",
-      note: `${WINDOW_LABEL[w]} · recorded, not estimated`,
+      note: `${WINDOW_LABEL[w]} · settled money only`,
+    },
+    {
+      label: "Charged to buyers",
+      value: h.money ? usd(h.money[w].in_usd) : "—",
+      note: h.money ? `${WINDOW_LABEL[w]} · ${usd(h.money[w].unsettled_usd)} of job value more was agreed but not charged` : WINDOW_LABEL[w],
     },
     { label: "Active users", value: n(h.active_users[w]), note: `${WINDOW_LABEL[w]} · paying or signed in` },
   ];

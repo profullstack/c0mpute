@@ -67,7 +67,7 @@ describe("affiliates board with spend referrals", () => {
       nodeStats: per([]),
       infernet: per(w),
       usage: per([]),
-      paidToOperators: per(0),
+      money: null,
       hiddenTokens: new Set(),
       hiddenNodes: new Set(),
       history: { node_jobs_from: null, usage_from: null },

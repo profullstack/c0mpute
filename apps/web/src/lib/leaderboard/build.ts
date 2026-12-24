@@ -6,6 +6,7 @@
 // on /nodes), model and MCP tool names shared by enough people, and
 // "anon-xxxxxx" handles. Never an email, DID, CoinPay sub, wallet, IP,
 // account id, API key, prompt or job content. See ./anon.ts.
+import type { MoneyFlow } from "../earnings/network";
 import { MARKET_FEE_PCT } from "../market";
 import { cleanNodeName } from "../node-name";
 import {
@@ -80,8 +81,8 @@ export interface LeaderboardInputs {
   nodeStats: Record<Window, NodeWindowStat[]>;
   infernet: Record<Window, InfernetWindow> | null;
   usage: Record<Window, UsageRow[]>;
-  /** Network paid to operators per window, the /status figure (both ledgers, counted once). */
-  paidToOperators: Record<Window, number> | null;
+  /** Money that moved per window, from the ledger (the /status figures). */
+  money: Record<Window, MoneyFlow> | null;
   /** People who asked to be left out, as person tokens. */
   hiddenTokens: Set<string>;
   /** Nodes whose owner asked to be left out (claimed from the node itself). */
@@ -161,7 +162,10 @@ export interface LeaderboardPayload {
   headline: {
     workers_online: number;
     jobs_served: Record<Window, number>;
+    /** Credited to nodes: settled money, never an agreed price. */
     paid_to_operators_usd: Record<Window, number> | null;
+    /** Total in, earned, fees, total out and unsettled job value. */
+    money: Record<Window, MoneyFlow> | null;
     active_users: Record<Window, number>;
   };
   boards: Record<Window, WindowBoards>;
@@ -364,7 +368,8 @@ export function buildLeaderboard(inp: LeaderboardInputs): LeaderboardPayload {
     headline: {
       workers_online: inp.workersOnline,
       jobs_served: jobsServed,
-      paid_to_operators_usd: inp.paidToOperators,
+      paid_to_operators_usd: inp.money ? (Object.fromEntries(WINDOW_KEYS.map((w) => [w, inp.money![w].earned_usd])) as Record<Window, number>) : null,
+      money: inp.money,
       active_users: activeUsers,
     },
     boards,

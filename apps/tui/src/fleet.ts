@@ -170,7 +170,7 @@ export function nodeDetail(n: FleetNode): string[] {
   const st = n.node_state ?? null;
   const lines = [
     `${n.online ? "● online" : "○ offline"}${n.last_seen_s !== null && n.last_seen_s !== undefined ? ` · seen ${ago(n.last_seen_s)} ago` : ""} · ${n.verified ? "verified" : "unverified"}${n.pending_commands ? ` · ${n.pending_commands} command(s) waiting for the next poll` : ""}`,
-    `earned 24h ${money(n.earned_usd?.h24)} · 30d ${money(n.earned_usd?.d30)} · all ${money(n.earned_usd?.all)} · ${n.jobs_24h ?? 0} jobs 24h`,
+    `job value 24h ${money(n.earned_usd?.h24)} · 30d ${money(n.earned_usd?.d30)} · all ${money(n.earned_usd?.all)} · ${n.jobs_24h ?? 0} jobs 24h`,
   ];
   if (!st) {
     lines.push("no state reported yet: models, toggles and disk show once the node runs a c0mpute that reports them");

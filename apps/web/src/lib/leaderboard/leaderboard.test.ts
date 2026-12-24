@@ -94,7 +94,7 @@ function inputs(over: Partial<LeaderboardInputs> = {}): LeaderboardInputs {
     ]),
     infernet: perWindow(infernetWindow()),
     usage: perWindow(usage()),
-    paidToOperators: perWindow(2.12),
+    money: perWindow({ in_usd: 2.23, earned_usd: 2.12, fees_usd: 0.11, out_usd: null, jobs: 940, own_usd: 0, own_jobs: 0, unsettled_usd: 1.4, unsettled_jobs: 105 }),
     hiddenTokens: new Set(),
     hiddenNodes: new Set(),
     history: { node_jobs_from: "2026-11-18", usage_from: null },
