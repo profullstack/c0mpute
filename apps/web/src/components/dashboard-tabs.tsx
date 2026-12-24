@@ -1,6 +1,7 @@
 import Link from "next/link";
 
 const TABS = [
+  { href: "/fleet", label: "fleet, live" },
   { href: "/dashboard/disk", label: "hosting: sites, apps, disk" },
   { href: "/dashboard/nodes", label: "nodes: compute" },
   { href: "/dashboard/earnings", label: "earnings: profit and loss" },
