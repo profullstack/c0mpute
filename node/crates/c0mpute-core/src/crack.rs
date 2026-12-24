@@ -516,7 +516,7 @@ pub fn spawn_crack_runner(
                         publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
                     }
                     Err(e) => {
-                        warn!(%job_id, err = %e, "crack runner: job failed");
+                        warn!(%job_id, err = %format!("{e:#}"), "crack runner: job failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }

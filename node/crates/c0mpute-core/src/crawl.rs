@@ -283,7 +283,7 @@ pub fn spawn_crawl_runner(
                         publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
                     }
                     Err(error) => {
-                        warn!(%job_id, err = %error, "crawl runner: fetch failed");
+                        warn!(%job_id, err = %format!("{error:#}"), "crawl runner: fetch failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }

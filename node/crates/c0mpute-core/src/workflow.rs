@@ -720,7 +720,7 @@ pub fn spawn_workflow_runner(
                         publish_receipt(&net, &job.accept, Some(hash), JobStatus::Completed).await;
                     }
                     Err(error) => {
-                        warn!(%job_id, err = %error, "workflow runner: step failed");
+                        warn!(%job_id, err = %format!("{error:#}"), "workflow runner: step failed");
                         publish_receipt(&net, &job.accept, None, JobStatus::Failed).await;
                     }
                 }

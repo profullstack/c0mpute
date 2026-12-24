@@ -117,6 +117,23 @@ pub fn backoff_for(fails: u32) -> Option<Duration> {
     Some(FIRST_BACKOFF.saturating_mul(1u32 << over.min(8)).min(MAX_BACKOFF))
 }
 
+/// Whether the data disk is too full to keep even a job's result
+/// (`c0mpute_store::result_floor`). Asked per offer, so a reading is kept for
+/// a few seconds; a disk that cannot be read does not stop the bidding.
+pub fn no_room_for_results() -> bool {
+    static LAST: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, full)) = *last
+        && at.elapsed() < Duration::from_secs(10)
+    {
+        return full;
+    }
+    let root = crate::fleet_settings::effective().and_then(|e| e.storage_root);
+    let full = crate::fleet_settings::disk(root.as_deref()).is_some_and(|(free, total)| free < c0mpute_store::result_floor(total));
+    *last = Some((std::time::Instant::now(), full));
+    full
+}
+
 /// A job of `workload` finished here: completed (`ok`) or failed.
 pub fn note_outcome(workload: &str, ok: bool) {
     note_outcome_at(workload, ok, now_ms());

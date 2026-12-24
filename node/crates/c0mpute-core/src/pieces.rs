@@ -692,6 +692,7 @@ pub async fn publish_result_bytes(
     if bytes.is_empty() {
         bail!("cannot publish an empty result");
     }
+    let store = &store.for_job_results();
     let hash = match crate::job_e2e::seal_result(accept, bytes)? {
         Some(sealed) => publish_stored_bytes(net, store, &sealed).await?,
         None => publish_stored_bytes(net, store, bytes).await?,
@@ -1029,6 +1030,7 @@ pub async fn publish_result_file(
     if size > max_bytes {
         bail!("result is {size} bytes, over the {max_bytes}-byte result limit");
     }
+    let store = &store.for_job_results();
     if accept.e2e.is_none() {
         return publish_stored_file(net, store, path, max_bytes).await;
     }
