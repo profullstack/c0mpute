@@ -54,6 +54,10 @@ c0mpute.com/dashboard/nodes, on the same endpoints with the account key.
   all time in the row's details), tags and queued commands. Click a row for
   its details, rename, tags and remove. The filter box matches name, id, tag,
   version and class.
+- **Download speed** (row details): the fastest the node was seen downloading
+  in the last day, over any five seconds of its own transfers (model pulls,
+  hosted-site chunks). Nothing is probed, so a node that has not moved much
+  shows none. A copy fetched over a local network counts too.
 - **Actions on a selection:** pause, resume, update, restart, and Settings
   (hosting, storage, house models, uncensored models, disk to share, models to
   serve). Only what you change is sent. Each machine picks a command up on its

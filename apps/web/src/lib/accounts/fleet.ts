@@ -126,6 +126,8 @@ export type NodeState = {
   settings: { models: string[] | null; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes: number | null; disk_all: boolean | null };
   effective: { served_models: string[]; house_models: boolean | null; uncensored: boolean | null; hosting: boolean | null; storage: boolean | null; disk_share_bytes: number | null };
   disk: { free_bytes: number; total_bytes: number } | null;
+  /** The fastest it was seen downloading in the last day (link_speed.rs); null until measured, and from nodes before 0.3.218. */
+  net: { down_bytes_per_s: number } | null;
   update_error: { version: string; error: string; at: number } | null;
 };
 
@@ -141,6 +143,7 @@ export function cleanNodeState(raw: unknown): NodeState | null {
   const ef = (r.effective ?? {}) as Record<string, unknown>;
   const free = num(r.disk?.free_bytes);
   const total = num(r.disk?.total_bytes);
+  const down = num(r.net?.down_bytes_per_s);
   const ue = r.update_error;
   return {
     v: Number(r.v) || 1,
@@ -151,6 +154,7 @@ export function cleanNodeState(raw: unknown): NodeState | null {
     settings: { models: strs(st.models), house_models: bool(st.house_models), uncensored: bool(st.uncensored), hosting: bool(st.hosting), storage: bool(st.storage), disk_share_bytes: num(st.disk_share_bytes), disk_all: bool(st.disk_all) },
     effective: { served_models: strs(ef.served_models) ?? [], house_models: bool(ef.house_models), uncensored: bool(ef.uncensored), hosting: bool(ef.hosting), storage: bool(ef.storage), disk_share_bytes: num(ef.disk_share_bytes) },
     disk: free != null && total != null && total > 0 ? { free_bytes: free, total_bytes: total } : null,
+    net: down ? { down_bytes_per_s: down } : null,
     update_error:
       ue && typeof ue === "object" && typeof ue.error === "string"
         ? { version: String(ue.version ?? "").slice(0, 32), error: String(ue.error).slice(0, 500), at: Number(ue.at) || 0 }

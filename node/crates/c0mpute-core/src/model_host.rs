@@ -1509,6 +1509,7 @@ async fn fetch_range(
                 pos += n;
                 done.fetch_add(n, Ordering::Relaxed);
                 mine.fetch_add(n, Ordering::Relaxed);
+                crate::link_speed::received(n as usize);
             }
             Ok((pos >= end).then_some(true))
         }
@@ -1649,6 +1650,7 @@ async fn download(
                 }
                 file.write_all(&chunk).await?;
                 done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                crate::link_speed::received(chunk.len());
             }
         }
         .await;
