@@ -207,7 +207,7 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
       <div id="earners" className="scroll-mt-24">
         <ResourceTable
           title={`[ top earners · ${WINDOW_LABEL[w]} ]`}
-          description={`Operators by recorded earnings: what their nodes actually kept, after the ${lb.privacy.market_fee_pct}% fee. c0mpute auction jobs plus settled Infernet inference, each job counted once. An operator is their nickname (c0mpute name), else the node id, else an anon handle.`}
+          description={`Operators by recorded earnings: what their nodes actually kept, after the ${lb.privacy.market_fee_pct}% fee. Money actually paid to them, from the earnings ledger: auction jobs a buyer was charged for and paid inference. Free house jobs and jobs nobody was charged for are not earnings. An operator is their nickname (c0mpute name), else the node id, else an anon handle.`}
           columns={[
             { key: "rank", label: "#" },
             { key: "operator", label: "Operator" },

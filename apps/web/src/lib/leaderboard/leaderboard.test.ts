@@ -194,18 +194,17 @@ describe("buildLeaderboard", () => {
     expect(p.boards["7d"].nodes.participants).toBe(3);
   });
 
-  test("earners: nickname, else node id, else anon; c0mpute pay after the fee plus Infernet once", () => {
+  test("earners: settled money only, nickname, else node id, else anon", () => {
     const rows = p.boards["7d"].earners.rows;
     const byOp = Object.fromEntries(rows.map((r) => [r.operator, r]));
-    // profullstack: native $1.00 * 0.95 + Infernet $0.50 for the same node.
-    expect(byOp.profullstack.earned_usd).toBeCloseTo(1.45, 6);
-    expect(byOp.profullstack.jobs).toBe(90);
-    expect(byOp["node AmaKBdpB"].earned_usd).toBeCloseTo(0.38, 6);
-    expect(byOp["node AmaKBdpB"].kind).toBe("node");
+    // profullstack: only the $0.50 the ledger paid; the $1.00 agreed in the job ledger is not money.
+    expect(byOp.profullstack.earned_usd).toBeCloseTo(0.5, 6);
+    expect(byOp.profullstack.jobs).toBe(50);
+    // AmaKBdpB only has agreed prices, nothing paid: not an earner.
+    expect(byOp["node AmaKBdpB"]).toBeUndefined();
     const anon = rows.filter((r) => r.kind === "anon");
     expect(anon.length).toBe(2);
     expect(anon[0].operator).toBe(handleFor(SECRET, TOK["sub-bob"]));
-    expect(rows[0].operator).toBe("profullstack");
   });
 
   test("users: spend shown as a range, counts rounded, ranked by spend", () => {

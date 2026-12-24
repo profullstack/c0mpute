@@ -264,11 +264,11 @@ export function buildLeaderboard(inp: LeaderboardInputs): LeaderboardPayload {
       const nick = nickname(id);
       return nick ? [`nick:${nick}`, nick, "nickname"] : [`node:${id}`, `node ${id}`, "node"];
     };
-    for (const s of stats) {
-      if (!(s.native_paid_usd > 0)) continue;
-      const [key, op, kind] = nodeOperator(s.node);
-      credit(key, op, kind, s.node, s.native_jobs, s.native_paid_usd * (1 - MARKET_FEE_PCT / 100));
-    }
+    // Settled money only. Auction jobs are paid through the Infernet ledger
+    // (market settlement charges the buyer there and credits the node), so
+    // they are already in inf.providers. Adding the agreed price from the job
+    // ledger here counted free house jobs and never-charged jobs as earned:
+    // two nodes showed $4.56 and $4.51 when $4.75 had been paid in all (2026-12-24).
     for (const p of inf?.providers ?? []) {
       if (!(p.earned_usd > 0)) continue;
       if (p.c0mpute_node) {
