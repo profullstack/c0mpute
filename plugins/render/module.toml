@@ -33,7 +33,7 @@
 [module]
 id          = "render"
 name        = "Render — Blender 3D rendering"
-version     = "0.3.221"
+version     = "0.3.222"
 kind        = "workload"
 category    = "media"
 status      = "available"

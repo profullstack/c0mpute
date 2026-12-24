@@ -31,7 +31,7 @@
 [module]
 id          = "podcast-ads"
 name        = "Podcast Ads — dynamic ad insertion"
-version     = "0.3.221"
+version     = "0.3.222"
 kind        = "service"
 category    = "applications"
 status      = "partial"
