@@ -718,12 +718,16 @@ pub fn opened_offer(offer: &JobOffer, spec: Value) -> JobOffer {
 /// whose bid the buyer kept.
 pub const SPEC_KEY_MISMATCH: &str = "sealed spec does not open";
 
+/// The buyer's answer when it no longer holds a job's spec: it gave up on the
+/// job or awarded it again. The buyer's doing, never this node's fault.
+const NO_SEALED_SPEC: &str = "no sealed spec for this peer";
+
 /// Whether an error from opening a won job's spec is a key mismatch.
 /// A refusal because the buyer could not be reached for the sealed spec
 /// (timeout, dial or transport failure), not because of the job or the node.
 pub fn is_unreachable_buyer(reason: &str) -> bool {
     let r = reason.to_ascii_lowercase();
-    r.contains("fetch the sealed spec") && ["timeout", "timed out", "rpc failed", "dial", "connection", "unreachable", "no addresses"].iter().any(|k| r.contains(k))
+    r.contains("fetch the sealed spec") && ["timeout", "timed out", "rpc failed", "dial", "connection", "unreachable", "no addresses", NO_SEALED_SPEC].iter().any(|k| r.contains(k))
 }
 
 pub fn is_key_mismatch(err: &str) -> bool {
@@ -965,7 +969,7 @@ impl RpcHandler for PayloadHandler {
                 Ok(x.sealed.as_ref().clone())
             }
             // Same answer for "no such job" and "not yours".
-            _ => Err("no sealed spec for this peer".into()),
+            _ => Err(NO_SEALED_SPEC.into()),
         }
     }
 }

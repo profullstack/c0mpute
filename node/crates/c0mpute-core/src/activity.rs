@@ -133,6 +133,12 @@ fn note_outcome_at(workload: &str, ok: bool, now: u64) {
         }
         return;
     }
+    // Failures while already paused are jobs won before the pause began: one
+    // event, not a pattern. Counting each doubled the pause per job, so five
+    // refusals 12 ms apart muted inference.vienna for 2 h (2026-12-24).
+    if m.get(workload).is_some_and(|(_, until)| *until > now) {
+        return;
+    }
     let fails = m.get(workload).map(|(f, _)| f + 1).unwrap_or(1);
     let until = backoff_for(fails).map(|d| now + d.as_millis() as u64).unwrap_or(0);
     m.insert(workload.to_string(), (fails, until));
@@ -163,6 +169,9 @@ pub fn note_unreachable(workload: &str) {
 fn note_unreachable_at(workload: &str, now: u64) {
     let mut g = UNREACHABLE.lock().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(HashMap::new);
+    if m.get(workload).is_some_and(|(_, until)| *until > now) {
+        return;
+    }
     let n = m.get(workload).map(|(n, _)| n + 1).unwrap_or(1);
     let until = unreachable_pause_for(n).map(|d| now + d.as_millis() as u64).unwrap_or(0);
     m.insert(workload.to_string(), (n, until));
@@ -207,6 +216,7 @@ mod tests {
         note_unreachable_at(w2, now);
         assert!(bid_paused_at(w2, now).is_none());
         assert!(crate::job_e2e::is_unreachable_buyer("fetch the sealed spec from the buyer: rpc failed: Timeout while waiting for a response"));
+        assert!(crate::job_e2e::is_unreachable_buyer("fetch the sealed spec from the buyer: no sealed spec for this peer"));
         assert!(!crate::job_e2e::is_unreachable_buyer("the sealed spec does not pass this workload's checks"));
         assert_eq!(unreachable_pause_for(3), Some(FIRST_UNREACHABLE_PAUSE));
         assert_eq!(unreachable_pause_for(20), Some(MAX_UNREACHABLE_PAUSE));
@@ -242,9 +252,14 @@ mod tests {
         assert_eq!(bid_paused_at(w, t), None, "one failure is not a pattern");
         note_outcome_at(w, false, t);
         assert_eq!(bid_paused_at(w, t), Some(FIRST_BACKOFF));
-        note_outcome_at(w, false, t);
-        assert_eq!(bid_paused_at(w, t), Some(FIRST_BACKOFF * 2), "doubles");
-        assert_eq!(bid_paused_at(w, t + 3 * 60 * 60 * 1000), None, "and expires");
+        for _ in 0..5 {
+            note_outcome_at(w, false, t);
+        }
+        assert_eq!(bid_paused_at(w, t), Some(FIRST_BACKOFF), "jobs already won when the pause began do not extend it");
+        let t2 = t + FIRST_BACKOFF.as_millis() as u64;
+        note_outcome_at(w, false, t2);
+        assert_eq!(bid_paused_at(w, t2), Some(FIRST_BACKOFF * 2), "failing again after the pause doubles");
+        assert_eq!(bid_paused_at(w, t2 + 3 * 60 * 60 * 1000), None, "and expires");
         note_outcome_at(w, true, t);
         assert_eq!(bid_paused_at(w, t), None, "a success clears it");
         assert_eq!(backoff_for(20), Some(MAX_BACKOFF));

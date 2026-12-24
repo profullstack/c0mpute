@@ -576,13 +576,17 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
         preferred: auction.preferred_bidders.clone(),
         // Only a chat turn has someone watching the seconds.
         patient: auction.workload_type != crate::inference::WORKLOAD,
+        now_ms: unix_ms(),
     };
     let tied = crate::routing::rank_with(&mut bids, auction.policy, auction.deadline.as_secs(), &hints);
     // Comparable bids share the work: a weighted draw among the near-best
     // (routing::spread_pick), so one chat at a time no longer always goes to
     // the top-ranked node. Otherwise exact ties rotate across chunks.
     let pool = crate::routing::near_best(&bids, auction.policy, auction.deadline.as_secs(), &hints);
-    let chosen = if pool.len() > 1 {
+    let probe = crate::routing::probe_pick(&bids, auction.policy, auction.deadline.as_secs(), &hints, rand::random::<f64>);
+    let chosen = if let Some(i) = probe {
+        i
+    } else if pool.len() > 1 {
         crate::routing::spread_pick(&bids, auction.policy, auction.deadline.as_secs(), &hints, rand::random::<f64>)
     } else if tied > 1 {
         NEXT_EQUAL_PRICE_BID.fetch_add(1, Ordering::Relaxed) % tied

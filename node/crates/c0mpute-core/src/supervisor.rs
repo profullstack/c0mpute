@@ -1459,6 +1459,10 @@ impl ChunkSource for StoreSource {
     async fn read_chunk(&self, hash: &Hash) -> Result<Vec<u8>> {
         match self.0.get(hash).await {
             Ok(bytes) => Ok(bytes),
+            // A job result held in memory because the disk is at its floor.
+            Err(_) if crate::pieces::pushed_chunk(hash).is_some() => {
+                crate::pieces::pushed_chunk(hash).ok_or_else(|| anyhow::anyhow!("chunk expired"))
+            }
             // A site being published is served straight from its files.
             Err(e) => crate::hosting::seed::read_async(hash).await.ok_or(e),
         }
