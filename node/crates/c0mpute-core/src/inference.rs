@@ -251,6 +251,35 @@ const SPEED_MIN_SAMPLES: usize = 3;
 
 static SPEEDS: std::sync::Mutex<std::collections::VecDeque<f64>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
+/// How long after an answer a model counts as still loaded. Ollama unloads a
+/// model five minutes after its last request by default; four leaves room for
+/// the bid to be accepted and the job to arrive. A runtime that never unloads
+/// (vLLM, llama-server) is only undersold by this.
+pub const WARM_FOR: Duration = Duration::from_secs(4 * 60);
+
+static SERVED: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// The runtime just answered with `model`: it is in memory now.
+pub fn note_served(model: &str) {
+    if let Ok(mut s) = SERVED.lock() {
+        note_served_at(&mut s, model, Instant::now());
+    }
+}
+
+fn note_served_at(served: &mut Vec<(String, Instant)>, model: &str, now: Instant) {
+    served.retain(|(m, at)| m != model && now.duration_since(*at) < WARM_FOR);
+    served.push((model.to_string(), now));
+}
+
+/// Whether the runtime answered with `model` recently enough to still have it loaded.
+pub fn is_warm(model: &str) -> bool {
+    SERVED.lock().ok().is_some_and(|s| warm_at(&s, model, Instant::now()))
+}
+
+fn warm_at(served: &[(String, Instant)], model: &str, now: Instant) -> bool {
+    served.iter().any(|(m, at)| m == model && now.duration_since(*at) < WARM_FOR)
+}
+
 /// Keep the speed of one completed answer (`completion_tokens` over the
 /// whole `duration_ms`). Failed and short answers are skipped.
 pub fn record_answer_speed(completion_tokens: u64, duration_ms: u64) {
@@ -684,6 +713,9 @@ pub async fn execute(base: &str, spec: &Value, ready: &[String]) -> Value {
         if let Some(n) = blob["usage"]["completion_tokens"].as_u64() {
             record_answer_speed(n, duration_ms);
         }
+        if let Some(m) = blob["model"].as_str() {
+            note_served(m);
+        }
     }
     if serde_json::to_vec(&blob).map(|b| b.len()).unwrap_or(usize::MAX) > MAX_RESULT_BYTES {
         return json!({"v": 1, "ok": false, "error": format!("answer is over {MAX_RESULT_BYTES} bytes")});
@@ -911,6 +943,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_model_is_warm_for_a_while_after_it_answered() {
+        let t0 = Instant::now();
+        let mut served = Vec::new();
+        assert!(!warm_at(&served, "qwen3:4b", t0));
+        note_served_at(&mut served, "qwen3:4b", t0);
+        assert!(warm_at(&served, "qwen3:4b", t0 + Duration::from_secs(60)));
+        assert!(!warm_at(&served, "other:7b", t0 + Duration::from_secs(60)));
+        assert!(!warm_at(&served, "qwen3:4b", t0 + WARM_FOR));
+        // Answering again renews it, and one entry per model is kept.
+        note_served_at(&mut served, "qwen3:4b", t0 + Duration::from_secs(200));
+        note_served_at(&mut served, "other:7b", t0 + Duration::from_secs(200));
+        assert_eq!(served.len(), 2);
+        assert!(warm_at(&served, "qwen3:4b", t0 + WARM_FOR + Duration::from_secs(100)));
+        // A model not asked for again is dropped when another answers later.
+        note_served_at(&mut served, "third:1b", t0 + Duration::from_secs(200) + WARM_FOR);
+        assert_eq!(served.len(), 1);
+    }
 
     #[test]
     fn qwen35_models_answer_without_thinking() {

@@ -170,6 +170,19 @@ fn not_gpu(bid: &JobBid) -> bool {
     bid.gpu != Some(true)
 }
 
+/// The bid's worker would have to load the model first (false sorts first).
+/// Only told apart when some bid says it is warm: other workloads and older
+/// workers never do, and are all alike.
+fn not_warm(bid: &JobBid) -> bool {
+    bid.warm != Some(true)
+}
+
+/// What a bid that must load its model first keeps of its draw weight next
+/// to one that has it in memory. A load is seconds to a minute the ETA does
+/// not show (the ETA is the average of recent jobs); it tilts the draw, it
+/// does not shut a cold node out, or no second node would ever warm up.
+const COLD_WEIGHT: f64 = 0.5;
+
 fn last_won(bid: &JobBid, hints: &Hints) -> u64 {
     hints.last_won_ms.get(&bid.bidder_peer_id).copied().unwrap_or(0)
 }
@@ -204,6 +217,9 @@ pub fn compare_with(
                 // A warm prompt cache saves more than an ETA bucket is worth
                 // (re-reading a long history is most of a chat turn's time).
                 .then_with(|| is_preferred(b, hints).cmp(&is_preferred(a, hints)))
+                // The model already in memory beats an ETA bucket for the
+                // same reason: the load is not in the ETA.
+                .then_with(|| not_warm(a).cmp(&not_warm(b)))
                 .then_with(|| eta_bucket(a, fastest).cmp(&eta_bucket(b, fastest)))
                 .then_with(|| last_won(a, hints).cmp(&last_won(b, hints)))
                 .then_with(|| bench_bucket(a, best).cmp(&bench_bucket(b, best)))
@@ -279,7 +295,8 @@ pub fn near_best(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64,
 
 /// The draw weight of a near-best bid: faster and less loaded weigh more.
 fn draw_weight(bid: &JobBid) -> f64 {
-    (1.0 / bid.eta_seconds.max(1) as f64) * (1.0 - 0.8 * f64::from(load_of(bid)))
+    let warmth = if not_warm(bid) { COLD_WEIGHT } else { 1.0 };
+    (1.0 / bid.eta_seconds.max(1) as f64) * (1.0 - 0.8 * f64::from(load_of(bid))) * warmth
 }
 
 /// How much of its draw weight a bid keeps for its price: all of it for the
@@ -360,6 +377,7 @@ mod spread_tests {
             model: None,
             fallback: None,
             gpu,
+            warm: None,
         }
     }
 
@@ -393,6 +411,26 @@ mod spread_tests {
             assert!(wins.get(peer).copied().unwrap_or(0) > 100, "{peer} got {wins:?}");
         }
         assert!(wins["gpu"] > wins["cpu-b"], "{wins:?}");
+    }
+
+    #[test]
+    fn a_warm_bid_ranks_first_among_its_kind_and_tilts_the_draw() {
+        let warm = |peer: &str, eta: u64, gpu: Option<bool>| JobBid { warm: Some(true), ..bid(peer, eta, gpu, Some(0.0)) };
+        // Same class, comparable ETAs: the warm one is on top although slower.
+        let mut b = vec![bid("cold", 10, None, Some(0.0)), warm("warm", 12, None)];
+        rank_with(&mut b, SelectionPolicy::Smart, 600, &Hints::default());
+        assert_eq!(b[0].bidder_peer_id, "warm");
+        // A GPU still comes before a warm CPU.
+        let mut b = vec![warm("warm-cpu", 10, None), bid("cold-gpu", 10, Some(true), Some(0.0))];
+        rank_with(&mut b, SelectionPolicy::Smart, 600, &Hints::default());
+        assert_eq!(b[0].bidder_peer_id, "cold-gpu");
+        // Equal bids but for warmth: the warm one wins about twice as often, the cold one still wins.
+        let wins = tally(vec![warm("warm", 10, None), bid("cold", 10, None, Some(0.0))], 900, &Hints::default());
+        assert!(wins["cold"] > 200, "{wins:?}");
+        assert!(wins["warm"] > wins["cold"] + 150, "{wins:?}");
+        // Nobody warm (another workload, older workers): nothing changes.
+        let wins = tally(vec![bid("a", 10, None, Some(0.0)), bid("b", 10, None, Some(0.0))], 900, &Hints::default());
+        assert!(wins["a"] > 350 && wins["b"] > 350, "{wins:?}");
     }
 
     #[test]
@@ -533,6 +571,7 @@ mod tests {
             model: None,
             fallback: None,
             gpu: None,
+            warm: None,
         }
     }
 

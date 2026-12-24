@@ -286,6 +286,13 @@ pub struct JobBid {
     /// any CPU node. `None` from CPU nodes and workers older than 0.3.112.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<bool>,
+    /// True when the worker answered with `model` in the last few minutes,
+    /// so its runtime still has the weights in memory and the answer starts
+    /// without a load. Buyers lean towards a warm worker among bids that are
+    /// otherwise alike. `None` when cold, on other workloads, and from
+    /// workers older than 0.3.218.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<bool>,
 }
 
 impl JobBid {
@@ -417,6 +424,7 @@ mod tests {
             model: None,
             fallback: None,
             gpu: None,
+            warm: None,
         };
         let json = serde_json::to_value(&bid).unwrap();
         assert_eq!(json["expires_at_ms"], 1000);
@@ -468,6 +476,7 @@ mod tests {
             model: None,
             fallback: None,
             gpu: None,
+            warm: None,
         };
         assert!(bid.is_live(u64::MAX), "old bids never expire");
         bid.expires_at_ms = Some(100);
