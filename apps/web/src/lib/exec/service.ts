@@ -450,8 +450,19 @@ export function createExecService(d: ExecDeps) {
       if ((await d.store.openForUser(user.id)) >= MAX_OPEN_PER_USER) throw new ExecError(429, "too_many", `at most ${MAX_OPEN_PER_USER} commands at once`);
       const isAdmin = house ? true : await admin(sub);
       const bal = isAdmin ? null : await d.balance(sub);
-      if (bal !== null && bal < req.max_usd) {
-        throw new ExecError(402, "insufficient_balance", `this command's cap is $${req.max_usd} and your balance is $${bal.toFixed(4)}`, { balance_usd: bal, top_up_url: d.topUpUrl });
+      // Each open command may still be charged up to its cap, and the charge
+      // comes only when it settles: count those caps as spent, or ten
+      // commands started together could each pass on the same balance.
+      const held = bal === null ? 0 : await d.store.reservedFor(sub);
+      if (bal !== null && round6(bal - held) < req.max_usd) {
+        throw new ExecError(
+          402,
+          "insufficient_balance",
+          held > 0
+            ? `this command's cap is $${req.max_usd}; your balance is $${bal.toFixed(4)} and $${held.toFixed(4)} of it is held for commands still running`
+            : `this command's cap is $${req.max_usd} and your balance is $${bal.toFixed(4)}`,
+          { balance_usd: bal, held_usd: held, top_up_url: d.topUpUrl },
+        );
       }
       const ts = iso(t);
       const j = await d.store.insert({
