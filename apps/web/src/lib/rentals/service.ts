@@ -124,14 +124,22 @@ export function desktopFlavor(raw: unknown): DesktopFlavor | null | undefined {
   if (raw === undefined || raw === null || raw === "" || raw === "container") return null;
   return typeof raw === "string" && (DESKTOP_FLAVORS as readonly string[]).includes(raw.toLowerCase()) ? (raw.toLowerCase() as DesktopFlavor) : undefined;
 }
+/** Names a renter may not take (the node keeps the same list): system and setup accounts on the images and macOS. */
+export const RESERVED_USERS = new Set([
+  "root", "admin", "administrator", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp", "proxy",
+  "www-data", "backup", "list", "irc", "gnats", "nobody", "nogroup", "sshd", "messagebus", "polkitd", "systemd-network",
+  "systemd-resolve", "systemd-timesync", "guest", "abc", "operator", "adm", "halt", "shutdown", "ftp", "postfix", "ntp",
+  "staff", "wheel", "users", "everyone", "c0mpute",
+]);
 /**
- * The renter's user name in their VM: their account's username when it has one
- * the guest accepts (a lowercase letter, then letters, digits, _ or -, at most
- * 32), else `c0-` and six characters of their account id.
+ * The renter's user name on what they rent (VM desktops, Macs, shells): their
+ * account's username when it has one the guest accepts (a lowercase letter, then
+ * letters, digits, _ or -, at most 32, not a reserved account), else `c0-` and six
+ * characters of their account id. Never the host owner's account, never shared.
  */
 export function vmUser(name: string | null | undefined, userId: string): string {
   const clean = (name ?? "").toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 32);
-  if (/^[a-z]/.test(clean) && clean !== "root") return clean;
+  if (/^[a-z]/.test(clean) && !RESERVED_USERS.has(clean)) return clean;
   const tail = userId.toLowerCase().replace(/[^a-z0-9]/g, "").slice(-6);
   return tail ? `c0-${tail}` : USER;
 }
@@ -312,9 +320,11 @@ export function view(r: Rental) {
   const live = r.status === "running";
   // A desktop has no public address: it is reached over the c0mpute network
   // (the app link, or `c0mpute rent connect`), so it needs the host's peer id.
-  // A Mac is reached the same way (its VM's Screen Sharing), signing in as c0.
+  // A Mac is reached the same way (its VM's Screen Sharing), signing in as the
+  // renter's own user (c0 on a host from before own user names).
   const vnc = r.kind === "desktop" || r.kind === "mac";
-  const user = r.kind === "mac" ? MAC_USER : undefined;
+  const user = r.kind === "mac" ? (r.vm_user ?? MAC_USER) : undefined;
+  const login = sshKind(r.kind) ? (r.vm_user ?? USER) : USER;
   const desk =
     vnc && live && r.host_peer && r.password && r.expires_at
       ? {
@@ -338,10 +348,10 @@ export function view(r: Rental) {
   // stream token. Older orders have no secret and keep their public address only.
   const ssh =
     sshKind(r.kind) && live && r.host_peer && r.password
-      ? { host: r.host_peer, token: shellToken(r.id, r.password), proxy_command: proxyCommand(r.id), command: sshCommand(r.id, USER) }
+      ? { host: r.host_peer, token: shellToken(r.id, r.password), proxy_command: proxyCommand(r.id), command: sshCommand(r.id, login) }
       : null;
   const connect =
-    r.kind === "browser" ? (brow?.link ?? null) : vnc ? (desk?.link ?? null) : !live ? null : h ? `ssh -p ${h.port} ${USER}@${h.host}` : (ssh?.command ?? null);
+    r.kind === "browser" ? (brow?.link ?? null) : vnc ? (desk?.link ?? null) : !live ? null : h ? `ssh -p ${h.port} ${login}@${h.host}` : (ssh?.command ?? null);
   return {
     id: r.id,
     kind: r.kind,
@@ -409,6 +419,8 @@ export type HostState = {
   desktops?: string[];
   /** This node carries SSH over the c0mpute network (issue #725): it may host shells with no public address. */
   ssh_net?: boolean;
+  /** This node gives each renter a user name of their own on shells and Macs (absent on older nodes: c0). */
+  users?: boolean;
   /** Peers can dial this node directly (true) or only through a relay (false); absent on older nodes (issue #799). */
   direct?: boolean | null;
   rentals: { id: string; status: string; address?: string | null; expires?: number | null; error?: string | null }[];
@@ -429,6 +441,7 @@ export function parseHostState(raw: unknown): HostState | null {
     rates: validRate(rates.desktop) ? { desktop: rates.desktop } : {},
     desktops: Array.isArray(o.desktops) ? o.desktops.filter((k): k is string => typeof k === "string" && (DESKTOP_FLAVORS as readonly string[]).includes(k)).slice(0, 8) : [],
     ssh_net: o.ssh_net === true,
+    users: o.users === true,
     direct: typeof o.direct === "boolean" ? o.direct : null,
     rentals: rentals
       .slice(0, 200)
@@ -454,7 +467,7 @@ export type Desired = {
   /** Browser sessions: TronBrowser store plugins to fetch at start, and built-in ones to leave out. */
   extensions?: string[];
   extensions_off?: string[];
-  /** VM desktops: the environment to boot and the renter's user name in it. */
+  /** VM desktops: the environment to boot. The renter's user name on desktops, Macs and shells. */
   desktop?: string;
   user?: string;
 };
@@ -802,7 +815,8 @@ export function createRentalsService(d: RentalsDeps) {
         terms: mac ? `${MAC_TERMS_VERSION}:${t}` : null,
         extensions: extensions && (extensions.on.length || extensions.off.length) ? JSON.stringify(extensions) : null,
         desktop: flavor ?? null,
-        vm_user: flavor ? vmUser(user.name, user.id) : null,
+        // The renter's own user name wherever they log in: VM desktops, Macs and shells.
+        vm_user: flavor || mac || sshKind(kind) ? vmUser(user.name, user.id) : null,
         host_peer: null,
         address: null,
         error: null,
@@ -1024,7 +1038,10 @@ export function createRentalsService(d: RentalsDeps) {
           // A shell going to an older node (no ssh_net) drops its secret: that node cannot admit
           // SSH over the c0mpute network, so the renter is shown its public address only.
           const noNet = sshKind(p.kind) && !state.ssh_net ? { password: null } : {};
-          const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until), ...(desk ? { usd_per_hour: deskRate } : {}), ...noNet }, ["pending"]);
+          // A shell or Mac going to an older node keeps c0: that node makes no other account,
+          // and the renter must be told the name that will actually work.
+          const noUser = (sshKind(p.kind) || p.kind === "mac") && !state.users ? { vm_user: null } : {};
+          const got = await d.store.update(p.id, { status: "starting", host_peer: peer, assigned_at: iso(t), expires_at: iso(until), ...(desk ? { usd_per_hour: deskRate } : {}), ...noNet, ...noUser }, ["pending"]);
           if (got?.status === "starting" && got.host_peer === peer) {
             free--;
             if (p.kind === "mac") macFree--;
@@ -1046,6 +1063,7 @@ export function createRentalsService(d: RentalsDeps) {
             ...(ext?.on.length ? { extensions: ext.on } : {}),
             ...(ext?.off.length ? { extensions_off: ext.off } : {}),
             ...(r.kind === "desktop" && r.desktop ? { desktop: r.desktop, user: r.vm_user ?? USER } : {}),
+            ...((r.kind === "mac" || sshKind(r.kind)) && r.vm_user ? { user: r.vm_user } : {}),
           });
         }
       }

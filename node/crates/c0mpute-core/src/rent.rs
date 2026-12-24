@@ -50,7 +50,7 @@ pub const NETWORK: &str = crate::apps::runtime::APPS_NETWORK;
 pub const BRIDGE: &str = crate::apps::runtime::APPS_BRIDGE;
 pub const LABEL: &str = "c0mpute.rent";
 pub const MAX_DAYS: u32 = 30;
-/// The user the renter logs in as (unprivileged inside the container).
+/// The user a renter logs in as when c0mpute.com sends no name of their own (older orders).
 pub const USER: &str = "c0";
 pub const EXPIRES_FILE: &str = "/etc/c0mpute-expires";
 /// How long an ended rental is still reported, so c0mpute.com sees it end.
@@ -239,8 +239,8 @@ pub struct Desired {
     /// run as a VM of their own (DIP 0049). None: the container desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<String>,
-    /// VM desktops: the renter's user name in the VM (lowercase, from their
-    /// account). None: `c0`.
+    /// The renter's own user name on what they rented: VM desktops, Macs, shells
+    /// and W3BS OS boxes (lowercase, from their account). None: `c0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     /// Sandbox processes (DIP 0055): what to run.
@@ -285,11 +285,19 @@ pub fn vm_flavor(d: &Desired) -> Option<&'static str> {
     VM_FLAVORS.iter().copied().find(|f| *f == want)
 }
 
+/// Names a renter may not take: accounts the images and macOS already have, so a
+/// renter never lands in (or collides with) a system or setup account.
+pub const RESERVED_USERS: &[&str] = &[
+    "root", "admin", "administrator", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp", "proxy",
+    "www-data", "backup", "list", "irc", "gnats", "nobody", "nogroup", "sshd", "messagebus", "polkitd", "systemd-network",
+    "systemd-resolve", "systemd-timesync", "guest", "abc", "operator", "adm", "halt", "shutdown", "ftp", "postfix", "ntp",
+    "staff", "wheel", "users", "everyone", "c0mpute",
+];
 /// A user name the guest will accept: lowercase letter first, then letters,
-/// digits, `_` or `-`, at most 32. Anything else becomes `c0`.
+/// digits, `_` or `-`, at most 32, and not a reserved account. Anything else becomes `c0`.
 pub fn vm_user(raw: Option<&str>) -> String {
     let s: String = raw.unwrap_or("").chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-').take(32).collect();
-    if s.is_empty() || s == "root" || !s.starts_with(|c: char| c.is_ascii_lowercase()) { USER.to_string() } else { s }
+    if s.is_empty() || RESERVED_USERS.contains(&s.as_str()) || !s.starts_with(|c: char| c.is_ascii_lowercase()) { USER.to_string() } else { s }
 }
 
 /// The group that owns /dev/kvm here: the container's user joins it to open the device.
@@ -471,7 +479,8 @@ pub fn create_argv_on(d: &Desired, host_port: u16, loopback: bool) -> Vec<String
     }
     match k {
         Kind::Shell | Kind::W3bs => {
-            env.push(("USER_NAME".into(), USER.into()));
+            // The renter's own name, never a shared one (the image's own user is reserved).
+            env.push(("USER_NAME".into(), vm_user(d.user.as_deref())));
             env.push(("PUBLIC_KEY".into(), d.ssh_key.clone().unwrap_or_default().trim().to_string()));
             env.push(("PASSWORD_ACCESS".into(), "false".into()));
             env.push(("SUDO_ACCESS".into(), "false".into()));
@@ -912,7 +921,8 @@ pub async fn reconcile(desired: &[Desired], state: &mut State, cfg: &RentConfig,
                 state.insert(d.id.clone(), failed(&d, 0, why, now));
             }
             Step::Start(d) if d.kind == Kind::Mac => {
-                match crate::rent_mac::start(&cfg.mac, &d.id, d.password.as_deref().unwrap_or_default()).await {
+                let user = crate::rent_mac::guest_user(&cfg.mac, d.user.as_deref());
+                match crate::rent_mac::start(&cfg.mac, &d.id, d.password.as_deref().unwrap_or_default(), &user).await {
                     Ok(vnc) => {
                         tracing::info!(id = d.id, %vnc, "rent: Mac VM started");
                         state.insert(d.id.clone(), Local { id: d.id, kind: d.kind, port: vnc.port(), addr: Some(vnc.to_string()), expires: d.expires, status: "running".into(), error: None, ended_at: None, sbx: None });
@@ -1087,6 +1097,15 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_renter_gets_their_own_user_name() {
+        let mine = Desired { user: Some("alice".into()), ..shell("rent_shel0009", 2_000_000_000) };
+        let j = create_argv(&mine, 28009).join(" ");
+        assert!(j.contains("USER_NAME=alice") && !j.contains("USER_NAME=c0"), "{j}");
+        let taken = Desired { user: Some("abc".into()), ..shell("rent_shel0010", 2_000_000_000) };
+        assert!(create_argv(&taken, 28010).join(" ").contains("USER_NAME=c0"), "the image's own user is never handed out");
+    }
+
+    #[test]
     fn w3bs_box_is_a_shell_with_the_w3bs_image() {
         let w = Desired { kind: Kind::W3bs, ..shell("rent_w3bs0001", 2_000_000_000) };
         let a = create_argv(&w, 28004);
@@ -1226,6 +1245,9 @@ mod tests {
         assert_eq!(vm_user(None), "c0");
         assert_eq!(vm_user(Some("")), "c0");
         assert_eq!(vm_user(Some("root")), "c0");
+        assert_eq!(vm_user(Some("admin")), "c0", "the Mac base image's setup account");
+        assert_eq!(vm_user(Some("abc")), "c0", "the shell image's own user");
+        assert_eq!(vm_user(Some("nobody")), "c0");
         assert_eq!(vm_user(Some("9lives")), "c0");
         assert_eq!(vm_user(Some("Al ice; rm -rf /")), "licerm-rf");
         assert_eq!(vm_user(Some(&"x".repeat(80))).len(), 32);

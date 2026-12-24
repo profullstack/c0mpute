@@ -88,6 +88,8 @@ pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report
         // This node admits shells over /c0mpute/shell/1 (issue #725), so the
         // site may give it shells with no public address. Older nodes omit it.
         "ssh_net": true,
+        // Renters get a user name of their own on shells, Macs and VM desktops (c0mpute.com sends it only to such hosts).
+        "users": true,
     });
     // Room for sandbox processes (DIP 0055), counted apart from rentals; absent: none offered.
     if r.kinds.contains(&rent::Kind::Sandbox) {
@@ -254,6 +256,7 @@ mod tests {
         assert_eq!(sv["free"], 3, "processes do not use rental slots");
         assert_eq!(sv["kinds"], json!(["shell", "sandbox"]));
         assert_eq!(v["ssh_net"], true, "this node carries SSH over the c0mpute network");
+        assert_eq!(v["users"], true, "renters get a user name of their own here");
         let vm = Readiness { desktops: vec!["xfce".into(), "kde".into()], ..r.clone() };
         assert_eq!(poll_state(&vm, &rent::RentConfig::default(), &rep, 1, 0, 1)["desktops"], json!(["xfce", "kde"]));
         // Issue #799: reachability rides along once the swarm is up, and is absent before.
