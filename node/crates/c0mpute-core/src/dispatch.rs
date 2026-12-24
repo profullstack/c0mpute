@@ -873,6 +873,7 @@ async fn handle_offer(
         model: pick.as_ref().map(|(m, _)| m.clone()),
         fallback: pick.as_ref().map(|(_, f)| *f),
         gpu: (offer.workload_type == crate::inference::WORKLOAD && crate::inference::answers_on_gpu()).then_some(true),
+        warm: (offer.workload_type == crate::inference::WORKLOAD && pick.as_ref().is_some_and(|(m, _)| crate::inference::is_warm(m))).then_some(true),
     };
     let payload = match serde_json::to_vec(&bid) {
         Ok(b) => b,

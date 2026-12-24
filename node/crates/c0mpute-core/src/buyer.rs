@@ -1140,6 +1140,7 @@ pub async fn resume_auction(
             model: None,
             fallback: None,
             gpu: None,
+            warm: None,
         },
         receipt,
         external_ref: job.external_ref.clone(),
@@ -1442,6 +1443,7 @@ mod tests {
             model: None,
             fallback: None,
             gpu: None,
+            warm: None,
         }
     }
 
