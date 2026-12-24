@@ -1,0 +1,100 @@
+import { describe, expect, test } from "bun:test";
+import type { FleetNode } from "../accounts/fleet";
+import type { AggregatorJob } from "../earnings/store";
+import { ACTIVE_MS, buildLive, createLiveJobs, LIVE_WINDOW_MS } from "./live";
+
+const NOW = 1_800_000_000_000;
+const node = (n: string, o: Partial<FleetNode> = {}): FleetNode =>
+  ({ node: n, peer_id: `12D3KooW${"x".repeat(40)}${n}`, label: null, tags: [], verified: true, via: "signed", online: true, last_seen_s: 5, version: "0.3.219", class: "cpu", cores: 8, ram_bytes: 1, storage: null, info: null, jobs_24h: 0, earned_usd: { h24: 0, d30: 0, all: 0 }, cost_usd_per_hour: null, paused: false, pending_commands: 0, linked_at: "", node_state: null, state_at: null, last_active_at: "", archived: false, ...o }) as FleetNode;
+const job = (id: string, n: string, agoMs: number, o: Partial<AggregatorJob> = {}): AggregatorJob => ({ job_id: id, node: n, type: "crawl.fetch", completed_at_ms: NOW - agoMs, seen_at_ms: NOW - agoMs, busy_s: 2, paid_usd: 0.001, ...o });
+
+describe("buildLive", () => {
+  const a = node("aaaaaaaa", { label: "garage", jobs_24h: 40, earned_usd: { h24: 0.5, d30: 1, all: 1 } });
+  const b = node("bbbbbbbb", { online: false, last_seen_s: 9000 });
+  const live = buildLive({
+    nodes: [a, b, node("cccccccc", { archived: true })],
+    jobs: [
+      job("1", "aaaaaaaa", 30_000, { buyer: a.peer_id! }),
+      job("2", "aaaaaaaa", 10 * 60_000, { buyer: "12D3KooWsomeoneelse11111111111111111111111zzzzzzzz" }),
+      job("3", "aaaaaaaa", 20 * 60_000, { billed_elsewhere: true, type: "infernet.inference", busy_s: 30 }),
+      job("4", "aaaaaaaa", LIVE_WINDOW_MS + 1000),
+      job("5", "dddddddd", 1000),
+      job("1", "aaaaaaaa", 30_000),
+    ],
+    now: NOW,
+    earnedUsd: 1.25,
+    fresh: true,
+  });
+
+  test("only this account's machines, inside the hour, once each, newest first", () => {
+    expect(live.feed.map((j) => j.job_id)).toEqual(["1", "2", "3"]);
+    expect(live.totals.jobs_1h).toBe(3);
+  });
+
+  test("who each job was for", () => {
+    expect(live.feed.map((j) => j.who.kind)).toEqual(["yours", "account", "chat"]);
+    expect(live.feed[1].who).toEqual({ kind: "account", peer: "zzzzzzzz" });
+    expect(live.by_who.find((w) => w.kind === "account")?.jobs).toBe(1);
+  });
+
+  test("what each machine is doing", () => {
+    expect(live.machines.map((m) => m.node)).toEqual(["aaaaaaaa", "bbbbbbbb"]);
+    const [g, off] = live.machines;
+    expect(g.working).toBe(true);
+    expect(g.jobs_15m).toBe(2);
+    expect(g.busy_1h).toBeCloseTo(34 / 3600, 3);
+    expect(g.jobs_24h).toBe(40);
+    expect(off.working).toBe(false);
+    expect(live.totals).toMatchObject({ machines: 2, online: 1, working: 1, value_24h_usd: 0.5 });
+    expect(live.earned_usd).toBe(1.25);
+  });
+
+  test("a machine whose last job is older than ACTIVE_MS is waiting, not working", () => {
+    const l = buildLive({ nodes: [a], jobs: [job("9", "aaaaaaaa", ACTIVE_MS + 1)], now: NOW, earnedUsd: null, fresh: true });
+    expect(l.machines[0].working).toBe(false);
+  });
+
+  test("per minute covers the hour and since trims the feed", () => {
+    expect(live.per_minute.length).toBeGreaterThanOrEqual(60);
+    expect(live.per_minute.reduce((s, m) => s + m.jobs, 0)).toBe(3);
+    const l = buildLive({ nodes: [a], jobs: [job("1", "aaaaaaaa", 30_000), job("2", "aaaaaaaa", 90_000)], now: NOW, since: NOW - 60_000, earnedUsd: null, fresh: true });
+    expect(l.feed.map((j) => j.job_id)).toEqual(["1"]);
+    expect(l.totals.jobs_1h).toBe(2);
+  });
+});
+
+describe("createLiveJobs", () => {
+  test("one pull serves many readers, follows each cursor, and drops old jobs", async () => {
+    let t = NOW;
+    const asked: [string, number][] = [];
+    const pages = new Map<string, AggregatorJob[]>([["a", [job("1", "n", 1000)]], ["b", [job("1", "n", 1000), job("2", "n", 2000)]]]);
+    const live = createLiveJobs({
+      urls: () => ["a", "b", "down"],
+      now: () => t,
+      everyMs: 3000,
+      source: {
+        async page(base, since) {
+          asked.push([base, since]);
+          if (base === "down") throw new Error("no");
+          const jobs = (pages.get(base) ?? []).filter((j) => j.seen_at_ms > since);
+          return { jobs, next: jobs.reduce((m, j) => Math.max(m, j.seen_at_ms), since), more: false };
+        },
+      },
+    });
+    const [r1, r2] = await Promise.all([live.read(), live.read()]);
+    expect(r1.jobs.map((j) => j.job_id).sort()).toEqual(["1", "2"]);
+    expect(r1.fresh).toBe(true);
+    expect(r2.jobs.length).toBe(2);
+    expect(asked.length).toBe(3);
+    expect(asked[0][1]).toBe(NOW - LIVE_WINDOW_MS);
+    await live.read();
+    expect(asked.length).toBe(3);
+    t += 2 * LIVE_WINDOW_MS;
+    expect((await live.read()).jobs).toEqual([]);
+  });
+
+  test("not fresh when no aggregator answers", async () => {
+    const live = createLiveJobs({ urls: () => ["x"], source: { page: async () => null } });
+    expect((await live.read()).fresh).toBe(false);
+  });
+});

@@ -1,0 +1,233 @@
+// The live view of an operator's fleet (c0mpute.com/fleet): every job their
+// machines finished in the last hour, who it was for, and what each machine is
+// doing, from the status aggregators' live job lists (seconds old, where the
+// database copy is up to two minutes behind). No "server-only": tests import it.
+import type { FleetNode } from "../accounts/fleet";
+import type { AggregatorJob } from "../earnings/store";
+
+/** How far back the live view looks. */
+export const LIVE_WINDOW_MS = 60 * 60_000;
+/** A machine that finished a job this recently counts as working. */
+export const ACTIVE_MS = 3 * 60_000;
+/** Most jobs one answer lists. */
+export const FEED_MAX = 200;
+
+/** Who a job was for, as far as anyone can prove it. */
+export type Who =
+  | { kind: "yours"; node: string; label: string | null }
+  | { kind: "chat" }
+  | { kind: "account"; peer: string }
+  | { kind: "unknown" };
+
+export interface LiveJob {
+  job_id: string;
+  node: string;
+  type: string;
+  at: number;
+  busy_s: number;
+  /** The price agreed for the job: not money paid to anyone. */
+  value_usd: number;
+  who: Who;
+}
+
+export interface LiveMachine {
+  node: string;
+  label: string | null;
+  class: string | null;
+  online: boolean;
+  paused: boolean | null;
+  verified: boolean;
+  version: string | null;
+  last_seen_s: number | null;
+  /** Working: finished a job in the last ACTIVE_MS. */
+  working: boolean;
+  last_job_at: number | null;
+  last_type: string | null;
+  jobs_15m: number;
+  jobs_1h: number;
+  value_1h_usd: number;
+  /** Share of the last hour spent on jobs, 0..1 (several at once can pass 1). */
+  busy_1h: number;
+  jobs_24h: number;
+  value_24h_usd: number;
+}
+
+export interface Live {
+  now: number;
+  window_ms: number;
+  totals: {
+    machines: number;
+    online: number;
+    working: number;
+    paused: number;
+    jobs_1h: number;
+    value_1h_usd: number;
+    jobs_24h: number;
+    value_24h_usd: number;
+  };
+  by_type: { type: string; jobs: number; value_usd: number; busy_s: number }[];
+  by_who: { kind: Who["kind"]; jobs: number; value_usd: number }[];
+  per_minute: { t: number; jobs: number }[];
+  machines: LiveMachine[];
+  feed: LiveJob[];
+  /** Money the account's machines earned that it can spend: null when billing could not be asked. */
+  earned_usd: number | null;
+  /** False when no aggregator answered: the numbers are then the last ones seen, or empty. */
+  fresh: boolean;
+}
+
+const round = (n: number) => Math.round(n * 1e6) / 1e6;
+
+export function whoFor(j: AggregatorJob, own: Map<string, { node: string; label: string | null }>): Who {
+  if (j.buyer) {
+    const mine = own.get(j.buyer);
+    if (mine) return { kind: "yours", node: mine.node, label: mine.label };
+    return { kind: "account", peer: j.buyer.slice(-8) };
+  }
+  if (j.billed_elsewhere) return { kind: "chat" };
+  return { kind: "unknown" };
+}
+
+export function buildLive(input: {
+  nodes: FleetNode[];
+  jobs: AggregatorJob[];
+  now: number;
+  since?: number;
+  earnedUsd: number | null;
+  fresh: boolean;
+}): Live {
+  const { nodes, now } = input;
+  const mine = new Map(nodes.map((n) => [n.node, n]));
+  const own = new Map<string, { node: string; label: string | null }>();
+  for (const n of nodes) if (n.peer_id) own.set(n.peer_id, { node: n.node, label: n.label });
+  const from = now - LIVE_WINDOW_MS;
+  // Only this account's machines, inside the window, one row per job, newest first.
+  const seen = new Set<string>();
+  const jobs = input.jobs
+    .filter((j) => mine.has(j.node) && j.completed_at_ms >= from && j.completed_at_ms <= now + 60_000 && !seen.has(j.job_id) && seen.add(j.job_id))
+    .sort((a, b) => b.completed_at_ms - a.completed_at_ms);
+  const live = jobs.map(
+    (j): LiveJob => ({ job_id: j.job_id, node: j.node, type: j.type, at: j.completed_at_ms, busy_s: j.busy_s, value_usd: j.paid_usd, who: whoFor(j, own) }),
+  );
+
+  const machines = nodes
+    .filter((n) => !n.archived)
+    .map((n): LiveMachine => {
+      const js = live.filter((j) => j.node === n.node);
+      const last = js[0];
+      return {
+        node: n.node,
+        label: n.label,
+        class: n.class,
+        online: n.online,
+        paused: n.paused,
+        verified: n.verified,
+        version: n.version,
+        last_seen_s: n.last_seen_s,
+        working: !!last && now - last.at <= ACTIVE_MS,
+        last_job_at: last?.at ?? null,
+        last_type: last?.type ?? null,
+        jobs_15m: js.filter((j) => now - j.at <= 15 * 60_000).length,
+        jobs_1h: js.length,
+        value_1h_usd: round(js.reduce((s, j) => s + j.value_usd, 0)),
+        busy_1h: Math.round((js.reduce((s, j) => s + j.busy_s, 0) / (LIVE_WINDOW_MS / 1000)) * 1000) / 1000,
+        jobs_24h: n.jobs_24h,
+        value_24h_usd: n.earned_usd.h24,
+      };
+    })
+    // Working first, then online, then by jobs in the hour.
+    .sort((a, b) => Number(b.working) - Number(a.working) || Number(b.online) - Number(a.online) || b.jobs_1h - a.jobs_1h || (a.label ?? a.node).localeCompare(b.label ?? b.node));
+
+  const group = <K extends string>(key: (j: LiveJob) => K) => {
+    const m = new Map<K, { jobs: number; value_usd: number; busy_s: number }>();
+    for (const j of live) {
+      const g = m.get(key(j)) ?? { jobs: 0, value_usd: 0, busy_s: 0 };
+      g.jobs++;
+      g.value_usd += j.value_usd;
+      g.busy_s += j.busy_s;
+      m.set(key(j), g);
+    }
+    return [...m].map(([k, g]) => ({ k, ...g, value_usd: round(g.value_usd) })).sort((a, b) => b.jobs - a.jobs);
+  };
+  const minute = 60_000;
+  const start = Math.floor(from / minute) * minute;
+  const counts = new Map<number, number>();
+  for (const j of live) counts.set(Math.floor(j.at / minute) * minute, (counts.get(Math.floor(j.at / minute) * minute) ?? 0) + 1);
+  const per_minute = Array.from({ length: Math.ceil((now - start) / minute) }, (_, i) => ({ t: start + i * minute, jobs: counts.get(start + i * minute) ?? 0 }));
+
+  const since = input.since ?? 0;
+  return {
+    now,
+    window_ms: LIVE_WINDOW_MS,
+    totals: {
+      machines: machines.length,
+      online: machines.filter((m) => m.online).length,
+      working: machines.filter((m) => m.working).length,
+      paused: machines.filter((m) => m.paused).length,
+      jobs_1h: live.length,
+      value_1h_usd: round(live.reduce((s, j) => s + j.value_usd, 0)),
+      jobs_24h: machines.reduce((s, m) => s + m.jobs_24h, 0),
+      value_24h_usd: round(machines.reduce((s, m) => s + m.value_24h_usd, 0)),
+    },
+    by_type: group((j) => j.type).map(({ k, ...g }) => ({ type: k, ...g })),
+    by_who: group((j) => j.who.kind).map(({ k, jobs, value_usd }) => ({ kind: k, jobs, value_usd })),
+    per_minute,
+    machines,
+    feed: live.filter((j) => j.at > since).slice(0, FEED_MAX),
+    earned_usd: input.earnedUsd,
+    fresh: input.fresh,
+  };
+}
+
+// ── the shared live job list ─────────────────────────────────────────────────
+
+export interface JobSource {
+  /** Jobs an aggregator credited after `since` (its seen_at, ms), and its cursor for the next ask. */
+  page(base: string, since: number): Promise<{ jobs: AggregatorJob[]; next: number; more: boolean } | null>;
+}
+
+/**
+ * Every job the aggregators credited in the last window, kept in memory and
+ * topped up at most every `everyMs`: one set of requests serves every operator
+ * looking at /fleet, however many there are.
+ */
+export function createLiveJobs(o: { urls: () => string[]; source: JobSource; everyMs?: number; now?: () => number; maxPages?: number }) {
+  const clock = o.now ?? Date.now;
+  const every = o.everyMs ?? 3_000;
+  const jobs = new Map<string, AggregatorJob>();
+  const cursors = new Map<string, number>();
+  let at = 0;
+  let fresh = false;
+  let running: Promise<void> | null = null;
+
+  async function pull() {
+    const now = clock();
+    let answered = 0;
+    await Promise.all(
+      o.urls().map(async (base) => {
+        let since = cursors.get(base) ?? now - LIVE_WINDOW_MS;
+        for (let i = 0; i < (o.maxPages ?? 10); i++) {
+          const p = await o.source.page(base, since).catch(() => null);
+          if (!p) return;
+          if (i === 0) answered++;
+          for (const j of p.jobs) jobs.set(j.job_id, j);
+          // An aggregator that restarted starts its window over: ask from the window's start.
+          since = p.next < since && p.jobs.length === 0 ? now - LIVE_WINDOW_MS : Math.max(since, p.next);
+          cursors.set(base, since);
+          if (!p.more) return;
+        }
+      }),
+    );
+    for (const [id, j] of jobs) if (j.completed_at_ms < now - LIVE_WINDOW_MS - 60_000) jobs.delete(id);
+    fresh = answered > 0;
+    at = now;
+  }
+
+  return {
+    /** The current list, refreshed first when it is older than `everyMs`. */
+    async read(): Promise<{ jobs: AggregatorJob[]; fresh: boolean }> {
+      if (clock() - at >= every) await (running ??= pull().finally(() => (running = null)));
+      return { jobs: [...jobs.values()], fresh };
+    },
+  };
+}
