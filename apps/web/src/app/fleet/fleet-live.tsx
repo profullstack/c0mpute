@@ -34,6 +34,7 @@ type Live = {
   by_who: { kind: Who["kind"]; jobs: number; value_usd: number }[];
   per_minute: { t: number; jobs: number }[];
   machines: Machine[];
+  buyers?: { node: string; label: string | null; jobs_1h: number; value_1h_usd: number }[];
   feed: Job[];
   earned_usd: number | null;
   fresh: boolean;
@@ -225,7 +226,7 @@ export function FleetLive() {
         )}
       </section>
 
-      {(live.buyers?.length ?? 0) > 0 && (
+      {live.buyers && live.buyers.length > 0 && (
         <section className="space-y-2">
           <h2 className="font-bold">buying for users</h2>
           <p className="text-[var(--color-dim)]">
