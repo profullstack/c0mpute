@@ -12,12 +12,28 @@ export const ACTIVE_MS = 3 * 60_000;
 /** Most jobs one answer lists. */
 export const FEED_MAX = 200;
 
-/** Who a job was for, as far as anyone can prove it. */
+/**
+ * Who a job was for, as far as anyone can prove it, from the buyer node's
+ * account link (fleet_node_meta, full peer id):
+ * - yours: a node linked to this account;
+ * - account: a node linked to another account;
+ * - chat: a chat job bought by a node linked to nobody (the chat gateways buy
+ *   for c0mpute.com/chat and Infernet users, who are billed there);
+ * - unlinked: any other job bought by a node linked to nobody;
+ * - unknown: the aggregator did not report a buyer.
+ */
 export type Who =
   | { kind: "yours"; node: string; label: string | null }
-  | { kind: "chat" }
   | { kind: "account"; peer: string }
+  | { kind: "chat" }
+  | { kind: "unlinked"; peer: string }
   | { kind: "unknown" };
+
+/** The account a buyer node is linked to: undefined when not looked up, null when linked to nobody. */
+export type OwnerOf = (peer: string) => string | null | undefined;
+
+/** Chat and completion jobs: what the chat gateways buy. */
+export const CHAT_TYPES = new Set(["infernet.inference", "inference.chat"]);
 
 export interface LiveJob {
   job_id: string;
@@ -78,14 +94,16 @@ export interface Live {
 
 const round = (n: number) => Math.round(n * 1e6) / 1e6;
 
-export function whoFor(j: AggregatorJob, own: Map<string, { node: string; label: string | null }>): Who {
-  if (j.buyer) {
-    const mine = own.get(j.buyer);
-    if (mine) return { kind: "yours", node: mine.node, label: mine.label };
-    return { kind: "account", peer: j.buyer.slice(-8) };
-  }
-  if (j.billed_elsewhere) return { kind: "chat" };
-  return { kind: "unknown" };
+export function whoFor(j: AggregatorJob, own: Map<string, { node: string; label: string | null }>, ownerOf: OwnerOf, userId: string): Who {
+  if (!j.buyer) return j.billed_elsewhere ? { kind: "chat" } : { kind: "unknown" };
+  const mine = own.get(j.buyer);
+  if (mine) return { kind: "yours", node: mine.node, label: mine.label };
+  const owner = ownerOf(j.buyer);
+  if (owner === userId) return { kind: "yours", node: j.buyer.slice(-8), label: null };
+  if (owner) return { kind: "account", peer: j.buyer.slice(-8) };
+  if (j.billed_elsewhere || CHAT_TYPES.has(j.type)) return { kind: "chat" };
+  // Linked to nobody, or not looked up yet: never claimed to be another account.
+  return { kind: "unlinked", peer: j.buyer.slice(-8) };
 }
 
 export function buildLive(input: {
@@ -95,6 +113,8 @@ export function buildLive(input: {
   since?: number;
   earnedUsd: number | null;
   fresh: boolean;
+  userId?: string;
+  ownerOf?: OwnerOf;
 }): Live {
   const { nodes, now } = input;
   const mine = new Map(nodes.map((n) => [n.node, n]));
@@ -107,7 +127,7 @@ export function buildLive(input: {
     .filter((j) => mine.has(j.node) && j.completed_at_ms >= from && j.completed_at_ms <= now + 60_000 && !seen.has(j.job_id) && seen.add(j.job_id))
     .sort((a, b) => b.completed_at_ms - a.completed_at_ms);
   const live = jobs.map(
-    (j): LiveJob => ({ job_id: j.job_id, node: j.node, type: j.type, at: j.completed_at_ms, busy_s: j.busy_s, value_usd: j.paid_usd, who: whoFor(j, own) }),
+    (j): LiveJob => ({ job_id: j.job_id, node: j.node, type: j.type, at: j.completed_at_ms, busy_s: j.busy_s, value_usd: j.paid_usd, who: whoFor(j, own, input.ownerOf ?? (() => undefined), input.userId ?? "") }),
   );
 
   const machines = nodes

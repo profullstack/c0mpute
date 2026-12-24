@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { SignInOptions } from "@/components/sign-in-options";
 
 // Mirrors lib/fleet-live/live.ts Live (loose: this is a client file).
-type Who = { kind: "yours"; node: string; label: string | null } | { kind: "chat" } | { kind: "account"; peer: string } | { kind: "unknown" };
+type Who = { kind: "yours"; node: string; label: string | null } | { kind: "account"; peer: string } | { kind: "chat" } | { kind: "unlinked"; peer: string } | { kind: "unknown" };
 type Job = { job_id: string; node: string; type: string; at: number; busy_s: number; value_usd: number; who: Who };
 type Machine = {
   node: string;
@@ -74,11 +74,18 @@ const what = (t: string) => TYPES[t] ?? t;
 const name = (m: { label: string | null; node: string }) => m.label || m.node;
 function whoText(w: Who): string {
   if (w.kind === "yours") return `you (${w.label || w.node})`;
-  if (w.kind === "chat") return "c0mpute chat";
+  if (w.kind === "chat") return "chat users, via a gateway";
   if (w.kind === "account") return `another account · ${w.peer}`;
+  if (w.kind === "unlinked") return `a node linked to no account · ${w.peer}`;
   return "not reported";
 }
-const WHO_KIND: Record<Who["kind"], string> = { yours: "your own machines", chat: "c0mpute chat users", account: "other accounts", unknown: "buyer not reported" };
+const WHO_KIND: Record<Who["kind"], string> = {
+  yours: "your own machines",
+  account: "other accounts",
+  chat: "chat users, via a gateway",
+  unlinked: "nodes linked to no account",
+  unknown: "buyer not reported",
+};
 
 export function FleetLive() {
   const [me, setMe] = useState<{ name: string | null } | null | undefined>(undefined);
@@ -249,8 +256,8 @@ export function FleetLive() {
 
       <p className="text-xs text-[var(--color-dim)] leading-6">
         Job value is the price agreed for each job, your own jobs included: it is not money paid to you. Money your machines earned from other people is the
-        &quot;earned&quot; figure, the same as on <a href="/dashboard/earnings">earnings</a>. Jobs come from the status aggregators within seconds; a job a buyer
-        never reported does not appear here. <a href="/dashboard/nodes">Manage your machines</a>.
+        &quot;earned&quot; figure, the same as on <a href="/dashboard/earnings">earnings</a>. Who a job was for comes from the buying node&apos;s account link: chat jobs are bought by gateways for chat users, who are
+        billed there. Jobs come from the status aggregators within seconds. <a href="/dashboard/nodes">Manage your machines</a>.
       </p>
     </div>
   );
