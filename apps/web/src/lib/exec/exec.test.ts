@@ -173,6 +173,26 @@ describe("exec jobs", () => {
     expect((await poor.svc.create(buyer, { cmd: "true", max_usd: 0.005 })).status).toBe("queued");
   });
 
+  test("open commands hold their caps: one balance cannot cover them twice", async () => {
+    const { svc } = setup({ balance: 0.025 });
+    await svc.hostPoll(HOST, hostState({ free: 0 }));
+    const a = await svc.create(buyer, { cmd: "true", wait: false });
+    const b = await svc.create(buyer, { cmd: "true", wait: false });
+    expect([a.status, b.status]).toEqual(["queued", "queued"]);
+    // 0.025 less two held caps of 0.01 leaves 0.005: not enough for a third at the default cap.
+    const e = (await svc.create(buyer, { cmd: "true", wait: false }).then(
+      () => null,
+      (x: ExecError) => x,
+    )) as ExecError;
+    expect([e.status, e.code]).toEqual([402, "insufficient_balance"]);
+    expect(e.extra.held_usd).toBe(0.02);
+    expect(e.message).toContain("held for commands still running");
+    // A smaller cap that fits what is left is taken.
+    expect((await svc.create(buyer, { cmd: "true", max_usd: 0.005, wait: false })).status).toBe("queued");
+    // Another payer's commands hold nothing of this one's balance.
+    expect((await svc.create({ id: "u9", coinpay_sub: "cp_sub_9" }, { cmd: "true", wait: false })).status).toBe("queued");
+  });
+
   test("only listed hosts poll, and a stale host is not online", async () => {
     const { svc, advance } = setup();
     expect(await err(svc.hostPoll(OTHER, hostState()))).toEqual([403, "not_a_host"]);

@@ -178,6 +178,12 @@ export function createExecStore(sql: Sql) {
       const r = await sql.all(`SELECT COUNT(*) AS n FROM exec_jobs WHERE user_id = ? AND status IN ('queued', 'running')`, [userId]);
       return Number(r[0]?.n ?? 0);
     },
+    /** The caps of this payer's commands that have not settled yet: what they may still be charged. */
+    async reservedFor(coinpaySub: string): Promise<number> {
+      await ensure();
+      const r = await sql.all(`SELECT max_usd FROM exec_jobs WHERE coinpay_sub = ? AND status IN ('queued', 'running')`, [coinpaySub]);
+      return Math.round(r.reduce((sum, x) => sum + (Number(x.max_usd) || 0), 0) * 1e6) / 1e6;
+    },
     async forUser(userId: string, limit = 50): Promise<ExecJob[]> {
       await ensure();
       return (await sql.all(`SELECT * FROM exec_jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`, [userId, limit])).map(toJob);
