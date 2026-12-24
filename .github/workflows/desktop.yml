@@ -36,6 +36,16 @@ jobs:
       - name: Bundle
         working-directory: apps/desktop
         run: node scripts/build.mjs
+      # The built app under a virtual display: opens the Fleet tab and calls
+      # the main process through the preload bridge (rules, profiles, start at
+      # login), in a throwaway home directory.
+      - name: Smoke test the running app
+        working-directory: apps/desktop
+        run: |
+          set -eu
+          command -v xvfb-run >/dev/null || (sudo apt-get update -q && sudo apt-get install -y -q xvfb)
+          node scripts/ensure-electron.mjs
+          xvfb-run -a node scripts/smoke.mjs
 
   # The release's Windows desktop job runs fetch-cli.mjs under Git Bash, where
   # `tar` is GNU tar and `C:\...` reads as a remote host. Run that exact step
