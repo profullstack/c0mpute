@@ -35,7 +35,11 @@ export type OwnerOf = (peer: string) => string | null | undefined;
 /** Chat and completion jobs: what the chat gateways buy. */
 export const CHAT_TYPES = new Set(["infernet.inference", "inference.chat"]);
 
+/** How a job's payment went (market settlement): charged to the buyer, closed unpaid, own node, waiting, or billed by another system. */
+export type Paid = { state: "charged" | "unpaid" | "own" | "open" | "elsewhere" | "none"; reason?: string | null };
+
 export interface LiveJob {
+  paid?: Paid;
   job_id: string;
   node: string;
   type: string;
@@ -90,6 +94,46 @@ export interface Live {
   earned_usd: number | null;
   /** False when no aggregator answered: the numbers are then the last ones seen, or empty. */
   fresh: boolean;
+  /** Web fetch on these machines in the last 24 h, by buyer and how it settled. */
+  web_fetch?: WebFetchRow[];
+}
+
+export interface WebFetchRow {
+  who: Who;
+  jobs: number;
+  charged_jobs: number;
+  charged_usd: number;
+  unpaid_jobs: number;
+  unpaid_usd: number;
+  open_jobs: number;
+  own_jobs: number;
+  /** The most common reason a job closed unpaid. */
+  unpaid_reason: string | null;
+}
+
+export const SETTLE_STATE: Record<number, Paid["state"]> = { 0: "open", 1: "charged", 2: "unpaid", 3: "own" };
+
+/** One row per buyer from (buyer, state, reason) groups. */
+export function webFetchRows(
+  groups: { buyer_peer: string; state: number; reason: string | null; jobs: number; usd: number }[],
+  whoOf: (buyerPeer: string) => Who,
+): WebFetchRow[] {
+  const rows = new Map<string, WebFetchRow & { reasons: Map<string, number> }>();
+  for (const g of groups) {
+    const r = rows.get(g.buyer_peer) ?? { who: whoOf(g.buyer_peer), jobs: 0, charged_jobs: 0, charged_usd: 0, unpaid_jobs: 0, unpaid_usd: 0, open_jobs: 0, own_jobs: 0, unpaid_reason: null, reasons: new Map() };
+    r.jobs += g.jobs;
+    if (g.state === 1) (r.charged_jobs += g.jobs), (r.charged_usd += g.usd);
+    else if (g.state === 2) {
+      r.unpaid_jobs += g.jobs;
+      r.unpaid_usd += g.usd;
+      if (g.reason) r.reasons.set(g.reason, (r.reasons.get(g.reason) ?? 0) + g.jobs);
+    } else if (g.state === 3) r.own_jobs += g.jobs;
+    else r.open_jobs += g.jobs;
+    rows.set(g.buyer_peer, r);
+  }
+  return [...rows.values()]
+    .map(({ reasons, ...r }) => ({ ...r, charged_usd: round(r.charged_usd), unpaid_usd: round(r.unpaid_usd), unpaid_reason: [...reasons].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null }))
+    .sort((a, b) => b.jobs - a.jobs);
 }
 
 const round = (n: number) => Math.round(n * 1e6) / 1e6;

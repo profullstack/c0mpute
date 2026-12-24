@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { FleetNode } from "../accounts/fleet";
 import type { AggregatorJob } from "../earnings/store";
-import { ACTIVE_MS, buildLive, createLiveJobs, LIVE_WINDOW_MS } from "./live";
+import { ACTIVE_MS, buildLive, createLiveJobs, LIVE_WINDOW_MS, webFetchRows } from "./live";
 
 const NOW = 1_800_000_000_000;
 const node = (n: string, o: Partial<FleetNode> = {}): FleetNode =>
@@ -83,6 +83,25 @@ describe("buildLive", () => {
     const l = buildLive({ nodes: [a], jobs: [job("1", "aaaaaaaa", 30_000), job("2", "aaaaaaaa", 90_000)], now: NOW, since: NOW - 60_000, earnedUsd: null, fresh: true });
     expect(l.feed.map((j) => j.job_id)).toEqual(["1"]);
     expect(l.totals.jobs_1h).toBe(2);
+  });
+});
+
+describe("webFetchRows", () => {
+  test("one row per buyer: paid, not paid with the main reason, settling, own", () => {
+    const rows = webFetchRows(
+      [
+        { buyer_peer: "B1", state: 2, reason: "the buyer's node is not linked to an account", jobs: 140, usd: 0.14 },
+        { buyer_peer: "B1", state: 2, reason: "over the buyer's hourly cap", jobs: 3, usd: 0.003 },
+        { buyer_peer: "B1", state: 0, reason: null, jobs: 9, usd: 0.009 },
+        { buyer_peer: "B2", state: 1, reason: null, jobs: 20, usd: 0.02 },
+        { buyer_peer: "B3", state: 3, reason: "the buyer's own node ran it", jobs: 5, usd: 0.005 },
+      ],
+      (p) => ({ kind: "unlinked", peer: p }),
+    );
+    expect(rows.map((r) => [r.who, r.jobs])).toEqual([[{ kind: "unlinked", peer: "B1" }, 152], [{ kind: "unlinked", peer: "B2" }, 20], [{ kind: "unlinked", peer: "B3" }, 5]]);
+    expect(rows[0]).toMatchObject({ unpaid_jobs: 143, unpaid_usd: 0.143, open_jobs: 9, charged_jobs: 0, unpaid_reason: "the buyer's node is not linked to an account" });
+    expect(rows[1]).toMatchObject({ charged_jobs: 20, charged_usd: 0.02 });
+    expect(rows[2].own_jobs).toBe(5);
   });
 });
 
