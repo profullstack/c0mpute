@@ -50,8 +50,9 @@ c0mpute.com/dashboard/nodes, on the same endpoints with the account key.
   node, link it to the account (`c0mpute node link`), and keep it running.
   The card goes away when all four are done, or with Hide.
 - **Machines:** state (sharing, paused, offline and when last seen, not
-  verified), version, hardware, jobs in 24 hours, earnings (24 hours, 30 days;
-  all time in the row's details), tags and queued commands. Click a row for
+  verified), version, hardware, jobs in 24 hours, job value (24 hours, 30 days;
+  all time in the row's details: the price agreed for each job, your own jobs
+  included, not money paid to you), tags and queued commands. Click a row for
   its details, rename, tags and remove. The filter box matches name, id, tag,
   version and class.
 - **Download speed** (row details): the fastest the node was seen downloading

@@ -833,7 +833,7 @@ async function fleetView() {
           st?.net ? [h("dt", {}, "download"), h("dd", {}, `at least ${((st.net.down_bytes_per_s * 8) / 1e6).toFixed(0)} Mbit/s`, h("span", { class: "dim" }, " (seen in its own transfers in the last day)"))] : null,
           h("dt", {}, "serves"), h("dd", {}, models.length ? models.join(", ") : "no models reported"),
           h("dt", {}, "hosting / storage"), h("dd", {}, `${setting(st?.effective?.hosting)} / ${setting(st?.effective?.storage)}`),
-          h("dt", {}, "earned"), h("dd", {}, `24h ${usd(n.earned_usd.h24)} · 30d ${usd(n.earned_usd.d30)} · all time ${usd(n.earned_usd.all)}`, n.cost_usd_per_hour != null ? ` · costs ${usd(n.cost_usd_per_hour)}/h` : ""),
+          h("dt", {}, "job value"), h("dd", {}, `24h ${usd(n.earned_usd.h24)} · 30d ${usd(n.earned_usd.d30)} · all time ${usd(n.earned_usd.all)}`, n.cost_usd_per_hour != null ? ` · costs ${usd(n.cost_usd_per_hour)}/h` : ""),
           st?.update_error ? [h("dt", {}, "last update"), h("dd", { class: "bad" }, `failed (${st.update_error.version}): ${st.update_error.error}`)] : null,
           n.verified ? null : [h("dt", {}, "not verified"), h("dd", { class: "warn" }, "Run `c0mpute node link` on that machine (or Link this machine above) before it can take commands.")],
         ),
@@ -971,7 +971,8 @@ async function fleetView() {
     });
     const stat = (v: string, label: string) => h("div", { class: "stat" }, h("b", {}, v), h("span", {}, label));
     const parts: (HTMLElement | null)[] = [
-      h("div", { class: "card stats" }, stat(`${t.online} / ${t.nodes}`, "machines online"), stat(String(t.jobs_24h), "jobs in 24h"), stat(usd(t.earned_usd.h24), "earned in 24h"), stat(usd(t.earned_usd.d30), "earned in 30 days"), stat(usd(t.earned_usd.all), "earned all time")),
+      h("div", { class: "card stats" }, stat(`${t.online} / ${t.nodes}`, "machines online"), stat(String(t.jobs_24h), "jobs in 24h"), stat(usd(t.earned_usd.h24), "job value, 24h"), stat(usd(t.earned_usd.d30), "job value, 30 days"), stat(usd(t.earned_usd.all), "job value, all time")),
+      h("p", { class: "dim" }, `${acct.me?.balance ? `Your machines have earned you ${usd(Number(acct.me.balance.earned_spendable_usd))} to spend. ` : ""}Job value is the price agreed for each job, your own jobs included, before the 5% fee. It is not money paid to you.`),
       fleet.payouts_ready ? null : h("div", { class: "card" }, h("span", { class: "warn" }, "Connect CoinPay on c0mpute.com/account to get paid. "), btn("Open", () => call("app:openExternal", "https://c0mpute.com/account"), "b small")),
       failed ? h("div", { class: "card" }, h("span", { class: "warn" }, `Showing the last read: ${failed}`)) : null,
       h(
@@ -991,7 +992,7 @@ async function fleetView() {
           h("span", { class: "dim" }, "A profile is a saved set of settings: choose machines, Settings…, Save as profile."),
         ),
         nodes.length
-          ? h("table", { class: "fleet", style: "margin-top:10px" }, h("tr", {}, h("th", {}, all), h("th", {}), h("th", {}, "machine"), h("th", {}, "state"), h("th", {}, "version"), h("th", {}, "hardware"), h("th", {}, "jobs 24h"), h("th", {}, "earned 24h"), h("th", {}, "tags")), rows)
+          ? h("table", { class: "fleet", style: "margin-top:10px" }, h("tr", {}, h("th", {}, all), h("th", {}), h("th", {}, "machine"), h("th", {}, "state"), h("th", {}, "version"), h("th", {}, "hardware"), h("th", {}, "jobs 24h"), h("th", {}, "job value 24h"), h("th", {}, "tags")), rows)
           : h("p", { class: "dim", style: "margin-top:10px" }, fleet.nodes.length ? "No machine matches the filter." : "No machines yet. Link this one above, or on another machine run: c0mpute login && c0mpute node link"),
         t.archived ? h("p", { class: "dim" }, `${t.archived} machine(s) offline for more than 48 hours are hidden; c0mpute.com/dashboard/nodes lists them.`) : null,
       ),
