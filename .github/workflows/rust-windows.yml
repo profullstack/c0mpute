@@ -23,6 +23,9 @@ permissions:
   contents: read
 
 env:
+  # Tests run a private network of throwaway keys: workers must not ask the live
+  # c0mpute.com whether those buyers can pay (#966), or they never bid.
+  C0MPUTE_SERVE_UNPAID: "1"
   CARGO_TERM_COLOR: always
 
 jobs:
