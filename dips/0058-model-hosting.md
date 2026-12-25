@@ -171,6 +171,32 @@ document parsing, visual document retrieval (ColQwen) and Whisper speech to
 text (joined with the existing `stt` role where it already serves it).
 Larger models here want GPUs; the RAM-aware selector extends to VRAM.
 
+## Task models (phase 4)
+
+Models that do one job on a file or a list of numbers: background removal
+(BiRefNet), upscaling (Swin2SR), detection (RT-DETR), one photo to a 3D model
+(TripoSR), who speaks when (pyannote segmentation and a 3D-Speaker embedding)
+and forecasts (Chronos-2). One workload, `models.run` `{v, model, input}`;
+the answer holds `output` and `usage {units, unit}`, and the units are billed.
+
+- **Its own process and virtualenv.** `task_worker.py` runs beside
+  `model_worker.py`, so an image that takes a minute does not hold up
+  embeddings. The virtualenv (`venv-tasks`, Python 3.12 or 3.13) is built the
+  first time a node loads a task model. A node says in its gossiped state
+  (`tasks`) whether it can; older nodes do not say so and are not picked.
+- **Named files.** A task model lists its files in the catalog (`files`), each
+  pinned to a commit, and may take one from a second repository.
+- **RAM.** Estimates are the measured peak of a call. Background removal needs
+  about 7 GB whatever the picture's size.
+- **Size.** Input travels inside the 1 MiB job spec, so a file is at most about
+  740 KB; a result is at most 6 MB before base64.
+- **No repository code.** TripoSR has no package; the inference part of its
+  MIT-licensed code is ported into the worker and loads the published
+  checkpoint strictly, with `weights_only`.
+
+c0mpute.com sells them at `POST /v1/tasks/{task}` and on /tasks, with a few
+free runs a day per account.
+
 ## Risks
 
 - **Disk and first-install time.** A 2 GB reranker is a 2 GB download per
