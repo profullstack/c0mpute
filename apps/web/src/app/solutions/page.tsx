@@ -42,6 +42,14 @@ export default async function SolutionsPage() {
                 <h2 className="font-semibold accent">{s.label}</h2>
                 <p className="text-xs text-[var(--color-dim)]">{s.desc}</p>
                 <p className="text-sm leading-6 text-[var(--color-fg)]">{s.summary}</p>
+                <p className="text-xs">
+                  <span className="text-[var(--color-dim)]">price: </span>
+                  {s.price.rate}
+                </p>
+                <p className="text-xs">
+                  <span className="text-[var(--color-dim)]">free: </span>
+                  {s.price.free}
+                </p>
                 <p className="text-xs text-[var(--color-dim)]">
                   {s.useCases.length} use cases{n > 0 ? ` · ${n} in the gallery` : ""}
                 </p>

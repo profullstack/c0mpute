@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import { CodeBlock } from "@/components/CodeBlock";
 import type { GalleryEntry } from "@/lib/gallery";
 import { galleryEntries } from "@/lib/gallery/server";
-import { SOLUTIONS, solutionBySlug, solutionPath, type SolutionLink } from "@/lib/solutions";
+import { SOLUTIONS, solutionBySlug, solutionPath, topUpPath, type SolutionLink } from "@/lib/solutions";
 
 // "Built with this" follows the gallery, which changes without a deploy.
 export const dynamic = "force-dynamic";
@@ -49,17 +49,22 @@ export default async function SolutionPage({ params }: Params) {
         <h1 className="text-2xl font-bold accent">{s.label}</h1>
         <p className="comment">// {s.desc}</p>
         <p className="text-sm leading-7 pt-2">{s.summary}</p>
-        {s.cta && (
-          <p className="pt-2 text-sm">
-            <Link href={s.cta.href} className="inline-block !border border-[var(--color-accent)] px-4 py-2 accent">
-              {s.cta.label}
-            </Link>{" "}
-            <Link href="/account" className="ml-3">
-              start free: 25 pages a day
-            </Link>
-          </p>
-        )}
       </header>
+
+      <section aria-label="price" className="border border-[var(--color-rule)] bg-[var(--color-card)] rounded p-4 space-y-3 text-sm leading-7">
+        <dl className="grid grid-cols-[4rem_1fr] gap-x-4 gap-y-1">
+          <dt className="text-[var(--color-dim)]">price</dt>
+          <dd className="font-semibold">{s.price.rate}</dd>
+          <dt className="text-[var(--color-dim)]">free</dt>
+          <dd>{s.price.free}</dd>
+        </dl>
+        <p className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <Link href={topUpPath(s)} className="inline-block !border border-[var(--color-accent)] px-4 py-1 accent">
+            {s.price.button ?? "add $5 credit"}
+          </Link>
+          <span className="text-xs text-[var(--color-dim)]">One balance for everything on c0mpute. Pay with any coin or PayPal through CoinPay.</span>
+        </p>
+      </section>
 
       <section className="space-y-3 text-sm leading-7">
         <h2 className="font-semibold text-[var(--color-fg)]">[ 1. install ]</h2>
