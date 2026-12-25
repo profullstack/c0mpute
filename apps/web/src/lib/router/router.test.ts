@@ -1,3 +1,4 @@
+import { TRANSLATE_MODEL } from "@/lib/models/translate";
 import { describe, expect, test } from "bun:test";
 import { Stats, ERROR_HALF_LIFE_MS, WAIT_HALF_LIFE_MS } from "./stats";
 import { HOUSE_DEFAULT_MODEL, HOUSE_GPU_MODEL, MemoryStore, Router, buildProfiles, classify, parseAutoModel, parseModel, verify, type CallFn, type Msg, type PriceTable } from "./index";
@@ -264,6 +265,17 @@ describe("live capacity (2026-11-30)", () => {
       const all = [d.plan.primary, d.plan.escalate, ...d.plan.fallbacks, ...(d.plan.drafters ?? [])];
       expect(all).not.toContain("embeddinggemma-2:270m");
       expect(all).not.toContain("qwen3:8b"); // nobody serves it
+    }
+  });
+
+  test("the translation model is tagged and never planned, not even to translate", async () => {
+    expect(parseModel(TRANSLATE_MODEL)).toMatchObject({ context: 8192, paramsB: 7 });
+    expect(parseModel(TRANSLATE_MODEL).tags).toContain("translator");
+    const only = { models: [...prices.models!, { model: TRANSLATE_MODEL, input_per_m_usd: 0.01, output_per_m_usd: 0.01, live: true, market: { providers: 9, busy: 0 } }] };
+    for (const content of ["hello", "Translate this into Spanish: the invoice is due on Friday."]) {
+      const r = new Router({ call, models: async () => buildProfiles([...ids, TRANSLATE_MODEL], only) });
+      const d = await r.route([{ role: "user", content }], { effort: "high" });
+      expect([d.plan.primary, d.plan.escalate, ...d.plan.fallbacks, ...(d.plan.drafters ?? [])]).not.toContain(TRANSLATE_MODEL);
     }
   });
 

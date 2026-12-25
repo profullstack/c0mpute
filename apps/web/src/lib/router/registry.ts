@@ -50,6 +50,7 @@ const CONTEXT: [RegExp, number][] = [
   [/mistral-5-/i, 1_048_576],
   [/muse-glimmer-1\.5/i, 1_048_576],
   [/muse-glimmer/i, 131_072],
+  [/hy-mt3/i, 8_192],
   [/mistral|mixtral/i, 32_768],
 ];
 
@@ -83,6 +84,8 @@ export function parseModel(id: string): Omit<ModelProfile, "priceIn" | "priceOut
   // Embedding models are advertised beside chat models but cannot chat:
   // "auto" picked embeddinggemma-2:270m for "hello" and hung (2026-11-30).
   if (/embed|\bbge-|\be5-|minilm|rerank/.test(name)) tags.push("embedding");
+  // Only translates; asked by name (/tasks/translate), never picked by "auto".
+  if (/hy-mt\d/.test(name)) tags.push("translator");
   if (/^hf\.co\/profullstack\//.test(lower) || /-agent\b/.test(name)) {
     for (const [re, cat] of SPECIALISTS) {
       if (re.test(name)) {

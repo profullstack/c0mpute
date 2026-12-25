@@ -31,6 +31,13 @@ export default function TasksPage() {
             </p>
           </li>
         ))}
+        <li className="border border-[var(--color-rule)] p-4 space-y-2">
+          <h2 className="font-bold">
+            <Link href="/tasks/translate">Translate text</Link>
+          </h2>
+          <p className="text-sm leading-6">Emails, product text and documents between major languages, with Tencent&apos;s open Hy-MT3 model.</p>
+          <p className="text-sm accent">billed like a chat message</p>
+        </li>
       </ul>
     </div>
   );
