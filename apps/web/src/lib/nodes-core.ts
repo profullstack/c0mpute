@@ -3,6 +3,78 @@
 // routes import ./nodes.
 import { aggregatorUrls } from "./aggregators";
 
+export type LiveCapacity = {
+  /** Load average over CPUs: 1 means every core has work. */
+  load: number;
+  ram_free_bytes?: number;
+  disk_free_bytes?: number;
+  jobs?: number;
+  /** Measured on the node's own recent downloads; absent until it made one. */
+  down_bytes_per_s?: number;
+  gpu?: { vram_total_bytes: number; vram_free_bytes: number; busy_pct: number };
+};
+
+const gib = (b: number) => (b >= 1024 ** 4 ? `${(b / 1024 ** 4).toFixed(1)} TB` : `${Math.round(b / 1024 ** 3)} GB`);
+
+/** The free-now lines of one node, in plain words. */
+export function liveLines(l: LiveCapacity | undefined): string[] {
+  if (!l) return [];
+  const out = [`CPU ${Math.min(999, Math.round(l.load * 100))}% busy`];
+  if (l.gpu) out.push(`GPU ${l.gpu.busy_pct}% busy, ${gib(l.gpu.vram_free_bytes)} of ${gib(l.gpu.vram_total_bytes)} free`);
+  if (l.ram_free_bytes != null) out.push(`${gib(l.ram_free_bytes)} RAM free`);
+  if (l.disk_free_bytes != null) out.push(`${gib(l.disk_free_bytes)} disk free`);
+  if (l.down_bytes_per_s != null) out.push(`${((l.down_bytes_per_s * 8) / 1e6).toFixed(l.down_bytes_per_s < 1.25e6 ? 1 : 0)} Mbit/s down`);
+  return out;
+}
+
+/** One node's record from real jobs, as the jobs bridge measured it. */
+export type Verified = {
+  jobs: number;
+  failed: number;
+  /** Actual time over promised time, averaged: 1 keeps its word, 2 takes twice as long. */
+  vs_promise?: number;
+  /** Upload speed seen on its results: at least this. */
+  up_bytes_per_s?: number;
+};
+
+/** Attach the bridge's records (by full peer id) to the board's rows (its last 8 characters). */
+export function withVerified(p: NodesPayload, observed: Record<string, unknown> | null): NodesPayload {
+  if (!observed) return p;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+  const by = new Map<string, Verified>();
+  for (const [peer, raw] of Object.entries(observed)) {
+    const r = (raw ?? {}) as Record<string, unknown>;
+    const v: Verified = { jobs: n(r.jobs) ?? 0, failed: n(r.failed) ?? 0, vs_promise: n(r.vs_promise), up_bytes_per_s: n(r.up_bytes_per_s) };
+    if (v.jobs || v.failed || v.up_bytes_per_s) by.set(peer.slice(-8), v);
+  }
+  return { ...p, nodes: p.nodes.map((x) => (by.has(x.id) ? { ...x, verified: by.get(x.id) } : x)) };
+}
+
+/** The record in plain words. */
+export function verifiedLines(v: Verified | undefined): string[] {
+  if (!v) return [];
+  const out: string[] = [];
+  const all = v.jobs + v.failed;
+  if (all) out.push(`${v.jobs.toLocaleString("en-US")} of ${all.toLocaleString("en-US")} jobs done`);
+  const r = v.vs_promise;
+  if (r !== undefined) out.push(r > 1.25 ? `${r.toFixed(1)}x slower than it said` : r < 0.8 ? "faster than it said" : "as fast as it said");
+  if (v.up_bytes_per_s) out.push(`${Math.max(0.1, (v.up_bytes_per_s * 8) / 1e6).toFixed(v.up_bytes_per_s < 1.25e6 ? 1 : 0)}+ Mbit/s up`);
+  return out;
+}
+
+/** What the reporting nodes have free, added up. Self-reported. */
+export function liveTotals(nodes: { live?: LiveCapacity; cores: number | null }[]) {
+  const on = nodes.filter((n) => n.live);
+  const sum = (f: (l: LiveCapacity) => number | undefined) => on.reduce((a, n) => a + (f(n.live!) ?? 0), 0);
+  return {
+    nodes: on.length,
+    cores_free: Math.round(on.reduce((a, n) => a + (n.cores ?? 0) * Math.max(0, 1 - n.live!.load), 0)),
+    ram_free: gib(sum((l) => l.ram_free_bytes)),
+    vram_free: gib(sum((l) => l.gpu?.vram_free_bytes)),
+    jobs: sum((l) => l.jobs),
+  };
+}
+
 /**
  * One row of the public node board, as served by the aggregator's `GET /nodes`.
  *
@@ -15,6 +87,10 @@ export interface NodeRow {
   class: string;
   cores: number | null;
   ram_bytes: number | null;
+  /** What the node has free right now, measured by the node twice a minute (0.3.232+). */
+  live?: LiveCapacity;
+  /** What it did with real jobs c0mpute.com gave it, against what it promised. */
+  verified?: Verified;
   bench_score: number | null;
   bench_at: string | null;
   benchmarks: Record<string, WorkloadBenchmark> | null;

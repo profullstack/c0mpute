@@ -61,6 +61,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/dashboard/earnings", label: "my earnings", desc: "cost, revenue, profit or loss" },
       { href: "/account", label: "account", desc: "sign-in, keys, payouts, link nodes" },
       { href: "/nodes", label: "nodes online", desc: "the live network" },
+      { href: "/capacity", label: "live capacity", desc: "what every node has free now, public log" },
       { href: "/leaderboard", label: "leaderboard", desc: "top nodes, earners, referrers" },
       { href: "/benchmark/nodes", label: "node benchmarks", desc: "how fast nodes are" },
     ],
