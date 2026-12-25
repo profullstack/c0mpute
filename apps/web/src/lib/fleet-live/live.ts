@@ -232,6 +232,8 @@ type BuyerOf = (peer: string) => { user_id: string | null; house: boolean } | nu
 /** Whether the viewer bought this job itself: its own account, or for a house account any of ours. */
 export function isOwnJob(g: BuyerOutcome, viewer: Viewer, buyerOf: BuyerOf): boolean {
   const buyer = g.buyer_peer ? buyerOf(g.buyer_peer) : null;
+  // A customer who paid through one of our gateways is not us.
+  if (g.market_state === MARKET_CHARGED && g.buyer_user && buyer && g.buyer_user !== buyer.user_id) return g.buyer_user === viewer.id;
   return g.market_state === MARKET_OWN_NODE || (g.buyer_user ?? buyer?.user_id) === viewer.id || (viewer.house && (!!buyer?.house || isHouseReason(g.market_reason)));
 }
 

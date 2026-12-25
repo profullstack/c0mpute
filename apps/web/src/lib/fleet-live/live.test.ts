@@ -194,6 +194,11 @@ describe("cost and profit", () => {
     ]);
   });
 
+  test("a customer who paid through our gateway is a customer", () => {
+    const paid = [g({ buyer_peer: "gateway", usd: 1, charged_usd: 1, market_state: 1, buyer_user: "c" }), g({ buyer_peer: "gateway", usd: 1, charged_usd: 1, market_state: 1, buyer_user: "me" })];
+    expect(splitLedger(paid, { id: "me", house: true }, buyers).get("aaaaaaaa")).toMatchObject({ customer_usd: 0.95, own_usd: 1 });
+  });
+
   test("totals, profit and job counts come from the ledger, for the hour and the day", () => {
     const n = node("aaaaaaaa", { cost_usd_per_hour: 0.5, jobs_24h: 2 });
     const input = { nodes: [n], jobs: [job("1", "aaaaaaaa", 1000)], now: NOW, earnedUsd: null, fresh: true };

@@ -49,6 +49,16 @@ export default async function SolutionPage({ params }: Params) {
         <h1 className="text-2xl font-bold accent">{s.label}</h1>
         <p className="comment">// {s.desc}</p>
         <p className="text-sm leading-7 pt-2">{s.summary}</p>
+        {s.cta && (
+          <p className="pt-2 text-sm">
+            <Link href={s.cta.href} className="inline-block !border border-[var(--color-accent)] px-4 py-2 accent">
+              {s.cta.label}
+            </Link>{" "}
+            <Link href="/account" className="ml-3">
+              start free: 25 pages a day
+            </Link>
+          </p>
+        )}
       </header>
 
       <section className="space-y-3 text-sm leading-7">

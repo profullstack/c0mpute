@@ -23,6 +23,8 @@ export type UseCase = {
 export type Solution = {
   /** URL segment, lowercase kebab-case. Never changes once published. */
   slug: string;
+  /** The one thing to click, when the page sells something. */
+  cta?: { href: string; label: string };
   /** Exactly the BUILT_WITH label, so gallery entries match on it. */
   label: string;
   /** Short line for the menu. */
@@ -237,6 +239,54 @@ c0mpute infernet chat --model huihui_ai/qwen3.5-abliterated:4b "summarise this"`
       { href: "/chat", label: "open chat" },
       { href: "/docs#chat-commands", label: "chat commands" },
       { href: "https://infernetprotocol.com", label: "infernetprotocol.com" },
+    ],
+  },
+  {
+    slug: "web-fetch",
+    label: "c0mpute web fetch",
+    desc: "any public page, $0.001, one API call",
+    summary:
+      "Send a URL, get the page back. Pages are fetched by many machines in different places, not from a single IP. $0.001 a page ($1 per 1,000), charged only when the site answers. 25 pages a day are free. No browser and no proxy list to run.",
+    cta: { href: "/checkout?option=5&source=web-fetch", label: "add $5 credit (5,000 pages)" },
+    install: `# sign in and create a key: https://c0mpute.com/account
+export C0MPUTE_KEY=c0k_...`,
+    example: `curl -s https://c0mpute.com/v1/fetch \\
+  -H "Authorization: Bearer $C0MPUTE_KEY" \\
+  -H "content-type: application/json" \\
+  -d '{"url":"https://example.com/"}'`,
+    result: "You get pages[0] with the site's status, headers and body (up to 1 MiB), which machine fetched it, how long it took and what it cost. A page that could not be fetched costs nothing.",
+    useCases: [
+      {
+        title: "Ten pages in one call",
+        text: "Up to 10 urls a call, fetched side by side. Send several calls at once for more.",
+        example: `curl -s https://c0mpute.com/v1/fetch -H "Authorization: Bearer $C0MPUTE_KEY" \\
+  -H "content-type: application/json" \\
+  -d '{"urls":["https://www.python.org/","https://go.dev/","https://nodejs.org/en"]}' \\
+  | jq '.pages[] | {url, status, cost_usd}'`,
+      },
+      {
+        title: "Feed a crawler or an AI agent",
+        text: "Plain JSON in, HTML out, from any language. Add headers when a site wants a language or a user agent.",
+        example: `import os, requests
+r = requests.post("https://c0mpute.com/v1/fetch",
+    headers={"Authorization": "Bearer " + os.environ["C0MPUTE_KEY"]},
+    json={"url": "https://news.ycombinator.com/", "headers": {"accept-language": "en"}})
+print(r.json()["pages"][0]["body"][:500])`,
+      },
+      {
+        title: "What it does not do",
+        text: "It is a plain GET: no JavaScript, no logins, no captcha solving. It follows robots.txt and reaches public addresses only. For a page that needs a browser, use the screenshot tool or rent a browser.",
+        example: `# a real browser takes the picture
+curl -s https://c0mpute.com/v1/tools/execute -H "Authorization: Bearer $C0MPUTE_KEY" \\
+  -H "content-type: application/json" \\
+  -d '{"tool":"crawl.screenshot","args":{"url":"https://example.com/"}}'`,
+      },
+    ],
+    links: [
+      { href: "/account", label: "get a key" },
+      { href: "/checkout?option=5&source=web-fetch", label: "add credit" },
+      { href: "/tools", label: "all tools and prices" },
+      { href: "/rent/browser", label: "rent a browser" },
     ],
   },
   {
