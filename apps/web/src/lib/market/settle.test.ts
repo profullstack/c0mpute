@@ -190,7 +190,7 @@ describe("market settlement", () => {
   test("a house account is never charged, and an unknown one waits instead of being charged", async () => {
     const w = await buyerAndSeller();
     await fileMarketJobs([job({ job_id: "j1" })], w.store);
-    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0, async (sub) => sub === "cp_buyer")).toEqual({ charged: 0, unpaid: 1, own: 0, retry: 0 });
+    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0, async () => true)).toEqual({ charged: 0, unpaid: 1, own: 0, retry: 0 });
     expect(w.charges).toHaveLength(0);
     expect((await w.store.get("j1"))!.reason).toContain("house account");
 
@@ -206,6 +206,17 @@ describe("market settlement", () => {
     // Once it can be told the buyer is a customer, a fresh job is charged as usual.
     await fileMarketJobs([job({ job_id: "j3" })], w.store);
     expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0, async () => false)).toMatchObject({ charged: 1 });
+  });
+
+  test("the house pays an outside node for the work, up to a daily cap", async () => {
+    const w = await buyerAndSeller();
+    const house = async (sub: string) => sub === "cp_buyer";
+    await fileMarketJobs([job({ job_id: "j1", paid_usd: 1.5 })], w.store);
+    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0, house)).toMatchObject({ charged: 1 });
+    await fileMarketJobs([job({ job_id: "j2", paid_usd: 1.5 })], w.store);
+    expect(await settleMarketPass(w.store, w.ownerOf, w.charge, T0, house)).toMatchObject({ charged: 0, unpaid: 1 });
+    expect((await w.store.get("j2"))!.reason).toContain("in a day");
+    expect(w.charges).toHaveLength(1);
   });
 
   test("one job is capped, and so is what a buyer is charged in an hour", async () => {
