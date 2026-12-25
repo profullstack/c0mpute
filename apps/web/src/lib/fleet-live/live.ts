@@ -5,6 +5,7 @@
 import { MARKET_FEE_PCT } from "../market";
 import type { FleetNode } from "../accounts/fleet";
 import type { AggregatorJob } from "../earnings/store";
+import { HOUSE_BUYER_REASON, MARKET_CHARGED, MARKET_OWN_NODE, type LedgerGroup } from "../earnings/pnl";
 
 /** How far back the live view looks. */
 export const LIVE_WINDOW_MS = 60 * 60_000;
@@ -71,6 +72,9 @@ export interface LiveMachine {
   busy_1h: number;
   jobs_24h: number;
   value_24h_usd: number;
+  /** Who its job money came from; null when the ledger could not be read. */
+  money_1h: Money | null;
+  money_24h: Money | null;
   /** What it costs to run, $/hour: the cost set for it, else a power estimate from its hardware. */
   cost_1h_usd: number;
   cost_estimated: boolean;
@@ -121,20 +125,12 @@ export interface Live {
     cost_24h_usd: number;
     /** Machines whose cost is a hardware estimate, not one the operator set. */
     cost_estimated: number;
-    /** Job value after the market fee: what the jobs would bring in if every agreed price were paid. Not money. */
-    income_estimate_1h_usd: number;
-    income_estimate_24h_usd: number;
-    /** income_estimate minus cost, over the same hour or day. Not money. */
-    profit_estimate_1h_usd: number;
-    profit_estimate_24h_usd: number;
-    /** Money charged to the viewer's own (or, for a house account, any house) account in 24 h: not income. */
-    own_paid_24h_usd: number;
-    /** Money really earned from others (charged auction jobs, after the fee); null when it could not be read. */
-    realized_1h_usd: number | null;
-    realized_24h_usd: number | null;
-    /** Money really earned minus cost, over the same hour or day. */
-    realized_profit_1h_usd: number | null;
-    realized_profit_24h_usd: number | null;
+    /** Customer income, own use and unpaid jobs per window; null when the ledger could not be read. */
+    money_1h: Money | null;
+    money_24h: Money | null;
+    /** Customer income minus cost: the real profit or loss. */
+    profit_1h_usd: number | null;
+    profit_24h_usd: number | null;
   };
   by_type: { type: string; jobs: number; value_usd: number; busy_s: number }[];
   by_who: { kind: Who["kind"]; jobs: number; value_usd: number }[];
@@ -176,12 +172,12 @@ export function webFetchRows(
     const r = rows.get(g.buyer_peer) ?? { who: whoOf(g.buyer_peer), jobs: 0, charged_jobs: 0, charged_usd: 0, unpaid_jobs: 0, unpaid_usd: 0, open_jobs: 0, own_jobs: 0, unpaid_reason: null, reasons: new Map() };
     r.jobs += g.jobs;
     if (g.state === 1) (r.charged_jobs += g.jobs), (r.charged_usd += g.usd);
+    else if (g.state === 3 || (g.state === 2 && r.who.kind === "yours" && isHouseReason(g.reason))) r.own_jobs += g.jobs;
     else if (g.state === 2) {
       r.unpaid_jobs += g.jobs;
       r.unpaid_usd += g.usd;
       if (g.reason) r.reasons.set(g.reason, (r.reasons.get(g.reason) ?? 0) + g.jobs);
-    } else if (g.state === 3) r.own_jobs += g.jobs;
-    else r.open_jobs += g.jobs;
+    } else r.open_jobs += g.jobs;
     rows.set(g.buyer_peer, r);
   }
   return [...rows.values()]
@@ -190,6 +186,8 @@ export function webFetchRows(
 }
 
 const round = (n: number) => Math.round(n * 1e6) / 1e6;
+const addMoney = (a: Money, b: Money): Money => ({ jobs: a.jobs + b.jobs, customer_usd: a.customer_usd + b.customer_usd, own_usd: a.own_usd + b.own_usd, unpaid_usd: a.unpaid_usd + b.unpaid_usd });
+const roundMoney = (m: Money): Money => ({ jobs: m.jobs, customer_usd: round(m.customer_usd), own_usd: round(m.own_usd), unpaid_usd: round(m.unpaid_usd) });
 
 export function whoFor(j: AggregatorJob, own: Map<string, { node: string; label: string | null }>, ownerOf: OwnerOf, userId: string): Who {
   if (!j.buyer) return j.billed_elsewhere ? { kind: "chat" } : { kind: "unknown" };
@@ -203,24 +201,42 @@ export function whoFor(j: AggregatorJob, own: Map<string, { node: string; label:
   return { kind: "unlinked", peer: j.buyer.slice(-8) };
 }
 
+/** Job money over a window, by who it came from. Only `customer_usd` is income. */
+export interface Money {
+  jobs: number;
+  /** What other accounts were charged, after the market fee: income. */
+  customer_usd: number;
+  /** Jobs the viewer (or, for a house account, any of our accounts and gateways) bought, at market price: usage, not income. */
+  own_usd: number;
+  /** Jobs others bought that were not charged (or not yet), at market price. */
+  unpaid_usd: number;
+}
+export type MoneyByNode = Map<string, Money>;
+const noMoney = (): Money => ({ jobs: 0, customer_usd: 0, own_usd: 0, unpaid_usd: 0 });
+
+/** Whether a settlement reason says one of our own accounts was the buyer. */
+export const isHouseReason = (reason: string | null | undefined) => (reason ?? "").startsWith(HOUSE_BUYER_REASON);
+
 /**
- * Charged job money split into income and money moved between our own pockets.
- * The viewer's own payments are never income. For a house viewer neither are
- * other house accounts' payments (for anyone else those are real money).
- * Throws when a payer cannot be checked: unknown is better than calling our own spend a sale.
+ * Sort every job on the ledger into customer money, own use and not charged.
+ * For a house viewer all house accounts and gateways are "own"; for anyone
+ * else a house account is a customer like any other.
  */
-export async function splitCharged(
-  rows: { buyer_user: string | null; coinpay_sub: string | null; usd: number; recent_usd: number }[],
-  viewer: { id: string; coinpay_sub: string | null },
-  isHouse: (sub: string) => Promise<boolean>,
-): Promise<{ income_1h: number; income_24h: number; own_1h: number; own_24h: number }> {
-  const out = { income_1h: 0, income_24h: 0, own_1h: 0, own_24h: 0 };
-  if (!rows.length) return out;
-  const houseViewer = !!viewer.coinpay_sub && (await isHouse(viewer.coinpay_sub));
-  for (const r of rows) {
-    const own = r.buyer_user === viewer.id || (houseViewer && !!r.coinpay_sub && (await isHouse(r.coinpay_sub)));
-    if (own) (out.own_1h += r.recent_usd), (out.own_24h += r.usd);
-    else (out.income_1h += r.recent_usd), (out.income_24h += r.usd);
+export function splitLedger(
+  groups: LedgerGroup[],
+  viewer: { id: string; house: boolean },
+  buyerOf: (peer: string) => { user_id: string | null; house: boolean } | null | undefined,
+): MoneyByNode {
+  const out: MoneyByNode = new Map();
+  for (const g of groups) {
+    const m = out.get(g.node) ?? noMoney();
+    out.set(g.node, m);
+    const buyer = g.buyer_peer ? buyerOf(g.buyer_peer) : null;
+    const own = g.market_state === MARKET_OWN_NODE || (g.buyer_user ?? buyer?.user_id) === viewer.id || (viewer.house && (!!buyer?.house || isHouseReason(g.market_reason)));
+    m.jobs += g.jobs;
+    if (own) m.own_usd += g.usd;
+    else if (g.market_state === MARKET_CHARGED) m.customer_usd += (g.charged_usd ?? g.usd) * (1 - MARKET_FEE_PCT / 100);
+    else m.unpaid_usd += g.usd;
   }
   return out;
 }
@@ -231,11 +247,8 @@ export function buildLive(input: {
   now: number;
   since?: number;
   earnedUsd: number | null;
-  /** Money earned in the last 24 h after the fee (charged auction jobs); null when unknown. */
-  realized24hUsd?: number | null;
-  /** The same for the last hour. */
-  realized1hUsd?: number | null;
-  ownPaid24hUsd?: number;
+  /** Job money per node for the last hour and day (splitLedger); null when the ledger could not be read. */
+  money?: { h1: MoneyByNode; h24: MoneyByNode } | null;
   fresh: boolean;
   userId?: string;
   ownerOf?: OwnerOf;
@@ -282,11 +295,14 @@ export function buildLive(input: {
         last_job_at: last?.at ?? null,
         last_type: last?.type ?? null,
         jobs_15m: js.filter((j) => now - j.at <= 15 * 60_000).length,
-        jobs_1h: js.length,
+        // The aggregators keep these counts in memory and start over with every deploy; the ledger does not.
+        jobs_1h: Math.max(js.length, input.money?.h1.get(n.node)?.jobs ?? 0),
         value_1h_usd: round(js.reduce((s, j) => s + j.value_usd, 0)),
         busy_1h: Math.round((js.reduce((s, j) => s + j.busy_s, 0) / (LIVE_WINDOW_MS / 1000)) * 1000) / 1000,
-        jobs_24h: n.jobs_24h,
+        jobs_24h: Math.max(n.jobs_24h, input.money?.h24.get(n.node)?.jobs ?? 0),
         value_24h_usd: n.earned_usd.h24,
+        money_1h: input.money && n.verified ? roundMoney(input.money.h1.get(n.node) ?? noMoney()) : null,
+        money_24h: input.money && n.verified ? roundMoney(input.money.h24.get(n.node) ?? noMoney()) : null,
         cost_1h_usd: round(cost.usd),
         cost_estimated: cost.estimated,
       };
@@ -314,10 +330,10 @@ export function buildLive(input: {
   const since = input.since ?? 0;
   const cost1h = machines.reduce((s, m) => s + m.cost_1h_usd, 0);
   const value24h = machines.reduce((s, m) => s + m.value_24h_usd, 0);
-  const value1h = live.reduce((s, j) => s + j.value_usd, 0);
-  const keep = 1 - MARKET_FEE_PCT / 100;
-  const realized1h = input.realized1hUsd ?? null;
-  const realized = input.realized24hUsd ?? null;
+  const total = (pick: (m: LiveMachine) => Money | null): Money | null =>
+    input.money ? roundMoney(machines.reduce((t, m) => addMoney(t, pick(m) ?? noMoney()), noMoney())) : null;
+  const money1h = total((m) => m.money_1h);
+  const money24h = total((m) => m.money_24h);
   return {
     now,
     window_ms: LIVE_WINDOW_MS,
@@ -326,22 +342,17 @@ export function buildLive(input: {
       online: machines.filter((m) => m.online).length,
       working: machines.filter((m) => m.working).length,
       paused: machines.filter((m) => m.paused).length,
-      jobs_1h: live.length,
-      value_1h_usd: round(value1h),
+      jobs_1h: machines.reduce((s, m) => s + m.jobs_1h, 0),
+      value_1h_usd: round(live.reduce((s, j) => s + j.value_usd, 0)),
       jobs_24h: machines.reduce((s, m) => s + m.jobs_24h, 0),
       value_24h_usd: round(value24h),
       cost_1h_usd: round(cost1h),
       cost_24h_usd: round(cost1h * 24),
       cost_estimated: machines.filter((m) => m.cost_estimated && m.cost_1h_usd > 0).length,
-      income_estimate_1h_usd: round(value1h * keep),
-      income_estimate_24h_usd: round(value24h * keep),
-      profit_estimate_1h_usd: round(value1h * keep - cost1h),
-      profit_estimate_24h_usd: round(value24h * keep - cost1h * 24),
-      own_paid_24h_usd: round(input.ownPaid24hUsd ?? 0),
-      realized_1h_usd: realized1h == null ? null : round(realized1h),
-      realized_24h_usd: realized == null ? null : round(realized),
-      realized_profit_1h_usd: realized1h == null ? null : round(realized1h - cost1h),
-      realized_profit_24h_usd: realized == null ? null : round(realized - cost1h * 24),
+      money_1h: money1h,
+      money_24h: money24h,
+      profit_1h_usd: money1h && round(money1h.customer_usd - cost1h),
+      profit_24h_usd: money24h && round(money24h.customer_usd - cost1h * 24),
     },
     by_type: group((j) => j.type).map(({ k, ...g }) => ({ type: k, ...g })),
     by_who: group((j) => j.who.kind).map(({ k, jobs, value_usd }) => ({ kind: k, jobs, value_usd })),

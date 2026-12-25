@@ -190,23 +190,6 @@ export function createMarketStore(sql: Sql) {
         )
       ).map((r) => ({ buyer_peer: String(r.buyer_peer), state: Number(r.state), reason: r.reason == null ? null : String(r.reason), jobs: Number(r.jobs), usd: Number(r.usd) }));
     },
-    /**
-     * Charged (state 1) job prices on these nodes by the account that paid, in USD before the fee:
-     * since `since`, and the part of it since `recent`. The CoinPay sub is there so the caller can tell our own accounts.
-     */
-    async chargedOn(nodes: string[], since: number, recent: number): Promise<{ buyer_user: string | null; coinpay_sub: string | null; usd: number; recent_usd: number }[]> {
-      await init();
-      if (!nodes.length) return [];
-      return (
-        await sql.all(
-          `SELECT m.buyer_user AS buyer_user, u.coinpay_sub AS coinpay_sub, m.usd AS usd, m.recent_usd AS recent_usd
-             FROM (SELECT buyer_user, SUM(cost_usd) AS usd, SUM(CASE WHEN at >= ? THEN cost_usd ELSE 0 END) AS recent_usd
-                     FROM market_usage WHERE state = ? AND at >= ? AND node IN (${nodes.map(() => "?").join(", ")}) GROUP BY buyer_user) m
-             LEFT JOIN chat_users u ON u.id = m.buyer_user`,
-          [recent, CHARGED, since, ...nodes],
-        )
-      ).map((r) => ({ buyer_user: r.buyer_user == null ? null : String(r.buyer_user), coinpay_sub: r.coinpay_sub == null ? null : String(r.coinpay_sub), usd: Number(r.usd) || 0, recent_usd: Number(r.recent_usd) || 0 }));
-    },
     async get(jobId: string): Promise<{ state: number; reason: string | null; buyer_user: string | null; cost_usd: number } | null> {
       await init();
       const [r] = await sql.all(`SELECT state, reason, buyer_user, cost_usd FROM market_usage WHERE job_id = ?`, [jobId]);
