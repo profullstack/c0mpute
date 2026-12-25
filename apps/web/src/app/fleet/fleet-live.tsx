@@ -26,6 +26,8 @@ type Machine = {
   busy_1h: number;
   jobs_24h: number;
   value_24h_usd: number;
+  cost_1h_usd: number;
+  cost_estimated: boolean;
 };
 type Live = {
   now: number;
@@ -203,6 +205,8 @@ export function FleetLive() {
                 <th className="text-right font-normal">busy 1h</th>
                 <th className="text-right font-normal">value 1h</th>
                 <th className="text-right font-normal">jobs 24h</th>
+                <th className="text-right font-normal">cost 24h</th>
+                <th className="text-right font-normal">cost a month</th>
               </tr>
             </thead>
             <tbody>
@@ -222,6 +226,11 @@ export function FleetLive() {
                   <td className="text-right">{Math.round(m.busy_1h * 100)}%</td>
                   <td className="text-right text-[var(--color-dim)]">{usd(m.value_1h_usd)}</td>
                   <td className="text-right">{m.jobs_24h.toLocaleString()}</td>
+                  <td className="text-right">{usd(m.cost_1h_usd * 24)}</td>
+                  <td className="text-right">
+                    {usd(m.cost_1h_usd * 730)}
+                    {m.cost_estimated ? <span className="text-[var(--color-dim)]"> est.</span> : null}
+                  </td>
                 </tr>
               ))}
             </tbody>

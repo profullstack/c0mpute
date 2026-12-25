@@ -82,13 +82,13 @@ export const POWER_USD_PER_KWH = 0.15;
 /**
  * A machine's running cost per hour. The cost the operator set (rent includes
  * power) when there is one; otherwise an estimate of its power draw from its
- * hardware (25 W base, 3 W a core, 120 W for a GPU) at POWER_USD_PER_KWH, and
+ * hardware (25 W base, 3 W a core, 120 W for a GPU; 15 W for an Apple chip) at POWER_USD_PER_KWH, and
  * nothing for an offline machine that has no cost set.
  */
 export function costPerHour(n: Pick<FleetNode, "cost_usd_per_hour" | "cores" | "class" | "online">): { usd: number; estimated: boolean } {
   if (n.cost_usd_per_hour != null && Number.isFinite(n.cost_usd_per_hour)) return { usd: Math.max(0, n.cost_usd_per_hour), estimated: false };
   if (!n.online) return { usd: 0, estimated: true };
-  const watts = 25 + 3 * (n.cores ?? 4) + (n.class?.startsWith("gpu") ? 120 : 0);
+  const watts = n.class === "gpu:apple" ? 15 : 25 + 3 * (n.cores ?? 4) + (n.class?.startsWith("gpu") ? 120 : 0);
   return { usd: (watts / 1000) * POWER_USD_PER_KWH, estimated: true };
 }
 
