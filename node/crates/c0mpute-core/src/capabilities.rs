@@ -736,6 +736,8 @@ async fn advertise(
         "capability advertisement loop starting"
     );
 
+    let root = hardware.get("free_disk_root").and_then(|v| v.as_str()).unwrap_or(".");
+    crate::capacity::spawn_sampler(root.into());
     let mut ticker = tokio::time::interval(interval);
     let readvertise = READVERTISE.get_or_init(tokio::sync::Notify::new);
     let mut last = tokio::time::Instant::now() - MIN_READVERTISE_GAP;
@@ -766,9 +768,8 @@ async fn advertise(
         // reads another's).
         crate::seeding_node::attach(&mut hw);
         // What is free right now: load, RAM, disk, link, GPU, jobs.
-        let root = hw.get("free_disk_root").and_then(|v| v.as_str()).unwrap_or(".").to_string();
-        let live = crate::capacity::measure(std::path::Path::new(&root)).await;
-        if let Some(obj) = hw.as_object_mut() {
+        // Sampled in the background: an ad for a freed slot never waits for it.
+        if let (Some(obj), Some(live)) = (hw.as_object_mut(), crate::capacity::latest()) {
             obj.insert(crate::capacity::AD_FIELD.into(), live);
         }
         // The TURN relay's address, key, health and capacity, while healthy.

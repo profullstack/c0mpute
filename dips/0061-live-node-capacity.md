@@ -47,6 +47,11 @@ in the ad as `hardware.live`, every 30 seconds and whenever a job slot frees.
 - **The board.** c0mpute.com/nodes shows what each node has free and the
   network's total; `GET /api/nodes` has it as data.
 
+## Cost
+
+A background task samples every 10 seconds. Ads and bids read the last sample
+and never measure, so nothing that serves a job waits for a number.
+
 ## Trust
 
 The numbers are the node's own word. A consumer keeps known fields and sane

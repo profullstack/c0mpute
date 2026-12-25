@@ -6,7 +6,9 @@
 //! All of it is measured on the node and is the node's own word: it ranks
 //! nodes and is shown on c0mpute.com/nodes, and proves nothing.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -53,18 +55,62 @@ async fn gpu() -> Option<Gpu> {
     out.status.success().then(|| parse_gpu(&String::from_utf8_lossy(&out.stdout)))?
 }
 
-/// Load average over CPUs: 1.0 means every core has work.
-pub fn load_per_cpu() -> f64 {
+/// How often the background sampler measures.
+const EVERY: Duration = Duration::from_secs(10);
+
+static LATEST: RwLock<Option<Value>> = RwLock::new(None);
+/// The sampled load per CPU, as `f64` bits.
+static LOAD: AtomicU64 = AtomicU64::new(0);
+
+/// Measure in the background, once per process. Nothing that serves a job or
+/// sends an ad ever measures or waits: they read the last sample.
+pub fn spawn_sampler(storage: PathBuf) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            LOAD.store(sample_load().to_bits(), Ordering::Relaxed);
+            let v = measure(&storage).await;
+            if let Ok(mut l) = LATEST.write() {
+                *l = Some(v);
+            }
+            tokio::time::sleep(EVERY).await;
+        }
+    });
+}
+
+/// The last sample; `None` in the first moments of a process.
+pub fn latest() -> Option<Value> {
+    LATEST.read().ok().and_then(|l| l.clone())
+}
+
+fn sample_load() -> f64 {
     crate::host_pressure::HostPressure::probe(false).load_per_cpu()
+}
+
+/// Load average over CPUs at the last sample: 1.0 means every core has work.
+/// One atomic read, so a bid can ask on every offer.
+pub fn load_per_cpu() -> f64 {
+    f64::from_bits(LOAD.load(Ordering::Relaxed))
 }
 
 /// Measure now. `storage` is where this node keeps what it stores.
 pub async fn measure(storage: &Path) -> Value {
-    let mem = crate::diffusion::memory();
+    // Listing the disks can block on a dead network mount: off the runtime.
+    let at = storage.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || {
+        (sample_load(), crate::diffusion::memory(), crate::speech::free_bytes_for(&at))
+    });
+    let (load, mem, disk) = match read.await {
+        Ok(r) => r,
+        Err(_) => return json!({}),
+    };
     let mut v = json!({
-        "load": (load_per_cpu() * 100.0).round() / 100.0,
+        "load": (load * 100.0).round() / 100.0,
         "ram_free_bytes": mem.available,
-        "disk_free_bytes": crate::speech::free_bytes_for(storage),
+        "disk_free_bytes": disk,
         "jobs": crate::budget::node().jobs(),
     });
     if let Some(bps) = crate::link_speed::live_bytes_per_s() {
@@ -153,5 +199,15 @@ mod tests {
         let seen = checked(&json!({ "live": v.clone() })).expect("valid");
         assert_eq!(seen["load"], v["load"]);
         assert!(v["ram_free_bytes"].as_u64().unwrap() > 0);
+        // The sampler fills in what ads and bids read.
+        spawn_sampler(PathBuf::from("."));
+        for _ in 0..100 {
+            if latest().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(latest().is_some_and(|l| l["load"].is_number()));
+        assert!(load_per_cpu() >= 0.0);
     }
 }
