@@ -276,6 +276,27 @@ const ALLOWED_PROGRAMS: &[&str] = &[
     "storagenode",
 ];
 
+/// Command output without its terminal colors. `golemsp` prints them even
+/// into a pipe, and "\x1b[32mvalid\x1b[0m" is not the word "valid".
+fn plain_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            // A control sequence ends at its first byte in '@'..='~'.
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// How long one external call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -376,7 +397,7 @@ impl ProcessTransport {
         let body = reader.and_then(|r| r.join().ok()).unwrap_or_default();
         Ok(Reply {
             status: status.code().unwrap_or(-1),
-            body: String::from_utf8_lossy(&body).into_owned(),
+            body: plain_text(&String::from_utf8_lossy(&body)),
         })
     }
 
@@ -1126,6 +1147,16 @@ mod tests {
             (argv("c0mpute markets status --json"), false)
         );
         assert_eq!(rewrite_args(argv("c0mpute")), (argv("c0mpute"), false));
+    }
+
+    #[test]
+    fn program_output_is_read_without_its_colors() {
+        assert_eq!(
+            plain_text("│  Service  \u{1b}[32mis running\u{1b}[0m │\n[ok]"),
+            "│  Service  is running │\n[ok]"
+        );
+        assert_eq!(plain_text("\u{1b}[1;31mno end\u{1b}["), "no end");
+        assert_eq!(plain_text("plain"), "plain");
     }
 
     #[test]

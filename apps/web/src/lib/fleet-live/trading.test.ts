@@ -29,6 +29,11 @@ test("a market the machine does not sell on failing is not an event; one it sell
   expect(t.events.map((e) => e.text)).toEqual(["golem: market not reachable"]);
 });
 
+test("trouble from before the machine was selling is not shown", () => {
+  const t = buildTrading({ reports: [report({})], decisions: [{ ...event("market_failed", farley, "golem"), at: 800 }], names, now: 1010 });
+  expect(t.events).toEqual([]);
+});
+
 test("a machine that stopped reporting is silent, not for sale", () => {
   const t = buildTrading({ reports: [report({ reported_at: 0 })], decisions: [], names, now: 1000 });
   expect(t).toMatchObject({ live: 0, silent: 1, offers: [] });
