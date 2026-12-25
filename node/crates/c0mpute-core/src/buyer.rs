@@ -538,6 +538,12 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
         }
     }
 
+    // A fetch worker already at this buyer's ceiling cannot win. Prefer
+    // another live bid. The actual reservation is atomic at award time.
+    if auction.workload_type == crate::crawl::WORKLOAD {
+        bids.retain(|b| crate::buyer_queue::FetchPermit::available(&b.bidder_peer_id));
+        fallback.retain(|b| crate::buyer_queue::FetchPermit::available(&b.bidder_peer_id));
+    }
     // Nobody else bid: a benched worker beats no worker at all.
     if bids.is_empty() && !fallback.is_empty() {
         info!(%job_id, count = fallback.len(), "buyer: only benched workers bid; using them");
@@ -926,6 +932,7 @@ pub(crate) fn lease_strikes(strikes: u32, state: Option<&crate::job_control::Sta
 /// One awarded worker: its bid, the key its result opens with, and its
 /// sealed spec held for it to fetch until the auction ends.
 struct Award {
+    _fetch: Option<crate::buyer_queue::FetchPermit>,
     bid: JobBid,
     result_key: c0mpute_net::topics::JobKey,
     _payload: crate::job_e2e::PayloadGuard,
@@ -943,6 +950,12 @@ async fn award(
     job_id: &str,
     winner: &JobBid,
 ) -> Result<Award> {
+    let fetch = if auction.workload_type == crate::crawl::WORKLOAD {
+        Some(crate::buyer_queue::FetchPermit::reserve(&winner.bidder_peer_id)
+            .ok_or_else(|| AuctionFailure::NoBids("fetch worker is busy".into()))?)
+    } else {
+        None
+    };
     info!(
         %job_id,
         winner = %winner.bidder_peer_id,
@@ -1036,6 +1049,7 @@ async fn award(
         });
     }
     Ok(Award {
+        _fetch: fetch,
         bid: winner.clone(),
         result_key,
         _payload: payload,
