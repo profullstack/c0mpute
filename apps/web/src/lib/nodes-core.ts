@@ -62,17 +62,52 @@ export function verifiedLines(v: Verified | undefined): string[] {
   return out;
 }
 
-/** What the reporting nodes have free, added up. Self-reported. */
-export function liveTotals(nodes: { live?: LiveCapacity; cores: number | null }[]) {
-  const on = nodes.filter((n) => n.live);
-  const sum = (f: (l: LiveCapacity) => number | undefined) => on.reduce((a, n) => a + (f(n.live!) ?? 0), 0);
+type HostRow = Pick<NodeRow, "id" | "cores" | "ram_bytes" | "live" | "storage">;
+
+/**
+ * Nodes grouped by the computer they run on, by node id. Several nodes on one
+ * box each report the whole box, so a total must count it once. Nodes of one
+ * box see the same exact memory size; one that does not say its size joins the
+ * box whose free memory and disk match its own.
+ */
+export function hostsOf<T extends HostRow>(nodes: T[]): Map<string, T[]> {
+  const hosts = new Map<string, T[]>();
+  const add = (k: string, n: T) => hosts.set(k, [...(hosts.get(k) ?? []), n]);
+  for (const n of nodes) if (n.ram_bytes) add(`ram:${n.ram_bytes}`, n);
+  const near = (a: number | undefined, b: number | undefined, by: number) => !!a && !!b && Math.abs(a - b) <= Math.max(a, b) * by;
+  for (const n of nodes) {
+    if (n.ram_bytes) continue;
+    const same = [...hosts].find(([, on]) => on.some((o) => near(o.live?.disk_free_bytes, n.live?.disk_free_bytes, 0.01) && near(o.live?.ram_free_bytes, n.live?.ram_free_bytes, 0.1)));
+    add(same?.[0] ?? `node:${n.id}`, n);
+  }
+  return new Map([...hosts.values()].map((on) => [on.map((n) => n.id).sort()[0], on]));
+}
+
+/** What the reporting nodes have free, each computer counted once. Self-reported. */
+export function liveTotals(nodes: HostRow[]) {
+  const hosts = [...hostsOf(nodes).values()];
+  // Of one computer's nodes, the one that sees the most of it speaks for it.
+  const sum = (f: (n: HostRow) => number | undefined) => hosts.reduce((a, on) => a + Math.max(0, ...on.map((n) => f(n) ?? 0)), 0);
+  const prices = nodes.flatMap((n) => (n.storage && n.storage.free_bytes > 0 ? [n.storage.per_gib_month] : []));
   return {
-    nodes: on.length,
-    cores_free: Math.round(on.reduce((a, n) => a + (n.cores ?? 0) * Math.max(0, 1 - n.live!.load), 0)),
-    ram_free: gib(sum((l) => l.ram_free_bytes)),
-    vram_free: gib(sum((l) => l.gpu?.vram_free_bytes)),
-    jobs: sum((l) => l.jobs),
+    nodes: nodes.filter((n) => n.live).length,
+    computers: hosts.length,
+    cores_free: Math.round(sum((n) => (n.live ? (n.cores ?? 0) * Math.max(0, 1 - n.live.load) : 0))),
+    ram_free: gib(sum((n) => n.live?.ram_free_bytes)),
+    vram_free: gib(sum((n) => n.live?.gpu?.vram_free_bytes)),
+    disk_free: gib(sum((n) => n.live?.disk_free_bytes)),
+    storage_offered: gib(sum((n) => n.storage?.free_bytes)),
+    /** The cheapest offer, dollars per TB (1,024 GB) a month; null when nobody offers any. */
+    storage_from_usd_tb_month: prices.length ? Math.round(Math.min(...prices) * 1024 * 100) / 100 : null,
+    // Jobs are each node's own, not the computer's.
+    jobs: nodes.reduce((a, n) => a + (n.live?.jobs ?? 0), 0),
   };
+}
+
+/** A node's storage offer in plain words. */
+export function storageLines(s: NodeRow["storage"]): string[] {
+  if (!s) return [];
+  return [`${gib(s.free_bytes)} of ${gib(s.total_bytes)} for rent`, `$${(s.per_gib_month * 1024).toFixed(2)}/TB a month`];
 }
 
 /**

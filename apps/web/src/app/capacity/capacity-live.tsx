@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import ActivityChart, { type ChartPoint } from "@/app/leaderboard/activity-chart";
 import type { NetworkPoint } from "@/lib/capacity/store";
-import { liveLines, liveTotals, verifiedLines, type NodeRow } from "@/lib/nodes-core";
+import { liveLines, liveTotals, storageLines, verifiedLines, type NodeRow } from "@/lib/nodes-core";
 
 type Data = { totals: { online: number } & ReturnType<typeof liveTotals>; nodes: NodeRow[]; history: NetworkPoint[] };
 const EVERY_MS = 10_000;
@@ -13,6 +13,7 @@ const SORTS = {
   cores: { label: "most free CPU", key: (n: NodeRow) => (n.cores ?? 0) * Math.max(0, 1 - (n.live?.load ?? 1)) },
   ram: { label: "most free memory", key: (n: NodeRow) => n.live?.ram_free_bytes ?? -1 },
   gpu: { label: "most free GPU memory", key: (n: NodeRow) => n.live?.gpu?.vram_free_bytes ?? -1 },
+  storage: { label: "most storage for rent", key: (n: NodeRow) => n.storage?.free_bytes ?? -1 },
   net: { label: "fastest download", key: (n: NodeRow) => n.live?.down_bytes_per_s ?? -1 },
   jobs: { label: "most proven jobs", key: (n: NodeRow) => n.verified?.jobs ?? -1 },
 } as const;
@@ -28,11 +29,12 @@ export function hourly(history: NetworkPoint[], value: (p: NetworkPoint) => numb
   });
 }
 
-function Tile({ label, value }: { label: string; value: string }) {
+function Tile({ label, value, note }: { label: string; value: string; note?: string }) {
   return (
     <div className="border border-[var(--color-rule)] p-4">
       <p className="text-xs text-[var(--color-dim)]">{label}</p>
       <p className="text-2xl font-bold">{value}</p>
+      {note && <p className="text-xs text-[var(--color-dim)]">{note}</p>}
     </div>
   );
 }
@@ -79,15 +81,17 @@ export function CapacityLive({ initial }: { initial: Data }) {
   return (
     <>
       <section className="space-y-3" aria-label="Free right now">
-        <div className="grid gap-4 grid-cols-2 lg:grid-cols-5">
+        <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
           <Tile label="nodes online" value={totals.online.toLocaleString("en-US")} />
           <Tile label="CPU cores free" value={totals.nodes ? totals.cores_free.toLocaleString("en-US") : "-"} />
           <Tile label="memory free" value={totals.nodes ? totals.ram_free : "-"} />
           <Tile label="GPU memory free" value={totals.nodes ? totals.vram_free : "-"} />
+          <Tile label="disk free" value={totals.nodes ? totals.disk_free : "-"} />
+          <Tile label="storage for rent" value={totals.storage_offered} note={totals.storage_from_usd_tb_month === null ? undefined : `from $${totals.storage_from_usd_tb_month.toFixed(2)}/TB a month`} />
           <Tile label="jobs running" value={totals.nodes ? totals.jobs.toLocaleString("en-US") : "-"} />
         </div>
         <p className="text-xs text-[var(--color-dim)]" role="status">
-          {stale ? "Could not refresh; showing the last numbers." : `From ${totals.nodes} of ${totals.online} nodes. Refreshes every ${EVERY_MS / 1000} seconds; nodes report twice a minute.`}
+          {stale ? "Could not refresh; showing the last numbers." : `From ${totals.nodes} of ${totals.online} nodes. Refreshes every ${EVERY_MS / 1000} seconds; nodes report twice a minute. ${totals.computers} computers, each counted once however many nodes it runs.`}
         </p>
       </section>
 
@@ -96,6 +100,8 @@ export function CapacityLive({ initial }: { initial: Data }) {
         <div className="grid gap-4 md:grid-cols-2">
           <ActivityChart title="CPU cores free" note="Across all reporting nodes, at each hour's last reading" unit="count" points={hourly(history, (p) => p.cores_free)} empty="The log starts filling as nodes report." />
           <ActivityChart title="Memory free, GB" note="Across all reporting nodes, at each hour's last reading" unit="count" points={hourly(history, (p) => p.ram_free / GIB)} empty="The log starts filling as nodes report." />
+          <ActivityChart title="Storage for rent, GB" note="Space nodes offer, at each hour's last reading" unit="count" points={hourly(history, (p) => p.storage_free / GIB)} empty="The log starts filling as nodes report." />
+          <ActivityChart title="Jobs running" note="Across all reporting nodes, at each hour's last reading" unit="count" points={hourly(history, (p) => p.jobs)} empty="No jobs were running at the last readings." />
         </div>
       </section>
 
@@ -121,7 +127,7 @@ export function CapacityLive({ initial }: { initial: Data }) {
           <table className="w-full text-left text-sm tabular-nums">
             <thead className="text-xs text-[var(--color-dim)]">
               <tr>
-                {["node", "type", "free now", "proven by jobs", "seen", "record"].map((h) => (
+                {["node", "type", "free now", "storage", "proven by jobs", "seen", "record"].map((h) => (
                   <th key={h} scope="col" className="py-2 pr-4 font-normal">
                     {h}
                   </th>
@@ -143,6 +149,9 @@ export function CapacityLive({ initial }: { initial: Data }) {
                   </td>
                   <td className="py-2 pr-4 whitespace-nowrap">
                     {n.live ? liveLines(n.live).map((l) => <span key={l} className="block">{l}</span>) : <span className="text-[var(--color-dim)]">not reporting yet{n.version ? ` (v${n.version})` : ""}</span>}
+                  </td>
+                  <td className="py-2 pr-4 whitespace-nowrap">
+                    {n.storage ? storageLines(n.storage).map((l) => <span key={l} className="block">{l}</span>) : <span className="text-[var(--color-dim)]">none offered</span>}
                   </td>
                   <td className="py-2 pr-4 whitespace-nowrap">
                     {verifiedLines(n.verified).length ? verifiedLines(n.verified).map((l) => <span key={l} className="block">{l}</span>) : <span className="text-[var(--color-dim)]">no jobs measured yet</span>}
