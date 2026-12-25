@@ -31,12 +31,12 @@ function fake2Captcha(script: Array<Record<string, unknown>>) {
 }
 
 describe("twocaptcha", () => {
-  test("catalog: paid only, 2x the dearest kind, gated on TWOCAPTCHA_API_KEY, not in a bare *", () => {
+  test("catalog: paid only, 3x the dearest kind, gated on TWOCAPTCHA_API_KEY, not in a bare *", () => {
     const t = toolByName("twocaptcha.solve")!;
     expect(t).toBeDefined();
     expect(t.paid_only).toBe(true);
     expect(t.price_usd).toBe(TWOCAPTCHA_MAX_USD);
-    expect(TWOCAPTCHA_MAX_USD).toBe(0.00598);
+    expect(TWOCAPTCHA_MAX_USD).toBe(0.00897);
     expect(toolEnabled(t, () => "")).toBe(false);
     expect(toolEnabled(t, (n) => (n === "TWOCAPTCHA_API_KEY" ? KEY : ""))).toBe(true);
     expect(publicTool(t, () => "")).toMatchObject({ paid_only: true, status: "coming soon" });
@@ -57,16 +57,16 @@ describe("twocaptcha", () => {
     expect(() => buildTask({ kind: "image", image_base64: "<script>" })).toThrow(/base64/);
   });
 
-  test("price: 2x what 2Captcha billed, the kind's ceiling when it says nothing, capped", () => {
-    expect(priceFor("turnstile", "0.00145")).toBe(0.0029);
-    expect(priceFor("image", undefined)).toBe(0.002);
+  test("price: 3x what 2Captcha billed, the kind's ceiling when it says nothing, capped", () => {
+    expect(priceFor("turnstile", "0.00145")).toBe(0.00435);
+    expect(priceFor("image", undefined)).toBe(0.003);
     expect(priceFor("recaptcha_v2", "0.05")).toBe(TWOCAPTCHA_MAX_USD);
   });
 
   test("solve: createTask, poll until ready, return the token and price", async () => {
     const { f, calls } = fake2Captcha([{ errorId: 0, taskId: 72345678 }, { errorId: 0, status: "processing" }, { errorId: 0, status: "ready", solution: { token: "0.TOKEN", userAgent: "UA" }, cost: "0.00145" }]);
     const r = await solveWith2Captcha({ kind: "turnstile", website_url: "https://a.example/", site_key: "0x4" }, { apiKey: KEY, net: { fetch: f } });
-    expect(r).toMatchObject({ kind: "turnstile", solution: "0.TOKEN", extra: { userAgent: "UA" }, task_id: "72345678", price_usd: 0.0029 });
+    expect(r).toMatchObject({ kind: "turnstile", solution: "0.TOKEN", extra: { userAgent: "UA" }, task_id: "72345678", price_usd: 0.00435 });
     expect(calls.map((c) => c.url)).toEqual(["https://api.2captcha.com/createTask", "https://api.2captcha.com/getTaskResult", "https://api.2captcha.com/getTaskResult"]);
     expect(calls[0].body.clientKey).toBe(KEY);
     expect(calls[1].body.taskId).toBe(72345678);
@@ -116,14 +116,14 @@ describe("twocaptcha.solve through executeTool", () => {
   });
   const caller = { owner: "sub_2c", subject: "sub_2c", connections: true };
 
-  test("never free: the first call of the day is charged 2x 2Captcha's cost", async () => {
+  test("never free: the first call of the day is charged 3x 2Captcha's cost", async () => {
     const { f } = fake2Captcha([{ errorId: 0, taskId: 5 }, { errorId: 0, status: "ready", solution: { gRecaptchaResponse: "03A" }, cost: "0.00299" }]);
     const r = await executeTool(mk(f), caller, { tool: "twocaptcha.solve", args: { kind: "recaptcha_v2", website_url: "https://a.example/", site_key: "6Lc" }, via: "api" });
     expect(r.ok).toBe(true);
     if (!r.ok) throw new Error("expected ok");
     expect(r.free).toBe(false);
-    expect(r.cost_usd).toBe(0.00598);
-    expect(charges.at(-1)?.cost_usd).toBe(0.00598);
+    expect(r.cost_usd).toBe(0.00897);
+    expect(charges.at(-1)?.cost_usd).toBe(0.00897);
   });
 
   test("a failed solve is not charged; no account means 402, not a free call", async () => {

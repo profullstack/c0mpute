@@ -4,7 +4,7 @@
 // math captchas for free-ish; this one covers what it refuses (reCAPTCHA v2/v3,
 // hCaptcha, Cloudflare Turnstile) and hard image captchas.
 //
-// Pricing: a pass-through tool. Each solve is charged at TWICE what 2Captcha
+// Pricing: a pass-through tool. Each solve is charged at THREE TIMES what 2Captcha
 // billed us for it (the `cost` field of getTaskResult), never below the
 // floor for its kind and never above TWOCAPTCHA_MAX_USD. It takes no free daily
 // calls (every call costs us real money), and a solve that fails is not charged.
@@ -12,7 +12,7 @@
 import { safeFetch, ToolNetError, type SafeFetchOpts } from "./net";
 import { ToolError } from "./errors";
 
-export const TWOCAPTCHA_MARKUP = 2;
+export const TWOCAPTCHA_MARKUP = 3;
 /** 2Captcha's published per-solve price ceiling for each kind (USD), used when a result carries no cost. */
 export const TWOCAPTCHA_COST_USD: Record<CaptchaKind, number> = {
   image: 0.001,
@@ -21,7 +21,7 @@ export const TWOCAPTCHA_COST_USD: Record<CaptchaKind, number> = {
   hcaptcha: 0.00299,
   turnstile: 0.00299,
 };
-/** The most one call can cost a caller: 2x the dearest kind (also the x402 price and the balance check). */
+/** The most one call can cost a caller: 3x the dearest kind (also the x402 price and the balance check). */
 export const TWOCAPTCHA_MAX_USD = Math.round(TWOCAPTCHA_MARKUP * Math.max(...Object.values(TWOCAPTCHA_COST_USD)) * 1e6) / 1e6;
 
 export type CaptchaKind = "image" | "recaptcha_v2" | "recaptcha_v3" | "hcaptcha" | "turnstile";
@@ -47,7 +47,7 @@ export type TwoCaptchaResult = {
   /** Extra fields 2Captcha returned with the solution (userAgent, respKey, ...). */
   extra: Record<string, unknown>;
   task_id: string;
-  /** What the solve costs the caller (2x 2Captcha's charge). */
+  /** What the solve costs the caller (3x 2Captcha's charge). */
   price_usd: number;
   duration_ms: number;
 };
@@ -99,7 +99,7 @@ export function buildTask(a: Args): { kind: CaptchaKind; task: Record<string, un
   return { kind, task: { type: "TurnstileTaskProxyless", websiteURL, websiteKey, ...(opt(a.action, 100) ? { action: opt(a.action, 100) } : {}), ...(opt(a.cdata, 500) ? { data: opt(a.cdata, 500) } : {}) } };
 }
 
-/** What a solve costs the caller: 2x 2Captcha's reported cost (the kind's ceiling when none), capped at TWOCAPTCHA_MAX_USD. */
+/** What a solve costs the caller: 3x 2Captcha's reported cost (the kind's ceiling when none), capped at TWOCAPTCHA_MAX_USD. */
 export function priceFor(kind: CaptchaKind, reportedCost: unknown): number {
   const c = Number(reportedCost);
   const base = Number.isFinite(c) && c > 0 ? c : TWOCAPTCHA_COST_USD[kind];
