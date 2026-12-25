@@ -14,10 +14,18 @@ Usage:
   c0mpute-captcha --type detect click.png
   c0mpute-captcha --question "What is 3 + 4?"
   c0mpute-captcha --page https://example.com/login   find + solve an image captcha
+  c0mpute-captcha --type turnstile --page-url https://my.site/login --site-key 0x4... --provider capsolver
   c0mpute-captcha mcp                    stdio MCP server (tool: solve_captcha)
 
 Options:
-  --type <kind>        image (default), slider, gap, detect, audio, math
+  --type <kind>        image (default), slider, gap, detect, audio, math,
+                       recaptcha_v2, recaptcha_v3, turnstile, hcaptcha
+  --provider <list>    who solves, in order, comma separated (default
+                       $C0MPUTE_CAPTCHA_PROVIDERS or c0mpute): c0mpute, llm,
+                       capsolver, 2captcha, nopecha, tools
+  --page-url <url>     token captchas: the page it is on
+  --site-key <key>     token captchas: the site key
+  --action <name>      recaptcha_v3 / turnstile action
   --background <src>   slider/gap background
   --charset <set>      digits, lower, upper, letters, alnum, lower_digits, upper_digits, or literal chars
   --case lower|upper   force the answer's case
@@ -25,6 +33,10 @@ Options:
   --json               print the full JSON answer
   --url <gateway>      default $C0MPUTE_CAPTCHA_URL or http://127.0.0.1:8787
   --token <token>      default $C0MPUTE_CAPTCHA_TOKEN or $C0MPUTE_SPEECH_TOKEN
+
+Keys: CAPSOLVER_API_KEY, TWOCAPTCHA_API_KEY, NOPECHA_API_KEY (your own accounts),
+C0MPUTE_API_KEY (tools). llm uses Ollama at $C0MPUTE_CAPTCHA_LLM_URL with
+$C0MPUTE_CAPTCHA_LLM_MODEL.
 
 The gateway is \`c0mpute speech serve\` (C0MPUTE_SPEECH_TOKEN=... c0mpute speech serve).
 `;
@@ -57,16 +69,20 @@ async function source(v) {
 
 async function main() {
   const o = parse(process.argv.slice(2));
-  if (o.help || (!o._.length && !o.question && !o.page)) {
+  if (o.help || (!o._.length && !o.question && !o.page && !o["site-key"])) {
     process.stdout.write(HELP);
     return;
   }
-  const solver = createSolver({ url: o.url, token: o.token });
-  if (o._[0] === "mcp") return serveStdio({ url: o.url, token: o.token });
+  const config = { url: o.url, token: o.token, providers: o.provider };
+  const solver = createSolver(config);
+  if (o._[0] === "mcp") return serveStdio(config);
   const opts = { charset: o.charset, case: o.case, length: o.length ? Number(o.length) : undefined };
   let result;
   if (o.page) {
     result = await solver.solve(await fetch(o.page), opts);
+  } else if (o["site-key"]) {
+    if (!o.type) throw new Error("--site-key needs --type (recaptcha_v2, recaptcha_v3, turnstile, hcaptcha)");
+    result = await solver.solve({ type: o.type, websiteUrl: o["page-url"], siteKey: o["site-key"], action: o.action });
   } else if (o.question) {
     result = await solver.math(o.question);
   } else {

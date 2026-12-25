@@ -1,7 +1,7 @@
 {
   "name": "@profullstack/c0mpute-captcha",
   "version": "0.3.232",
-  "description": "Solve image, slider, gap, click-text, audio and math captchas on the c0mpute network: library (fetch().then(solveCaptcha)), CLI and stdio MCP server.",
+  "description": "Solve image, slider, gap, click-text, audio and math captchas on the c0mpute network, an uncensored vision LLM, or your own CapSolver, 2Captcha or NopeCHA key: library (fetch().then(solveCaptcha)), CLI and stdio MCP server.",
   "type": "module",
   "license": "MIT",
   "author": "Profullstack",
@@ -15,6 +15,9 @@
     "captcha",
     "ocr",
     "ddddocr",
+    "capsolver",
+    "2captcha",
+    "llm",
     "c0mpute",
     "mcp",
     "solver"
@@ -39,6 +42,6 @@
     "node": ">=18.17"
   },
   "scripts": {
-    "test": "node --test test/index.test.js"
+    "test": "node --test test/*.test.js"
   }
 }

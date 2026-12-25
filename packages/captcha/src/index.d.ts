@@ -1,6 +1,20 @@
 export declare const DEFAULT_URL: string;
 export declare const TOKEN_KINDS: string[];
 export declare const KINDS: CaptchaKind[];
+export declare const PROVIDERS: ProviderName[];
+
+export type ProviderName = "c0mpute" | "llm" | "capsolver" | "2captcha" | "nopecha" | "tools";
+export type TokenKind = "recaptcha" | "recaptcha_v2" | "recaptcha_v3" | "hcaptcha" | "turnstile";
+/** Solved only by capsolver, 2captcha (your own keys) or tools. The answer's `text` is the token. */
+export interface TokenRequest {
+  type: TokenKind;
+  websiteUrl: string;
+  siteKey: string;
+  action?: string;
+  cdata?: string;
+  minScore?: number;
+  invisible?: boolean;
+}
 
 export type CaptchaKind = "image" | "slider" | "gap" | "detect" | "audio" | "math";
 export type Source = string | Uint8Array | ArrayBuffer | ArrayBufferView | Blob | Response;
@@ -32,8 +46,8 @@ export interface CaptchaRequest extends SolveOptions {
 export interface CaptchaAnswer {
   v: 1;
   ok: boolean;
-  kind: CaptchaKind;
-  /** image / audio / math */
+  kind: CaptchaKind | TokenKind;
+  /** image / audio / math; the token for token captchas */
   text?: string;
   confidence?: number | null;
   length_ok?: boolean;
@@ -57,11 +71,25 @@ export interface SolverOptions {
   token?: string;
   fetch?: typeof fetch;
   timeoutMs?: number;
+  /** Time between polls of a paid solver (default 3 s). */
+  pollMs?: number;
+  /** Who solves, in order (default ["c0mpute"]). */
+  providers?: ProviderName[] | string;
+  llmUrl?: string;
+  llmModel?: string;
+  capsolverKey?: string;
+  capsolverAppId?: string;
+  twocaptchaKey?: string;
+  nopechaKey?: string;
+  toolsKey?: string;
+  toolsUrl?: string;
+  toolsTool?: "twocaptcha.solve" | "capsolver.solve";
 }
 
 export interface Solver {
   url: string;
-  solve(input: Source | CaptchaRequest, options?: SolveOptions): Promise<CaptchaAnswer>;
+  providers: ProviderName[];
+  solve(input: Source | CaptchaRequest | TokenRequest, options?: SolveOptions): Promise<CaptchaAnswer>;
   image(image: Source, options?: SolveOptions): Promise<CaptchaAnswer>;
   slider(piece: Source, background: Source): Promise<CaptchaAnswer>;
   gap(withGap: Source, clean: Source): Promise<CaptchaAnswer>;

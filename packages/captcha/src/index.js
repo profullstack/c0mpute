@@ -1,7 +1,7 @@
 // @profullstack/c0mpute-captcha: solve captchas on the c0mpute network.
 //
-// Talks to POST /v1/captcha on a c0mpute buyer gateway (`c0mpute speech
-// serve`), which auctions the job to a worker running ddddocr (image, slider,
+// By default it talks to POST /v1/captcha on a c0mpute buyer gateway (`c0mpute
+// speech serve`). `providers` adds others (providers.js), tried in order. The gateway auctions the job to a worker running ddddocr (image, slider,
 // gap, detect) or whisper (audio), or answers math questions itself.
 //
 //   import { solveCaptcha } from "@profullstack/c0mpute-captcha";
@@ -9,6 +9,10 @@
 //
 // Zero dependencies; Node 18+, Bun, Deno and browsers (anything with fetch).
 
+import { CaptchaError } from "./errors.js";
+import { createProvider, PROVIDERS } from "./providers.js";
+
+export { CaptchaError, PROVIDERS };
 export const DEFAULT_URL = "http://127.0.0.1:8787";
 export const TOKEN_KINDS = ["recaptcha", "recaptcha_v2", "recaptcha_v3", "hcaptcha", "turnstile", "funcaptcha"];
 export const KINDS = ["image", "slider", "gap", "detect", "audio", "math"];
@@ -18,20 +22,12 @@ export class UnsupportedCaptchaError extends Error {
   constructor(kind, detail = {}) {
     super(
       `${kind} is a token captcha: it is passed by a browser session, not read from a picture, ` +
-        `and c0mpute does not solve it. Supported: ${KINDS.join(", ")}`,
+        `and c0mpute does not solve it. Supported: ${KINDS.join(", ")}. ` +
+        `For ${kind}, add a provider that does (capsolver, 2captcha, tools) and give websiteUrl and siteKey`,
     );
     this.name = "UnsupportedCaptchaError";
     this.kind = kind;
     Object.assign(this, detail);
-  }
-}
-
-/** The gateway answered with an error. */
-export class CaptchaError extends Error {
-  constructor(message, status) {
-    super(message);
-    this.name = "CaptchaError";
-    this.status = status;
   }
 }
 
@@ -151,6 +147,9 @@ export function looksLikeQuestion(s) {
  * @param {string} [opts.token]  bearer token (env C0MPUTE_CAPTCHA_TOKEN or C0MPUTE_SPEECH_TOKEN)
  * @param {typeof fetch} [opts.fetch]
  * @param {number} [opts.timeoutMs]  default 90 s
+ * @param {string[]|string} [opts.providers]  who solves, in order; the next one
+ *   is tried when one fails or cannot do that kind (env C0MPUTE_CAPTCHA_PROVIDERS,
+ *   comma separated; default "c0mpute"). A paid provider is only used if named here.
  */
 export function createSolver(opts = {}) {
   let base = opts.url || env("C0MPUTE_CAPTCHA_URL") || DEFAULT_URL;
@@ -159,7 +158,32 @@ export function createSolver(opts = {}) {
   const fetchImpl = opts.fetch || globalThis.fetch.bind(globalThis);
   const timeoutMs = opts.timeoutMs ?? 90_000;
 
+  const ctx = { fetch: fetchImpl, env, timeoutMs, pollMs: opts.pollMs ?? 3000 };
+  const listed = opts.providers ?? env("C0MPUTE_CAPTCHA_PROVIDERS") ?? "c0mpute";
+  const names = [...new Set((Array.isArray(listed) ? listed : String(listed).split(",")).map((n) => n.trim().toLowerCase()).filter(Boolean))];
+  const chain = names.map((n) => (n === "c0mpute" ? { name: n, kinds: KINDS, solve: gateway } : createProvider(n, opts, ctx)));
+  if (!chain.length) throw new CaptchaError(`providers is empty: use ${PROVIDERS.join(", ")}`, 400);
+
+  /** Ask each provider that handles this kind, in order, until one answers. */
   async function call(body) {
+    const able = chain.filter((p) => p.kinds.includes(body.type));
+    if (!able.length) {
+      if (TOKEN_KINDS.includes(body.type)) throw new UnsupportedCaptchaError(body.type, { siteKey: body.siteKey });
+      throw new CaptchaError(`${names.join(", ")} cannot solve ${body.type} captchas`, 400);
+    }
+    const failed = [];
+    for (const p of able) {
+      try {
+        return await p.solve(body);
+      } catch (e) {
+        failed.push(e);
+      }
+    }
+    if (failed.length === 1) throw failed[0];
+    throw new CaptchaError(`every provider failed: ${failed.map((e) => e.message).join("; ")}`, failed.at(-1).status);
+  }
+
+  async function gateway(body) {
     const res = await fetchImpl(`${base}/v1/captcha`, {
       method: "POST",
       headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
@@ -186,19 +210,31 @@ export function createSolver(opts = {}) {
     return out;
   };
 
+  /** A token captcha, for a provider that solves them. A plain "recaptcha" is v2. */
+  function tokenCaptcha(kind, o) {
+    const type = kind === "recaptcha" ? "recaptcha_v2" : kind;
+    if (!chain.some((p) => p.kinds.includes(type))) throw new UnsupportedCaptchaError(kind, { siteKey: o.siteKey });
+    const body = { type };
+    for (const k of ["websiteUrl", "siteKey", "action", "cdata", "minScore", "invisible"]) if (o[k] != null) body[k] = o[k];
+    return call(body);
+  }
+
   /**
    * Solve a captcha. `input` may be:
    *  - a Response (image/*, audio/* or an HTML page holding an image captcha)
    *  - bytes, a Blob, an http(s) URL, a data: URL or a base64 string of an image or audio clip
    *  - a math question ("What is 3 + 4?")
    *  - an object {type, image, background, audio, question, charset, case, length}
+   *  - a token captcha {type: "turnstile", websiteUrl, siteKey, action?} when a
+   *    provider that solves them is configured; `text` is the token to submit
    * Resolves to the gateway's answer: {kind, text | x,y | boxes, confidence?, ...}.
    */
   async function solve(input, options = {}) {
     if (input && typeof input === "object" && !isBytes(input) && !isBlob(input) && !isResponse(input)) {
       const { type, kind, image, background, audio, question, ...rest } = input;
-      const k = (kind || type || (audio ? "audio" : question ? "math" : "image")).toLowerCase();
-      if (TOKEN_KINDS.includes(k)) throw new UnsupportedCaptchaError(k);
+      const named = (kind || type || (audio ? "audio" : question ? "math" : "image")).toLowerCase();
+      if (TOKEN_KINDS.includes(named)) return tokenCaptcha(named, { ...rest, ...options });
+      const k = named;
       return call({
         type: k,
         image: await encode(image, fetchImpl),
@@ -215,7 +251,7 @@ export function createSolver(opts = {}) {
         const html = await input.text();
         const found = findCaptcha(html, input.url || options.baseUrl);
         if (!found) throw new CaptchaError("no captcha found in the page", 0);
-        if (found.kind !== "image") throw new UnsupportedCaptchaError(found.kind, { siteKey: found.siteKey });
+        if (found.kind !== "image") return tokenCaptcha(found.kind, { ...options, siteKey: found.siteKey, websiteUrl: input.url || options.baseUrl });
         const img = await (options.fetchImage || fetchImpl)(found.src, options.imageInit);
         if (!img.ok) throw new CaptchaError(`could not fetch captcha image ${found.src}: HTTP ${img.status}`, img.status);
         const answer = await solve(new Uint8Array(await img.arrayBuffer()), options);
@@ -239,6 +275,7 @@ export function createSolver(opts = {}) {
 
   return {
     url: base,
+    providers: names,
     solve,
     /** Text in an image captcha. */
     image: (image, o = {}) => solve({ type: "image", image, ...o }),
