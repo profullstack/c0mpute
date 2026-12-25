@@ -31,7 +31,7 @@ type Machine = {
 };
 type Live = {
   now: number;
-  totals: { machines: number; online: number; working: number; paused: number; jobs_1h: number; value_1h_usd: number; jobs_24h: number; value_24h_usd: number; cost_1h_usd: number; cost_24h_usd: number; cost_estimated: number; profit_estimate_24h_usd: number; realized_24h_usd: number | null; realized_profit_24h_usd: number | null };
+  totals: { machines: number; online: number; working: number; paused: number; jobs_1h: number; value_1h_usd: number; jobs_24h: number; value_24h_usd: number; cost_1h_usd: number; cost_24h_usd: number; cost_estimated: number; income_estimate_1h_usd: number; income_estimate_24h_usd: number; profit_estimate_1h_usd: number; profit_estimate_24h_usd: number; own_paid_24h_usd: number; realized_1h_usd: number | null; realized_24h_usd: number | null; realized_profit_1h_usd: number | null; realized_profit_24h_usd: number | null };
   by_type: { type: string; jobs: number; value_usd: number; busy_s: number }[];
   by_who: { kind: Who["kind"]; jobs: number; value_usd: number }[];
   per_minute: { t: number; jobs: number }[];
@@ -180,15 +180,13 @@ export function FleetLive() {
         </button>
       </div>
 
-      <section className="grid grid-cols-2 sm:grid-cols-4 gap-3" aria-label="right now">
+      <section className="grid grid-cols-2 sm:grid-cols-3 gap-3" aria-label="right now">
         <Tile k="machines working now" v={`${t.working} / ${t.machines}`} sub={`${t.online} online${t.paused ? `, ${t.paused} paused` : ""}`} />
         <Tile k="jobs in the last hour" v={t.jobs_1h.toLocaleString()} sub={`${t.jobs_24h.toLocaleString()} in 24 hours`} />
-        <Tile k="job value, last hour" v={usd(t.value_1h_usd)} sub={`${usd(t.value_24h_usd)} in 24 hours. Agreed prices, not money`} dim />
-        <Tile k="cost, 24 hours" v={usd(t.cost_24h_usd)} sub={`${usd(t.cost_1h_usd)} an hour${t.cost_estimated ? `. ${t.cost_estimated} of ${t.online} machines estimated from hardware at $0.15/kWh; set real costs on /dashboard/earnings` : ""}`} dim />
-        <Tile k="profit or loss if paid, 24 hours" v={signed(t.profit_estimate_24h_usd)} sub="job value after the 5% fee, minus cost. An estimate, not money" dim />
-        <Tile k="realized profit or loss, 24 hours" v={t.realized_profit_24h_usd == null ? "?" : signed(t.realized_profit_24h_usd)} sub={t.realized_24h_usd == null ? "billing did not answer" : `${usd(t.realized_24h_usd)} really earned, minus cost`} />
         <Tile k="earned, yours to spend" v={live.earned_usd == null ? "?" : usd(live.earned_usd)} sub={live.earned_usd == null ? "billing did not answer" : "money from other people's jobs"} />
       </section>
+
+      <Money t={t} />
 
       <PerMinute data={live.per_minute} />
 
@@ -200,11 +198,13 @@ export function FleetLive() {
               <tr>
                 <th className="text-left font-normal py-1">machine</th>
                 <th className="text-left font-normal">now</th>
+                <th className="text-right font-normal">busy 1h</th>
                 <th className="text-right font-normal">jobs 15m</th>
                 <th className="text-right font-normal">jobs 1h</th>
-                <th className="text-right font-normal">busy 1h</th>
-                <th className="text-right font-normal">value 1h</th>
                 <th className="text-right font-normal">jobs 24h</th>
+                <th className="text-right font-normal">value 1h</th>
+                <th className="text-right font-normal">cost 1h</th>
+                <th className="text-right font-normal">value 24h</th>
                 <th className="text-right font-normal">cost 24h</th>
                 <th className="text-right font-normal">cost a month</th>
               </tr>
@@ -221,11 +221,13 @@ export function FleetLive() {
                   <td>
                     <State m={m} now={now} />
                   </td>
-                  <td className="text-right">{m.jobs_15m}</td>
-                  <td className="text-right">{m.jobs_1h}</td>
                   <td className="text-right">{Math.round(m.busy_1h * 100)}%</td>
-                  <td className="text-right text-[var(--color-dim)]">{usd(m.value_1h_usd)}</td>
+                  <td className="text-right">{m.jobs_15m}</td>
+                  <td className="text-right">{m.jobs_1h.toLocaleString()}</td>
                   <td className="text-right">{m.jobs_24h.toLocaleString()}</td>
+                  <td className="text-right text-[var(--color-dim)]">{usd(m.value_1h_usd)}</td>
+                  <td className="text-right">{usd(m.cost_1h_usd)}</td>
+                  <td className="text-right text-[var(--color-dim)]">{usd(m.value_24h_usd)}</td>
                   <td className="text-right">{usd(m.cost_1h_usd * 24)}</td>
                   <td className="text-right">
                     {usd(m.cost_1h_usd * 730)}
@@ -394,6 +396,65 @@ function Tile({ k, v, sub, dim }: { k: string; v: string; sub: string; dim?: boo
       <div className={`text-xl font-bold ${dim ? "text-[var(--color-fg)]" : "accent"}`}>{v}</div>
       <div className="text-xs text-[var(--color-dim)]">{sub}</div>
     </div>
+  );
+}
+
+/** Is it profitable: the day's answer in one line, with what it would take to break even. */
+function Verdict({ t }: { t: Live["totals"] }) {
+  const net = t.realized_profit_24h_usd;
+  if (net == null || t.realized_24h_usd == null) return <p className="text-[var(--color-dim)]">Cannot say whether this is profitable: billing did not answer.</p>;
+  if (t.cost_24h_usd === 0) return <p className="text-[var(--color-dim)]">No running cost is set, so there is no profit or loss to show.</p>;
+  const got = usd(t.realized_24h_usd);
+  const cost = usd(t.cost_24h_usd);
+  return net >= 0 ? (
+    <p>
+      <strong className="accent">Profitable over the last 24 hours:</strong> {got} earned, {cost} cost.
+    </p>
+  ) : (
+    <p>
+      <strong className="text-[var(--color-warn)]">Not profitable yet:</strong> {got} earned, {cost} cost in the last 24 hours. Break even needs {usd(t.cost_24h_usd / 0.95)} a day in paid jobs.
+    </p>
+  );
+}
+
+/** Income, cost and profit side by side for the last hour and the last 24 hours. */
+function Money({ t }: { t: Live["totals"] }) {
+  const maybe = (n: number | null, f: (n: number) => string) => (n == null ? "?" : f(n));
+  const tone = (n: number | null) => (n == null ? "text-[var(--color-dim)]" : n < 0 ? "text-[var(--color-warn)]" : "accent");
+  const dim = "text-[var(--color-dim)]";
+  const rows: { k: string; sub: string; h1: string; h24: string; c1?: string; c24?: string; bold?: boolean }[] = [
+    { k: "income, really earned", sub: t.realized_24h_usd == null ? "billing did not answer" : `what others were charged for jobs, after the 5% fee. Chat and rentals are not in it${t.own_paid_24h_usd ? `. ${usd(t.own_paid_24h_usd)} paid by your own accounts in 24 hours is not counted` : ""}`, h1: maybe(t.realized_1h_usd, usd), h24: maybe(t.realized_24h_usd, usd) },
+    { k: "cost", sub: `running cost now, and that rate for a day${t.cost_estimated ? `. ${t.cost_estimated} of ${t.machines} machines estimated from hardware at $0.15/kWh; set real costs on /dashboard/earnings` : ""}`, h1: usd(t.cost_1h_usd), h24: usd(t.cost_24h_usd) },
+    { k: "profit or loss", sub: "really earned, minus cost", h1: maybe(t.realized_profit_1h_usd, signed), h24: maybe(t.realized_profit_24h_usd, signed), c1: tone(t.realized_profit_1h_usd), c24: tone(t.realized_profit_24h_usd), bold: true },
+    { k: "income if every job were paid", sub: "agreed prices after the 5% fee, your own jobs included. An estimate, not money", h1: usd(t.income_estimate_1h_usd), h24: usd(t.income_estimate_24h_usd), c1: dim, c24: dim },
+    { k: "profit or loss if every job were paid", sub: "that estimate, minus cost", h1: signed(t.profit_estimate_1h_usd), h24: signed(t.profit_estimate_24h_usd), c1: dim, c24: dim },
+  ];
+  return (
+    <section className="space-y-2" aria-label="income and cost">
+      <h2 className="font-bold">income and cost</h2>
+      <Verdict t={t} />
+      <table className="w-full border border-[var(--color-rule)] bg-[var(--color-card)]">
+        <thead className="text-xs text-[var(--color-dim)]">
+          <tr>
+            <td className="p-3" />
+            <th scope="col" className="text-right font-normal p-3 whitespace-nowrap">last hour</th>
+            <th scope="col" className="text-right font-normal p-3 whitespace-nowrap">last 24 hours</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.k} className="border-t border-[var(--color-rule)] align-top">
+              <th scope="row" className="text-left font-normal p-3">
+                <div className={r.bold ? "font-bold" : ""}>{r.k}</div>
+                <div className="text-xs text-[var(--color-dim)]">{r.sub}</div>
+              </th>
+              <td className={`text-right p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c1 ?? ""}`}>{r.h1}</td>
+              <td className={`text-right p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c24 ?? ""}`}>{r.h24}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
   );
 }
 

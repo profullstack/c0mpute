@@ -156,6 +156,48 @@ test("buying keys are not machines: kept out of the list and totals, counted as 
 });
 
 describe("cost and profit", () => {
+  test("our own payments are never income, and an unreadable payer is an error", async () => {
+    const { splitCharged } = await import("./live");
+    const rows = [
+      { buyer_user: "crawler", coinpay_sub: "house", usd: 5, recent_usd: 1 },
+      { buyer_user: "cust", coinpay_sub: "cust", usd: 2, recent_usd: 0.5 },
+      { buyer_user: "me", coinpay_sub: "me", usd: 3, recent_usd: 0 },
+    ];
+    const house = async (s: string) => s === "house" || s === "admin";
+    expect(await splitCharged(rows, { id: "admin", coinpay_sub: "admin" }, house)).toEqual({ income_1h: 0.5, income_24h: 5, own_1h: 1, own_24h: 5 });
+    // For an outside operator, a house account's payment is real money.
+    expect(await splitCharged(rows, { id: "me", coinpay_sub: "me" }, house)).toEqual({ income_1h: 1.5, income_24h: 7, own_1h: 0, own_24h: 3 });
+    expect(splitCharged(rows, { id: "x", coinpay_sub: "x" }, async () => { throw new Error("down"); })).rejects.toThrow("down");
+  });
+
+  test("chargedOn groups charges by payer, with the last hour apart", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { createMarketStore } = await import("../market/settle");
+    const db = new Database(":memory:");
+    db.run("CREATE TABLE chat_users (id TEXT, coinpay_sub TEXT)");
+    db.run("INSERT INTO chat_users VALUES ('u1', 's1')");
+    const m = createMarketStore({ all: async (q, a = []) => db.query(q).all(...(a as never[])) as never, run: async (q, a = []) => void db.query(q).run(...(a as never[])) } as never);
+    for (const [id, ago, usd] of [["a", 60_000, 1], ["b", 7_200_000, 2], ["c", 90_000_000, 4]] as const) {
+      await m.file({ job_id: id, type: "crawl.fetch", node: "aaaaaaaa", peer: "p", buyer_peer: "b", cost_usd: usd, at: NOW - ago });
+      await m.close(id, 1, null, "u1");
+    }
+    expect(await m.chargedOn(["aaaaaaaa"], NOW - 86_400_000, NOW - 3_600_000)).toEqual([{ buyer_user: "u1", coinpay_sub: "s1", usd: 3, recent_usd: 1 }]);
+    expect(await m.chargedOn([], 0, 0)).toEqual([]);
+  });
+
+  test("income, cost and profit cover the same hour and the same day", () => {
+    const n = node("aaaaaaaa", { cost_usd_per_hour: 0.5, earned_usd: { h24: 20, d30: 20, all: 20 } });
+    const input = { nodes: [n], jobs: [job("1", "aaaaaaaa", 1000, { paid_usd: 2 })], now: NOW, earnedUsd: null, fresh: true };
+    expect(buildLive({ ...input, realized1hUsd: 0.25, realized24hUsd: 15 }).totals).toMatchObject({
+      cost_1h_usd: 0.5, cost_24h_usd: 12,
+      income_estimate_1h_usd: 1.9, income_estimate_24h_usd: 19,
+      profit_estimate_1h_usd: 1.4, profit_estimate_24h_usd: 7,
+      realized_1h_usd: 0.25, realized_24h_usd: 15,
+      realized_profit_1h_usd: -0.25, realized_profit_24h_usd: 3,
+    });
+    // Billing did not answer: unknown, never zero.
+    expect(buildLive(input).totals).toMatchObject({ realized_1h_usd: null, realized_profit_1h_usd: null, realized_24h_usd: null, realized_profit_24h_usd: null });
+  });
   test("a set cost wins; otherwise power from the hardware, nothing when offline", async () => {
     const { costPerHour, POWER_USD_PER_KWH } = await import("./live");
     expect(costPerHour({ cost_usd_per_hour: 0.0711, cores: 5, class: "gpu:nvidia", online: true })).toEqual({ usd: 0.0711, estimated: false });
