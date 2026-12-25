@@ -78,7 +78,7 @@ pub fn node_state() -> Value {
         },
         "disk": disk,
         // Measured from real transfers, never probed; null until one was big enough.
-        "net": c0mpute_core::link_speed::down_bytes_per_s().map(|b| json!({"down_bytes_per_s": b})),
+        "net": c0mpute_core::link_speed::down_bytes_per_s().or_else(c0mpute_core::link_speed::live_bytes_per_s).map(|b| json!({"down_bytes_per_s": b, "live_bytes_per_s": c0mpute_core::link_speed::live_bytes_per_s()})),
         "update_error": update_error,
     })
 }

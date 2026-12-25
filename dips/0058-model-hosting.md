@@ -198,6 +198,22 @@ the answer holds `output` and `usage {units, unit}`, and the units are billed.
 c0mpute.com sells them at `POST /v1/tasks/{task}` and on /tasks, with a few
 free runs a day per account.
 
+## Live numbers
+
+Every 15 seconds a model-host node gossips what it measures, not what it was
+configured with: download speed over the last hour of its own downloads (slow
+ones included), load average over its CPUs, free RAM and disk, calls running,
+and how long each model's calls take there. From those the bridge estimates
+when a node would be done (`finish_ms`) and:
+
+- installs a model where it would be ready soonest;
+- offers a call first to the warm node that would finish first;
+- when no warm node takes a call, offers it to every node that could load the
+  model within a minute.
+
+The numbers are a node's own word, so they are bounded and only rank nodes; a
+node that never measured its link is taken for a slow one.
+
 ## Risks
 
 - **Disk and first-install time.** A 2 GB reranker is a 2 GB download per

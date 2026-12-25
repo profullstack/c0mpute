@@ -733,23 +733,7 @@ async fn submit_inner(
         Some(p) if p.is_finite() && p >= 0.0 => p.min(state.max_price_usd),
         Some(_) => return Err(bad_request("max_price must be a non-negative number")),
     };
-    let mut allowed = effective_allow_peers(&state.allow_peers, req.allow_peers.as_deref())?;
-    // A call for a hosted model goes to the nodes that hold it warm, when
-    // any do (and the caller did not narrow the peers itself).
-    if let Workload::Model(_) = workload
-        && req.allow_peers.is_none()
-        && let Some(id) = req.spec.get("model").and_then(Value::as_str)
-    {
-        let warm: Vec<String> = state
-            .model_board
-            .warm_peers(id, now_ms())
-            .into_iter()
-            .filter(|p| allowed.is_empty() || allowed.contains(p))
-            .collect();
-        if !warm.is_empty() {
-            allowed = warm;
-        }
-    }
+    let allowed = effective_allow_peers(&state.allow_peers, req.allow_peers.as_deref())?;
     let mut preferred = preferred_peers(req.prefer_peers.as_deref());
     // Hosted models: nodes with the model warm first, then loading, then cached.
     if matches!(workload, Workload::Model(_) | Workload::ModelLoad)
@@ -780,6 +764,37 @@ async fn submit_inner(
             json!({ "error": "timeout" }),
         )),
     }
+}
+
+/// A model that can be loaded within this long is an answer to a busy network.
+const SOON_SECS: u64 = 60;
+
+/// Who a call for a hosted model is offered to this round: the nodes that hold
+/// it warm. When they did not take it (busy, restarting, gone), every node that
+/// could have it loaded soon as well: one busy node must not hold up a call
+/// (2026-12-25: four minutes, then "network busy", with idle nodes beside it).
+/// Always within `allowed`; both lists put whoever would finish first ahead.
+fn hosted_peers(state: &JobsBridge, workload: Workload, spec: &Value, allowed: &[String], preferred: &[String], requeues: u32) -> (Vec<String>, Vec<String>) {
+    let same = (allowed.to_vec(), preferred.to_vec());
+    let (Workload::Model(_), Some(id)) = (workload, spec.get("model").and_then(Value::as_str)) else {
+        return same;
+    };
+    let now = now_ms();
+    let mut peers = if requeues == 0 {
+        state.model_board.warm_peers(id, now)
+    } else {
+        state.model_board.soon_peers(id, SOON_SECS, now)
+    };
+    peers.retain(|p| allowed.is_empty() || allowed.contains(p));
+    if peers.is_empty() {
+        return same;
+    }
+    let mut first = preferred.to_vec();
+    if requeues > 0 {
+        first = peers.clone();
+        first.truncate(MAX_PREFER_PEERS);
+    }
+    (peers, first)
 }
 
 /// The request's `timeout_ms`, defaulted and clamped to the bridge's range.
@@ -988,6 +1003,9 @@ async fn run_job_with_progress(
         let Some(turn) = turn else {
             return Err(gave_up(workload, &spec, &required, timeout));
         };
+        // Asked again each round: who holds the model, how busy and how fast
+        // they are changes while a job waits.
+        let (allowed, preferred) = hosted_peers(state, workload, &spec, &allowed, &preferred, requeues);
         let reason = match run_round(state, workload, &spec, exact_spec.as_ref(), &required, max_price, &allowed, &preferred, deadline, turn, progress.as_ref()).await {
             Round::Done(r) => return r,
             Round::Requeue(reason) => reason,

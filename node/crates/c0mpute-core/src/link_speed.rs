@@ -62,6 +62,66 @@ impl Meter {
     }
 }
 
+/// What the link does now: the rate of the downloads this node itself pulls
+/// (model weights from a CDN), slow ones included. [`Meter`] leaves slow
+/// windows out, so the slowest links reported nothing at all and were taken
+/// for ordinary ones (2026-12-25).
+#[derive(Default)]
+struct Live {
+    /// The open window: when it began, its bytes, the last piece.
+    open: Option<(Instant, u64, Instant)>,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+const LIVE_KEEP: Duration = Duration::from_secs(60 * 60);
+const LIVE_SAMPLES: usize = 12;
+
+impl Live {
+    fn record(&mut self, bytes: u64, now: Instant) {
+        // A pause means no download was running, which says nothing of the link.
+        let (start, sum) = match self.open {
+            Some((start, sum, last)) if now.duration_since(last) <= WINDOW_MAX => (start, sum + bytes),
+            _ => {
+                self.open = Some((now, 0, now));
+                return;
+            }
+        };
+        let took = now.duration_since(start);
+        if took < WINDOW {
+            self.open = Some((start, sum, now));
+            return;
+        }
+        if self.samples.len() == LIVE_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, (sum as f64 / took.as_secs_f64()) as u64));
+        self.open = Some((now, 0, now));
+    }
+
+    /// The median of the last minutes of downloading, within the hour.
+    fn rate(&self, now: Instant) -> Option<u64> {
+        let mut v: Vec<u64> = self.samples.iter().filter(|(at, _)| now.duration_since(*at) < LIVE_KEEP).map(|(_, r)| *r).collect();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied()
+    }
+}
+
+static LIVE: Mutex<Live> = Mutex::new(Live { open: None, samples: VecDeque::new() });
+
+/// `bytes` of a download this node is pulling as fast as it can.
+pub fn pulled(bytes: usize) {
+    received(bytes);
+    if let Ok(mut m) = LIVE.lock() {
+        m.record(bytes as u64, Instant::now());
+    }
+}
+
+/// Bytes per second this node downloads at now: measured in the last hour,
+/// else the best of the last day. `None`: never measured.
+pub fn live_bytes_per_s() -> Option<u64> {
+    LIVE.lock().ok().and_then(|m| m.rate(Instant::now())).or_else(down_bytes_per_s)
+}
+
 static DOWN: Mutex<Meter> = Mutex::new(Meter { open: None, samples: VecDeque::new() });
 
 /// `bytes` just arrived from the network.
@@ -96,6 +156,29 @@ mod tests {
             m.record(10 * MIB, t0 + Duration::from_secs(s));
         }
         assert_eq!(m.best(t0 + Duration::from_secs(20)), Some(10 * MIB));
+    }
+
+    #[test]
+    fn the_live_rate_counts_slow_downloads_and_follows_the_link() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut m = Live::default();
+        assert_eq!(m.rate(t0), None);
+        // 100 KB every second: a slow link says so.
+        for s in 0..=30u64 {
+            m.record(100_000, at(s));
+        }
+        assert_eq!(m.rate(at(30)), Some(100_000));
+        // It got faster: the last windows win over the old ones.
+        for s in 31..=120u64 {
+            m.record(5_000_000, at(s));
+        }
+        assert_eq!(m.rate(at(120)), Some(5_000_000));
+        // Idle for ten minutes, then one piece: the gap is not a slow link.
+        m.record(1, at(720));
+        assert_eq!(m.rate(at(720)), Some(5_000_000));
+        // An hour on, it is no longer news.
+        assert_eq!(m.rate(at(120 + 3600)), None);
     }
 
     #[test]
