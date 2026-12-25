@@ -38,6 +38,9 @@ export function gatewayUrls(): string[] {
   ];
 }
 
+/** A gateway prices every site it knows (tens of thousands of rows) in one answer. */
+export const DUES_TIMEOUT_MS = 60_000;
+
 /** The hours to ask `base` for now, oldest first: `[from, to)` in unix seconds. */
 export function hoursToRecord(cursor: number | null, nowS: number): [number, number][] {
   const last = Math.floor((nowS - SETTLE_LAG_S) / HOUR_S) * HOUR_S; // end of the newest finished hour
@@ -62,10 +65,16 @@ export async function recordFrom(base: string, store: DiskStore = diskStore(), f
   for (const [from, to] of hoursToRecord(await store.cursor(base), nowS)) {
     let body: { dues?: unknown };
     try {
-      const r = await fetcher(`${base}/hosting/v1/dues?from=${from}&to=${to}`, { signal: AbortSignal.timeout(20_000), cache: "no-store" });
-      if (!r.ok) return filed;
+      const r = await fetcher(`${base}/hosting/v1/dues?from=${from}&to=${to}`, { signal: AbortSignal.timeout(DUES_TIMEOUT_MS), cache: "no-store" });
+      if (!r.ok) {
+        // 404 is a gateway from before this route. Anything else is an hour
+        // the ledger is losing, so say so.
+        if (r.status !== 404) console.error(`disk dues recorder: ${base} answered ${r.status} for hour ${from}`);
+        return filed;
+      }
       body = (await r.json()) as typeof body;
-    } catch {
+    } catch (e) {
+      console.error(`disk dues recorder: ${base} gave no dues for hour ${from}:`, e instanceof Error ? e.message : e);
       return filed;
     }
     const dues = (Array.isArray(body.dues) ? body.dues : []).map(cleanDue).filter((d): d is GatewayDue => d !== null);
