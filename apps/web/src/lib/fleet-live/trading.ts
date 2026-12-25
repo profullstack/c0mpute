@@ -75,7 +75,8 @@ export function buildTrading(input: {
   const nameOf = (peer: string) => input.names.get(peer) ?? { node: peer.slice(-8), label: null };
   const out: Trading = { live: 0, practice: 0, silent: 0, offers: [], earned_30d_usd: input.earned?.realized_usd ?? 0, coming_30d_usd: input.earned?.coming_usd ?? 0, events: [] };
   const writing = new Set<string>();
-  const selling = new Set<string>();
+  /** Machine and market, and since when it has sold there. */
+  const selling = new Map<string, number>();
   for (const r of reports) {
     if (now - r.reported_at > REPORT_STALE_S) {
       out.silent++;
@@ -90,7 +91,7 @@ export function buildTrading(input: {
       if (!market) continue;
       const said = o.state as OfferState;
       const ask = num(o.ask_micros);
-      if (o.shadow === false) selling.add(`${r.node}|${market}`);
+      if (o.shadow === false) selling.set(`${r.node}|${market}`, num(o.since) ?? 0);
       out.offers.push({
         ...nameOf(r.node),
         market,
@@ -107,8 +108,8 @@ export function buildTrading(input: {
   for (const d of input.decisions) {
     const e = EVENTS[d.action];
     if (!e || !writing.has(d.node)) continue;
-    // A market this machine sells nothing on being down is not news either.
-    if (d.action.startsWith("market_") && !selling.has(`${d.node}|${d.resource}`)) continue;
+    // Nor is a market it sells nothing on, or trouble from before it was selling there.
+    if (d.action.startsWith("market_") && d.at < (selling.get(`${d.node}|${d.resource}`) ?? Infinity)) continue;
     const what = d.resource === "cpu" ? "processor time" : d.resource.startsWith("gpu") ? "graphics card" : d.resource;
     out.events.push({ id: d.id, at: d.at, ...nameOf(d.node), text: `${what}: ${e.text}`, tone: e.tone });
     if (out.events.length >= 30) break;
