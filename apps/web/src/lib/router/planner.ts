@@ -116,7 +116,7 @@ export function viewModels(models: ModelProfile[], f: Features, stats: Stats, op
   const out = outTokensFor(f, opts.maxTokens);
   return models
     .filter((m) => m.live)
-    .filter((m) => !m.tags.includes("embedding"))
+    .filter((m) => !m.tags.includes("embedding") && !m.tags.includes("translator"))
     // Priced but nobody serving it right now: it can only time out.
     .filter((m) => m.providers === undefined || m.providers > 0)
     .filter((m) => opts.allowUncensored || !m.tags.includes("uncensored"))
