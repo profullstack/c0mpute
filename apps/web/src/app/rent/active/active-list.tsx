@@ -83,7 +83,7 @@ function AdminTable({ rows }: { rows: ActiveRental[] }) {
       </thead>
       <tbody>
         {rows.map((r) => (
-          <tr key={`${r.kind}:${r.id}`} className="border-t border-[var(--color-dim)]">
+          <tr key={`${r.kind}:${r.id}`} className="border-t border-[var(--color-line)]">
             <td className={TD}>{r.what}</td>
             <td className={TD}>{r.status}</td>
             <td className={TD} title={r.user_id}>
@@ -119,7 +119,7 @@ function AnonymousTable({ rows }: { rows: AnonymousRental[] }) {
       </thead>
       <tbody>
         {rows.map((r, i) => (
-          <tr key={i} className="border-t border-[var(--color-dim)]">
+          <tr key={i} className="border-t border-[var(--color-line)]">
             <td className={TD}>{r.what}</td>
             <td className={TD}>{r.status}</td>
             <td className={TD}>{r.status === "starting" ? "—" : r.age}</td>
