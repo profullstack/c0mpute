@@ -1,12 +1,13 @@
 import "server-only";
-import { MARKET_FEE_PCT } from "../market";
+import { createPnlStore } from "../earnings/pnl-store";
+import { isHouseBuyer } from "../market/house-buyers";
 import { fleetFor } from "../accounts/server";
 import { aggregatorUrls } from "../aggregators";
-import { balanceFor, cloudSql } from "../chat/server";
+import { balanceFor, cloudSql, env } from "../chat/server";
 import { cleanJob, type AggregatorJob } from "../earnings/store";
-import { marketStore } from "../earnings/recorder";
+import { isHouseSubject, marketStore } from "../earnings/recorder";
 import { settledElsewhere } from "../market/settle";
-import { buildLive, createLiveJobs, SETTLE_STATE, webFetchRows, whoFor, type Live } from "./live";
+import { buildLive, createLiveJobs, LIVE_WINDOW_MS, SETTLE_STATE, splitLedger, isHouseReason, webFetchRows, whoFor, type Live, type MoneyByNode } from "./live";
 
 const source = {
   async page(base: string, since: number) {
@@ -48,14 +49,39 @@ async function lookUpOwners(peers: string[]): Promise<void> {
   }
 }
 
+const pnl = createPnlStore(cloudSql);
+/** The ledger split is a day of jobs: read at most every 30 seconds per account. */
+const splits = new Map<string, { at: number; value: Promise<{ house: boolean; split: { h1: MoneyByNode; h24: MoneyByNode } }> }>();
+function moneyFor(user: { id: string; coinpay_sub: string | null }, nodes: string[], now: number) {
+  const key = `${user.id}:${nodes.join()}`;
+  const hit = splits.get(key);
+  if (hit && now - hit.at < 30_000) return hit.value;
+  const value = (async () => {
+    const [house, h1, h24] = await Promise.all([
+      user.coinpay_sub ? isHouseSubject(user.coinpay_sub) : false,
+      pnl.ledgerGroups(nodes, now - LIVE_WINDOW_MS),
+      pnl.ledgerGroups(nodes, now - 86_400_000),
+    ]);
+    const subs = new Set(`${env("C0MPUTE_ADMIN_SUBS")},${env("C0MPUTE_HOUSE_SUBS")}`.split(",").map((x) => x.trim()).filter(Boolean));
+    const linked = await pnl.buyers([...h1, ...h24].flatMap((g) => g.buyer_peer ?? []), (sub) => subs.has(sub));
+    const buyerOf = (peer: string) => (isHouseBuyer(peer) ? { user_id: linked.get(peer)?.user_id ?? null, house: true } : linked.get(peer));
+    const viewer = { id: user.id, house };
+    return { house, split: { h1: splitLedger(h1, viewer, buyerOf), h24: splitLedger(h24, viewer, buyerOf) } };
+  })();
+  if (splits.size > 500) splits.clear();
+  splits.set(key, { at: now, value });
+  value.catch(() => splits.delete(key));
+  return value;
+}
+
 export async function liveFor(user: { id: string; coinpay_sub: string | null }, since?: number): Promise<Live> {
   const [{ nodes }, { jobs, fresh }, earnedUsd] = await Promise.all([fleetFor(user.id), liveJobs().read(), earnedFor(user.coinpay_sub)]);
   const mine = new Set(nodes.map((n) => n.node));
   await lookUpOwners([...new Set(jobs.filter((j) => mine.has(j.node) && j.buyer).map((j) => j.buyer!))]);
   const ownerOf = (p: string) => owners.get(p)?.user;
-  const charged = await marketStore().chargedOn([...mine], Date.now() - 86_400_000).catch(() => null);
-  const realized24hUsd = charged == null ? null : charged * (1 - MARKET_FEE_PCT / 100);
-  const live = buildLive({ nodes, jobs, now: Date.now(), since, earnedUsd, realized24hUsd, fresh, userId: user.id, ownerOf });
+  const now = Date.now();
+  const money = await moneyFor(user, nodes.filter((n) => n.verified).map((n) => n.node), now).catch(() => null);
+  const live = buildLive({ nodes, jobs, now, since, earnedUsd, money: money?.split, fresh, userId: user.id, ownerOf });
   // How each job in the feed settled, and web fetch by buyer for the day. Both are extras: the page works without them.
   const market = marketStore();
   const [states, groups] = await Promise.all([
@@ -65,7 +91,9 @@ export async function liveFor(user: { id: string; coinpay_sub: string | null }, 
   if (states) {
     for (const j of live.feed) {
       const s = states.get(j.job_id);
-      j.paid = s ? { state: SETTLE_STATE[s.state] ?? "open", reason: s.reason } : { state: settledElsewhere(j.type) ? "elsewhere" : "none" };
+      // A job one of our own accounts or gateways bought is own use, not a missed payment.
+      if (money?.house && (isHouseReason(s?.reason) || (j.who.kind === "yours" && s?.state !== 1))) j.paid = { state: "own", reason: s?.reason };
+      else j.paid = s ? { state: SETTLE_STATE[s.state] ?? "open", reason: s.reason } : { state: settledElsewhere(j.type) ? "elsewhere" : "none" };
     }
   }
   if (groups) {

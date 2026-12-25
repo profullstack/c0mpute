@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import type { LedgerGroup } from "../earnings/pnl";
 import type { FleetNode } from "../accounts/fleet";
 import type { AggregatorJob } from "../earnings/store";
-import { ACTIVE_MS, buildLive, createLiveJobs, LIVE_WINDOW_MS, webFetchRows } from "./live";
+import { ACTIVE_MS, buildLive, createLiveJobs, LIVE_WINDOW_MS, splitLedger, webFetchRows } from "./live";
 
 const NOW = 1_800_000_000_000;
 const node = (n: string, o: Partial<FleetNode> = {}): FleetNode =>
@@ -156,6 +157,33 @@ test("buying keys are not machines: kept out of the list and totals, counted as 
 });
 
 describe("cost and profit", () => {
+  const g = (o: Partial<LedgerGroup>): LedgerGroup => ({ node: "aaaaaaaa", jobs: 1, busy_s: 1, usd: 1, charged_usd: null, market_state: null, market_reason: null, buyer_user: null, buyer_peer: null, billed_elsewhere: null, ...o });
+  const buyers = (p: string) => (p === "crawler" ? { user_id: "h", house: true } : p === "gateway" ? { user_id: null, house: true } : p === "cust" ? { user_id: "c", house: false } : undefined);
+  const groups = [
+    g({ buyer_peer: "crawler", usd: 50, jobs: 50, market_state: 2, market_reason: "a house account bought it: no" }),
+    g({ buyer_peer: "crawler", usd: 5, jobs: 5, charged_usd: 5, market_state: 1, buyer_user: "h" }),
+    g({ buyer_peer: "gateway", usd: 2 }),
+    g({ buyer_peer: "cust", usd: 20, charged_usd: 20, market_state: 1, buyer_user: "c" }),
+    g({ buyer_peer: "nobody", usd: 3, market_state: 2, market_reason: "the buyer's node is not linked to an account" }),
+  ];
+
+  test("only a customer's charge is income; our accounts and gateways are own use", () => {
+    expect(splitLedger(groups, { id: "me", house: true }, buyers).get("aaaaaaaa")).toEqual({ jobs: 58, customer_usd: 19, own_usd: 57, unpaid_usd: 3 });
+    // To an outside operator a house account that was charged is a customer, and one that was not is unpaid.
+    expect(splitLedger(groups, { id: "me", house: false }, buyers).get("aaaaaaaa")).toEqual({ jobs: 58, customer_usd: 23.75, own_usd: 0, unpaid_usd: 55 });
+  });
+
+  test("totals, profit and job counts come from the ledger, for the hour and the day", () => {
+    const n = node("aaaaaaaa", { cost_usd_per_hour: 0.5, jobs_24h: 2 });
+    const input = { nodes: [n], jobs: [job("1", "aaaaaaaa", 1000)], now: NOW, earnedUsd: null, fresh: true };
+    const h24 = splitLedger(groups, { id: "me", house: true }, buyers);
+    const live = buildLive({ ...input, money: { h1: new Map(), h24 } });
+    expect(live.totals).toMatchObject({ profit_1h_usd: -0.5, profit_24h_usd: 7, jobs_1h: 1, jobs_24h: 58 });
+    expect(live.machines[0]!.money_24h).toMatchObject({ customer_usd: 19, own_usd: 57 });
+    // The ledger did not answer: unknown, never zero.
+    expect(buildLive({ ...input, money: null }).totals).toMatchObject({ money_24h: null, profit_24h_usd: null, profit_1h_usd: null });
+  });
+
   test("a set cost wins; otherwise power from the hardware, nothing when offline", async () => {
     const { costPerHour, POWER_USD_PER_KWH } = await import("./live");
     expect(costPerHour({ cost_usd_per_hour: 0.0711, cores: 5, class: "gpu:nvidia", online: true })).toEqual({ usd: 0.0711, estimated: false });

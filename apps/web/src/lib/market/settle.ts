@@ -190,13 +190,6 @@ export function createMarketStore(sql: Sql) {
         )
       ).map((r) => ({ buyer_peer: String(r.buyer_peer), state: Number(r.state), reason: r.reason == null ? null : String(r.reason), jobs: Number(r.jobs), usd: Number(r.usd) }));
     },
-    /** Charged (state 1) job prices on these nodes since `since`, in USD before the fee. */
-    async chargedOn(nodes: string[], since: number): Promise<number> {
-      await init();
-      if (!nodes.length) return 0;
-      const [r] = await sql.all(`SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM market_usage WHERE state = ? AND at >= ? AND node IN (${nodes.map(() => "?").join(", ")})`, [CHARGED, since, ...nodes]);
-      return Number(r?.usd ?? 0);
-    },
     async get(jobId: string): Promise<{ state: number; reason: string | null; buyer_user: string | null; cost_usd: number } | null> {
       await init();
       const [r] = await sql.all(`SELECT state, reason, buyer_user, cost_usd FROM market_usage WHERE job_id = ?`, [jobId]);

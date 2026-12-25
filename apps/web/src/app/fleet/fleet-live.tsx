@@ -8,6 +8,7 @@ type Who = { kind: "yours"; node: string; label: string | null } | { kind: "acco
 type Paid = { state: "charged" | "unpaid" | "own" | "open" | "elsewhere" | "none"; reason?: string | null };
 type WebFetchRow = { who: Who; jobs: number; charged_jobs: number; charged_usd: number; unpaid_jobs: number; unpaid_usd: number; open_jobs: number; own_jobs: number; unpaid_reason: string | null };
 type Job = { paid?: Paid; job_id: string; node: string; type: string; at: number; busy_s: number; value_usd: number; who: Who };
+type Money = { jobs: number; customer_usd: number; own_usd: number; unpaid_usd: number };
 type Machine = {
   node: string;
   label: string | null;
@@ -26,12 +27,14 @@ type Machine = {
   busy_1h: number;
   jobs_24h: number;
   value_24h_usd: number;
+  money_1h: Money | null;
+  money_24h: Money | null;
   cost_1h_usd: number;
   cost_estimated: boolean;
 };
 type Live = {
   now: number;
-  totals: { machines: number; online: number; working: number; paused: number; jobs_1h: number; value_1h_usd: number; jobs_24h: number; value_24h_usd: number; cost_1h_usd: number; cost_24h_usd: number; cost_estimated: number; profit_estimate_24h_usd: number; realized_24h_usd: number | null; realized_profit_24h_usd: number | null };
+  totals: { machines: number; online: number; working: number; paused: number; jobs_1h: number; value_1h_usd: number; jobs_24h: number; value_24h_usd: number; cost_1h_usd: number; cost_24h_usd: number; cost_estimated: number; money_1h: Money | null; money_24h: Money | null; profit_1h_usd: number | null; profit_24h_usd: number | null };
   by_type: { type: string; jobs: number; value_usd: number; busy_s: number }[];
   by_who: { kind: Who["kind"]; jobs: number; value_usd: number }[];
   per_minute: { t: number; jobs: number }[];
@@ -46,7 +49,7 @@ type Live = {
 const PAID: Record<Paid["state"], { text: string; tone: string }> = {
   charged: { text: "paid", tone: "accent" },
   unpaid: { text: "not paid", tone: "text-[var(--color-warn)]" },
-  own: { text: "your own job", tone: "text-[var(--color-dim)]" },
+  own: { text: "our own use", tone: "text-[var(--color-dim)]" },
   open: { text: "settling…", tone: "text-[var(--color-dim)]" },
   elsewhere: { text: "billed by chat", tone: "text-[var(--color-dim)]" },
   none: { text: "not billed", tone: "text-[var(--color-warn)]" },
@@ -158,7 +161,7 @@ export function FleetLive() {
   if (!me)
     return (
       <div className="space-y-4 text-sm leading-7">
-        <p>Sign in to watch your machines work: every job as it finishes, who it was for and what it was worth.</p>
+        <p>Sign in to watch your machines work: every job as it finishes, who it was for and whether it was paid.</p>
         <SignInOptions next="/fleet" compact />
         <p className="text-[var(--color-dim)]">
           No machine yet? <a href="/providers">run one</a>, then link it with <code>c0mpute node link</code>.
@@ -180,33 +183,42 @@ export function FleetLive() {
         </button>
       </div>
 
-      <section className="grid grid-cols-2 sm:grid-cols-4 gap-3" aria-label="right now">
+      <section className="grid grid-cols-2 sm:grid-cols-3 gap-3" aria-label="right now">
         <Tile k="machines working now" v={`${t.working} / ${t.machines}`} sub={`${t.online} online${t.paused ? `, ${t.paused} paused` : ""}`} />
         <Tile k="jobs in the last hour" v={t.jobs_1h.toLocaleString()} sub={`${t.jobs_24h.toLocaleString()} in 24 hours`} />
-        <Tile k="job value, last hour" v={usd(t.value_1h_usd)} sub={`${usd(t.value_24h_usd)} in 24 hours. Agreed prices, not money`} dim />
-        <Tile k="cost, 24 hours" v={usd(t.cost_24h_usd)} sub={`${usd(t.cost_1h_usd)} an hour${t.cost_estimated ? `. ${t.cost_estimated} of ${t.online} machines estimated from hardware at $0.15/kWh; set real costs on /dashboard/earnings` : ""}`} dim />
-        <Tile k="profit or loss if paid, 24 hours" v={signed(t.profit_estimate_24h_usd)} sub="job value after the 5% fee, minus cost. An estimate, not money" dim />
-        <Tile k="realized profit or loss, 24 hours" v={t.realized_profit_24h_usd == null ? "?" : signed(t.realized_profit_24h_usd)} sub={t.realized_24h_usd == null ? "billing did not answer" : `${usd(t.realized_24h_usd)} really earned, minus cost`} />
-        <Tile k="earned, yours to spend" v={live.earned_usd == null ? "?" : usd(live.earned_usd)} sub={live.earned_usd == null ? "billing did not answer" : "money from other people's jobs"} />
+        <Tile k="balance, yours to spend" v={live.earned_usd == null ? "?" : usd(live.earned_usd)} sub={live.earned_usd == null ? "billing did not answer" : "all time, not only customers: payments from your other accounts are in it"} />
       </section>
+
+      <MoneyTable t={t} />
 
       <PerMinute data={live.per_minute} />
 
       <section className="space-y-2" aria-label="machines">
         <h2 className="font-bold">machines</h2>
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[720px] text-xs">
+          <table className="w-full min-w-[1040px] text-xs">
             <thead className="text-[var(--color-dim)]">
+              <tr>
+                <td colSpan={5} />
+                <th colSpan={3} scope="colgroup" className="text-center font-normal py-1 border-l border-[var(--color-rule)]">last hour</th>
+                <th colSpan={5} scope="colgroup" className="text-center font-normal py-1 border-l border-[var(--color-rule)]">last 24 hours</th>
+                <td className="border-l border-[var(--color-rule)]" />
+              </tr>
               <tr>
                 <th className="text-left font-normal py-1">machine</th>
                 <th className="text-left font-normal">now</th>
-                <th className="text-right font-normal">jobs 15m</th>
-                <th className="text-right font-normal">jobs 1h</th>
-                <th className="text-right font-normal">busy 1h</th>
-                <th className="text-right font-normal">value 1h</th>
-                <th className="text-right font-normal">jobs 24h</th>
-                <th className="text-right font-normal">cost 24h</th>
-                <th className="text-right font-normal">cost a month</th>
+                <th className="text-right font-normal px-2">busy 1h</th>
+                <th className="text-right font-normal px-2">jobs 15m</th>
+                <th className="text-right font-normal px-2">jobs 1h</th>
+                <th className="text-right font-normal px-2 border-l border-[var(--color-rule)]">customers paid</th>
+                <th className="text-right font-normal px-2">our own use</th>
+                <th className="text-right font-normal px-2">cost</th>
+                <th className="text-right font-normal px-2 border-l border-[var(--color-rule)]">jobs</th>
+                <th className="text-right font-normal px-2">customers paid</th>
+                <th className="text-right font-normal px-2">our own use</th>
+                <th className="text-right font-normal px-2">cost</th>
+                <th className="text-right font-normal px-2">profit or loss</th>
+                <th className="text-right font-normal pl-2 border-l border-[var(--color-rule)]">cost a month</th>
               </tr>
             </thead>
             <tbody>
@@ -221,13 +233,18 @@ export function FleetLive() {
                   <td>
                     <State m={m} now={now} />
                   </td>
-                  <td className="text-right">{m.jobs_15m}</td>
-                  <td className="text-right">{m.jobs_1h}</td>
-                  <td className="text-right">{Math.round(m.busy_1h * 100)}%</td>
-                  <td className="text-right text-[var(--color-dim)]">{usd(m.value_1h_usd)}</td>
-                  <td className="text-right">{m.jobs_24h.toLocaleString()}</td>
-                  <td className="text-right">{usd(m.cost_1h_usd * 24)}</td>
-                  <td className="text-right">
+                  <td className="text-right px-2">{Math.round(m.busy_1h * 100)}%</td>
+                  <td className="text-right px-2">{m.jobs_15m}</td>
+                  <td className="text-right px-2">{m.jobs_1h.toLocaleString()}</td>
+                  <td className="text-right px-2 border-l border-[var(--color-rule)]">{m.money_1h ? usd(m.money_1h.customer_usd) : "?"}</td>
+                  <td className="text-right px-2 text-[var(--color-dim)]">{m.money_1h ? usd(m.money_1h.own_usd) : "?"}</td>
+                  <td className="text-right px-2">{usd(m.cost_1h_usd)}</td>
+                  <td className="text-right px-2 border-l border-[var(--color-rule)]">{m.jobs_24h.toLocaleString()}</td>
+                  <td className="text-right px-2">{m.money_24h ? usd(m.money_24h.customer_usd) : "?"}</td>
+                  <td className="text-right px-2 text-[var(--color-dim)]">{m.money_24h ? usd(m.money_24h.own_usd) : "?"}</td>
+                  <td className="text-right px-2">{usd(m.cost_1h_usd * 24)}</td>
+                  <Net m={m} />
+                  <td className="text-right pl-2 border-l border-[var(--color-rule)]">
                     {usd(m.cost_1h_usd * 730)}
                     {m.cost_estimated ? <span className="text-[var(--color-dim)]"> est.</span> : null}
                   </td>
@@ -255,7 +272,7 @@ export function FleetLive() {
                 <tr>
                   <th className="text-left font-normal py-1">key</th>
                   <th className="text-right font-normal">jobs bought 1h</th>
-                  <th className="text-right font-normal">value 1h</th>
+                  <th className="text-right font-normal">market price 1h</th>
                 </tr>
               </thead>
               <tbody>
@@ -293,7 +310,7 @@ export function FleetLive() {
                 <th className="text-left font-normal">what</th>
                 <th className="text-left font-normal">who for</th>
                 <th className="text-right font-normal">took</th>
-                <th className="text-right font-normal">value</th>
+                <th className="text-right font-normal">price</th>
                 <th className="text-left font-normal pl-3">paid?</th>
               </tr>
             </thead>
@@ -323,8 +340,7 @@ export function FleetLive() {
       </section>
 
       <p className="text-xs text-[var(--color-dim)] leading-6">
-        Job value is the price agreed for each job, your own jobs included: it is not money paid to you. Money your machines earned from other people is the
-        &quot;earned&quot; figure, the same as on <a href="/dashboard/earnings">earnings</a>. Who a job was for comes from the buying node&apos;s account link: chat jobs are bought by gateways for chat users, who are
+        Only &quot;customers paid&quot; is income. &quot;Our own use&quot; and the price of a job are market prices, not money paid to you. More on <a href="/dashboard/earnings">earnings</a>. Who a job was for comes from the buying node&apos;s account link: chat jobs are bought by gateways for chat users, who are
         billed there. Jobs come from the status aggregators within seconds. <a href="/dashboard/nodes">Manage your machines</a>.
       </p>
     </div>
@@ -345,10 +361,10 @@ function WebFetch({ rows }: { rows?: WebFetchRow[] }) {
         ) : (
           <>
             {jobs.toLocaleString()} fetches on your machines:{" "}
-            <span className={paidJobs ? "accent" : "text-[var(--color-warn)]"}>
-              {paidJobs.toLocaleString()} paid ({usd(sum((r) => r.charged_usd))})
+            <span className={paidJobs ? "accent" : "text-[var(--color-dim)]"}>
+              {paidJobs.toLocaleString()} charged ({usd(sum((r) => r.charged_usd))})
             </span>
-            , <span className="text-[var(--color-warn)]">{sum((r) => r.unpaid_jobs).toLocaleString()} not paid ({usd(sum((r) => r.unpaid_usd))})</span>
+            {sum((r) => r.own_jobs) ? `, ${sum((r) => r.own_jobs).toLocaleString()} our own use` : ""}, <span className={sum((r) => r.unpaid_jobs) ? "text-[var(--color-warn)]" : "text-[var(--color-dim)]"}>{sum((r) => r.unpaid_jobs).toLocaleString()} not paid ({usd(sum((r) => r.unpaid_usd))})</span>
             {sum((r) => r.open_jobs) ? `, ${sum((r) => r.open_jobs).toLocaleString()} still settling` : ""}.
           </>
         )}
@@ -397,6 +413,72 @@ function Tile({ k, v, sub, dim }: { k: string; v: string; sub: string; dim?: boo
   );
 }
 
+/** Is it profitable: the day's answer in one line, with what it would take to break even. */
+function Verdict({ t }: { t: Live["totals"] }) {
+  const m = t.money_24h;
+  if (!m || t.profit_24h_usd == null) return <p className="text-[var(--color-dim)]">Cannot say whether this is profitable: the job ledger did not answer.</p>;
+  if (t.cost_24h_usd === 0) return <p className="text-[var(--color-dim)]">No running cost is set, so there is no profit or loss to show.</p>;
+  const facts = `customers paid ${usd(m.customer_usd)}, the machines cost ${usd(t.cost_24h_usd)}`;
+  return t.profit_24h_usd >= 0 ? (
+    <p>
+      <strong className="accent">Earning.</strong> In the last 24 hours {facts}.
+    </p>
+  ) : (
+    <p>
+      <strong className="text-[var(--color-warn)]">Not earning yet.</strong> In the last 24 hours {facts}. Break even needs {usd(t.cost_24h_usd / 0.95)} a day in jobs customers pay for.
+    </p>
+  );
+}
+
+const profitTone = (n: number | null) => (n == null || n === 0 ? "text-[var(--color-dim)]" : n < 0 ? "text-[var(--color-warn)]" : "accent");
+
+/** Customer money, cost and profit for both windows, then our own use apart from it. */
+function MoneyTable({ t }: { t: Live["totals"] }) {
+  const maybe = (n: number | null | undefined, f: (n: number) => string) => (n == null ? "?" : f(n));
+  const dim = "text-[var(--color-dim)]";
+  const a = t.money_1h;
+  const b = t.money_24h;
+  const rows: { k: string; sub: string; h1: string; h24: string; c1?: string; c24?: string; bold?: boolean }[] = [
+    { k: "customers paid", sub: "real income: what others were charged for jobs, after the 5% fee. Chat and rentals are not in it", h1: maybe(a?.customer_usd, usd), h24: maybe(b?.customer_usd, usd) },
+    { k: "cost", sub: `running cost now, and that rate for a day${t.cost_estimated ? `. ${t.cost_estimated} of ${t.machines} machines estimated from hardware at $0.15/kWh; set real costs on /dashboard/earnings` : ""}`, h1: usd(t.cost_1h_usd), h24: usd(t.cost_24h_usd) },
+    { k: "profit or loss", sub: "customers paid, minus cost", h1: maybe(t.profit_1h_usd, signed), h24: maybe(t.profit_24h_usd, signed), c1: profitTone(t.profit_1h_usd), c24: profitTone(t.profit_24h_usd), bold: true },
+    { k: "our own use", sub: "jobs your own accounts, sites and gateways ran, at market price. No money came in: it is what buying them elsewhere at that price would cost", h1: maybe(a?.own_usd, usd), h24: maybe(b?.own_usd, usd), c1: dim, c24: dim },
+  ];
+  if (a?.unpaid_usd || b?.unpaid_usd) rows.push({ k: "others, not charged", sub: "jobs other people bought that were not charged, or are still settling", h1: maybe(a?.unpaid_usd, usd), h24: maybe(b?.unpaid_usd, usd), c1: "text-[var(--color-warn)]", c24: "text-[var(--color-warn)]" });
+  return (
+    <section className="space-y-2" aria-label="income and cost">
+      <h2 className="font-bold">income and cost</h2>
+      <Verdict t={t} />
+      <table className="w-full border border-[var(--color-rule)] bg-[var(--color-card)]">
+        <thead className="text-xs text-[var(--color-dim)]">
+          <tr>
+            <td className="p-2 sm:p-3" />
+            <th scope="col" className="text-right font-normal p-2 sm:p-3 whitespace-nowrap">last hour</th>
+            <th scope="col" className="text-right font-normal p-2 sm:p-3 whitespace-nowrap">last 24 hours</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.k} className="border-t border-[var(--color-rule)] align-top">
+              <th scope="row" className="text-left font-normal p-2 sm:p-3">
+                <div className={r.bold ? "font-bold" : ""}>{r.k}</div>
+                <div className="text-xs text-[var(--color-dim)] [overflow-wrap:anywhere]">{r.sub}</div>
+              </th>
+              <td className={`text-right p-2 sm:p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c1 ?? ""}`}>{r.h1}</td>
+              <td className={`text-right p-2 sm:p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c24 ?? ""}`}>{r.h24}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+function Net({ m }: { m: Machine }) {
+  const net = m.money_24h ? m.money_24h.customer_usd - m.cost_1h_usd * 24 : null;
+  return <td className={`text-right px-2 ${profitTone(net)}`}>{net == null ? "?" : net === 0 ? "$0" : signed(net)}</td>;
+}
+
 function State({ m, now }: { m: Machine; now: number }) {
   if (!m.verified) return <span className="text-[var(--color-warn)]">not linked: run c0mpute node link on it</span>;
   if (!m.online) return <span className="text-[var(--color-warn)]">offline{m.last_seen_s != null ? `, seen ${ago(now - m.last_seen_s * 1000, now)}` : ""}</span>;
@@ -438,7 +520,7 @@ function Split({ title, rows }: { title: string; rows: { k: string; jobs: number
           <div className="flex">
             <span>{r.k}</span>
             <span className="ml-auto text-[var(--color-dim)]">
-              {r.jobs.toLocaleString()} jobs · {usd(r.value)}
+              {r.jobs.toLocaleString()} jobs, {usd(r.value)} at market price
             </span>
           </div>
           <div className="h-1.5 bg-[var(--color-rule)]">

@@ -19,7 +19,7 @@ export const earningsService = (): EarningsService =>
     balance: async (sub) => (await balanceFor(sub)) as Record<string, unknown> | null,
     // The same list market settlement refuses to charge (./recorder.ts).
     houseSubs: () =>
-      env("C0MPUTE_ADMIN_SUBS")
+      `${env("C0MPUTE_ADMIN_SUBS")},${env("C0MPUTE_HOUSE_SUBS")}`
         .split(",")
         .map((x) => x.trim())
         .filter(Boolean),
