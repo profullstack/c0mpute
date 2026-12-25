@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { BUILT_WITH, GALLERY } from "./gallery";
-import { SOLUTIONS, solutionBySlug, solutionForLabel, solutionPath } from "./solutions";
+import { SOLUTIONS, solutionBySlug, solutionForLabel, solutionPath, topUpPath } from "./solutions";
 
 /**
  * The Solutions menu and pages are the gallery's "built with" vocabulary, one
@@ -41,6 +41,36 @@ describe("solutions", () => {
       expect(s.links.length).toBeGreaterThan(0);
       for (const l of s.links) expect(l.href).toMatch(/^(\/|https:\/\/)/);
     }
+  });
+
+  test("every page has a price, what is free, and a CoinPay top-up", () => {
+    for (const s of SOLUTIONS) {
+      expect(s.price.rate.length).toBeGreaterThan(5);
+      expect(s.price.free.length).toBeGreaterThan(5);
+      expect(topUpPath(s)).toBe(`/checkout?option=5&source=${s.slug}`);
+    }
+  });
+
+  test("the prices on the pages are the ones the code charges", async () => {
+    const { FETCH_PRICE_USD } = await import("./webfetch/service");
+    const { FREE_CALLS_PER_DAY } = await import("./tools/catalog");
+    const { BASE_USD, PER_SECOND_USD } = await import("./exec/service");
+    const { BROWSER_PRICE_USD_PER_MINUTE, DESKTOP_DEFAULT_USD_PER_HOUR, DESKTOP_FREE_MINUTES_PER_DAY } = await import("./rentals/service");
+    const { HOUSE_RATES } = await import("./databases/billing");
+    const { CLOUD_MAX_PUSHES } = await import("./chat/push");
+    const marketer = await import("./marketer/service");
+    const builder = await import("./builder/service");
+    const price = (slug: string) => solutionBySlug(slug)!.price;
+    expect(price("web-fetch").rate).toContain(`$${FETCH_PRICE_USD} a page`);
+    expect(price("web-fetch").free).toContain(`${FREE_CALLS_PER_DAY} pages`);
+    expect(price("exec").rate).toContain(`$${BASE_USD} a run plus $${PER_SECOND_USD} a second`);
+    expect(price("browser").rate).toContain(`$${BROWSER_PRICE_USD_PER_MINUTE} a minute`);
+    expect(price("desktop").rate).toContain(`$${DESKTOP_DEFAULT_USD_PER_HOUR.toFixed(2)} an hour`);
+    expect(price("desktop").free).toBe(`${DESKTOP_FREE_MINUTES_PER_DAY / 60} hour a day`);
+    expect(price("hosting").free).toContain(`${CLOUD_MAX_PUSHES} small sites`);
+    expect(price("marketer").free).toContain(`$${marketer.MIN_BALANCE_USD.toFixed(2)}`);
+    expect(price("builder").free).toContain(`$${builder.MIN_BALANCE_USD.toFixed(2)}`);
+    for (const r of [HOUSE_RATES.cpu_hour, HOUSE_RATES.ram_gib_hour, HOUSE_RATES.disk_gib_month]) expect(price("apps").rate).toContain(`$${r / 1e6}`);
   });
 
   test("copy has no em dashes and no placeholder text", () => {
