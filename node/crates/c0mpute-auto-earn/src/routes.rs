@@ -666,6 +666,7 @@ mod tests {
             paused: vec![],
             markets: Venue::EXTERNAL.to_vec(),
             acknowledged: vec![],
+            canary: vec![],
         };
         let none = BTreeMap::new();
         // Approved but unacknowledged and unqualified: shadow only.
