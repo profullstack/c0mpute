@@ -734,6 +734,12 @@ impl RelayMeta {
         }
     }
 
+    /// Whether this client has reached `peer` directly at a public address.
+    /// False for a relay it only reaches through a libp2p circuit relay.
+    pub fn reached_directly(&self, peer: &str) -> bool {
+        self.blocks.contains_key(peer)
+    }
+
     /// Whether `a` and `b` may be two hops of one path: different relays,
     /// not one mutual family, not one known network. The operator label is
     /// never consulted: it is a self-declared claim, and copying another
@@ -916,11 +922,36 @@ impl PathPlanner {
     /// path behind this guard, the choice is made again with them: a backoff
     /// never moves the client to another guard and never turns a path that
     /// exists into a refusal.
+    ///
+    /// Pinned guards this client reaches directly are tried before pinned
+    /// guards it only reaches through a libp2p circuit relay: such a relayed
+    /// connection is cut after a few minutes or megabytes, and every stream
+    /// on the circuit with it. Only the order within the pinned set changes;
+    /// no guard is added or dropped for it.
     pub fn choose(&mut self, relays: &[VerifiedRelay], local: &str, port: u16, now_ms: u64) -> Option<ChosenPath> {
-        let guards = self.guards.usable(relays, local, now_ms);
+        self.choose_avoiding(relays, local, port, now_ms, &HashSet::new())
+    }
+
+    /// [`Self::choose`], leaving out the relays in `avoid` as middle and
+    /// exit. The guard set does not see `avoid`: a relay left out here is
+    /// not counted as unlisted.
+    pub fn choose_avoiding(
+        &mut self,
+        relays: &[VerifiedRelay],
+        local: &str,
+        port: u16,
+        now_ms: u64,
+        avoid: &HashSet<String>,
+    ) -> Option<ChosenPath> {
+        let mut guards = self.guards.usable(relays, local, now_ms);
+        // Stable: the pinned order holds within each half.
+        guards.sort_by_key(|g| !self.meta.reached_directly(g));
         let mut rng = rand::thread_rng();
         for guard_id in guards {
             let Some(guard) = relays.iter().find(|r| r.peer_id() == guard_id) else { continue };
+            let allowed: Vec<VerifiedRelay> =
+                relays.iter().filter(|r| r.peer_id() == guard_id || !avoid.contains(r.peer_id())).cloned().collect();
+            let relays: &[VerifiedRelay] = &allowed;
             let explore = rng.gen_range(0..100u8) < self.policy.explore_percent;
             let skip = self.backed_off(relays, local, port, guard, now_ms);
             let without: Vec<VerifiedRelay> = relays.iter().filter(|r| !skip.contains(r.peer_id())).cloned().collect();

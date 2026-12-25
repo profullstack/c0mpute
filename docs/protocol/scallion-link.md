@@ -389,6 +389,25 @@ Exit refusals map to replies:
 | timeout | 6 TTL expired |
 | not an exit, limit, protocol, circuit closed | 1 general failure |
 
+**Tried again before the app is answered.** Until the SOCKS reply goes out
+the app has sent nothing, so a failure can be tried on another circuit
+without losing or repeating data. One request uses at most 3 circuits
+(`MAX_OPEN_ATTEMPTS`), and none is started more than 30 s after the request
+(`RETRY_WITHIN`). It is tried again when a circuit build failed, when the
+exit answered "policy", "not an exit" or "limit", and when the circuit broke
+or did not answer. It is not tried again when the exit could not resolve or
+reach the destination. The same exit is never asked twice and the same three
+relays are never built twice for one request; when nothing else is left, the
+app gets the reason of the last attempt. Every attempt is a three-hop circuit
+of the same isolation key and there is never a direct connection. The cost:
+up to three exits, not one, learn the name of a destination that exits
+refuse. An open stream is still never moved or retried.
+
+**Order of the pinned guards.** A pinned guard this client has reached at a
+public address is used before one it reaches only through a libp2p circuit
+relay, because relays cut such connections after 10 minutes or 32 MB, and
+every stream on the circuit with them. The pinned set itself does not change.
+
 Bounds (`SocksLimits`, defaults): 32 open streams, 64 connections still in
 the SOCKS handshake (more are closed at once), 4 circuits of at most 8
 streams (the relay's per-circuit cap), a 10 s handshake timeout, 20 s per

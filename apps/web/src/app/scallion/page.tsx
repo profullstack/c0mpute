@@ -115,7 +115,7 @@ c0mpute scallion doctor --mode openvpn --json`}</CodeBlock>
   - DNS, IPv4/IPv6 and fail-closed leak handling are not verified
   - multi-node adversarial end-to-end tests have not passed
   - independent security review is outstanding
-  - the opt-in OpenVPN entry gateway exists only as an experiment: not tested with stock clients across hosts, no leak tests, not reviewed
+  - the opt-in OpenVPN entry gateway exists only as an experiment: tested with a stock OpenVPN 2.6 client between two hosts of one operator only, not with OpenVPN Connect on phones; not reviewed
 An experimental OpenVPN entry gateway is available (not production-ready):
   opt-in: off (the default); opt in with \`c0mpute scallion openvpn on\`
   openvpn: 2.6.12 (/usr/sbin/openvpn)
@@ -170,15 +170,15 @@ c0mpute scallion openvpn status`}</CodeBlock>
             />
             <Row
               k="devices"
-              v="each device gets its own certificate from the gateway's own CA (30 days by default); the server runs no scripts and checks no passwords. openvpn revoke --name phone cuts one device off: the CA signs a revocation list and a running gateway uses it for new connections within about a second, without a restart. A session that is already connected is not dropped by it (restart the gateway for that). Each device's traffic rides circuits of its own, never shared with another device of the gateway; all devices still share the gateway's guards."
+              v="each device gets its own certificate from the gateway's own CA (30 days by default); the server runs no scripts and checks no passwords. openvpn revoke --name phone cuts one device off: the CA signs a revocation list and a running gateway uses it for new connections within about a second, without a restart. A session that is already connected is ended too. Each device's traffic rides circuits of its own, never shared with another device of the gateway; all devices still share the gateway's guards."
             />
           </tbody>
         </table>
         <p className="text-[var(--color-dim)]">
-          Not done: tests with stock clients across independent hosts, leak
-          and chaos tests and the independent security review. Revocation
-          and per-device circuits are tested in process only, not against a
-          real OpenVPN server and client. Until those exist{" "}
+          Tested with a stock OpenVPN 2.6 client over the internet between
+          the project's own hosts. Not done: OpenVPN Connect on phones,
+          tests among independent operators, and the independent security
+          review. Until those exist{" "}
           <code>doctor --mode openvpn</code> says not ready. Details:{" "}
           <a href={`${DOCS}/scallion-openvpn-gateway.md`}>scallion-openvpn-gateway</a>.
         </p>
