@@ -1496,6 +1496,19 @@ struct Host {
     warm: HashMap<String, Warm>,
     loading: HashMap<String, Tracker>,
     errors: HashMap<String, (String, Instant)>,
+    /// How long a call takes here, measured: a moving average, in ms.
+    run_ms: HashMap<String, u64>,
+}
+
+/// Fold a finished call into the model's average on this node.
+fn note_run(id: &str, took: Duration) {
+    let ms = took.as_millis() as u64;
+    if let Ok(mut h) = host().lock() {
+        h.run_ms
+            .entry(id.to_string())
+            .and_modify(|avg| *avg = (*avg * 3 + ms) / 4)
+            .or_insert(ms);
+    }
 }
 
 fn host() -> &'static std::sync::Mutex<Host> {
@@ -1678,7 +1691,7 @@ async fn fetch_range(
                 pos += n;
                 done.fetch_add(n, Ordering::Relaxed);
                 mine.fetch_add(n, Ordering::Relaxed);
-                crate::link_speed::received(n as usize);
+                crate::link_speed::pulled(n as usize);
             }
             Ok((pos >= end).then_some(true))
         }
@@ -1819,7 +1832,7 @@ async fn download(
                 }
                 file.write_all(&chunk).await?;
                 done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                crate::link_speed::received(chunk.len());
+                crate::link_speed::pulled(chunk.len());
             }
         }
         .await;
@@ -2504,6 +2517,7 @@ pub async fn call(spec: &Spec) -> Result<Value> {
             json!({"op": "run", "id": spec.model.id, "input": input})
         }
     };
+    let running = Instant::now();
     let out = worker_call(Runtime::of(spec.model.family), req, CALL_TIMEOUT).await?;
     let mut result = match worker_ok(out) {
         Ok(v) => v,
@@ -2514,6 +2528,7 @@ pub async fn call(spec: &Spec) -> Result<Value> {
         }
         Err((_, error)) => bail!("the model worker failed: {error}"),
     };
+    note_run(&spec.model.id, running.elapsed());
     let tokens = result.get("tokens").and_then(Value::as_u64).unwrap_or(0);
     let obj = result.as_object_mut().expect("object");
     obj.remove("tokens");
@@ -2589,6 +2604,15 @@ pub struct NodeState {
     /// Runs task models (`models.run`) now; a node from before them does not say so.
     #[serde(default)]
     pub tasks: bool,
+    /// Download speed measured on recent downloads, bytes per second.
+    #[serde(default)]
+    pub down_bps: Option<u64>,
+    /// The box's 1-minute load average over its CPUs: 1.0 is full.
+    #[serde(default)]
+    pub load: Option<f32>,
+    /// Model id -> how long a call takes here, in ms, waiting included.
+    #[serde(default)]
+    pub run_ms: BTreeMap<String, u64>,
     pub published_at_ms: u64,
 }
 
@@ -2700,6 +2724,14 @@ pub fn node_state() -> NodeState {
         disk_free: free_disk(),
         busy: ACTIVE_JOBS.load(Ordering::Relaxed) as u32,
         tasks: healthy() && tasks_ready(),
+        down_bps: crate::link_speed::live_bytes_per_s(),
+        load: Some(
+            (crate::diffusion::load_avg_1m() / crate::diffusion::logical_cpus().max(1) as f64) as f32,
+        ),
+        run_ms: host()
+            .lock()
+            .map(|h| h.run_ms.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default(),
         published_at_ms: now_secs() * 1000,
     }
 }
@@ -2754,7 +2786,7 @@ pub fn spawn_state_loop(net: Arc<Libp2pNetwork>) {
                 last_sig = sig;
                 changed
             };
-            if loading || changed || last_publish.elapsed() >= Duration::from_secs(30) {
+            if loading || changed || last_publish.elapsed() >= Duration::from_secs(15) {
                 last_publish = Instant::now();
                 if let Ok(bytes) = serde_json::to_vec(&node_state()) {
                     let _ = net.publish(STATE_TOPIC, bytes).await;
@@ -2795,6 +2827,38 @@ fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / GIB as f64)
 }
 
+/// A node that never measured its link is taken for a slow home one.
+const DOWN_UNKNOWN: u64 = 2 * MIB;
+/// Weights read from disk into memory, with the runtime's own start-up.
+const DISK_READ: u64 = 200 * MIB;
+
+/// How much slower work goes on a box this busy: 1.0 until its CPUs are full.
+/// The number is another node's word, so it is bounded.
+fn slowdown(s: &NodeState) -> f64 {
+    f64::from(s.load.filter(|l| l.is_finite()).unwrap_or(0.0)).clamp(1.0, 20.0)
+}
+
+/// Seconds until `model` could answer on this node, from what it measures now.
+fn ready_secs(model: &Model, s: &NodeState) -> u64 {
+    let load = 3 + model.bytes / DISK_READ;
+    let secs = match s.status_of(&model.id) {
+        ModelStatus::Warm => return 0,
+        ModelStatus::Cached => load,
+        _ => {
+            let bytes = mirror(&model.id).map(Mirror::bytes).unwrap_or(model.bytes);
+            load + bytes / s.down_bps.unwrap_or(DOWN_UNKNOWN).max(1024)
+        }
+    };
+    (secs as f64 * slowdown(s)) as u64
+}
+
+/// Milliseconds until a call sent now would be done on this node.
+fn finish_ms(model: &Model, s: &NodeState) -> u64 {
+    let run = s.run_ms.get(&model.id).copied().unwrap_or(10_000).min(600_000);
+    let calls = f64::from(s.busy.min(100)) + 1.0;
+    ready_secs(model, s) * 1000 + (run as f64 * calls * slowdown(s)) as u64
+}
+
 /// Pick the node that installs (or already holds) `model`, from what the
 /// model-host nodes gossip. Pure.
 ///
@@ -2804,7 +2868,8 @@ fn gb(b: u64) -> String {
 ///    has the model's RAM plus a margin free (counting warm models it may
 ///    unload), and the disk holds the weights (unless they are cached there).
 ///    Room other installs there will take counts as taken.
-///    Ranked: weights already cached, disk room to spare, fits without unloading anything, least
+///    Ranked: ready soonest by its measured download speed and load (weights
+///    already cached need no download), disk room to spare, fits without unloading anything, least
 ///    busy, most free RAM.
 ///
 /// Errors say in plain words why nothing fits.
@@ -2826,7 +2891,7 @@ pub fn select_node(
     if let Some((p, _)) = nodes
         .iter()
         .filter(|(_, s)| s.status_of(id) == ModelStatus::Warm)
-        .min_by_key(|(p, s)| (s.busy, p.clone()))
+        .min_by_key(|(p, s)| (finish_ms(model, s), p.clone()))
     {
         return Ok(Pick::Warm(p.clone()));
     }
@@ -2838,7 +2903,7 @@ pub fn select_node(
     }
     let need = model.ram_estimate();
     let disk = mirror(id).map(Mirror::bytes).unwrap_or(model.bytes);
-    let mut fits: Vec<(bool, bool, bool, u32, std::cmp::Reverse<u64>, &String)> = nodes
+    let mut fits: Vec<(u64, bool, bool, u32, std::cmp::Reverse<u64>, &String)> = nodes
         .iter()
         .filter_map(|(p, s)| {
             // Room the installs already running there will take.
@@ -2862,7 +2927,8 @@ pub fn select_node(
             // A disk close to the space it keeps free is the last choice.
             let disk_tight = !cached && disk_free < disk.saturating_add(2 * DISK_MARGIN);
             Some((
-                !cached,
+                // Half a minute sooner matters more than a roomier box.
+                ready_secs(model, s) / 30,
                 disk_tight,
                 !no_evict,
                 s.busy,
@@ -3183,28 +3249,56 @@ impl Board {
         }
     }
 
-    /// Routing: peers holding `model_id` warm (least busy first).
+    /// Routing: peers holding `model_id` warm, the one that would finish first
+    /// ahead (its measured time for this model, its queue, its load).
     pub fn warm_peers(&self, model_id: &str, now_ms: u64) -> Vec<String> {
-        let mut v: Vec<(u32, String)> = self
+        self.ranked(model_id, now_ms, |m, s| {
+            s.status_of(&m.id) == ModelStatus::Warm
+        })
+    }
+
+    /// Peers to prefer for `model_id`: whoever would finish first of those
+    /// that hold it warm, are loading it or have it on disk.
+    pub fn preferred(&self, model_id: &str, now_ms: u64) -> Vec<String> {
+        self.ranked(model_id, now_ms, |m, s| {
+            s.status_of(&m.id) != ModelStatus::Cold
+        })
+    }
+
+    /// Peers that hold `model_id` warm or could have it loaded within
+    /// `within_secs`. Where a call goes when the warm ones did not take it.
+    pub fn soon_peers(&self, model_id: &str, within_secs: u64, now_ms: u64) -> Vec<String> {
+        self.ranked(model_id, now_ms, |m, s| match s.status_of(&m.id) {
+            ModelStatus::Warm => true,
+            ModelStatus::Loading => false,
+            _ => {
+                ready_secs(m, s) <= within_secs
+                    && select_node(m, &[(String::new(), s.clone())]).is_ok()
+            }
+        })
+    }
+
+    fn ranked(
+        &self,
+        model_id: &str,
+        now_ms: u64,
+        keep: impl Fn(&Model, &NodeState) -> bool,
+    ) -> Vec<String> {
+        let Some(m) = model(model_id) else {
+            return Vec::new();
+        };
+        let mut v: Vec<(u64, String)> = self
             .fresh(now_ms)
             .into_iter()
-            .filter(|(_, s)| s.status_of(model_id) == ModelStatus::Warm)
-            .map(|(p, s)| (s.busy, p))
+            .filter(|(p, s)| {
+                keep(m, s)
+                    && (s.status_of(model_id) == ModelStatus::Warm
+                        || !self.avoided(model_id, p, now_ms))
+            })
+            .map(|(p, s)| (finish_ms(m, &s), p))
             .collect();
         v.sort();
         v.into_iter().map(|(_, p)| p).collect()
-    }
-
-    /// Peers to prefer for `model_id`: warm, then loading, then cached.
-    pub fn preferred(&self, model_id: &str, now_ms: u64) -> Vec<String> {
-        let mut ranked: Vec<(ModelStatus, String)> = self
-            .fresh(now_ms)
-            .into_iter()
-            .map(|(p, s)| (s.status_of(model_id), p))
-            .filter(|(st, _)| *st != ModelStatus::Cold)
-            .collect();
-        ranked.sort();
-        ranked.into_iter().map(|(_, p)| p).collect()
     }
 
     /// `{ id, status, warm_nodes, warm_on, cached_nodes, loading: [...], error? }` for one model.
@@ -3921,6 +4015,9 @@ mod tests {
             disk_free,
             busy,
             tasks: false,
+            down_bps: None,
+            load: None,
+            run_ms: BTreeMap::new(),
             published_at_ms: 0,
         }
     }
@@ -3997,6 +4094,48 @@ mod tests {
         // A download never takes a node under the 20 GiB it keeps free.
         let reserve = node("reserve", 12 * GIB, 0, 20 * GIB, 21 * GIB, 0, vec![]);
         assert!(select_node(big, &[("pReserve".into(), reserve)]).is_err());
+    }
+
+    #[test]
+    fn live_numbers_pick_who_is_done_first() {
+        let m = model("stabilityai/TripoSR").unwrap(); // 1.6 GB of weights
+        let base = NodeState {
+            tasks: true,
+            ..node("n", 24 * GIB, 0, 50 * GIB, 500 * GIB, 0, vec![])
+        };
+        // The roomiest box is on a 0.1 MB/s link: it is not picked.
+        let slow = NodeState { ram_free: 90 * GIB, down_bps: Some(110_000), ..base.clone() };
+        let fast = NodeState { ram_free: 20 * GIB, down_bps: Some(60 * MIB), ..base.clone() };
+        assert!(ready_secs(m, &slow) > 4 * 3600 && ready_secs(m, &fast) < 60);
+        let nodes = vec![("slow".to_string(), slow.clone()), ("fast".to_string(), fast.clone())];
+        assert_eq!(select_node(m, &nodes), Ok(Pick::Install("fast".into())));
+        // Same link, but its CPUs are three times over.
+        let loaded = NodeState { load: Some(3.0), ram_free: 90 * GIB, ..fast.clone() };
+        let nodes = vec![("loaded".to_string(), loaded), ("fast".to_string(), fast.clone())];
+        assert_eq!(select_node(m, &nodes), Ok(Pick::Install("fast".into())));
+        // Nonsense from a node does not make it win or overflow.
+        let odd = NodeState { load: Some(f32::NAN), down_bps: Some(0), busy: u32::MAX, run_ms: [(m.id.clone(), u64::MAX)].into(), ..base.clone() };
+        assert!(finish_ms(m, &odd) > finish_ms(m, &fast));
+
+        // Of two that hold it, the one measured faster comes first.
+        let warm = |ms: u64, busy: u32| NodeState {
+            busy,
+            run_ms: [(m.id.clone(), ms)].into(),
+            models: vec![ModelState::plain(&m.id, ModelStatus::Warm)],
+            ..base.clone()
+        };
+        let b = Board::default();
+        b.observe("a-slow", warm(60_000, 0), 1000);
+        b.observe("b-quick", warm(8_000, 0), 1000);
+        b.observe("c-queue", warm(8_000, 9), 1000);
+        b.observe("d-fast-link", fast, 1000);
+        b.observe("e-slow-link", slow, 1000);
+        assert_eq!(b.warm_peers(&m.id, 1000), ["b-quick", "a-slow", "c-queue"]);
+        // When those did not take it: whoever can load it soon joins, and the
+        // slow link still does not.
+        let mut soon = b.soon_peers(&m.id, 90, 1000);
+        soon.sort();
+        assert_eq!(soon, ["a-slow", "b-quick", "c-queue", "d-fast-link"]);
     }
 
     #[test]
