@@ -4,7 +4,7 @@
 // Every surface (POST /v1/tools/execute, the chat tool loop, the session MCP
 // server, the main MCP server, the CLI through the API) goes through here.
 
-import { publicTool, toolByName, toolEnabled, type ToolSpec } from "./catalog";
+import { publicTool, resolveTool, toolEnabled, type ToolSpec } from "./catalog";
 import { scrub, stripSecrets } from "./crypto";
 import { executorFor, ToolError } from "./executors";
 import { blockedMessage, DEFAULT_FIREWALL_URL, firewallCheck, type FirewallOutcome } from "./firewall";
@@ -118,7 +118,7 @@ export async function executeTool(deps: ServiceDeps, caller: Caller, input: Call
   const t0 = now();
   const callId = newId("call");
   let args: Record<string, unknown> = input.args && typeof input.args === "object" && !Array.isArray(input.args) ? input.args : {};
-  const t = toolByName(input.tool);
+  const t = resolveTool(input.tool, args);
   let connectionId: string | null = null;
   let verdict: FirewallOutcome | null = null;
   let secret: string | null = null;

@@ -83,6 +83,9 @@ export interface SolverOptions {
   nopechaKey?: string;
   toolsKey?: string;
   toolsUrl?: string;
+  /** Who solves behind captcha-buster (default "2captcha"). */
+  toolsProvider?: "2captcha" | "capsolver" | "nopecha";
+  /** @deprecated use toolsProvider */
   toolsTool?: "twocaptcha.solve" | "capsolver.solve";
 }
 

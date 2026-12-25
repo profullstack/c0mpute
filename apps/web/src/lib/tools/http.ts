@@ -31,7 +31,7 @@ export function parseServerTools(b: Record<string, unknown> | null): ServerTools
   else if (typeof v === "string" || Array.isArray(v)) patterns = listParam(v);
   else return 'c0mpute_tools must be true, a pattern string ("github.*,nichedb.search") or an array of patterns';
   if (!patterns.length) return "c0mpute_tools names no tools";
-  if (patterns.some((p) => !/^[a-z0-9_.*]{1,64}$/.test(p))) return "c0mpute_tools patterns use a-z, 0-9, '_', '.' and '*'";
+  if (patterns.some((p) => !/^[a-z0-9_.*-]{1,64}$/.test(p))) return "c0mpute_tools patterns use a-z, 0-9, '_', '-', '.' and '*'";
   const o = (b?.c0mpute_tool_options ?? {}) as Record<string, unknown>;
   if (typeof o !== "object" || Array.isArray(o)) return "c0mpute_tool_options must be an object";
   const ms = o.max_steps ?? b?.c0mpute_max_steps;

@@ -83,7 +83,7 @@ test("2captcha, nopecha and tools speak their own protocols", async () => {
   const tools = mock({ "https://c0mpute.com/api/v1/tools/execute": () => json({ ok: true, result: { solution: "tk" }, cost_usd: 0.003 }) });
   const r = await createSolver({ providers: ["tools"], toolsKey: "c0k_x", fetch: tools.fetch }).solve({ type: "hcaptcha", ...site });
   assert.equal(r.cost_usd, 0.003);
-  assert.deepEqual(tools.calls[0].body, { tool: "twocaptcha.solve", args: { kind: "hcaptcha", website_url: site.websiteUrl, site_key: site.siteKey } });
+  assert.deepEqual(tools.calls[0].body, { tool: "captcha-buster.solve", args: { provider: "2captcha", kind: "hcaptcha", website_url: site.websiteUrl, site_key: site.siteKey } });
 });
 
 test("missing keys and unknown names fail at once", () => {

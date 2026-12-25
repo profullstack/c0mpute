@@ -437,12 +437,14 @@ const instant: Record<string, Exec> = {
     // The image last, so a model reading a cut result still sees the facts.
     return a.include_image === false ? facts : { ...facts, image_base64: r.image_base64 };
   },
-  async "twocaptcha.solve"(a, ctx) {
+  async "captcha-buster.solve"(a, ctx) {
+    const p = String(a.provider ?? "2captcha").trim().toLowerCase();
+    if (p && p !== "2captcha") throw new ToolError("provider must be 2captcha, capsolver or nopecha", 400, "bad_args");
     const apiKey = ctx.env("TWOCAPTCHA_API_KEY");
     if (!apiKey) throw new ToolError("2Captcha solving is not configured on this server", 503, "unavailable");
     const r = await solveWith2Captcha(a, { apiKey, net: ctx.net, signal: ctx.signal });
     ctx.setPrice?.(r.price_usd);
-    return r;
+    return { provider: "2captcha", ...r };
   },
   async "captcha.solve"(a, ctx) {
     const base = ctx.env("C0MPUTE_CAPTCHA_URL").replace(/\/$/, "");
