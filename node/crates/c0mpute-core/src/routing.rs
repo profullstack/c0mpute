@@ -272,13 +272,20 @@ pub const GPU_SHARE_SLACK_SECS: u64 = 15;
 pub const PROBE_AFTER_MS: u64 = 10 * 60 * 1000;
 /// Share of auctions that probe, while some bidder is due one.
 pub const PROBE_CHANCE: f64 = 0.1;
+/// An ETA up to this may be probed however short the deadline: it is what a
+/// node that was never measured quotes, so it says nothing about its speed.
+pub const PROBE_ETA_SECS: u64 = crate::dispatch::DEFAULT_ETA_SECS;
 
 /// Now and then, a bidder the ETA keeps shutting out gets one job. Its ETA
 /// is its own past: an old slow average, or the 60 s placeholder of a node
 /// that never ran this workload. Without a job it is never measured again
 /// (2026-12-24: one node bid 34,314 times at a stale 70 s and won 10). Only
-/// jobs nobody waits on, never an overloaded or smaller-model bid, never one
-/// that needs over half the deadline, the longest-waiting bidder first.
+/// jobs nobody waits on, never a loaded or smaller-model bid, the
+/// longest-waiting bidder first, and never one that needs over half the
+/// deadline or [`PROBE_ETA_SECS`], whichever is more: a page fetch is due in
+/// 22 s, so half of that shut out every node quoting the placeholder or an
+/// old average (2026-12-25: three nodes bid about 2,000 times each in 12
+/// minutes and won none). A probe that does run late goes to the next bidder.
 pub fn probe_pick(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64, hints: &Hints, mut rnd: impl FnMut() -> f64) -> Option<usize> {
     let top = ranked.first()?;
     if policy != SelectionPolicy::Smart || !hints.patient || hints.now_ms == 0 || is_preferred(top, hints) {
@@ -289,9 +296,9 @@ pub fn probe_pick(ranked: &[JobBid], policy: SelectionPolicy, deadline_secs: u64
         .filter(|i| !pool.contains(i))
         .filter(|&i| {
             let b = &ranked[i];
-            !is_overloaded(b, deadline_secs)
+            load_of(b) < OVERLOAD_THRESHOLD
                 && !is_downgrade(b, hints)
-                && b.eta_seconds <= deadline_secs / 2
+                && b.eta_seconds <= (deadline_secs / 2).max(PROBE_ETA_SECS)
                 && hints.now_ms.saturating_sub(last_won(b, hints)) >= PROBE_AFTER_MS
         })
         .min_by_key(|&i| last_won(&ranked[i], hints))?;
@@ -509,6 +516,31 @@ mod spread_tests {
         // A 70 s node cannot take a job due in 100 s.
         h.patient = true;
         assert_eq!(probe_pick(&b, SelectionPolicy::Smart, 100, &h, || 0.01), None);
+    }
+
+    #[test]
+    fn a_short_deadline_still_probes_unmeasured_nodes() {
+        // 2026-12-25: page fetches due in 22 s, nodes quoting 27, 30 and the
+        // 60 s placeholder. None was ever tried, so none was ever measured.
+        let now = 100 * PROBE_AFTER_MS;
+        let mut b = vec![
+            bid("fast", 7, None, Some(0.0)),
+            bid("old-average", 27, None, Some(0.0)),
+            bid("unmeasured", 60, None, Some(0.0)),
+            bid("too-slow", 61, None, Some(0.0)),
+            bid("loaded", 30, None, Some(0.95)),
+        ];
+        let mut h = Hints { patient: true, now_ms: now, ..Hints::default() };
+        h.last_won_ms.insert("fast".into(), now - 1000);
+        rank_with(&mut b, SelectionPolicy::Smart, 22, &h);
+        let mut tried = Vec::new();
+        while let Some(i) = probe_pick(&b, SelectionPolicy::Smart, 22, &h, || 0.01) {
+            let peer = b[i].bidder_peer_id.clone();
+            h.last_won_ms.insert(peer.clone(), now);
+            tried.push(peer);
+        }
+        tried.sort();
+        assert_eq!(tried, ["old-average", "unmeasured"], "each is tried once, then waits its turn");
     }
 
     #[test]
