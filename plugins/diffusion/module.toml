@@ -11,7 +11,7 @@
 [module]
 id          = "diffusion"
 name        = "Diffusion — image generation"
-version     = "0.3.225"
+version     = "0.3.226"
 kind        = "workload"
 category    = "ai"
 status      = "available"
