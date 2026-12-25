@@ -1,5 +1,5 @@
 import { bearer, currentUser, env, json, rateLimit, clientIp, sameOrigin, siteUrl } from "@/lib/chat/server";
-import { resolveTool, toolByName } from "@/lib/tools/catalog";
+import { CAPTCHA_KEY_SCOPE, captchaKeyMayRun, resolveTool, toolByName } from "@/lib/tools/catalog";
 import { apiError } from "@/lib/tools/api";
 import { executeTool } from "@/lib/tools/service";
 import { callerFor, toolDeps } from "@/lib/tools/server";
@@ -32,7 +32,14 @@ export async function POST(req: Request) {
   if (!args || typeof args !== "object" || Array.isArray(args)) return apiError(400, "bad_request", "args must be an object");
   const connectionId = typeof body.connection_id === "string" ? body.connection_id : null;
 
-  const user = await currentUser(req, { scope: "inference" });
+  let user = await currentUser(req, { scope: "inference" });
+  // A captcha-only key: the account's owner made it, so it reaches their linked solver keys, but only through captcha-buster.
+  let captchaOnly = false;
+  if (!user && bearer(req)) {
+    user = await currentUser(req, { scope: CAPTCHA_KEY_SCOPE });
+    captchaOnly = !!user;
+    if (captchaOnly && !captchaKeyMayRun(body.tool)) return apiError(403, "forbidden", "this key only runs captcha-buster.solve");
+  }
   if (!user && !bearer(req)) {
     // Free network tools (c0mpute.models, profullstack.*): no account, no payment; rate-limited per IP.
     const ft = toolByName(body.tool);
@@ -60,7 +67,7 @@ export async function POST(req: Request) {
   if (!sameOrigin(req)) return apiError(403, "forbidden", "cross-site request refused");
   const rl = rateLimit(`tools:${user.id}`, Number(env("C0MPUTE_TOOLS_RPH")) > 0 ? Number(env("C0MPUTE_TOOLS_RPH")) : 600);
   if (!rl.ok) return json({ error: { code: "slow_down", message: "too many tool calls this hour" } }, 429, { "retry-after": String(rl.retryAfter) });
-  const r = await executeTool(toolDeps(), callerFor(user), { tool: body.tool, args: args as Record<string, unknown>, connection_id: connectionId, via: "api", signal: req.signal });
+  const r = await executeTool(toolDeps(), callerFor(user, { mcp: captchaOnly }), { tool: body.tool, args: args as Record<string, unknown>, connection_id: connectionId, via: "api", signal: req.signal });
   return json(r, r.ok ? 200 : r.status, !r.ok && r.retry_after ? { "retry-after": String(r.retry_after) } : {});
 }
 

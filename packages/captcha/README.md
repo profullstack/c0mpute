@@ -92,6 +92,13 @@ which uses 2Captcha by default. Set `C0MPUTE_CAPTCHA_TOOLS_PROVIDER` to
 [account/connections](https://c0mpute.com/account/connections). CapSolver
 doesn't allow reselling, so it always runs on your own account.
 
+For an app, use a key that can only solve captchas, in `C0MPUTE_CAPTCHA_KEY`:
+
+```sh
+curl https://c0mpute.com/api/v1/keys -H "authorization: Bearer $C0MPUTE_API_KEY" \
+  -H 'content-type: application/json' -d '{"tool":"captcha-buster","label":"my app"}'
+```
+
 Use this only on sites you own or are allowed to automate.
 
 ## CLI
