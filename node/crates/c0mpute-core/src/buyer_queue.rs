@@ -219,15 +219,47 @@ impl QueueBoard {
     }
 }
 
+pub(crate) const FETCH_PARALLELISM: usize = 7;
+
+// All fetch queues in this buyer share the same worker budget, including
+// re-awards. Drop returns capacity even when a request is cancelled.
+static FETCHES: std::sync::LazyLock<Mutex<HashMap<String, usize>>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct FetchPermit(String);
+
+impl FetchPermit {
+    pub(crate) fn available(peer: &str) -> bool {
+        FETCHES.lock().unwrap().get(peer).copied().unwrap_or(0) < FETCH_PARALLELISM
+    }
+
+    pub(crate) fn reserve(peer: &str) -> Option<Self> {
+        let mut fetches = FETCHES.lock().unwrap();
+        let used = fetches.entry(peer.to_owned()).or_default();
+        if *used >= FETCH_PARALLELISM {
+            return None;
+        }
+        *used += 1;
+        Some(Self(peer.to_owned()))
+    }
+}
+
+impl Drop for FetchPermit {
+    fn drop(&mut self) {
+        let mut fetches = FETCHES.lock().unwrap();
+        if let Some(used) = fetches.get_mut(&self.0) {
+            *used -= 1;
+            if *used == 0 {
+                fetches.remove(&self.0);
+            }
+        }
+    }
+}
+
 /// Whose turn it is to auction, per queue (workload + required tags).
 ///
-/// Every queued request used to run its own auction loop with its own
-/// backoff, so when a worker freed up whichever request happened to be
-/// re-offering won it: the newest requests (shortest backoff) jumped ahead
-/// and the oldest could wait the whole two hours behind them. Now only the
-/// oldest waiting request of a queue auctions; it keeps the turn through its
-/// no-bid rounds and passes it on as soon as a worker accepted it (or it
-/// gives up), so workers are handed out first-in first-out.
+/// Ordinary queues auction one job at a time. Public page fetches admit
+/// the seven oldest requests together. A turn ends at acceptance, while
+/// the buyer holds a separate per-worker permit through the receipt.
 #[derive(Clone, Default)]
 pub struct AuctionTurns {
     inner: Arc<Mutex<HashMap<String, QueueTurn>>>,
@@ -237,7 +269,7 @@ pub struct AuctionTurns {
 #[derive(Default)]
 struct QueueTurn {
     /// Auctioning now; keeps the turn until it lets go.
-    holder: Option<(u64, String)>,
+    holders: std::collections::BTreeSet<(u64, String)>,
     /// Waiting for the turn, oldest first.
     waiting: std::collections::BTreeSet<(u64, String)>,
 }
@@ -278,15 +310,20 @@ impl AuctionTurns {
         }
     }
 
-    /// Take the turn if nobody holds it and `entry` is the oldest waiting.
+    /// Admit the oldest N eligible waiters irrespective of wake-up order.
+    /// Each waiter can claim one seat without waking the rest of the queue.
     fn try_take(&self, queue: &str, entry: &(u64, String)) -> bool {
         let Ok(mut map) = self.inner.lock() else { return true };
         let Some(q) = map.get_mut(queue) else { return true };
-        if q.holder.is_some() || q.waiting.first() != Some(entry) {
+        let limit = match queue.split_once('|') {
+            Some((crate::crawl::WORKLOAD, _)) => FETCH_PARALLELISM,
+            _ => 1,
+        };
+        if !q.waiting.iter().take(limit.saturating_sub(q.holders.len())).any(|e| e == entry) {
             return false;
         }
         q.waiting.remove(entry);
-        q.holder = Some(entry.clone());
+        q.holders.insert(entry.clone());
         true
     }
 
@@ -295,10 +332,10 @@ impl AuctionTurns {
     pub fn position(&self, queue: &str, key: &str) -> Option<(usize, usize)> {
         let map = self.inner.lock().ok()?;
         let q = map.get(queue)?;
-        let held = usize::from(q.holder.is_some());
+        let held = q.holders.len();
         let len = q.waiting.len() + held;
-        if q.holder.as_ref().is_some_and(|(_, k)| k == key) {
-            return Some((1, len));
+        if let Some(i) = q.holders.iter().position(|(_, k)| k == key) {
+            return Some((i + 1, len));
         }
         q.waiting.iter().position(|(_, k)| k == key).map(|i| (held + i + 1, len))
     }
@@ -308,7 +345,7 @@ impl AuctionTurns {
         self.inner
             .lock()
             .ok()
-            .and_then(|m| m.get(queue).map(|q| q.waiting.len() + usize::from(q.holder.is_some())))
+            .and_then(|m| m.get(queue).map(|q| q.waiting.len() + q.holders.len()))
             .unwrap_or(0)
     }
 }
@@ -319,12 +356,10 @@ impl Drop for AuctionTurn {
             && let Some(q) = map.get_mut(&self.queue)
         {
             // Holding the turn, or still waiting (gave up or was dropped).
-            if q.holder.as_ref() == Some(&self.entry) {
-                q.holder = None;
-            } else {
+            if !q.holders.remove(&self.entry) {
                 q.waiting.remove(&self.entry);
             }
-            if q.holder.is_none() && q.waiting.is_empty() {
+            if q.holders.is_empty() && q.waiting.is_empty() {
                 map.remove(&self.queue);
             }
         }
@@ -335,6 +370,40 @@ impl Drop for AuctionTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fetch_queue_has_seven_turns_and_reclaims_cancelled_waiters() {
+        let turns = AuctionTurns::default();
+        let q = AuctionTurns::queue_of(crate::crawl::WORKLOAD, &[]);
+        let mut active = Vec::new();
+        for i in 0..7 {
+            active.push(turns.acquire(&q, &i.to_string(), i).await);
+        }
+        assert_eq!(turns.position(&q, "6"), Some((7, 7)));
+        assert!(tokio::time::timeout(Duration::from_millis(15), turns.acquire(&q, "8", 8)).await.is_err());
+        assert_eq!(turns.waiting(&q), 7);
+        active.pop();
+        let last = turns.acquire(&q, "9", 9).await;
+        assert_eq!(turns.waiting(&q), 7);
+        drop((last, active));
+        assert_eq!(turns.waiting(&q), 0);
+    }
+
+    #[test]
+    fn fetch_permits_are_independent_for_thirteen_workers() {
+        let mut active = Vec::new();
+        for i in 0..13 {
+            let peer = format!("fetch-test-{i}");
+            for _ in 0..7 {
+                active.push(FetchPermit::reserve(&peer).unwrap());
+            }
+            assert!(FetchPermit::reserve(&peer).is_none());
+            assert!(!FetchPermit::available(&peer));
+        }
+        assert_eq!(active.len(), 91);
+        drop(active);
+        assert!(FetchPermit::available("fetch-test-0"));
+    }
 
     #[tokio::test]
     async fn auction_turns_go_oldest_first_whatever_the_arrival_order() {

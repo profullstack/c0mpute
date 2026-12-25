@@ -202,6 +202,7 @@ pub struct JobsBridge {
     allow_peers: Arc<Vec<String>>,
     bid_window: Duration,
     slots: Arc<Semaphore>,
+    fetch_slots: Arc<Semaphore>,
     /// Workers that won and then failed or went silent, benched for this
     /// bridge's auctions (30 min, doubling to 6 h; a delivery clears it).
     /// Benched workers still win when nobody else bids. Persisted: the bridge
@@ -286,6 +287,7 @@ impl JobsBridge {
             allow_peers: Arc::new(allow_peers),
             bid_window: DEFAULT_BID_WINDOW,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS)),
+            fetch_slots: Arc::new(Semaphore::new(13 * crate::buyer_queue::FETCH_PARALLELISM)),
             penalties: crate::penalty_box::PenaltyBox::persistent(
                 crate::config::data_dir()
                     .unwrap_or_else(|| std::path::PathBuf::from("./c0mpute-data"))
@@ -932,7 +934,9 @@ async fn run_job_with_progress(
 ) -> Result<Value, ApiError> {
     let started = tokio::time::Instant::now();
     let deadline = started + timeout;
-    let _slot = state.slots.clone().acquire_owned().await.map_err(|_| {
+    // Fetch backlog must not consume the slots used by other workloads.
+    let slots = if matches!(workload, Workload::CrawlFetch) { &state.fetch_slots } else { &state.slots };
+    let _slot = slots.clone().acquire_owned().await.map_err(|_| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "error": "no_bids", "detail": "bridge is shutting down" }),
