@@ -740,8 +740,10 @@ pub fn public_host(cfg: &crate::Config) -> Option<String> {
 
 /// Apple SLA 3A(iii): during a lease the lessee has the Mac to themselves, so
 /// a Mac host runs nothing else: only the `rent` role, only the `mac` kind.
+/// `[rent.mac] shared = true` (the operator's own call) lifts the role half.
 pub fn mac_dedicated(cfg: &crate::Config) -> std::result::Result<(), String> {
-    if cfg.roles.iter().any(|r| *r != c0mpute_proto::Role::Rent) || cfg.rent.kinds.iter().any(|k| *k != Kind::Mac) {
+    let other_roles = !cfg.rent.mac.shared && cfg.roles.iter().any(|r| *r != c0mpute_proto::Role::Rent);
+    if other_roles || cfg.rent.kinds.iter().any(|k| *k != Kind::Mac) {
         return Err("a Mac host is the lessee's alone during a lease (Apple SLA 3A(iii)): set roles = [\"rent\"] and [rent] kinds = [\"mac\"]".into());
     }
     Ok(())
@@ -1296,6 +1298,18 @@ mod tests {
         c.roles = vec![c0mpute_proto::Role::Rent];
         c.rent.kinds.push(Kind::Desktop);
         assert!(mac_dedicated(&c).is_err());
+    }
+
+    #[test]
+    fn a_shared_mac_keeps_its_other_roles_when_the_operator_says_so() {
+        let mut c = crate::Config::default();
+        c.rent.kinds = vec![Kind::Mac];
+        c.roles = vec![c0mpute_proto::Role::Rent, c0mpute_proto::Role::Hosting];
+        assert!(mac_dedicated(&c).is_err(), "never by default");
+        c.rent.mac.shared = true;
+        assert!(mac_dedicated(&c).is_ok());
+        c.rent.kinds.push(Kind::Desktop);
+        assert!(mac_dedicated(&c).is_err(), "still one kind of rental per Mac");
     }
 
     fn process(id: &str, exp: u64) -> Desired {

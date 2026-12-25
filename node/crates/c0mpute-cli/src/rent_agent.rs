@@ -91,6 +91,10 @@ pub fn poll_state(r: &Readiness, cfg: &rent::RentConfig, reports: &[rent::Report
         // Renters get a user name of their own on shells, Macs and VM desktops (c0mpute.com sends it only to such hosts).
         "users": true,
     });
+    // This Mac runs other work next to a rented VM; absent: it is the renter's alone.
+    if r.kinds.contains(&rent::Kind::Mac) && cfg.mac.shared {
+        state["mac_shared"] = json!(true);
+    }
     // Room for sandbox processes (DIP 0055), counted apart from rentals; absent: none offered.
     if r.kinds.contains(&rent::Kind::Sandbox) {
         state["sandbox_free"] = json!((cfg.max_sandboxes as usize).saturating_sub(sandboxes));
@@ -257,6 +261,11 @@ mod tests {
         assert_eq!(sv["kinds"], json!(["shell", "sandbox"]));
         assert_eq!(v["ssh_net"], true, "this node carries SSH over the c0mpute network");
         assert_eq!(v["users"], true, "renters get a user name of their own here");
+        let mac = Readiness { kinds: vec![rent::Kind::Mac], ..r.clone() };
+        let mut shared = rent::RentConfig { kinds: vec![rent::Kind::Mac], ..Default::default() };
+        assert!(poll_state(&mac, &shared, &rep, 0, 0, 1).get("mac_shared").is_none());
+        shared.mac.shared = true;
+        assert_eq!(poll_state(&mac, &shared, &rep, 0, 0, 1)["mac_shared"], true);
         let vm = Readiness { desktops: vec!["xfce".into(), "kde".into()], ..r.clone() };
         assert_eq!(poll_state(&vm, &rent::RentConfig::default(), &rep, 1, 0, 1)["desktops"], json!(["xfce", "kde"]));
         // Issue #799: reachability rides along once the swarm is up, and is absent before.

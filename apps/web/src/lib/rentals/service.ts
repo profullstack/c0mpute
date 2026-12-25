@@ -228,7 +228,7 @@ export const KIND_INFO: Record<RentalKind, { title: string; blurb: string; specs
   },
   mac: {
     title: "Rent-a-mac",
-    blurb: "A macOS VM on a dedicated Apple silicon Mac for building, testing and developer tools, on your phone or in any browser over the c0mpute network.",
+    blurb: "A macOS VM on a real Apple silicon Mac for building, testing and developer tools, on your phone or in any browser over the c0mpute network.",
     specs: "Apple silicon Mac, one renter per Mac, macOS Screen Sharing over the c0mpute network",
   },
   w3bs: {

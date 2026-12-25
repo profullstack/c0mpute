@@ -1363,9 +1363,10 @@ impl Config {
     /// A rent-a-mac host (DIP 0044): `roles = ["rent"]` and `[rent] kinds =
     /// ["mac"]`, nothing else. Apple's SLA 3A(iii) gives the lessee the whole
     /// Mac, so no default role may join it (`rent::mac_dedicated` refuses to
-    /// host otherwise, and the Mac would never be offered).
+    /// host otherwise, and the Mac would never be offered), unless the operator
+    /// set `[rent.mac] shared = true`.
     pub fn dedicated_mac_host(&self) -> bool {
-        self.roles == [Role::Rent] && self.rent.kinds == [crate::rent::Kind::Mac]
+        self.roles == [Role::Rent] && self.rent.kinds == [crate::rent::Kind::Mac] && !self.rent.mac.shared
     }
 
     /// [`Config::apply_disk_provider_defaults`] with each switch given.

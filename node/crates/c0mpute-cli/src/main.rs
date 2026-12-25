@@ -7491,6 +7491,9 @@ mod live_default_tests {
     fn a_dedicated_mac_host_keeps_only_rent() {
         let file = "roles = [\"rent\"]\n[rent]\nkinds = [\"mac\"]\n";
         assert_eq!(roles_for(None, false, file), vec![Role::Rent]);
+        // The operator shares it: the usual roles join, rentals stay.
+        let shared = roles_for(None, false, &format!("{file}[rent.mac]\nshared = true\n"));
+        assert!(shared.contains(&Role::Rent) && shared.contains(&Role::Hosting), "{shared:?}");
     }
 
     #[test]

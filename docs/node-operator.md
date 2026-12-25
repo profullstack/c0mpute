@@ -176,7 +176,8 @@ The same command. What differs:
   firewall guard, so a Mac cannot offer them, and `--kinds desktop` is refused there.
 - **`--kinds mac`** makes it a dedicated rent-a-mac host instead ([DIP 0044](../dips/0044-rent-mac.md)):
   the script runs `c0mpute rent host enable mac`, which installs the VM tool and sets the node to the
-  rent role alone, because Apple's license gives the lessee sole use of the Mac. Apple silicon only. The
+  rent role alone, because Apple's license gives the lessee sole use of the Mac. `[rent.mac] shared = true` keeps the
+  other roles running next to a rental; that is the operator's own decision under that license. Apple silicon only. The
   check at the end prints `c0mpute rent host status`; a Mac is leased only once that says ready and once
   c0mpute.com has opened rent-a-mac.
 - **python3** is needed for the config. A Mac without Apple's command line tools has only a stub that
