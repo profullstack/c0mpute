@@ -165,7 +165,7 @@ const BASE_TOOLS: ToolSpec[] = [
     name: "twocaptcha.solve",
     provider: "twocaptcha",
     description:
-      "Solve a token captcha (reCAPTCHA v2/v3, hCaptcha, Cloudflare Turnstile) for a page, or a hard image captcha, through 2Captcha. Returns the token to submit (g-recaptcha-response, h-captcha-response or cf-turnstile-response) or the image text. Takes 10-120 s. Paid only: twice 2Captcha's price per solve (at most $" + TWOCAPTCHA_MAX_USD + "), no free daily calls; a solve that fails is not charged.",
+      "Solve a token captcha (reCAPTCHA v2/v3, hCaptcha, Cloudflare Turnstile) for a page, or a hard image captcha, through 2Captcha. Returns the token to submit (g-recaptcha-response, h-captcha-response or cf-turnstile-response) or the image text. Takes 10-120 s. Paid only: three times 2Captcha's price per solve (at most $" + TWOCAPTCHA_MAX_USD + "), no free daily calls; a solve that fails is not charged.",
     parameters: obj({
       kind: str("What to solve.", { enum: CAPTCHA_KINDS }),
       website_url: str("The page the captcha is on (token kinds)."),

@@ -108,7 +108,7 @@ c0mpute tools run github.list_repos`}</CodeBlock>
         <h2 className="text-lg font-bold accent">pricing</h2>
         <ul className="list-disc pl-6 text-sm leading-6">
           <li>The c0mpute and Profullstack network tools are free (c0mpute.ask is billed like a chat turn) and do not count against the daily free calls.</li>
-          <li>twocaptcha.solve (reCAPTCHA, hCaptcha, Turnstile and hard image captchas, solved by 2Captcha) is paid only: twice what 2Captcha charges for that solve, no free calls, and it is not included by <code>c0mpute_tools: true</code>; name it to use it.</li>
+          <li>twocaptcha.solve (reCAPTCHA, hCaptcha, Turnstile and hard image captchas, solved by 2Captcha) is paid only: three times what 2Captcha charges for that solve, no free calls, and it is not included by <code>c0mpute_tools: true</code>; name it to use it.</li>
           <li>The first {FREE_CALLS_PER_DAY} successful tool calls each UTC day are free per c0mpute account, shared across that account&apos;s API keys and MCP sessions.</li>
           <li>A linked-account call (any linked provider, or http.request): {usd(CONNECTION_PRICE_USD)}.</li>
           <li>Instant tools: our cost plus 20% (prices below).</li>
