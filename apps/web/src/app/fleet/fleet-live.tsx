@@ -408,11 +408,11 @@ function Verdict({ t }: { t: Live["totals"] }) {
   const cost = usd(t.cost_24h_usd);
   return net >= 0 ? (
     <p>
-      <strong className="accent">Profitable over the last 24 hours:</strong> {got} earned, {cost} cost.
+      <strong className="accent">Jobs were profitable over the last 24 hours:</strong> {got} earned, {cost} cost.
     </p>
   ) : (
     <p>
-      <strong className="text-[var(--color-warn)]">Not profitable yet:</strong> {got} earned, {cost} cost in the last 24 hours. Break even needs {usd(t.cost_24h_usd / 0.95)} a day in paid jobs.
+      <strong className="text-[var(--color-warn)]">Jobs are not profitable yet:</strong> {got} earned, {cost} cost in the last 24 hours. Break even needs {usd(t.cost_24h_usd / 0.95)} a day in paid jobs.
     </p>
   );
 }
@@ -436,20 +436,20 @@ function Money({ t }: { t: Live["totals"] }) {
       <table className="w-full border border-[var(--color-rule)] bg-[var(--color-card)]">
         <thead className="text-xs text-[var(--color-dim)]">
           <tr>
-            <td className="p-3" />
-            <th scope="col" className="text-right font-normal p-3 whitespace-nowrap">last hour</th>
-            <th scope="col" className="text-right font-normal p-3 whitespace-nowrap">last 24 hours</th>
+            <td className="p-2 sm:p-3" />
+            <th scope="col" className="text-right font-normal p-2 sm:p-3 whitespace-nowrap">last hour</th>
+            <th scope="col" className="text-right font-normal p-2 sm:p-3 whitespace-nowrap">last 24 hours</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((r) => (
             <tr key={r.k} className="border-t border-[var(--color-rule)] align-top">
-              <th scope="row" className="text-left font-normal p-3">
+              <th scope="row" className="text-left font-normal p-2 sm:p-3">
                 <div className={r.bold ? "font-bold" : ""}>{r.k}</div>
-                <div className="text-xs text-[var(--color-dim)]">{r.sub}</div>
+                <div className="text-xs text-[var(--color-dim)] [overflow-wrap:anywhere]">{r.sub}</div>
               </th>
-              <td className={`text-right p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c1 ?? ""}`}>{r.h1}</td>
-              <td className={`text-right p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c24 ?? ""}`}>{r.h24}</td>
+              <td className={`text-right p-2 sm:p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c1 ?? ""}`}>{r.h1}</td>
+              <td className={`text-right p-2 sm:p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c24 ?? ""}`}>{r.h24}</td>
             </tr>
           ))}
         </tbody>
