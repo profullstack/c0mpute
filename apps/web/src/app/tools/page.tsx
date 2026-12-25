@@ -110,7 +110,7 @@ c0mpute tools run github.list_repos`}</CodeBlock>
         <ul className="list-disc pl-6 text-sm leading-6">
           <li>The c0mpute and Profullstack network tools are free (c0mpute.ask is billed like a chat turn) and do not count against the daily free calls.</li>
           <li>captcha-buster.solve (reCAPTCHA, hCaptcha, Turnstile and hard image captchas) uses 2Captcha unless you say otherwise: three times what 2Captcha charges for that solve, no free calls. It is not included by <code>c0mpute_tools: true</code>; name it to use it.</li>
-          <li>To solve on your own CapSolver or NopeCHA account, link your key at <a href="/account/connections">/account/connections</a> and pass <code>provider: &quot;capsolver&quot;</code> or <code>&quot;nopecha&quot;</code>. They bill you for the solve; we charge the linked-account price.</li>
+          <li>To solve on your own CapSolver or NopeCHA account, link your key at <a href="/account/connections">/account/connections</a> and pass <code>provider: &quot;capsolver&quot;</code> or <code>&quot;nopecha&quot;</code>. They bill you for the solve; we charge the linked-account price. For an app, make a key that only solves captchas: <code>POST /api/v1/keys</code> with <code>{'{"tool":"captcha-buster"}'}</code>.</li>
           <li>The first {FREE_CALLS_PER_DAY} successful tool calls each UTC day are free per c0mpute account, shared across that account&apos;s API keys and MCP sessions.</li>
           <li>A linked-account call (any linked provider, or http.request): {usd(CONNECTION_PRICE_USD)}.</li>
           <li>Instant tools: our cost plus 20% (prices below).</li>

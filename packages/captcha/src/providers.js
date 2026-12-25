@@ -190,8 +190,8 @@ const FACTORIES = {
   },
 
   tools: (ctx, o) => {
-    const key = o.toolsKey || ctx.env("C0MPUTE_API_KEY");
-    if (!key) throw new CaptchaError("tools: set C0MPUTE_API_KEY (a c0k_ key from https://c0mpute.com/account)", 401);
+    const key = o.toolsKey || ctx.env("C0MPUTE_CAPTCHA_KEY") || ctx.env("C0MPUTE_API_KEY");
+    if (!key) throw new CaptchaError("tools: set C0MPUTE_CAPTCHA_KEY or C0MPUTE_API_KEY (a c0k_ key from https://c0mpute.com/account)", 401);
     const url = trimSlash(o.toolsUrl || ctx.env("C0MPUTE_TOOLS_URL") || "https://c0mpute.com");
     const tool = "captcha-buster.solve";
     // toolsTool / C0MPUTE_CAPTCHA_TOOL is the older spelling: "capsolver.solve" or "twocaptcha.solve".

@@ -18,6 +18,10 @@ export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "re
 /** The one captcha tool people see; `provider` picks the solver behind it. */
 export const CAPTCHA_BUSTER = "captcha-buster.solve";
 export const CAPTCHA_PROVIDERS = ["2captcha", "capsolver", "nopecha"] as const;
+/** The scope of a key that may run captcha-buster and nothing else (POST /api/v1/keys { tool }). Not offered to OAuth apps. */
+export const CAPTCHA_KEY_SCOPE = "tool:captcha-buster";
+/** May a key with only CAPTCHA_KEY_SCOPE run this tool? */
+export const captchaKeyMayRun = (tool: string) => toolByName(tool)?.name === CAPTCHA_BUSTER;
 /** Linked-key solvers reached through captcha-buster, so not listed as tools of their own. */
 const CAPTCHA_LINKED = new Set<string>(["capsolver", "nopecha"]);
 export type JsonSchema = Record<string, unknown>;
