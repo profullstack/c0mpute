@@ -101,6 +101,24 @@ pub const MAX_BYTES_PER_OWNER: u64 = 16 * GIB_BYTES;
 /// Sites per holding message, so one message stays well under gossipsub's
 /// 64 KiB limit.
 const SITES_PER_MESSAGE: usize = 200;
+/// The same for a change: few enough that striped entries, each with a group
+/// bitmap, fit too.
+const DELTA_SITES_PER_MESSAGE: usize = 20;
+/// A bigger change than this is sent as the whole list.
+const DELTA_MAX_SITES: usize = 400;
+
+/// What to tell nodes that heard `last` so they know `held`: the entries to
+/// put in and the sites to take out. `None`: send the whole list (nothing was
+/// announced yet, or too much changed).
+fn holding_delta(last: &HashMap<String, Held>, held: &[Held]) -> Option<(Vec<Held>, Vec<String>)> {
+    if last.is_empty() {
+        return None;
+    }
+    let took: Vec<Held> = held.iter().filter(|h| last.get(&h.site_id) != Some(*h)).cloned().collect();
+    let now: HashSet<&String> = held.iter().map(|h| &h.site_id).collect();
+    let gone: Vec<String> = last.keys().filter(|id| !now.contains(id)).cloned().collect();
+    (took.len() + gone.len() <= DELTA_MAX_SITES).then_some((took, gone))
+}
 /// Other holders asked for a chunk before this node lets a surplus copy go.
 const DROP_PROBES: usize = 12;
 /// How long a passed challenge keeps a holder counted toward the copies a
@@ -330,6 +348,16 @@ pub enum HostingMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_striped: Option<u64>,
     },
+    /// What changed in the sender's holding list since it last spoke: copies
+    /// taken (or changed) and copies let go. Its whole list still goes out
+    /// every [`Timing::announce_every`], so a node that missed this, or is too
+    /// old to know it and skips it, is at most that far behind.
+    HoldingDelta {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        took: Vec<Held>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        gone: Vec<String>,
+    },
     /// A signed availability receipt (proof-of-storage challenge result).
     /// Older nodes do not know this variant and skip it.
     Receipt { receipt: Receipt },
@@ -349,7 +377,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Held {
     pub site_id: String,
     pub manifest: String,
@@ -444,6 +472,8 @@ struct Inner {
     /// Serializes holding announcements: the parts of two lists sent at once
     /// would arrive interleaved. Holds the id of the last one sent.
     announcing: tokio::sync::Mutex<u64>,
+    /// What this node last told the network it holds, by site id.
+    announced: std::sync::Mutex<HashMap<String, Held>>,
     /// Per-peer speed and load for multi-source fetching.
     stats: fetch::Stats,
     /// Group layouts of striped manifests, by manifest hash.
@@ -768,6 +798,7 @@ impl Hosting {
             stats: fetch::Stats::default(),
             layouts: RwLock::new(HashMap::new()),
             announcing: tokio::sync::Mutex::new(rand::random()),
+            announced: std::sync::Mutex::new(HashMap::new()),
             short_since: std::sync::Mutex::new(HashMap::new()),
             over_since: std::sync::Mutex::new(HashMap::new()),
             pressure_at: std::sync::Mutex::new(None),
@@ -1043,6 +1074,9 @@ impl Hosting {
                         map.set_machine(&source, machine.filter(|m| m.len() <= 64));
                         map.set_shared(&source, list.shared);
                     }
+                    HostingMsg::HoldingDelta { took, gone } => {
+                        h.0.map.write().await.apply_holding_delta(&source, took, &gone);
+                    }
                     HostingMsg::Receipt { receipt } => {
                         h.0.map.write().await.apply_receipt(receipt);
                     }
@@ -1066,8 +1100,18 @@ impl Hosting {
         }
     }
 
-    /// Announce what this node holds, and count itself in its own map.
+    /// Announce what this node holds, and count itself in its own map. Called
+    /// after every copy taken or let go: a node with a long list sends only
+    /// what changed, its whole list waits for the announcer's next round.
+    ///
+    /// The whole list used to go out every time. With 10,000 sites on two
+    /// servers that was 94% of all gossip, 5.9 Mbit/s to every node before
+    /// forwarding, and it filled a home's Wi-Fi (2026-12-25).
     pub async fn announce_holding(&self) {
+        self.announce(false).await;
+    }
+
+    async fn announce(&self, whole: bool) {
         let (price, payout) = if self.0.hosts {
             (self.0.price, self.0.payout.clone())
         } else {
@@ -1154,6 +1198,21 @@ impl Hosting {
             map.set_machine(&self.0.me, machine.clone());
             let shared = held.iter().filter(|h| h.shared).map(|h| h.site_id.clone()).collect();
             map.set_shared(&self.0.me, shared);
+        }
+        let delta = {
+            let mut last = self.0.announced.lock().unwrap_or_else(|e| e.into_inner());
+            let delta = if whole || held.len() <= SITES_PER_MESSAGE { None } else { holding_delta(&last, &held) };
+            *last = held.iter().map(|h| (h.site_id.clone(), h.clone())).collect();
+            delta
+        };
+        if let Some((took, gone)) = delta {
+            for took in took.chunks(DELTA_SITES_PER_MESSAGE) {
+                self.publish(&HostingMsg::HoldingDelta { took: took.to_vec(), gone: Vec::new() }).await;
+            }
+            for gone in gone.chunks(SITES_PER_MESSAGE) {
+                self.publish(&HostingMsg::HoldingDelta { took: Vec::new(), gone: gone.to_vec() }).await;
+            }
+            return;
         }
         // Split by count and by size: group bitmaps make striped entries big.
         let mut chunks: Vec<Vec<Held>> = vec![Vec::new()];
@@ -1408,7 +1467,7 @@ impl Hosting {
                 if h.is_stopped() {
                     return;
                 }
-                h.announce_holding().await;
+                h.announce(true).await;
                 h.announce_refusals().await;
                 h.refresh_chunk_index().await;
                 h.connect_hosts().await;
@@ -5909,6 +5968,46 @@ mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 
+
+    #[test]
+    fn a_long_list_is_announced_by_what_changed() {
+        let held = |id: &str, seq: u64| Held { site_id: id.into(), manifest: format!("m{seq}"), seq, groups: None, shared: false };
+        let last: HashMap<String, Held> = (0..5_000).map(|i| format!("s{i}")).map(|id| (id.clone(), held(&id, 1))).collect();
+        let mut now: Vec<Held> = last.values().cloned().collect();
+        assert_eq!(holding_delta(&last, &now), Some((vec![], vec![])), "nothing changed: nothing to send");
+        assert_eq!(holding_delta(&HashMap::new(), &now), None, "nobody heard a list yet");
+        now.retain(|h| h.site_id != "s7");
+        now.iter_mut().find(|h| h.site_id == "s8").unwrap().seq = 2;
+        now.push(held("new", 1));
+        let (mut took, gone) = holding_delta(&last, &now).unwrap();
+        took.sort_by(|a, b| a.site_id.cmp(&b.site_id));
+        assert_eq!(took.iter().map(|h| h.site_id.as_str()).collect::<Vec<_>>(), ["new", "s8"]);
+        assert_eq!(gone, ["s7"]);
+        assert_eq!(holding_delta(&last, &now[..4_000]), None, "a big change is the whole list");
+    }
+
+    #[test]
+    fn a_change_updates_what_a_known_peer_holds() {
+        let mut map = ReplicaMap::default();
+        let took = |id: &str, groups: Option<String>| Held { site_id: id.into(), manifest: "m".into(), seq: 3, groups, shared: true };
+        map.apply_holding_delta("p", vec![took("a", None)], &[]);
+        assert!(map.peers.is_empty(), "a change from a peer whose list was never heard says too little");
+        map.apply_holding("p", [("a".to_string(), ("m".to_string(), 1)), ("b".to_string(), ("m".to_string(), 1))].into(), Instant::now());
+        let part = stripe::encode_groups(&BTreeSet::from([2u32]));
+        map.apply_holding_delta("p", vec![took("c", None), took("a", Some(part))], &["b".to_string()]);
+        let p = &map.peers["p"];
+        assert_eq!(p.sites.get("a"), Some(&("m".to_string(), 3)));
+        assert_eq!(p.groups.get("a"), Some(&BTreeSet::from([2u32])));
+        assert!(p.sites.contains_key("c") && !p.sites.contains_key("b"));
+        assert!(p.shared.contains("c"));
+        map.apply_holding_delta("p", vec![took("a", None)], &["c".to_string()]);
+        let p = &map.peers["p"];
+        assert!(!p.groups.contains_key("a"), "it holds the whole site now");
+        assert!(!p.sites.contains_key("c") && !p.shared.contains("c"));
+        // A node too old for this message fails to read it and moves on.
+        let wire = serde_json::to_string(&HostingMsg::HoldingDelta { took: vec![], gone: vec!["b".into()] }).unwrap();
+        assert_eq!(wire, r#"{"t":"holding_delta","gone":["b"]}"#);
+    }
 
     #[test]
     fn holding_messages_round_trip() {
