@@ -390,6 +390,18 @@ describe("rentals", () => {
     const yes = await rentalTool("rent_box", { kind: "shell", ssh_key: KEY, confirm_charge: true }, buyer, svc);
     expect(JSON.parse(yes.text).status).toBe("pending");
   });
+
+  test("the MCP rent_box tool takes the address for the login email", async () => {
+    const { svc, mails } = setup();
+    expect(JSON.stringify(RENTAL_TOOLS[0]!.inputSchema)).toContain('"email"');
+    const bad = await rentalTool("rent_box", { kind: "shell", ssh_key: KEY, confirm_charge: true, email: "nope" }, buyer, svc);
+    expect(bad.isError).toBe(true);
+    const r = JSON.parse((await rentalTool("rent_box", { kind: "shell", ssh_key: KEY, confirm_charge: true, email: "Agent@Example.com" }, buyer, svc)).text);
+    const host = { ready: true, kinds: ["shell"], free: 4, users: true, rentals: [] as { id: string; status: string; address?: string }[] };
+    await svc.hostPoll(HOST, parseHostState(host)!);
+    await svc.hostPoll(HOST, parseHostState({ ...host, rentals: [{ id: r.id, status: "running", address: "203.0.113.9:28000" }] })!);
+    expect(mails.map((m) => [m.id, m.to])).toEqual([[r.id, "agent@example.com"]]);
+  });
 });
 
 describe("browser plugins (TronBrowser store)", () => {
