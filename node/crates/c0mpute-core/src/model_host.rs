@@ -3371,18 +3371,16 @@ async fn run_job(
 pub fn spawn_load_runner(
     net: Arc<Libp2pNetwork>,
     store: ChunkStore,
-    load: WorkerLoad,
 ) -> mpsc::Sender<AcceptedJob> {
     let (tx, mut rx) = mpsc::channel::<AcceptedJob>(16);
     tokio::spawn(async move {
         while let Some(job) = rx.recv().await {
-            let Some(slot) = load.acquire().await else {
-                return;
-            };
+            // No slot and no share of the node budget: an install is mostly a
+            // download, and one that held them for many minutes on a slow link
+            // kept this node from running the models it already had.
             let net = net.clone();
             let store = store.clone();
             tokio::spawn(async move {
-                let _slot = slot;
                 let run = async {
                     let spec = crate::workflow::resolve_spec(&net, &job).await?;
                     let m = parse_load_spec(&spec).map_err(anyhow::Error::msg)?;

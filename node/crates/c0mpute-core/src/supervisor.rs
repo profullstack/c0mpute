@@ -670,7 +670,7 @@ impl Supervisor {
                     crate::model_host::spawn_state_loop(net.clone());
                     let runner_tx = match model_task {
                         Some(task) => crate::model_host::spawn_runner(task, net.clone(), store, load.clone()),
-                        None => crate::model_host::spawn_load_runner(net.clone(), store, load.clone()),
+                        None => crate::model_host::spawn_load_runner(net.clone(), store),
                     };
                     info!(%workload_type, "subscribing to job topic");
                     dispatch::run_worker_subscriber_with_load(
