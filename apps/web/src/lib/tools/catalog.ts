@@ -13,7 +13,13 @@ import { moduleToolDefs } from "./providers/run";
 import { NETWORK_TOOLS, TOOLKIT_RANK } from "./toolkits/specs";
 import { CAPTCHA_KINDS, TWOCAPTCHA_MAX_USD } from "./twocaptcha";
 
-export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh" | "crawl" | "c0mpute" | "profullstack" | "twocaptcha";
+export type ToolProvider = ProviderId | "nichedb" | "threatcrush" | "r4ck" | "readm3" | "web" | "captcha" | "mosh" | "crawl" | "c0mpute" | "profullstack" | "captcha-buster";
+
+/** The one captcha tool people see; `provider` picks the solver behind it. */
+export const CAPTCHA_BUSTER = "captcha-buster.solve";
+export const CAPTCHA_PROVIDERS = ["2captcha", "capsolver", "nopecha"] as const;
+/** Linked-key solvers reached through captcha-buster, so not listed as tools of their own. */
+const CAPTCHA_LINKED = new Set<string>(["capsolver", "nopecha"]);
 export type JsonSchema = Record<string, unknown>;
 
 export type ToolSpec = {
@@ -162,11 +168,12 @@ const BASE_TOOLS: ToolSpec[] = [
   // ── third-party providers in lib/tools/providers/ (gitlab, jira, shopify, ... and more github/slack/notion/google) ──
   ...moduleToolDefs().map((d) => conn(d.provider as ProviderId, d.action.action, d.action.description, d.action.params, d.action.write, d.tags)),
   {
-    name: "twocaptcha.solve",
-    provider: "twocaptcha",
+    name: CAPTCHA_BUSTER,
+    provider: "captcha-buster",
     description:
-      "Solve a token captcha (reCAPTCHA v2/v3, hCaptcha, Cloudflare Turnstile) for a page, or a hard image captcha, through 2Captcha. Returns the token to submit (g-recaptcha-response, h-captcha-response or cf-turnstile-response) or the image text. Takes 10-120 s. Paid only: three times 2Captcha's price per solve (at most $" + TWOCAPTCHA_MAX_USD + "), no free daily calls; a solve that fails is not charged.",
+      "Solve a captcha: reCAPTCHA v2/v3, hCaptcha or Cloudflare Turnstile for a page (returns the token to submit), or the text of a hard image captcha. Use it only on sites you own or are allowed to automate. Takes 10-120 s. provider picks who solves: 2captcha (default, no account needed; three times 2Captcha's price per solve, at most $" + TWOCAPTCHA_MAX_USD + ", no free daily calls), or capsolver / nopecha on your own linked key ($" + CONNECTION_PRICE_USD + " a call, they bill you for the solve). A solve that fails is not charged.",
     parameters: obj({
+      provider: str("Who solves it (default 2captcha). capsolver: every kind but hcaptcha. nopecha: every kind but turnstile. Both need your key linked at https://c0mpute.com/account/connections.", { enum: CAPTCHA_PROVIDERS }),
       kind: str("What to solve.", { enum: CAPTCHA_KINDS }),
       website_url: str("The page the captcha is on (token kinds)."),
       site_key: str("The captcha's site key: data-sitekey on the widget, or the k= / sitekey= parameter (token kinds)."),
@@ -197,10 +204,26 @@ export function orderTools(tools: ToolSpec[]): ToolSpec[] {
     .map((x) => x.t);
 }
 
-export const TOOLS: ToolSpec[] = orderTools([...NETWORK_TOOLS, ...BASE_TOOLS]);
+const ALL_TOOLS: ToolSpec[] = orderTools([...NETWORK_TOOLS, ...BASE_TOOLS]);
+/** The catalog people see. */
+export const TOOLS: ToolSpec[] = ALL_TOOLS.filter((t) => !CAPTCHA_LINKED.has(t.provider));
 
-const BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
+const BY_NAME = new Map(ALL_TOOLS.map((t) => [t.name, t]));
+// The name it had until 2026-12-25; callers may still send it.
+BY_NAME.set("twocaptcha.solve", BY_NAME.get(CAPTCHA_BUSTER)!);
 export const toolByName = (name: string): ToolSpec | undefined => BY_NAME.get(name);
+
+/**
+ * The tool a call really runs. captcha-buster.solve with provider capsolver or
+ * nopecha runs on the caller's linked key, priced as a linked-account call;
+ * everything else is the named tool.
+ */
+export function resolveTool(name: string, args: unknown): ToolSpec | undefined {
+  const t = toolByName(name);
+  if (t?.name !== CAPTCHA_BUSTER || !args || typeof args !== "object") return t;
+  const p = String((args as Record<string, unknown>).provider ?? "").trim().toLowerCase();
+  return CAPTCHA_LINKED.has(p) ? BY_NAME.get(`${p}.solve`) : t;
+}
 
 type Env = (name: string) => string;
 
@@ -210,18 +233,18 @@ export function toolEnabled(t: ToolSpec, env: Env): boolean {
   const p = (PROVIDERS as Record<string, Provider | undefined>)[t.provider];
   if (p && t.needs_connection && !p.token && p.oauth) return oauthEnabled(p, env);
   if (t.provider === "captcha") return !!env("C0MPUTE_CAPTCHA_URL");
-  if (t.provider === "twocaptcha") return !!env("TWOCAPTCHA_API_KEY");
+  if (t.provider === "captcha-buster") return !!env("TWOCAPTCHA_API_KEY");
   if (t.provider === "crawl") return !!(env("C0MPUTE_SCREENSHOT_URL") || env("C0MPUTE_CAPTCHA_URL"));
   return true;
 }
 
 /** "github.*", "*.search", "nichedb.search", "*" (also "github" = every github tool). */
 export function matchesPattern(name: string, pattern: string): boolean {
-  const p = pattern.trim().toLowerCase();
+  const p = pattern.trim().toLowerCase().replace(/^(twocaptcha|capsolver)(\.\*|\.solve)?$/, CAPTCHA_BUSTER);
   if (!p) return false;
   if (p === "*" || p === name) return true;
   if (!p.includes(".") && !p.includes("*")) return name.startsWith(`${p}.`);
-  const re = new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[a-z0-9_]*")}$`);
+  const re = new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[a-z0-9_-]*")}$`);
   return re.test(name);
 }
 
@@ -240,7 +263,7 @@ export function listParam(v: unknown): string[] {
 export function filterTools(tools: ToolSpec[], f: ToolFilter): ToolSpec[] {
   return tools.filter(
     (t) =>
-      // A paid-only (pass-through) tool is never picked up by a bare "*": name it ("twocaptcha.*") to opt in.
+      // A paid-only (pass-through) tool is never picked up by a bare "*": name it ("captcha-buster") to opt in.
       (!f.patterns?.length || f.patterns.some((p) => matchesPattern(t.name, p) && !(t.paid_only && p.trim() === "*"))) &&
       (!f.providers?.length || f.providers.includes(t.provider)) &&
       (!f.tags?.length || f.tags.every((g) => t.tags.includes(g))),
@@ -267,5 +290,5 @@ export function publicTool(t: ToolSpec, env: Env) {
 /** MCP tool names cannot carry dots in every client: github.list_repos <-> github_list_repos. */
 export const mcpName = (name: string) => name.replace(/\./g, "_");
 export function fromMcpName(mcp: string): ToolSpec | undefined {
-  return TOOLS.find((t) => mcpName(t.name) === mcp);
+  return TOOLS.find((t) => mcpName(t.name) === mcp) ?? (mcp === "twocaptcha_solve" ? toolByName(CAPTCHA_BUSTER) : undefined);
 }

@@ -86,10 +86,11 @@ an uncensored model because others may refuse to read a captcha. Treat it as a
 second opinion: on 12 generated 5-character captchas ddddocr read 6, and the
 2b, 4b and 9b uncensored models read 3, 4 and 5.
 
-`tools` runs `twocaptcha.solve` on [c0mpute tools](https://c0mpute.com/tools).
-Set `C0MPUTE_CAPTCHA_TOOL=capsolver.solve` to use the CapSolver account you
-linked at [account/connections](https://c0mpute.com/account/connections).
-CapSolver doesn't allow reselling, so it always runs on your own account.
+`tools` runs `captcha-buster.solve` on [c0mpute tools](https://c0mpute.com/tools),
+which uses 2Captcha by default. Set `C0MPUTE_CAPTCHA_TOOLS_PROVIDER` to
+`capsolver` or `nopecha` to solve on the account you linked at
+[account/connections](https://c0mpute.com/account/connections). CapSolver
+doesn't allow reselling, so it always runs on your own account.
 
 Use this only on sites you own or are allowed to automate.
 

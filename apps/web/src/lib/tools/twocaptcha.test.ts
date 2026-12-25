@@ -3,10 +3,11 @@ import { randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
 import type { Sql } from "../chat/store";
 import { buildTask, pollTiming, priceFor, solveWith2Captcha, TWOCAPTCHA_MAX_USD } from "./twocaptcha";
-import { filterTools, publicTool, toolByName, toolEnabled, TOOLS } from "./catalog";
+import { filterTools, fromMcpName, publicTool, resolveTool, toolByName, toolEnabled, TOOLS } from "./catalog";
 import { createToolStore } from "./store";
 import { executeTool, type ServiceDeps } from "./service";
 import { ToolError } from "./errors";
+import { nopechaTiming } from "./providers/nopecha";
 
 const realSleep = pollTiming.sleep;
 beforeAll(() => {
@@ -32,7 +33,7 @@ function fake2Captcha(script: Array<Record<string, unknown>>) {
 
 describe("twocaptcha", () => {
   test("catalog: paid only, 3x the dearest kind, gated on TWOCAPTCHA_API_KEY, not in a bare *", () => {
-    const t = toolByName("twocaptcha.solve")!;
+    const t = toolByName("captcha-buster.solve")!;
     expect(t).toBeDefined();
     expect(t.paid_only).toBe(true);
     expect(t.price_usd).toBe(TWOCAPTCHA_MAX_USD);
@@ -40,9 +41,9 @@ describe("twocaptcha", () => {
     expect(toolEnabled(t, () => "")).toBe(false);
     expect(toolEnabled(t, (n) => (n === "TWOCAPTCHA_API_KEY" ? KEY : ""))).toBe(true);
     expect(publicTool(t, () => "")).toMatchObject({ paid_only: true, status: "coming soon" });
-    expect(filterTools(TOOLS, { patterns: ["*"] }).map((x) => x.name)).not.toContain("twocaptcha.solve");
-    expect(filterTools(TOOLS, { patterns: ["twocaptcha.*"] }).map((x) => x.name)).toEqual(["twocaptcha.solve"]);
-    expect(filterTools(TOOLS, {}).map((x) => x.name)).toContain("twocaptcha.solve");
+    expect(filterTools(TOOLS, { patterns: ["*"] }).map((x) => x.name)).not.toContain("captcha-buster.solve");
+    expect(filterTools(TOOLS, { patterns: ["captcha-buster"] }).map((x) => x.name)).toEqual(["captcha-buster.solve"]);
+    expect(filterTools(TOOLS, {}).map((x) => x.name)).toContain("captcha-buster.solve");
   });
 
   test("tasks: each kind maps to its 2Captcha task type; bad args refused", () => {
@@ -101,7 +102,7 @@ function memSql(): Sql {
   };
 }
 
-describe("twocaptcha.solve through executeTool", () => {
+describe("captcha-buster.solve through executeTool", () => {
   const charges: Array<{ cost_usd: number }> = [];
   const mk = (fetchImpl: typeof fetch): ServiceDeps => ({
     store: createToolStore(memSql(), { key: randomBytes(32) }),
@@ -118,7 +119,7 @@ describe("twocaptcha.solve through executeTool", () => {
 
   test("never free: the first call of the day is charged 3x 2Captcha's cost", async () => {
     const { f } = fake2Captcha([{ errorId: 0, taskId: 5 }, { errorId: 0, status: "ready", solution: { gRecaptchaResponse: "03A" }, cost: "0.00299" }]);
-    const r = await executeTool(mk(f), caller, { tool: "twocaptcha.solve", args: { kind: "recaptcha_v2", website_url: "https://a.example/", site_key: "6Lc" }, via: "api" });
+    const r = await executeTool(mk(f), caller, { tool: "captcha-buster.solve", args: { kind: "recaptcha_v2", website_url: "https://a.example/", site_key: "6Lc" }, via: "api" });
     expect(r.ok).toBe(true);
     if (!r.ok) throw new Error("expected ok");
     expect(r.free).toBe(false);
@@ -129,10 +130,44 @@ describe("twocaptcha.solve through executeTool", () => {
   test("a failed solve is not charged; no account means 402, not a free call", async () => {
     const n = charges.length;
     const { f } = fake2Captcha([{ errorId: 0, taskId: 6 }, { errorId: 12, errorCode: "ERROR_CAPTCHA_UNSOLVABLE" }]);
-    const r = await executeTool(mk(f), caller, { tool: "twocaptcha.solve", args: { kind: "turnstile", website_url: "https://a.example/", site_key: "0x4" }, via: "api" });
+    const r = await executeTool(mk(f), caller, { tool: "captcha-buster.solve", args: { kind: "turnstile", website_url: "https://a.example/", site_key: "0x4" }, via: "api" });
     expect(r.ok).toBe(false);
     expect(charges.length).toBe(n);
-    const anon = await executeTool(mk(f), { owner: "c0mpute:u1", subject: null, connections: true }, { tool: "twocaptcha.solve", args: { kind: "turnstile", website_url: "https://a.example/", site_key: "0x4" }, via: "api" });
+    const anon = await executeTool(mk(f), { owner: "c0mpute:u1", subject: null, connections: true }, { tool: "captcha-buster.solve", args: { kind: "turnstile", website_url: "https://a.example/", site_key: "0x4" }, via: "api" });
     expect(anon).toMatchObject({ ok: false, status: 402 });
+  });
+
+  test("old names still work: twocaptcha.solve by name, pattern and MCP name", async () => {
+    expect(toolByName("twocaptcha.solve")?.name).toBe("captcha-buster.solve");
+    expect(fromMcpName("twocaptcha_solve")?.name).toBe("captcha-buster.solve");
+    expect(fromMcpName("captcha-buster_solve")?.name).toBe("captcha-buster.solve");
+    for (const p of ["twocaptcha.*", "capsolver.solve", "captcha-buster.*", "*.solve"]) expect(filterTools(TOOLS, { patterns: [p] }).map((x) => x.name)).toContain("captcha-buster.solve");
+    const { f } = fake2Captcha([{ errorId: 0, taskId: 5 }, { errorId: 0, status: "ready", solution: { token: "t" }, cost: "0.00145" }]);
+    const r = await executeTool(mk(f), caller, { tool: "twocaptcha.solve", args: { kind: "turnstile", website_url: "https://a.example/", site_key: "0x4" }, via: "api" });
+    expect(r).toMatchObject({ ok: true, cost_usd: 0.00435, result: { provider: "2captcha", solution: "t" } });
+  });
+
+  test("one listing: capsolver and nopecha are providers of captcha-buster, on the caller's own key", async () => {
+    expect(TOOLS.some((t) => /^(capsolver|nopecha|twocaptcha)\./.test(t.name))).toBe(false);
+    expect(resolveTool("captcha-buster.solve", { provider: "nopecha" })).toMatchObject({ name: "nopecha.solve", needs_connection: true, price_usd: 0.001 });
+    expect(resolveTool("captcha-buster.solve", {})?.name).toBe("captcha-buster.solve");
+    const args = { kind: "hcaptcha", website_url: "https://a.example/", site_key: "k", provider: "nopecha" };
+    const none = await executeTool(mk(fake2Captcha([]).f), caller, { tool: "captcha-buster.solve", args, via: "api" });
+    expect(none).toMatchObject({ ok: false, code: "no_connection" });
+    const bad = await executeTool(mk(fake2Captcha([]).f), caller, { tool: "captcha-buster.solve", args: { ...args, provider: "other" }, via: "api" });
+    expect(bad).toMatchObject({ ok: false, status: 400 });
+
+    nopechaTiming.pollMs = 0;
+    const seen: string[] = [];
+    const replies = [Response.json({ data: "job1" }), Response.json({ error: 14, message: "Incomplete job" }, { status: 409 }), Response.json({ data: "TOKEN" })];
+    const deps = mk((async (url: string, init: RequestInit) => {
+      seen.push(`${init.method} ${url}`);
+      expect(new Headers(init.headers).get("authorization")).toBe(`Bearer ${KEY}`);
+      return replies.shift()!;
+    }) as unknown as typeof fetch);
+    await deps.store.add({ owner: caller.owner, provider: "nopecha", label: "n", auth_kind: "token", secret: KEY, meta: {} });
+    const r = await executeTool(deps, caller, { tool: "captcha-buster.solve", args, via: "api" });
+    expect(r).toMatchObject({ ok: true, result: { provider: "nopecha", solution: "TOKEN" } });
+    expect(seen).toEqual(["POST https://api.nopecha.com/v1/token/hcaptcha", "GET https://api.nopecha.com/v1/token/hcaptcha?id=job1", "GET https://api.nopecha.com/v1/token/hcaptcha?id=job1"]);
   });
 });

@@ -59,7 +59,7 @@ describe("tool catalog", () => {
   test("every tool is provider.action with an object schema and a price", () => {
     const names = new Set<string>();
     for (const t of TOOLS) {
-      expect(t.name).toMatch(/^[a-z0-9]+\.[a-z0-9_]+$/);
+      expect(t.name).toMatch(/^[a-z0-9-]+\.[a-z0-9_]+$/);
       expect(t.name.startsWith(`${t.provider}.`)).toBe(true);
       expect((t.parameters as { type: string }).type).toBe("object");
       if (t.tags.includes("exec") || t.free || t.tags.includes("billed-as-chat")) {

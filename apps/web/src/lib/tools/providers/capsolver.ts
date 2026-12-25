@@ -61,7 +61,7 @@ async function solve(a: Args, c: Client) {
   const sol = d.solution ?? {};
   const solution = sol.gRecaptchaResponse ?? sol.token ?? sol.text;
   if (typeof solution !== "string" || !solution) throw new ToolError("CapSolver returned an empty solution", 502, "upstream");
-  return { kind, solution, ...(sol.userAgent ? { user_agent: sol.userAgent } : {}), task_id: taskId, duration_ms: Date.now() - t0 };
+  return { provider: "capsolver", kind, solution, ...(sol.userAgent ? { user_agent: sol.userAgent } : {}), task_id: taskId, duration_ms: Date.now() - t0 };
 }
 
 const balance = async (c: Client) => Number((await call(c, "/getBalance", {})).balance ?? 0);
@@ -69,7 +69,7 @@ const balance = async (c: Client) => Number((await call(c, "/getBalance", {})).b
 export const capsolver: ProviderModule = {
   id: "capsolver",
   name: "CapSolver",
-  blurb: "Solve captchas on your own CapSolver account.",
+  blurb: "Your own CapSolver key, for captcha-buster.",
   apiBase: "https://api.capsolver.com",
   hosts: ["api.capsolver.com"],
   token: {

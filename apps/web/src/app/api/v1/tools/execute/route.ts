@@ -1,5 +1,5 @@
 import { bearer, currentUser, env, json, rateLimit, clientIp, sameOrigin, siteUrl } from "@/lib/chat/server";
-import { toolByName } from "@/lib/tools/catalog";
+import { resolveTool, toolByName } from "@/lib/tools/catalog";
 import { apiError } from "@/lib/tools/api";
 import { executeTool } from "@/lib/tools/service";
 import { callerFor, toolDeps } from "@/lib/tools/server";
@@ -44,7 +44,7 @@ export async function POST(req: Request) {
     }
   }
   if (!user) {
-    const t = toolByName(body.tool);
+    const t = resolveTool(body.tool, args);
     const cfg = x402Config(env);
     if (bearer(req) || !t || t.needs_connection || !cfg) {
       return json({ error: { code: "unauthorized", message: "send Authorization: Bearer c0k_... (https://c0mpute.com/account)" + (t && !t.needs_connection && cfg ? ", or pay this call with x402 (X-PAYMENT)" : "") } }, 401, { "www-authenticate": 'Bearer realm="c0mpute"', ...CORS });
@@ -54,7 +54,7 @@ export async function POST(req: Request) {
     if (!paymentHeader(req)) return withCors(paymentRequired(t, cfg, siteUrl()));
     const paid = await settle(req, t, cfg, siteUrl());
     if (!paid.ok) return withCors(paymentRequired(t, cfg, siteUrl(), `payment refused: ${paid.reason}`));
-    const r = await executeTool(toolDeps(), { owner: `x402:${paid.payer ?? "anonymous"}`, subject: null, connections: false, prepaid: true }, { tool: t.name, args: args as Record<string, unknown>, via: "x402" });
+    const r = await executeTool(toolDeps(), { owner: `x402:${paid.payer ?? "anonymous"}`, subject: null, connections: false, prepaid: true }, { tool: body.tool, args: args as Record<string, unknown>, via: "x402" });
     return json(r, r.ok ? 200 : r.status, { "payment-response": paid.header, "x-payment-response": paid.header, ...CORS });
   }
   if (!sameOrigin(req)) return apiError(403, "forbidden", "cross-site request refused");

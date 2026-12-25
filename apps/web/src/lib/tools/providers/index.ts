@@ -21,6 +21,7 @@ import { linear } from "./linear";
 import { linkedin } from "./linkedin";
 import { mailchimp } from "./mailchimp";
 import { microsoft } from "./microsoft";
+import { nopecha } from "./nopecha";
 import { pagerduty } from "./pagerduty";
 import { salesforce } from "./salesforce";
 import { sentry } from "./sentry";
@@ -58,6 +59,7 @@ export const MODULES = {
   linkedin,
   mailchimp,
   microsoft,
+  nopecha,
   pagerduty,
   salesforce,
   sentry,

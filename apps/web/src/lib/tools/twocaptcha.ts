@@ -1,4 +1,4 @@
-// twocaptcha.solve: token and image captchas solved by 2Captcha
+// captcha-buster.solve, provider 2captcha (the default): token and image captchas solved by 2Captcha
 // (api.2captcha.com, API v2: createTask then getTaskResult), on the house
 // account TWOCAPTCHA_API_KEY. The network's own captcha.solve reads image and
 // math captchas for free-ish; this one covers what it refuses (reCAPTCHA v2/v3,

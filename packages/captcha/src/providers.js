@@ -7,8 +7,9 @@
 //   capsolver  your own CapSolver key
 //   2captcha   your own 2Captcha key
 //   nopecha    your own NopeCHA key (pictures)
-//   tools      c0mpute web tools: your c0k_ key runs twocaptcha.solve (paid
-//              from your c0mpute balance) or capsolver.solve (linked account)
+//   tools      c0mpute web tools: your c0k_ key runs captcha-buster.solve: 2Captcha
+//              (paid from your c0mpute balance), or the CapSolver or NopeCHA
+//              key linked to your c0mpute account
 
 import { CaptchaError } from "./errors.js";
 
@@ -192,24 +193,28 @@ const FACTORIES = {
     const key = o.toolsKey || ctx.env("C0MPUTE_API_KEY");
     if (!key) throw new CaptchaError("tools: set C0MPUTE_API_KEY (a c0k_ key from https://c0mpute.com/account)", 401);
     const url = trimSlash(o.toolsUrl || ctx.env("C0MPUTE_TOOLS_URL") || "https://c0mpute.com");
-    const tool = o.toolsTool || ctx.env("C0MPUTE_CAPTCHA_TOOL") || "twocaptcha.solve";
-    if (!["twocaptcha.solve", "capsolver.solve"].includes(tool)) throw new CaptchaError(`tools: unknown captcha tool ${tool}`, 400);
+    const tool = "captcha-buster.solve";
+    // toolsTool / C0MPUTE_CAPTCHA_TOOL is the older spelling: "capsolver.solve" or "twocaptcha.solve".
+    const old = o.toolsTool || ctx.env("C0MPUTE_CAPTCHA_TOOL");
+    const provider = o.toolsProvider || ctx.env("C0MPUTE_CAPTCHA_TOOLS_PROVIDER") || (old === "capsolver.solve" ? "capsolver" : "2captcha");
+    const kinds = { "2captcha": [...TOKEN, "hcaptcha"], capsolver: TOKEN, nopecha: ["recaptcha_v2", "recaptcha_v3", "hcaptcha"] }[provider];
+    if (!kinds) throw new CaptchaError(`tools: unknown captcha provider ${provider}: use 2captcha, capsolver or nopecha`, 400);
     return {
-      kinds: ["image", ...TOKEN, ...(tool === "twocaptcha.solve" ? ["hcaptcha"] : [])],
+      kinds: ["image", ...kinds],
       async solve(req) {
-        const args = { kind: req.type };
+        const args = { provider, kind: req.type };
         if (req.type === "image") args.image_base64 = req.image;
         else {
           const site = needSite(req, "tools");
           args.website_url = site.websiteURL;
           args.site_key = site.websiteKey;
           for (const k of ["action", "cdata", "invisible"]) if (req[k] != null) args[k] = req[k];
-          if (req.minScore != null && tool === "twocaptcha.solve") args.min_score = req.minScore;
+          if (req.minScore != null && provider === "2captcha") args.min_score = req.minScore;
         }
         const { json } = await request(ctx, "tools", `${url}/api/v1/tools/execute`, { headers: { authorization: `Bearer ${key}` }, body: { tool, args } });
         const r = json.result ?? json;
         if (typeof r.solution !== "string" || !r.solution) throw new CaptchaError("tools returned an empty solution", 502);
-        return { text: r.solution, tool, ...(json.cost_usd != null ? { cost_usd: json.cost_usd } : {}) };
+        return { text: r.solution, tool, provider, ...(json.cost_usd != null ? { cost_usd: json.cost_usd } : {}) };
       },
     };
   },
