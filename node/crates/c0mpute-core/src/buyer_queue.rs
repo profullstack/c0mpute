@@ -77,6 +77,7 @@ const KNOWN_WORKLOADS: &[&str] = &[
     "models.encode",
     "models.score",
     "models.extract",
+    "models.run",
 ];
 
 impl QueueConfig {

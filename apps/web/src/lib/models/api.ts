@@ -6,6 +6,7 @@
 //   POST /v1/embeddings   OpenAI-compatible -> models.encode (dense or sparse)
 //   POST /v1/rerank       Cohere/Jina-style -> models.score (rerankers, dense, ColBERT)
 //   POST /v1/extract      texts + labels -> models.extract (GLiNER spans, zero-shot labels)
+//   POST /v1/tasks/{task} a file or numbers -> models.run (lib/models/tasks.ts), priced per unit
 //
 // Billing: one Infernet usage charge per successful call (kind "models.call"),
 // provider c0mpute:<the worker's peer id>, so the node that served it earns.
@@ -16,16 +17,18 @@
 
 import catalog from "../../../../../node/crates/c0mpute-core/src/models_catalog.json";
 
-export type Task = "encode" | "score" | "extract";
-export type Family = "dense" | "rerank" | "sparse" | "colbert" | "image" | "gliner" | "zero-shot" | "visual-document" | "detection" | "ocr" | "speech";
+export type Task = "encode" | "score" | "extract" | "run";
+/** Families the node's task worker runs (task_worker.py). */
+export type TaskFamily = "cutout" | "upscale" | "detect" | "mesh" | "diarize" | "forecast";
+export type Family = TaskFamily | "dense" | "rerank" | "sparse" | "colbert" | "image" | "gliner" | "zero-shot" | "visual-document" | "detection" | "ocr" | "speech";
 export type CatalogModel = { id: string; hf: string; license: string; tasks: Task[]; family: Family; bytes?: number; refused?: string };
 export type ModelCatalog = { version: number; models: CatalogModel[]; excluded: { hf: string; license: string | null; reason: string | null }[] };
 
 export const CATALOG = catalog as ModelCatalog;
 
 /** Families this release hosts (DIP 0058). */
-export const BUILT: Family[] = ["dense", "rerank", "sparse", "colbert", "gliner", "zero-shot"];
-export const PHASE: Record<Family, 1 | 2 | 3> = { dense: 1, rerank: 1, sparse: 1, colbert: 2, image: 2, gliner: 2, "zero-shot": 2, "visual-document": 3, detection: 3, ocr: 3, speech: 3 };
+export const BUILT: Family[] = ["dense", "rerank", "sparse", "colbert", "gliner", "zero-shot", "cutout", "upscale", "detect", "mesh", "diarize", "forecast"];
+export const PHASE: Record<Family, 1 | 2 | 3 | 4> = { dense: 1, rerank: 1, sparse: 1, colbert: 2, image: 2, gliner: 2, "zero-shot": 2, "visual-document": 3, detection: 3, ocr: 3, speech: 3, cutout: 4, upscale: 4, detect: 4, mesh: 4, diarize: 4, forecast: 4 };
 
 /** Hosted now: a built family and not refused. */
 export const isHosted = (m: CatalogModel) => BUILT.includes(m.family) && !m.refused;
@@ -66,7 +69,7 @@ export function ratesFrom(env: (k: string) => string): Rates {
 }
 
 /** What one call costs: tokens at the task rate, at least one micro-dollar. */
-export function costUsd(task: Task, tokens: number, r: Rates): number {
+export function costUsd(task: Exclude<Task, "run">, tokens: number, r: Rates): number {
   const c = (tokens * { encode: r.encodePerM, score: r.scorePerM, extract: r.extractPerM }[task]) / 1e6;
   return Math.max(MIN_CHARGE_USD, Math.round(c * 1e6) / 1e6);
 }
@@ -74,11 +77,14 @@ export function costUsd(task: Task, tokens: number, r: Rates): number {
 export type EncodeCall = { task: "encode"; model: CatalogModel; spec: { v: 1; model: string; texts: string[]; input_type?: "query" | "document" }; encoding: "float" | "base64" };
 export type ScoreCall = { task: "score"; model: CatalogModel; spec: { v: 1; model: string; query: string; documents: string[] }; topN: number; returnDocuments: boolean };
 export type ExtractCall = { task: "extract"; model: CatalogModel; spec: { v: 1; model: string; texts: string[]; labels: string[]; threshold?: number; multi_label?: boolean } };
-export type Call = EncodeCall | ScoreCall | ExtractCall;
+/** A task model's call: `priceUsd` a unit, `units` guessed before the run (the node reports the real count). */
+export type RunCall = { task: "run"; model: CatalogModel; spec: { v: 1; model: string; input: Record<string, unknown> }; priceUsd: number; units: number };
+export type Call = EncodeCall | ScoreCall | ExtractCall | RunCall;
 
 /** Rough tokens (chars / 4): the balance check before the job; the node reports the real count. */
 export function estimateTokens(call: Call): number {
   const t = (s: string) => Math.ceil(s.length / 4);
+  if (call.task === "run") return call.units;
   if (call.task === "encode") return call.spec.texts.reduce((n, s) => n + t(s), 0);
   if (call.task === "extract") return call.spec.texts.reduce((n, s) => n + t(s) + call.spec.labels.reduce((k, l) => k + t(l), 0), 0);
   return call.spec.documents.reduce((n, d) => n + t(d) + t(call.spec.query), 0);
@@ -86,20 +92,25 @@ export function estimateTokens(call: Call): number {
 
 /** The tokens we bill: the node's count (the model's tokenizer) when present, else the estimate. */
 export function billedTokens(call: Call, result: Record<string, unknown>): number {
-  const n = Number((result.usage as { input_tokens?: unknown } | undefined)?.input_tokens);
+  const u = result.usage as { input_tokens?: unknown; units?: unknown } | undefined;
+  const n = Number(call.task === "run" ? u?.units : u?.input_tokens);
   return Number.isFinite(n) && n > 0 ? n : estimateTokens(call);
 }
+
+/** What a call costs for `n` tokens (units, for a task model). */
+export const priceOf = (call: Call, n: number, r: Rates): number => (call.task === "run" ? Math.max(MIN_CHARGE_USD, Math.round(call.priceUsd * n * 1e6) / 1e6) : costUsd(call.task, n, r));
 
 type Parsed<T> = { ok: true; value: T } | { ok: false; status: number; error: string };
 const bad = (error: string, status = 400): { ok: false; status: number; error: string } => ({ ok: false, status, error });
 
-function pickModel(raw: unknown, task: Task): Parsed<CatalogModel> {
+export function pickModel(raw: unknown, task: Task): Parsed<CatalogModel> {
   if (typeof raw !== "string" || !raw) return bad("model is required (see https://c0mpute.com/models)");
   const any = catalogModel(raw);
   if (!any) return bad(`model ${JSON.stringify(raw)} is not served on c0mpute; see https://c0mpute.com/models`, 404);
   if (any.refused) return bad(`${raw} is not hosted: ${any.refused}`, 422);
   if (!BUILT.includes(any.family)) return bad(`${raw} is a ${any.family} model; c0mpute hosts that family from phase ${PHASE[any.family]} (coming soon)`, 422);
   if (any.tasks.includes("extract") && task !== "extract") return bad(`${raw} extracts; call it with /v1/extract`);
+  if (any.tasks.includes("run") && task !== "run") return bad(`${raw} is a ${any.family} model; call it with /v1/tasks`);
   if (!any.tasks.includes(task)) return bad(`model ${raw} does not do ${task} (it does ${any.tasks.join(", ")})`);
   if (task === "encode" && any.family === "rerank") return bad(`${raw} is a reranker; call it with /v1/rerank`);
   if (task === "encode" && any.family === "colbert") return bad(`${raw} is a multi-vector model; call it with /v1/rerank`);
@@ -233,14 +244,16 @@ export type RunResult =
 
 const fail = (status: number, code: string, message: string, extra: Record<string, string> = {}): RunResult => ({ status, error: { code, message, ...extra } });
 
-/** Run a parsed call on the network and bill it. `subject` is who pays (null: refused). */
-export async function runModel(deps: Deps, subject: string | null, call: Call, timeoutMs = 280_000): Promise<RunResult> {
-  if (!subject) return fail(402, "payment_required", "connect CoinPay and add credit at https://c0mpute.com/checkout to use this API", { top_up_url: deps.topUpUrl });
+/** Run a parsed call on the network and bill it. `subject` is who pays (null: refused, unless the run is `free`). */
+export async function runModel(deps: Deps, subject: string | null, call: Call, timeoutMs = 280_000, free = false): Promise<RunResult> {
+  if (!subject && !free) return fail(402, "payment_required", "connect CoinPay and add credit at https://c0mpute.com/checkout to use this API", { top_up_url: deps.topUpUrl });
   if (JSON.stringify(call.spec).length > MAX_REQUEST_BYTES) return fail(413, "too_large", `request is over ${MAX_REQUEST_BYTES} bytes; send fewer or smaller items`);
-  const est = costUsd(call.task, estimateTokens(call), deps.rates);
-  const bal = await deps.balance(subject).catch(() => null);
-  if (bal === null) return fail(402, "payment_required", "no compute balance on this account; add credit at https://c0mpute.com/checkout", { top_up_url: deps.topUpUrl });
-  if (bal < est) return fail(402, "insufficient_balance", `balance $${bal.toFixed(6)} does not cover this call (~$${est.toFixed(6)})`, { top_up_url: deps.topUpUrl });
+  if (!free && subject) {
+    const est = priceOf(call, estimateTokens(call), deps.rates);
+    const bal = await deps.balance(subject).catch(() => null);
+    if (bal === null) return fail(402, "payment_required", "no compute balance on this account; add credit at https://c0mpute.com/checkout", { top_up_url: deps.topUpUrl });
+    if (bal < est) return fail(402, "insufficient_balance", `balance $${bal.toFixed(6)} does not cover this call (~$${est.toFixed(6)})`, { top_up_url: deps.topUpUrl });
+  }
 
   let ans: BridgeAnswer;
   try {
@@ -262,7 +275,8 @@ export async function runModel(deps: Deps, subject: string | null, call: Call, t
   const worker = String(ans.body.worker ?? "");
   const jobId = String(ans.body.job_id ?? "");
   const tokens = billedTokens(call, result);
-  const cost = costUsd(call.task, tokens, deps.rates);
+  if (free || !subject) return { status: 200, result, tokens, cost_usd: 0, worker, job_id: jobId, balance_usd: null };
+  const cost = priceOf(call, tokens, deps.rates);
   const charged = await deps.charge(subject, {
     idem_key: `models:${jobId || crypto.randomUUID()}`,
     kind: KIND,

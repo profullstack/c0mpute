@@ -8,6 +8,9 @@ import { apiPreflight, withApiCors } from "@/lib/chat/api-cors";
 import { billingSubject } from "@/lib/chat/billed-subject";
 import { balanceFor, currentUser, env, infernet, json, rateLimit, sameOrigin, siteUrl, unauthorized } from "@/lib/chat/server";
 import { modelById, ratesFrom, runModel, type BridgeAnswer, type Call, type Deps, type RunResult } from "./api";
+import { FREE_TASK_RUNS } from "./tasks";
+import { utcDay } from "@/lib/tools/billing";
+import { ownerOf, toolStore } from "@/lib/tools/server";
 import { statusHeader, statusOf, waitWarm, wantsAsync, type BridgeView, type ModelStatus } from "./status";
 
 const jobsUrl = () => (env("C0MPUTE_MODELS_JOBS_URL") || env("C0MPUTE_JOBS_URL") || "http://c0mpute-jobs-web:8788").replace(/\/$/, "");
@@ -92,6 +95,9 @@ export const hostingDeps = (): Deps => ({
   topUpUrl: `${siteUrl()}/checkout`,
 });
 
+/** Free task model runs per account and UTC day. */
+export const freeTaskRuns = () => (env("C0MPUTE_TASKS_FREE_PER_DAY") !== "" && Number(env("C0MPUTE_TASKS_FREE_PER_DAY")) >= 0 ? Number(env("C0MPUTE_TASKS_FREE_PER_DAY")) : FREE_TASK_RUNS);
+
 type Shape<P> = { ok: true; value: P } | { ok: false; status: number; error: string };
 
 /**
@@ -120,12 +126,27 @@ export async function handleModelCall<P extends Call>(req: Request, parse: (body
   // `Prefer: respond-async` or `?wait=false` get a 503 + Retry-After at once.
   const cold = await coldStart(req, parsed.value.model.id);
   if (cold) return cold;
-  const out = await runModel(hostingDeps(), billingSubject(user), parsed.value);
+  const call = parsed.value;
+  // Task models: the first few runs a day are free, given back when a run fails.
+  const owner = `tasks:${ownerOf(user)}`;
+  const day = utcDay();
+  let free = false;
+  if (call.task === "run" && freeTaskRuns() > 0) {
+    try {
+      free = (await toolStore().takeFree(owner, day)) <= freeTaskRuns();
+      if (!free) await toolStore().untakeFree(owner, day);
+    } catch (e) {
+      console.error("free task runs: could not count", e);
+      free = false;
+    }
+  }
+  const out = await runModel(hostingDeps(), billingSubject(user), call, undefined, free);
+  if (free && out.status !== 200) await toolStore().untakeFree(owner, day).catch(() => {});
   if (out.status !== 200 || !("result" in out)) {
     const e = (out as { error: { code: string; message: string; top_up_url?: string } }).error;
     return err(out.status, e.code, e.message, e.top_up_url ? { top_up_url: e.top_up_url } : {});
   }
-  return withApiCors(json(shape(parsed.value, out), 200, { "x-c0mpute-cost-usd": String(out.cost_usd), "x-c0mpute-worker": out.worker, "x-c0mpute-job": out.job_id }));
+  return withApiCors(json(shape(call, out), 200, { "x-c0mpute-cost-usd": String(out.cost_usd), "x-c0mpute-worker": out.worker, "x-c0mpute-job": out.job_id }));
 }
 
 /** The c0mpute block every answer carries. */

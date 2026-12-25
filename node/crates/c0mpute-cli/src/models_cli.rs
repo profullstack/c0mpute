@@ -519,7 +519,7 @@ async fn mirror(
             );
         }
     });
-    let fetched = model_host::fetch_hf(&m.hf, revision, &dir, &done, Some(&total)).await;
+    let fetched = model_host::fetch_hf(m, revision, &dir, &done, Some(&total)).await;
     ticker.abort();
     let (sha, files) = fetched?;
     let hash = model_host::set_hash(&files);

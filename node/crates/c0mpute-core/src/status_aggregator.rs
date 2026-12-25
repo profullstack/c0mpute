@@ -95,6 +95,7 @@ const KNOWN_WORKLOADS: &[&str] = &[
     "models.encode",
     "models.score",
     "models.extract",
+    "models.run",
     "models.load",
     // DIP 0033: builds and container jobs for trusted buyers.
     "container.run",

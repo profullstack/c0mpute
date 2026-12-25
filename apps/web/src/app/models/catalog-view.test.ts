@@ -44,6 +44,7 @@ describe("/models page", () => {
     expect(by("rasyosef/splade-mini")).toMatchObject({ live: true, endpoint: "POST /v1/embeddings" });
     expect(by("urchade/gliner_multi-v2.1")).toMatchObject({ live: true, installable: true, endpoint: "POST /v1/extract", price: "$0.05 / 1M tokens" });
     expect(by("colbert-ir/colbertv2.0")).toMatchObject({ live: true, installable: true, endpoint: "POST /v1/rerank" });
+    expect(by("stabilityai/TripoSR")).toMatchObject({ live: true, installable: true, endpoint: "POST /v1/tasks/3d", price: "$0.05 / model", task: "photo to 3D" });
     expect(by("openai/whisper-large-v3-turbo")).toMatchObject({ live: false, note: "coming in phase 3" });
     const stella = by("NovaSearch/stella_en_400M_v5");
     expect(stella).toMatchObject({ live: false, installable: false, price: "not offered" });
@@ -80,7 +81,7 @@ describe("/models page", () => {
     for (const e of CATALOG.excluded) {
       expect(CATALOG.models.some((m) => m.hf === e.hf || m.id === e.hf)).toBe(false);
     }
-    for (const m of CATALOG.models) expect(["apache-2.0", "mit"]).toContain(m.license);
+    for (const m of CATALOG.models) for (const l of m.license.split("+")) expect(["apache-2.0", "mit"]).toContain(l);
   });
 });
 

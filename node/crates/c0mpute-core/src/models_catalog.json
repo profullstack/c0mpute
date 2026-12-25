@@ -1031,6 +1031,204 @@
     "encode"
    ],
    "family": "visual-document"
+  },
+  {
+   "id": "onnx-community/BiRefNet_lite-ONNX",
+   "hf": "onnx-community/BiRefNet_lite-ONNX",
+   "license": "mit",
+   "tasks": [
+    "run"
+   ],
+   "family": "cutout",
+   "bytes": 224005088,
+   "files": [
+    {
+     "path": "onnx/model.onnx",
+     "revision": "de15b22ba131738a16dff04aab8bdf8dc32e3ac1"
+    }
+   ]
+  },
+  {
+   "id": "onnx-community/BiRefNet-ONNX",
+   "hf": "onnx-community/BiRefNet-ONNX",
+   "license": "mit",
+   "tasks": [
+    "run"
+   ],
+   "family": "cutout",
+   "bytes": 972666916,
+   "files": [
+    {
+     "path": "onnx/model.onnx",
+     "revision": "534d3c82d3bb8b2f0867db6dfbc3a525b8e42f67"
+    }
+   ]
+  },
+  {
+   "id": "caidas/swin2SR-classical-sr-x2-64",
+   "hf": "caidas/swin2SR-classical-sr-x2-64",
+   "license": "apache-2.0",
+   "tasks": [
+    "run"
+   ],
+   "family": "upscale",
+   "bytes": 48607457,
+   "files": [
+    {
+     "path": "config.json",
+     "revision": "cee1c923c6a37361c6e5650b65dcf4be821e5d52"
+    },
+    {
+     "path": "pytorch_model.bin",
+     "revision": "cee1c923c6a37361c6e5650b65dcf4be821e5d52"
+    }
+   ]
+  },
+  {
+   "id": "caidas/swin2SR-realworld-sr-x4-64-bsrgan-psnr",
+   "hf": "caidas/swin2SR-realworld-sr-x4-64-bsrgan-psnr",
+   "license": "apache-2.0",
+   "tasks": [
+    "run"
+   ],
+   "family": "upscale",
+   "bytes": 48460913,
+   "files": [
+    {
+     "path": "config.json",
+     "revision": "bb13f02e45e88d00b6c202b3fbe6a181af144606"
+    },
+    {
+     "path": "pytorch_model.bin",
+     "revision": "bb13f02e45e88d00b6c202b3fbe6a181af144606"
+    }
+   ]
+  },
+  {
+   "id": "PekingU/rtdetr_v2_r18vd",
+   "hf": "PekingU/rtdetr_v2_r18vd",
+   "license": "apache-2.0",
+   "tasks": [
+    "run"
+   ],
+   "family": "detect",
+   "bytes": 80910521,
+   "files": [
+    {
+     "path": "config.json",
+     "revision": "5650961749fa93567c0d46fc7f43ea4f9e914107"
+    },
+    {
+     "path": "preprocessor_config.json",
+     "revision": "5650961749fa93567c0d46fc7f43ea4f9e914107"
+    },
+    {
+     "path": "model.safetensors",
+     "revision": "5650961749fa93567c0d46fc7f43ea4f9e914107"
+    }
+   ]
+  },
+  {
+   "id": "PekingU/rtdetr_v2_r50vd",
+   "hf": "PekingU/rtdetr_v2_r50vd",
+   "license": "apache-2.0",
+   "tasks": [
+    "run"
+   ],
+   "family": "detect",
+   "bytes": 172182583,
+   "files": [
+    {
+     "path": "config.json",
+     "revision": "282494075698cab9faa1096ae26856890030c817"
+    },
+    {
+     "path": "preprocessor_config.json",
+     "revision": "282494075698cab9faa1096ae26856890030c817"
+    },
+    {
+     "path": "model.safetensors",
+     "revision": "282494075698cab9faa1096ae26856890030c817"
+    }
+   ]
+  },
+  {
+   "id": "stabilityai/TripoSR",
+   "hf": "stabilityai/TripoSR",
+   "license": "mit",
+   "tasks": [
+    "run"
+   ],
+   "family": "mesh",
+   "bytes": 1677246742,
+   "files": [
+    {
+     "path": "model.ckpt",
+     "revision": "5b521936b01fbe1890f6f9baed0254ab6351c04a"
+    }
+   ]
+  },
+  {
+   "id": "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0",
+   "hf": "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0",
+   "license": "mit+apache-2.0",
+   "tasks": [
+    "run"
+   ],
+   "family": "diarize",
+   "bytes": 35589892,
+   "files": [
+    {
+     "path": "model.onnx",
+     "revision": "9403a6902bb58e3d5ae8c7e77c3422de279db2e0"
+    },
+    {
+     "path": "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+     "revision": "7829dca2f727a909e19d85983779c16db91a8f98",
+     "hf": "csukuangfj/speaker-embedding-models",
+     "as": "embedding.onnx"
+    }
+   ]
+  },
+  {
+   "id": "autogluon/chronos-2-small",
+   "hf": "autogluon/chronos-2-small",
+   "license": "apache-2.0",
+   "tasks": [
+    "run"
+   ],
+   "family": "forecast",
+   "bytes": 111750017,
+   "files": [
+    {
+     "path": "config.json",
+     "revision": "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a"
+    },
+    {
+     "path": "model.safetensors",
+     "revision": "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a"
+    }
+   ]
+  },
+  {
+   "id": "amazon/chronos-2",
+   "hf": "amazon/chronos-2",
+   "license": "apache-2.0",
+   "tasks": [
+    "run"
+   ],
+   "family": "forecast",
+   "bytes": 477931539,
+   "files": [
+    {
+     "path": "config.json",
+     "revision": "915ec4364a8c2ad819c5cbfaf17fb092943969b0"
+    },
+    {
+     "path": "model.safetensors",
+     "revision": "915ec4364a8c2ad819c5cbfaf17fb092943969b0"
+    }
+   ]
   }
  ],
  "excluded": [

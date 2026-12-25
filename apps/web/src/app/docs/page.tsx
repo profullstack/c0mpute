@@ -640,7 +640,10 @@ curl -sS https://c0mpute.com/v1/chat/completions \\
           Billed to your compute balance per call by the tokens the model
           read: embeddings (dense and sparse) $0.02 / 1M input tokens, rerank
           $0.03 / 1M tokens, extraction $0.05 / 1M tokens. Every answer carries <code>x_c0mpute</code> (cost,
-          serving node, job). CLIP/SigLIP, OCR, detection and speech models
+          serving node, job). Models that take a picture, a recording or numbers
+          (background removal, upscaling, photo to 3D, detection, speakers,
+          forecasts) are at <a href="/tasks">/tasks</a>, priced per run through{" "}
+          <code>POST /v1/tasks/&#123;task&#125;</code>. CLIP/SigLIP, OCR, detection and speech models
           follow in later phases.
         </P>
         <Code>

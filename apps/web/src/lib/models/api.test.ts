@@ -31,8 +31,8 @@ const deps = (over: Partial<Deps> = {}): Deps & { charges: unknown[]; submits: u
 describe("catalog", () => {
   test("commercial licenses only; hosted families", () => {
     expect(CATALOG.models.length).toBeGreaterThanOrEqual(100);
-    for (const m of CATALOG.models) expect(["apache-2.0", "mit"]).toContain(m.license);
-    expect(new Set(MODELS.map((m) => m.family))).toEqual(new Set(["dense", "rerank", "sparse", "colbert", "gliner", "zero-shot"]));
+    for (const m of CATALOG.models) for (const l of m.license.split("+")) expect(["apache-2.0", "mit"]).toContain(l);
+    expect(new Set(MODELS.map((m) => m.family))).toEqual(new Set(["dense", "rerank", "sparse", "colbert", "gliner", "zero-shot", "cutout", "upscale", "detect", "mesh", "diarize", "forecast"]));
     expect(MODELS.every((m) => !m.refused && (m.bytes ?? 0) > 0)).toBe(true);
     // Repositories that need custom code are refused, with the reason.
     const stella = CATALOG.models.find((m) => m.id === "NovaSearch/stella_en_400M_v5")!;
