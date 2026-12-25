@@ -57,6 +57,9 @@ pub const MAX_CONCURRENT_JOBS: usize = 32;
 const MAX_REQUEST_BYTES: usize = workflow::MAX_SPEC_BYTES + 64 * 1024;
 const MAX_ALLOW_PEERS: usize = 64;
 /// Most peers a job may prefer (routing::Hints::preferred).
+/// How long a bridge listens before it may say that no node can do a job: a
+/// node older than 0.3.232 advertises once a minute, whatever this one does.
+const REGISTRY_GRACE: Duration = Duration::from_secs(75);
 const MAX_PREFER_PEERS: usize = 4;
 
 /// Workloads the bridge runs. Each knows its required capability tags, how
@@ -298,7 +301,7 @@ impl JobsBridge {
             registry,
             registry_since: tokio::time::Instant::now(),
             // One advert interval plus slack.
-            registry_grace: crate::capabilities::DEFAULT_ADVERTISE_INTERVAL + Duration::from_secs(15),
+            registry_grace: REGISTRY_GRACE,
             max_requeues: std::env::var("C0MPUTE_JOBS_MAX_REQUEUES")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
@@ -406,6 +409,7 @@ pub fn router(state: JobsBridge) -> Router {
         .route("/v1/models/status", get(models_status))
         .route("/v1/models/status/{*id}", get(model_status))
         .route("/v1/models/load", post(model_load))
+        .route("/v1/nodes/observed", get(nodes_observed))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -472,6 +476,15 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// `GET /v1/nodes/observed`: what each node did with the jobs this bridge gave
+/// it ([`crate::track_record`]).
+async fn nodes_observed(State(state): State<JobsBridge>, headers: HeaderMap) -> Response {
+    if !matches!(check_bearer(&headers, &state.token), BearerCheck::Ok) {
+        return ApiError(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" })).into_response();
+    }
+    Json(json!({ "nodes": crate::track_record::snapshot() })).into_response()
 }
 
 /// `GET /v1/models/status`: every hosted model's status across the

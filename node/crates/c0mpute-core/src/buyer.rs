@@ -354,6 +354,18 @@ fn e2e_required_capabilities(caps: &[String], confidential: bool) -> Vec<String>
 /// Returns once the receipt arrives (or the timeout expires). The caller
 /// is responsible for any further verification of `output_hash`.
 pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result<AuctionOutcome> {
+    let done = auction_inner(net, auction).await;
+    if let Ok(o) = &done {
+        for w in &o.failed_workers {
+            crate::track_record::finished(&o.job_id, w, false);
+        }
+        let ok = o.receipt.status == JobStatus::Completed;
+        crate::track_record::finished(&o.job_id, &o.accepted_bid.bidder_peer_id, ok);
+    }
+    done
+}
+
+async fn auction_inner(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result<AuctionOutcome> {
     if let Some(r) = auction.external_ref.as_deref()
         && !c0mpute_net::topics::valid_external_ref(r)
     {
@@ -584,6 +596,8 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
         patient: auction.workload_type != crate::inference::WORKLOAD,
         now_ms: unix_ms(),
     };
+    // Trust, but verify: an ETA is worth what this worker's past ones were.
+    let promised = crate::track_record::correct(&auction.workload_type, &mut bids);
     let tied = crate::routing::rank_with(&mut bids, auction.policy, auction.deadline.as_secs(), &hints);
     // Comparable bids share the work: a weighted draw among the near-best
     // (routing::spread_pick), so one chat at a time no longer always goes to
@@ -613,7 +627,12 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
     bids.retain(|b| b.bidder_peer_id != winner.bidder_peer_id);
 
     // ── award: seal the spec to the winner alone, publish the accept ──
+    let note = |b: &JobBid| {
+        let eta = promised.get(&b.bidder_peer_id).copied().unwrap_or(b.eta_seconds);
+        crate::track_record::awarded(&job_id, &b.bidder_peer_id, &auction.workload_type, eta);
+    };
     let mut awards: Vec<Award> = vec![award(&net, &auction, &offer, &session, &topic, &job_id, &winner).await?];
+    note(&winner);
 
     // ── wait for receipt ────────────────────────────────────────────
     // A twin fault (the accept reached another process running the winner's
@@ -758,6 +777,7 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
                                 Ok(a) => {
                                     recv_deadline =
                                         recv_deadline.max(Instant::now() + receipt_wait(auction.receipt_timeout, &next));
+                                    note(&next);
                                     winner = next;
                                     awards.push(a);
                                 }
@@ -796,6 +816,7 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
                         Ok(a) => {
                             reawards += 1;
                             recv_deadline = Instant::now() + receipt_wait(auction.receipt_timeout, &next);
+                            note(&next);
                             winner = next;
                             awards.push(a);
                             continue;
@@ -865,6 +886,7 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
             Ok(a) => {
                 reawards += 1;
                 recv_deadline = Instant::now() + receipt_wait(auction.receipt_timeout, &next);
+                note(&next);
                 winner = next;
                 awards.push(a);
                 lease_lost = false;
@@ -876,6 +898,11 @@ pub async fn run_auction(net: Arc<Libp2pNetwork>, auction: JobAuction) -> Result
     break 'receipts;
     }
 
+    // Taking a job and going silent counts against a node as a failure does.
+    crate::track_record::finished(&job_id, &winner.bidder_peer_id, false);
+    for w in &failed_workers {
+        crate::track_record::finished(&job_id, w, false);
+    }
     if lease_lost {
         return Err(AuctionFailure::NoReceipt(format!(
             "winner {} no longer holds the job (it restarted, dropped it or failed it without a receipt)",

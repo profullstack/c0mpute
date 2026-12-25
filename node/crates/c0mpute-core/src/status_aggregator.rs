@@ -722,6 +722,9 @@ struct NodeRow {
     /// The operator's listing (`mode`, `min_usd`, `fixed_usd`), if the node
     /// advertises one. Re-validated here: only known fields, sane numbers.
     pricing: Option<serde_json::Value>,
+    /// What the node has free right now ([`crate::capacity`]), checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<serde_json::Value>,
     /// What the node offers as storage (`free_bytes`, `total_bytes`,
     /// `per_gib_month`), when it runs the storage role. Numbers only.
     storage: Option<serde_json::Value>,
@@ -1035,6 +1038,7 @@ fn build_nodes(ads: &[(String, c0mpute_net::topics::CapabilityAd)], now: u64) ->
                 .filter(|a| a.len() <= 128)
                 .and_then(c0mpute_secure_chat::identity::normalize_query),
             pricing: listing(&ad.hardware),
+            live: crate::capacity::checked(&ad.hardware),
             storage: storage_offer(&ad.hardware),
             rtc_relay: rtc_relay_offer(&ad.hardware),
             gateway: ad

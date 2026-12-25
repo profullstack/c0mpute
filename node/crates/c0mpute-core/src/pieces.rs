@@ -232,9 +232,12 @@ pub async fn fetch_chunk(
     };
     let fetch = async {
         match provider {
-            Some(peer) => match net.fetch_from_peer(peer, &request).await {
-                Ok(bytes) => Ok(bytes),
-                Err(_) => net.fetch(&request).await,
+            Some(peer) => match (std::time::Instant::now(), net.fetch_from_peer(peer, &request).await) {
+                (asked, Ok(bytes)) => {
+                    crate::track_record::received(&peer.to_base58(), bytes.len(), asked.elapsed());
+                    Ok(bytes)
+                }
+                (_, Err(_)) => net.fetch(&request).await,
             },
             None => net.fetch(&request).await,
         }
