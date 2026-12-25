@@ -312,7 +312,7 @@ export default async function NodesPage() {
         {free.nodes > 0 && (
           <p className="text-sm">
             Free right now on {free.nodes} {free.nodes === 1 ? "node" : "nodes"}: <span className="accent font-bold">{free.cores_free} CPU cores, {free.ram_free} RAM, {free.vram_free} GPU memory</span>.{" "}
-            <span className="text-[var(--color-dim)]">Each node measures itself twice a minute. As data: <a href="/api/nodes">/api/nodes</a>.</span>
+            <span className="text-[var(--color-dim)]">Each node measures itself twice a minute. See <Link href="/capacity">live capacity and its public log</Link>.</span>
           </p>
         )}
         {p.nodes.length === 0 ? (

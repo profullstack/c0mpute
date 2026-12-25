@@ -17,6 +17,13 @@ export async function register() {
   } catch (e) {
     console.error("node earnings: could not start the recorder", e);
   }
+  // The public capacity log (/capacity): what every node has free, each five minutes.
+  try {
+    const { startCapacityRecorder } = await import("./lib/capacity/server");
+    startCapacityRecorder();
+  } catch (e) {
+    console.error("capacity log: could not start the recorder", e);
+  }
   // Disk (hosting) dues for /dashboard/disk: copy each finished hour out of
   // the gateways before their receipts age out.
   try {
