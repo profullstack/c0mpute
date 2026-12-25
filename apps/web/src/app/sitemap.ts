@@ -23,6 +23,7 @@ const staticPages: MetadataRoute.Sitemap = [
   { url: `${BASE}/chat`,               priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/train`,              priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/apps`,               priority: 0.9,  changeFrequency: "weekly" },
+  { url: `${BASE}/capacity`,           priority: 0.8,  changeFrequency: "always" },
   { url: `${BASE}/tasks`,              priority: 0.9,  changeFrequency: "weekly" },
   { url: `${BASE}/tasks/translate`,    priority: 0.8,  changeFrequency: "weekly" },
   ...TASKS.map((t) => ({ url: `${BASE}/tasks/${t.slug}`, priority: 0.8, changeFrequency: "weekly" as const })),
