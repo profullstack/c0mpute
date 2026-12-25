@@ -563,6 +563,19 @@ impl GuardSet {
         self.entries.iter().filter(|e| usable_now(e, &self.listed)).map(|e| e.peer_id.clone()).collect()
     }
 
+    /// Pinned guards that are listed but waiting out
+    /// [`GuardParams::retry_after`], the one that failed longest ago first.
+    /// For when no guard is usable: one failure can be a connection that had
+    /// gone stale, and refusing every request until a wait ends would leave
+    /// the client offline for minutes. These guards are pinned already, so
+    /// trying one early shows the client to no new relay.
+    pub fn resting(&self, now_ms: u64) -> Vec<String> {
+        let mut waiting: Vec<&GuardEntry> =
+            self.entries.iter().filter(|e| e.retry_at_ms > now_ms && self.listed.contains(&e.peer_id)).collect();
+        waiting.sort_by_key(|e| e.retry_at_ms);
+        waiting.into_iter().map(|e| e.peer_id.clone()).collect()
+    }
+
     /// Record whether a circuit's first hop answered through `guard`.
     pub fn record(&mut self, guard: &str, ok: bool, now_ms: u64) {
         let retry = ms(self.params.retry_after);
@@ -927,7 +940,9 @@ impl PathPlanner {
     /// guards it only reaches through a libp2p circuit relay: such a relayed
     /// connection is cut after a few minutes or megabytes, and every stream
     /// on the circuit with it. Only the order within the pinned set changes;
-    /// no guard is added or dropped for it.
+    /// no guard is added or dropped for it. When every pinned guard is
+    /// waiting after a failure, they are tried early ([`GuardSet::resting`])
+    /// rather than refusing every request until a wait ends.
     pub fn choose(&mut self, relays: &[VerifiedRelay], local: &str, port: u16, now_ms: u64) -> Option<ChosenPath> {
         self.choose_avoiding(relays, local, port, now_ms, &HashSet::new())
     }
@@ -946,6 +961,9 @@ impl PathPlanner {
         let mut guards = self.guards.usable(relays, local, now_ms);
         // Stable: the pinned order holds within each half.
         guards.sort_by_key(|g| !self.meta.reached_directly(g));
+        if guards.is_empty() {
+            guards = self.guards.resting(now_ms);
+        }
         let mut rng = rand::thread_rng();
         for guard_id in guards {
             let Some(guard) = relays.iter().find(|r| r.peer_id() == guard_id) else { continue };

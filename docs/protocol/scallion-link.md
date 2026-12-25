@@ -406,7 +406,10 @@ refuse. An open stream is still never moved or retried.
 **Order of the pinned guards.** A pinned guard this client has reached at a
 public address is used before one it reaches only through a libp2p circuit
 relay, because relays cut such connections after 10 minutes or 32 MB, and
-every stream on the circuit with them. The pinned set itself does not change.
+every stream on the circuit with them. When every pinned guard is waiting out
+the 10 minutes after a failure, the one that failed longest ago is tried
+early instead of refusing every request until a wait ends. The pinned set
+itself does not change in either case.
 
 Bounds (`SocksLimits`, defaults): 32 open streams, 64 connections still in
 the SOCKS handshake (more are closed at once), 4 circuits of at most 8
