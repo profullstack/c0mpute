@@ -106,6 +106,7 @@ pub mod temporal;
 pub mod openmodel;
 pub mod text;
 pub mod text_stream;
+pub mod track_record;
 pub mod train;
 pub mod train_verify;
 pub mod twin;

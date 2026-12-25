@@ -58,6 +58,24 @@ The numbers are the node's own word. A consumer keeps known fields and sane
 values only, uses them to rank and never as proof, and a node that lies wins
 jobs it then runs slowly, which its measured job times show.
 
+## Verified by real jobs
+
+A buyer already knows what a node promised (the ETA it bid), when its receipt
+came and how fast its result downloaded. `track_record.rs` writes those down
+per node and kind of job, and uses them:
+
+- After three finished jobs, a node's bids are read as its promise times its
+  record: one that says 10 s and takes 40 is ranked as 40 s. One that is too
+  modest gains the same way. The newest job weighs a quarter, so a node that
+  got faster or slower is seen soon.
+- Failing a job, or taking it and going silent, is counted.
+- Result downloads give an upload speed, which no node reports itself.
+
+No test job is run and no message is sent. A job pays one map update when it is
+awarded and one when it ends, in memory. The record is each buyer's own and
+starts empty when its process restarts. c0mpute.com shows what its bridge saw
+on /nodes ("proven by jobs") and in `/api/nodes` (`verified`).
+
 ## Privacy
 
 It adds load, free space and link speed to an ad that is already public. The
@@ -65,5 +83,5 @@ CPU model and disk paths stay off the public board.
 
 ## Not yet
 
-AMD, Intel and Apple GPUs report no `gpu` block, and upload speed is not
-measured.
+AMD, Intel and Apple GPUs report no `gpu` block, and records
+are not shared between buyers.

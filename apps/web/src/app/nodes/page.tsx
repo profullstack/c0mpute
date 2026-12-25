@@ -6,12 +6,15 @@ import {
   getNodesPayload,
   liveLines,
   liveTotals,
+  verifiedLines,
+  withVerified,
   withBans,
   NODE_GOAL,
   operatorEarnings,
   summarizeByType,
   usd,
 } from "@/lib/nodes";
+import { observedNodes } from "@/lib/nodes-verified";
 import { cardLabel, gpuFirst, gpuRows } from "@/lib/house-gpus";
 import { MARKET_FEE_PCT } from "@/lib/market";
 import { pageOg } from "@/lib/og";
@@ -60,7 +63,7 @@ function ago(s: number): string {
 
 export default async function NodesPage() {
   const [raw, earnings, banned] = await Promise.all([getNodesPayload(), getNetworkEarnings().catch(() => null), bannedBoardIds()]);
-  const p = withBans(raw, banned);
+  const p = withVerified(withBans(raw, banned), observedNodes());
   const inf = earnings?.infernet ?? null;
   const money = (n: number) => (n >= 0.01 || n === 0 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
   const online = p.workers_online;
@@ -325,6 +328,7 @@ export default async function NodesPage() {
                   <th className="py-2 pr-3">cores</th>
                   <th className="py-2 pr-3">bench</th>
                   <th className="py-2 pr-3" title="What the node measured on itself in the last minute">free now</th>
+                  <th className="py-2 pr-3" title="From real jobs c0mpute.com gave it: finished, time against what it promised, and how fast results came back">proven by jobs</th>
                   <th className="py-2 pr-3" title="Completed jobs in the last 24h, by type">jobs 24h</th>
                   <th className="py-2 pr-3" title="Accept-to-receipt time summed over those jobs">busy</th>
                   <th className="py-2 pr-3" title={`What buyers agreed to pay, minus the ${MARKET_FEE_PCT}% fee`}>agreed</th>
@@ -379,6 +383,9 @@ export default async function NodesPage() {
                     <td className="py-2 pr-3">{n.bench_score?.toLocaleString() ?? "-"}</td>
                     <td className="py-2 pr-3 whitespace-nowrap">
                       {n.live ? liveLines(n.live).map((l) => <span key={l} className="block">{l}</span>) : <span className="text-[var(--color-dim)]">-</span>}
+                    </td>
+                    <td className="py-2 pr-3 whitespace-nowrap">
+                      {verifiedLines(n.verified).length ? verifiedLines(n.verified).map((l) => <span key={l} className="block">{l}</span>) : <span className="text-[var(--color-dim)]">-</span>}
                     </td>
                     {n.jobs_24h && n.jobs_24h.jobs > 0 ? (
                       (() => {

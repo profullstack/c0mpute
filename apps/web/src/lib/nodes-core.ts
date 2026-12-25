@@ -27,6 +27,41 @@ export function liveLines(l: LiveCapacity | undefined): string[] {
   return out;
 }
 
+/** One node's record from real jobs, as the jobs bridge measured it. */
+export type Verified = {
+  jobs: number;
+  failed: number;
+  /** Actual time over promised time, averaged: 1 keeps its word, 2 takes twice as long. */
+  vs_promise?: number;
+  /** Upload speed seen on its results: at least this. */
+  up_bytes_per_s?: number;
+};
+
+/** Attach the bridge's records (by full peer id) to the board's rows (its last 8 characters). */
+export function withVerified(p: NodesPayload, observed: Record<string, unknown> | null): NodesPayload {
+  if (!observed) return p;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
+  const by = new Map<string, Verified>();
+  for (const [peer, raw] of Object.entries(observed)) {
+    const r = (raw ?? {}) as Record<string, unknown>;
+    const v: Verified = { jobs: n(r.jobs) ?? 0, failed: n(r.failed) ?? 0, vs_promise: n(r.vs_promise), up_bytes_per_s: n(r.up_bytes_per_s) };
+    if (v.jobs || v.failed || v.up_bytes_per_s) by.set(peer.slice(-8), v);
+  }
+  return { ...p, nodes: p.nodes.map((x) => (by.has(x.id) ? { ...x, verified: by.get(x.id) } : x)) };
+}
+
+/** The record in plain words. */
+export function verifiedLines(v: Verified | undefined): string[] {
+  if (!v) return [];
+  const out: string[] = [];
+  const all = v.jobs + v.failed;
+  if (all) out.push(`${v.jobs.toLocaleString("en-US")} of ${all.toLocaleString("en-US")} jobs done`);
+  const r = v.vs_promise;
+  if (r !== undefined) out.push(r > 1.25 ? `${r.toFixed(1)}x slower than it said` : r < 0.8 ? "faster than it said" : "as fast as it said");
+  if (v.up_bytes_per_s) out.push(`${Math.max(0.1, (v.up_bytes_per_s * 8) / 1e6).toFixed(v.up_bytes_per_s < 1.25e6 ? 1 : 0)}+ Mbit/s up`);
+  return out;
+}
+
 /** What the reporting nodes have free, added up. Self-reported. */
 export function liveTotals(nodes: { live?: LiveCapacity; cores: number | null }[]) {
   const on = nodes.filter((n) => n.live);
@@ -54,6 +89,8 @@ export interface NodeRow {
   ram_bytes: number | null;
   /** What the node has free right now, measured by the node twice a minute (0.3.232+). */
   live?: LiveCapacity;
+  /** What it did with real jobs c0mpute.com gave it, against what it promised. */
+  verified?: Verified;
   bench_score: number | null;
   bench_at: string | null;
   benchmarks: Record<string, WorkloadBenchmark> | null;
