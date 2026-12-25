@@ -1,6 +1,6 @@
 {
   "name": "@profullstack/c0mpute-captcha",
-  "version": "0.3.232",
+  "version": "0.3.233",
   "description": "Solve image, slider, gap, click-text, audio and math captchas on the c0mpute network, an uncensored vision LLM, or your own CapSolver, 2Captcha or NopeCHA key: library (fetch().then(solveCaptcha)), CLI and stdio MCP server.",
   "type": "module",
   "license": "MIT",

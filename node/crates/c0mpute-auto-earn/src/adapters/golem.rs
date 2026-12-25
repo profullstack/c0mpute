@@ -46,6 +46,9 @@ const VENUE: Venue = Venue::Golem;
 /// What `Published.reference` names: the provider's one price configuration.
 pub const SETTINGS_REFERENCE: &str = "golemsp-settings";
 
+/// The resource a Golem provider sells: the processor pool it was given.
+pub const RESOURCE_ID: &str = "cpu";
+
 /// The runtime preset the adapter sells and verifies.
 const VM_PRESET: &str = "vm";
 
@@ -313,6 +316,12 @@ impl MarketAdapter for Adapter {
             .build()
     }
 
+    fn set_rate(&mut self, asset: &str, fx: Fx) {
+        if asset == "GLM" {
+            self.config.fx = Some(fx);
+        }
+    }
+
     fn probe(&mut self, cx: &mut Ctx<'_>) -> Result<Probe, AdapterError> {
         let mut probe = Probe {
             venue: VENUE,
@@ -551,7 +560,8 @@ impl MarketAdapter for Adapter {
                 reference: id,
                 kind: ObligationKind::Agreement,
                 side: MarketSide::Supply,
-                external_id: None,
+                // One provider sells one pool, so every agreement is on it.
+                external_id: Some(RESOURCE_ID.to_string()),
                 binding: true,
                 started_at: approved.or(created),
                 ends_at: None,
@@ -561,6 +571,25 @@ impl MarketAdapter for Adapter {
                 detail: format!(
                     "approved agreement, our role: {role}; it keeps the price it was agreed at"
                 ),
+            });
+        }
+        // A running provider offers its price configuration to every
+        // requestor: that standing offer is what `publish` created.
+        let settings = parse_settings(&cx.call_ok(&self.show_call())?.body)?;
+        if let Some(vm) = settings.presets.iter().find(|p| p.name == VM_PRESET) {
+            out.push(Obligation {
+                reference: SETTINGS_REFERENCE.to_string(),
+                kind: ObligationKind::Offer,
+                side: MarketSide::Supply,
+                external_id: Some(RESOURCE_ID.to_string()),
+                binding: false,
+                started_at: None,
+                ends_at: None,
+                rate_per_hour: fresh_fx(self.config.fx, "GLM", cx.now)
+                    .ok()
+                    .map(|fx| glm_atto_to_usd(vm.per_hour, fx)),
+                owner_op: None,
+                detail: "the provider's standing offer at its configured price".to_string(),
             });
         }
         Ok(out)

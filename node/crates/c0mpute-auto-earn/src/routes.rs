@@ -372,9 +372,18 @@ pub struct RoutePolicy {
     pub markets: Vec<Venue>,
     /// Venues whose permissionless-protocol caveat the operator acknowledged at setup.
     pub acknowledged: Vec<Venue>,
+    /// Export routes the operator runs live to produce their first canary
+    /// evidence. Selling only: an import or cross-market route here is ignored.
+    pub canary: Vec<RouteKey>,
 }
 
 impl RoutePolicy {
+    /// Is this route in its canary run? Only an export can be: it buys
+    /// nothing, so the worst it can do is sell time at the asked price.
+    pub fn is_canary(&self, route: RouteKey) -> bool {
+        route.direction() == Direction::Export && self.canary.contains(&route)
+    }
+
     fn direction_on(&self, d: Direction) -> bool {
         match d {
             Direction::Import => self.enable_import,
@@ -450,7 +459,11 @@ pub fn activation(
         Reason::IdentityVerificationRequired | Reason::EconomicEligibilityUnproven => q.is_none(),
         _ => true,
     });
-    if policy.live && soft.is_empty() && a.status == RouteStatus::Qualified {
+    // A canary run is how evidence comes to exist: everything else about the
+    // route must be in order, and only the missing evidence is waived.
+    let canary = policy.is_canary(route) && soft.iter().all(|r| *r == Reason::NotQualified);
+    let qualified = soft.is_empty() && a.status == RouteStatus::Qualified;
+    if policy.live && (qualified || canary) {
         Activation {
             route,
             mode: RouteMode::Live,
@@ -479,6 +492,38 @@ mod tests {
 
     fn r(s: &str) -> RouteKey {
         RouteKey::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_canary_runs_an_export_live_and_nothing_else() {
+        let golem = r("c0mpute->golem");
+        let vast = r("c0mpute->vast");
+        let import = r("akash->c0mpute");
+        let mut p = RoutePolicy {
+            enabled: true,
+            live: true,
+            enable_import: true,
+            enable_export: true,
+            enable_cross_market: true,
+            approved: vec![golem, vast, import],
+            markets: Venue::EXTERNAL.to_vec(),
+            canary: vec![golem, vast, import],
+            ..RoutePolicy::default()
+        };
+        let none = BTreeMap::new();
+        let mode = |p: &RoutePolicy, k| activation(k, p, &none).mode;
+        // The caveat still has to be acknowledged first.
+        assert_eq!(mode(&p, golem), RouteMode::Shadow);
+        p.acknowledged = Venue::EXTERNAL.to_vec();
+        assert_eq!(mode(&p, golem), RouteMode::Live);
+        // Buying is never a canary, and an unverified account is not waived.
+        assert_eq!(mode(&p, import), RouteMode::Shadow);
+        assert_eq!(mode(&p, vast), RouteMode::Shadow);
+        p.live = false;
+        assert_eq!(mode(&p, golem), RouteMode::Shadow);
+        p.live = true;
+        p.canary.clear();
+        assert_eq!(mode(&p, golem), RouteMode::Shadow);
     }
 
     #[test]
@@ -621,6 +666,7 @@ mod tests {
             paused: vec![],
             markets: Venue::EXTERNAL.to_vec(),
             acknowledged: vec![],
+            canary: vec![],
         };
         let none = BTreeMap::new();
         // Approved but unacknowledged and unqualified: shadow only.

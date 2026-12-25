@@ -773,10 +773,26 @@ pub async fn run(cmd: MarketsCmd, config_path: &Path) -> Result<()> {
 
 // ---- the daemon loop ---------------------------------------------------------
 
-/// The resources this node could offer: its GPU, if it has one. Consent per
+/// The resources this node could offer: its GPU, if it has one, and its
+/// processor pool once the operator named it (`id = "cpu"`). Consent per
 /// market still comes from the config; no consent entry means no market.
-fn discover_resources(node: &str) -> Vec<ae::resource::ResourceSpec> {
+fn discover_resources(node: &str, cfg: &ae::config::AutoEarnConfig) -> Vec<ae::resource::ResourceSpec> {
     let mut out = Vec::new();
+    if cfg.resources.iter().any(|r| r.id == "cpu") {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u64)
+            .unwrap_or(1);
+        out.push(ae::resource::ResourceSpec {
+            id: "cpu".to_string(),
+            node: node.to_string(),
+            kind: ae::resource::ResourceKind::Cpu,
+            gpu_uuid: None,
+            vram_mib: 0,
+            cpu_milli: cores * 1000,
+            ram_mib: 0,
+            disk_gb: 0,
+        });
+    }
     if let Some(gpu) = c0mpute_core::gpu::detect() {
         out.push(ae::resource::ResourceSpec {
             id: "gpu:0".to_string(),
@@ -792,8 +808,190 @@ fn discover_resources(node: &str) -> Vec<ae::resource::ResourceSpec> {
     out
 }
 
+/// The tokens the markets settle in: symbol, Coinbase pair, CoinGecko id.
+const TOKENS: &[(&str, &str, &str)] = &[
+    ("GLM", "GLM-USD", "golem"),
+    ("AKT", "AKT-USD", "akash-network"),
+    ("ETH", "ETH-USD", "ethereum"),
+];
+
+/// One rate out of two independent sources: the lower one, and only when
+/// they agree within 3%. A single or a disputed price is no price.
+fn agreed_rate(a: Option<f64>, b: Option<f64>) -> Option<ae::money::Micros> {
+    let (a, b) = (a?, b?);
+    if !(a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0) || (a - b).abs() > 0.03 * a.max(b) {
+        return None;
+    }
+    ae::adapters::util::usd_to_micros(a.min(b)).filter(|m| *m > 0)
+}
+
+async fn get_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
+    let r = client.get(url).send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    r.json().await.ok()
+}
+
+/// Fresh USD rates for the tokens the markets pay in. What cannot be
+/// confirmed is left out, and whatever is priced in it then does nothing.
+async fn fetch_rates(client: &reqwest::Client, now: i64) -> BTreeMap<String, ae::adapters::util::Fx> {
+    let ids: Vec<&str> = TOKENS.iter().map(|t| t.2).collect();
+    let gecko = get_json(
+        client,
+        &format!(
+            "https://api.coingecko.com/api/v3/simple/price?ids={}&vs_currencies=usd",
+            ids.join(",")
+        ),
+    )
+    .await
+    .unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for (asset, pair, id) in TOKENS {
+        let spot = get_json(client, &format!("https://api.coinbase.com/v2/prices/{pair}/spot"))
+            .await
+            .and_then(|v| v["data"]["amount"].as_str().and_then(|s| s.parse::<f64>().ok()));
+        if let Some(usd) = agreed_rate(spot, gecko[*id]["usd"].as_f64()) {
+            out.insert(
+                asset.to_string(),
+                ae::adapters::util::Fx {
+                    usd_micros_per_unit: usd,
+                    observed_at: now,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// What the site shows about this node's trading: every market's state,
+/// every open offer, what came in, and the events since `after_seq`.
+fn trading_report(
+    d: &ae::daemon::Daemon,
+    after_seq: u64,
+) -> (serde_json::Value, u64) {
+    use ae::broker::ExportPhase;
+    let st = &d.broker.state;
+    let markets: serde_json::Map<String, serde_json::Value> = st
+        .venues
+        .iter()
+        .map(|(v, rt)| {
+            let alert = st
+                .alerts
+                .iter()
+                .rev()
+                .find(|a| a.key == format!("market:{v}") || a.key == format!("enrollment:{v}"));
+            let up = rt.reconciled > 0 && rt.suspended.is_none() && rt.backoff.may_work();
+            (
+                v.as_str().to_string(),
+                serde_json::json!({
+                    "ok": up,
+                    "last_ok": rt.last_ok,
+                    "why": if up { None } else { rt.suspended.clone().or_else(|| alert.map(|a| a.message.chars().take(200).collect())) },
+                }),
+            )
+        })
+        .collect();
+    let offers: Vec<serde_json::Value> = st
+        .exports
+        .values()
+        .filter(|e| e.route.dst.is_external())
+        .map(|e| {
+            serde_json::json!({
+                "resource": e.resource,
+                "market": e.route.dst.as_str(),
+                "ask_micros": e.ask_per_hour,
+                "since": e.since,
+                "shadow": e.shadow,
+                "state": match e.phase {
+                    ExportPhase::Offered => "for_sale",
+                    ExportPhase::PublishUncertain => "checking",
+                    ExportPhase::Withdrawing => "withdrawing",
+                    ExportPhase::Committed => "sold",
+                },
+            })
+        })
+        .collect();
+    let rentals: Vec<serde_json::Value> = st
+        .trades
+        .values()
+        .filter(|t| !t.state.is_terminal())
+        .map(|t| serde_json::json!({ "route": t.plan.route.to_string(), "state": t.state.as_str(), "charged_micros": t.supplier_charged }))
+        .collect();
+    let receipts: Vec<serde_json::Value> = st
+        .earnings
+        .receipts()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .take(200)
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id, "resource": r.resource, "market": r.market.as_str(), "route": r.route.to_string(),
+                "external_account": r.external_account, "offer_ref": r.offer_ref, "contract_ref": r.contract_ref,
+                "kind": r.kind, "corrects": r.corrects, "asset": r.asset, "amount_raw": r.amount_raw,
+                "gross_micros": r.gross, "external_commission_micros": r.external_commission,
+                "c0mpute_fee_micros": r.c0mpute_fee, "cost_micros": r.cost,
+                "fx_rate": r.fx_rate, "converted_at": r.converted_at,
+                "status": r.status, "payout_ref": r.payout_ref, "payee": r.payee,
+            })
+        })
+        .collect();
+    let node = &d.broker.settings.node;
+    let fresh: Vec<&ae::broker::AuditEvent> = st
+        .journal
+        .iter()
+        .filter(|e| e.seq > after_seq && !e.kind.starts_with("shadow_"))
+        .collect();
+    let recent = &fresh[fresh.len().saturating_sub(200)..];
+    let decisions: Vec<serde_json::Value> = recent
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "id": format!("{node}:{}:{}", e.at, e.seq), "at": e.at, "resource": e.subject, "action": e.kind,
+                "detail": { "text": e.detail.chars().take(300).collect::<String>() },
+            })
+        })
+        .collect();
+    let last = st.journal.last().map(|e| e.seq).unwrap_or(after_seq);
+    let body = serde_json::json!({
+        "call": "report",
+        "mode": if d.shadow { "shadow" } else { "live" },
+        "state": { "v": 1, "markets": markets, "offers": offers, "rentals": rentals },
+        "decisions": decisions,
+        "receipts": receipts,
+    });
+    (body, last)
+}
+
+/// Send one report to the account this node is linked to.
+async fn send_report(body: serde_json::Value) -> Result<()> {
+    let Some(link) = crate::account_cli::load_link() else {
+        return Ok(());
+    };
+    let state = body.to_string();
+    let ts = now_secs().max(0) as u64;
+    let msg = crate::fleet_agent::poll_message_with_state(&link.site, &link.peer_id, ts, &state);
+    crate::fleet_agent::signed_post(
+        &link.site,
+        "/api/v1/auto-earn/report",
+        serde_json::json!({ "peer_id": link.peer_id, "ts": ts, "state": state }),
+        &msg,
+    )
+    .await
+    .map(|_| ())
+}
+
 fn daemon_loop(config_path: PathBuf, forced: bool, handle: tokio::runtime::Handle) {
     let node = node_id();
+    let feed = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("c0mpute")
+        .build()
+        .unwrap_or_default();
+    let mut rates: BTreeMap<String, ae::adapters::util::Fx> = BTreeMap::new();
+    let mut rates_at = 0i64;
+    let mut reported_seq = 0u64;
     let mut daemon: Option<ae::daemon::Daemon> = None;
     let mut announced = false;
     loop {
@@ -826,7 +1024,7 @@ fn daemon_loop(config_path: PathBuf, forced: bool, handle: tokio::runtime::Handl
                 &node,
                 &account,
                 state_dir(),
-                discover_resources(&node),
+                discover_resources(&node, &cfg),
                 &mut transport_for,
                 now,
             ));
@@ -844,13 +1042,27 @@ fn daemon_loop(config_path: PathBuf, forced: bool, handle: tokio::runtime::Handl
                     d.authority_note
                 );
             }
+            if !d.shadow && now - rates_at >= 240 {
+                let fetched = handle.block_on(fetch_rates(&feed, now));
+                if !fetched.is_empty() {
+                    rates_at = now;
+                }
+                // An old rate ages out on its own (`Fx::MAX_AGE_SECS`).
+                rates.extend(fetched);
+            }
             // Cash on the funding account is not known to this build, and an
             // unknown balance refuses every purchase by design.
             let input = ae::broker::TickInput {
                 now,
+                rates: rates.clone(),
                 ..Default::default()
             };
             let report = d.pass(&cfg, &input);
+            let (body, seq) = trading_report(d, reported_seq);
+            match handle.block_on(send_report(body)) {
+                Ok(()) => reported_seq = seq,
+                Err(e) => tracing::debug!("auto earn: report not taken: {e:#}"),
+            }
             tracing::debug!(
                 "auto earn: pass at {} made {} decisions, {} events",
                 report.at,
@@ -914,6 +1126,15 @@ mod tests {
             (argv("c0mpute markets status --json"), false)
         );
         assert_eq!(rewrite_args(argv("c0mpute")), (argv("c0mpute"), false));
+    }
+
+    #[test]
+    fn a_rate_needs_two_sources_that_agree_and_takes_the_lower() {
+        assert_eq!(agreed_rate(Some(0.0737), Some(0.0738)), Some(73_700));
+        assert_eq!(agreed_rate(Some(0.0737), None), None);
+        assert_eq!(agreed_rate(Some(0.07), Some(0.08)), None);
+        assert_eq!(agreed_rate(Some(0.0), Some(0.0)), None);
+        assert_eq!(agreed_rate(Some(f64::NAN), Some(1.0)), None);
     }
 
     #[test]

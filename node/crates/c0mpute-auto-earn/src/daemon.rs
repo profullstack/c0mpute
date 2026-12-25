@@ -6,9 +6,9 @@
 //! runs one broker pass and persists the result. It never prompts.
 //!
 //! It starts in shadow mode and stays there until both hold: the operator
-//! set `[auto_earn.broker] mode = "live"`, and canary evidence for at least
-//! one approved route is on file (`qualifications.json`, written by the
-//! operator after a separately authorized canary). In shadow mode every
+//! set `[auto_earn.broker] mode = "live"`, and at least one route may write:
+//! canary evidence for it is on file (`qualifications.json`), or it is an
+//! export the operator listed in `canary_routes` to produce that evidence. In shadow mode every
 //! transport is wrapped in the shadow guard, so no write can leave the node.
 
 use std::collections::BTreeSet;
@@ -130,8 +130,18 @@ impl Daemon {
         now: i64,
     ) -> Daemon {
         let qualifications = load_qualifications(&dir);
-        let shadow = !(cfg.is_live() && !qualifications.is_empty());
         let mut settings = BrokerSettings::from_config(cfg, node, operator);
+        // The routes that may write: qualified ones, and an export the
+        // operator put in its canary run.
+        let writable: Vec<crate::routes::RouteKey> = qualifications
+            .iter()
+            .map(|q| q.route)
+            .chain(settings.routes.canary.iter().copied())
+            .filter(|r| {
+                settings.routes.is_canary(*r) || qualifications.iter().any(|q| q.route == *r)
+            })
+            .collect();
+        let shadow = !(cfg.is_live() && !writable.is_empty());
         for q in &qualifications {
             settings.qualifications.insert(q.route, q.clone());
         }
@@ -151,7 +161,9 @@ impl Daemon {
         for adapter in adapters::all() {
             let v = adapter.venue();
             let inner = transport_for(v);
-            let transport: Box<dyn Transport> = if shadow {
+            // A market no writable route touches keeps the guard, live or not.
+            let touched = writable.iter().any(|r| r.src == v || r.dst == v);
+            let transport: Box<dyn Transport> = if shadow || !touched {
                 Box::new(ShadowGuard::new(inner))
             } else {
                 inner
