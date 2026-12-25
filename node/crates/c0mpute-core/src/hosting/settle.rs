@@ -22,7 +22,7 @@
 //! in the window: what it earned in the window before the refusal is
 //! forfeited. Amounts round down to the micro-USD.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::proof::Receipt;
 use super::site::SiteRecord;
@@ -145,8 +145,40 @@ pub fn dues(
     from: u64,
     to: u64,
 ) -> Vec<Due> {
+    let payers = HashSet::from([payer.to_string()]);
+    dues_of(records, receipts, payouts, held, refused, &payers, from, to)
+        .into_iter()
+        .map(|(_, d)| d)
+        .collect()
+}
+
+/// [`dues`] for several payers in one pass, each due paired with its payer's
+/// key, sorted by payer, site and holder.
+///
+/// Receipts and holdings are indexed once, so the cost grows with their
+/// number, not with sites × receipts: a public gateway prices thousands of
+/// sites and tens of thousands of holdings every hour.
+#[allow(clippy::too_many_arguments)]
+pub fn dues_of(
+    records: &[SiteRecord],
+    receipts: &[Receipt],
+    payouts: &HashMap<String, Payee>,
+    held: &HashMap<(String, String), u64>,
+    refused: &HashMap<(String, String), (u64, u64)>,
+    payers: &HashSet<String>,
+    from: u64,
+    to: u64,
+) -> Vec<(String, Due)> {
     if to <= from {
         return Vec::new();
+    }
+    let mut receipts_by: HashMap<(&str, &str), Vec<&Receipt>> = HashMap::new();
+    for r in receipts.iter().filter(|r| (from..to).contains(&r.at)) {
+        receipts_by.entry((r.site_id.as_str(), r.holder.as_str())).or_default().push(r);
+    }
+    let mut held_by: HashMap<&str, Vec<(&str, u64)>> = HashMap::new();
+    for ((site, holder), bytes) in held.iter().filter(|(_, b)| **b > 0) {
+        held_by.entry(site.as_str()).or_default().push((holder.as_str(), *bytes));
     }
     let mut out = Vec::new();
     for rec in records {
@@ -154,7 +186,7 @@ pub fn dues(
         // with no preferred hosts: every holder is paid for what it holds.
         let terms = rec.terms().unwrap_or_default();
         let price = effective_price(rec);
-        if rec.payer_key() != payer || !rec.verify() {
+        if !payers.contains(rec.payer_key()) || !rec.verify() {
             continue;
         }
         let trusted = [rec.owner.as_str(), rec.payer_key()];
@@ -163,24 +195,19 @@ pub fn dues(
             .iter()
             .map(|h| (h.clone(), paid_share(rec)))
             .collect();
-        let mut others: Vec<(String, u64)> = held
-            .iter()
-            .filter(|((site, h), bytes)| *site == rec.site_id && **bytes > 0 && !rec.prefers(h))
-            .map(|((_, h), bytes)| (h.clone(), *bytes))
-            .collect();
-        others.sort();
-        holders.extend(others);
+        holders.extend(
+            held_by
+                .get(rec.site_id.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|(h, _)| !rec.prefers(h))
+                .map(|(h, bytes)| (h.to_string(), *bytes)),
+        );
         for (holder, bytes) in &holders {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             let (mut passed, mut challenged) = (0u64, 0u64);
-            for r in receipts {
-                if r.site_id == rec.site_id
-                    && r.holder == *holder
-                    && (from..to).contains(&r.at)
-                    && trusted.contains(&r.challenger.as_str())
-                    && seen.insert(r.sig.clone())
-                    && r.verify()
-                {
+            for r in receipts_by.get(&(rec.site_id.as_str(), holder.as_str())).into_iter().flatten() {
+                if trusted.contains(&r.challenger.as_str()) && seen.insert(r.sig.as_str()) && r.verify() {
                     challenged += 1;
                     if r.ok {
                         passed += 1;
@@ -191,21 +218,26 @@ pub fn dues(
                 .get(&(rec.site_id.clone(), holder.clone()))
                 .is_some_and(|(first, last)| *first < to && *last >= from);
             let amount = if forfeited { 0 } else { owed(price, *bytes, to - from, passed, challenged) };
-            out.push(Due {
-                site_id: rec.site_id.clone(),
-                holder: holder.clone(),
-                payee: payouts.get(holder).cloned(),
-                bytes: *bytes,
-                price,
-                amount,
-                passed,
-                challenged,
-                forfeited,
-                key: format!("c0mpute-hosting:{}:{}:{from}:{to}", rec.site_id, holder),
-            });
+            out.push((
+                rec.payer_key().to_string(),
+                Due {
+                    site_id: rec.site_id.clone(),
+                    holder: holder.clone(),
+                    payee: payouts.get(holder).cloned(),
+                    bytes: *bytes,
+                    price,
+                    amount,
+                    passed,
+                    challenged,
+                    forfeited,
+                    key: format!("c0mpute-hosting:{}:{}:{from}:{to}", rec.site_id, holder),
+                },
+            ));
         }
     }
-    out.sort_by(|a, b| a.site_id.cmp(&b.site_id).then(a.holder.cmp(&b.holder)));
+    out.sort_by(|(pa, a), (pb, b)| {
+        pa.cmp(pb).then_with(|| a.site_id.cmp(&b.site_id)).then_with(|| a.holder.cmp(&b.holder))
+    });
     out
 }
 
@@ -430,6 +462,52 @@ mod tests {
         assert_eq!(dp.amount, 4_000_000, "whole 4 GiB site at $1/GiB-month");
         assert_eq!(dsp.amount, 250_000, "a quarter GiB at $1/GiB-month");
         assert_ne!(dp.key, dsp.key);
+    }
+
+    /// A public gateway prices thousands of sites in one call. When every
+    /// site and holder rescanned every receipt this never finished, and the
+    /// disk ledger recorded nothing from 2026-12-22.
+    #[test]
+    fn thousands_of_sites_are_priced_in_one_pass() {
+        const SITES: usize = 3_000;
+        const HOLDERS: usize = 4;
+        let owners: Vec<_> = (0..3).map(|_| c0mpute_net::libp2p::identity::Keypair::generate_ed25519()).collect();
+        let hexes: Vec<String> = owners.iter().map(|o| crate::hosting::site::owner_hex(o).unwrap()).collect();
+        let holders: Vec<String> = (0..HOLDERS).map(|_| pid()).collect();
+        let chunk = Hash::of(b"c").to_hex();
+        let (mut records, mut receipts, mut held) = (Vec::new(), Vec::new(), HashMap::new());
+        for i in 0..SITES {
+            let owner = &owners[i % owners.len()];
+            let rec =
+                SiteRecord::sign_with_terms(owner, &format!("s{i}"), &Hash::of(b"m"), 1, 1024 * MIB, vec![], None).unwrap();
+            for h in &holders {
+                held.insert((rec.site_id.clone(), h.clone()), 1024 * MIB);
+                // Sixteen kept per holder, one of them in the window, which
+                // is what is signature-checked.
+                let one = Receipt::sign(
+                    owner,
+                    Challenge { site_id: &rec.site_id, manifest: &rec.manifest, holder: h, chunk: &chunk, ok: true, rtt_ms: 1, at: 10 },
+                )
+                .unwrap();
+                receipts.extend((0..15).map(|k| Receipt { at: MONTH_SECS + k, ..one.clone() }));
+                receipts.push(one);
+            }
+            records.push(rec);
+        }
+        let payers: HashSet<String> = hexes[..2].iter().cloned().collect();
+        let t = std::time::Instant::now();
+        let all = dues_of(&records, &receipts, &HashMap::new(), &held, &HashMap::new(), &payers, 0, MONTH_SECS);
+        assert!(t.elapsed() < std::time::Duration::from_secs(60), "took {:?}", t.elapsed());
+        assert_eq!(all.len(), SITES / 3 * 2 * HOLDERS, "two of the three payers were asked for");
+        assert!(all.iter().all(|(p, d)| payers.contains(p) && d.amount == 4_000 && d.challenged == 1));
+        // The same dues, in the same order, as asking payer by payer.
+        let mut sorted: Vec<&String> = payers.iter().collect();
+        sorted.sort();
+        let one_by_one: Vec<Due> = sorted
+            .into_iter()
+            .flat_map(|p| dues(&records, &receipts, &HashMap::new(), &held, &HashMap::new(), p, 0, MONTH_SECS))
+            .collect();
+        assert_eq!(all.into_iter().map(|(_, d)| d).collect::<Vec<_>>(), one_by_one);
     }
 
     #[test]

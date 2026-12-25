@@ -3735,7 +3735,7 @@ impl Hosting {
         let Some(payer) = self.0.challenger_hex.clone() else {
             return Vec::new();
         };
-        self.dues_of(&[payer], from, to).await.into_iter().map(|(_, d)| d).collect()
+        self.dues_of(HashSet::from([payer]), from, to).await.into_iter().map(|(_, d)| d).collect()
     }
 
     /// What every payer this node knows of owes the holders of its paid
@@ -3746,23 +3746,19 @@ impl Hosting {
     /// has paid (that is in the payer's own ledger, and a payer with
     /// `[payments]` off only logs it).
     pub async fn dues_all(&self, from: u64, to: u64) -> Vec<(String, settle::Due)> {
-        let payers: BTreeSet<String> = {
+        let payers: HashSet<String> = {
             let map = self.0.map.read().await;
             // Every site settles (free-tier ones at the floor price).
             map.records.values().map(|r| r.payer_key().to_string()).collect()
         };
-        let payers: Vec<String> = payers.into_iter().collect();
-        self.dues_of(&payers, from, to).await
+        self.dues_of(payers, from, to).await
     }
 
-    async fn dues_of(&self, payers: &[String], from: u64, to: u64) -> Vec<(String, settle::Due)> {
+    async fn dues_of(&self, payers: HashSet<String>, from: u64, to: u64) -> Vec<(String, settle::Due)> {
         if payers.is_empty() {
             return Vec::new();
         }
-        let mut held = HashMap::new();
-        for payer in payers {
-            held.extend(self.held_by_others(payer).await);
-        }
+        let held = self.held_by_others(&payers).await;
         let (records, payouts, mut receipts, refused) = {
             let map = self.0.map.read().await;
             let records: Vec<SiteRecord> = map.records.values().cloned().collect();
@@ -3775,28 +3771,29 @@ impl Hosting {
             (records, payouts, receipts, map.refused_at.clone())
         };
         receipts.extend(self.own_receipts().await);
-        let mut out = Vec::new();
-        for payer in payers {
-            out.extend(
-                settle::dues(&records, &receipts, &payouts, &held, &refused, payer, from, to)
-                    .into_iter()
-                    .map(|d| (payer.clone(), d)),
-            );
+        // Signature checks over a whole gateway's receipts take seconds: off
+        // the async workers, which also answer the gateway's requests.
+        let priced = tokio::task::spawn_blocking(move || {
+            settle::dues_of(&records, &receipts, &payouts, &held, &refused, &payers, from, to)
+        });
+        match priced.await {
+            Ok(dues) => dues,
+            // Never an empty answer: settlement would move past the window.
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
         }
-        out
     }
 
-    /// Bytes each hosting peer holds now of the sites `payer` pays for (every
+    /// Bytes each hosting peer holds now of the sites `payers` pay for (every
     /// site pays, free-tier ones at the floor),
     /// keyed (site id, peer), leaving out preferred hosts (they are paid
     /// their agreed share). A peer holding a striped site in part holds the
     /// bytes of its groups; one holding it whole holds all of it.
-    async fn held_by_others(&self, payer: &str) -> HashMap<(String, String), u64> {
+    async fn held_by_others(&self, payers: &HashSet<String>) -> HashMap<(String, String), u64> {
         let holdings: Vec<(SiteRecord, Vec<(String, Option<BTreeSet<u32>>)>)> = {
             let map = self.0.map.read().await;
             map.records
                 .values()
-                .filter(|r| r.payer_key() == payer)
+                .filter(|r| payers.contains(r.payer_key()))
                 .map(|r| {
                     let hs = map
                         .peers
