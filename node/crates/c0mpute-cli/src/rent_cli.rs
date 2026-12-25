@@ -55,6 +55,10 @@ enum Sub {
         /// Public key file (default ~/.ssh/id_ed25519.pub, then id_ecdsa.pub, id_rsa.pub).
         #[arg(long)]
         ssh_key: Option<String>,
+        /// Email the login details (user name, password, address, how to connect)
+        /// here when the box is up. Left out: your confirmed alert email, if any.
+        #[arg(long)]
+        email: Option<String>,
         /// Return at once instead of waiting for the box.
         #[arg(long)]
         no_wait: bool,
@@ -78,6 +82,10 @@ enum Sub {
         /// Older form of --minutes: a cap in days.
         #[arg(long, hide = true)]
         days: Option<u32>,
+        /// Email the login details (user name, password, address, how to connect)
+        /// here when the box is up. Left out: your confirmed alert email, if any.
+        #[arg(long)]
+        email: Option<String>,
         #[arg(long)]
         no_wait: bool,
     },
@@ -90,6 +98,10 @@ enum Sub {
         /// Public key file (default ~/.ssh/id_ed25519.pub, then id_ecdsa.pub, id_rsa.pub).
         #[arg(long)]
         ssh_key: Option<String>,
+        /// Email the login details (user name, password, address, how to connect)
+        /// here when the box is up. Left out: your confirmed alert email, if any.
+        #[arg(long)]
+        email: Option<String>,
         /// Return at once instead of waiting for the box.
         #[arg(long)]
         no_wait: bool,
@@ -104,6 +116,10 @@ enum Sub {
         /// Mac only for software development, building and testing (its section 3).
         #[arg(long)]
         accept_apple_sla: bool,
+        /// Email the login details (user name, password, address, how to connect)
+        /// here when the box is up. Left out: your confirmed alert email, if any.
+        #[arg(long)]
+        email: Option<String>,
         #[arg(long)]
         no_wait: bool,
     },
@@ -559,17 +575,17 @@ pub async fn run(args: &[String]) -> Result<()> {
     let url = base_url(cli.url.as_deref());
     let key = require_key()?;
     match cli.cmd {
-        Sub::Shell { days, ssh_key, no_wait } => {
+        Sub::Shell { days, ssh_key, email, no_wait } => {
             let key_text = read_ssh_key(ssh_key.as_deref())?;
-            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "shell", "days": days, "ssh_key": key_text}))).await?;
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(with_email(json!({"kind": "shell", "days": days, "ssh_key": key_text}), email))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
-        Sub::W3bs { days, ssh_key, no_wait } => {
+        Sub::W3bs { days, ssh_key, email, no_wait } => {
             let key_text = read_ssh_key(ssh_key.as_deref())?;
-            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "w3bs", "days": days, "ssh_key": key_text}))).await?;
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(with_email(json!({"kind": "w3bs", "days": days, "ssh_key": key_text}), email))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
-        Sub::Desktop { desktop, minutes, max_price, days, no_wait } => {
+        Sub::Desktop { desktop, minutes, max_price, days, email, no_wait } => {
             let mut body = json!({"kind": "desktop"});
             if let Some(de) = desktop {
                 body["desktop"] = json!(de);
@@ -582,17 +598,17 @@ pub async fn run(args: &[String]) -> Result<()> {
             if let Some(p) = max_price {
                 body["max_usd_per_hour"] = json!(p);
             }
-            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(body)).await?;
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(with_email(body, email))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
-        Sub::Mac { days, accept_apple_sla, no_wait } => {
+        Sub::Mac { days, accept_apple_sla, email, no_wait } => {
             if !accept_apple_sla {
                 bail!(
                     "a rented Mac is for software development, building and testing only, and you must agree to Apple's macOS Software License Agreement \
                      (https://www.apple.com/legal/sla/). Run again with --accept-apple-sla to agree."
                 );
             }
-            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(json!({"kind": "mac", "days": days, "accept_apple_sla": true}))).await?;
+            let r = call(&url, &key, reqwest::Method::POST, "/api/v1/rentals", Some(with_email(json!({"kind": "mac", "days": days, "accept_apple_sla": true}), email))).await?;
             finish(&url, &key, r, no_wait, cli.json).await
         }
         Sub::Browser { minutes, plugin, no_plugin, no_wait } => {
@@ -790,6 +806,14 @@ fn sh_quote(s: &str) -> String {
 
 fn enc(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
+}
+
+/// Adds the address for the login email to an order, when one was given.
+fn with_email(mut body: serde_json::Value, email: Option<String>) -> serde_json::Value {
+    if let Some(e) = email.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
+        body["email"] = json!(e);
+    }
+    body
 }
 
 fn read_ssh_key(path: Option<&str>) -> Result<String> {
@@ -1018,6 +1042,13 @@ async fn host_cmd(cmd: HostCmd) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn with_email_adds_a_trimmed_address_only_when_given() {
+        assert_eq!(super::with_email(json!({"kind": "shell"}), Some(" a@b.co ".into())), json!({"kind": "shell", "email": "a@b.co"}));
+        assert_eq!(super::with_email(json!({"kind": "shell"}), Some("  ".into())), json!({"kind": "shell"}));
+        assert_eq!(super::with_email(json!({"kind": "shell"}), None), json!({"kind": "shell"}));
+    }
+
     use super::*;
 
     #[test]

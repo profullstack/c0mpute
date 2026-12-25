@@ -19,7 +19,7 @@ const idArg = { id: { type: "string", description: "the browser session's rental
 export const RENTAL_TOOLS = [
   {
     name: "rent_box",
-    description: `Rent a box on c0mpute, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB), $${PRICE_USD_PER_DAY}/day; "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB): ${DESKTOP_PRICE}, at the cheapest ready host's hourly rate, never above max_usd_per_hour; minutes is the longest it may run (default ${DESKTOP_DEFAULT_MINUTES}), and it stops when the free minutes run out unless the balance covers the next ${DESKTOP_BLOCK_MINUTES} minutes; "w3bs" (a W3BS OS box: SSH in with your public key to zsh, the w3bs CLI, node and git, then install any package from w3bs.org/packages; 1 vCPU, 1 GiB), $${W3BS_PRICE_USD_PER_DAY}/day; or "mac" (a macOS VM on a dedicated Apple silicon Mac, opened the same way, sign in as c0), 2x our cost per day (see c0mpute.com/rent/mac for today's price; 409 no_mac_available when none is free). A Mac is for software development, building and testing only, and the person must agree to Apple's macOS license: pass accept_apple_sla: true only after they do. Day kinds run 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true; a desktop whose minutes fit in today's free minutes is not a charge and needs no confirm_charge. Then poll rental_status until status is "running" for the connection details. No mining, scanning or spam: abusive boxes are killed without refund.`,
+    description: `Rent a box on c0mpute, paid from this account's c0mpute balance: kind "shell" (SSH in with your public key; 1 vCPU, 1 GiB), $${PRICE_USD_PER_DAY}/day; "desktop" (Debian + Xfce, opened on a phone or in any browser from the c0mpute.com/desktop link, reached over the c0mpute network; 2 vCPU, 4 GiB): ${DESKTOP_PRICE}, at the cheapest ready host's hourly rate, never above max_usd_per_hour; minutes is the longest it may run (default ${DESKTOP_DEFAULT_MINUTES}), and it stops when the free minutes run out unless the balance covers the next ${DESKTOP_BLOCK_MINUTES} minutes; "w3bs" (a W3BS OS box: SSH in with your public key to zsh, the w3bs CLI, node and git, then install any package from w3bs.org/packages; 1 vCPU, 1 GiB), $${W3BS_PRICE_USD_PER_DAY}/day; or "mac" (a macOS VM on a dedicated Apple silicon Mac, opened the same way, sign in with the user name and password it shows), 2x our cost per day (see c0mpute.com/rent/mac for today's price; 409 no_mac_available when none is free). A Mac is for software development, building and testing only, and the person must agree to Apple's macOS license: pass accept_apple_sla: true only after they do. Day kinds run 1-30 days, charged when the box is up (nothing if it never starts). Tell the person the price and pass confirm_charge: true; a desktop whose minutes fit in today's free minutes is not a charge and needs no confirm_charge. Then poll rental_status until status is "running" for the connection details (a random user name of its own, the password, the address); pass email to have them emailed too when the box is up. No mining, scanning or spam: abusive boxes are killed without refund.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -30,6 +30,7 @@ export const RENTAL_TOOLS = [
         max_usd_per_hour: { type: "number", exclusiveMinimum: 0, maximum: 100, description: `desktop only: the most to pay per hour once the free minutes are used (default ${DESKTOP_DEFAULT_USD_PER_HOUR}); the order waits for a host at or under it` },
         ssh_key: { type: "string", description: "shell and w3bs only: one OpenSSH public key line (ssh-ed25519 AAAA...)" },
         accept_apple_sla: { type: "boolean", description: "mac only: true once the person agreed to Apple's macOS Software License Agreement and will use the Mac only for development, building and testing" },
+        email: { type: "string", description: "shell, w3bs, desktop and mac: where to email the login details (user name, password, address, how to connect) when the box is up; left out, the account's confirmed alert email if it has one" },
         confirm_charge: { type: "boolean", description: `true: the person agreed to the price ($${PRICE_USD_PER_DAY}/day for shell, $${W3BS_PRICE_USD_PER_DAY}/day for w3bs, the Mac price for mac, the hourly rate for a desktop that may run past today's free minutes)` },
       },
       required: ["kind"],
@@ -179,13 +180,13 @@ export async function rentalTool(name: string, args: Record<string, unknown>, us
               return { text: `Not rented: ${st.free_minutes_today_left} free minutes are left today and this asks for up to ${minutes}. Past the free minutes a desktop costs about $${st.usd_per_hour}/hour from their c0mpute balance, billed by the ${DESKTOP_BLOCK_MINUTES} minutes. Tell the person, then call again with confirm_charge: true (or ask for fewer minutes).`, isError: true };
             }
           }
-          return out(await svc.create(user, { kind: "desktop", minutes, ...(args.max_usd_per_hour !== undefined ? { max_usd_per_hour: args.max_usd_per_hour } : {}), ...(args.desktop !== undefined ? { desktop: args.desktop } : {}) }));
+          return out(await svc.create(user, { kind: "desktop", minutes, ...(args.max_usd_per_hour !== undefined ? { max_usd_per_hour: args.max_usd_per_hour } : {}), ...(args.desktop !== undefined ? { desktop: args.desktop } : {}), ...(args.email !== undefined ? { email: args.email } : {}) }));
         }
         if (args.confirm_charge !== true) {
           const price = args.kind === "mac" ? (await svc.macStatus()).price_usd_per_day : args.kind === "w3bs" ? W3BS_PRICE_USD_PER_DAY : PRICE_USD_PER_DAY;
           return { text: `Not rented: tell the person it costs $${price}/day from their c0mpute balance, then call again with confirm_charge: true.`, isError: true };
         }
-        return out(await svc.create(user, { kind: args.kind, days: args.days ?? 1, ssh_key: args.ssh_key, accept_apple_sla: args.accept_apple_sla }));
+        return out(await svc.create(user, { kind: args.kind, days: args.days ?? 1, ssh_key: args.ssh_key, accept_apple_sla: args.accept_apple_sla, ...(args.email !== undefined ? { email: args.email } : {}) }));
       case "list_rentals":
         return out(await svc.list(user));
       case "rental_status":
