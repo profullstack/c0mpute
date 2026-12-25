@@ -101,7 +101,7 @@ pub const PACKAGES: &[&str] = &[
     "protobuf==7.37.0",
 ];
 
-/// The task models' own virtualenv, built the first time one is loaded here.
+/// The task models' own virtualenv, built in the background once the text one works.
 pub const TASK_PACKAGES: &[&str] = &[
     "transformers==4.57.1",
     "safetensors==0.6.2",
@@ -138,6 +138,8 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(14 * 60);
 /// One call into the Python worker (a load reads up to a few GB).
 const CALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+/// In the background nobody waits: a slow link gets the time it needs.
+const TASK_INSTALL_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const RETRY_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 /// Free RAM a node keeps beside a model it loads.
 pub const RAM_MARGIN: u64 = 2 * GIB;
@@ -1181,7 +1183,7 @@ pub async fn install_runtime() -> Result<()> {
     install(Runtime::Text).await
 }
 
-/// The task models' virtualenv: about 2 GB, so only once one is wanted here.
+/// The task models' virtualenv: about 2 GB.
 async fn ensure_task_runtime() -> Result<()> {
     static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     let _g = L
@@ -1194,6 +1196,10 @@ async fn ensure_task_runtime() -> Result<()> {
 async fn install(runtime: Runtime) -> Result<()> {
     let python = runtime.python();
     let marker = runtime.marker();
+    let limit = match runtime {
+        Runtime::Text => INSTALL_TIMEOUT,
+        Runtime::Tasks => TASK_INSTALL_TIMEOUT,
+    };
     if marker.is_file() && python.is_file() {
         if crate::speech::python_version(&python).is_some_and(|v| runtime.python_ok(v)) {
             return Ok(());
@@ -1224,13 +1230,13 @@ async fn install(runtime: Runtime) -> Result<()> {
         pip(&[TORCH])
     };
     tokio::time::timeout(
-        INSTALL_TIMEOUT,
+        limit,
         crate::speech::run_checked(torch, "install CPU torch"),
     )
     .await
     .context("installing torch timed out")??;
     tokio::time::timeout(
-        INSTALL_TIMEOUT,
+        limit,
         crate::speech::run_checked(pip(runtime.packages()), "install the model packages"),
     )
     .await
@@ -2568,7 +2574,7 @@ pub struct NodeState {
     /// Model calls running now.
     #[serde(default)]
     pub busy: u32,
-    /// Runs task models (`models.run`); a node from before them does not say so.
+    /// Runs task models (`models.run`) now; a node from before them does not say so.
     #[serde(default)]
     pub tasks: bool,
     pub published_at_ms: u64,
@@ -2604,15 +2610,35 @@ impl NodeState {
     }
 }
 
-/// Whether this node can build the task models' virtualenv: a Python they
-/// support, or uv to fetch one.
-fn tasks_possible() -> bool {
-    static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
-        Runtime::Tasks.marker().is_file()
-            || crate::speech::find_uv().is_some()
-            || interpreter(Runtime::Tasks).is_some()
-    })
+/// Free disk the task models' virtualenv (about 2 GB) and one model want
+/// beside the space every node keeps free.
+const TASK_DISK: u64 = 6 * GIB;
+
+/// Whether the task models' virtualenv is built. Only then does a node offer
+/// them: on a slow link the build takes hours, and the first caller picked such
+/// a node and waited (2026-12-25).
+fn tasks_ready() -> bool {
+    Runtime::Tasks.marker().is_file()
+}
+
+/// Build the task models' virtualenv in the background, off any caller's time.
+fn spawn_task_runtime() {
+    tokio::spawn(async move {
+        while !tasks_ready() {
+            let python = crate::speech::find_uv().is_some() || interpreter(Runtime::Tasks).is_some();
+            if python && free_disk() >= DISK_MARGIN + TASK_DISK {
+                match ensure_task_runtime().await {
+                    Ok(()) => info!("models: task runtime ready; serving models.run"),
+                    Err(e) => {
+                        warn!(err = %format!("{e:#}"), "models: could not build the task runtime")
+                    }
+                }
+            }
+            if !tasks_ready() {
+                tokio::time::sleep(RETRY_BACKOFF).await;
+            }
+        }
+    });
 }
 
 /// This node's state now.
@@ -2631,7 +2657,7 @@ pub fn node_state() -> NodeState {
         ram_free: available_ram(),
         disk_free: free_disk(),
         busy: ACTIVE_JOBS.load(Ordering::Relaxed) as u32,
-        tasks: tasks_possible(),
+        tasks: healthy() && tasks_ready(),
         published_at_ms: now_secs() * 1000,
     }
 }
@@ -2643,6 +2669,7 @@ pub fn spawn_state_loop(net: Arc<Libp2pNetwork>) {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    spawn_task_runtime();
     tokio::spawn(async move {
         let _ = net.subscribe(STATE_TOPIC).await;
         let mut last_publish = Instant::now() - Duration::from_secs(3600);
