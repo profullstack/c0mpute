@@ -4,9 +4,9 @@ import { fleetFor } from "../accounts/server";
 import { aggregatorUrls } from "../aggregators";
 import { balanceFor, cloudSql } from "../chat/server";
 import { cleanJob, type AggregatorJob } from "../earnings/store";
-import { marketStore } from "../earnings/recorder";
+import { isHouseSubject, marketStore } from "../earnings/recorder";
 import { settledElsewhere } from "../market/settle";
-import { buildLive, createLiveJobs, SETTLE_STATE, webFetchRows, whoFor, type Live } from "./live";
+import { buildLive, createLiveJobs, LIVE_WINDOW_MS, SETTLE_STATE, splitCharged, webFetchRows, whoFor, type Live } from "./live";
 
 const source = {
   async page(base: string, since: number) {
@@ -53,9 +53,13 @@ export async function liveFor(user: { id: string; coinpay_sub: string | null }, 
   const mine = new Set(nodes.map((n) => n.node));
   await lookUpOwners([...new Set(jobs.filter((j) => mine.has(j.node) && j.buyer).map((j) => j.buyer!))]);
   const ownerOf = (p: string) => owners.get(p)?.user;
-  const charged = await marketStore().chargedOn([...mine], Date.now() - 86_400_000).catch(() => null);
-  const realized24hUsd = charged == null ? null : charged * (1 - MARKET_FEE_PCT / 100);
-  const live = buildLive({ nodes, jobs, now: Date.now(), since, earnedUsd, realized24hUsd, fresh, userId: user.id, ownerOf });
+  const now = Date.now();
+  const paid = await marketStore()
+    .chargedOn([...mine], now - 86_400_000, now - LIVE_WINDOW_MS)
+    .then((rows) => splitCharged(rows, user, isHouseSubject))
+    .catch(() => null);
+  const afterFee = (usd: number | undefined) => (usd == null ? null : usd * (1 - MARKET_FEE_PCT / 100));
+  const live = buildLive({ nodes, jobs, now, since, earnedUsd, realized1hUsd: afterFee(paid?.income_1h), realized24hUsd: afterFee(paid?.income_24h), ownPaid24hUsd: paid?.own_24h, fresh, userId: user.id, ownerOf });
   // How each job in the feed settled, and web fetch by buyer for the day. Both are extras: the page works without them.
   const market = marketStore();
   const [states, groups] = await Promise.all([
