@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { liveLines, liveTotals, verifiedLines, withVerified, type LiveCapacity, type NodesPayload } from "./nodes-core";
+import { hostsOf, liveLines, liveTotals, storageLines, verifiedLines, withVerified, type LiveCapacity, type NodesPayload } from "./nodes-core";
 
 const G = 1024 ** 3;
 const gpu: LiveCapacity = { load: 0.25, ram_free_bytes: 32 * G, disk_free_bytes: 2048 * G, jobs: 2, down_bytes_per_s: 12_500_000, gpu: { vram_total_bytes: 24 * G, vram_free_bytes: 20 * G, busy_pct: 40 } };
@@ -12,8 +12,23 @@ describe("live capacity", () => {
   });
 
   test("adds up only the nodes that report; an overloaded one has no cores free", () => {
-    const nodes = [{ cores: 16, live: gpu }, { cores: 32, live: { load: 2.6, ram_free_bytes: 8 * G } }, { cores: 64 }];
-    expect(liveTotals(nodes)).toEqual({ nodes: 2, cores_free: 12, ram_free: "40 GB", vram_free: "20 GB", jobs: 2 });
+    const nodes = [{ id: "a", ram_bytes: 64 * G, cores: 16, live: gpu }, { id: "b", ram_bytes: 32 * G, cores: 32, live: { load: 2.6, ram_free_bytes: 8 * G } }, { id: "c", ram_bytes: 16 * G, cores: 64 }];
+    expect(liveTotals(nodes)).toMatchObject({ nodes: 2, computers: 3, cores_free: 12, ram_free: "40 GB", vram_free: "20 GB", jobs: 2, storage_offered: "0 GB", storage_from_usd_tb_month: null });
+  });
+
+  test("a computer running several nodes is counted once, storage included", () => {
+    const live = (jobs: number, o = {}) => ({ load: 0.5, ram_free_bytes: 20 * G, disk_free_bytes: 293 * G, jobs, ...o });
+    const offer = { free_bytes: 2048 * G, total_bytes: 4096 * G, per_gib_month: 0.004 };
+    const nodes = [
+      { id: "a1", ram_bytes: 97_881_325_568, cores: 32, live: live(1), storage: offer },
+      { id: "a2", ram_bytes: 97_881_325_568, cores: 32, live: live(2), storage: offer },
+      { id: "a3", ram_bytes: 97_881_325_568, cores: 2, live: live(0, { load: 21 }) }, // in a small container
+      { id: "a4", ram_bytes: null, cores: null, live: live(1, { ram_free_bytes: 20.4 * G, disk_free_bytes: 293.1 * G }) }, // does not say its size
+      { id: "b1", ram_bytes: 16 * G, cores: 8, live: live(0, { ram_free_bytes: 4 * G, disk_free_bytes: 100 * G }), storage: { ...offer, per_gib_month: 0.002 } },
+    ];
+    expect([...hostsOf(nodes)].map(([h, on]) => [h, on.length])).toEqual([["a1", 4], ["b1", 1]]);
+    expect(liveTotals(nodes)).toEqual({ nodes: 5, computers: 2, cores_free: 20, ram_free: "24 GB", vram_free: "0 GB", disk_free: "393 GB", storage_offered: "4.0 TB", storage_from_usd_tb_month: 2.05, jobs: 4 });
+    expect(storageLines(offer)).toEqual(["2.0 TB of 4.0 TB for rent", "$4.10/TB a month"]);
   });
 
   test("real jobs are matched to the board by short id and said plainly", () => {

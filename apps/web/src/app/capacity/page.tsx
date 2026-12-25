@@ -7,7 +7,7 @@ import { pageOg } from "@/lib/og";
 import { CapacityLive } from "./capacity-live";
 
 const title = "Live capacity of every c0mpute node";
-const description = "What every node on the c0mpute network has free right now: CPU, memory, GPU, disk and network speed, checked against real jobs. Open data, with a public log.";
+const description = "What every node on the c0mpute network has free right now: CPU, memory, GPU, disk, storage for rent and network speed, checked against real jobs. Open data, with a public log.";
 
 export const metadata: Metadata = { title, description, alternates: { canonical: "https://c0mpute.com/capacity" }, ...pageOg(title, description, "/capacity") };
 export const dynamic = "force-dynamic";
@@ -40,6 +40,7 @@ curl -O -J "https://c0mpute.com/api/capacity?format=csv&hours=720"     # the log
         <h2 className="text-lg font-bold accent">how to read it</h2>
         <ul className="list-disc pl-6 text-sm leading-6">
           <li>Free numbers are each node&apos;s own word. &quot;Proven by jobs&quot; is what c0mpute.com measured on jobs it gave the node.</li>
+          <li>&quot;Disk free&quot; is on the disk a node works from. &quot;Storage for rent&quot; is what its operator offers, which may be other disks.</li>
           <li>CPU over 100% means more work than cores: jobs there are waiting on each other.</li>
           <li>Download speed shows once a node has downloaded something, and upload speed once it has sent back a large enough result. No test traffic is sent.</li>
           <li>GPU numbers cover NVIDIA cards so far. Nodes on older versions show no live numbers until they update.</li>

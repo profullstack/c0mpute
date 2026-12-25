@@ -24,7 +24,7 @@ export async function GET(req: Request) {
       const [board, history] = await Promise.all([liveBoard(), lastDay().catch(() => [])]);
       const nodes = board.nodes
         .filter((n) => !n.banned)
-        .map((n) => ({ id: n.id, name: n.name ?? null, class: n.class, cores: n.cores, ram_bytes: n.ram_bytes, version: n.version ?? null, last_seen_s: n.last_seen_s, live: n.live ?? null, verified: n.verified ?? null }));
+        .map((n) => ({ id: n.id, name: n.name ?? null, class: n.class, cores: n.cores, ram_bytes: n.ram_bytes, version: n.version ?? null, last_seen_s: n.last_seen_s, live: n.live ?? null, storage: n.storage ?? null, verified: n.verified ?? null }));
       return reply({ generated_at: new Date().toISOString(), totals: { online: nodes.length, ...liveTotals(board.nodes.filter((n) => !n.banned)) }, nodes, history });
     }
     const node = q.get("node");
