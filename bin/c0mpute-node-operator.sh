@@ -355,8 +355,11 @@ def set_in(table, key, value):
     stop = t.end() + end.start() if end else len(s)
     body = s[t.end():stop]
     line = "%s = %s" % (key, value)
-    if re.search(r"^%s\s*=.*$" % re.escape(key), body, re.M):
-        body = re.sub(r"^%s\s*=.*$" % re.escape(key), line, body, count=1, flags=re.M)
+    # A value may be a list over several lines (`kinds = [` ... `]`, how the worker writes it):
+    # replacing only its first line left the rest behind and broke the file (farley, 2026-12-25).
+    old = re.compile(r"^%s[ \t]*=[ \t]*(?:\[[^\]]*\][^\n]*|[^\n]*)$" % re.escape(key), re.M)
+    if old.search(body):
+        body = old.sub(lambda _: line, body, count=1)
     else:
         body = "\n" + line + body
     s = s[:t.end()] + body + s[stop:]

@@ -3468,14 +3468,30 @@ async fn run_worker(cmd: WorkerCmd, config_path: &std::path::Path) -> Result<()>
             // and the supervisor retries Kokoro in the background, only
             // advertising TTS once it actually works.
             if cfg.roles.contains(&Role::Tts) && cfg.speech.auto_install_enabled() {
-                if let Err(error) = c0mpute_core::speech::setup_tts("all").await {
-                    eprintln!("could not install every CPU TTS engine: {error:#}");
+                match tokio::time::timeout(SPEECH_SETUP_AT_START, c0mpute_core::speech::setup_tts("all")).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => eprintln!("could not install every CPU TTS engine: {error:#}"),
+                    // Gigabytes on a slow link: two desktops sat offline on it (2026-12-25).
+                    Err(_) => eprintln!("the TTS engines are still downloading; starting without waiting for them"),
                 }
             }
             if cfg.roles.contains(&Role::Stt) {
-                c0mpute_core::speech::setup_stt()
-                    .await
-                    .context("install the default CPU STT model before starting the worker")?;
+                let ready = match tokio::time::timeout(SPEECH_SETUP_AT_START, c0mpute_core::speech::setup_stt()).await {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(error)) => {
+                        eprintln!("could not install the CPU STT model: {error:#}");
+                        false
+                    }
+                    Err(_) => {
+                        eprintln!("the STT model is still downloading");
+                        false
+                    }
+                };
+                // Everything else this machine does must not wait for it, or stop over it.
+                if !ready {
+                    eprintln!("starting without speech to text; it is tried again at the next start");
+                    cfg.roles.retain(|r| *r != Role::Stt);
+                }
             }
             if default_speech_roles {
                 eprintln!(
@@ -7314,6 +7330,10 @@ fn run_uninstall(all: bool, purge: bool, yes: bool) -> Result<()> {
 // ────────────────────────────────────────────────────────────────────────
 // helpers
 // ────────────────────────────────────────────────────────────────────────
+
+/// How long `worker start` waits for the speech engines to install before it
+/// joins the network without them.
+const SPEECH_SETUP_AT_START: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The roles `worker start` runs with: `--roles` when given, otherwise the
 /// config's roles plus the defaults; then transcode for `--gpu`, and storage,
