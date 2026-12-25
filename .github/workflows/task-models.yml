@@ -30,14 +30,13 @@ jobs:
       - name: Install the runtime
         run: |
           pip install -q --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
-          pip install -q transformers==4.57.1 safetensors==0.6.2 onnxruntime pillow chronos-forecasting sherpa-onnx trimesh PyMCubes imageio-ffmpeg
+          grep -A12 'pub const TASK_PACKAGES' node/crates/c0mpute-core/src/model_host.rs | grep -oE '[A-Za-z-]+==[0-9.]+' | xargs pip install -q
           pip check
           pip freeze
       - name: Run every task model
         run: |
           pip install -q matplotlib
-          python scripts/sweep.py
-          python scripts/task-models-test.py cutout
+          python scripts/task-models-test.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

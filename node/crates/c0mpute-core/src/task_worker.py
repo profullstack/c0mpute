@@ -394,7 +394,7 @@ class Mesh:
         im = im.convert("RGBA")
         if not keep and im.getextrema()[3][0] == 255:
             raise BadRequest(
-                "the image has a background; cut the object out first (/v1/images/cutout), "
+                "the image has a background; cut the object out first (/v1/tasks/cutout), "
                 "or send remove_background: false to use the image as it is"
             )
         if not keep:
@@ -470,7 +470,9 @@ def decode_audio(raw):
 class Diarize:
     """Who speaks when: pyannote's segmentation plus a speaker embedding."""
 
-    APART = float(os.environ.get("C0MPUTE_TASK_SPEAKER_THRESHOLD") or 0.5)  # how unlike two voices must be
+    # How unlike two voices must be. 0.7 and 0.8 both count the speakers right
+    # in sherpa-onnx's four test recordings; 0.5 hears people who are not there.
+    APART = 0.75
 
     def __init__(self, path):
         self.path = path

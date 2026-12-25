@@ -168,7 +168,7 @@ pub fn role_key(workload: &str) -> &'static str {
         crate::ocr::WORKLOAD => "ocr",
         crate::gameserver::WORKLOAD_START | crate::gameserver::WORKLOAD_STOP => "gameserver",
         crate::embed::WORKLOAD => "embed",
-        crate::model_host::WORKLOAD_ENCODE | crate::model_host::WORKLOAD_SCORE | crate::model_host::WORKLOAD_LOAD => "models",
+        crate::model_host::WORKLOAD_ENCODE | crate::model_host::WORKLOAD_SCORE | crate::model_host::WORKLOAD_RUN | crate::model_host::WORKLOAD_LOAD => "models",
         crate::captcha::WORKLOAD => "captcha",
         crate::inference::WORKLOAD => "inference",
         crate::render::WORKLOAD => "render",

@@ -1176,14 +1176,14 @@
     "run"
    ],
    "family": "diarize",
-   "bytes": 34274078,
+   "bytes": 35589892,
    "files": [
     {
      "path": "model.onnx",
      "revision": "9403a6902bb58e3d5ae8c7e77c3422de279db2e0"
     },
     {
-     "path": "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+     "path": "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
      "revision": "7829dca2f727a909e19d85983779c16db91a8f98",
      "hf": "csukuangfj/speaker-embedding-models",
      "as": "embedding.onnx"

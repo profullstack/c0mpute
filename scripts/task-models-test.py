@@ -72,15 +72,14 @@ def main():
     chair = get("https://raw.githubusercontent.com/VAST-AI-Research/TripoSR/main/examples/chair.png")
     talk = get(hf("csukuangfj/speaker-embedding-models", "main", "2-two-speakers-en.wav"))
     opened = lambda s: Image.open(io.BytesIO(base64.b64decode(s)))  # noqa: E731
-    w = Worker()
-    pong, _ = w.ask(op="ping")
-    print("ping", pong)
-    assert pong["ok"]
     for m in json.loads((CORE / "models_catalog.json").read_text())["models"]:
         fam = m["family"]
         if fam not in want or fam not in FAMILIES:
             continue
         d = fetch(m)
+        w = Worker()  # its own, so the peak is this model's
+        pong, _ = w.ask(op="ping")
+        assert pong["ok"], pong
         got, took = w.ask(op="load", id=m["id"], path=str(d), family=fam)
         assert got["ok"], got
         print(f"\n{m['id']} ({fam}): loaded in {took:.1f}s, rss {got['rss_mb']} MB")
@@ -118,6 +117,10 @@ def main():
             diff /= 3 * 320 * 243
             print(f"  320x243 -> {im.size} in {t:.1f}s, units {r['units']}, mean difference {diff:.1f}/255")
             assert diff < 12
+            buf = io.BytesIO()
+            Image.open(io.BytesIO(cats)).resize((768, 512)).save(buf, "JPEG", quality=92)
+            r, t = run(image=b64(buf.getvalue()))
+            print(f"  768x512 in {t:.1f}s, units {r['units']}, {r['output']['mime']}")
         elif fam == "detect":
             r, t = run(image=b64(cats))
             objs = r["output"]["objects"]
@@ -171,6 +174,8 @@ def main():
             print(" ", run(False, series=past), run(False, series=[1, "x", 3], horizon=2))
         r, _ = w.ask(op="unload", id=m["id"])
         print(f"  unloaded, rss {r['rss_mb']} MB, peak", next(x for x in open(f"/proc/{w.p.pid}/status") if x.startswith("VmHWM")).split()[1:])
+        w.p.stdin.close()
+        w.p.wait()
     print("\nall good")
 
 

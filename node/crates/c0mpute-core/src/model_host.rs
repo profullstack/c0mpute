@@ -60,10 +60,13 @@ pub const WORKLOAD_SCORE: &str = "models.score";
 pub const WORKLOAD_LOAD: &str = "models.load";
 /// Spans (GLiNER) or labels (zero-shot) found in texts.
 pub const WORKLOAD_EXTRACT: &str = "models.extract";
+/// A task model (background removal, upscaling, 3D, speakers, ...) on one input.
+pub const WORKLOAD_RUN: &str = "models.run";
 pub const WORKLOADS: &[&str] = &[
     WORKLOAD_ENCODE,
     WORKLOAD_SCORE,
     WORKLOAD_EXTRACT,
+    WORKLOAD_RUN,
     WORKLOAD_LOAD,
 ];
 /// Gossip topic: each model-host node's model states, free RAM and disk.
@@ -96,6 +99,20 @@ pub const PACKAGES: &[&str] = &[
     "peft==0.22.0",
     "sentencepiece==0.2.3",
     "protobuf==7.37.0",
+];
+
+/// The task models' own virtualenv, built the first time one is loaded here.
+pub const TASK_PACKAGES: &[&str] = &[
+    "transformers==4.57.1",
+    "safetensors==0.6.2",
+    "numpy==2.5.5",
+    "onnxruntime==1.32.0",
+    "pillow==13.0.0",
+    "chronos-forecasting==2.3.2",
+    "sherpa-onnx==2.0.4",
+    "trimesh==5.2.6",
+    "PyMCubes==0.1.6",
+    "imageio-ffmpeg==0.8.2",
 ];
 
 pub const MAX_ENCODE_ITEMS: usize = 256;
@@ -135,6 +152,7 @@ const ERROR_TTL: Duration = Duration::from_secs(120);
 const CATALOG_JSON: &str = include_str!("models_catalog.json");
 const MIRRORS_JSON: &str = include_str!("models_mirrors.json");
 const WORKER: &str = include_str!("model_worker.py");
+const TASK_WORKER: &str = include_str!("task_worker.py");
 
 // ─── catalog ─────────────────────────────────────────────────────────────
 
@@ -146,17 +164,20 @@ pub enum Task {
     Score,
     /// Extraction: GLiNER spans, zero-shot labels (OCR, detection, speech later).
     Extract,
+    /// A task model: an image, a sound or numbers in, a file or a list out.
+    Run,
 }
 
 impl Task {
     /// The tasks this release serves.
-    pub const SERVED: [Task; 3] = [Task::Encode, Task::Score, Task::Extract];
+    pub const SERVED: [Task; 4] = [Task::Encode, Task::Score, Task::Extract, Task::Run];
 
     pub fn name(self) -> &'static str {
         match self {
             Task::Encode => "encode",
             Task::Score => "score",
             Task::Extract => "extract",
+            Task::Run => "run",
         }
     }
 
@@ -165,6 +186,7 @@ impl Task {
             Task::Encode => WORKLOAD_ENCODE,
             Task::Score => WORKLOAD_SCORE,
             Task::Extract => WORKLOAD_EXTRACT,
+            Task::Run => WORKLOAD_RUN,
         }
     }
 
@@ -200,6 +222,16 @@ pub enum Family {
     Detection,
     Ocr,
     Speech,
+    /// Background removal.
+    Cutout,
+    Upscale,
+    /// Boxes around everyday objects.
+    Detect,
+    /// A photo to a 3D model.
+    Mesh,
+    /// Who speaks when.
+    Diarize,
+    Forecast,
 }
 
 impl Family {
@@ -209,6 +241,12 @@ impl Family {
             Family::Dense | Family::Rerank | Family::Sparse => 1,
             Family::Colbert | Family::Image | Family::Gliner | Family::ZeroShot => 2,
             Family::VisualDocument | Family::Detection | Family::Ocr | Family::Speech => 3,
+            Family::Cutout
+            | Family::Upscale
+            | Family::Detect
+            | Family::Mesh
+            | Family::Diarize
+            | Family::Forecast => 4,
         }
     }
 
@@ -225,13 +263,40 @@ impl Family {
             Family::Detection => "detection",
             Family::Ocr => "ocr",
             Family::Speech => "speech",
+            Family::Cutout => "cutout",
+            Family::Upscale => "upscale",
+            Family::Detect => "detect",
+            Family::Mesh => "mesh",
+            Family::Diarize => "diarize",
+            Family::Forecast => "forecast",
         }
     }
 
     /// Served by this release's runtime.
     pub fn built(self) -> bool {
-        self.phase() == 1 || matches!(self, Family::Colbert | Family::Gliner | Family::ZeroShot)
+        self.phase() == 1
+            || self.is_task()
+            || matches!(self, Family::Colbert | Family::Gliner | Family::ZeroShot)
     }
+
+    /// Run by the task worker (`task_worker.py`), not the text one.
+    pub fn is_task(self) -> bool {
+        self.phase() == 4
+    }
+}
+
+/// One file of a model that names its files instead of taking the whole repo.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ModelFile {
+    pub path: String,
+    /// The Hugging Face commit it is taken from.
+    pub revision: String,
+    /// Another repository than the model's.
+    #[serde(default)]
+    pub hf: Option<String>,
+    /// The name it gets on disk, when not `path`.
+    #[serde(default, rename = "as")]
+    pub to: Option<String>,
 }
 
 /// A catalog model.
@@ -252,6 +317,9 @@ pub struct Model {
     /// it needs `trust_remote_code`). Shown on /models.
     #[serde(default)]
     pub refused: Option<String>,
+    /// Exactly these files, each at its commit. Empty: what [`wanted_files`] picks.
+    #[serde(default)]
+    pub files: Vec<ModelFile>,
 }
 
 impl Model {
@@ -284,6 +352,14 @@ impl Model {
             // file's, and some files are half precision.
             Family::Gliner | Family::ZeroShot => self.bytes.saturating_mul(22) / 10 + 500 * MIB,
             Family::Colbert => self.bytes.saturating_mul(3) + 500 * MIB,
+            // Task models: the peak of one call, measured on CPU. The working
+            // set of a picture outweighs the file.
+            Family::Cutout => self.bytes.saturating_mul(2) + 13 * GIB / 2,
+            Family::Mesh => self.bytes.saturating_mul(2) + GIB,
+            Family::Upscale => self.bytes.saturating_mul(2) + 2 * GIB,
+            Family::Detect | Family::Diarize | Family::Forecast => {
+                self.bytes.saturating_mul(2) + GIB
+            }
             _ => ram_estimate(self.bytes),
         }
     }
@@ -511,6 +587,8 @@ pub enum Request {
         /// Zero-shot: labels are independent instead of one answer.
         multi_label: bool,
     },
+    /// A task model's own input, checked by the worker.
+    Run { input: Value },
 }
 
 #[derive(Clone, Debug)]
@@ -546,6 +624,7 @@ fn strings(v: Option<&Value>, name: &str, max: usize) -> std::result::Result<Vec
 ///   models.encode  `{"v":1, "model", "texts":[...], "input_type"?: "query"|"document"}`
 ///   models.score   `{"v":1, "model", "query", "documents":[...]}`
 ///   models.extract `{"v":1, "model", "texts":[...], "labels":[...], "threshold"?, "multi_label"?}`
+///   models.run     `{"v":1, "model", "input": {...}}` (what each family takes: task_worker.py)
 pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String> {
     let obj = spec.as_object().ok_or("spec must be a JSON object")?;
     if obj.get("v").and_then(Value::as_u64) != Some(1) {
@@ -630,6 +709,13 @@ pub fn parse_spec(task: Task, spec: &Value) -> std::result::Result<Spec, String>
                     .unwrap_or(false),
             }
         }
+        Task::Run => Request::Run {
+            input: obj
+                .get("input")
+                .filter(|i| i.is_object())
+                .cloned()
+                .ok_or("input must be an object")?,
+        },
     };
     let size = serde_json::to_vec(spec)
         .map(|b| b.len())
@@ -663,6 +749,7 @@ pub fn valid_result(value: &Value) -> bool {
                 || value.get("scores").is_some_and(Value::is_array)
                 || value.get("results").is_some_and(Value::is_array)
                 || value.get("response").is_some_and(Value::is_object)
+                || value.get("output").is_some_and(Value::is_object)
         }
         Some(false) => value.get("error").is_some_and(Value::is_string),
         None => false,
@@ -794,11 +881,62 @@ pub fn root() -> PathBuf {
         .join("models")
 }
 
-fn venv_dir() -> PathBuf {
-    root().join("venv")
+/// The two worker processes, each with its own virtualenv: a slow image must
+/// not hold up embeddings, and the task models' packages stay out of theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runtime {
+    Text,
+    Tasks,
 }
+
+impl Runtime {
+    fn of(family: Family) -> Runtime {
+        if family.is_task() {
+            Runtime::Tasks
+        } else {
+            Runtime::Text
+        }
+    }
+    fn of_id(id: &str) -> Runtime {
+        model(id).map_or(Runtime::Text, |m| Runtime::of(m.family))
+    }
+    fn packages(self) -> &'static [&'static str] {
+        match self {
+            Runtime::Text => PACKAGES,
+            Runtime::Tasks => TASK_PACKAGES,
+        }
+    }
+    fn venv_dir(self) -> PathBuf {
+        root().join(match self {
+            Runtime::Text => "venv",
+            Runtime::Tasks => "venv-tasks",
+        })
+    }
+    fn python(self) -> PathBuf {
+        crate::speech::venv_python(&self.venv_dir())
+    }
+    /// The pinned package set; a venv built for another set is rebuilt.
+    fn marker(self) -> PathBuf {
+        root().join(format!(
+            ".runtime-{}",
+            &blake3::hash(format!("{TORCH} {}", self.packages().join(" ")).as_bytes()).to_hex()
+                [..12]
+        ))
+    }
+    /// The task models' pinned numpy has no build for 3.10 and 3.11.
+    fn python_ok(self, v: (u32, u32)) -> bool {
+        python_supported(v) && (self == Runtime::Text || v >= (3, 12))
+    }
+    fn script(self) -> &'static str {
+        match self {
+            Runtime::Text => WORKER,
+            Runtime::Tasks => TASK_WORKER,
+        }
+    }
+}
+
 pub fn python_path() -> PathBuf {
-    crate::speech::venv_python(&venv_dir())
+    Runtime::Text.python()
 }
 pub fn weights_root() -> PathBuf {
     root().join("weights")
@@ -815,13 +953,6 @@ fn tmp_dir() -> PathBuf {
 }
 fn state_path() -> PathBuf {
     root().join("state.json")
-}
-/// The pinned package set; a venv built for another set is rebuilt.
-fn runtime_marker() -> PathBuf {
-    root().join(format!(
-        ".runtime-{}",
-        &blake3::hash(format!("{TORCH} {}", PACKAGES.join(" ")).as_bytes()).to_hex()[..12]
-    ))
 }
 
 // ─── node state (what `c0mpute node status` and the gossip show) ─────────
@@ -958,7 +1089,7 @@ pub async fn ensure(config: &ModelsConfig) -> bool {
             bail!(reason);
         }
         install_runtime().await?;
-        let pong = worker_call(json!({"op": "ping"}), Duration::from_secs(120)).await?;
+        let pong = worker_call(Runtime::Text, json!({"op": "ping"}), Duration::from_secs(120)).await?;
         info!(versions = %pong["versions"], "models: runtime ready; serving models.encode, models.score");
         Ok(())
     }
@@ -989,8 +1120,8 @@ pub fn python_supported(v: (u32, u32)) -> bool {
     v >= (3, 10) && v <= (3, 13)
 }
 
-fn interpreter() -> Option<std::ffi::OsString> {
-    let fits = |p: &Path| crate::speech::python_version(p).is_some_and(python_supported);
+fn interpreter(runtime: Runtime) -> Option<std::ffi::OsString> {
+    let fits = |p: &Path| crate::speech::python_version(p).is_some_and(|v| runtime.python_ok(v));
     if let Some(python) = std::env::var_os("C0MPUTE_PYTHON")
         && fits(Path::new(&python))
     {
@@ -1005,20 +1136,20 @@ fn interpreter() -> Option<std::ffi::OsString> {
         .map(|name| (*name).into())
 }
 
-async fn ensure_venv() -> Result<PathBuf> {
-    let python = python_path();
+async fn ensure_venv(runtime: Runtime) -> Result<PathBuf> {
+    let python = runtime.python();
     if python.is_file()
-        && crate::speech::python_version(&python).is_some_and(python_supported)
+        && crate::speech::python_version(&python).is_some_and(|v| runtime.python_ok(v))
         && crate::speech::python_has_pip_at(&python).await
     {
         return Ok(python);
     }
-    let dir = venv_dir();
+    let dir = runtime.venv_dir();
     if dir.exists() {
         tokio::fs::remove_dir_all(&dir).await?;
     }
     tokio::fs::create_dir_all(root()).await?;
-    if let Some(interp) = interpreter() {
+    if let Some(interp) = interpreter(runtime) {
         let mut command = Command::new(interp);
         command.args(["-m", "venv"]).arg(&dir);
         if crate::speech::run_checked(command, "create the model host Python environment")
@@ -1047,17 +1178,32 @@ async fn ensure_venv() -> Result<PathBuf> {
 
 /// Build the per-user venv with the pinned packages (`c0mpute models setup`).
 pub async fn install_runtime() -> Result<()> {
-    let python = python_path();
-    if runtime_marker().is_file() && python.is_file() {
-        if crate::speech::python_version(&python).is_some_and(python_supported) {
+    install(Runtime::Text).await
+}
+
+/// The task models' virtualenv: about 2 GB, so only once one is wanted here.
+async fn ensure_task_runtime() -> Result<()> {
+    static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _g = L
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    install(Runtime::Tasks).await
+}
+
+async fn install(runtime: Runtime) -> Result<()> {
+    let python = runtime.python();
+    let marker = runtime.marker();
+    if marker.is_file() && python.is_file() {
+        if crate::speech::python_version(&python).is_some_and(|v| runtime.python_ok(v)) {
             return Ok(());
         }
         // Built on a Python the runtime does not support: start over.
         warn!("models: rebuilding the runtime venv on a supported Python (3.10 to 3.13)");
-        let _ = tokio::fs::remove_file(runtime_marker()).await;
-        let _ = tokio::fs::remove_dir_all(venv_dir()).await;
+        let _ = tokio::fs::remove_file(&marker).await;
+        let _ = tokio::fs::remove_dir_all(runtime.venv_dir()).await;
     }
-    let python = ensure_venv().await?;
+    let python = ensure_venv(runtime).await?;
     tokio::fs::create_dir_all(tmp_dir()).await?;
     let pip = |args: &[&str]| {
         let mut c = Command::new(&python);
@@ -1085,13 +1231,13 @@ pub async fn install_runtime() -> Result<()> {
     .context("installing torch timed out")??;
     tokio::time::timeout(
         INSTALL_TIMEOUT,
-        crate::speech::run_checked(pip(PACKAGES), "install sentence-transformers"),
+        crate::speech::run_checked(pip(runtime.packages()), "install the model packages"),
     )
     .await
-    .context("installing sentence-transformers timed out")??;
+    .context("installing the model packages timed out")??;
     tokio::fs::write(
-        runtime_marker(),
-        format!("{TORCH} {}\n", PACKAGES.join(" ")),
+        marker,
+        format!("{TORCH} {}\n", runtime.packages().join(" ")),
     )
     .await?;
     Ok(())
@@ -1105,20 +1251,25 @@ struct Worker {
     stdout: BufReader<ChildStdout>,
 }
 
-fn worker_cell() -> &'static tokio::sync::Mutex<Option<Worker>> {
-    static W: OnceLock<tokio::sync::Mutex<Option<Worker>>> = OnceLock::new();
-    W.get_or_init(|| tokio::sync::Mutex::new(None))
+fn worker_cell(runtime: Runtime) -> &'static tokio::sync::Mutex<Option<Worker>> {
+    static TEXT: OnceLock<tokio::sync::Mutex<Option<Worker>>> = OnceLock::new();
+    static TASKS: OnceLock<tokio::sync::Mutex<Option<Worker>>> = OnceLock::new();
+    match runtime {
+        Runtime::Text => &TEXT,
+        Runtime::Tasks => &TASKS,
+    }
+    .get_or_init(|| tokio::sync::Mutex::new(None))
 }
 
-async fn spawn_worker() -> Result<Worker> {
+async fn spawn_worker(runtime: Runtime) -> Result<Worker> {
     tokio::fs::create_dir_all(tmp_dir()).await?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(root().join("worker.log"))
         .context("open the model worker log")?;
-    let mut command = Command::new(python_path());
-    command.arg("-u").arg("-c").arg(WORKER);
+    let mut command = Command::new(runtime.python());
+    command.arg("-u").arg("-c").arg(runtime.script());
     let threads = crate::resources::apply_job_limits(&mut command);
     command
         .env("HF_HUB_OFFLINE", "1")
@@ -1146,17 +1297,17 @@ async fn spawn_worker() -> Result<Worker> {
 
 /// One request to the worker, in order. A worker that dies or times out is
 /// killed; its models are gone, so every warm model is marked cold.
-async fn worker_call(req: Value, timeout: Duration) -> Result<Value> {
-    let mut guard = worker_cell().lock().await;
+async fn worker_call(runtime: Runtime, req: Value, timeout: Duration) -> Result<Value> {
+    let mut guard = worker_cell(runtime).lock().await;
     if guard
         .as_mut()
         .is_some_and(|w| w.child.try_wait().ok().flatten().is_some())
     {
         *guard = None;
-        forget_all_warm();
+        forget_warm(runtime);
     }
     if guard.is_none() {
-        *guard = Some(spawn_worker().await?);
+        *guard = Some(spawn_worker(runtime).await?);
     }
     let w = guard.as_mut().expect("worker");
     let mut line = serde_json::to_vec(&req)?;
@@ -1180,12 +1331,12 @@ async fn worker_call(req: Value, timeout: Duration) -> Result<Value> {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => {
             *guard = None;
-            forget_all_warm();
+            forget_warm(runtime);
             Err(e)
         }
         Err(_) => {
             *guard = None;
-            forget_all_warm();
+            forget_warm(runtime);
             bail!("the model worker did not answer in {}s", timeout.as_secs())
         }
     }
@@ -1334,9 +1485,9 @@ fn host() -> &'static std::sync::Mutex<Host> {
     H.get_or_init(Default::default)
 }
 
-fn forget_all_warm() {
+fn forget_warm(runtime: Runtime) {
     if let Ok(mut h) = host().lock() {
-        h.warm.clear();
+        h.warm.retain(|id, _| Runtime::of_id(id) != runtime);
     }
 }
 
@@ -1752,12 +1903,16 @@ pub async fn hf_listing(
 /// [`wanted_files`] keeps; LFS files checked against their sha256). Returns
 /// the commit and the files with their blake3.
 pub async fn fetch_hf(
-    hf: &str,
+    model: &Model,
     revision: &str,
     dir: &Path,
     done: &AtomicU64,
     total: Option<&AtomicU64>,
 ) -> Result<(String, Vec<MirrorFile>)> {
+    let hf = model.hf.as_str();
+    if !model.files.is_empty() {
+        return fetch_named(model, dir, done, total).await;
+    }
     let (sha, listing) = hf_listing(hf, revision).await?;
     let sizes: Vec<(String, u64)> = listing.iter().map(|(p, s, _)| (p.clone(), *s)).collect();
     let keep = wanted_files(&sizes);
@@ -1789,6 +1944,40 @@ pub async fn fetch_hf(
         }
     }
     Ok((sha, files))
+}
+
+/// The files a model names, each at its own commit, whatever `revision` says.
+async fn fetch_named(
+    model: &Model,
+    dir: &Path,
+    done: &AtomicU64,
+    total: Option<&AtomicU64>,
+) -> Result<(String, Vec<MirrorFile>)> {
+    if let Some(t) = total {
+        t.store(model.bytes, Ordering::Relaxed);
+    }
+    let mut out = Vec::new();
+    for f in &model.files {
+        let hf = f.hf.as_deref().unwrap_or(&model.hf);
+        let to = f.to.as_deref().unwrap_or(&f.path);
+        let (sha, listing) = hf_listing(hf, &f.revision).await?;
+        let (_, size, sha256) = listing
+            .iter()
+            .find(|(p, _, _)| *p == f.path)
+            .with_context(|| format!("{hf} has no {} at {sha}", f.path))?;
+        let url = format!(
+            "https://huggingface.co/{hf}/resolve/{sha}/{}",
+            url_path(&f.path)
+        );
+        let dest = dir.join(to);
+        download(&url, &dest, Some(*size), None, sha256.as_deref(), done).await?;
+        out.push(MirrorFile {
+            path: to.to_string(),
+            size: *size,
+            blake3: blake3_file(&dest).await?,
+        });
+    }
+    Ok((model.files[0].revision.clone(), out))
 }
 
 /// Download `keep` from `hf` at commit `sha` into `dir/at`.
@@ -2025,7 +2214,7 @@ async fn ensure_weights(
                 }
             }
         });
-        let fetched = fetch_hf(&model.hf, &rev, &staging, &done, Some(&total)).await;
+        let fetched = fetch_hf(model, &rev, &staging, &done, Some(&total)).await;
         watcher.abort();
         let (sha, _) = fetched.inspect_err(|_| {
             let s = staging.clone();
@@ -2098,7 +2287,12 @@ pub fn evict_plan(
 }
 
 async fn unload_warm(id: &str) {
-    let _ = worker_call(json!({"op": "unload", "id": id}), Duration::from_secs(60)).await;
+    let _ = worker_call(
+        Runtime::of_id(id),
+        json!({"op": "unload", "id": id}),
+        Duration::from_secs(60),
+    )
+    .await;
     if let Ok(mut h) = host().lock() {
         h.warm.remove(id);
     }
@@ -2174,6 +2368,11 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
     let _loading = LoadingGuard(&model.id);
     let result = async {
         let (dir, source) = ensure_weights(model, &config, done.clone()).await?;
+        if model.family.is_task() {
+            ensure_task_runtime()
+                .await
+                .context("install the task model runtime")?;
+        }
         set_tracker(&model.id, |t| t.phase = "loading");
         // Make room: unload least recently used warm models.
         let (warm, used) = host()
@@ -2212,6 +2411,7 @@ pub async fn ensure_warm(model: &'static Model) -> Result<Loaded> {
             }
         }
         let v = worker_call(
+            Runtime::of(model.family),
             json!({"op": "load", "id": model.id, "path": dir, "family": model.family.name()}),
             CALL_TIMEOUT,
         )
@@ -2282,8 +2482,11 @@ pub async fn call(spec: &Spec) -> Result<Value> {
         } => {
             json!({"op": "extract", "id": spec.model.id, "texts": texts, "labels": labels, "threshold": threshold, "multi_label": multi_label})
         }
+        Request::Run { input } => {
+            json!({"op": "run", "id": spec.model.id, "input": input})
+        }
     };
-    let out = worker_call(req, CALL_TIMEOUT).await?;
+    let out = worker_call(Runtime::of(spec.model.family), req, CALL_TIMEOUT).await?;
     let mut result = match worker_ok(out) {
         Ok(v) => v,
         Err((status, error)) if status < 500 => {
@@ -2296,10 +2499,18 @@ pub async fn call(spec: &Spec) -> Result<Value> {
     let tokens = result.get("tokens").and_then(Value::as_u64).unwrap_or(0);
     let obj = result.as_object_mut().expect("object");
     obj.remove("tokens");
+    let units = obj.remove("units");
+    let unit = obj.remove("unit");
     obj.insert("v".into(), json!(1));
     obj.insert("task".into(), json!(spec.task.name()));
     obj.insert("model".into(), json!(spec.model.id));
-    obj.insert("usage".into(), json!({"input_tokens": tokens}));
+    obj.insert(
+        "usage".into(),
+        match units {
+            Some(n) => json!({"units": n, "unit": unit}),
+            None => json!({"input_tokens": tokens}),
+        },
+    );
     obj.insert(
         "duration_ms".into(),
         json!(started.elapsed().as_millis() as u64),
@@ -2357,6 +2568,9 @@ pub struct NodeState {
     /// Model calls running now.
     #[serde(default)]
     pub busy: u32,
+    /// Runs task models (`models.run`); a node from before them does not say so.
+    #[serde(default)]
+    pub tasks: bool,
     pub published_at_ms: u64,
 }
 
@@ -2390,6 +2604,17 @@ impl NodeState {
     }
 }
 
+/// Whether this node can build the task models' virtualenv: a Python they
+/// support, or uv to fetch one.
+fn tasks_possible() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        Runtime::Tasks.marker().is_file()
+            || crate::speech::find_uv().is_some()
+            || interpreter(Runtime::Tasks).is_some()
+    })
+}
+
 /// This node's state now.
 pub fn node_state() -> NodeState {
     let cap = config_now().ram_cap(total_ram());
@@ -2406,6 +2631,7 @@ pub fn node_state() -> NodeState {
         ram_free: available_ram(),
         disk_free: free_disk(),
         busy: ACTIVE_JOBS.load(Ordering::Relaxed) as u32,
+        tasks: tasks_possible(),
         published_at_ms: now_secs() * 1000,
     }
 }
@@ -2514,6 +2740,13 @@ pub fn select_node(
     model: &Model,
     nodes: &[(String, NodeState)],
 ) -> std::result::Result<Pick, String> {
+    let able: Vec<(String, NodeState)>;
+    let nodes = if model.family.is_task() {
+        able = nodes.iter().filter(|(_, s)| s.tasks).cloned().collect();
+        &able[..]
+    } else {
+        nodes
+    };
     if nodes.is_empty() {
         return Err("no model-host node is online right now; try again in a few minutes".into());
     }
@@ -3178,7 +3411,13 @@ mod tests {
                 Family::Sparse,
                 Family::Colbert,
                 Family::Gliner,
-                Family::ZeroShot
+                Family::ZeroShot,
+                Family::Cutout,
+                Family::Upscale,
+                Family::Detect,
+                Family::Mesh,
+                Family::Diarize,
+                Family::Forecast
             ]
             .into_iter()
             .collect()
@@ -3374,6 +3613,48 @@ mod tests {
     }
 
     #[test]
+    fn task_models() {
+        for m in hosted() {
+            // A task model names its files and only runs; no other model does either.
+            assert_eq!(m.family.is_task(), !m.files.is_empty(), "{}", m.id);
+            assert_eq!(m.family.is_task(), m.tasks == [Task::Run], "{}", m.id);
+            for f in &m.files {
+                assert!(safe_rel_path(&f.path), "{}", m.id);
+                assert!(f.to.as_deref().is_none_or(safe_rel_path), "{}", m.id);
+                assert!(
+                    f.revision.len() == 40 && f.revision.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{} is not pinned to a commit",
+                    m.id
+                );
+            }
+        }
+        let id = "onnx-community/BiRefNet_lite-ONNX";
+        let ok = json!({"v":1,"model":id,"input":{"image":"aGk="}});
+        let s = parse_spec(Task::Run, &ok).unwrap();
+        assert_eq!(Runtime::of(s.model.family), Runtime::Tasks);
+        assert!(parse_spec(Task::Run, &json!({"v":1,"model":id,"input":"x"})).is_err());
+        assert!(parse_spec(Task::Encode, &json!({"v":1,"model":id,"texts":["x"]})).is_err());
+        assert!(parse_spec(Task::Run, &json!({"v":1,"model":"BAAI/bge-m3","input":{}})).is_err());
+        assert!(valid_result(&json!({"v":1,"ok":true,"output":{}})));
+        assert_ne!(Runtime::Text.marker(), Runtime::Tasks.marker());
+        assert!(Runtime::Text.python_ok((3, 10)) && !Runtime::Tasks.python_ok((3, 11)));
+        assert!(Runtime::Tasks.python_ok((3, 12)) && !Runtime::Tasks.python_ok((3, 14)));
+
+        // A node from before task models is never asked to install one.
+        let state = |tasks| NodeState {
+            tasks,
+            ..node("n", 64 * GIB, 0, 60 * GIB, 500 * GIB, 0, vec![])
+        };
+        let old = vec![("old".to_string(), state(false))];
+        assert!(select_node(s.model, &old).is_err());
+        let both = vec![old[0].clone(), ("new".to_string(), state(true))];
+        assert_eq!(select_node(s.model, &both), Ok(Pick::Install("new".into())));
+        let was: NodeState =
+            serde_json::from_value(json!({"v":1,"models":[],"published_at_ms":0})).unwrap();
+        assert!(!was.tasks);
+    }
+
+    #[test]
     fn gliner_files() {
         // Half-precision copies are not the weights: the .bin is.
         let s = |v: &[&str]| v.iter().map(|p| (p.to_string(), 1)).collect::<Vec<_>>();
@@ -3560,6 +3841,7 @@ mod tests {
             ram_free,
             disk_free,
             busy,
+            tasks: false,
             published_at_ms: 0,
         }
     }

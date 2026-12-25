@@ -123,6 +123,7 @@ async fn transform_step_round_trips_through_the_bridge() {
             "models.encode",
             "models.score",
             "models.extract",
+            "models.run",
             "models.load",
             "container.run"
         ])
