@@ -251,6 +251,13 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Postgres takes `pg` and `io` over when its container starts, and
+        // only an owner may change a mode: asking again for the mode they
+        // already have failed every later start of the app on a worker that is
+        // not root. Two databases stayed down for five days (2026-12-25).
+        if std::fs::metadata(path)?.permissions().mode() & 0o7777 == mode {
+            return Ok(());
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
     }
     #[cfg(not(unix))]
@@ -651,6 +658,19 @@ mod tests {
 
     fn hello(epoch: u64) -> Hello {
         Hello { v: 1, app_id: "0123456789abcdef0123".into(), epoch, purpose: Purpose::Replication, from_app: None }
+    }
+
+    /// A directory with the right mode is left alone, whoever owns it: `/` is
+    /// root's, and a test that is not root may not change it.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_that_is_right_already_needs_no_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::fs::metadata("/").unwrap().permissions().mode() & 0o7777;
+        set_mode(Path::new("/"), root).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        set_mode(tmp.path(), 0o755).unwrap();
+        assert_eq!(std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o7777, 0o755);
     }
 
     #[test]
