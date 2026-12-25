@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 
 // Mirrors /api/v1/live (kept loose: this is a client file).
 type Stream = { id: string; name: string; title: string; visibility: string; live: boolean; tier: string; watch_url: string; playback_url: string; rtmp_url: string };
-type Me = { account: { label: string }; balance_usd: number; tier: string; usd_per_gb: number; free_tier: { max_height: number; max_viewers: number }; rtmp_url: string; top_up: string };
+type Me = { account: { label: string }; balance_usd: number; tier: string; usd_per_gb: number; free_tier: { max_height: number; max_viewers: number; minutes_per_day: number; minutes_left: number }; rtmp_url: string; top_up: string };
 type Fresh = { id: string; stream_key: string; publish_url: string };
 
 async function call(path: string, init?: RequestInit) {
@@ -90,7 +90,7 @@ export function LiveDashboard() {
           <p className="comment">
             {me.tier === "paid"
               ? `// relays are paid $${me.usd_per_gb} per GB they carry for you, from your balance`
-              : `// free tier: up to ${me.free_tier.max_height}p and ${me.free_tier.max_viewers} viewers at once; relays are not paid`}{" "}
+              : `// free tier: ${me.free_tier.minutes_left} of ${me.free_tier.minutes_per_day} free minutes left today, up to ${me.free_tier.max_height}p and ${me.free_tier.max_viewers} viewers at once; then the stream stops until you add credit`}{" "}
             <a href={me.top_up}>top up</a>
           </p>
         </section>

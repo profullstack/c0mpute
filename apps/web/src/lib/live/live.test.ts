@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import type { Sql } from "../chat/store";
 import type { AggregatorJob } from "../earnings/store";
 import { fileReceipts, settlePass, type Charge } from "./settle";
-import { bytesForUsd, createLiveStore, hashKey, LiveError, MAX_SPEND_USD_PER_HOUR, parseCreate, parseRelayJobId, slugName, streamJson } from "./store";
+import { bytesForUsd, createLiveStore, FREE_MINUTES_PER_DAY, hashKey, LiveError, MAX_SPEND_USD_PER_HOUR, parseCreate, parseRelayJobId, slugName, streamJson } from "./store";
 
 function mem(): Sql {
   const db = new Database(":memory:");
@@ -42,6 +42,20 @@ describe("names and ids", () => {
   });
   test("bytesForUsd: $0.01 is one GB", () => {
     expect(bytesForUsd(0.01)).toBe(1e9);
+  });
+});
+
+describe("free streaming", () => {
+  test("an hour a day per account, back the next UTC day", async () => {
+    let now = Date.parse("2026-12-25T10:00:00Z");
+    const store = createLiveStore(mem(), { now: () => now });
+    expect(FREE_MINUTES_PER_DAY).toBe(60);
+    for (let i = 0; i < 60; i++) expect(await store.takeFreeMinute("u1")).toBe(true);
+    expect(await store.takeFreeMinute("u1")).toBe(false);
+    expect(await store.freeMinutes("u1")).toBe(60);
+    expect(await store.takeFreeMinute("u2")).toBe(true);
+    now += 86_400_000;
+    expect(await store.takeFreeMinute("u1")).toBe(true);
   });
 });
 

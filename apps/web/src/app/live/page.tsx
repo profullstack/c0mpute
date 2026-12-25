@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { liveStore } from "@/lib/chat/server";
-import { FREE_MAX_HEIGHT, FREE_MAX_VIEWERS, LIVE_RTMP_URL, LIVE_USD_PER_GB } from "@/lib/live/store";
+import { FREE_MAX_HEIGHT, FREE_MAX_VIEWERS, FREE_MINUTES_PER_DAY, LIVE_RTMP_URL, LIVE_USD_PER_GB } from "@/lib/live/store";
 
 export const metadata = {
   title: "c0mpute Live — peer-to-peer live streaming",
@@ -30,7 +30,7 @@ export default async function LiveIndex() {
             Relays are paid <b>${LIVE_USD_PER_GB} per GB</b> they carry, out of your c0mpute balance. Operators keep 95%.
           </li>
           <li>
-            No balance: the stream still runs, up to {FREE_MAX_HEIGHT}p and {FREE_MAX_VIEWERS} viewers at once.
+            No balance: <b>{FREE_MINUTES_PER_DAY} minutes free a day</b>, up to {FREE_MAX_HEIGHT}p and {FREE_MAX_VIEWERS} viewers at once. Then the stream stops until you add credit.
           </li>
           <li>Every node relays live streams unless its operator turns it off, so there is nothing to opt in to.</li>
         </ul>

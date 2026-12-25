@@ -13,7 +13,7 @@ import { storeExtensions } from "./extensions";
 import { BROWSER_BLOCK_MINUTES, BROWSER_MAX_MINUTES, BROWSER_PRICE_USD_PER_MINUTE, DESKTOP_BLOCK_MINUTES, DESKTOP_DEFAULT_MINUTES, DESKTOP_DEFAULT_USD_PER_HOUR, DESKTOP_FREE_MINUTES_PER_DAY, DESKTOP_MAX_MINUTES, PRICE_USD_PER_DAY, RentalError, W3BS_PRICE_USD_PER_DAY, type Buyer, type RentalsService } from "./service";
 
 const BROWSER_PRICE = `$${BROWSER_PRICE_USD_PER_MINUTE}/minute (billed in ${BROWSER_BLOCK_MINUTES}-minute blocks while it runs)`;
-const DESKTOP_PRICE = `${DESKTOP_FREE_MINUTES_PER_DAY / 60} hours free every day, then pay as you go from $${DESKTOP_DEFAULT_USD_PER_HOUR.toFixed(2)}/hour, billed by the ${DESKTOP_BLOCK_MINUTES} minutes`;
+const DESKTOP_PRICE = `${DESKTOP_FREE_MINUTES_PER_DAY} minutes free every day, then pay as you go from $${DESKTOP_DEFAULT_USD_PER_HOUR.toFixed(2)}/hour, billed by the ${DESKTOP_BLOCK_MINUTES} minutes`;
 const idArg = { id: { type: "string", description: "the browser session's rental id (rent_...)" } };
 
 export const RENTAL_TOOLS = [

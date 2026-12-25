@@ -20,6 +20,8 @@ export const LIVE_USD_PER_GB = 0.01;
 /** The free tier: a stream whose owner has no balance. Relays are not paid for it. */
 export const FREE_MAX_HEIGHT = 720;
 export const FREE_MAX_VIEWERS = 25;
+/** Free streaming per account per UTC day, minutes. Past it a stream needs a balance. */
+export const FREE_MINUTES_PER_DAY = 60;
 export const MAX_STREAMS_PER_USER = 50;
 /** The most one account is charged for live relay in an hour; past it the stream drops to the free tier. */
 export const MAX_SPEND_USD_PER_HOUR = 25;
@@ -55,6 +57,12 @@ export const LIVE_SCHEMA = [
      cost_usd   REAL NOT NULL,
      charged    INTEGER NOT NULL DEFAULT 0,
      at         INTEGER NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS live_free_minutes (
+     user_id TEXT NOT NULL,
+     day     TEXT NOT NULL,
+     minutes INTEGER NOT NULL,
+     PRIMARY KEY (user_id, day)
    )`,
   `CREATE INDEX IF NOT EXISTS live_usage_stream ON live_usage (stream_id, at)`,
   `CREATE INDEX IF NOT EXISTS live_usage_user ON live_usage (user_id, at)`,
@@ -252,6 +260,23 @@ export function createLiveStore(sql: Sql, opts: { now?: () => number; newId?: ()
       if (typeof b.stream_id !== "string" || !NETWORK_ID.test(b.stream_id)) throw new LiveError("stream_id is required on start");
       const peer = typeof b.peer === "string" && PEER.test(b.peer) ? b.peer : null;
       await sql.run(`UPDATE live_streams SET live = 1, network_id = ?, ingest_peer = ?, started_at = ?, ended_at = NULL WHERE id = ?`, [b.stream_id, peer, now(), b.id]);
+      return true;
+    },
+
+    /** Free minutes this account streamed today (UTC). */
+    async freeMinutes(userId: string): Promise<number> {
+      await init();
+      const [r] = await sql.all(`SELECT minutes FROM live_free_minutes WHERE user_id = ? AND day = ?`, [userId, new Date(now()).toISOString().slice(0, 10)]);
+      return Number(r?.minutes ?? 0);
+    },
+
+    /**
+     * Take one free minute. False when today's are used up. The ingest node asks
+     * once when a stream starts and every 60 s after, so one ask is one minute.
+     */
+    async takeFreeMinute(userId: string): Promise<boolean> {
+      if ((await this.freeMinutes(userId)) >= FREE_MINUTES_PER_DAY) return false;
+      await sql.run(`INSERT INTO live_free_minutes (user_id, day, minutes) VALUES (?, ?, 1) ON CONFLICT (user_id, day) DO UPDATE SET minutes = minutes + 1`, [userId, new Date(now()).toISOString().slice(0, 10)]);
       return true;
     },
 

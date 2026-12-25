@@ -182,7 +182,7 @@ export default function DesktopApp() {
           <a href="/solutions/desktop">solutions / desktop</a>
         </p>
         <h1 className="text-2xl font-bold accent">c0mpute desktop</h1>
-        <p className="comment">{"// a Linux desktop on the network, 2 hours free a day, in your pocket"}</p>
+        <p className="comment">{"// a Linux desktop on the network, 1 hour free a day, in your pocket"}</p>
       </header>
 
       {notice && (
@@ -260,7 +260,7 @@ export default function DesktopApp() {
       <section className="dk-section">
         <h2>[ rent one ]</h2>
         <p>
-          2 hours free every day per account, then pay as you go from $0.20 an hour, billed by the 5 minutes from your c0mpute balance (Debian + Xfce, 4 GB RAM, 2 CPUs). Rent one on{" "}
+          1 hour free every day per account, then pay as you go from $0.20 an hour, billed by the 5 minutes from your c0mpute balance (Debian + Xfce, 4 GB RAM, 2 CPUs). Rent one on{" "}
           <a href="/rent/desktop">c0mpute.com/rent/desktop</a> and tap <strong>open desktop</strong> when it is up, or
           from any machine with the CLI:
         </p>

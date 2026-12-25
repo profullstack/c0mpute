@@ -54,7 +54,7 @@ export function rentMenu(): RentItem[] {
       id: "rent-a-desktop",
       name: "rent-a-desktop",
       what: "A Linux desktop (Debian + Xfce, 2 vCPU, 4 GiB) on your phone or in any browser, over the c0mpute network.",
-      price: "120 minutes free a day, then from $0.20/hour billed by the 5 minutes",
+      price: "60 minutes free a day, then from $0.20/hour billed by the 5 minutes",
       cli: "c0mpute rent desktop --minutes 120",
       link: link("/rent/desktop"),
       aliases: ["desktop", "vnc", "linux"],

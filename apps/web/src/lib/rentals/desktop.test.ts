@@ -18,7 +18,7 @@ import {
 } from "./service";
 import { createRentalsStore, type RentHost } from "./store";
 
-// Rent-a-desktop (DIP 0048): 120 free minutes a day, then billed by the 5 minutes at the
+// Rent-a-desktop (DIP 0048): 60 free minutes a day, then billed by the 5 minutes at the
 // host's hourly rate, and matched to the cheapest ready host at or under the renter's price.
 
 function memSql(): Sql {
@@ -89,7 +89,7 @@ describe("rent-a-desktop: free minutes, then metered", () => {
     const id = await up(guest, {});
     const r = await svc.get(guest, id);
     expect(r).toMatchObject({ kind: "desktop", status: "running", charged_usd: 0, minutes_cap: 120, minutes_used: DESKTOP_BLOCK_MINUTES, free_minutes_used: DESKTOP_BLOCK_MINUTES, usd_per_hour: DESKTOP_DEFAULT_USD_PER_HOUR });
-    expect(r.free_minutes_today_left).toBe(115);
+    expect(r.free_minutes_today_left).toBe(55);
     expect(charges).toHaveLength(0);
     // The renter still gets the c0mpute.com/desktop link and what `rent connect` needs.
     expect(r.password).toMatch(/^[A-Za-z0-9_-]{16}$/);
@@ -98,14 +98,14 @@ describe("rent-a-desktop: free minutes, then metered", () => {
     expect(accessToken("rent_abc12345", "pw")).toBe(createHash("sha256").update("c0mpute-desktop-access:rent_abc12345:pw").digest("hex"));
   });
 
-  test("the first 120 minutes of the day are free, then each 5 minutes is one charge at the host's rate", async () => {
+  test("the first 60 minutes of the day are free, then each 5 minutes is one charge at the host's rate", async () => {
     const { svc, charges, up, run } = setup();
     const id = await up(buyer, { minutes: 180 });
-    // 112 minutes in: every block so far was free.
-    await run(id, 112);
+    // 52 minutes in: every block so far was free.
+    await run(id, 52);
     expect(charges).toHaveLength(0);
     expect(await svc.get(buyer, id)).toMatchObject({ status: "running", charged_usd: 0 });
-    // Past the 120th minute the blocks are paid.
+    // Past the 60th minute the blocks are paid.
     await run(id, 20);
     const r = await svc.get(buyer, id);
     expect(r.status).toBe("running");
@@ -116,7 +116,7 @@ describe("rent-a-desktop: free minutes, then metered", () => {
     }
     expect(new Set(charges.map((c) => c.idem_key)).size).toBe(charges.length);
     expect(r.charged_usd).toBeCloseTo(charges.length * desktopBlockUsd(DESKTOP_DEFAULT_USD_PER_HOUR), 6);
-    expect(r.free_minutes_used).toBe(120);
+    expect(r.free_minutes_used).toBe(60);
   });
 
   test("a desktop ends at its minute cap without a charge when the cap is inside the free minutes", async () => {
@@ -133,7 +133,7 @@ describe("rent-a-desktop: free minutes, then metered", () => {
   test("with no account or no balance it is stopped with a note when the free minutes run out", async () => {
     const a = setup({ balance: null });
     const id = await a.up(guest, { minutes: 240 });
-    await a.run(id, 124);
+    await a.run(id, 64);
     const r = await a.svc.get(guest, id);
     expect(r.status).toBe("stopping");
     expect(r.error).toContain("free minutes used up");
@@ -142,18 +142,18 @@ describe("rent-a-desktop: free minutes, then metered", () => {
 
     const b = setup({ fundsFor: 0 });
     const id2 = await b.up(buyer, { minutes: 240 });
-    await b.run(id2, 124);
+    await b.run(id2, 64);
     expect(await b.svc.get(buyer, id2)).toMatchObject({ status: "stopping", charged_usd: 0 });
   });
 
   test("once the free minutes are gone a new desktop needs an account and a balance", async () => {
     const { svc, up, run } = setup({ balance: null });
-    const id = await up(guest, { minutes: 120 });
-    await run(id, 120);
+    const id = await up(guest, { minutes: 60 });
+    await run(id, 60);
     expect(await err(svc.create(guest, { kind: "desktop" }))).toEqual([402, "no_account"]);
     const poor = setup({ balance: 0 });
-    const id2 = await poor.up(buyer, { minutes: 120 });
-    await poor.run(id2, 120);
+    const id2 = await poor.up(buyer, { minutes: 60 });
+    await poor.run(id2, 60);
     expect(await err(poor.svc.create(buyer, { kind: "desktop" }))).toEqual([402, "insufficient_balance"]);
   });
 
@@ -162,20 +162,20 @@ describe("rent-a-desktop: free minutes, then metered", () => {
     const first = { id: "a1", coinpay_sub: null, ip_bucket: "203.0.113.7" };
     const second = { id: "a2", coinpay_sub: null, ip_bucket: "203.0.113.7" };
     const elsewhere = { id: "a3", coinpay_sub: null, ip_bucket: "198.51.100.9" };
-    const id = await up(first, { minutes: 120 });
-    await run(id, 120);
+    const id = await up(first, { minutes: 60 });
+    await run(id, 60);
     expect(await err(svc.create(second, { kind: "desktop" }))).toEqual([402, "no_account"]);
     expect((await svc.desktopStatus(second)).free_minutes_today_left).toBe(0);
-    expect((await svc.desktopStatus(elsewhere)).free_minutes_today_left).toBe(120);
+    expect((await svc.desktopStatus(elsewhere)).free_minutes_today_left).toBe(60);
   });
 
   test("the allowance comes back on the next UTC day", async () => {
     const { svc, up, run, advance } = setup({ balance: null });
-    const id = await up(guest, { minutes: 120 });
-    await run(id, 120);
+    const id = await up(guest, { minutes: 60 });
+    await run(id, 60);
     expect((await svc.desktopStatus(guest)).free_minutes_today_left).toBe(0);
     advance(DAY);
-    expect((await svc.desktopStatus(guest)).free_minutes_today_left).toBe(120);
+    expect((await svc.desktopStatus(guest)).free_minutes_today_left).toBe(60);
   });
 
   test("the free tier can be turned off", async () => {
@@ -190,7 +190,7 @@ describe("rent-a-desktop: free minutes, then metered", () => {
     const id = await up(buyer, { minutes: 180 });
     await run(id, 60);
     expect(charges).toHaveLength(0);
-    expect((await svc.desktopStatus(buyer)).free_minutes_today_left).toBe(120);
+    expect((await svc.desktopStatus(buyer)).free_minutes_today_left).toBe(60);
     expect(await svc.get(buyer, id)).toMatchObject({ status: "running", free_minutes_used: 0 });
   });
 

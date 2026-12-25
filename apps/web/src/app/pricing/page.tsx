@@ -178,7 +178,11 @@ export default function PricingPage() {
         <p>
           The c0mpute CLI is free and open source (MIT). Installing and
           running the CLI, creating a DID, and exploring the network costs
-          nothing. You only pay when you submit a job.
+          nothing. You pay when you submit a job.
+        </p>
+        <p>
+          Every account gets a small free allowance each UTC day: one hour of a Linux desktop, one hour of live streaming, a few chat messages and a few tool calls. After that it is paid from
+          your balance. <Link href="/checkout" className="accent">Add credit</Link>, from $5.
         </p>
         <p>
           <Link href="/getting-started" className="hover:text-[var(--color-accent)]">
