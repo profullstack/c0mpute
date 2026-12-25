@@ -6,6 +6,8 @@ import { aggregatorUrls } from "../aggregators";
 import { balanceFor, cloudSql, env } from "../chat/server";
 import { cleanJob, type AggregatorJob } from "../earnings/store";
 import { isHouseSubject, marketStore } from "../earnings/recorder";
+import { receiptStore, reportStore } from "../auto-earn/server";
+import { buildTrading } from "./trading";
 import { settledElsewhere } from "../market/settle";
 import { buildLive, createLiveJobs, LIVE_WINDOW_MS, SETTLE_STATE, splitLedger, isHouseReason, webFetchRows, whoFor, otherJobs, type Live, type MoneyByNode, type OtherJobs, type Who } from "./live";
 
@@ -47,6 +49,18 @@ async function lookUpOwners(peers: string[]): Promise<void> {
   } catch {
     // No answer: these buyers stay "not looked up" and show as linked to nobody this time.
   }
+}
+
+/** Outside-market money over 30 days, read at most once a minute per account. */
+const marketMoneyCache = new Map<string, { at: number; value: { realized_usd: number; coming_usd: number } }>();
+async function marketMoney(account: string, nowSeconds: number) {
+  const hit = marketMoneyCache.get(account);
+  if (hit && nowSeconds - hit.at < 60) return hit.value;
+  const { totals } = await receiptStore().summary(account, { sinceUtc: nowSeconds - 30 * 86_400 });
+  const value = { realized_usd: totals.realized.gross / 1e6, coming_usd: (totals.unpaid.gross + totals.estimated.gross) / 1e6 };
+  if (marketMoneyCache.size > 500) marketMoneyCache.clear();
+  marketMoneyCache.set(account, { at: nowSeconds, value });
+  return value;
 }
 
 const pnl = createPnlStore(cloudSql);
@@ -102,5 +116,13 @@ export async function liveFor(user: { id: string; coinpay_sub: string | null }, 
   const whoOf = (peer: string | null, type: string) => whoFor({ job_id: "", node: "", type, completed_at_ms: 0, seen_at_ms: 0, busy_s: 0, paid_usd: 0, buyer: peer ?? undefined }, own, ownerOf, user.id);
   if (groups) live.web_fetch = webFetchRows(groups, (peer) => whoOf(peer, "crawl.fetch"));
   if (money) live.others = money.others(whoOf);
+  // Outside marketplaces: an extra too, so a failure here leaves the page standing.
+  try {
+    const seconds = Math.floor(Date.now() / 1000);
+    const [reports, decisions, earned] = await Promise.all([reportStore().reports(user.id), reportStore().decisions(user.id, 300), marketMoney(user.id, seconds)]);
+    live.trading = buildTrading({ reports, decisions, names: own, now: seconds, earned });
+  } catch (e) {
+    console.error("fleet live: trading", e);
+  }
   return live;
 }

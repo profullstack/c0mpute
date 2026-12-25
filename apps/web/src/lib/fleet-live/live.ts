@@ -2,6 +2,7 @@
 // machines finished in the last hour, who it was for, and what each machine is
 // doing, from the status aggregators' live job lists (seconds old, where the
 // database copy is up to two minutes behind). No "server-only": tests import it.
+import type { Trading } from "./trading";
 import { MARKET_FEE_PCT } from "../market";
 import type { FleetNode } from "../accounts/fleet";
 import type { AggregatorJob } from "../earnings/store";
@@ -97,7 +98,7 @@ export function costPerHour(n: Pick<FleetNode, "cost_usd_per_hour" | "cores" | "
   return { usd: (watts / 1000) * POWER_USD_PER_KWH, estimated: true };
 }
 
-/** A key the account buys jobs with (a gateway or worker's buyer identity), tagged `buyer`: not a machine. */
+/** The id one of the account's machines or gateways buys jobs with, tagged `buyer`: the machine itself is listed under its own id. */
 export interface LiveBuyer {
   node: string;
   label: string | null;
@@ -148,6 +149,8 @@ export interface Live {
   web_fetch?: WebFetchRow[];
   /** Jobs other people bought, last hour and day; absent when the ledger could not be read. */
   others?: OtherJobs[];
+  /** What the machines are buying and selling on outside marketplaces. */
+  trading?: Trading;
 }
 
 export interface WebFetchRow {

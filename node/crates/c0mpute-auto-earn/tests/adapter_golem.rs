@@ -787,11 +787,18 @@ fn withdraw_drain_quote_and_the_whole_demand_side_are_unsupported() {
 
 #[test]
 fn obligations_are_the_approved_agreements() {
-    let mut t = ScriptedTransport::new().on(AGREEMENTS, Ok(Reply::http(200, AGREEMENTS_JSON)));
+    let mut t = ScriptedTransport::new()
+        .on(AGREEMENTS, Ok(Reply::http(200, AGREEMENTS_JSON)))
+        .on(SHOW, Ok(Reply::ok(SETTINGS_VM)));
     let obs = adapter()
         .obligations(&mut Ctx::read_only(&mut t, NOW), MarketSide::Supply)
         .unwrap();
-    assert_eq!(obs.len(), 2);
+    assert_eq!(obs.len(), 3);
+    assert_eq!(obs[0].external_id.as_deref(), Some("cpu"));
+    // The standing offer, so the broker recognizes what it published.
+    assert_eq!(obs[2].kind, ObligationKind::Offer);
+    assert_eq!(obs[2].reference, "golemsp-settings");
+    assert!(!obs[2].binding);
     assert_eq!(obs[0].reference, "agr-bbbb");
     assert_eq!(obs[0].kind, ObligationKind::Agreement);
     assert!(obs[0].binding);
@@ -800,7 +807,7 @@ fn obligations_are_the_approved_agreements() {
     // The schema's own field names are read as well.
     assert_eq!(obs[1].reference, "agr-eeee");
     assert_eq!(obs[1].started_at, Some(utc(2026, 12, 23, 19, 50) + 2));
-    assert_eq!(t.calls.len(), 1);
+    assert_eq!(t.calls.len(), 2);
     assert_eq!(t.calls[0].signature(), AGREEMENTS);
     assert_clean(&t);
 

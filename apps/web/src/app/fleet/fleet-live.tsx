@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SignInOptions } from "@/components/sign-in-options";
+import type { OfferState, Trading } from "@/lib/fleet-live/trading";
 
 // Mirrors lib/fleet-live/live.ts Live (loose: this is a client file).
 type Who = { kind: "yours"; node: string; label: string | null } | { kind: "account"; peer: string } | { kind: "chat" } | { kind: "unlinked"; peer: string } | { kind: "unknown" };
@@ -46,6 +47,7 @@ type Live = {
   fresh: boolean;
   web_fetch?: WebFetchRow[];
   others?: OtherJobs[];
+  trading?: Trading;
 };
 
 const PAID: Record<Paid["state"], { text: string; tone: string }> = {
@@ -111,6 +113,65 @@ const WHO_KIND: Record<Who["kind"], string> = {
   unlinked: "nodes linked to no account",
   unknown: "buyer not reported",
 };
+
+const OFFER: Record<OfferState, { text: string; tone: string }> = {
+  sold: { text: "sold, working for a buyer", tone: "accent" },
+  for_sale: { text: "for sale", tone: "accent" },
+  checking: { text: "checking with the market", tone: "text-[var(--color-warn)]" },
+  withdrawing: { text: "coming off sale", tone: "text-[var(--color-dim)]" },
+  practice: { text: "practice only, not for sale", tone: "text-[var(--color-warn)]" },
+};
+const TONE = { good: "accent", bad: "text-[var(--color-warn)]", plain: "text-[var(--color-dim)]" };
+const thing = (r: string) => (r === "cpu" ? "processor time" : r.startsWith("gpu") ? "graphics card" : r);
+
+function OutsideMarkets({ t, now }: { t?: Trading; now: number }) {
+  if (!t || t.live + t.practice + t.silent === 0) return null;
+  return (
+    <section className="space-y-2" aria-label="selling on outside markets">
+      <h2 className="font-bold">selling on outside markets</h2>
+      <p className="text-[var(--color-dim)]">
+        {t.live} trading for real, {t.practice} practising{t.silent ? `, ${t.silent} not reporting` : ""}. Paid in 30 days: {usd(t.earned_30d_usd)}, on its way: {usd(t.coming_30d_usd)}.
+      </p>
+      {t.offers.length === 0 ? (
+        <p className="text-[var(--color-dim)]">Nothing is for sale right now.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="text-[var(--color-dim)]">
+              <tr>
+                <th className="text-left font-normal py-1">machine</th>
+                <th className="text-left font-normal">market</th>
+                <th className="text-left font-normal">selling</th>
+                <th className="text-left font-normal">now</th>
+                <th className="text-right font-normal">price an hour</th>
+              </tr>
+            </thead>
+            <tbody>
+              {t.offers.map((o) => (
+                <tr key={`${o.node}|${o.market}|${o.resource}`} className="border-t border-[var(--color-rule)]">
+                  <td className="py-1">{name(o)}</td>
+                  <td>{o.market}</td>
+                  <td>{thing(o.resource)}</td>
+                  <td className={OFFER[o.state].tone}>{OFFER[o.state].text}</td>
+                  <td className="text-right">{o.ask_usd == null ? "?" : usd(o.ask_usd)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {t.events.length > 0 && (
+        <ul className="text-xs space-y-1">
+          {t.events.map((e) => (
+            <li key={e.id}>
+              <span className="text-[var(--color-dim)]">{ago(e.at * 1000, now)}</span> {name(e)} · <span className={TONE[e.tone]}>{e.text}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
 
 export function FleetLive() {
   const [me, setMe] = useState<{ name: string | null } | null | undefined>(undefined);
@@ -250,11 +311,13 @@ export function FleetLive() {
         )}
       </section>
 
+      <OutsideMarkets t={live.trading} now={now} />
+
       {live.buyers && live.buyers.length > 0 && (
         <section className="space-y-2">
           <h2 className="font-bold">buying for users</h2>
           <p className="text-[var(--color-dim)]">
-            Keys your gateways and workers buy jobs with. They are not machines, so they are not counted above.
+            Some of your machines and gateways also buy jobs for users. They buy under a second id, listed here; the machine itself is counted once, above.
           </p>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">

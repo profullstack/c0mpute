@@ -95,6 +95,10 @@ pub struct BrokerConfig {
     /// Directed routes the operator approved ("c0mpute->vast"). Approving a
     /// route never approves its reverse.
     pub approved_routes: Vec<String>,
+    /// Export routes that may run live before any canary evidence exists, to
+    /// produce it. Needs `mode = "live"` and the route approved as well.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub canary_routes: Vec<String>,
     pub enable_import: bool,
     pub enable_export: bool,
     pub enable_cross_market: bool,
@@ -108,6 +112,7 @@ impl Default for BrokerConfig {
         Self {
             mode: "shadow".to_string(),
             approved_routes: Vec::new(),
+            canary_routes: Vec::new(),
             enable_import: false,
             enable_export: false,
             enable_cross_market: false,
@@ -481,6 +486,12 @@ impl AutoEarnConfig {
             paused: venues(&self.paused),
             markets: venues(&self.markets),
             acknowledged: venues(&self.acknowledged),
+            canary: self
+                .broker
+                .canary_routes
+                .iter()
+                .filter_map(|s| RouteKey::parse(s).ok())
+                .collect(),
         }
     }
 

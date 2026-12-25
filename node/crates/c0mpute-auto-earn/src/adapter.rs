@@ -891,6 +891,10 @@ pub trait MarketAdapter {
     /// whether canary evidence is on record for this market.
     fn capabilities(&self, qualified: bool) -> CapabilityMatrix;
 
+    /// The latest USD rate of a token ("GLM", "AKT", "ETH"). An adapter that
+    /// settles in it keeps the rate; every other adapter ignores the call.
+    fn set_rate(&mut self, _asset: &str, _fx: crate::adapters::util::Fx) {}
+
     fn probe(&mut self, cx: &mut Ctx<'_>) -> Result<Probe, AdapterError>;
 
     fn health(&mut self, cx: &mut Ctx<'_>) -> Result<Health, AdapterError>;

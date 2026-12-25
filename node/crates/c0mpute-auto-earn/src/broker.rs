@@ -258,6 +258,8 @@ pub struct TickInput {
     pub clock_drift: bool,
     /// Cash on the funding account right now; `None` when unknown.
     pub available_cash: Option<Micros>,
+    /// Fresh USD rates by token, from the node's price feed.
+    pub rates: BTreeMap<String, crate::adapters::util::Fx>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,6 +567,11 @@ impl Broker {
         let now = input.now;
         let journal_before = self.state.journal.len();
         self.cash = input.available_cash;
+        for (asset, fx) in &input.rates {
+            for slot in self.venues.values_mut() {
+                slot.adapter.set_rate(asset, *fx);
+            }
+        }
 
         let holder = self.settings.node.clone();
         match self.budget.acquire(&holder, now, self.settings.lease_secs) {
@@ -837,6 +844,14 @@ impl Broker {
                         e.reference = Some(l.reference.clone());
                         if l.rate_per_hour.is_some() && l.rate_per_hour == e.ask_per_hour {
                             e.unconfirmed_write = false;
+                        }
+                        // A token-priced ask drifts with the token. Past 5% the
+                        // book is corrected, so the next decision reprices it.
+                        if let (Some(seen), Some(ask)) = (l.rate_per_hour, e.ask_per_hour)
+                            && !e.unconfirmed_write
+                            && seen.abs_diff(ask) * 20 > ask
+                        {
+                            e.ask_per_hour = Some(seen);
                         }
                     }
                 }
@@ -1229,7 +1244,17 @@ impl Broker {
                         }
                         None => blocked = Some("no_price_data".to_string()),
                     },
-                    Err(e) if is_unsupported(&e) => blocked = Some("no_price_data".to_string()),
+                    // The market publishes no comparable price. An ask of our
+                    // own still covers cost and margin; it is only less sure
+                    // to be taken, which the lower fill chance reflects.
+                    Err(e) if is_unsupported(&e) => {
+                        pricing = Pricing::Configurable {
+                            tick: CENT,
+                            peer_ask: None,
+                            fill_at_or_below_peer_bps: self.settings.fill_bps.0,
+                            fill_above_peer_bps: self.settings.fill_bps.1,
+                        };
+                    }
                     Err(e) => blocked = Some(e.code().to_string()),
                 }
             }
@@ -1772,6 +1797,16 @@ impl Broker {
                     self.audit(now, "withdraw_unconfirmed", id, ex.route.to_string());
                     WithdrawOutcome::Pending
                 }
+            }
+            Err(e) if is_unsupported(&e) => {
+                // The market has no way to take one offer down. The offer
+                // stands, and saying otherwise would hide it.
+                self.alert_once(
+                    &format!("withdraw:{id}"),
+                    now,
+                    format!("{id}: {v} cannot take an offer down; stop its provider to end it"),
+                );
+                WithdrawOutcome::Pending
             }
             Err(e) => {
                 if let Some(x) = self.state.exports.get_mut(id) {

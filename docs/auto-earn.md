@@ -234,6 +234,34 @@ payout, correct fee handling, positive incremental net and verified release. A r
 that lacks any of these is ignored. Nothing writes this file automatically, and no
 credentials or money are needed for CI.
 
+**The canary run itself.** An export listed in `[auto_earn.broker] canary_routes` runs
+live without that record, so the evidence can come to exist. It still needs
+`mode = "live"`, the route approved, its direction on and any caveat acknowledged. Only
+exports qualify: a canary never buys. Every market no writable route touches keeps the
+write guard.
+
+For Golem on a Linux host with `golemsp` running:
+
+```toml
+[auto_earn.broker]
+mode = "live"
+approved_routes = ["c0mpute->golem"]
+canary_routes = ["c0mpute->golem"]
+enable_export = true
+
+[auto_earn.budget]
+authority = "local"        # no caps: nothing can be bought
+
+[[auto_earn.resources]]
+id = "cpu"
+markets = ["golem"]
+
+[auto_earn.credentials]
+golem_app_key = "file:~/.config/c0mpute/golem-app.key"
+```
+
+Golem publishes no comparable prices, so the ask is cost plus the margin floor.
+
 ## How it decides
 
 For each resource the engine compares every feasible use: each approved export venue,
@@ -332,8 +360,9 @@ Each of these is a missing capability, not a setting:
 4. **Conditional external offers in c0mpute search.** The offer book (`c0mpute-market`,
    DIP-0024) admits provider-signed offers for one job. Showing expiring external quotes
    to buyers needs a new envelope kind.
-5. **A trusted FX feed** for ETH, GLM and AKT. Without a fresh rate every token-priced
-   operation is refused.
+5. **FX for AKT and ETH in their adapters.** The node reads GLM, AKT and ETH rates from
+   Coinbase and CoinGecko and uses a rate only when both agree within 3%; so far only the
+   Golem adapter takes it. Without a fresh rate a token-priced operation is refused.
 6. **Native capacity reservation for live exports.** A live export must take the node's
    resource budget (`c0mpute-core::budget`) so native bids stop for that capacity, and
    the engine needs the node's real native rate and utilization. Shadow mode needs
