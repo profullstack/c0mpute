@@ -36,6 +36,9 @@ export default async function RentPage() {
         <p className="text-sm leading-7">
           Need just a browser? <a href="/rent/browser">A remote TronBrowser by the minute</a>: watch and drive it from any device, share a live view, or script it over CDP.
         </p>
+        <p className="text-sm leading-7">
+          See <Link href="/rent/active">what is rented right now</Link>.
+        </p>
       </header>
       <ul className="gallery-grid subgrid-cards" style={{ ["--card-rows" as string]: 4 }}>
         <KindCard kind="shell" />
