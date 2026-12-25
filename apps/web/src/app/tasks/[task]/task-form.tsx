@@ -5,7 +5,7 @@ import type { TaskField } from "@/lib/models/tasks";
 
 /** What fits in a request once it is base64. */
 const MAX_FILE = 740_000;
-const UPSCALE_PIXELS = 420_000;
+const UPSCALE_PIXELS = 512 * 512;
 const BTN = "inline-block text-sm font-bold px-4 py-2 min-w-28 cursor-pointer bg-[var(--color-accent)] text-[var(--color-bg)] hover:opacity-80 disabled:opacity-50";
 const INPUT = "block w-full max-w-md border border-[var(--color-rule)] bg-transparent px-3 py-2 text-sm";
 

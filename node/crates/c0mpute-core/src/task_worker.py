@@ -192,7 +192,7 @@ class Upscale:
     """Swin2SR, in overlapping tiles so memory does not grow with the image."""
 
     TILE, PAD = 192, 16
-    MAX_IN = 420_000  # 768x512: a few minutes on a small CPU
+    MAX_IN = 512 * 512  # about two minutes on a small CPU
 
     def __init__(self, path):
         import torch
@@ -211,7 +211,7 @@ class Upscale:
         im = rgb(open_image(blob(inp, "image")))
         w, h = im.size
         if w * h > self.MAX_IN:
-            raise BadRequest(f"the image is {w}x{h}; upscaling takes up to {self.MAX_IN} pixels, such as 768x512")
+            raise BadRequest(f"the image is {w}x{h}; upscaling takes up to {self.MAX_IN} pixels, such as 512x512")
         x = torch.from_numpy(np.asarray(im).astype("float32") / 255).permute(2, 0, 1)[None]
         out = np.empty((h * s, w * s, 3), dtype="uint8")
         for top in range(0, h, self.TILE):
@@ -229,7 +229,7 @@ class Upscale:
                     (y.clamp(0, 1) * 255).round().byte().permute(1, 2, 0).numpy()
                 )
         got = image_out(Image.fromarray(out), inp.get("format"))
-        return {**got, "scale": s}, max(1, math.ceil(w * h / 262_144)), "tile"
+        return {**got, "scale": s}, 1, "image"
 
 
 class Detect:

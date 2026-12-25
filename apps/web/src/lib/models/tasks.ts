@@ -55,11 +55,11 @@ export const TASKS: TaskDef[] = [
     description: "Make a small photo 2 or 4 times larger with real detail instead of blur. A web page and a simple API, on open models.",
     models: modelsOf("upscale"),
     priceUsd: 0.02,
-    unit: "tile",
+    unit: "image",
     fields: [IMAGE],
     example: `"format": "webp"`,
     output: "image (base64), mime, width, height, scale",
-    notes: ["Takes images up to 420,000 pixels, such as 768x512.", "A tile is 262,144 pixels (512x512) of the image you send.", "The x2 model stays closest to the original; the x4 model also cleans up noisy photos.", "A full-size image takes a few minutes."],
+    notes: ["Takes images up to 262,144 pixels, such as 512x512. This page shrinks a bigger one first.", "The x2 model stays closest to the original; the x4 model also cleans up noisy photos.", "A full-size image can take a few minutes."],
   },
   {
     slug: "3d",

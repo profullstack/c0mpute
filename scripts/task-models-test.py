@@ -118,9 +118,9 @@ def main():
             print(f"  320x243 -> {im.size} in {t:.1f}s, units {r['units']}, mean difference {diff:.1f}/255")
             assert diff < 12
             buf = io.BytesIO()
-            Image.open(io.BytesIO(cats)).resize((768, 512)).save(buf, "JPEG", quality=92)
+            Image.open(io.BytesIO(cats)).resize((512, 512)).save(buf, "JPEG", quality=92)
             r, t = run(image=b64(buf.getvalue()))
-            print(f"  768x512 in {t:.1f}s, units {r['units']}, {r['output']['mime']}")
+            print(f"  512x512 in {t:.1f}s, units {r['units']}, {r['output']['mime']}")
         elif fam == "detect":
             r, t = run(image=b64(cats))
             objs = r["output"]["objects"]
