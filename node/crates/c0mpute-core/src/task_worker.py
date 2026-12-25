@@ -155,7 +155,9 @@ class Cutout:
 
         o = ort.SessionOptions()
         o.intra_op_num_threads = threads()
-        o.enable_cpu_mem_arena = False  # give the memory back between images
+        # Give the memory back between images, and hold less of it during one.
+        o.enable_cpu_mem_arena = False
+        o.enable_mem_pattern = False
         self.s = ort.InferenceSession(os.path.join(path, "onnx", "model.onnx"), o, providers=["CPUExecutionProvider"])
         self.name = self.s.get_inputs()[0].name
 
@@ -190,7 +192,7 @@ class Upscale:
     """Swin2SR, in overlapping tiles so memory does not grow with the image."""
 
     TILE, PAD = 192, 16
-    MAX_IN = 1_100_000
+    MAX_IN = 420_000  # 768x512: a few minutes on a small CPU
 
     def __init__(self, path):
         import torch
@@ -209,7 +211,7 @@ class Upscale:
         im = rgb(open_image(blob(inp, "image")))
         w, h = im.size
         if w * h > self.MAX_IN:
-            raise BadRequest(f"the image is {w}x{h}; upscaling takes up to {self.MAX_IN / 1e6:.1f} megapixels")
+            raise BadRequest(f"the image is {w}x{h}; upscaling takes up to {self.MAX_IN} pixels, such as 768x512")
         x = torch.from_numpy(np.asarray(im).astype("float32") / 255).permute(2, 0, 1)[None]
         out = np.empty((h * s, w * s, 3), dtype="uint8")
         for top in range(0, h, self.TILE):
@@ -468,6 +470,8 @@ def decode_audio(raw):
 class Diarize:
     """Who speaks when: pyannote's segmentation plus a speaker embedding."""
 
+    APART = float(os.environ.get("C0MPUTE_TASK_SPEAKER_THRESHOLD") or 0.5)  # how unlike two voices must be
+
     def __init__(self, path):
         self.path = path
         self.build(-1)  # a bad file fails the load, not the first call
@@ -483,7 +487,7 @@ class Diarize:
             embedding=so.SpeakerEmbeddingExtractorConfig(
                 model=os.path.join(self.path, "embedding.onnx"), num_threads=threads()
             ),
-            clustering=so.FastClusteringConfig(num_clusters=speakers, threshold=0.5),
+            clustering=so.FastClusteringConfig(num_clusters=speakers, threshold=self.APART),
             min_duration_on=0.3,
             min_duration_off=0.5,
         )

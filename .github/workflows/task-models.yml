@@ -36,7 +36,8 @@ jobs:
       - name: Run every task model
         run: |
           pip install -q matplotlib
-          python scripts/task-models-test.py
+          python scripts/sweep.py
+          python scripts/task-models-test.py cutout
       - uses: actions/upload-artifact@v4
         if: always()
         with:
