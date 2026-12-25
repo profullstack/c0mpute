@@ -20,9 +20,10 @@
 //     auction jobs between two peers that no other system bills, so they settle
 //     here. A bridged one still carries `billed_elsewhere` and is skipped.
 //   - a buyer buying from their own node: nothing to move.
-//   - a house account as the buyer. The house never pays for capacity unless a customer's
-//     cleared payment covers it (../billing/house-spend.ts), and an auction job our own
-//     gateway bought has no such payment behind it.
+//   - a house account buying from our own nodes: usage, not a sale. When somebody
+//     else's node did the work the house pays for it like any buyer, up to
+//     housePayCapUsd() a day (Anthony, 2026-12-25: outside operators had run
+//     over 100,000 of our own jobs and earned nothing).
 //
 // No "server-only" import: the recorder loads this from instrumentation.ts.
 import { statsSince } from "../earnings/stats-from";
@@ -42,6 +43,19 @@ export const MAX_OPEN_MS = 7 * 86_400_000;
  * 166,000 came in (2026-12-24), so the backlog only grew.
  */
 export const PASS_JOBS = 1_000;
+
+/** The most our own accounts pay outside nodes in 24 hours, together. C0MPUTE_HOUSE_NODE_PAY_USD_PER_DAY moves it; 0 stops it. */
+export function housePayCapUsd(): number {
+  const raw = (process.env.C0MPUTE_HOUSE_NODE_PAY_USD_PER_DAY ?? "").trim();
+  const n = Number(raw);
+  return raw !== "" && Number.isFinite(n) && n >= 0 ? n : 2;
+}
+
+/** Whether a node is ours: linked to a house account, or listed in C0MPUTE_HOUSE_NODES (peer ids). Throws when billing cannot say. */
+export async function isHouseNode(peer: string, owner: Owner | null, isHouse: (coinpaySub: string) => Promise<boolean>): Promise<boolean> {
+  if ((process.env.C0MPUTE_HOUSE_NODES ?? "").split(",").some((x) => x.trim() === peer)) return true;
+  return !!owner?.coinpay_sub && (await isHouse(owner.coinpay_sub));
+}
 
 /** Closed states of a filed job. 0 is open (not yet settled). */
 export const CHARGED = 1;
@@ -275,8 +289,10 @@ export async function settleMarketPass(
       continue;
     }
     let house = false;
+    let ours = false;
     try {
       house = await isHouse(buyer.coinpay_sub);
+      ours = house && (await isHouseNode(u.peer, seller, isHouse));
     } catch {
       // Could not tell whether this is a house account: do not risk charging one. Try again
       // next pass, and give up unpaid after a week like any other job billing cannot answer for.
@@ -288,8 +304,13 @@ export async function settleMarketPass(
       }
       continue;
     }
-    if (house) {
+    if (house && ours) {
       await store.close(u.job_id, UNPAID, "a house account bought it: the house does not pay for capacity without a customer's payment", buyer.user_id);
+      out.unpaid++;
+      continue;
+    }
+    if (house && (await store.spentSince(buyer.user_id, now - 86_400_000)) + u.cost_usd > housePayCapUsd()) {
+      await store.close(u.job_id, UNPAID, "over what the house pays outside nodes in a day", buyer.user_id);
       out.unpaid++;
       continue;
     }

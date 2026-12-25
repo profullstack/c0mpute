@@ -84,6 +84,16 @@ pub struct VettedTarget {
     pub addrs: Vec<SocketAddr>,
 }
 
+/// Leave out blank answers (`::`, `0.0.0.0`) when the name also has a real
+/// address. Some home routers and filters answer AAAA with `::` to turn IPv6
+/// off; one such answer used to refuse every site, so the node failed every
+/// fetch it won (hh7aScRG, 2026-12-25). Every address kept is still vetted, and
+/// the connection is pinned to those. All blank stays all blank, and is refused.
+fn drop_blanks(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let real: Vec<SocketAddr> = addrs.iter().filter(|a| !a.ip().is_unspecified()).copied().collect();
+    if real.is_empty() { addrs } else { real }
+}
+
 /// Parse `raw`, require http/https, resolve the host and require every
 /// address to pass `allow` (normally [`is_public_ip`]). The returned
 /// addresses must be pinned on the client (`resolve_to_addrs`) so the request
@@ -109,10 +119,12 @@ pub async fn vet_parsed(url: url::Url, allow: fn(IpAddr) -> bool) -> Result<Vett
             if bare == "localhost" || bare.ends_with(".localhost") {
                 bail!("localhost URLs are not allowed");
             }
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name, port))
-                .await
-                .with_context(|| format!("resolve {name}"))?
-                .collect();
+            let addrs = drop_blanks(
+                tokio::net::lookup_host((name, port))
+                    .await
+                    .with_context(|| format!("resolve {name}"))?
+                    .collect(),
+            );
             if addrs.is_empty() {
                 bail!("{name} did not resolve");
             }
@@ -184,6 +196,17 @@ mod tests {
         assert!(!private_job_urls_allowed(None));
         assert!(!private_job_urls_allowed(Some("0")));
         assert!(private_job_urls_allowed(Some("1")));
+    }
+
+    #[test]
+    fn a_blank_dns_answer_does_not_hide_the_real_address() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let (real, blank6, blank4, private) = (a("93.184.216.34:443"), a("[::]:443"), a("0.0.0.0:443"), a("10.0.0.5:443"));
+        assert_eq!(drop_blanks(vec![blank6, real, blank4]), vec![real]);
+        // Nothing but blanks: kept, so the vetting below still refuses it.
+        assert_eq!(drop_blanks(vec![blank6, blank4]), vec![blank6, blank4]);
+        // A private address is never dropped: it still refuses the name.
+        assert_eq!(drop_blanks(vec![real, private]), vec![real, private]);
     }
 
     #[test]

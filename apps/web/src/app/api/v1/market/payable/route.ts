@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { balanceFor, cloudSql } from "@/lib/chat/server";
-import { isHouseSubject } from "@/lib/earnings/recorder";
-import { ownerLookup } from "@/lib/market/settle";
+import { isHouseSubject, marketStore } from "@/lib/earnings/recorder";
+import { housePayCapUsd, ownerLookup } from "@/lib/market/settle";
 import { isPeerId, payableFor, type Payable } from "@/lib/market/payable";
 import { isHouseBuyer } from "@/lib/market/house-buyers";
 
@@ -37,7 +37,7 @@ export async function GET(req: Request) {
   if (hit && now - hit.at < TTL_MS) return NextResponse.json(hit.value, { headers: { "cache-control": "public, max-age=30" } });
   const value: Payable = isHouseBuyer(buyer)
     ? { payable: true, reason: "house" }
-    : await payableFor(buyer, worker, { ownerOf: ownerLookup(cloudSql), isHouse: isHouseSubject, spendable });
+    : await payableFor(buyer, worker, { ownerOf: ownerLookup(cloudSql), isHouse: isHouseSubject, spendable, houseBudgetLeft: async (userId) => housePayCapUsd() - (await marketStore().spentSince(userId, now - 86_400_000)) });
   if (cache.size > 5_000) cache.clear();
   if (value.reason !== "unknown") cache.set(key, { at: now, value });
   return NextResponse.json(value, { headers: { "cache-control": value.reason === "unknown" ? "no-store" : "public, max-age=30" } });

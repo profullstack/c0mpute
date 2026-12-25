@@ -8,9 +8,9 @@
 // a worker refuse before it starts.
 //
 // No "server-only" import: the pure decision is tested with plain fakes.
-import type { Owner, OwnerOf } from "./settle";
+import { isHouseNode, type Owner, type OwnerOf } from "./settle";
 
-export type PayableReason = "own" | "house" | "balance" | "not_linked" | "no_coinpay" | "no_balance" | "unknown";
+export type PayableReason = "own" | "house" | "balance" | "not_linked" | "no_coinpay" | "no_balance" | "house_budget" | "unknown";
 export interface Payable {
   payable: boolean;
   reason: PayableReason;
@@ -22,12 +22,15 @@ export interface PayableDeps {
   isHouse: (coinpaySub: string) => Promise<boolean>;
   /** Spendable USD, 0 when there is none. Throws when it cannot be read. */
   spendable: (coinpaySub: string) => Promise<number>;
+  /** What is left today of what the house pays outside nodes, for this buyer account. */
+  houseBudgetLeft: (userId: string) => Promise<number>;
 }
 
 /**
  * Whether `buyer` can be charged for a job `worker` would run:
  * - the buyer's node is linked to the worker's own account: free and fine;
- * - a house account: our own traffic, served as before;
+ * - a house account: free on our own nodes; anyone else's node is paid, so it
+ *   is only asked to work while the house has money and is under its daily cap;
  * - an account with CoinPay and a positive balance: it will be charged.
  * Anything else is not payable. When billing cannot be asked the answer is
  * "unknown", which a worker treats as payable: an outage of this site must not
@@ -41,13 +44,18 @@ export async function payableFor(buyer: string, worker: string | null, deps: Pay
     return { payable: true, reason: "unknown" };
   }
   if (!owner) return { payable: false, reason: "not_linked" };
+  let w: Owner | null = null;
   if (worker) {
-    const w = await deps.ownerOf(worker).catch(() => null);
+    w = await deps.ownerOf(worker).catch(() => null);
     if (w && w.user_id === owner.user_id) return { payable: true, reason: "own" };
   }
   if (!owner.coinpay_sub) return { payable: false, reason: "no_coinpay" };
   try {
-    if (await deps.isHouse(owner.coinpay_sub)) return { payable: true, reason: "house" };
+    if (await deps.isHouse(owner.coinpay_sub)) {
+      if (!worker || (await isHouseNode(worker, w, deps.isHouse))) return { payable: true, reason: "house" };
+      const left = Math.min(await deps.spendable(owner.coinpay_sub), await deps.houseBudgetLeft(owner.user_id));
+      return left > 0 ? { payable: true, reason: "balance" } : { payable: false, reason: "house_budget" };
+    }
     return (await deps.spendable(owner.coinpay_sub)) > 0 ? { payable: true, reason: "balance" } : { payable: false, reason: "no_balance" };
   } catch {
     return { payable: true, reason: "unknown" };

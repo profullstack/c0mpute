@@ -7,6 +7,7 @@ const deps = (o: Partial<PayableDeps> & { owners?: Record<string, { user_id: str
   ownerOf: async (p) => o.owners?.[p] ?? null,
   isHouse: o.isHouse ?? (async () => false),
   spendable: o.spendable ?? (async () => 0),
+  houseBudgetLeft: o.houseBudgetLeft ?? (async () => 0),
 });
 
 describe("can this buyer pay before a node works for it", () => {
@@ -22,8 +23,15 @@ describe("can this buyer pay before a node works for it", () => {
   test("your own nodes and house traffic are served", async () => {
     const own = { [BUYER]: { user_id: "u1", coinpay_sub: null }, [WORKER]: { user_id: "u1", coinpay_sub: null } };
     expect(await payableFor(BUYER, WORKER, deps({ owners: own }))).toEqual({ payable: true, reason: "own" });
-    const house = { [BUYER]: { user_id: "u2", coinpay_sub: "admin" } };
+    const house = { [BUYER]: { user_id: "u2", coinpay_sub: "admin" }, [WORKER]: { user_id: "u3", coinpay_sub: "admin" } };
     expect(await payableFor(BUYER, WORKER, deps({ owners: house, isHouse: async (s) => s === "admin" }))).toEqual({ payable: true, reason: "house" });
+  });
+  test("somebody else's node works for the house only while the house can pay it", async () => {
+    const owners = { [BUYER]: { user_id: "u2", coinpay_sub: "admin" }, [WORKER]: { user_id: "op", coinpay_sub: "op" } };
+    const d = (money: number, left: number) => deps({ owners, isHouse: async (s) => s === "admin", spendable: async () => money, houseBudgetLeft: async () => left });
+    expect(await payableFor(BUYER, WORKER, d(5, 2))).toEqual({ payable: true, reason: "balance" });
+    expect(await payableFor(BUYER, WORKER, d(0, 2))).toEqual({ payable: false, reason: "house_budget" });
+    expect(await payableFor(BUYER, WORKER, d(5, 0))).toEqual({ payable: false, reason: "house_budget" });
   });
   test("when billing cannot be asked, the network keeps working", async () => {
     const owners = { [BUYER]: { user_id: "u1", coinpay_sub: "s1" } };
