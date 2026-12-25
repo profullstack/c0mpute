@@ -4,6 +4,8 @@ import { CodeBlock } from "@/components/CodeBlock";
 import {
   duration,
   getNodesPayload,
+  liveLines,
+  liveTotals,
   withBans,
   NODE_GOAL,
   operatorEarnings,
@@ -66,6 +68,7 @@ export default async function NodesPage() {
   const byType = summarizeByType(p.nodes);
   const gpus = gpuRows(p.nodes);
   const board = gpuFirst(p.nodes);
+  const free = liveTotals(p.nodes.filter((n) => !n.banned));
   const totalJobs = byType.reduce((a, t) => a + t.jobs, 0);
   const totalEarned = operatorEarnings(byType.reduce((a, t) => a + t.paid_usd, 0));
   const earningNodes = p.nodes.filter((n) => (n.jobs_24h?.jobs ?? 0) > 0).length;
@@ -303,6 +306,12 @@ export default async function NodesPage() {
 
       <section className="space-y-3">
         <h2 className="text-sm font-semibold">[ board ]</h2>
+        {free.nodes > 0 && (
+          <p className="text-sm">
+            Free right now on {free.nodes} {free.nodes === 1 ? "node" : "nodes"}: <span className="accent font-bold">{free.cores_free} CPU cores, {free.ram_free} RAM, {free.vram_free} GPU memory</span>.{" "}
+            <span className="text-[var(--color-dim)]">Each node measures itself twice a minute. As data: <a href="/api/nodes">/api/nodes</a>.</span>
+          </p>
+        )}
         {p.nodes.length === 0 ? (
           <p className="text-sm text-[var(--color-dim)]">No nodes seen yet. Yours can be the first:</p>
         ) : (
@@ -315,6 +324,7 @@ export default async function NodesPage() {
                   <th className="py-2 pr-3">class</th>
                   <th className="py-2 pr-3">cores</th>
                   <th className="py-2 pr-3">bench</th>
+                  <th className="py-2 pr-3" title="What the node measured on itself in the last minute">free now</th>
                   <th className="py-2 pr-3" title="Completed jobs in the last 24h, by type">jobs 24h</th>
                   <th className="py-2 pr-3" title="Accept-to-receipt time summed over those jobs">busy</th>
                   <th className="py-2 pr-3" title={`What buyers agreed to pay, minus the ${MARKET_FEE_PCT}% fee`}>agreed</th>
@@ -367,6 +377,9 @@ export default async function NodesPage() {
                     </td>
                     <td className="py-2 pr-3">{n.cores ?? "-"}</td>
                     <td className="py-2 pr-3">{n.bench_score?.toLocaleString() ?? "-"}</td>
+                    <td className="py-2 pr-3 whitespace-nowrap">
+                      {n.live ? liveLines(n.live).map((l) => <span key={l} className="block">{l}</span>) : <span className="text-[var(--color-dim)]">-</span>}
+                    </td>
                     {n.jobs_24h && n.jobs_24h.jobs > 0 ? (
                       (() => {
                         const j = n.jobs_24h;

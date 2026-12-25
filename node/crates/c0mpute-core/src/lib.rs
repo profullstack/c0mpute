@@ -19,6 +19,7 @@ pub mod buyer;
 pub mod buyer_queue;
 pub mod canary;
 pub mod capabilities;
+pub mod capacity;
 pub mod captcha;
 pub mod ci;
 pub mod config;

@@ -331,6 +331,14 @@ pub fn run_worker_subscriber_with_load(
                         }
                     }
                 }
+                // Any other CPU job shares the cores with whatever the box is
+                // doing, ours or not: say how full it is and how much longer
+                // that makes the job. It ranks bids; it never refuses one.
+                if offer.workload_type != crate::inference::WORKLOAD && !runs_on_gpu(&offer.workload_type) {
+                    let (load, factor) = crate::capacity::bid_pressure(crate::capacity::load_per_cpu());
+                    host_load = load;
+                    eta = stretch_eta(eta, factor);
+                }
                 // A chat must fit the generation timeout once it reaches the
                 // runtime, including requests other local users have queued
                 // there; a node that cannot answer in time does not bid.
@@ -682,6 +690,11 @@ pub(crate) fn stretch_eta(eta: u64, factor: f64) -> u64 {
         return eta;
     }
     ((eta as f64 * factor).ceil() as u64).clamp(1, MAX_ETA_SECS)
+}
+
+/// Workloads that mostly run on a GPU, where the CPU's load says little.
+fn runs_on_gpu(workload: &str) -> bool {
+    matches!(workload, "video.txt2vid" | "video.img2vid" | "music.txt2music")
 }
 
 /// The load a bid states: the busier of this workload's slots and the host as

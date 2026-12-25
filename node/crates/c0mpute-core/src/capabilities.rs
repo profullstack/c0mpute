@@ -45,7 +45,8 @@ pub const MAX_AD_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// Default re-advertise interval. Each worker republishes its
 /// CapabilityAd this often so receivers' TTLs don't expire.
-pub const DEFAULT_ADVERTISE_INTERVAL: Duration = Duration::from_secs(60);
+/// It carries what the node has free now ([`crate::capacity`]).
+pub const DEFAULT_ADVERTISE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Build a default capability-tag set from config: one `c0mpute:role:*` per
 /// configured role, plus exactly one hardware tag so schedulers can match
@@ -764,6 +765,12 @@ async fn advertise(
         // How much this node seeds, when seeding is on (a summary; no node
         // reads another's).
         crate::seeding_node::attach(&mut hw);
+        // What is free right now: load, RAM, disk, link, GPU, jobs.
+        let root = hw.get("free_disk_root").and_then(|v| v.as_str()).unwrap_or(".").to_string();
+        let live = crate::capacity::measure(std::path::Path::new(&root)).await;
+        if let Some(obj) = hw.as_object_mut() {
+            obj.insert(crate::capacity::AD_FIELD.into(), live);
+        }
         // The TURN relay's address, key, health and capacity, while healthy.
         crate::rtc_relay::attach(&mut hw);
         // Buyers holding queued jobs re-auction only on this marker, not on

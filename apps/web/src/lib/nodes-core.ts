@@ -3,6 +3,43 @@
 // routes import ./nodes.
 import { aggregatorUrls } from "./aggregators";
 
+export type LiveCapacity = {
+  /** Load average over CPUs: 1 means every core has work. */
+  load: number;
+  ram_free_bytes?: number;
+  disk_free_bytes?: number;
+  jobs?: number;
+  /** Measured on the node's own recent downloads; absent until it made one. */
+  down_bytes_per_s?: number;
+  gpu?: { vram_total_bytes: number; vram_free_bytes: number; busy_pct: number };
+};
+
+const gib = (b: number) => (b >= 1024 ** 4 ? `${(b / 1024 ** 4).toFixed(1)} TB` : `${Math.round(b / 1024 ** 3)} GB`);
+
+/** The free-now lines of one node, in plain words. */
+export function liveLines(l: LiveCapacity | undefined): string[] {
+  if (!l) return [];
+  const out = [`CPU ${Math.min(999, Math.round(l.load * 100))}% busy`];
+  if (l.gpu) out.push(`GPU ${l.gpu.busy_pct}% busy, ${gib(l.gpu.vram_free_bytes)} of ${gib(l.gpu.vram_total_bytes)} free`);
+  if (l.ram_free_bytes != null) out.push(`${gib(l.ram_free_bytes)} RAM free`);
+  if (l.disk_free_bytes != null) out.push(`${gib(l.disk_free_bytes)} disk free`);
+  if (l.down_bytes_per_s != null) out.push(`${((l.down_bytes_per_s * 8) / 1e6).toFixed(l.down_bytes_per_s < 1.25e6 ? 1 : 0)} Mbit/s down`);
+  return out;
+}
+
+/** What the reporting nodes have free, added up. Self-reported. */
+export function liveTotals(nodes: { live?: LiveCapacity; cores: number | null }[]) {
+  const on = nodes.filter((n) => n.live);
+  const sum = (f: (l: LiveCapacity) => number | undefined) => on.reduce((a, n) => a + (f(n.live!) ?? 0), 0);
+  return {
+    nodes: on.length,
+    cores_free: Math.round(on.reduce((a, n) => a + (n.cores ?? 0) * Math.max(0, 1 - n.live!.load), 0)),
+    ram_free: gib(sum((l) => l.ram_free_bytes)),
+    vram_free: gib(sum((l) => l.gpu?.vram_free_bytes)),
+    jobs: sum((l) => l.jobs),
+  };
+}
+
 /**
  * One row of the public node board, as served by the aggregator's `GET /nodes`.
  *
@@ -15,6 +52,8 @@ export interface NodeRow {
   class: string;
   cores: number | null;
   ram_bytes: number | null;
+  /** What the node has free right now, measured by the node twice a minute (0.3.232+). */
+  live?: LiveCapacity;
   bench_score: number | null;
   bench_at: string | null;
   benchmarks: Record<string, WorkloadBenchmark> | null;
