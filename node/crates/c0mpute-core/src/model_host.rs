@@ -86,6 +86,18 @@ pub const DEFAULT_WARM: &[&str] = &[
     "Alibaba-NLP/gte-reranker-modernbert-base",
 ];
 
+/// Kept warm too on a node that is set up for task models, smallest first,
+/// each only where it fits beside everything already loaded: a caller waits
+/// seconds for these, and minutes for one that has to load first.
+pub const TASK_WARM: &[&str] = &[
+    "PekingU/rtdetr_v2_r18vd",
+    "autogluon/chronos-2-small",
+    "csukuangfj/sherpa-onnx-pyannote-segmentation-3-0",
+    "caidas/swin2SR-classical-sr-x2-64",
+    "stabilityai/TripoSR",
+    "onnx-community/BiRefNet_lite-ONNX",
+];
+
 /// Pinned runtime. torch comes from the CPU wheel index on Linux.
 pub const TORCH: &str = "torch==2.9.1";
 pub const TORCH_CPU_INDEX: &str = "https://download.pytorch.org/whl/cpu";
@@ -2641,6 +2653,36 @@ fn spawn_task_runtime() {
     });
 }
 
+/// Whether a model that needs `need` bytes fits without unloading anything.
+fn fits_beside(need: u64, used: u64, cap: u64, free: u64) -> bool {
+    used.saturating_add(need) <= cap && free >= need.saturating_add(RAM_MARGIN)
+}
+
+/// Load [`TASK_WARM`] one after the other, skipping what does not fit. An
+/// operator who chose the warm set (`[models] warm`) keeps exactly that one.
+fn spawn_task_warm() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if config_now().warm != default_warm() || RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        for m in TASK_WARM.iter().filter_map(|id| model(id)) {
+            let state = local_state(&m.id).state;
+            if !matches!(state, ModelStatus::Cold | ModelStatus::Cached) {
+                continue;
+            }
+            let cap = config_now().ram_cap(total_ram());
+            if !fits_beside(m.ram_estimate(), ram_used(), cap, available_ram()) {
+                continue;
+            }
+            if let Err(e) = ensure_warm(m).await {
+                warn!(model = %m.id, err = %format!("{e:#}"), "models: could not warm a task model");
+            }
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    });
+}
+
 /// This node's state now.
 pub fn node_state() -> NodeState {
     let cap = config_now().ram_cap(total_ram());
@@ -2678,6 +2720,9 @@ pub fn spawn_state_loop(net: Arc<Libp2pNetwork>) {
         loop {
             if healthy() && last_warm.elapsed() >= Duration::from_secs(5 * 60) {
                 last_warm = Instant::now();
+                if tasks_ready() {
+                    spawn_task_warm();
+                }
                 for id in config_now().warm {
                     let Some(m) = model(&id) else { continue };
                     if local_state(&id).state == ModelStatus::Cold
@@ -3664,6 +3709,15 @@ mod tests {
         assert!(parse_spec(Task::Run, &json!({"v":1,"model":"BAAI/bge-m3","input":{}})).is_err());
         assert!(valid_result(&json!({"v":1,"ok":true,"output":{}})));
         assert_ne!(Runtime::Text.marker(), Runtime::Tasks.marker());
+        // One of each family is kept warm, and all fit under the largest cap.
+        let warm: Vec<&Model> = TASK_WARM.iter().map(|id| model(id).unwrap()).collect();
+        let fams: std::collections::HashSet<Family> = warm.iter().map(|m| m.family).collect();
+        assert_eq!(fams.len(), 6);
+        assert!(warm.iter().all(|m| m.family.is_task() && m.hostable().is_ok()));
+        assert!(warm.iter().map(|m| m.ram_estimate()).sum::<u64>() < 20 * GIB);
+        assert!(fits_beside(4 * GIB, 6 * GIB, 10 * GIB, 6 * GIB));
+        assert!(!fits_beside(4 * GIB, 7 * GIB, 10 * GIB, 60 * GIB));
+        assert!(!fits_beside(4 * GIB, 0, 10 * GIB, 5 * GIB));
         assert!(Runtime::Text.python_ok((3, 10)) && !Runtime::Tasks.python_ok((3, 11)));
         assert!(Runtime::Tasks.python_ok((3, 12)) && !Runtime::Tasks.python_ok((3, 14)));
 
