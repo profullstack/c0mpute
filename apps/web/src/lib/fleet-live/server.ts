@@ -7,7 +7,7 @@ import { balanceFor, cloudSql, env } from "../chat/server";
 import { cleanJob, type AggregatorJob } from "../earnings/store";
 import { isHouseSubject, marketStore } from "../earnings/recorder";
 import { settledElsewhere } from "../market/settle";
-import { buildLive, createLiveJobs, LIVE_WINDOW_MS, SETTLE_STATE, splitLedger, isHouseReason, webFetchRows, whoFor, type Live, type MoneyByNode } from "./live";
+import { buildLive, createLiveJobs, LIVE_WINDOW_MS, SETTLE_STATE, splitLedger, isHouseReason, webFetchRows, whoFor, otherJobs, type Live, type MoneyByNode, type OtherJobs, type Who } from "./live";
 
 const source = {
   async page(base: string, since: number) {
@@ -51,22 +51,23 @@ async function lookUpOwners(peers: string[]): Promise<void> {
 
 const pnl = createPnlStore(cloudSql);
 /** The ledger split is a day of jobs: read at most every 30 seconds per account. */
-const splits = new Map<string, { at: number; value: Promise<{ house: boolean; split: { h1: MoneyByNode; h24: MoneyByNode } }> }>();
+const splits = new Map<string, { at: number; value: Promise<{ house: boolean; split: { h1: MoneyByNode; h24: MoneyByNode }; others: (whoOf: (peer: string | null, type: string) => Who) => OtherJobs[]; peers: string[] }> }>();
 function moneyFor(user: { id: string; coinpay_sub: string | null }, nodes: string[], now: number) {
   const key = `${user.id}:${nodes.join()}`;
   const hit = splits.get(key);
   if (hit && now - hit.at < 30_000) return hit.value;
   const value = (async () => {
-    const [house, h1, h24] = await Promise.all([
+    const [house, h1, h24, types] = await Promise.all([
       user.coinpay_sub ? isHouseSubject(user.coinpay_sub) : false,
       pnl.ledgerGroups(nodes, now - LIVE_WINDOW_MS),
       pnl.ledgerGroups(nodes, now - 86_400_000),
+      pnl.byTypeAndBuyer(nodes, now - 86_400_000, now - LIVE_WINDOW_MS),
     ]);
     const subs = new Set(`${env("C0MPUTE_ADMIN_SUBS")},${env("C0MPUTE_HOUSE_SUBS")}`.split(",").map((x) => x.trim()).filter(Boolean));
     const linked = await pnl.buyers([...h1, ...h24].flatMap((g) => g.buyer_peer ?? []), (sub) => subs.has(sub));
     const buyerOf = (peer: string) => (isHouseBuyer(peer) ? { user_id: linked.get(peer)?.user_id ?? null, house: true } : linked.get(peer));
     const viewer = { id: user.id, house };
-    return { house, split: { h1: splitLedger(h1, viewer, buyerOf), h24: splitLedger(h24, viewer, buyerOf) } };
+    return { house, split: { h1: splitLedger(h1, viewer, buyerOf), h24: splitLedger(h24, viewer, buyerOf) }, others: (whoOf: (peer: string | null, type: string) => Who) => otherJobs(types, viewer, buyerOf, whoOf), peers: [...new Set(types.flatMap((g) => g.buyer_peer ?? []))] };
   })();
   if (splits.size > 500) splits.clear();
   splits.set(key, { at: now, value });
@@ -96,10 +97,10 @@ export async function liveFor(user: { id: string; coinpay_sub: string | null }, 
       else j.paid = s ? { state: SETTLE_STATE[s.state] ?? "open", reason: s.reason } : { state: settledElsewhere(j.type) ? "elsewhere" : "none" };
     }
   }
-  if (groups) {
-    await lookUpOwners([...new Set(groups.map((g) => g.buyer_peer))]);
-    const own = new Map(nodes.filter((n) => n.peer_id).map((n) => [n.peer_id!, { node: n.node, label: n.label }]));
-    live.web_fetch = webFetchRows(groups, (peer) => whoFor({ job_id: "", node: "", type: "crawl.fetch", completed_at_ms: 0, seen_at_ms: 0, busy_s: 0, paid_usd: 0, buyer: peer }, own, ownerOf, user.id));
-  }
+  await lookUpOwners([...new Set([...(groups ?? []).map((g) => g.buyer_peer), ...(money?.peers ?? [])])]);
+  const own = new Map(nodes.filter((n) => n.peer_id).map((n) => [n.peer_id!, { node: n.node, label: n.label }]));
+  const whoOf = (peer: string | null, type: string) => whoFor({ job_id: "", node: "", type, completed_at_ms: 0, seen_at_ms: 0, busy_s: 0, paid_usd: 0, buyer: peer ?? undefined }, own, ownerOf, user.id);
+  if (groups) live.web_fetch = webFetchRows(groups, (peer) => whoOf(peer, "crawl.fetch"));
+  if (money) live.others = money.others(whoOf);
   return live;
 }

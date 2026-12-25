@@ -45,7 +45,7 @@ export function KindCard({ kind, price = PRICE_USD_PER_DAY, note }: { kind: "she
         <span>
           {kind === "desktop" ? (
             <>
-              <strong className="accent">2 hours free a day</strong> · then from $0.20/hour
+              <strong className="accent">1 hour free a day</strong> · then from $0.20/hour
             </>
           ) : (
             <>

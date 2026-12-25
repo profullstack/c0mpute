@@ -119,7 +119,7 @@ c0mpute node link --token c0e_...                                       # instal
 
       <Section h="rent-desktop" title="[ rent a desktop ]">
         <P>
-          A Linux desktop in a browser tab, reached over the c0mpute network. 120 minutes free every day, then billed by the 5 minutes
+          A Linux desktop in a browser tab, reached over the c0mpute network. 60 minutes free every day, then billed by the 5 minutes
           at the rate of the host that takes it. Name a desktop environment and you get a virtual machine of your own (Debian 13)
           with it, logged in as a normal user named after your account, with passwordless sudo. Left out, it is the standard Xfce
           desktop in a container, with no root. A VM is new every time: nothing is kept between sessions.

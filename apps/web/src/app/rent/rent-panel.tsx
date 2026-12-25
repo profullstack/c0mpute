@@ -43,7 +43,7 @@ const ACTIVE = ["pending", "starting", "running", "stopping"];
 /** Browser sessions (DIP 0041): per minute, in 5-minute blocks. */
 const PER_MINUTE = 0.005;
 // Rent-a-desktop (DIP 0048): free minutes a day, then the host's hourly rate (this is the default).
-const DESKTOP_FREE_MINUTES = 120;
+const DESKTOP_FREE_MINUTES = 60;
 const DESKTOP_USD_PER_HOUR = 0.2;
 /** A desktop sold by the minute (an older one sold by the day has no minute cap). */
 const DESKTOP_NAMES: Record<string, string> = { xfce: "Xfce", kde: "KDE Plasma", gnome: "GNOME" };

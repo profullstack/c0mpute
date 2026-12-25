@@ -5,7 +5,7 @@ export const dynamic = "force-dynamic";
 
 /**
  * Rent-a-shell (DIP 0038), $5 a day from the c0mpute balance; rent-a-desktop
- * (DIP 0048): 120 free minutes a day, then billed by the 5 minutes at the
+ * (DIP 0048): 60 free minutes a day, then billed by the 5 minutes at the
  * host's hourly rate, {kind: "desktop", minutes?, max_usd_per_hour?} (an older
  * client's {days} is read as a cap of days * 1440 minutes);
  * rent-a-mac (DIP 0044), 2x our cost a day: {kind: "mac", days, accept_apple_sla: true}

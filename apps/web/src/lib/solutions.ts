@@ -560,13 +560,13 @@ c0mpute apps destroy api --yes            # from anywhere`,
   {
     slug: "desktop",
     label: "c0mpute cloud desktop",
-    desc: "a Linux desktop, 2 hours free a day, VNC over the network",
+    desc: "a Linux desktop, 1 hour free a day, VNC over the network",
     summary:
-      "Rent a Linux desktop (Debian + Xfce, 2 vCPU, 4 GiB), free for 2 hours every day and then pay as you go from $0.20 an hour (billed by the 5 minutes from your c0mpute balance), and use it from a phone or any browser with the c0mpute.com/desktop app. VNC travels over the c0mpute network: the desktop's port is never on the internet, and the desktop and its files are wiped when the rental ends.",
+      "Rent a Linux desktop (Debian + Xfce, 2 vCPU, 4 GiB), free for 1 hour every day and then pay as you go from $0.20 an hour (billed by the 5 minutes from your c0mpute balance), and use it from a phone or any browser with the c0mpute.com/desktop app. VNC travels over the c0mpute network: the desktop's port is never on the internet, and the desktop and its files are wiped when the rental ends.",
     install: INSTALL,
     example: `c0mpute rent desktop --minutes 120`,
     result:
-      "The first 2 hours of the day cost nothing; after that you pay only for the time it runs. The CLI (and c0mpute.com/rent/desktop) gives you a c0mpute.com/desktop link: open it on any device and tap connect. Anyone with the link can use the desktop until it ends, so keep it private.",
+      "The first hour of the day costs nothing; after that you pay only for the time it runs. The CLI (and c0mpute.com/rent/desktop) gives you a c0mpute.com/desktop link: open it on any device and tap connect. Anyone with the link can use the desktop until it ends, so keep it private.",
     useCases: [
       {
         title: "A full desktop on your phone",

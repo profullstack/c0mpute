@@ -62,6 +62,9 @@ export type UnattributedReason =
   /** A buyer is on record but no settlement charged or closed the job. */
   | "not_settled";
 
+/** Who bought a job and how its payment went. */
+export type BuyerOutcome = Pick<LedgerGroup, "buyer_peer" | "buyer_user" | "market_state" | "market_reason">;
+
 /** Jobs on the public ledger that share a node, a buyer and a settlement outcome. */
 export interface LedgerGroup {
   node: string;

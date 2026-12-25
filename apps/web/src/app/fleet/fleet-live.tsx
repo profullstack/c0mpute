@@ -8,7 +8,8 @@ type Who = { kind: "yours"; node: string; label: string | null } | { kind: "acco
 type Paid = { state: "charged" | "unpaid" | "own" | "open" | "elsewhere" | "none"; reason?: string | null };
 type WebFetchRow = { who: Who; jobs: number; charged_jobs: number; charged_usd: number; unpaid_jobs: number; unpaid_usd: number; open_jobs: number; own_jobs: number; unpaid_reason: string | null };
 type Job = { paid?: Paid; job_id: string; node: string; type: string; at: number; busy_s: number; value_usd: number; who: Who };
-type Money = { jobs: number; customer_usd: number; own_usd: number; unpaid_usd: number };
+type Money = { jobs: number; customer_usd: number; own_usd: number; unpaid_usd: number; own_jobs: number; if_paid_usd: number };
+type OtherJobs = { type: string; who: Who; jobs_1h: number; jobs_24h: number; income_1h_usd: number; income_24h_usd: number; unpaid_1h_usd: number; unpaid_24h_usd: number };
 type Machine = {
   node: string;
   label: string | null;
@@ -44,6 +45,7 @@ type Live = {
   earned_usd: number | null;
   fresh: boolean;
   web_fetch?: WebFetchRow[];
+  others?: OtherJobs[];
 };
 
 const PAID: Record<Paid["state"], { text: string; tone: string }> = {
@@ -191,33 +193,29 @@ export function FleetLive() {
 
       <MoneyTable t={t} />
 
+      <Others rows={live.others} />
+
       <PerMinute data={live.per_minute} />
 
       <section className="space-y-2" aria-label="machines">
         <h2 className="font-bold">machines</h2>
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[1040px] text-xs">
+          <table className="w-full min-w-[1100px] text-xs">
             <thead className="text-[var(--color-dim)]">
               <tr>
-                <td colSpan={5} />
-                <th colSpan={3} scope="colgroup" className="text-center font-normal py-1 border-l border-[var(--color-rule)]">last hour</th>
-                <th colSpan={5} scope="colgroup" className="text-center font-normal py-1 border-l border-[var(--color-rule)]">last 24 hours</th>
+                <td colSpan={2} />
+                <th colSpan={6} scope="colgroup" className="text-center font-normal py-1 border-l border-[var(--color-rule)]">last hour</th>
+                <th colSpan={6} scope="colgroup" className="text-center font-normal py-1 border-l border-[var(--color-rule)]">last 24 hours</th>
                 <td className="border-l border-[var(--color-rule)]" />
               </tr>
-              <tr>
+              <tr className="align-bottom">
                 <th className="text-left font-normal py-1">machine</th>
                 <th className="text-left font-normal">now</th>
-                <th className="text-right font-normal px-2">busy 1h</th>
-                <th className="text-right font-normal px-2">jobs 15m</th>
-                <th className="text-right font-normal px-2">jobs 1h</th>
-                <th className="text-right font-normal px-2 border-l border-[var(--color-rule)]">customers paid</th>
-                <th className="text-right font-normal px-2">our own use</th>
-                <th className="text-right font-normal px-2">cost</th>
-                <th className="text-right font-normal px-2 border-l border-[var(--color-rule)]">jobs</th>
-                <th className="text-right font-normal px-2">customers paid</th>
-                <th className="text-right font-normal px-2">our own use</th>
-                <th className="text-right font-normal px-2">cost</th>
-                <th className="text-right font-normal px-2">profit or loss</th>
+                {[1, 24].flatMap((w) =>
+                  ["jobs", "cost", "real income", "real profit", "income if we paid", "profit if we paid"].map((h, k) => (
+                    <th key={`${w}${h}`} className={`text-right font-normal px-1.5 ${k ? "" : "border-l border-[var(--color-rule)]"}`}>{h}</th>
+                  )),
+                )}
                 <th className="text-right font-normal pl-2 border-l border-[var(--color-rule)]">cost a month</th>
               </tr>
             </thead>
@@ -232,18 +230,10 @@ export function FleetLive() {
                   </td>
                   <td>
                     <State m={m} now={now} />
+                    <div className="text-[var(--color-dim)]">busy {Math.round(m.busy_1h * 100)}%</div>
                   </td>
-                  <td className="text-right px-2">{Math.round(m.busy_1h * 100)}%</td>
-                  <td className="text-right px-2">{m.jobs_15m}</td>
-                  <td className="text-right px-2">{m.jobs_1h.toLocaleString()}</td>
-                  <td className="text-right px-2 border-l border-[var(--color-rule)]">{m.money_1h ? usd(m.money_1h.customer_usd) : "?"}</td>
-                  <td className="text-right px-2 text-[var(--color-dim)]">{m.money_1h ? usd(m.money_1h.own_usd) : "?"}</td>
-                  <td className="text-right px-2">{usd(m.cost_1h_usd)}</td>
-                  <td className="text-right px-2 border-l border-[var(--color-rule)]">{m.jobs_24h.toLocaleString()}</td>
-                  <td className="text-right px-2">{m.money_24h ? usd(m.money_24h.customer_usd) : "?"}</td>
-                  <td className="text-right px-2 text-[var(--color-dim)]">{m.money_24h ? usd(m.money_24h.own_usd) : "?"}</td>
-                  <td className="text-right px-2">{usd(m.cost_1h_usd * 24)}</td>
-                  <Net m={m} />
+                  <Window jobs={m.jobs_1h} m={m.money_1h} cost={m.cost_1h_usd} />
+                  <Window jobs={m.jobs_24h} m={m.money_24h} cost={m.cost_1h_usd * 24} />
                   <td className="text-right pl-2 border-l border-[var(--color-rule)]">
                     {usd(m.cost_1h_usd * 730)}
                     {m.cost_estimated ? <span className="text-[var(--color-dim)]"> est.</span> : null}
@@ -340,7 +330,7 @@ export function FleetLive() {
       </section>
 
       <p className="text-xs text-[var(--color-dim)] leading-6">
-        Only &quot;customers paid&quot; is income. &quot;Our own use&quot; and the price of a job are market prices, not money paid to you. More on <a href="/dashboard/earnings">earnings</a>. Who a job was for comes from the buying node&apos;s account link: chat jobs are bought by gateways for chat users, who are
+        Only &quot;real income&quot; is money. &quot;If we paid&quot; and the price of a job are market prices. More on <a href="/dashboard/earnings">earnings</a>. Who a job was for comes from the buying node&apos;s account link: chat jobs are bought by gateways for chat users, who are
         billed there. Jobs come from the status aggregators within seconds. <a href="/dashboard/nodes">Manage your machines</a>.
       </p>
     </div>
@@ -413,70 +403,146 @@ function Tile({ k, v, sub, dim }: { k: string; v: string; sub: string; dim?: boo
   );
 }
 
-/** Is it profitable: the day's answer in one line, with what it would take to break even. */
-function Verdict({ t }: { t: Live["totals"] }) {
-  const m = t.money_24h;
-  if (!m || t.profit_24h_usd == null) return <p className="text-[var(--color-dim)]">Cannot say whether this is profitable: the job ledger did not answer.</p>;
-  if (t.cost_24h_usd === 0) return <p className="text-[var(--color-dim)]">No running cost is set, so there is no profit or loss to show.</p>;
-  const facts = `customers paid ${usd(m.customer_usd)}, the machines cost ${usd(t.cost_24h_usd)}`;
-  return t.profit_24h_usd >= 0 ? (
-    <p>
-      <strong className="accent">Earning.</strong> In the last 24 hours {facts}.
-    </p>
-  ) : (
-    <p>
-      <strong className="text-[var(--color-warn)]">Not earning yet.</strong> In the last 24 hours {facts}. Break even needs {usd(t.cost_24h_usd / 0.95)} a day in jobs customers pay for.
-    </p>
-  );
-}
-
+/** The least the fleet should earn: income at twice what it costs. */
+const TARGET_X = 2;
+const times = (income: number | null, cost: number) => (income == null || cost <= 0 ? null : income / cost);
+const timesText = (x: number) => `${x >= 10 ? Math.round(x) : x.toFixed(1)}x`;
+const timesTone = (x: number | null) => (x == null ? "text-[var(--color-dim)]" : x >= TARGET_X ? "accent" : "text-[var(--color-warn)]");
 const profitTone = (n: number | null) => (n == null || n === 0 ? "text-[var(--color-dim)]" : n < 0 ? "text-[var(--color-warn)]" : "accent");
 
-/** Customer money, cost and profit for both windows, then our own use apart from it. */
+/** The same four lines twice: with only other people's jobs, and as if our own jobs were paid too. */
 function MoneyTable({ t }: { t: Live["totals"] }) {
-  const maybe = (n: number | null | undefined, f: (n: number) => string) => (n == null ? "?" : f(n));
-  const dim = "text-[var(--color-dim)]";
   const a = t.money_1h;
   const b = t.money_24h;
-  const rows: { k: string; sub: string; h1: string; h24: string; c1?: string; c24?: string; bold?: boolean }[] = [
-    { k: "customers paid", sub: "real income: what others were charged for jobs, after the 5% fee. Chat and rentals are not in it", h1: maybe(a?.customer_usd, usd), h24: maybe(b?.customer_usd, usd) },
-    { k: "cost", sub: `running cost now, and that rate for a day${t.cost_estimated ? `. ${t.cost_estimated} of ${t.machines} machines estimated from hardware at $0.15/kWh; set real costs on /dashboard/earnings` : ""}`, h1: usd(t.cost_1h_usd), h24: usd(t.cost_24h_usd) },
-    { k: "profit or loss", sub: "customers paid, minus cost", h1: maybe(t.profit_1h_usd, signed), h24: maybe(t.profit_24h_usd, signed), c1: profitTone(t.profit_1h_usd), c24: profitTone(t.profit_24h_usd), bold: true },
-    { k: "our own use", sub: "jobs your own accounts, sites and gateways ran, at market price. No money came in: it is what buying them elsewhere at that price would cost", h1: maybe(a?.own_usd, usd), h24: maybe(b?.own_usd, usd), c1: dim, c24: dim },
-  ];
-  if (a?.unpaid_usd || b?.unpaid_usd) rows.push({ k: "others, not charged", sub: "jobs other people bought that were not charged, or are still settling", h1: maybe(a?.unpaid_usd, usd), h24: maybe(b?.unpaid_usd, usd), c1: "text-[var(--color-warn)]", c24: "text-[var(--color-warn)]" });
+  const less = (income: number | undefined, cost: number) => (income == null ? null : income - cost);
   return (
-    <section className="space-y-2" aria-label="income and cost">
-      <h2 className="font-bold">income and cost</h2>
-      <Verdict t={t} />
-      <table className="w-full border border-[var(--color-rule)] bg-[var(--color-card)]">
-        <thead className="text-xs text-[var(--color-dim)]">
-          <tr>
-            <td className="p-2 sm:p-3" />
-            <th scope="col" className="text-right font-normal p-2 sm:p-3 whitespace-nowrap">last hour</th>
-            <th scope="col" className="text-right font-normal p-2 sm:p-3 whitespace-nowrap">last 24 hours</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.k} className="border-t border-[var(--color-rule)] align-top">
-              <th scope="row" className="text-left font-normal p-2 sm:p-3">
-                <div className={r.bold ? "font-bold" : ""}>{r.k}</div>
-                <div className="text-xs text-[var(--color-dim)] [overflow-wrap:anywhere]">{r.sub}</div>
-              </th>
-              <td className={`text-right p-2 sm:p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c1 ?? ""}`}>{r.h1}</td>
-              <td className={`text-right p-2 sm:p-3 text-base whitespace-nowrap ${r.bold ? "font-bold" : ""} ${r.c24 ?? ""}`}>{r.h24}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <section className="space-y-3" aria-label="income and cost">
+      <h2 className="font-bold">are we making money?</h2>
+      <div className="grid lg:grid-cols-2 gap-4">
+        <Scenario
+          title="real money"
+          sub="only jobs other people bought"
+          jobs={[a ? a.jobs - a.own_jobs : null, b ? b.jobs - b.own_jobs : null]}
+          income={[a?.customer_usd ?? null, b?.customer_usd ?? null]}
+          cost={[t.cost_1h_usd, t.cost_24h_usd]}
+          profit={[less(a?.customer_usd, t.cost_1h_usd), less(b?.customer_usd, t.cost_24h_usd)]}
+        />
+        <Scenario
+          title="if our own jobs were paid too"
+          sub="every job at its market price, as if we were customers"
+          jobs={[a?.jobs ?? null, b?.jobs ?? null]}
+          income={[a?.if_paid_usd ?? null, b?.if_paid_usd ?? null]}
+          cost={[t.cost_1h_usd, t.cost_24h_usd]}
+          profit={[less(a?.if_paid_usd, t.cost_1h_usd), less(b?.if_paid_usd, t.cost_24h_usd)]}
+        />
+      </div>
+      <p className="text-xs text-[var(--color-dim)]">
+        Income is after the 5% fee. Cost is what all the machines cost to run, busy or not{t.cost_estimated ? `; ${t.cost_estimated} of ${t.machines} are estimated from hardware, set real costs on /dashboard/earnings` : ""}.
+        Break even is 1x; the goal is {TARGET_X}x, {usd((t.cost_24h_usd * TARGET_X) / 0.95)} a day charged to customers at today&apos;s cost. Rentals are not counted. Chat is bought by our gateways, so it counts as ours, whoever typed it.
+      </p>
     </section>
   );
 }
 
-function Net({ m }: { m: Machine }) {
-  const net = m.money_24h ? m.money_24h.customer_usd - m.cost_1h_usd * 24 : null;
-  return <td className={`text-right px-2 ${profitTone(net)}`}>{net == null ? "?" : net === 0 ? "$0" : signed(net)}</td>;
+type Pair = [number | null, number | null];
+function Scenario({ title, sub, jobs, income, cost, profit }: { title: string; sub: string; jobs: Pair; income: Pair; cost: Pair; profit: Pair }) {
+  const ratio: Pair = [times(income[0], cost[0] ?? 0), times(income[1], cost[1] ?? 0)];
+  const rows: { k: string; v: Pair; f: (n: number) => string; bold?: boolean; tone?: (n: number | null) => string }[] = [
+    { k: "jobs", v: jobs, f: (n) => n.toLocaleString() },
+    { k: "income", v: income, f: usd },
+    { k: "cost", v: cost, f: usd },
+    { k: "profit or loss", v: profit, f: signed, bold: true, tone: profitTone },
+    { k: `income vs cost (goal: ${TARGET_X}x or more)`, v: ratio, f: timesText, bold: true, tone: timesTone },
+  ];
+  return (
+    <table className="w-full border border-[var(--color-rule)] bg-[var(--color-card)]">
+      <thead>
+        <tr className="align-bottom">
+          <th scope="col" className="text-left font-normal p-2 sm:p-3">
+            <div className="font-bold">{title}</div>
+            <div className="text-xs text-[var(--color-dim)]">{sub}</div>
+          </th>
+          <th scope="col" className="text-right font-normal text-xs text-[var(--color-dim)] p-2 sm:p-3">last hour</th>
+          <th scope="col" className="text-right font-normal text-xs text-[var(--color-dim)] p-2 sm:p-3">last 24 hours</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r) => (
+          <tr key={r.k} className={`border-t border-[var(--color-rule)] ${r.bold ? "font-bold" : ""}`}>
+            <th scope="row" className={`text-left p-2 sm:p-3 ${r.bold ? "" : "font-normal"}`}>{r.k}</th>
+            {r.v.map((n, i) => (
+              <td key={i} className={`text-right p-2 sm:p-3 text-base whitespace-nowrap ${r.tone?.(n) ?? ""}`}>{n == null ? "?" : r.f(n)}</td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+/** Every job somebody else bought, by what it was and who bought it. */
+function Others({ rows }: { rows?: OtherJobs[] }) {
+  return (
+    <section className="space-y-2" aria-label="jobs that are not ours">
+      <h2 className="font-bold">jobs that are not ours</h2>
+      {!rows ? (
+        <p className="text-[var(--color-dim)]">The job ledger did not answer.</p>
+      ) : rows.length === 0 ? (
+        <p className="text-[var(--color-dim)]">None in the last hour. None in the last 24 hours.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[720px] text-xs">
+            <thead className="text-[var(--color-dim)]">
+              <tr>
+                <td colSpan={2} />
+                <th colSpan={3} scope="colgroup" className="text-center font-normal py-1 border-l border-[var(--color-rule)]">last hour</th>
+                <th colSpan={3} scope="colgroup" className="text-center font-normal py-1 border-l border-[var(--color-rule)]">last 24 hours</th>
+              </tr>
+              <tr>
+                <th className="text-left font-normal py-1">what</th>
+                <th className="text-left font-normal">who</th>
+                {[0, 1].flatMap((i) => ["jobs", "income", "not paid"].map((h, k) => <th key={`${i}${h}`} className={`text-right font-normal px-2 ${k ? "" : "border-l border-[var(--color-rule)]"}`}>{h}</th>))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.slice(0, 100).map((r, i) => (
+                <tr key={i} className="border-t border-[var(--color-rule)]">
+                  <td className="py-1">{what(r.type)}</td>
+                  <td>{whoText(r.who)}</td>
+                  {([[r.jobs_1h, r.income_1h_usd, r.unpaid_1h_usd], [r.jobs_24h, r.income_24h_usd, r.unpaid_24h_usd]] as const).flatMap(([jobs, income, unpaid], w) => [
+                    <td key={`${w}j`} className="text-right px-2 border-l border-[var(--color-rule)]">{jobs.toLocaleString()}</td>,
+                    <td key={`${w}i`} className={`text-right px-2 ${income ? "accent" : ""}`}>{usd(income)}</td>,
+                    <td key={`${w}u`} className={`text-right px-2 ${unpaid ? "text-[var(--color-warn)]" : "text-[var(--color-dim)]"}`}>{usd(unpaid)}</td>,
+                  ])}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** One machine over one window: the same numbers as the two tables above. */
+function Window({ jobs, m, cost }: { jobs: number; m: Money | null; cost: number }) {
+  const cell = "text-right px-1.5 whitespace-nowrap";
+  const real = m ? m.customer_usd - cost : null;
+  const paid = m ? m.if_paid_usd - cost : null;
+  const x = m ? times(m.if_paid_usd, cost) : null;
+  return (
+    <>
+      <td className={`${cell} border-l border-[var(--color-rule)]`}>{jobs.toLocaleString()}</td>
+      <td className={cell}>{usd(cost)}</td>
+      <td className={cell}>{m ? usd(m.customer_usd) : "?"}</td>
+      <td className={`${cell} ${profitTone(real)}`}>{real == null ? "?" : signed(real)}</td>
+      <td className={cell}>{m ? usd(m.if_paid_usd) : "?"}</td>
+      <td className={`${cell} ${x == null ? profitTone(paid) : timesTone(x)}`}>
+        {paid == null ? "?" : signed(paid)}
+        {x != null && <div>{timesText(x)}</div>}
+      </td>
+    </>
+  );
 }
 
 function State({ m, now }: { m: Machine; now: number }) {

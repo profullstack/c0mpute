@@ -12,7 +12,7 @@
 // gets those days. Extensions are charged at once. No refunds for days left
 // when the renter stops early (said on every surface).
 //
-// A desktop is different (DIP 0048): 120 free minutes a day, then metered in
+// A desktop is different (DIP 0048): 60 free minutes a day, then metered in
 // 5-minute blocks at the host's hourly rate, and it goes to the cheapest ready
 // host at or under the renter's price. See the DESKTOP_* constants below.
 
@@ -90,7 +90,7 @@ const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
 // paid block one idempotent charge (desk:<id>:b<n>). The renter sets a cap in
 // minutes and the most they will pay per hour; the cheapest ready host at or
 // under that price takes the order and its rate is the price.
-export const DESKTOP_FREE_MINUTES_PER_DAY = 120;
+export const DESKTOP_FREE_MINUTES_PER_DAY = 60;
 /** A host that reports no rate, and a renter who names no price: the old $5/day, rounded. */
 export const DESKTOP_DEFAULT_USD_PER_HOUR = 0.2;
 export const DESKTOP_BLOCK_MINUTES = BROWSER_BLOCK_MINUTES;

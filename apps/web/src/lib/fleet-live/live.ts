@@ -5,7 +5,8 @@
 import { MARKET_FEE_PCT } from "../market";
 import type { FleetNode } from "../accounts/fleet";
 import type { AggregatorJob } from "../earnings/store";
-import { HOUSE_BUYER_REASON, MARKET_CHARGED, MARKET_OWN_NODE, type LedgerGroup } from "../earnings/pnl";
+import { HOUSE_BUYER_REASON, MARKET_CHARGED, MARKET_OWN_NODE, type BuyerOutcome, type LedgerGroup } from "../earnings/pnl";
+import type { TypeBuyerGroup } from "../earnings/pnl-store";
 
 /** How far back the live view looks. */
 export const LIVE_WINDOW_MS = 60 * 60_000;
@@ -145,6 +146,8 @@ export interface Live {
   fresh: boolean;
   /** Web fetch on these machines in the last 24 h, by buyer and how it settled. */
   web_fetch?: WebFetchRow[];
+  /** Jobs other people bought, last hour and day; absent when the ledger could not be read. */
+  others?: OtherJobs[];
 }
 
 export interface WebFetchRow {
@@ -186,8 +189,8 @@ export function webFetchRows(
 }
 
 const round = (n: number) => Math.round(n * 1e6) / 1e6;
-const addMoney = (a: Money, b: Money): Money => ({ jobs: a.jobs + b.jobs, customer_usd: a.customer_usd + b.customer_usd, own_usd: a.own_usd + b.own_usd, unpaid_usd: a.unpaid_usd + b.unpaid_usd });
-const roundMoney = (m: Money): Money => ({ jobs: m.jobs, customer_usd: round(m.customer_usd), own_usd: round(m.own_usd), unpaid_usd: round(m.unpaid_usd) });
+const addMoney = (a: Money, b: Money): Money => ({ jobs: a.jobs + b.jobs, customer_usd: a.customer_usd + b.customer_usd, own_usd: a.own_usd + b.own_usd, unpaid_usd: a.unpaid_usd + b.unpaid_usd, own_jobs: a.own_jobs + b.own_jobs, if_paid_usd: a.if_paid_usd + b.if_paid_usd });
+const roundMoney = (m: Money): Money => ({ jobs: m.jobs, customer_usd: round(m.customer_usd), own_usd: round(m.own_usd), unpaid_usd: round(m.unpaid_usd), own_jobs: m.own_jobs, if_paid_usd: round(m.if_paid_usd) });
 
 export function whoFor(j: AggregatorJob, own: Map<string, { node: string; label: string | null }>, ownerOf: OwnerOf, userId: string): Who {
   if (!j.buyer) return j.billed_elsewhere ? { kind: "chat" } : { kind: "unknown" };
@@ -210,12 +213,58 @@ export interface Money {
   own_usd: number;
   /** Jobs others bought that were not charged (or not yet), at market price. */
   unpaid_usd: number;
+  /** How many of `jobs` are own use. */
+  own_jobs: number;
+  /** Income if every job, our own included, had been paid by a customer: after the fee. */
+  if_paid_usd: number;
 }
 export type MoneyByNode = Map<string, Money>;
-const noMoney = (): Money => ({ jobs: 0, customer_usd: 0, own_usd: 0, unpaid_usd: 0 });
+const noMoney = (): Money => ({ jobs: 0, customer_usd: 0, own_usd: 0, unpaid_usd: 0, own_jobs: 0, if_paid_usd: 0 });
+/** What a node keeps of a job price after the market fee. */
+const KEEP = 1 - MARKET_FEE_PCT / 100;
 
 /** Whether a settlement reason says one of our own accounts was the buyer. */
 export const isHouseReason = (reason: string | null | undefined) => (reason ?? "").startsWith(HOUSE_BUYER_REASON);
+
+type Viewer = { id: string; house: boolean };
+type BuyerOf = (peer: string) => { user_id: string | null; house: boolean } | null | undefined;
+
+/** Whether the viewer bought this job itself: its own account, or for a house account any of ours. */
+export function isOwnJob(g: BuyerOutcome, viewer: Viewer, buyerOf: BuyerOf): boolean {
+  const buyer = g.buyer_peer ? buyerOf(g.buyer_peer) : null;
+  return g.market_state === MARKET_OWN_NODE || (g.buyer_user ?? buyer?.user_id) === viewer.id || (viewer.house && (!!buyer?.house || isHouseReason(g.market_reason)));
+}
+
+/** Jobs somebody else bought, by job type and buyer. */
+export interface OtherJobs {
+  type: string;
+  who: Who;
+  jobs_1h: number;
+  jobs_24h: number;
+  /** Charged, after the fee. */
+  income_1h_usd: number;
+  income_24h_usd: number;
+  /** At market price, not charged or still settling. */
+  unpaid_1h_usd: number;
+  unpaid_24h_usd: number;
+}
+
+export function otherJobs(groups: TypeBuyerGroup[], viewer: Viewer, buyerOf: BuyerOf, whoOf: (peer: string | null, type: string) => Who): OtherJobs[] {
+  const out = new Map<string, OtherJobs>();
+  for (const g of groups) {
+    if (isOwnJob(g, viewer, buyerOf)) continue;
+    const key = `${g.type}|${g.buyer_peer}`;
+    const r = out.get(key) ?? { type: g.type, who: whoOf(g.buyer_peer, g.type), jobs_1h: 0, jobs_24h: 0, income_1h_usd: 0, income_24h_usd: 0, unpaid_1h_usd: 0, unpaid_24h_usd: 0 };
+    r.jobs_1h += g.recent_jobs;
+    r.jobs_24h += g.jobs;
+    if (g.market_state === MARKET_CHARGED) (r.income_1h_usd += g.recent_usd * KEEP), (r.income_24h_usd += g.usd * KEEP);
+    else (r.unpaid_1h_usd += g.recent_usd), (r.unpaid_24h_usd += g.usd);
+    out.set(key, r);
+  }
+  return [...out.values()]
+    .map((r) => ({ ...r, income_1h_usd: round(r.income_1h_usd), income_24h_usd: round(r.income_24h_usd), unpaid_1h_usd: round(r.unpaid_1h_usd), unpaid_24h_usd: round(r.unpaid_24h_usd) }))
+    .sort((a, b) => b.income_24h_usd - a.income_24h_usd || b.jobs_24h - a.jobs_24h);
+}
 
 /**
  * Sort every job on the ledger into customer money, own use and not charged.
@@ -224,20 +273,19 @@ export const isHouseReason = (reason: string | null | undefined) => (reason ?? "
  */
 export function splitLedger(
   groups: LedgerGroup[],
-  viewer: { id: string; house: boolean },
-  buyerOf: (peer: string) => { user_id: string | null; house: boolean } | null | undefined,
+  viewer: Viewer,
+  buyerOf: BuyerOf,
 ): MoneyByNode {
   const out: MoneyByNode = new Map();
   for (const g of groups) {
     const m = out.get(g.node) ?? noMoney();
     out.set(g.node, m);
-    const buyer = g.buyer_peer ? buyerOf(g.buyer_peer) : null;
-    const own = g.market_state === MARKET_OWN_NODE || (g.buyer_user ?? buyer?.user_id) === viewer.id || (viewer.house && (!!buyer?.house || isHouseReason(g.market_reason)));
     m.jobs += g.jobs;
-    if (own) m.own_usd += g.usd;
-    else if (g.market_state === MARKET_CHARGED) m.customer_usd += (g.charged_usd ?? g.usd) * (1 - MARKET_FEE_PCT / 100);
+    if (isOwnJob(g, viewer, buyerOf)) (m.own_usd += g.usd), (m.own_jobs += g.jobs);
+    else if (g.market_state === MARKET_CHARGED) m.customer_usd += (g.charged_usd ?? g.usd) * KEEP;
     else m.unpaid_usd += g.usd;
   }
+  for (const m of out.values()) m.if_paid_usd = m.customer_usd + (m.own_usd + m.unpaid_usd) * KEEP;
   return out;
 }
 

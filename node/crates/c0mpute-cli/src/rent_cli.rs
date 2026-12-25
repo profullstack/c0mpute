@@ -63,7 +63,7 @@ enum Sub {
         #[arg(long)]
         no_wait: bool,
     },
-    /// Rent a desktop: a Linux desktop in your browser. 120 minutes free every
+    /// Rent a desktop: a Linux desktop in your browser. 60 minutes free every
     /// day, then billed by the 5 minutes at the host's hourly rate. With
     /// --desktop it is a VM of your own, where your user has passwordless sudo.
     Desktop {

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { LedgerGroup } from "../earnings/pnl";
 import type { FleetNode } from "../accounts/fleet";
 import type { AggregatorJob } from "../earnings/store";
-import { ACTIVE_MS, buildLive, createLiveJobs, LIVE_WINDOW_MS, splitLedger, webFetchRows } from "./live";
+import { ACTIVE_MS, buildLive, createLiveJobs, LIVE_WINDOW_MS, otherJobs, splitLedger, webFetchRows } from "./live";
 
 const NOW = 1_800_000_000_000;
 const node = (n: string, o: Partial<FleetNode> = {}): FleetNode =>
@@ -168,9 +168,30 @@ describe("cost and profit", () => {
   ];
 
   test("only a customer's charge is income; our accounts and gateways are own use", () => {
-    expect(splitLedger(groups, { id: "me", house: true }, buyers).get("aaaaaaaa")).toEqual({ jobs: 58, customer_usd: 19, own_usd: 57, unpaid_usd: 3 });
+    expect(splitLedger(groups, { id: "me", house: true }, buyers).get("aaaaaaaa")).toMatchObject({ jobs: 58, own_jobs: 56, customer_usd: 19, own_usd: 57, unpaid_usd: 3, if_paid_usd: 76 });
     // To an outside operator a house account that was charged is a customer, and one that was not is unpaid.
-    expect(splitLedger(groups, { id: "me", house: false }, buyers).get("aaaaaaaa")).toEqual({ jobs: 58, customer_usd: 23.75, own_usd: 0, unpaid_usd: 55 });
+    expect(splitLedger(groups, { id: "me", house: false }, buyers).get("aaaaaaaa")).toMatchObject({ jobs: 58, own_jobs: 0, customer_usd: 23.75, own_usd: 0, unpaid_usd: 55, if_paid_usd: 76 });
+  });
+
+  test("jobs that are not ours: read from the ledger by type and buyer, our own left out", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { createPnlStore } = await import("../earnings/pnl-store");
+    const { createMarketStore } = await import("../market/settle");
+    const { createEarningsStore } = await import("../earnings/store");
+    const db = new Database(":memory:");
+    const sql = { all: async (q: string, a: unknown[] = []) => db.query(q).all(...(a as never[])) as Record<string, unknown>[], run: async (q: string, a: unknown[] = []) => void db.query(q).run(...(a as never[])) };
+    const market = createMarketStore(sql);
+    const e = createEarningsStore(sql);
+    const jobs = [job("1", "aaaaaaaa", 60_000, { buyer: "cust", paid_usd: 2 }), job("2", "aaaaaaaa", 7_200_000, { buyer: "cust", paid_usd: 4 }), job("3", "aaaaaaaa", 60_000, { buyer: "crawler", paid_usd: 9 })];
+    await e.recordJobs(jobs);
+    for (const j of jobs) {
+      await market.file({ job_id: j.job_id, type: j.type, node: j.node, peer: "p", buyer_peer: j.buyer!, cost_usd: j.paid_usd, at: j.completed_at_ms });
+      await market.close(j.job_id, j.buyer === "cust" ? 1 : 2, j.buyer === "cust" ? null : "a house account bought it", j.buyer === "cust" ? "c" : "h");
+    }
+    const rows = await createPnlStore(sql).byTypeAndBuyer(["aaaaaaaa"], NOW - 86_400_000, NOW - 3_600_000);
+    expect(otherJobs(rows, { id: "me", house: true }, buyers, (peer) => ({ kind: "account", peer: peer! }))).toEqual([
+      { type: "crawl.fetch", who: { kind: "account", peer: "cust" }, jobs_1h: 1, jobs_24h: 2, income_1h_usd: 1.9, income_24h_usd: 5.7, unpaid_1h_usd: 0, unpaid_24h_usd: 0 },
+    ]);
   });
 
   test("totals, profit and job counts come from the ledger, for the hour and the day", () => {

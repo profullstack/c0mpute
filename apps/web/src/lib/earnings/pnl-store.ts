@@ -6,10 +6,18 @@
 import { statsSince } from "./stats-from";
 import type { Sql } from "../chat/store";
 import { MARKET_SCHEMA, ownerLookup } from "../market/settle";
-import type { BuyerIdentity, LedgerGroup } from "./pnl";
+import type { BuyerIdentity, BuyerOutcome, LedgerGroup } from "./pnl";
 
 /** Distinct buyers looked up per request. Past it a buyer stays unresolved, which never turns into revenue by itself. */
 export const MAX_BUYER_LOOKUPS = 100;
+
+export interface TypeBuyerGroup extends BuyerOutcome {
+  type: string;
+  jobs: number;
+  usd: number;
+  recent_jobs: number;
+  recent_usd: number;
+}
 
 export function createPnlStore(sql: Sql) {
   let ready: Promise<void> | null = null;
@@ -58,6 +66,36 @@ export function createPnlStore(sql: Sql) {
         }
       }
       return out;
+    },
+
+    /**
+     * These nodes' jobs since `sinceMs` by type, buyer and settlement outcome,
+     * with the part since `recentMs` apart.
+     */
+    async byTypeAndBuyer(nodes: string[], sinceMs: number, recentMs: number): Promise<TypeBuyerGroup[]> {
+      await init();
+      if (!nodes.length) return [];
+      const rows = await sql.all(
+        `SELECT j.type AS type, COALESCE(j.buyer_peer, m.buyer_peer) AS buyer_peer, m.buyer_user AS buyer_user, m.state AS market_state, m.reason AS market_reason,
+                COUNT(*) AS jobs, SUM(COALESCE(m.cost_usd, j.paid_usd)) AS usd,
+                SUM(CASE WHEN j.completed_at >= ? THEN 1 ELSE 0 END) AS recent_jobs,
+                SUM(CASE WHEN j.completed_at >= ? THEN COALESCE(m.cost_usd, j.paid_usd) ELSE 0 END) AS recent_usd
+           FROM node_jobs j LEFT JOIN market_usage m ON m.job_id = j.job_id
+          WHERE j.completed_at >= ? AND j.node IN (${nodes.map(() => "?").join(", ")})
+          GROUP BY j.type, COALESCE(j.buyer_peer, m.buyer_peer), m.buyer_user, m.state, m.reason`,
+        [recentMs, recentMs, statsSince(sinceMs), ...nodes],
+      );
+      return rows.map((r) => ({
+        type: String(r.type),
+        buyer_peer: r.buyer_peer == null ? null : String(r.buyer_peer),
+        buyer_user: r.buyer_user == null ? null : String(r.buyer_user),
+        market_state: r.market_state == null ? null : Number(r.market_state),
+        market_reason: r.market_reason == null ? null : String(r.market_reason),
+        jobs: Number(r.jobs) || 0,
+        usd: Number(r.usd) || 0,
+        recent_jobs: Number(r.recent_jobs) || 0,
+        recent_usd: Number(r.recent_usd) || 0,
+      }));
     },
 
     /** Each node's first job on file. */
