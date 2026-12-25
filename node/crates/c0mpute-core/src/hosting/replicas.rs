@@ -314,6 +314,32 @@ impl ReplicaMap {
         );
     }
 
+    /// Apply a change to the list `peer` announced before. A peer whose list
+    /// was never heard is left out (its next whole list says it all), and the
+    /// change does not renew the list: only a whole one does.
+    pub fn apply_holding_delta(&mut self, peer: &str, took: Vec<super::Held>, gone: &[String]) {
+        let Some(h) = self.peers.get_mut(peer) else { return };
+        for id in gone {
+            h.sites.remove(id);
+            h.groups.remove(id);
+            h.shared.remove(id);
+        }
+        for t in took {
+            match t.groups.as_deref().map(super::stripe::decode_groups) {
+                // Unreadable: skip it rather than count the whole site.
+                Some(None) => continue,
+                Some(Some(gs)) => h.groups.insert(t.site_id.clone(), gs),
+                None => h.groups.remove(&t.site_id),
+            };
+            if t.shared {
+                h.shared.insert(t.site_id.clone());
+            } else {
+                h.shared.remove(&t.site_id);
+            }
+            h.sites.insert(t.site_id, (t.manifest, t.seq));
+        }
+    }
+
     /// Record which of `peer`'s copies ride on bytes it keeps for another
     /// site (see [`Holding::shared`]).
     pub fn set_shared(&mut self, peer: &str, shared: HashSet<String>) {
