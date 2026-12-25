@@ -112,7 +112,9 @@ export function classify(g: LedgerGroup, ctx: ClassifyContext): { class: BuyerCl
   const buyer = g.buyer_user ?? id?.user_id ?? null;
   if (buyer !== null && buyer === ctx.viewerId) return { class: "own" };
   if (g.market_state === MARKET_OWN_NODE) return { class: "own" };
-  if (id?.house || (g.market_state === MARKET_UNPAID && (g.market_reason ?? "").startsWith(HOUSE_BUYER_REASON))) return { class: "house" };
+  // A customer who paid through one of our gateways: the gateway is ours, the money is not.
+  const customer = g.market_state === MARKET_CHARGED && !!g.buyer_user && !!id && g.buyer_user !== id.user_id;
+  if ((id?.house && !customer) || (g.market_state === MARKET_UNPAID && (g.market_reason ?? "").startsWith(HOUSE_BUYER_REASON))) return { class: "house" };
   if (g.market_state === MARKET_CHARGED) return { class: "customer" };
   if (g.market_state === MARKET_OPEN) return { class: "pending" };
   if (g.market_state === MARKET_UNPAID) return { class: "not_payable" };

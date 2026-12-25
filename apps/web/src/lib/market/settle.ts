@@ -126,6 +126,11 @@ export function createMarketStore(sql: Sql) {
       ]);
       return true;
     },
+    /** A job a customer already paid for through one of our gateways: filed as charged to them, whatever a settlement pass made of it. */
+    async recordPaid(u: MarketUsage, buyerUser: string): Promise<void> {
+      await this.file(u);
+      await sql.run(`UPDATE market_usage SET state = ?, reason = NULL, buyer_user = ?, cost_usd = ? WHERE job_id = ?`, [CHARGED, buyerUser, u.cost_usd, u.job_id]);
+    },
     /** Filed and not yet settled, oldest first (a charge Infernet could not answer is retried). */
     async open(limit = 200): Promise<MarketUsage[]> {
       await init();

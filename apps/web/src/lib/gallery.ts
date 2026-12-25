@@ -180,6 +180,7 @@ export const BUILT_WITH = [
   "c0mpute chat API",
   "c0mpute decide API",
   "Infernet chat",
+  "c0mpute web fetch",
   "c0mpute jobs",
   "c0mpute music",
   "c0mpute speech",
