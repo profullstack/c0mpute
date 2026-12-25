@@ -398,7 +398,7 @@
 
     "@profullstack/cross-promo": ["@profullstack/cross-promo@0.2.0", "", { "bin": { "cross-promo": "bin/cross-promo.js" } }, "sha512-+9o0utY0e10bhuwZ6bZp5wnsgnINBgwluMOkO5lDNfiMYrhLzUgeqQLdrmOuCxl4KysOBF14QIYNwZbPlNxa2w=="],
 
-    "@profullstack/footer": ["@profullstack/footer@0.7.0", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-Xvisf7+VTTy7VsX7UTY0VijybHr+Cx3hxlnNT0ExOHq6i1sUxQ1yM1wjYQJumP86oan93vgBODR6DQ0uZKINoA=="],
+    "@profullstack/footer": ["@profullstack/footer@0.9.1", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-tyV7TIcvm8g5u22KjlBuMrUcHUtgEkucsfOEm4oW4pVu9P7Tk74KkDE9Kzk639r6tt4z4AWLWYs9/7cAkJFgNA=="],
 
     "@profullstack/gated-digital-assets": ["@profullstack/gated-digital-assets@0.1.0", "", {}, "sha512-cGyCHDLUQo8JT7KCNPQYUfPaWkje7rmp0omPTRalTlOMQXBdI0+dqf0IeM52C9TzBd+Jgz82MOPThYPxhjx9mg=="],
 
