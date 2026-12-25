@@ -1,0 +1,46 @@
+name: task-models
+
+# Runs the task model worker (background removal, upscaling, detection, 3D,
+# speakers, forecasts) on real weights. About 5 GB of downloads, so only when
+# the worker or its test changes.
+on:
+  push:
+    paths:
+      - "node/crates/c0mpute-core/src/task_worker.py"
+      - "scripts/task-models-test.py"
+      - ".github/workflows/task-models.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: task-models-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the runtime
+        run: |
+          pip install -q --index-url https://download.pytorch.org/whl/cpu torch==2.9.1
+          pip install -q transformers==4.57.1 safetensors==0.6.2 onnxruntime pillow chronos-forecasting sherpa-onnx trimesh PyMCubes imageio-ffmpeg
+          pip check
+          pip freeze
+      - name: Run every task model
+        run: |
+          pip install -q matplotlib
+          python scripts/task-models-test.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: task-models-out
+          path: task-models-out
+          retention-days: 1
+          if-no-files-found: ignore
