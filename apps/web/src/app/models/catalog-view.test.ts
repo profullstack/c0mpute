@@ -81,7 +81,7 @@ describe("/models page", () => {
     for (const e of CATALOG.excluded) {
       expect(CATALOG.models.some((m) => m.hf === e.hf || m.id === e.hf)).toBe(false);
     }
-    for (const m of CATALOG.models) expect(["apache-2.0", "mit"]).toContain(m.license);
+    for (const m of CATALOG.models) for (const l of m.license.split("+")) expect(["apache-2.0", "mit"]).toContain(l);
   });
 });
 
