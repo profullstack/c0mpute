@@ -15,15 +15,18 @@ export const TOOLS = [
   {
     name: "solve_captcha",
     description:
-      "Solve a captcha on the c0mpute network. type=image reads the text in a picture; slider/gap find where a puzzle piece fits (centre x,y); detect returns character boxes; audio transcribes spoken digits/letters; math answers an arithmetic question. Token captchas (reCAPTCHA, hCaptcha, Turnstile) are not supported.",
+      "Solve a captcha on the c0mpute network. type=image reads the text in a picture; slider/gap find where a puzzle piece fits (centre x,y); detect returns character boxes; audio transcribes spoken digits/letters; math answers an arithmetic question. recaptcha_v2, recaptcha_v3, turnstile and hcaptcha return a token, and work only if the server was started with a provider that solves them (capsolver, 2captcha, tools). Use it only on sites you own or are allowed to automate.",
     inputSchema: {
       type: "object",
       properties: {
-        type: { type: "string", enum: ["image", "slider", "gap", "detect", "audio", "math"], description: "Default: image (or audio/math when only those fields are given)." },
+        type: { type: "string", enum: ["image", "slider", "gap", "detect", "audio", "math", "recaptcha_v2", "recaptcha_v3", "turnstile", "hcaptcha"], description: "Default: image (or audio/math when only those fields are given)." },
         image: { ...source, description: "The captcha image; the puzzle piece for slider; the backdrop with the gap for gap. " + source.description },
         background: { ...source, description: "slider: the background; gap: the clean backdrop. " + source.description },
         audio: { ...source, description: "Audio captcha clip (WAV, MP3, Ogg, WebM, M4A). " + source.description },
         question: { type: "string", description: "math: the question, e.g. 'What is 3 + 4?'" },
+        website_url: { type: "string", description: "Token captchas: the page the captcha is on." },
+        site_key: { type: "string", description: "Token captchas: the site key." },
+        action: { type: "string", description: "recaptcha_v3 / turnstile: the page's action." },
         page_url: { type: "string", description: "An HTML page to find an image captcha in (fetched without cookies)." },
         charset: { type: "string", description: "image: digits, lower, upper, letters, alnum, lower_digits, upper_digits, or literal characters." },
         case: { type: "string", enum: ["lower", "upper", "any"] },
@@ -57,7 +60,7 @@ export async function handleRpc(msg, solver) {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "c0mpute-captcha", version: "0.1.0" },
-        instructions: `Solve captchas on c0mpute via ${solver.url}/v1/captcha. Call solve_captcha.`,
+        instructions: `Solve captchas with ${(solver.providers ?? ["c0mpute"]).join(", then ")}. Call solve_captcha.`,
       });
     case "ping":
       return ok({});
@@ -78,6 +81,9 @@ export async function handleRpc(msg, solver) {
             background: await load(a.background),
             audio: await load(a.audio),
             question: a.question,
+            websiteUrl: a.website_url,
+            siteKey: a.site_key,
+            action: a.action,
             charset: a.charset,
             case: a.case,
             length: a.length,

@@ -6,6 +6,7 @@ import type { Extension, ProviderModule } from "./types";
 import { airtable } from "./airtable";
 import { asana } from "./asana";
 import { box } from "./box";
+import { capsolver } from "./capsolver";
 import { clickup } from "./clickup";
 import { cloudflare } from "./cloudflare";
 import { confluence } from "./confluence";
@@ -42,6 +43,7 @@ export const MODULES = {
   airtable,
   asana,
   box,
+  capsolver,
   clickup,
   cloudflare,
   confluence,
