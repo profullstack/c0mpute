@@ -23,8 +23,8 @@ export type UseCase = {
 export type Solution = {
   /** URL segment, lowercase kebab-case. Never changes once published. */
   slug: string;
-  /** The one thing to click, when the page sells something. */
-  cta?: { href: string; label: string };
+  /** What it costs, what is free, and the top-up button. solutions.test.ts holds the numbers to the code that charges them. */
+  price: { rate: string; free: string; button?: string };
   /** Exactly the BUILT_WITH label, so gallery entries match on it. */
   label: string;
   /** Short line for the menu. */
@@ -55,6 +55,7 @@ https://c0mpute.com/chat`;
 export const SOLUTIONS: Solution[] = [
   {
     slug: "hosting",
+    price: { rate: "Not billed yet. The network's list price is $0.004 per GiB a month for each copy.", free: "Free for now: up to 5 small sites per account on our cloud node, or as many as your own nodes hold." },
     label: "c0mpute hosting",
     desc: "sites on the network, self-healing copies",
     summary:
@@ -93,6 +94,7 @@ c0mpute hosting publish ./dist --name my-blog --domain blog.example.org`,
   },
   {
     slug: "chat-api",
+    price: { rate: "By the token and by the model: from $0.005 in and $0.02 out per 1M tokens. The price of every model is on /models.", free: "10 messages a day" },
     label: "c0mpute chat API",
     desc: "OpenAI-compatible, with tool calling",
     summary:
@@ -145,6 +147,7 @@ print(reply.choices[0].message.content)`,
   },
   {
     slug: "decide-api",
+    price: { rate: "Billed like chat, by the token: each question is asked several times, and every ask is one short answer.", free: "Uses your 10 free messages a day" },
     label: "c0mpute decide API",
     desc: "typed answers your code can branch on",
     summary:
@@ -201,6 +204,7 @@ queue = team["choice"] if (team["confidence"] or 0) >= 0.8 else "human-review"`,
   },
   {
     slug: "infernet-chat",
+    price: { rate: "By the token and by the model: from $0.005 in and $0.02 out per 1M tokens. A short answer costs a small fraction of a cent on most models.", free: "10 messages a day" },
     label: "Infernet chat",
     desc: "chat with open models, web or CLI",
     summary:
@@ -243,11 +247,11 @@ c0mpute infernet chat --model huihui_ai/qwen3.5-abliterated:4b "summarise this"`
   },
   {
     slug: "web-fetch",
+    price: { rate: "$0.001 a page ($1 per 1,000), charged only when the site answers.", free: "25 pages a day", button: "add $5 credit (5,000 pages)" },
     label: "c0mpute web fetch",
     desc: "any public page, $0.001, one API call",
     summary:
       "Send a URL, get the page back. Pages are fetched by many machines in different places, not from a single IP. $0.001 a page ($1 per 1,000), charged only when the site answers. 25 pages a day are free. No browser and no proxy list to run.",
-    cta: { href: "/checkout?option=5&source=web-fetch", label: "add $5 credit (5,000 pages)" },
     install: `# sign in and create a key: https://c0mpute.com/account
 export C0MPUTE_KEY=c0k_...`,
     example: `curl -s https://c0mpute.com/v1/fetch \\
@@ -291,6 +295,7 @@ curl -s https://c0mpute.com/v1/tools/execute -H "Authorization: Bearer $C0MPUTE_
   },
   {
     slug: "jobs",
+    price: { rate: "The winning bid, never more than the price cap you set.", free: "None. A job needs a balance." },
     label: "c0mpute jobs",
     desc: "batch work, sealed-bid under your cap",
     summary:
@@ -331,6 +336,7 @@ grep -v '^#' urls.txt | xargs -P 8 -I{} curl -s http://127.0.0.1:8788/v1/jobs \\
   },
   {
     slug: "music",
+    price: { rate: "$0.005 a song.", free: "Uses your 10 free messages a day" },
     label: "c0mpute music",
     desc: "songs and albums from a prompt",
     summary:
@@ -367,6 +373,7 @@ we were never offline`,
   },
   {
     slug: "speech",
+    price: { rate: "The winning bid under your cap. Recent clips went for about $0.002 each.", free: "None from your own bridge. A job needs a balance." },
     label: "c0mpute speech",
     desc: "text to speech on network nodes",
     summary:
@@ -411,6 +418,7 @@ c0mpute tts auto off           # leave speech to other nodes`,
   },
   {
     slug: "images",
+    price: { rate: "$0.002 a picture ($2 per 1,000).", free: "Uses your 10 free messages a day" },
     label: "c0mpute images",
     desc: "pictures from a prompt, on CPU workers",
     summary:
@@ -444,6 +452,7 @@ c0mpute tts auto off           # leave speech to other nodes`,
   },
   {
     slug: "video",
+    price: { rate: "$0.025 a shot. A 30 second video is several shots.", free: "Uses your 10 free messages a day" },
     label: "c0mpute video",
     desc: "short clips and promo videos",
     summary:
@@ -485,6 +494,7 @@ curl -sS https://c0mpute.com/api/v1/videos/<id>/video -H "Authorization: Bearer 
   },
   {
     slug: "fine-tune",
+    price: { rate: "GPU time by the hour. You see the estimate and set a cap before it starts.", free: "None. Training needs a balance." },
     label: "fine-tune",
     desc: "train a model on your own writing",
     summary:
@@ -528,6 +538,7 @@ c0mpute infernet text serve`,
   },
   {
     slug: "model-router",
+    price: { rate: "The price of the model it picks. Picking is free.", free: "10 messages a day, and /api/v1/route explains a pick for free" },
     label: "model router",
     desc: 'the model behind model: "auto"',
     summary:
@@ -570,6 +581,7 @@ done`,
   },
   {
     slug: "apps",
+    price: { rate: "Not billed yet. Databases are: $0.01 a CPU hour, $0.002 a GiB of memory an hour, $0.004 a GiB of disk a month, $0.01 a GiB sent.", free: "Free for now, best effort" },
     label: "c0mpute apps",
     desc: "backends and containers on the network",
     summary:
@@ -609,6 +621,7 @@ c0mpute apps destroy api --yes            # from anywhere`,
   },
   {
     slug: "desktop",
+    price: { rate: "From $0.20 an hour, billed by the 5 minutes.", free: "1 hour a day" },
     label: "c0mpute cloud desktop",
     desc: "a Linux desktop, 1 hour free a day, VNC over the network",
     summary:
@@ -649,6 +662,7 @@ rental_status { "id": "<id>" }   # the desktop link once it is running`,
   },
   {
     slug: "exec",
+    price: { rate: "$0.001 a run plus $0.0001 a second, under the cap you set.", free: "None. A run needs a balance." },
     label: "c0mpute exec",
     desc: "run one command on the network, paid per run",
     summary:
@@ -690,6 +704,7 @@ for (const r of runs) console.log(r.stdout.trim(), r.code)`,
   },
   {
     slug: "marketer",
+    price: { rate: "2x what each run costs us, under the cap you set.", free: "None. Needs at least $0.10 of balance." },
     label: "c0mpute marketer",
     desc: "an AI marketer for your product, billed at 2x cost",
     summary:
@@ -728,6 +743,7 @@ marketer_status { "id": "<id>" }`,
   },
   {
     slug: "builder",
+    price: { rate: "2x what each run costs us, under the cap you set.", free: "None. Needs at least $0.25 of balance." },
     label: "c0mpute builder",
     desc: "an AI developer that builds and ships your web app, billed at 2x cost",
     summary:
@@ -770,6 +786,7 @@ builder_status { "id": "<id>" }`,
   },
   {
     slug: "browser",
+    price: { rate: "$0.005 a minute ($0.30 an hour), billed by the 5 minutes.", free: "None. A session needs a balance." },
     label: "c0mpute remote browser",
     desc: "a TronBrowser you watch, share and script, $0.005/minute",
     summary:
@@ -810,6 +827,7 @@ c0mpute rent stop <id>       # pay only for the blocks used`,
   },
   {
     slug: "mac",
+    price: { rate: "$2 a day.", free: "None. A rental needs a balance." },
     label: "c0mpute mac",
     desc: "a macOS VM for builds and testing, 2x our cost per day",
     summary:
@@ -847,6 +865,9 @@ rent_box { "kind": "mac", "days": 1, "accept_apple_sla": true, "confirm_charge":
     ],
   },
 ];
+
+/** The CoinPay top-up page, with $5 picked, for the button on a solution's page. */
+export const topUpPath = (s: Solution) => `/checkout?option=5&source=${s.slug}`;
 
 export const solutionBySlug = (slug: string) => SOLUTIONS.find((s) => s.slug === slug);
 
