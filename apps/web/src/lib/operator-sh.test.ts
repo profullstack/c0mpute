@@ -164,6 +164,8 @@ describe("operator.sh on Linux", () => {
     const cfgPath = join(first.home, ".config/c0mpute/config.toml");
     const before = readFileSync(cfgPath, "utf8");
     expect(before.match(/^\[rent\]/gm)!.length).toBe(1);
+    // The worker writes its lists over several lines: they are replaced whole (farley, 2026-12-25).
+    writeFileSync(cfgPath, before.replace('kinds = ["desktop"]', 'kinds = [\n    "shell",\n    "browser",\n]'));
     // Same home, second run, now with shells too.
     const p = Bun.spawnSync(["bash", SCRIPT, "--kinds", "desktop,shell"], {
       env: { PATH: `${join(first.home, "../stubs")}:/usr/bin:/bin`, HOME: first.home, FAKE_OS: "Linux", C0MPUTE_OPERATOR_SETTLE: "0", FAKE_ROOT: first.root, FAKE_C0MPUTE: join(first.home, "../c0mpute"), STUB_LOG: join(first.home, "../log"), C0MPUTE_URL: "https://c0mpute.test" },
@@ -174,6 +176,8 @@ describe("operator.sh on Linux", () => {
     expect(after.match(/^\[storage\]/gm)!.length).toBe(1);
     expect(after.match(/^roles = /gm)!.length).toBe(1);
     expect(after).toContain('kinds = ["desktop", "shell"]');
+    expect(after).not.toContain('"browser",');
+    expect(() => Bun.TOML.parse(after)).not.toThrow();
   });
 
   test("--desktops: the VM desktops go in the config; unknown ones and a Mac are refused", () => {
