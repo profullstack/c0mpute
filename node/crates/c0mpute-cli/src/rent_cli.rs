@@ -1,6 +1,6 @@
 //! `c0mpute rent shell|desktop|w3bs|mac|browser|list|show|extend|stop|connect|cdp|ssh|ssh-proxy`:
 //! rent a Linux shell (SSH), a browser desktop or a W3BS OS box by the day (DIP 0038), a
-//! macOS VM on a dedicated Mac by the day for development (DIP 0044), or a
+//! macOS VM on a real Mac by the day for development (DIP 0044), or a
 //! remote browser by the minute (DIP 0041), `c0mpute rent marketer ...`:
 //! an AI marketer billed at 2x cost (DIP 0039), and `c0mpute rent builder ...`:
 //! an AI developer that builds and ships a web app at 2x cost (DIP 0042). Paid
@@ -106,7 +106,7 @@ enum Sub {
         #[arg(long)]
         no_wait: bool,
     },
-    /// Rent a Mac: a macOS VM on a dedicated Mac for software development,
+    /// Rent a Mac: a macOS VM on a real Mac for software development,
     /// building and testing, by the day (2x our cost; see c0mpute.com/rent/mac).
     Mac {
         /// Days (1-30, at least one: Apple's license sets a 24-hour minimum).

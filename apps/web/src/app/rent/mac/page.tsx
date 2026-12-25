@@ -6,9 +6,9 @@ import { Aup } from "../rent-info";
 export const dynamic = "force-dynamic";
 
 export const metadata = {
-  title: "rent-a-mac: a macOS VM on a dedicated Mac for builds and testing, by the day | c0mpute",
+  title: "rent-a-mac: a macOS VM on a real Mac for builds and testing, by the day | c0mpute",
   description:
-    "Rent a macOS VM on a dedicated Apple silicon Mac by the day for software development, building and testing: on your phone or in any browser over the c0mpute network, paid from your c0mpute balance at 2x our cost.",
+    "Rent a macOS VM on a real Apple silicon Mac by the day for software development, building and testing: on your phone or in any browser over the c0mpute network, paid from your c0mpute balance at 2x our cost.",
   alternates: { canonical: "https://c0mpute.com/rent/mac" },
 };
 
@@ -28,10 +28,10 @@ export default async function RentMacPage() {
     <div className="max-w-3xl mx-auto px-4 sm:px-6 py-12 sm:py-16 space-y-8">
       <header className="space-y-3">
         <h1 className="text-2xl font-bold accent">rent-a-mac</h1>
-        <p className="comment">// a macOS VM on a dedicated Apple silicon Mac, by the day</p>
+        <p className="comment">// a macOS VM on a real Apple silicon Mac, by the day</p>
         <p className="text-sm leading-7">
-          Build and test for Apple platforms without buying a Mac: Xcode builds, signing, simulators, CI runs, checking your app on macOS. You get a fresh macOS VM on an Apple silicon Mac
-          that nobody else uses while you have it, signed in as <code>c0</code> (an administrator of your own VM). Open it from the link on your phone or in any browser (the{" "}
+          Build and test for Apple platforms without buying a Mac: Xcode builds, signing, simulators, CI runs, checking your app on macOS. You get a fresh macOS VM of your own on an Apple silicon Mac
+          (one renter per Mac), signed in as <code>c0</code> (an administrator of your own VM). Open it from the link on your phone or in any browser (the{" "}
           <a href="/desktop">c0mpute desktop</a> app), or with any VNC client or macOS Screen Sharing through <code>c0mpute rent connect</code>. Its Screen Sharing port is never on the
           internet: you reach it over the c0mpute network, and the VM is wiped when the rental ends.
         </p>
@@ -45,15 +45,18 @@ export default async function RentMacPage() {
       </header>
       <RentPanel kind="mac" price={s.price_usd_per_day} next="/rent/mac" available={s.available} />
       <section className="text-xs leading-6 text-[var(--color-dim)] space-y-2" aria-label="Apple license">
-        <h2 className="font-bold text-sm text-[var(--color-fg)]">Apple&apos;s license, and how we follow it</h2>
+        <h2 className="font-bold text-sm text-[var(--color-fg)]">Apple&apos;s license, and what you get</h2>
         <p>
           Apple&apos;s macOS Software License Agreement (section 3, leasing) lets a Mac be leased only for developer services (continuous integration, software development, building from
           source, automated testing and the developer tools that support them), for at least 24 consecutive hours, to one lessee with sole and exclusive use of the Mac while the lease runs, and
-          only on Apple-branded hardware. So:
+          only on Apple-branded hardware. Here is what we do:
         </p>
         <ul className="list-disc pl-5 space-y-1">
           <li>Rentals are whole days, at least one. If you stop early the Mac stays reserved for you until your paid time runs out; it is never leased to anyone else in between.</li>
-          <li>One renter per Mac: a Mac host runs your VM and nothing else for anyone else while you have it.</li>
+          <li>
+            One renter per Mac, and the macOS VM is yours alone. The Mac under it may also run other c0mpute network jobs while you rent, outside your VM, so it is not a Mac reserved
+            for you only. If you need one that runs nothing else, do not rent this one.
+          </li>
           <li>Hosts are Apple silicon Macs; the c0mpute node offers Macs only when it runs on Apple hardware.</li>
           <li>You agree to Apple&apos;s license and to use the Mac for development work before you rent.</li>
         </ul>
@@ -78,7 +81,7 @@ c0mpute rent list | extend <id> --days 2 | stop <id>`}</pre>
         <p>
           Any Apple silicon Mac (M1 or later) can host. A renter gets a throwaway macOS VM (Apple&apos;s Virtualization.framework, through Lume), never an account on your
           Mac, behind a network guard that keeps it off your Mac and your home network; it is deleted when the lease ends. Apple&apos;s license allows one leased VM per Mac,
-          for whole days, and the Mac is the renter&apos;s alone while they have it: the node runs nothing else for the network while hosting. You earn the day price minus the
+          for whole days, and gives the renter sole use of the Mac while they have it, so by default the node runs nothing else for the network while hosting. You earn the day price minus the
           house fee for every day it is leased, credited to your c0mpute account like any node earnings.
         </p>
         <pre className="text-xs overflow-x-auto p-3 border border-[var(--color-rule)]">{`# 1. the c0mpute node, linked to your account (earnings go there)

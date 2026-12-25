@@ -71,7 +71,7 @@ export function rentMenu(): RentItem[] {
     {
       id: "rent-a-mac",
       name: "rent-a-mac",
-      what: "A macOS VM on a dedicated Apple silicon Mac for building and testing software, when one is free.",
+      what: "A macOS VM on a real Apple silicon Mac for building and testing software, when one is free.",
       price: `${MAC_MARKUP}x our cost per day (today's price on the page)`,
       cli: "c0mpute rent mac --days 1 --accept-apple-sla",
       link: link("/rent/mac"),

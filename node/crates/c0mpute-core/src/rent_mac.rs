@@ -28,7 +28,8 @@
 //!   ([`VMS_PER_HOST`]).
 //! - Section 3A(iii): the lessee has sole and exclusive use of the macOS copy
 //!   and the Mac it runs on. A Mac host is dedicated: `roles = ["rent"]` and
-//!   `[rent] kinds = ["mac"]` only (checked in `rent::prepare`).
+//!   `[rent] kinds = ["mac"]` only (checked in `rent::prepare`), unless the
+//!   operator takes that on themselves with `[rent.mac] shared = true`.
 //! - Section 3A(ii): each lease runs at least 24 consecutive hours. Rentals are
 //!   whole days (c0mpute.com sells 1 to 30), and the host stays held until the
 //!   paid period ends even when the renter stops early ([`holds_slot`]), so it
@@ -155,6 +156,11 @@ pub struct MacConfig {
     pub memory_gb: Option<u32>,
     /// The operator attests the pf anchor from [`pf_rules`] is loaded.
     pub isolated: bool,
+    /// Let this Mac run its other roles next to a rented VM. Off by default:
+    /// Apple's SLA 3A(iii) gives a lessee sole use of the Mac, so turning it
+    /// on is the operator's own decision and responsibility. The poll reports
+    /// it (`mac_shared`), so a shared Mac is never passed off as a dedicated one.
+    pub shared: bool,
 }
 
 impl Default for MacConfig {
@@ -168,6 +174,7 @@ impl Default for MacConfig {
             cpus: None,
             memory_gb: None,
             isolated: false,
+            shared: false,
         }
     }
 }

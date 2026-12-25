@@ -763,7 +763,7 @@ c0mpute rent stop <id>       # pay only for the blocks used`,
     label: "c0mpute mac",
     desc: "a macOS VM for builds and testing, 2x our cost per day",
     summary:
-      "Rent a macOS VM on a dedicated Apple silicon Mac by the day for software development, building and testing, and use it from a phone or any browser with the c0mpute.com/desktop app. macOS Screen Sharing travels over the c0mpute network: the VM's port is never on the internet, one renter has the Mac at a time, and the VM is wiped when the rental ends. Priced at 2x what the Mac costs us, from your c0mpute balance.",
+      "Rent a macOS VM on a real Apple silicon Mac by the day for software development, building and testing, and use it from a phone or any browser with the c0mpute.com/desktop app. macOS Screen Sharing travels over the c0mpute network: the VM's port is never on the internet, one renter has the Mac at a time, and the VM is wiped when the rental ends. Priced at 2x what the Mac costs us, from your c0mpute balance.",
     install: INSTALL,
     example: `c0mpute rent mac --days 1 --accept-apple-sla`,
     result:
