@@ -17,6 +17,7 @@ const NAV_GROUPS: NavGroup[] = [
     links: [
       { href: "/chat", label: "chat", desc: "open models on the network" },
       { href: "/models", label: "models", desc: "every model c0mpute sells, one API" },
+      { href: "/tasks", label: "image, 3D & audio tools", desc: "cut out, upscale, photo to 3D, speakers, forecasts" },
       { href: "/experts", label: "experts", desc: "security, sales, automation, legal, tax" },
       { href: "/advisor/finance", label: "finance advisor", desc: "cash flow, runway, P&L from your accounts" },
       { href: "/advisor/marketing", label: "marketing advisor", desc: "positioning, campaigns, posts, emails, funnel" },

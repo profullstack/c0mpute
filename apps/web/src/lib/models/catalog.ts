@@ -14,6 +14,7 @@
 
 import { parseModel, type PriceTable } from "@/lib/router/registry";
 import { BUILT, CATALOG, DEFAULT_RATES, isHosted, PHASE, type CatalogModel, type Family, type ModelCatalog, type Rates } from "./api";
+import { taskOfFamily } from "./tasks";
 
 /** Whether the hosted-model endpoints are live (POST /v1/embeddings, /v1/rerank, /v1/models/{id}/load). */
 export const HOSTING_LIVE = true;
@@ -32,7 +33,8 @@ export type SectionId =
   | "entities"
   | "ocr"
   | "speech"
-  | "detection";
+  | "detection"
+  | "tasks";
 
 export const SECTIONS: { id: SectionId; title: string; blurb: string; docs: string }[] = [
   { id: "chat", title: "Chat / LLM", blurb: "Open LLMs served by Infernet providers on the network, OpenAI-compatible.", docs: "/docs#api" },
@@ -49,6 +51,7 @@ export const SECTIONS: { id: SectionId; title: string; blurb: string; docs: stri
   { id: "ocr", title: "OCR and doc-to-markdown", blurb: "Read scans, receipts and documents; captions and VQA.", docs: "/docs#embeddings" },
   { id: "speech", title: "Speech to text", blurb: "Transcribe audio.", docs: "/docs#embeddings" },
   { id: "detection", title: "Object detection", blurb: "Open-vocabulary boxes for any object you name.", docs: "/docs#embeddings" },
+  { id: "tasks", title: "Images, 3D, sound and forecasts", blurb: "Remove a background, upscale, find objects, turn a photo into a 3D model, tell speakers apart, forecast a series. Try them at /tasks.", docs: "/tasks" },
 ];
 
 export type ModelStatusName = "cold" | "cached" | "loading" | "warm" | "error";
@@ -94,6 +97,12 @@ const SECTION_OF: Record<Family, SectionId> = {
   ocr: "ocr",
   speech: "speech",
   detection: "detection",
+  cutout: "tasks",
+  upscale: "tasks",
+  detect: "tasks",
+  mesh: "tasks",
+  diarize: "tasks",
+  forecast: "tasks",
 };
 
 /** Which section a catalog model belongs to. */
@@ -114,10 +123,13 @@ const TASK_LABEL: Record<SectionId, string> = {
   ocr: "OCR / documents",
   speech: "transcription",
   detection: "detection",
+  tasks: "task",
 };
 
 /** The endpoint a hosted model is called through. */
 function endpointOf(m: CatalogModel): string {
+  const t = taskOfFamily(m.family);
+  if (t) return `POST /v1/tasks/${t.slug}`;
   if (m.family === "rerank" || m.family === "colbert") return "POST /v1/rerank";
   if (m.tasks.includes("extract")) return "POST /v1/extract";
   if (m.family === "dense" || m.family === "sparse") return m.tasks.includes("score") && m.family === "dense" ? "POST /v1/embeddings, /v1/rerank" : "POST /v1/embeddings";
@@ -140,6 +152,8 @@ const usd = (n: number) => `$${n.toFixed(n < 0.1 ? 3 : 2)}`;
 
 /** The price line for a hosted model. */
 export function hostedPrice(m: CatalogModel, r: Rates = DEFAULT_RATES): string {
+  const t = taskOfFamily(m.family);
+  if (t) return `$${t.priceUsd} / ${t.unit}`;
   const f = (n: number) => `$${n.toFixed(2)}`;
   const rate = m.family === "rerank" || m.family === "colbert" ? r.scorePerM : m.tasks.includes("extract") ? r.extractPerM : r.encodePerM;
   return `${f(rate)} / 1M tokens`;
@@ -154,7 +168,7 @@ export function hostedRows(list: ModelCatalog = CATALOG, live = HOSTING_LIVE, ra
     return {
       id: m.id,
       section,
-      task: TASK_LABEL[section] + (m.tasks.length > 1 && built ? ` (${m.tasks.filter((t) => t !== "extract").join(", ")})` : ""),
+      task: (taskOfFamily(m.family)?.label ?? TASK_LABEL[section]) + (m.tasks.length > 1 && built ? ` (${m.tasks.filter((t) => t !== "extract").join(", ")})` : ""),
       vendor: m.hf.split("/")[0],
       license: m.license,
       size: sizeOf(m.id) ?? sizeOf(m.hf) ?? bytesLabel(m.bytes),

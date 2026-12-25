@@ -19,7 +19,7 @@ stdout, in order.
   cutout    image, format?, background?                        image (transparent), mime, width, height
   upscale   image, format?                                     image, mime, width, height, scale
   detect    image, threshold?                                  objects [{label, score, box}], width, height
-  mesh      image, resolution?, remove_background?             model (GLB), mime, vertices, faces
+  mesh      image, resolution?, remove_background?             glb, mime, vertices, faces
   diarize   audio, speakers?                                   segments [{start, end, speaker}], speakers, duration
   forecast  series, horizon, quantiles?                        forecasts [{median, quantiles}]
 
@@ -438,7 +438,7 @@ class Mesh:
         if len(glb) > MAX_FILE:
             raise BadRequest("the 3D model is too large to send back; use a lower resolution")
         out = {
-            "model": base64.b64encode(glb).decode(),
+            "glb": base64.b64encode(glb).decode(),
             "mime": "model/gltf-binary",
             "vertices": len(mesh.vertices),
             "faces": len(mesh.faces),

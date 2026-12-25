@@ -130,7 +130,7 @@ def main():
             for res in (128, 192, 256):
                 r, t = run(image=b64(chair), resolution=res)
                 o = r["output"]
-                glb = base64.b64decode(o["model"])
+                glb = base64.b64decode(o["glb"])
                 print(f"  resolution {res}: {t:.1f}s, {o['vertices']} vertices, {o['faces']} faces, {len(glb)} bytes")
                 assert glb[:4] == b"glTF" and o["faces"] > 1000
                 (OUT / f"{name}-{res}.glb").write_bytes(glb)
