@@ -181,9 +181,10 @@ the answer holds `output` and `usage {units, unit}`, and the units are billed.
 
 - **Its own process and virtualenv.** `task_worker.py` runs beside
   `model_worker.py`, so an image that takes a minute does not hold up
-  embeddings. The virtualenv (`venv-tasks`, Python 3.12 or 3.13) is built the
-  first time a node loads a task model. A node says in its gossiped state
-  (`tasks`) whether it can; older nodes do not say so and are not picked.
+  embeddings. The virtualenv (`venv-tasks`, Python 3.12 or 3.13, about 2 GB)
+  is built in the background after the text one works. A node says in its
+  gossiped state (`tasks`) when it is ready and is not picked before that, so
+  no caller waits for a build on a slow link.
 - **Named files.** A task model lists its files in the catalog (`files`), each
   pinned to a commit, and may take one from a second repository.
 - **RAM.** Estimates are the measured peak of a call. Background removal needs
