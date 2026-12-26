@@ -19,7 +19,7 @@ export const GPU_TOOLS = [
         num_gpus: { type: "integer", minimum: 1, maximum: 8 },
         min_gpu_ram_gb: { type: "number" },
         max_usd_per_hour: { type: "number" },
-        provider: { type: "string", enum: ["vast", "thunder", "akash"] },
+        provider: { type: "string", enum: ["vast", "thunder", "akash", "runpod"] },
         limit: { type: "integer", minimum: 1, maximum: 64 },
       },
     },

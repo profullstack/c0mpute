@@ -78,7 +78,8 @@ export function thunderState(i: Record<string, unknown> | null | undefined): Box
   return { state: "starting", detail: status || "starting" };
 }
 
-export function createThunder(opts: { token: () => string; fetch?: typeof fetch }): GpuProvider {
+/** `resaleOk`: Thunder's terms need its written permission to resell; without it the rate card lists but nothing can be rented. */
+export function createThunder(opts: { token: () => string; resaleOk: () => boolean; fetch?: typeof fetch }): GpuProvider {
   const f = opts.fetch ?? globalThis.fetch;
   const authed = (method: string, path: string, body?: unknown, notFoundNull = false) => {
     const token = opts.token();
@@ -98,7 +99,7 @@ export function createThunder(opts: { token: () => string; fetch?: typeof fetch 
   return {
     id: "thunder",
     label: "Thunder Compute",
-    configured: () => !!opts.token(),
+    configured: () => opts.resaleOk() && !!opts.token(),
     funds: async () => null,
     async offers(q) {
       const c = await catalog();
