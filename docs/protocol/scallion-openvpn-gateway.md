@@ -2,7 +2,7 @@
 
 **Status:** EXPERIMENTAL, off by default, Linux only, not production-ready.
 It has had no independent security review and has not been tested with
-stock clients across independent hosts. It is **not a VPN product** and
+OpenVPN Connect on phones or among independent operators. It is **not a VPN product** and
 makes **no anonymity claim**. `c0mpute scallion doctor --mode openvpn`
 keeps reporting the OpenVPN mode as not ready, and will until the
 multi-host leak tests and the independent security assessment in #386 are
@@ -62,6 +62,13 @@ Prerequisites, checked by `doctor --mode openvpn` and `openvpn status`:
   ```
 
   or run the gateway as root, which uses a plain network namespace.
+
+**In a container** the gateway needs `--device /dev/net/tun`, the
+capabilities `NET_ADMIN` and `SYS_ADMIN`, `--security-opt
+seccomp=unconfined --security-opt apparmor=unconfined`, and its port
+published (`-p 1194:1194/udp`). These are wide rights: give them to this
+container only. Docker mounts `/proc/sys` read-only; that is accepted when
+the host already forwards IPv4, as Docker hosts do.
 
 The gateway also needs Scallion relays to build circuits through, like
 `c0mpute scallion start`: by default it starts its own SOCKS5 client (a
@@ -273,8 +280,8 @@ expired), and `status --json` carries the same list.
 - `reset` still exists and still replaces the CA, which disconnects every
   device for good.
 
-Not tested: revocation against a real `openvpn` server and a stock client.
-The tests check the list itself (signed by the stored CA, names the
+Revocation has been run against a real `openvpn` server and stock clients
+(see the runs below). The unit tests check the list itself (signed by the stored CA, names the
 revoked serial, accepted and refused certificates verified with a TLS
 library's CRL check), the server configuration, the staging and its file
 modes.
@@ -497,18 +504,62 @@ mode, the "could not end the live session" answer against a real
 `openvpn` (unit tested with a stand-in on a Unix socket), and a gateway
 with many devices.
 
+## Run over the internet with real circuits (2026-12-25)
+
+**Read this first.** Three hosts, one operator (the project), run by the
+people who wrote the code. Not a security review, not a phone, and no
+statement about anonymity. Most relays that carried the traffic are the
+project's own.
+
+Setup: the gateway in a Docker container on dev2 (USA), as root, with its own
+Scallion client; stock OpenVPN 2.6.14 clients in containers on seed.vienna
+and inference.vienna (Austria), about 113 ms away. The client's real
+interface was captured during each run. Rootless mode was run on
+inference.vienna with client and server on that host and no circuits.
+
+| Check | Result |
+|---|---|
+| UDP, across the internet | connected in 0.6 to 0.9 s |
+| TCP mode, from a host whose network drops inbound UDP | connected in 1.1 s; pages loaded |
+| Traffic through real circuits | HTTPS and HTTP pages by name; an IP check site showed the exit's address, not the client's or the gateway's (once the exit was the relay on the client's own host, confirmed from the circuit's path) |
+| DNS | synthetic answers from the gateway, also for queries sent to 8.8.8.8; `AAAA` empty |
+| ICMP, other UDP, IPv6, private and metadata addresses | no answer, or refused |
+| Packets the client sent to the internet outside the tunnel | none in the captures |
+| `revoke` while connected | `1 live session ended`, last reply before the command returned; the other device lost 0 of 75 pings |
+| Gateway killed | the client's requests failed; nothing was sent directly |
+| Rootless gateway with a real `openvpn` | started, a stock client connected, DNS answered, `revoke` ended the live session, `stop` left nothing running |
+
+Three faults it found, all fixed in the same change:
+
+1. One failed circuit build, or one exit that refused, failed the app's
+   connection. It is now tried on another circuit first.
+2. When every pinned guard was waiting after a failure, all requests were
+   refused for up to 10 minutes. The longest-rested guard is now tried.
+3. The gateway did not start in a container (read-only `/proc/sys`).
+
+Measured on the Scallion client alone, release 0.3.231 against the fixed
+build: same host, same time, same pinned guards, a new circuit for every
+request, 55 requests each over five sites. **30 of 55 succeeded before, 50 of
+55 after.** Median time of the successful ones 5.4 s and 6.1 s, 90th
+percentile 26 s and 25 s. New circuits are slow and 5 in 55 still failed.
+
+**Still poor:** a 10 MB download was cut both times it was tried (after 7.5
+and 6.1 MB), because a circuit ended mid-stream; open streams are never
+moved. Speed was about 100 to 115 KB/s down and 25 to 32 KB/s up. Tracked in
+#1008.
+
+Not covered: OpenVPN Connect on iOS or Android, captive portals, roaming
+between networks, many devices at once.
+
 ## Not done, and why it is not claimed
 
 - No independent security review (#386 item 6) and no tests among
   independent operators: the OpenVPN mode stays **not ready** in `doctor`.
-- Tested with a stock OpenVPN server and client on one host only (above).
-  Not yet tested with OpenVPN Connect on phones, across machines or over
-  the internet; captive portals, roaming and UDP-blocked networks are
-  untested.
-- Ending a revoked device's live session is tested with a real `openvpn`
-  on one host, as root only (below). Rootless mode with a real `openvpn`
-  is untested, for this as for everything else. Sessions are matched by
-  device name, so two profiles issued under one name are ended together.
+- Tested with stock OpenVPN 2.6 clients across the project's own hosts only
+  (above). Not yet tested with OpenVPN Connect on phones; captive portals
+  and roaming are untested.
+- Sessions are ended by device name, so two profiles issued under one name
+  are ended together.
 - Circuits are isolated per device (tunnel address), not per application
   or destination, and all devices share the gateway's guards and peer id.
   No traffic-analysis defence.
