@@ -203,7 +203,7 @@ async fn world(name: &str, guard_limits: LinkLimits) -> World {
 
 #[tokio::test]
 async fn frames_round_trip_and_oversized_lengths_are_refused() {
-    let msg = LinkMsg::Destroy { link: [7; 16] };
+    let msg = LinkMsg::Destroy { link: [7; 16], reason: DestroyReason::Unspecified };
     let mut buf = futures::io::Cursor::new(Vec::new());
     write_frame(&mut buf, &msg).await.unwrap();
     let mut r = futures::io::Cursor::new(buf.into_inner());
@@ -218,16 +218,16 @@ async fn frames_round_trip_and_oversized_lengths_are_refused() {
     let mut quiet = futures::io::Cursor::new(Vec::new());
     write_keepalive(&mut quiet).await.unwrap();
     write_keepalive(&mut quiet).await.unwrap();
-    write_frame(&mut quiet, &LinkMsg::Destroy { link: [9; 16] }).await.unwrap();
+    write_frame(&mut quiet, &LinkMsg::Destroy { link: [9; 16], reason: DestroyReason::Unspecified }).await.unwrap();
     let bytes = quiet.into_inner();
     assert_eq!(&bytes[..8], &[0u8; 8], "a keepalive is four zero bytes and nothing else");
     let mut r = futures::io::Cursor::new(bytes.clone());
     assert_eq!(read_any(&mut r).await.unwrap(), Some(Frame::Keepalive));
     assert_eq!(read_any(&mut r).await.unwrap(), Some(Frame::Keepalive));
-    assert_eq!(read_any(&mut r).await.unwrap(), Some(Frame::Msg(LinkMsg::Destroy { link: [9; 16] })));
+    assert_eq!(read_any(&mut r).await.unwrap(), Some(Frame::Msg(LinkMsg::Destroy { link: [9; 16], reason: DestroyReason::Unspecified })));
     assert_eq!(read_any(&mut r).await.unwrap(), None);
     let mut r = futures::io::Cursor::new(bytes);
-    assert_eq!(read_frame(&mut r).await.unwrap(), Some(LinkMsg::Destroy { link: [9; 16] }));
+    assert_eq!(read_frame(&mut r).await.unwrap(), Some(LinkMsg::Destroy { link: [9; 16], reason: DestroyReason::Unspecified }));
     assert_eq!(read_frame(&mut r).await.unwrap(), None);
     let mut garbage = 5u32.to_be_bytes().to_vec();
     garbage.extend_from_slice(b"hello");
@@ -393,7 +393,8 @@ async fn idle_circuits_are_destroyed_end_to_end() {
     let limits = LinkLimits { idle_timeout: Duration::from_millis(1500), ..LinkLimits::default() };
     let w = world("idle", limits).await;
     let mut circuit = ClientCircuit::build(&w.client, &w.path(), TIMEOUT).await.unwrap();
-    assert_eq!(circuit.next_event().await.unwrap(), ClientEvent::Closed);
+    // The guard's idle sweep tells the client why it tore the circuit down.
+    assert_eq!(circuit.next_event().await.unwrap(), ClientEvent::Closed { reason: DestroyReason::Idle });
     assert!(w.relays[0].handle.stats().idle_timeouts >= 1);
     // The middle and the exit dropped their state too.
     for r in &w.relays[1..] {

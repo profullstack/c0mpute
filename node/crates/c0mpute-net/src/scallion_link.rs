@@ -55,7 +55,8 @@ use tracing::{debug, info, warn};
 
 use crate::Libp2pNetwork;
 use crate::scallion_handshake::{
-    CircuitClient, ClientEvent, HOPS, LinkId, LinkMsg, MAX_LINK_MSG, RelayAction, RelayCircuit, RelayStaticKey,
+    CircuitClient, ClientEvent, DestroyReason, HOPS, LinkId, LinkMsg, MAX_LINK_MSG, RelayAction, RelayCircuit,
+    RelayStaticKey,
     VerifiedRelay,
 };
 use crate::scallion_stream::{
@@ -649,7 +650,7 @@ impl Relay {
                 }
                 debug!("scallion: link queue full; destroying the circuit holding the most frames");
                 self.stat(|s| s.circuits_dropped_full += 1);
-                self.kill(victim, true);
+                self.kill(victim, true, DestroyReason::QueueFull);
                 let Some(link) = self.links.get(&conn) else {
                     return false;
                 };
@@ -818,7 +819,7 @@ impl Relay {
                     s.circuits_refused += 1;
                     s.creates_rate_limited += 1;
                 });
-                self.send(conn, LinkMsg::Destroy { link: key.1 }, None);
+                self.send(conn, LinkMsg::Destroy { link: key.1, reason: DestroyReason::Refused }, None);
                 return;
             }
             let per_peer = self.circuits.values().filter(|c| c.prev == peer).count();
@@ -827,7 +828,7 @@ impl Relay {
                 || per_peer >= self.limits.max_circuits_per_peer
             {
                 self.stat(|s| s.circuits_refused += 1);
-                self.send(conn, LinkMsg::Destroy { link: key.1 }, None);
+                self.send(conn, LinkMsg::Destroy { link: key.1, reason: DestroyReason::Refused }, None);
                 return;
             }
             match RelayCircuit::accept(&self.key, &self.local, &peer.to_string(), &msg) {
@@ -848,13 +849,13 @@ impl Relay {
                     );
                     self.stat(|s| s.circuits_built += 1);
                     if !self.send(conn, created, Some(key)) {
-                        self.kill(key, false);
+                        self.kill(key, false, DestroyReason::QueueFull);
                     }
                 }
                 Err(e) => {
                     debug!(%peer, err = %e, "scallion: create refused");
                     self.stat(|s| s.circuits_refused += 1);
-                    self.send(conn, LinkMsg::Destroy { link: key.1 }, None);
+                    self.send(conn, LinkMsg::Destroy { link: key.1, reason: DestroyReason::Refused }, None);
                 }
             }
             return;
@@ -884,7 +885,7 @@ impl Relay {
     fn kill_if_closed(&mut self, key: CircuitKey) {
         if self.circuits.get(&key).is_some_and(|c| c.circuit.is_closed()) {
             self.stat(|s| s.circuits_closed_misbehaving += 1);
-            self.kill(key, true);
+            self.kill(key, true, DestroyReason::Misbehaving);
         }
     }
 
@@ -942,7 +943,7 @@ impl Relay {
                     let conn = self.circuits[&key].prev_conn;
                     if !self.send(conn, msg, Some(key)) {
                         self.stat(|s| s.circuits_dropped_full += 1);
-                        self.kill(key, true);
+                        self.kill(key, true, DestroyReason::QueueFull);
                         return;
                     }
                 }
@@ -1006,7 +1007,7 @@ impl Relay {
             };
             if !self.send(conn, msg, Some(key)) {
                 self.stat(|s| s.circuits_dropped_full += 1);
-                self.kill(key, true);
+                self.kill(key, true, DestroyReason::QueueFull);
                 return false;
             }
         }
@@ -1027,10 +1028,10 @@ impl Relay {
             Ok(cell) => {
                 let conn = circ.prev_conn;
                 if !self.send(conn, cell, Some(key)) {
-                    self.kill(key, true);
+                    self.kill(key, true, DestroyReason::QueueFull);
                 }
             }
-            Err(_) => self.kill(key, true),
+            Err(_) => self.kill(key, true, DestroyReason::Misbehaving),
         }
     }
 
@@ -1045,17 +1046,19 @@ impl Relay {
     }
 
     /// Destroy a circuit: tell both neighbours (best effort) and drop it.
-    fn kill(&mut self, key: CircuitKey, notify_prev: bool) {
+    /// `reason` is carried in the `Destroy` to each neighbour so they, and
+    /// the client beyond them, can log why.
+    fn kill(&mut self, key: CircuitKey, notify_prev: bool, reason: DestroyReason) {
         let Some(circ) = self.circuits.remove(&key) else {
             return;
         };
         self.purge_queued(&key, &circ);
         if let Some((peer, link, conn)) = circ.next {
             self.by_next.remove(&(peer, link));
-            self.send(conn, LinkMsg::Destroy { link }, None);
+            self.send(conn, LinkMsg::Destroy { link, reason }, None);
         }
         if notify_prev {
-            self.send(circ.prev_conn, LinkMsg::Destroy { link: key.1 }, None);
+            self.send(circ.prev_conn, LinkMsg::Destroy { link: key.1, reason }, None);
         }
     }
 
@@ -1088,10 +1091,10 @@ impl Relay {
                 if let Some(circ) = self.circuits.get_mut(&key) {
                     circ.next = None;
                 }
-                self.kill(key, true);
+                self.kill(key, true, DestroyReason::LinkClosed);
             } else {
                 // The client side is gone: tear down toward the exit.
-                self.kill(key, false);
+                self.kill(key, false, DestroyReason::LinkClosed);
             }
         }
         // Dropping `link` drops its sender, which ends the writer; its reader
@@ -1116,13 +1119,13 @@ impl Relay {
         for key in stalled {
             self.stat(|s| s.handshake_timeouts += 1);
             if let Some((_, link, conn)) = self.circuits.get(&key).and_then(|c| c.next) {
-                self.send(conn, LinkMsg::Destroy { link }, None);
+                self.send(conn, LinkMsg::Destroy { link, reason: DestroyReason::ExtendTimeout }, None);
             }
             self.fail_extend(key);
         }
         for key in idle_keys {
             self.stat(|s| s.idle_timeouts += 1);
-            self.kill(key, true);
+            self.kill(key, true, DestroyReason::Idle);
         }
         let window = self.limits.create_window;
         self.create_rate.retain(|_, (start, _)| now.duration_since(*start) < window);
@@ -1198,10 +1201,10 @@ impl Relay {
                 let conn = circ.prev_conn;
                 if !self.send(conn, msg, Some(key)) {
                     self.stat(|s| s.circuits_dropped_full += 1);
-                    self.kill(key, true);
+                    self.kill(key, true, DestroyReason::QueueFull);
                 }
             }
-            Err(_) => self.kill(key, true),
+            Err(_) => self.kill(key, true, DestroyReason::Misbehaving),
         }
     }
 
@@ -1216,7 +1219,7 @@ impl Relay {
         circ.undeliverable += 1;
         if circ.undeliverable > MAX_UNDELIVERABLE {
             self.stat(|s| s.circuits_closed_misbehaving += 1);
-            self.kill(key, true);
+            self.kill(key, true, DestroyReason::Misbehaving);
             return false;
         }
         true
@@ -1418,7 +1421,9 @@ impl ClientCircuit {
         match self.next_event().await? {
             ClientEvent::HopReady { hops: n } if n == hops => Ok(()),
             ClientEvent::ExtendFailed => bail!("Scallion relay could not extend the circuit to hop {hops}"),
-            ClientEvent::Closed => bail!("Scallion circuit was refused or closed while building hop {hops}"),
+            ClientEvent::Closed { reason } => {
+                bail!("Scallion circuit was refused or closed while building hop {hops} ({reason:?})")
+            }
             other => bail!("unexpected Scallion event while building hop {hops}: {other:?}"),
         }
     }
@@ -1890,7 +1895,10 @@ impl Driver {
     async fn on_frame(&mut self, msg: LinkMsg) -> bool {
         let payload = match self.client.handle(&msg) {
             Ok(ClientEvent::Data { hop, payload }) if hop == HOPS - 1 => payload,
-            Ok(ClientEvent::Closed) => return false,
+            Ok(ClientEvent::Closed { reason }) => {
+                debug!(?reason, "scallion: a hop destroyed the circuit");
+                return false;
+            }
             Ok(_) => return true,
             Err(e) => {
                 debug!(err = %e, "scallion: client skipped a message");
