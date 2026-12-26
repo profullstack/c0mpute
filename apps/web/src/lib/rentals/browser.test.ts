@@ -137,6 +137,15 @@ describe("browser sessions (DIP 0041)", () => {
     expect(b.charges).toHaveLength(0);
   });
 
+  test("three at once for a customer, no limit for our own accounts", async () => {
+    const fill = async (admin: boolean) => {
+      const { svc } = setup({ admin });
+      for (let i = 0; i < 6; i++) await svc.create(buyer, { kind: "browser", minutes: 30 });
+    };
+    await expect(fill(false)).rejects.toThrow("at most 3 rentals at once");
+    await fill(true);
+  });
+
   test("extend raises the cap; our own accounts are not charged", async () => {
     const { svc, poll, charges } = setup({ admin: true, balance: 0, fundsFor: 0 });
     const r = await svc.create(buyer, { kind: "browser", minutes: 10 });

@@ -791,10 +791,11 @@ export function createRentalsService(d: RentalsDeps) {
         sshKey = (b.ssh_key as string).trim();
       }
       const mine = await d.store.forUser(user.id, 100);
-      if (mine.filter((r) => ACTIVE.includes(r.status)).length >= MAX_ACTIVE_PER_USER) {
+      const house = await admin(sub);
+      // Our own accounts run our products on these boxes: only the hosts' room limits them.
+      if (!house && mine.filter((r) => ACTIVE.includes(r.status)).length >= MAX_ACTIVE_PER_USER) {
         throw new RentalError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} rentals at once`);
       }
-      const house = await admin(sub);
       const ip = ipOf(user);
       // A desktop needs an account and a balance only once today's free minutes are gone.
       const paidNow = !desktop || (!house && (await freeLeft(user.id, ip)) < DESKTOP_BLOCK_MINUTES);

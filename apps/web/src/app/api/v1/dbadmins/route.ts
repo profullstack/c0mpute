@@ -1,4 +1,5 @@
-import { currentUser, json, rateLimit, sameOrigin, unauthorized } from "@/lib/chat/server";
+import { overCreateLimit } from "@/lib/accounts/create-limit";
+import { currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
 import { dbadminErrorResponse, dbadminService } from "@/lib/dbadmin/server";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +29,7 @@ export async function POST(req: Request) {
   const user = await currentUser(req);
   if (!user) return unauthorized();
   if (user.token_kind === "session" && !sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
-  if (!rateLimit(`dbadmin-create:${user.id}`, 10).ok) return json({ error: { message: "too many dbadmins this hour", code: "slow_down" } }, 429);
+  if (await overCreateLimit("dbadmin-create", user.id, 10)) return json({ error: { message: "too many dbadmins this hour", code: "slow_down" } }, 429);
   try {
     return json({ dbadmin: await dbadminService().create({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }, await req.json().catch(() => null)) }, 201);
   } catch (e) {

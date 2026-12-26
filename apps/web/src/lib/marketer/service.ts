@@ -531,8 +531,8 @@ export function createMarketerService(d: MarketerDeps) {
       if ((creds.bluesky || creds.mastodon) && !d.sealer) throw new MarketerError(503, "unavailable", "saving network sign-ins is not configured on this server; use hand-off cards for now");
 
       const mine = await d.store.forUser(user.id, 100);
-      if (mine.filter((m) => m.status !== "stopped").length >= MAX_ACTIVE_PER_USER) throw new MarketerError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} marketers at once; stop one first`);
       const isAdmin = await admin(user.coinpay_sub);
+      if (!isAdmin && mine.filter((m) => m.status !== "stopped").length >= MAX_ACTIVE_PER_USER) throw new MarketerError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} marketers at once; stop one first`);
       const bal = isAdmin ? null : await d.balance(user.coinpay_sub);
       if (bal !== null && bal < MIN_BALANCE_USD) {
         throw new MarketerError(402, "insufficient_balance", `a marketer needs at least ${usd(MIN_BALANCE_USD)} on your balance (you have ${usd(bal)})`, { balance_usd: bal, top_up_url: d.topUpUrl });

@@ -345,8 +345,8 @@ export function createDbadminService(d: DbadminDeps) {
       const cap = b.cap_usd === undefined ? DEFAULT_CAP_USD : Number(b.cap_usd);
       if (!Number.isFinite(cap) || cap < MIN_CAP_USD || cap > MAX_CAP_USD) throw new DbadminError(400, "bad_request", `cap_usd: your total spend cap, ${MIN_CAP_USD} to ${MAX_CAP_USD}`);
       const mine = await d.store.forUser(user.id, 100);
-      if (mine.filter((m) => m.status !== "stopped").length >= MAX_ACTIVE_PER_USER) throw new DbadminError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} dbadmins at once; stop one first`);
       const isAdmin = await admin(user.coinpay_sub);
+      if (!isAdmin && mine.filter((m) => m.status !== "stopped").length >= MAX_ACTIVE_PER_USER) throw new DbadminError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} dbadmins at once; stop one first`);
       const bal = isAdmin ? null : await d.balance(user.coinpay_sub);
       if (bal !== null && bal < MIN_BALANCE_USD) throw new DbadminError(402, "insufficient_balance", `a dbadmin needs at least ${usd(MIN_BALANCE_USD)} on your balance (you have ${usd(bal)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
       const id = `dba_${randomBytes(12).toString("base64url")}`;
