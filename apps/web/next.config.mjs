@@ -8,7 +8,8 @@ const nextConfig = {
   reactStrictMode: true,
   // better-sqlite3 is a native module; keep it out of the bundle.
   // quickjs-emscripten loads its .wasm at runtime (lib/mosh/sandbox.ts): keep it out of the bundle.
-  serverExternalPackages: ["better-sqlite3", "@dbml/core", "quickjs-emscripten", "quickjs-emscripten-core", "@jitl/quickjs-wasmfile-release-sync"],
+  // The Akash SDK (lib/gpu-cloud/akash-chain.ts) is large and picks its own build at runtime.
+  serverExternalPackages: ["@akashnetwork/chain-sdk", "@cosmjs/amino", "@cosmjs/proto-signing", "better-sqlite3", "@dbml/core", "quickjs-emscripten", "quickjs-emscripten-core", "@jitl/quickjs-wasmfile-release-sync"],
   // c0mpute.com landing — served at the apex. Per-plugin dashboards
   // (transcode, coinpay, infernet) will mount as separate Next apps
   // under /transcode, /coinpay, /infernet once we build them; for v1

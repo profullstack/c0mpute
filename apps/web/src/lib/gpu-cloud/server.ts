@@ -2,14 +2,16 @@
 // (kind rent.gpu), the balance, the house spend guard and the providers.
 // No "server-only" import, so instrumentation.ts can load it.
 //
-// Env (c0mpute--prod vault): VAST_API_KEY, THUNDER_API_TOKEN (a provider with
-// no key lists but is not rentable), C0MPUTE_GPU_MARGIN (default 0.25),
+// Env (c0mpute--prod vault): VAST_API_KEY, THUNDER_API_TOKEN, AKASH_MNEMONIC
+// (the house's own Akash wallet; a provider with no key lists but is not rentable), C0MPUTE_GPU_MARGIN (default 0.25),
 // C0MPUTE_GPU_MAX_COST_PER_HOUR (default $2, the most the house pays per box
 // hour), C0MPUTE_GPU_RENTALS=0 switches the ticker off.
 
 import { houseSpend } from "../billing/house-spend-server";
 import { balanceFor, cloudSql, env, json, siteUrl } from "../chat/server";
 import { charge } from "../rentals/charge";
+import { createAkash, type AkashNet } from "./akash";
+import { createAkashNet } from "./akash-chain";
 import { createGpuService, DEFAULT_MARGIN, DEFAULT_MAX_COST_PER_HOUR, GpuRentalError, type GpuService } from "./service";
 import { createGpuRentalsStore } from "./store";
 import { createThunder } from "./thunder";
@@ -20,11 +22,19 @@ const numEnv = (name: string, d: number, lo: number, hi: number) => {
   return env(name) && Number.isFinite(n) && n >= lo && n <= hi ? n : d;
 };
 
+let _akash: { mnemonic: string; net: AkashNet } | null = null;
+const akashNet = (): AkashNet | null => {
+  const mnemonic = env("AKASH_MNEMONIC").trim();
+  if (!mnemonic) return null;
+  if (_akash?.mnemonic !== mnemonic) _akash = { mnemonic, net: createAkashNet({ mnemonic }) };
+  return _akash.net;
+};
+
 let _svc: GpuService | null = null;
 export const gpuService = () =>
   (_svc ??= createGpuService({
     store: createGpuRentalsStore(cloudSql),
-    providers: [createVast({ key: () => env("VAST_API_KEY") }), createThunder({ token: () => env("THUNDER_API_TOKEN") })],
+    providers: [createVast({ key: () => env("VAST_API_KEY") }), createThunder({ token: () => env("THUNDER_API_TOKEN") }), createAkash({ net: akashNet })],
     charge,
     balance: async (sub) => {
       const b = (await balanceFor(sub)) as { total_spendable_usd?: unknown; balance_usd?: unknown } | null;

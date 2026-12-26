@@ -4,7 +4,7 @@ import { createHouseSpend } from "../billing/house-spend";
 import type { Sql } from "../chat/store";
 import type { Charger } from "../rentals/service";
 import type { BoxState, GpuOffer, GpuProvider } from "./providers";
-import { BOOT_TIMEOUT_MS, createGpuService, GpuRentalError, HOUR_MS, priceFor } from "./service";
+import { BOOT_TIMEOUT_MS, CREATE_TIMEOUT_MS, createGpuService, GpuRentalError, HOUR_MS, priceFor } from "./service";
 import { createGpuRentalsStore } from "./store";
 import { thunderOfferRows, thunderState } from "./thunder";
 import { onstartFor, vastOfferRows, vastState } from "./vast";
@@ -185,6 +185,44 @@ describe("gpu rentals", () => {
     expect(v.status).toBe("failed");
     expect(charges).toHaveLength(0);
     expect(prov.destroyed).toEqual(["i1"]);
+  });
+
+  test("a provider that takes minutes to answer: the tick leaves the rental alone, and a stop meanwhile deletes the box", async () => {
+    const s = setup();
+    let answer = (_: string) => {};
+    s.prov.p.create = () => new Promise<string>((r) => (answer = r));
+    const slow = s.svc.create(buyer, { offer_id: "fake:101", ssh_key: KEY });
+    await Bun.sleep(5);
+    s.advance(CREATE_TIMEOUT_MS - 1_000);
+    await s.svc.tick();
+    expect((await s.svc.list(buyer))[0]!.status).toBe("creating");
+    answer("slow1");
+    expect((await slow).status).toBe("creating");
+    expect(s.prov.destroyed).toEqual([]);
+
+    const stopped = s.svc.create(buyer, { offer_id: "fake:101", ssh_key: KEY });
+    await Bun.sleep(5);
+    for (const r of await s.svc.list(buyer)) if (r.status === "creating") await s.svc.stop(buyer, r.id);
+    answer("slow2");
+    expect((await stopped).status).toBe("stopped");
+    expect(s.prov.destroyed).toContain("slow2");
+    expect(s.charges).toEqual([]);
+  });
+
+  test("a deposit provider is paid ahead after each renewed hour, and told which boxes are ours", async () => {
+    const s = setup();
+    const paid: unknown[] = [];
+    const swept: string[][] = [];
+    s.prov.p.extend = async (ref, cost) => void paid.push([ref, cost]);
+    s.prov.p.sweep = async (refs) => void swept.push(refs);
+    await s.svc.create(buyer, { offer_id: "fake:101", ssh_key: KEY });
+    s.prov.up("i1");
+    await s.svc.tick();
+    expect(paid).toEqual([]);
+    s.advance(HOUR_MS - 60_000);
+    await s.svc.tick();
+    expect(paid).toEqual([["i1", 0.2]]);
+    expect(swept).toEqual([["i1"], ["i1"]]);
   });
 
   test("a balance that cannot pay hour 1 deletes the box", async () => {
