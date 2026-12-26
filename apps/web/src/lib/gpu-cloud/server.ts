@@ -2,7 +2,8 @@
 // (kind rent.gpu), the balance, the house spend guard and the providers.
 // No "server-only" import, so instrumentation.ts can load it.
 //
-// Env (c0mpute--prod vault): VAST_API_KEY, THUNDER_API_TOKEN, AKASH_MNEMONIC
+// Env (c0mpute--prod vault): VAST_API_KEY, THUNDER_API_TOKEN, RUNPOD_API_KEY (both
+// also need C0MPUTE_RESALE_OK to name them), AKASH_MNEMONIC
 // (the house's own Akash wallet; a provider with no key lists but is not rentable), C0MPUTE_GPU_MARGIN (default 0.25),
 // C0MPUTE_GPU_MAX_COST_PER_HOUR (default $2, the most the house pays per box
 // hour), C0MPUTE_GPU_RENTALS=0 switches the ticker off.
@@ -14,6 +15,7 @@ import { createAkash, type AkashNet } from "./akash";
 import { createAkashNet } from "./akash-chain";
 import { createGpuService, DEFAULT_MARGIN, DEFAULT_MAX_COST_PER_HOUR, GpuRentalError, type GpuService } from "./service";
 import { createGpuRentalsStore } from "./store";
+import { createRunpod } from "./runpod";
 import { createThunder } from "./thunder";
 import { createVast } from "./vast";
 
@@ -21,6 +23,12 @@ const numEnv = (name: string, d: number, lo: number, hi: number) => {
   const n = Number(env(name));
   return env(name) && Number.isFinite(n) && n >= lo && n <= hi ? n : d;
 };
+
+/** Providers that gave us written permission to resell: C0MPUTE_RESALE_OK="thunder,runpod". Never list one without it. */
+const resaleOk = (id: string) =>
+  env("C0MPUTE_RESALE_OK")
+    .split(",")
+    .some((x) => x.trim() === id);
 
 let _akash: { mnemonic: string; net: AkashNet } | null = null;
 const akashNet = (): AkashNet | null => {
@@ -34,7 +42,7 @@ let _svc: GpuService | null = null;
 export const gpuService = () =>
   (_svc ??= createGpuService({
     store: createGpuRentalsStore(cloudSql),
-    providers: [createVast({ key: () => env("VAST_API_KEY") }), createThunder({ token: () => env("THUNDER_API_TOKEN") }), createAkash({ net: akashNet })],
+    providers: [createVast({ key: () => env("VAST_API_KEY") }), createThunder({ token: () => env("THUNDER_API_TOKEN"), resaleOk: () => resaleOk("thunder") }), createRunpod({ key: () => env("RUNPOD_API_KEY"), resaleOk: () => resaleOk("runpod") }), createAkash({ net: akashNet })],
     charge,
     balance: async (sub) => {
       const b = (await balanceFor(sub)) as { total_spendable_usd?: unknown; balance_usd?: unknown } | null;
