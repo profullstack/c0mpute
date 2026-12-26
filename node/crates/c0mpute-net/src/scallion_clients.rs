@@ -82,7 +82,7 @@ pub fn readiness(mode: ClientMode, components: VerifiedComponents) -> ModeReadin
         }
         ClientMode::OpenVpn if !components.openvpn_gateway_adapter => {
             blockers.push(
-                "the opt-in OpenVPN entry gateway exists only as an experiment: not tested with stock clients across hosts, no leak tests, not reviewed",
+                "the opt-in OpenVPN entry gateway exists only as an experiment: tested with a stock OpenVPN 2.6 client between two hosts of one operator only, not with OpenVPN Connect on phones; not reviewed",
             );
         }
         _ => {}
@@ -179,7 +179,7 @@ pub const GATEWAY_PROFILE_HEADER: &str = "\
 # c0mpute Scallion OpenVPN entry gateway profile (EXPERIMENTAL)
 #
 # Not a VPN product. No anonymity claim. Not production-ready: no independent
-# security review, not tested with stock clients across hosts.
+# security review; not tested with OpenVPN Connect on phones.
 #
 # The entry gateway SEES THIS DEVICE'S IP ADDRESS and every destination it
 # connects to. The gateway operator can log both.

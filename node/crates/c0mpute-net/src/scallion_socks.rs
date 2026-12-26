@@ -47,6 +47,7 @@
 //! security review; multi-host tests only on the project's own hosts. Spec:
 //! docs/protocol/scallion-link.md.
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -351,6 +352,37 @@ impl Drop for Slot {
     }
 }
 
+/// Circuits tried for one app connection before it is answered, the first
+/// included. Every exit tried learns the destination name, so this is kept
+/// small.
+pub const MAX_OPEN_ATTEMPTS: usize = 3;
+
+/// No further attempt starts once this much time has gone by since the app
+/// asked.
+pub const RETRY_WITHIN: Duration = Duration::from_secs(30);
+
+/// What one app connection has already tried.
+#[derive(Default)]
+struct Tried {
+    /// Exits that refused the stream or whose circuit broke while opening it.
+    exits: HashSet<String>,
+    /// Paths (peer ids, guard first) whose build failed.
+    failed_paths: Vec<Vec<String>>,
+}
+
+/// Whether another exit may succeed where this one did not. The exit's own
+/// policy or limits, and a circuit that broke or never answered, say nothing
+/// about other exits. A destination an exit could not resolve or reach is
+/// final, and so is a broken stream protocol.
+fn worth_another_exit(err: &anyhow::Error) -> bool {
+    match err.downcast_ref::<StreamRefused>() {
+        Some(StreamRefused(reason)) => {
+            matches!(reason, EndReason::ExitPolicy | EndReason::NotAnExit | EndReason::Limit)
+        }
+        None => true,
+    }
+}
+
 /// Why no circuit was handed out.
 #[derive(Debug, PartialEq, Eq)]
 enum NoCircuit {
@@ -428,7 +460,7 @@ impl SocksHandle {
             max_circuits_per_key: s.per_key(),
             isolation_keys: {
                 let pool = s.lock_pool();
-                let keys: std::collections::HashSet<&Isolation> =
+                let keys: HashSet<&Isolation> =
                     pool.iter().filter(|c| c.session.is_open()).map(|c| &c.key).collect();
                 keys.len()
             },
@@ -561,7 +593,8 @@ impl Shared {
     /// A slot on an open, unretired circuit of isolation key `key` whose
     /// exit allows `port`, if one has room. A retired circuit never takes a
     /// new stream, and neither does a circuit of any other key.
-    fn existing(&self, key: &Isolation, port: u16) -> Option<Slot> {
+    /// Circuits ending at an exit in `avoid` are passed over.
+    fn existing(&self, key: &Isolation, port: u16, avoid: &HashSet<String>) -> Option<Slot> {
         self.reap();
         let per = self.per_circuit();
         let pool = self.lock_pool();
@@ -570,6 +603,7 @@ impl Shared {
                 && c.session.is_open()
                 && !c.retired(self.lifetime)
                 && c.exit_ports.contains(&port)
+                && !c.path.last().is_some_and(|exit| avoid.contains(exit))
                 && c.streams.load(Ordering::Relaxed) < per
         })?;
         c.streams.fetch_add(1, Ordering::Relaxed);
@@ -611,12 +645,12 @@ impl Shared {
         true
     }
 
-    async fn circuit_for(&self, key: &Isolation, port: u16) -> std::result::Result<Slot, NoCircuit> {
-        if let Some(slot) = self.existing(key, port) {
+    async fn circuit_for(&self, key: &Isolation, port: u16, tried: &mut Tried) -> std::result::Result<Slot, NoCircuit> {
+        if let Some(slot) = self.existing(key, port, &tried.exits) {
             return Ok(slot);
         }
         let _building = self.building.lock().await;
-        if let Some(slot) = self.existing(key, port) {
+        if let Some(slot) = self.existing(key, port, &tried.exits) {
             return Ok(slot);
         }
         let local = self.net.peer_id().to_string();
@@ -627,9 +661,14 @@ impl Shared {
             if let Some(meta) = meta {
                 paths.set_relay_meta(meta);
             }
-            paths.choose(&relays, &local, port, unix_now_ms()).ok_or(NoCircuit::NoPath)?
+            paths.choose_avoiding(&relays, &local, port, unix_now_ms(), &tried.exits).ok_or(NoCircuit::NoPath)?
         };
         let path = chosen.relays;
+        let ids: Vec<String> = path.iter().map(|r| r.peer_id().to_string()).collect();
+        // The path that just failed is all there is: do not build it again.
+        if tried.failed_paths.contains(&ids) {
+            return Err(NoCircuit::NoPath);
+        }
         {
             // Make room: drop an idle circuit, or refuse.
             let mut pool = self.lock_pool();
@@ -644,6 +683,8 @@ impl Shared {
             Ok(c) => c,
             Err(e) => {
                 debug!(err = %format!("{e:#}"), "scallion socks: circuit build failed");
+                bump(&self.counters.circuit_failures);
+                tried.failed_paths.push(ids);
                 return Err(NoCircuit::BuildFailed);
             }
         };
@@ -825,6 +866,60 @@ async fn refuse(tcp: &mut TcpStream, reply: Reply) {
     let _ = tcp.shutdown().await;
 }
 
+/// Open a stream to `target` on a circuit of `key`, or say what to answer.
+///
+/// The app has not been answered yet and has sent nothing to the
+/// destination, so a failure here can be tried again on another circuit
+/// without losing or repeating data: up to [`MAX_OPEN_ATTEMPTS`] circuits,
+/// none started after [`RETRY_WITHIN`], never the same exit after it
+/// refused, never the same three relays after their build failed. When
+/// nothing else is left the app gets the reason of the last real attempt.
+/// Every attempt is a three-hop circuit of the same isolation key; there is
+/// no direct connection at any point.
+async fn open(shared: &Shared, key: &Isolation, target: &Target) -> std::result::Result<(Slot, ScallionStream), Reply> {
+    let started = Instant::now();
+    let mut tried = Tried::default();
+    let mut last = None;
+    for _ in 0..MAX_OPEN_ATTEMPTS {
+        if last.is_some() && started.elapsed() >= RETRY_WITHIN {
+            break;
+        }
+        let slot = match shared.circuit_for(key, target.port, &mut tried).await {
+            Ok(slot) => slot,
+            Err(NoCircuit::BuildFailed) => {
+                last = Some(Reply::GeneralFailure);
+                continue;
+            }
+            // Nothing else to try: the earlier attempt's reason stands.
+            Err(_) if last.is_some() => break,
+            Err(NoCircuit::NoPath) => {
+                bump(&shared.counters.no_path);
+                return Err(Reply::NetworkUnreachable);
+            }
+            Err(NoCircuit::Limit) => {
+                bump(&shared.counters.streams_refused);
+                return Err(Reply::GeneralFailure);
+            }
+        };
+        match slot.session.open_stream(&target.host, target.port, shared.limits.open_timeout).await {
+            Ok(stream) => return Ok((slot, stream)),
+            Err(e) => {
+                debug!(err = %e, "scallion socks: stream refused");
+                last = Some(reply_for(&e));
+                if !worth_another_exit(&e) {
+                    break;
+                }
+                tried.exits.extend(slot.path.last().cloned());
+            }
+        }
+    }
+    // A failed build is counted where it fails; this is one refused request.
+    if tried.failed_paths.is_empty() || !tried.exits.is_empty() {
+        bump(&shared.counters.streams_refused);
+    }
+    Err(last.unwrap_or(Reply::GeneralFailure))
+}
+
 async fn serve(shared: Arc<Shared>, mut tcp: TcpStream, pending: tokio::sync::OwnedSemaphorePermit) {
     let handshake = async {
         let Some(key) = negotiate(&mut tcp).await? else {
@@ -858,33 +953,10 @@ async fn serve(shared: Arc<Shared>, mut tcp: TcpStream, pending: tokio::sync::Ow
         refuse(&mut tcp, Reply::GeneralFailure).await;
         return;
     }
-    let slot = match shared.circuit_for(&key, target.port).await {
-        Ok(slot) => slot,
-        Err(why) => {
-            let reply = match why {
-                NoCircuit::NoPath => {
-                    bump(&shared.counters.no_path);
-                    Reply::NetworkUnreachable
-                }
-                NoCircuit::Limit => {
-                    bump(&shared.counters.streams_refused);
-                    Reply::GeneralFailure
-                }
-                NoCircuit::BuildFailed => {
-                    bump(&shared.counters.circuit_failures);
-                    Reply::GeneralFailure
-                }
-            };
+    let (slot, stream) = match open(&shared, &key, &target).await {
+        Ok(opened) => opened,
+        Err(reply) => {
             refuse(&mut tcp, reply).await;
-            return;
-        }
-    };
-    let stream = match slot.session.open_stream(&target.host, target.port, shared.limits.open_timeout).await {
-        Ok(s) => s,
-        Err(e) => {
-            debug!(err = %e, "scallion socks: stream refused");
-            bump(&shared.counters.streams_refused);
-            refuse(&mut tcp, reply_for(&e)).await;
             return;
         }
     };

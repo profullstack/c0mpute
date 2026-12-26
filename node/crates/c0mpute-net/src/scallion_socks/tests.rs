@@ -973,6 +973,12 @@ const EXIT_ONLY: RelayRoles = RelayRoles { guard: false, middle: false, exit: tr
 /// relay has one role, so a test knows which position a relay takes.
 /// `relays` and `_nets` are in that order: guards, the middle, exits.
 async fn role_world(name: &str, guards: usize, exits: usize) -> World {
+    refusing_world(name, guards, exits, 0).await
+}
+
+/// [`role_world`], where the first `refusing` exits advertise the echo
+/// port but their policy refuses it.
+async fn refusing_world(name: &str, guards: usize, exits: usize, refusing: usize) -> World {
     let (echo, echo_accepted) = echo_server().await;
     let client = node(&format!("socks-{name}-client")).await;
     let mut nets = Vec::new();
@@ -993,7 +999,7 @@ async fn role_world(name: &str, guards: usize, exits: usize) -> World {
         } else {
             let connector = LocalEcho { echo, resolved: resolved.clone(), connects: connects.clone() };
             let service = ExitService {
-                policy: ExitPolicy::opt_in([echo.port()]).unwrap(),
+                policy: ExitPolicy::opt_in([if i - guards - 1 < refusing { 1 } else { echo.port() }]).unwrap(),
                 connector: Arc::new(connector),
                 open_timeout: Duration::from_secs(5),
             };
@@ -1110,11 +1116,10 @@ async fn a_hostile_guard_that_breaks_extends_gets_no_stream_and_nothing_goes_dir
 /// More than one exit. The exit a circuit used dies (relay stopped, swarm
 /// dropped) while the relay list still names it, as the directory does for
 /// a while after a relay's last ad. Twelve further requests, each on a
-/// fresh circuit with a uniformly random exit: at most one of them fails
-/// (the first build that walks into the dead exit, which puts it in
-/// backoff), every other one succeeds through the surviving exit, and every
-/// circuit before and after uses the same pinned guard. Without the backoff
-/// about half of them would fail.
+/// fresh circuit with a uniformly random exit: all of them succeed through
+/// the surviving exit. At most one circuit build walks into the dead exit
+/// (which puts it in backoff) and that request is tried again on another
+/// path. Every circuit before and after uses the same pinned guard.
 #[tokio::test]
 async fn when_the_exit_in_use_dies_new_streams_use_the_other_exit_behind_the_same_guard() {
     let mut w = role_world("two-exits", 2, 2).await;
@@ -1139,29 +1144,72 @@ async fn when_the_exit_in_use_dies_new_streams_use_the_other_exit_behind_the_sam
     drop(w.relays.remove(i));
     drop(w._nets.remove(i));
 
-    let mut failures = 0;
     for n in 0..12 {
         let (mut s, code) = connect(proxy, Dest::Name(ECHO_HOST), port).await;
-        if code == Reply::Succeeded.code() {
-            echoes(&mut s, b"through the other exit").await;
-            let status = socks.status();
-            let c = status.circuits.iter().max_by_key(|c| c.id).unwrap();
-            assert_eq!(c.path[0], guard, "request {n}: the guard changed");
-            assert_ne!(c.path[2], dead_exit, "request {n}");
-        } else {
-            assert_eq!(code, Reply::GeneralFailure.code(), "request {n}: a failed build is a general failure");
-            failures += 1;
-        }
+        assert_eq!(code, Reply::Succeeded.code(), "request {n}");
+        echoes(&mut s, b"through the other exit").await;
+        let status = socks.status();
+        let c = status.circuits.iter().max_by_key(|c| c.id).unwrap();
+        assert_eq!(c.path[0], guard, "request {n}: the guard changed");
+        assert_ne!(c.path[2], dead_exit, "request {n}");
         drop(s);
         eventually("the stream ended", || socks.status().streams == 0).await;
     }
     let status = socks.status();
-    assert!(failures <= 1, "{failures} requests walked into the dead exit: {status:?}");
-    assert_eq!(status.circuit_failures, failures, "{status:?}");
+    assert!(status.circuit_failures <= 1, "more than one build walked into the dead exit: {status:?}");
     assert_eq!(status.no_path, 0, "a path through the other exit always existed: {status:?}");
-    assert_eq!(status.streams_opened, 13 - failures, "{status:?}");
+    assert_eq!(status.streams_opened, 13, "{status:?}");
     assert!(status.paths.guards.iter().any(|g| g.peer_id == guard && g.usable), "{status:?}");
     // Every connection the destination saw was made by an exit.
     assert_eq!(w.echo_accepted.load(Ordering::SeqCst), w.connects.load(Ordering::SeqCst));
-    assert_eq!(w.connects.load(Ordering::SeqCst), (13 - failures) as usize);
+    assert_eq!(w.connects.load(Ordering::SeqCst), 13);
+}
+
+/// An exit whose policy refuses the destination is not the end: the request
+/// goes to another exit on a new circuit before the app is answered, and
+/// never twice to the exit that refused.
+#[tokio::test]
+async fn a_stream_one_exit_refuses_is_opened_through_another() {
+    let w = refusing_world("one-refuses", 1, 2, 1).await;
+    let paths = PathPolicy { ranking: false, circuit_lifetime: Duration::from_millis(1), ..PathPolicy::default() };
+    let socks = socks_paths(&w.client, SocksLimits::default(), w.source(), paths).await;
+    for n in 0..8 {
+        let (mut s, code) = connect(socks.local_addr(), Dest::Name(ECHO_HOST), w.echo.port()).await;
+        assert_eq!(code, Reply::Succeeded.code(), "request {n}");
+        echoes(&mut s, b"through the exit that allows it").await;
+        drop(s);
+        eventually("the stream ended", || socks.status().streams == 0).await;
+    }
+    let status = socks.status();
+    assert_eq!((status.streams_opened, status.streams_refused, status.no_path), (8, 0, 0), "{status:?}");
+    assert_eq!((w.connects.load(Ordering::SeqCst), w.echo_accepted.load(Ordering::SeqCst)), (8, 8), "something went direct");
+}
+
+/// When every exit refuses, the app gets the refusal, after at most
+/// [`MAX_OPEN_ATTEMPTS`] exits, and nothing is connected anywhere.
+#[tokio::test]
+async fn retries_stop_after_a_few_exits_and_fail_closed() {
+    let w = refusing_world("all-refuse", 1, 4, 4).await;
+    let socks = w.socks(SocksLimits::default()).await;
+    let (_s, code) = connect(socks.local_addr(), Dest::Name(ECHO_HOST), w.echo.port()).await;
+    assert_eq!(code, Reply::NotAllowed.code());
+    let status = socks.status();
+    assert_eq!(status.circuits_built, MAX_OPEN_ATTEMPTS as u64, "{status:?}");
+    assert_eq!((status.streams_opened, status.streams_refused), (0, 1), "{status:?}");
+    let exits: std::collections::HashSet<&String> = status.circuits.iter().map(|c| &c.path[2]).collect();
+    assert_eq!(exits.len(), status.circuits.len(), "an exit that refused was asked again: {status:?}");
+    assert_eq!((w.connects.load(Ordering::SeqCst), w.echo_accepted.load(Ordering::SeqCst)), (0, 0));
+}
+
+/// Only answers that say nothing about other exits are tried again.
+#[test]
+fn only_exit_specific_failures_are_tried_again() {
+    let refused = |r| anyhow::Error::new(StreamRefused(r));
+    for again in [EndReason::ExitPolicy, EndReason::NotAnExit, EndReason::Limit] {
+        assert!(worth_another_exit(&refused(again)));
+    }
+    for last in [EndReason::Unreachable, EndReason::Timeout, EndReason::Protocol, EndReason::Done] {
+        assert!(!worth_another_exit(&refused(last)));
+    }
+    assert!(worth_another_exit(&anyhow!("the Scallion circuit is closed")));
 }

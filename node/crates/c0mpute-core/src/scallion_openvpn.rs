@@ -1529,11 +1529,21 @@ mod linux {
         std::fs::write(path, value)
     }
 
+    /// Containers mount `/proc/sys` read-only. A new namespace copies the
+    /// host's setting, which container hosts have on already, so a failed
+    /// write is only an error when forwarding is off.
+    pub(super) fn turn_on_forwarding(path: &str) -> io::Result<()> {
+        write_sysctl(path, "1").or_else(|e| match std::fs::read_to_string(path) {
+            Ok(v) if v.trim() == "1" => Ok(()),
+            _ => Err(e),
+        })
+    }
+
     /// Inside the new namespace: loopback up, forwarding on, the shim TUN up
     /// with the default route through it. Returns the shim TUN fd.
     fn set_up_namespace() -> Result<OwnedFd> {
         set_up("lo").context("bring loopback up in the namespace")?;
-        write_sysctl("/proc/sys/net/ipv4/ip_forward", "1")
+        turn_on_forwarding("/proc/sys/net/ipv4/ip_forward")
             .context("enable forwarding in the namespace")?;
         let _ = write_sysctl("/proc/sys/net/ipv4/conf/all/rp_filter", "0");
         let _ = write_sysctl("/proc/sys/net/ipv4/conf/default/rp_filter", "0");
@@ -2726,6 +2736,19 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn forwarding_that_is_already_on_needs_no_write() {
+            use std::os::unix::fs::PermissionsExt;
+            // Stands in for the read-only /proc/sys of a container.
+            let path = std::env::temp_dir().join(format!("c0mpute-ip-forward-{}", std::process::id()));
+            std::fs::write(&path, "1\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let on = turn_on_forwarding(path.to_str().unwrap());
+            std::fs::remove_file(&path).unwrap();
+            assert!(on.is_ok(), "{on:?}");
+            assert!(turn_on_forwarding("/nonexistent/ip_forward").is_err());
+        }
 
         #[test]
         fn helper_args_parse_and_refuse_unknowns() {

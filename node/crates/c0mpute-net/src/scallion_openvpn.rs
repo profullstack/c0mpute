@@ -78,7 +78,7 @@ pub const MAX_FAKE_NAMES_PER_CLIENT: usize = 4_096;
 pub const MAX_DNS_MESSAGE: usize = 4096;
 
 /// Said wherever the gateway is shown.
-pub const GATEWAY_NOTE: &str = "The Scallion OpenVPN entry gateway is EXPERIMENTAL, off by default and NOT production-ready: TCP leaves through three-hop Scallion circuits with DNS resolved at the exit and no direct fallback, UDP other than DNS is dropped and IPv6 is blocked. It is not a VPN product and makes no anonymity claim. The gateway sees every client's IP address and every destination it connects to. No independent security review; not tested with stock clients across hosts.";
+pub const GATEWAY_NOTE: &str = "The Scallion OpenVPN entry gateway is EXPERIMENTAL, off by default and NOT production-ready: TCP leaves through three-hop Scallion circuits with DNS resolved at the exit and no direct fallback, UDP other than DNS is dropped and IPv6 is blocked. It is not a VPN product and makes no anonymity claim. The gateway sees every client's IP address and every destination it connects to. No independent security review; not tested with OpenVPN Connect on phones.";
 
 // ---------------------------------------------------------------------------
 // Synthetic DNS

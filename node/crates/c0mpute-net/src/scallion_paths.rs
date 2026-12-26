@@ -563,6 +563,19 @@ impl GuardSet {
         self.entries.iter().filter(|e| usable_now(e, &self.listed)).map(|e| e.peer_id.clone()).collect()
     }
 
+    /// Pinned guards that are listed but waiting out
+    /// [`GuardParams::retry_after`], the one that failed longest ago first.
+    /// For when no guard is usable: one failure can be a connection that had
+    /// gone stale, and refusing every request until a wait ends would leave
+    /// the client offline for minutes. These guards are pinned already, so
+    /// trying one early shows the client to no new relay.
+    pub fn resting(&self, now_ms: u64) -> Vec<String> {
+        let mut waiting: Vec<&GuardEntry> =
+            self.entries.iter().filter(|e| e.retry_at_ms > now_ms && self.listed.contains(&e.peer_id)).collect();
+        waiting.sort_by_key(|e| e.retry_at_ms);
+        waiting.into_iter().map(|e| e.peer_id.clone()).collect()
+    }
+
     /// Record whether a circuit's first hop answered through `guard`.
     pub fn record(&mut self, guard: &str, ok: bool, now_ms: u64) {
         let retry = ms(self.params.retry_after);
@@ -732,6 +745,12 @@ impl RelayMeta {
             (Some(x), Some(y)) => !x.is_disjoint(y),
             _ => false,
         }
+    }
+
+    /// Whether this client has reached `peer` directly at a public address.
+    /// False for a relay it only reaches through a libp2p circuit relay.
+    pub fn reached_directly(&self, peer: &str) -> bool {
+        self.blocks.contains_key(peer)
     }
 
     /// Whether `a` and `b` may be two hops of one path: different relays,
@@ -916,11 +935,41 @@ impl PathPlanner {
     /// path behind this guard, the choice is made again with them: a backoff
     /// never moves the client to another guard and never turns a path that
     /// exists into a refusal.
+    ///
+    /// Pinned guards this client reaches directly are tried before pinned
+    /// guards it only reaches through a libp2p circuit relay: such a relayed
+    /// connection is cut after a few minutes or megabytes, and every stream
+    /// on the circuit with it. Only the order within the pinned set changes;
+    /// no guard is added or dropped for it. When every pinned guard is
+    /// waiting after a failure, they are tried early ([`GuardSet::resting`])
+    /// rather than refusing every request until a wait ends.
     pub fn choose(&mut self, relays: &[VerifiedRelay], local: &str, port: u16, now_ms: u64) -> Option<ChosenPath> {
-        let guards = self.guards.usable(relays, local, now_ms);
+        self.choose_avoiding(relays, local, port, now_ms, &HashSet::new())
+    }
+
+    /// [`Self::choose`], leaving out the relays in `avoid` as middle and
+    /// exit. The guard set does not see `avoid`: a relay left out here is
+    /// not counted as unlisted.
+    pub fn choose_avoiding(
+        &mut self,
+        relays: &[VerifiedRelay],
+        local: &str,
+        port: u16,
+        now_ms: u64,
+        avoid: &HashSet<String>,
+    ) -> Option<ChosenPath> {
+        let mut guards = self.guards.usable(relays, local, now_ms);
+        // Stable: the pinned order holds within each half.
+        guards.sort_by_key(|g| !self.meta.reached_directly(g));
+        if guards.is_empty() {
+            guards = self.guards.resting(now_ms);
+        }
         let mut rng = rand::thread_rng();
         for guard_id in guards {
             let Some(guard) = relays.iter().find(|r| r.peer_id() == guard_id) else { continue };
+            let allowed: Vec<VerifiedRelay> =
+                relays.iter().filter(|r| r.peer_id() == guard_id || !avoid.contains(r.peer_id())).cloned().collect();
+            let relays: &[VerifiedRelay] = &allowed;
             let explore = rng.gen_range(0..100u8) < self.policy.explore_percent;
             let skip = self.backed_off(relays, local, port, guard, now_ms);
             let without: Vec<VerifiedRelay> = relays.iter().filter(|r| !skip.contains(r.peer_id())).cloned().collect();

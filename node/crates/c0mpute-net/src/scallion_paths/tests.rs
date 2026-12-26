@@ -427,6 +427,57 @@ fn a_guard_that_fails_moves_circuits_to_the_next_pinned_guard() {
     assert!(status.guards.iter().any(|g| g.peer_id == primary && g.listed && !g.usable));
 }
 
+/// With every pinned guard waiting after a failure the client still has a
+/// path, through the guard that failed longest ago, and pins nothing new.
+#[test]
+fn when_every_guard_is_waiting_the_longest_rested_one_is_tried() {
+    let mut relays = guards(2);
+    relays.push(relay(EXIT, vec![443], ""));
+    let now = unix_now_ms();
+    let mut planner = PathPlanner::new(PathPolicy::default(), None);
+    let first = planner.choose(&relays, "me", 443, now).unwrap().relays;
+    planner.record_build(&first, &[], false, now);
+    let second = planner.choose(&relays, "me", 443, now + 1).unwrap().relays;
+    assert_ne!(second[0].peer_id(), first[0].peer_id());
+    planner.record_build(&second, &[], false, now + 1);
+    let third = planner.choose(&relays, "me", 443, now + 2).expect("not offline until a wait ends").relays;
+    assert_eq!(third[0].peer_id(), first[0].peer_id());
+    // It fails again: now the other one has rested longest.
+    planner.record_build(&third, &[], false, now + 2);
+    assert_eq!(planner.choose(&relays, "me", 443, now + 3).unwrap().relays[0].peer_id(), second[0].peer_id());
+    assert_eq!(planner.guards().entries().len(), 2);
+    // A guard no longer listed is not tried.
+    assert!(planner.choose(&relays[2..], "me", 443, now + 4).is_none());
+}
+
+/// A pinned guard reached only through a libp2p circuit relay waits behind
+/// one reached directly, the pinned set stays as it was, and avoided relays
+/// are left out without counting as unlisted guards.
+#[test]
+fn directly_reached_pinned_guards_go_first() {
+    let e = relay(EXIT, vec![443], "");
+    let other = relay(EXIT, vec![443], "");
+    let mut relays = guards(2);
+    relays.extend([e.clone(), other.clone()]);
+    let now = unix_now_ms();
+    let mut planner = PathPlanner::new(PathPolicy::default(), None);
+    let first = planner.choose(&relays, "me", 443, now).unwrap().relays[0].peer_id().to_string();
+    let second = relays[..2].iter().find(|r| r.peer_id() != first).unwrap().peer_id().to_string();
+    let pinned = |p: &PathPlanner| p.guards().entries().iter().map(|g| g.peer_id.clone()).collect::<Vec<_>>();
+    let before = pinned(&planner);
+    let mut meta = RelayMeta::default();
+    meta.set_addresses(&second, ["203.0.114.10".parse().unwrap()]);
+    planner.set_relay_meta(meta);
+    let avoid = HashSet::from([e.peer_id().to_string(), second.clone()]);
+    for _ in 0..20 {
+        assert_eq!(planner.choose(&relays, "me", 443, now).unwrap().relays[0].peer_id(), second);
+        // `second` is avoided as a middle or exit, not as the pinned guard.
+        let path = planner.choose_avoiding(&relays, "me", 443, now, &avoid).unwrap().relays;
+        assert_eq!((path[0].peer_id(), path[2].peer_id()), (second.as_str(), other.peer_id()));
+    }
+    assert_eq!(pinned(&planner), before, "ordering must not change the pinned set");
+}
+
 const GUARD: RelayRoles = RelayRoles { guard: true, middle: false, exit: false };
 
 #[test]
