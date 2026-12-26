@@ -1,4 +1,5 @@
-import { currentUser, json, rateLimit, sameOrigin, unauthorized } from "@/lib/chat/server";
+import { overCreateLimit } from "@/lib/accounts/create-limit";
+import { currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
 import { dbErrorResponse, dbService } from "@/lib/databases/server";
 
 export const dynamic = "force-dynamic";
@@ -27,7 +28,7 @@ export async function POST(req: Request) {
   const user = await currentUser(req, { scope: "db" });
   if (!user) return unauthorized();
   if (!sameOrigin(req)) return json({ error: { code: "forbidden", message: "cross-site request refused" } }, 403);
-  if (!rateLimit(`db-create:${user.id}`, 10).ok) return json({ error: { code: "slow_down", message: "too many databases this hour" } }, 429);
+  if (await overCreateLimit("db-create", user.id, 10)) return json({ error: { code: "slow_down", message: "too many databases this hour" } }, 429);
   try {
     return json({ database: await dbService().create(user.id, await req.json().catch(() => null)) }, 202);
   } catch (e) {

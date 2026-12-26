@@ -1,4 +1,5 @@
-import { currentUser, json, rateLimit, sameOrigin, unauthorized } from "@/lib/chat/server";
+import { overCreateLimit } from "@/lib/accounts/create-limit";
+import { currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
 import { builderErrorResponse, builderService } from "@/lib/builder/server";
 
 export const dynamic = "force-dynamic";
@@ -27,7 +28,7 @@ export async function POST(req: Request) {
   const user = await currentUser(req);
   if (!user) return unauthorized();
   if (user.token_kind === "session" && !sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
-  if (!rateLimit(`builder-create:${user.id}`, 10).ok) return json({ error: { message: "too many builders this hour", code: "slow_down" } }, 429);
+  if (await overCreateLimit("builder-create", user.id, 10)) return json({ error: { message: "too many builders this hour", code: "slow_down" } }, 429);
   try {
     const builder = await builderService().create({ id: user.id, coinpay_sub: user.coinpay_sub ?? null }, await req.json().catch(() => null));
     return json({ builder }, 201);

@@ -1,4 +1,5 @@
-import { clientIp, currentUser, json, rateLimit, sameOrigin, unauthorized } from "@/lib/chat/server";
+import { overCreateLimit } from "@/lib/accounts/create-limit";
+import { clientIp, currentUser, json, sameOrigin, unauthorized } from "@/lib/chat/server";
 import { rentalErrorResponse, rentalsService } from "@/lib/rentals/server";
 
 export const dynamic = "force-dynamic";
@@ -41,7 +42,7 @@ export async function POST(req: Request) {
   const user = await currentUser(req);
   if (!user) return unauthorized();
   if (user.token_kind === "session" && !sameOrigin(req)) return json({ error: { message: "cross-site request refused", code: 403 } }, 403);
-  if (!rateLimit(`rent-create:${user.id}`, 20).ok) return json({ error: { message: "too many rentals this hour", code: "slow_down" } }, 429);
+  if (await overCreateLimit("rent-create", user.id, 20)) return json({ error: { message: "too many rentals this hour", code: "slow_down" } }, 429);
   try {
     const rental = await rentalsService().create({ id: user.id, coinpay_sub: user.coinpay_sub ?? null, ip_bucket: clientIp(req), name: user.username ?? null }, await req.json().catch(() => null));
     return json({ rental }, 201);

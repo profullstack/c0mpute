@@ -1182,8 +1182,8 @@ export function createBuilderService(d: BuilderDeps) {
       const name = (typeof o.name === "string" && o.name.trim() ? o.name.trim() : (stack?.name ?? "")).slice(0, 80);
 
       const mine = await d.store.forUser(user.id, 100);
-      if (mine.filter((b) => b.status !== "stopped").length >= MAX_ACTIVE_PER_USER) throw new BuilderError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} builders at once; stop one first`);
       const isAdmin = await admin(user.coinpay_sub);
+      if (!isAdmin && mine.filter((b) => b.status !== "stopped").length >= MAX_ACTIVE_PER_USER) throw new BuilderError(429, "too_many", `at most ${MAX_ACTIVE_PER_USER} builders at once; stop one first`);
       const bal = isAdmin ? null : await d.balance(user.coinpay_sub);
       if (bal !== null && bal < MIN_BALANCE_USD) {
         throw new BuilderError(402, "insufficient_balance", `a builder needs at least ${usd(MIN_BALANCE_USD)} on your balance (you have ${usd(bal)})`, { balance_usd: bal, top_up_url: d.topUpUrl });
