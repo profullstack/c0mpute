@@ -74,6 +74,12 @@ export interface GpuProvider {
   status(ref: string): Promise<BoxState>;
   /** Delete for good (a stopped box still bills disk). A missing instance is not an error. */
   destroy(ref: string): Promise<void>;
+  /** The images it can run, when not all of IMAGES. */
+  images?: readonly GpuImage[];
+  /** Pay ahead for a box that runs on a deposit: called after each hour the buyer pays. Safe to repeat. */
+  extend?(ref: string, costPerHour: number): Promise<void>;
+  /** Delete boxes on our account that no live rental owns. `refs` is every live one. */
+  sweep?(refs: string[]): Promise<void>;
 }
 
 export class ProviderError extends Error {

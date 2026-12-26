@@ -10,8 +10,11 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@akashnetwork/chain-sdk": "1.0.0-alpha.47",
     "@c0mpute/dbml-engine": "workspace:*",
     "@c0mpute/shared": "workspace:*",
+    "@cosmjs/amino": "0.38.1",
+    "@cosmjs/proto-signing": "0.38.1",
     "@dbml/core": "13.1.0",
     "@noble/hashes": "^1.8.0",
     "@novnc/novnc": "1.7.0",

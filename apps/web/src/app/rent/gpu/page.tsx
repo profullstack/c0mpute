@@ -17,8 +17,8 @@ export default async function RentGpuPage({ searchParams }: { searchParams: Prom
         <h1 className="text-2xl font-bold accent">rent-a-gpu</h1>
         <p className="comment">// a whole cloud GPU box over SSH, your key, by the hour</p>
         <p className="text-sm leading-7">
-          Pick a GPU, paste your SSH public key, and c0mpute rents the box for you on our own provider accounts (Vast.ai and Thunder Compute today).
-          You SSH in as root (Vast) or ubuntu (Thunder) with PyTorch, CUDA or Ollama ready. Billed per hour from your c0mpute balance, which you top up with
+          Pick a GPU, paste your SSH public key, and c0mpute rents the box for you on our own provider accounts (Vast.ai, Akash and Thunder Compute).
+          You SSH in as root (ubuntu on Thunder) with PyTorch, CUDA or Ollama ready (no Ollama on Akash). Billed per hour from your c0mpute balance, which you top up with
           CoinPay; nothing is charged while it boots. Want inference without a box? Use the <a href="/market">c0mpute market</a> or the{" "}
           <a href="/docs">API</a>.
         </p>

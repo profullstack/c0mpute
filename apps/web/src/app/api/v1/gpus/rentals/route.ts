@@ -4,7 +4,7 @@ import { gpuErrorResponse, gpuService } from "@/lib/gpu-cloud/server";
 export const dynamic = "force-dynamic";
 
 /**
- * Rent-a-GPU on cloud providers (Vast.ai, Thunder Compute), by the hour from
+ * Rent-a-GPU on cloud providers (Vast.ai, Thunder Compute, Akash), by the hour from
  * the c0mpute balance. Nothing is charged until the box is up; then each hour
  * is charged as it starts. Stopping deletes the box (no refund of the hour).
  *

@@ -11,7 +11,7 @@ export const GPU_TOOLS = [
   {
     name: "gpu_offers",
     description:
-      "Cloud GPUs c0mpute can rent this account now (Vast.ai, Thunder Compute), priced per hour from the c0mpute balance. Filter by gpu (e.g. \"RTX 4090\"), num_gpus, min_gpu_ram_gb, max_usd_per_hour, provider. Each offer has an id to pass to rent_gpu; rentable: false means listed but not on sale yet.",
+      "Cloud GPUs c0mpute can rent this account now (Vast.ai, Thunder Compute, Akash), priced per hour from the c0mpute balance. Filter by gpu (e.g. \"RTX 4090\"), num_gpus, min_gpu_ram_gb, max_usd_per_hour, provider. Each offer has an id to pass to rent_gpu; rentable: false means listed but not on sale yet.",
     inputSchema: {
       type: "object",
       properties: {
@@ -19,7 +19,7 @@ export const GPU_TOOLS = [
         num_gpus: { type: "integer", minimum: 1, maximum: 8 },
         min_gpu_ram_gb: { type: "number" },
         max_usd_per_hour: { type: "number" },
-        provider: { type: "string", enum: ["vast", "thunder"] },
+        provider: { type: "string", enum: ["vast", "thunder", "akash"] },
         limit: { type: "integer", minimum: 1, maximum: 64 },
       },
     },

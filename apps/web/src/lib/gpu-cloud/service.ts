@@ -30,6 +30,10 @@ export const HOUR_MS = 3_600_000;
 export const MAX_HOURS = 720;
 export const MAX_LIVE_PER_USER = 2;
 export const BOOT_TIMEOUT_MS = 15 * 60_000;
+/** How long a provider may take to answer create() before the rental is given up on. */
+export const CREATE_TIMEOUT_MS = 5 * 60_000;
+/** How often boxes no rental owns are looked for. */
+export const SWEEP_EVERY_MS = 10 * 60_000;
 /** The next hour is charged this long before the paid one ends. */
 export const RENEW_LEAD_MS = 5 * 60_000;
 export const DEFAULT_MARGIN = 0.25;
@@ -133,6 +137,7 @@ export function createGpuService(d: GpuDeps) {
   const maxCost = () => d.maxCostPerHour?.() ?? DEFAULT_MAX_COST_PER_HOUR;
   const log = d.log ?? ((l: string) => console.log(l));
   const byId = new Map(d.providers.map((p) => [p.id, p]));
+  let sweptAt = 0;
 
   async function providerOffers(p: GpuProvider, q: OfferQuery): Promise<GpuOffer[]> {
     try {
@@ -251,6 +256,7 @@ export function createGpuService(d: GpuDeps) {
       const p = m ? byId.get(m[1]!) : null;
       if (!m || !p) throw new GpuRentalError(400, "bad_request", "offer_id: an id from GET /api/v1/gpus/offers (provider:offer)");
       if (!p.configured()) throw new GpuRentalError(409, "provider_unavailable", `${p.label} is listed but not rentable yet (no provider account on this site)`);
+      if (p.images && !p.images.includes(image)) throw new GpuRentalError(400, "bad_request", `image: ${p.label} boxes run ${p.images.join(", ")}`);
       if (internal.boot && !p.bootScript) throw new GpuRentalError(409, "provider_unavailable", `${p.label} cannot run a boot script`);
 
       const live = (await d.store.forUser(user.id, 100)).filter((r) => LIVE.includes(r.status));
@@ -304,7 +310,10 @@ export function createGpuService(d: GpuDeps) {
       });
       try {
         const ref = await p.create({ offer, image, ssh_key: r.ssh_key, label: internal.label ? `c0mpute ${r.id} ${internal.label}`.slice(0, 120) : `c0mpute ${r.id}`, ...(internal.boot ? { boot: internal.boot } : {}) });
-        return view((await d.store.update(r.id, { instance_ref: ref }))!);
+        const made = (await d.store.update(r.id, { instance_ref: ref }))!;
+        // Stopped (or given up on) while the provider was still setting it up: delete what it made.
+        if (made.status !== "creating") return view(await end(made, "stopped", made.error));
+        return view(made);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await d.store.update(r.id, { status: "failed", ended_at: iso(now().getTime()), error: `the provider refused it (nothing charged): ${msg.slice(0, 200)}` });
@@ -333,6 +342,7 @@ export function createGpuService(d: GpuDeps) {
      */
     async tick(): Promise<{ checked: number }> {
       const rows = await d.store.withStatus(LIVE);
+      await sweep(rows);
       for (const r of rows) {
         try {
           await step(r);
@@ -344,6 +354,21 @@ export function createGpuService(d: GpuDeps) {
     },
   };
 
+  /** Delete boxes on our provider accounts that no live rental owns, so none bills unseen. */
+  async function sweep(rows: GpuRental[]): Promise<void> {
+    const t = now().getTime();
+    if (t - sweptAt < SWEEP_EVERY_MS) return;
+    sweptAt = t;
+    for (const p of d.providers) {
+      if (!p.sweep || !p.configured()) continue;
+      try {
+        await p.sweep(rows.flatMap((r) => (r.provider === p.id && r.instance_ref ? [r.instance_ref] : [])));
+      } catch (e) {
+        log(`gpu-cloud: ${p.id} sweep failed: ${e instanceof Error ? e.message : e}`);
+      }
+    }
+  }
+
   async function step(r: GpuRental): Promise<void> {
     const t = now().getTime();
     const p = byId.get(r.provider);
@@ -351,6 +376,8 @@ export function createGpuService(d: GpuDeps) {
       await end(r, r.paid_until && t >= Date.parse(r.paid_until) - 60_000 ? "expired" : "stopped", null);
       return;
     }
+    // The provider is still setting it up (Akash waits for bids): create() finishes or fails it.
+    if (p && !r.instance_ref && r.status === "creating" && t - Date.parse(r.created_at) < CREATE_TIMEOUT_MS) return;
     if (!p || !r.instance_ref) {
       await d.store.update(r.id, { status: "failed", ended_at: iso(t), error: r.error ?? "no provider instance (nothing charged)" });
       return;
@@ -410,6 +437,8 @@ export function createGpuService(d: GpuDeps) {
       await d.store.update(r.id, { max_hours: r.hours_paid, error: `not renewed (${c.reason}); it ends when the paid hour does` }, ["running"]);
       return;
     }
+    // The deposit always holds more than this hour, so a failure here is made good at the next one.
+    await p.extend?.(r.instance_ref, r.cost_usd_per_hour).catch((e) => log(`gpu-cloud: extend ${r.id} failed: ${e instanceof Error ? e.message : e}`));
     await d.store.update(
       r.id,
       {
