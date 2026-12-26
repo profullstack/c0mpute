@@ -72,6 +72,22 @@ closed link: the circuits on it are destroyed, the client side is told with
 ends the circuit's streams and builds nothing in its place until the next
 request, which takes a new circuit; nothing is sent directly.
 
+### Destroy reason
+
+A `Destroy` carries a one-byte advisory reason so the side that receives it,
+and the client beyond it, can log why a circuit went away instead of
+guessing. A relay propagates the reason it was given: when the far hop sends
+`Destroy`, the relay forwards the same reason back toward the client. The
+reasons are `unspecified` (a normal client close, or a peer that predates
+the field), `misbehaving` (a hop dropped, reordered or altered cells, or a
+circuit outran a protocol limit), `refused` (a relay would not build the
+circuit), `extend-timeout` (the next hop did not answer `Create` in time),
+`idle`, `queue-full` (a link's send queue overflowed) and `link-closed` (a
+neighbour's connection dropped). The reason never changes what the teardown
+does; it is for diagnostics and path decisions only. The byte is optional on
+the wire, so a peer that does not send it, or that sends a code this node
+does not know, is read as `unspecified` rather than rejected.
+
 This is what notices a hop that vanishes without closing its connections
 (power loss, a partition, a firewall that starts dropping packets). Before
 v3 a neighbour noticed only when it wrote to the dead hop and the write

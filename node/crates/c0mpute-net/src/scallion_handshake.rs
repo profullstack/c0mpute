@@ -378,6 +378,62 @@ impl VerifiedRelay {
 // Link messages
 // ---------------------------------------------------------------------------
 
+/// Why a circuit was torn down, carried in a [`LinkMsg::Destroy`] so the
+/// side that receives it, and ultimately the client, can tell what
+/// happened instead of guessing. The code is one wire byte; an unknown
+/// byte (an older or newer peer) decodes to [`DestroyReason::Unspecified`]
+/// rather than failing, so the reason is advisory and never load-bearing
+/// for correctness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DestroyReason {
+    /// No reason given: a normal client-initiated close, or a peer that
+    /// predates this field.
+    Unspecified,
+    /// A hop dropped, reordered or altered cells, a cell failed its
+    /// authentication, or the circuit outran a protocol limit.
+    Misbehaving,
+    /// A relay refused to build the circuit (rate limit, capacity, or a
+    /// failed handshake).
+    Refused,
+    /// The next hop did not answer a `Create` within the handshake timeout.
+    ExtendTimeout,
+    /// No authenticated activity on the circuit within the idle timeout.
+    Idle,
+    /// A link's send queue was full and a frame had to be dropped, so the
+    /// circuit could not go on.
+    QueueFull,
+    /// The underlying connection to a neighbour closed.
+    LinkClosed,
+}
+
+impl DestroyReason {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Misbehaving => 1,
+            Self::Refused => 2,
+            Self::ExtendTimeout => 3,
+            Self::Idle => 4,
+            Self::QueueFull => 5,
+            Self::LinkClosed => 6,
+        }
+    }
+
+    pub fn from_u8(b: u8) -> Self {
+        match b {
+            1 => Self::Misbehaving,
+            2 => Self::Refused,
+            3 => Self::ExtendTimeout,
+            4 => Self::Idle,
+            5 => Self::QueueFull,
+            6 => Self::LinkClosed,
+            // Any other byte, including 0, is treated as unspecified so a
+            // peer on a different version never fails to parse a Destroy.
+            _ => Self::Unspecified,
+        }
+    }
+}
+
 /// What travels between two adjacent peers of a circuit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkMsg {
@@ -390,8 +446,10 @@ pub enum LinkMsg {
     /// RELAY_EARLY) and only toward the exit; relays copy it when they
     /// forward and count it per circuit.
     Cell { link: LinkId, seq: u64, early: bool, ciphertext: Vec<u8> },
-    /// Tear the circuit down on this link.
-    Destroy { link: LinkId },
+    /// Tear the circuit down on this link. `reason` is advisory: it tells
+    /// the neighbour why, for logging and path decisions, and never changes
+    /// what the teardown does.
+    Destroy { link: LinkId, reason: DestroyReason },
 }
 
 impl LinkMsg {
@@ -400,7 +458,7 @@ impl LinkMsg {
             Self::Create { link, .. }
             | Self::Created { link, .. }
             | Self::Cell { link, .. }
-            | Self::Destroy { link } => *link,
+            | Self::Destroy { link, .. } => *link,
         }
     }
 
@@ -426,9 +484,10 @@ impl LinkMsg {
                 out.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
                 out.extend_from_slice(ciphertext);
             }
-            Self::Destroy { link } => {
+            Self::Destroy { link, reason } => {
                 out.push(LINK_DESTROY);
                 out.extend_from_slice(link);
+                out.push(reason.to_u8());
             }
         }
         out
@@ -453,7 +512,18 @@ impl LinkMsg {
                 ensure!(len > TAG_LEN, "Scallion cell too short");
                 Self::Cell { link, seq, early, ciphertext: r.take(len)?.to_vec() }
             }
-            LINK_DESTROY => Self::Destroy { link },
+            LINK_DESTROY => {
+                // A reason byte is optional: a peer that predates the field
+                // sends none, and the reason is then unspecified. Only one
+                // byte is read, so `finish` still rejects any extra trailing
+                // bytes.
+                let reason = if r.remaining() > 0 {
+                    DestroyReason::from_u8(r.u8()?)
+                } else {
+                    DestroyReason::Unspecified
+                };
+                Self::Destroy { link, reason }
+            }
             _ => bail!("unknown Scallion link message type"),
         };
         r.finish()?;
@@ -580,6 +650,10 @@ impl<'a> Reader<'a> {
 
     fn rest(&mut self) -> &'a [u8] {
         std::mem::take(&mut self.buf)
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len()
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -730,11 +804,11 @@ impl RelayCircuit {
         Ok(LinkMsg::Cell { link: self.prev_link, seq, early: false, ciphertext })
     }
 
-    fn teardown(&mut self) -> Vec<RelayAction> {
+    fn teardown(&mut self, reason: DestroyReason) -> Vec<RelayAction> {
         self.closed = true;
         let mut actions = Vec::new();
         if let Some((peer, link)) = self.next_hop().map(|(p, l)| (p.to_string(), l)) {
-            actions.push(RelayAction::ToNext { peer_id: peer, msg: LinkMsg::Destroy { link } });
+            actions.push(RelayAction::ToNext { peer_id: peer, msg: LinkMsg::Destroy { link, reason } });
         }
         self.next = NextHop::None;
         actions.push(RelayAction::Closed);
@@ -753,7 +827,7 @@ impl RelayCircuit {
         ensure!(!self.closed, "Scallion circuit is closed");
         ensure!(msg.link() == self.prev_link, "Scallion message for a different circuit");
         match msg {
-            LinkMsg::Destroy { .. } => Ok(self.teardown()),
+            LinkMsg::Destroy { reason, .. } => Ok(self.teardown(*reason)),
             LinkMsg::Cell { seq, early, ciphertext, .. } => {
                 let order = self.forward_recv.check(*seq);
                 ensure!(order != SeqCheck::Old, "replayed or stale Scallion cell");
@@ -806,7 +880,9 @@ impl RelayCircuit {
                     CMD_DATA => vec![RelayAction::Deliver(r.rest().to_vec())],
                     CMD_DESTROY => {
                         r.finish()?;
-                        self.teardown()
+                        // The client asked to tear the circuit down: a
+                        // normal close, no fault to report.
+                        self.teardown(DestroyReason::Unspecified)
                     }
                     _ => bail!("unknown Scallion forward command"),
                 };
@@ -846,11 +922,15 @@ impl RelayCircuit {
                 body.extend_from_slice(ciphertext);
                 Ok(vec![RelayAction::ToPrev(self.seal_backward(CMD_RELAYED, &body)?)])
             }
-            LinkMsg::Destroy { .. } => {
-                // The far side is gone. Tell the client side and drop state.
+            LinkMsg::Destroy { reason, .. } => {
+                // The far side is gone. Tell the client side, carrying the
+                // reason the next hop gave, and drop state.
                 self.next = NextHop::None;
                 self.closed = true;
-                Ok(vec![RelayAction::ToPrev(LinkMsg::Destroy { link: self.prev_link }), RelayAction::Closed])
+                Ok(vec![
+                    RelayAction::ToPrev(LinkMsg::Destroy { link: self.prev_link, reason: *reason }),
+                    RelayAction::Closed,
+                ])
             }
             _ => bail!("unexpected Scallion message from the next hop"),
         }
@@ -901,8 +981,9 @@ pub enum ClientEvent {
     Data { hop: usize, payload: Vec<u8> },
     /// The last hop could not extend. Try another relay with `extend`.
     ExtendFailed,
-    /// The circuit was torn down.
-    Closed,
+    /// The circuit was torn down. `reason` is what the guard reported (and
+    /// relays pass it back from the hop that sent it); it is advisory.
+    Closed { reason: DestroyReason },
 }
 
 /// The client end of one circuit.
@@ -1026,7 +1107,7 @@ impl CircuitClient {
     pub fn destroy(&mut self) -> LinkMsg {
         self.closed = true;
         self.pending = None;
-        LinkMsg::Destroy { link: self.guard_link }
+        LinkMsg::Destroy { link: self.guard_link, reason: DestroyReason::Unspecified }
     }
 
     /// A relay misbehaved: the circuit cannot be trusted any more. The
@@ -1074,10 +1155,10 @@ impl CircuitClient {
                 ensure!(self.hops.is_empty(), "unexpected Scallion Created");
                 self.finish_handshake(handshake)
             }
-            LinkMsg::Destroy { .. } => {
+            LinkMsg::Destroy { reason, .. } => {
                 self.closed = true;
                 self.pending = None;
-                Ok(ClientEvent::Closed)
+                Ok(ClientEvent::Closed { reason: *reason })
             }
             LinkMsg::Cell { seq, early, ciphertext, .. } => {
                 ensure!(!*early, "early Scallion cell toward the client");
@@ -1850,10 +1931,11 @@ mod tests {
         let exit_node = net.nodes.get_mut(exit.peer_id()).unwrap();
         let link = exit_node.circuits.values().next().unwrap().prev_link();
         exit_node.circuits.clear();
-        net.send(exit.peer_id(), middle.peer_id(), LinkMsg::Destroy { link });
+        net.send(exit.peer_id(), middle.peer_id(), LinkMsg::Destroy { link, reason: DestroyReason::Misbehaving });
         net.run();
         let msg = net.to_client.pop_front().unwrap();
-        assert_eq!(client.handle(&msg).unwrap(), ClientEvent::Closed);
+        // The reason the exit gave must survive relaying back to the client.
+        assert_eq!(client.handle(&msg).unwrap(), ClientEvent::Closed { reason: DestroyReason::Misbehaving });
         assert!(client.is_closed());
         assert!(net.nodes.values().all(|n| n.circuits.is_empty()));
     }
@@ -1886,7 +1968,7 @@ mod tests {
             LinkMsg::Create { link, handshake: vec![7u8; HS_MSG_LEN] },
             LinkMsg::Created { link, handshake: vec![9u8; HS_MSG_LEN] },
             LinkMsg::Cell { link, seq: 42, early: false, ciphertext: vec![1u8; 64] },
-            LinkMsg::Destroy { link },
+            LinkMsg::Destroy { link, reason: DestroyReason::Idle },
             LinkMsg::Cell { link, seq: 7, early: true, ciphertext: vec![2u8; 64] },
         ];
         for msg in &msgs {
@@ -1914,5 +1996,39 @@ mod tests {
         let mut v1 = msgs[3].encode();
         v1[..4].copy_from_slice(b"SC1L");
         assert!(LinkMsg::decode(&v1).is_err());
+    }
+
+    #[test]
+    fn destroy_reason_is_backward_compatible() {
+        let link = random_link();
+        // A peer that predates the reason field sends no reason byte: the
+        // 21-byte Destroy still decodes, as Unspecified.
+        let legacy = LinkMsg::Destroy { link, reason: DestroyReason::Unspecified }.encode();
+        let without_reason = &legacy[..legacy.len() - 1];
+        assert_eq!(without_reason.len(), 4 + 1 + 16);
+        assert_eq!(
+            LinkMsg::decode(without_reason).unwrap(),
+            LinkMsg::Destroy { link, reason: DestroyReason::Unspecified }
+        );
+        // An unknown reason byte (a newer peer) decodes as Unspecified
+        // rather than failing.
+        let mut unknown = LinkMsg::Destroy { link, reason: DestroyReason::Idle }.encode();
+        *unknown.last_mut().unwrap() = 250;
+        assert_eq!(
+            LinkMsg::decode(&unknown).unwrap(),
+            LinkMsg::Destroy { link, reason: DestroyReason::Unspecified }
+        );
+        // Every known reason round-trips through one wire byte.
+        for reason in [
+            DestroyReason::Unspecified,
+            DestroyReason::Misbehaving,
+            DestroyReason::Refused,
+            DestroyReason::ExtendTimeout,
+            DestroyReason::Idle,
+            DestroyReason::QueueFull,
+            DestroyReason::LinkClosed,
+        ] {
+            assert_eq!(DestroyReason::from_u8(reason.to_u8()), reason);
+        }
     }
 }
