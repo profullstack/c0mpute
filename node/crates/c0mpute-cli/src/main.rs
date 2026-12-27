@@ -7360,6 +7360,12 @@ fn default_roles_for(ram_total: u64, ffmpeg: bool) -> Vec<Role> {
     let known = ram_total > 0;
     if !known || ram_total >= DEFAULT_ROLES_MID_RAM {
         out.extend([Role::Tts, Role::Stt, Role::Ocr, Role::Embed, Role::Captcha]);
+        // Distributed builds / CI (replaces GitHub Actions). Any real machine
+        // is a builder by default; it advertises only once the docker + buildx
+        // probe passes and stays closed to buyers until one is trusted, so a
+        // box without docker is a no-op. A nano VPS (below the mid tier) is
+        // left out: a docker build would OOM it.
+        out.push(Role::Containers);
     }
     if !known || ram_total >= DEFAULT_ROLES_FULL_RAM {
         out.extend([
