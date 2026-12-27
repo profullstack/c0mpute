@@ -29,7 +29,17 @@ type Routes = {
   live_blocked_reason: string | null;
   approvals: Approval[];
 };
-type Decision = { id: string; node: string; at: number; resource: string; action: string; route: string; reason_code: string };
+type Decision = { id: string; node: string; at: number; resource: string; action: string; route: string; reason_code: string; detail?: unknown };
+/** The reason to show: the short code when a node sent one, otherwise the detail text the node always sends. */
+const reasonOf = (d: Pick<Decision, "reason_code" | "detail">): string => {
+  if (d.reason_code) return d.reason_code;
+  const detail = d.detail;
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    const text = (detail as Record<string, unknown>).text;
+    if (typeof text === "string") return text;
+  }
+  return "";
+};
 type NodeRow = { node: string; reported_at: number; mode: string; stale: boolean; last_decision: Decision | null };
 type Money = { gross: number; external_commissions: number; platform_fees: number; costs: number; operator_net: number };
 type Totals = { realized: Money; estimated: Money; unpaid: Money; payable: number; receipts: number };
@@ -627,7 +637,7 @@ export function AutoEarnDashboard() {
                       {ago(doc.now, n.reported_at)} {n.stale && <b className="text-red-400">stale</b>}
                     </td>
                     <td>{n.last_decision ? `${n.last_decision.action} ${n.last_decision.route.replace("->", " to ")}`.trim() : "none"}</td>
-                    <td>{n.last_decision?.reason_code || ""}</td>
+                    <td>{n.last_decision ? reasonOf(n.last_decision) : ""}</td>
                   </tr>
                 ))}
               </tbody>
@@ -691,7 +701,7 @@ export function AutoEarnDashboard() {
                     <td>{x.resource}</td>
                     <td>{x.action}</td>
                     <td>{x.route.replace("->", " to ")}</td>
-                    <td>{x.reason_code}</td>
+                    <td>{reasonOf(x)}</td>
                   </tr>
                 ))}
               </tbody>
