@@ -234,6 +234,13 @@ export function AutoEarnDashboard() {
   const newRoute = parseRoute(`${from}->${to}`);
   const sum = doc.earnings[win];
 
+  // Plain-English summary of the outside marketplace, for the card at the top.
+  const mkt = doc.earnings["30d"] ?? sum ?? null;
+  const soldMicros = mkt?.totals.realized.gross ?? 0;
+  const spentMicros = mkt?.totals.realized.costs ?? 0;
+  const keptMicros = mkt?.totals.realized.operator_net ?? 0;
+  const marketState: "off" | "shadow" | "live" = !anyOn ? "off" : routes.effective_mode === "live" ? "live" : "shadow";
+
   return (
     <div className="space-y-10">
       {error && (
@@ -241,6 +248,40 @@ export function AutoEarnDashboard() {
           {error}
         </p>
       )}
+
+      <section aria-label="in plain words" className={`space-y-3 p-4 !border-2 ${marketState === "live" ? "border-[var(--color-accent)]" : "border-[var(--color-rule)]"}`}>
+        <h2 className="text-base font-semibold">
+          Outside marketplace:{" "}
+          {marketState === "off" ? "OFF" : marketState === "shadow" ? "WATCHING ONLY (practice)" : <span className="accent">LIVE</span>}
+        </h2>
+        <p className="text-sm">
+          {marketState === "off"
+            ? "Your machines are not buying or selling on the outside markets (Akash, Vast, Storj, Render, Salad, Livepeer, Golem). Nothing moves, so you cannot lose money here."
+            : marketState === "shadow"
+              ? "Practice mode: your machines work out what they would earn on the outside markets and write it down, but they buy nothing and sell nothing. No real money moves."
+              : "Your machines are buying and selling on the outside markets you approved, inside your budget."}
+        </p>
+        <div className="grid grid-cols-3 gap-3 text-sm">
+          <div>
+            <div className="comment">sold (30d)</div>
+            <div className="text-lg">{usd(soldMicros)}</div>
+          </div>
+          <div>
+            <div className="comment">spent on rentals (30d)</div>
+            <div className="text-lg">{usd(spentMicros)}</div>
+          </div>
+          <div>
+            <div className="comment">kept, after fees &amp; costs</div>
+            <div className={`text-lg ${keptMicros > 0 ? "accent" : ""}`}>{usd(keptMicros)}</div>
+          </div>
+        </div>
+        <p className="comment text-xs">
+          // This is only the outside-markets experiment. Your real c0mpute earnings (people paying to run jobs on your nodes) are separate, and are not shown here.
+        </p>
+        <p className="comment text-xs">
+          // The red &ldquo;market not reachable&rdquo; rows below are normal while this is off: each market needs its software installed and a route approved before anything can trade. To check whether it would pay, run <code>c0mpute markets simulate</code> on a node &mdash; money kept = sold &minus; fees &minus; rental costs.
+        </p>
+      </section>
 
       <section aria-label="mode" className={`space-y-2 text-sm p-3 !border ${anyOn ? "border-[var(--color-accent)]" : "border-[var(--color-rule)]"}`}>
         {!anyOn ? (
