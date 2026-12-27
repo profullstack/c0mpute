@@ -53,6 +53,12 @@ const SIGNED_MAGIC: &[u8; 4] = b"SC1S";
 /// or later). The link protocol's v3 changed framing only (a keepalive), not this.
 const LINK_MAGIC: &[u8; 4] = b"SC2L";
 const DESCRIPTOR_VERSION: u8 = 1;
+/// Descriptor format 2: adds a trailing `reachable` byte. A node that
+/// participates publishes both a v1 and a v2 descriptor (dual publish), so a
+/// peer on either version always has one it can verify. A v1 descriptor
+/// carries no reachability claim and is read as `reachable = false`
+/// ("unknown"), never "unreachable".
+const DESCRIPTOR_VERSION_2: u8 = 2;
 
 /// Both NK handshake messages are an ephemeral key plus one AEAD tag.
 const HS_MSG_LEN: usize = 32 + 16;
@@ -160,9 +166,20 @@ pub struct RelayDescriptor {
     pub operator: String,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
+    /// Whether the relay says it is reachable by a direct (not relay-capped)
+    /// connection, so clients can prefer it for guard and middle hops and
+    /// keep circuits off capped `/p2p-circuit` links. Advisory, and only
+    /// carried by a v2 descriptor; a v1 descriptor is read as `false`
+    /// ("unknown"), never a claim of unreachability.
+    pub reachable: bool,
 }
 
 impl RelayDescriptor {
+    /// Whether this relay advertised direct reachability (v2 only).
+    pub fn reachable(&self) -> bool {
+        self.reachable
+    }
+
     fn check(&self) -> Result<()> {
         validate_peer_id(&self.peer_id)?;
         ensure!(self.operator.len() <= MAX_OPERATOR, "Scallion operator label too long");
@@ -186,11 +203,23 @@ impl RelayDescriptor {
         Ok(())
     }
 
+    /// The v1 body: unchanged from format 1, so existing descriptors and
+    /// their signatures encode byte for byte as before and carry no
+    /// reachability claim.
     fn encode(&self) -> Result<Vec<u8>> {
+        self.encode_version(DESCRIPTOR_VERSION)
+    }
+
+    /// The v2 body: the v1 fields plus a trailing `reachable` byte.
+    fn encode_v2(&self) -> Result<Vec<u8>> {
+        self.encode_version(DESCRIPTOR_VERSION_2)
+    }
+
+    fn encode_version(&self, version: u8) -> Result<Vec<u8>> {
         self.check()?;
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(DESCRIPTOR_MAGIC);
-        out.push(DESCRIPTOR_VERSION);
+        out.push(version);
         out.push(self.peer_id.len() as u8);
         out.extend_from_slice(self.peer_id.as_bytes());
         out.extend_from_slice(&self.noise_static);
@@ -203,6 +232,9 @@ impl RelayDescriptor {
         out.extend_from_slice(self.operator.as_bytes());
         out.extend_from_slice(&self.issued_at_ms.to_be_bytes());
         out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+        if version >= DESCRIPTOR_VERSION_2 {
+            out.push(self.reachable as u8);
+        }
         Ok(out)
     }
 
@@ -210,7 +242,11 @@ impl RelayDescriptor {
         ensure!(bytes.len() <= MAX_DESCRIPTOR_BYTES, "Scallion descriptor too large");
         let mut r = Reader::new(bytes);
         ensure!(r.take(4)? == DESCRIPTOR_MAGIC, "not a Scallion relay descriptor");
-        ensure!(r.u8()? == DESCRIPTOR_VERSION, "unsupported Scallion descriptor version");
+        let version = r.u8()?;
+        ensure!(
+            version == DESCRIPTOR_VERSION || version == DESCRIPTOR_VERSION_2,
+            "unsupported Scallion descriptor version"
+        );
         let peer_len = r.u8()? as usize;
         let peer_id = std::str::from_utf8(r.take(peer_len)?)
             .map_err(|_| anyhow!("Scallion descriptor peer id is not UTF-8"))?
@@ -228,9 +264,21 @@ impl RelayDescriptor {
             .to_string();
         let issued_at_ms = r.u64()?;
         let expires_at_ms = r.u64()?;
+        // v2 carries one more byte; v1 carries none and reads as "unknown".
+        // `finish` still rejects any extra bytes beyond what the version
+        // defines, so a padded body is refused.
+        let reachable = if version >= DESCRIPTOR_VERSION_2 { r.u8()? != 0 } else { false };
         r.finish()?;
-        let descriptor =
-            Self { peer_id, noise_static, roles, exit_ports, operator, issued_at_ms, expires_at_ms };
+        let descriptor = Self {
+            peer_id,
+            noise_static,
+            roles,
+            exit_ports,
+            operator,
+            issued_at_ms,
+            expires_at_ms,
+            reachable,
+        };
         descriptor.check()?;
         Ok(descriptor)
     }
@@ -238,11 +286,21 @@ impl RelayDescriptor {
     /// Sign with the relay's libp2p identity. The identity must be the one
     /// `peer_id` names, and the Noise key must be this relay's own.
     pub fn sign(&self, identity: &Keypair) -> Result<SignedRelayDescriptor> {
+        self.sign_body(identity, self.encode()?)
+    }
+
+    /// Sign the v2 body (with the reachability byte). A participating node
+    /// publishes this alongside [`Self::sign`] so peers on either version
+    /// have a descriptor they can verify.
+    pub fn sign_v2(&self, identity: &Keypair) -> Result<SignedRelayDescriptor> {
+        self.sign_body(identity, self.encode_v2()?)
+    }
+
+    fn sign_body(&self, identity: &Keypair, body: Vec<u8>) -> Result<SignedRelayDescriptor> {
         ensure!(
             identity.public().to_peer_id().to_string() == self.peer_id,
             "Scallion descriptor peer id does not match the signing identity"
         );
-        let body = self.encode()?;
         let signature = identity
             .sign(&signing_input(&body))
             .map_err(|e| anyhow!("sign Scallion descriptor: {e}"))?;
@@ -371,6 +429,12 @@ impl VerifiedRelay {
 
     pub fn expires_at_ms(&self) -> u64 {
         self.descriptor.expires_at_ms
+    }
+
+    /// Whether the relay advertised direct reachability (v2 descriptors
+    /// only; a v1 descriptor reads as `false`). Advisory.
+    pub fn reachable(&self) -> bool {
+        self.descriptor.reachable
     }
 }
 
@@ -1383,6 +1447,7 @@ mod tests {
             operator: "test-operator".to_string(),
             issued_at_ms: NOW - 1000,
             expires_at_ms: NOW + 3_600_000,
+            reachable: false,
         }
     }
 
@@ -1501,6 +1566,59 @@ mod tests {
         assert_eq!(verified.exit_ports(), &[443]);
         assert!(verified.roles().exit && !verified.roles().guard);
         assert_eq!(verified.operator(), "test-operator");
+    }
+
+    #[test]
+    fn descriptor_v2_reachability_roundtrips_and_v1_stays_compatible() {
+        let identity = Keypair::generate_ed25519();
+        let key = RelayStaticKey::generate();
+        let mut d = descriptor(&identity, &key, MIDDLE);
+        d.reachable = true;
+
+        // v1 body is byte-for-byte the old format: version 1, no trailing
+        // reachability byte, and it reads back as "unknown" (false).
+        let body_v1 = d.encode().unwrap();
+        assert_eq!(body_v1[4], DESCRIPTOR_VERSION);
+        let from_v1 = RelayDescriptor::decode(&body_v1).unwrap();
+        assert!(!from_v1.reachable, "a v1 descriptor carries no reachability claim");
+
+        // v2 body is the v1 body plus one reachability byte; it round-trips.
+        let body_v2 = d.encode_v2().unwrap();
+        assert_eq!(body_v2[4], DESCRIPTOR_VERSION_2);
+        assert_eq!(body_v2.len(), body_v1.len() + 1);
+        assert_eq!(*body_v2.last().unwrap(), 1, "reachable encodes as 1");
+        // Only the version byte (offset 4) and the extra trailing byte
+        // differ; everything between is identical.
+        assert_eq!(&body_v2[..4], &body_v1[..4], "same magic");
+        assert_eq!(&body_v2[5..body_v1.len()], &body_v1[5..], "same body after the version byte");
+        assert!(RelayDescriptor::decode(&body_v2).unwrap().reachable);
+
+        let mut unreachable = d.clone();
+        unreachable.reachable = false;
+        assert!(!RelayDescriptor::decode(&unreachable.encode_v2().unwrap()).unwrap().reachable);
+
+        // Dual publish: the same content signs as both v1 and v2, and each
+        // verifies on its own. v1 verifies reachable=false, v2 reachable=true.
+        let signed_v1 = d.sign(&identity).unwrap();
+        let signed_v2 = d.sign_v2(&identity).unwrap();
+        assert!(!signed_v1.verify(NOW).unwrap().reachable());
+        assert!(signed_v2.verify(NOW).unwrap().reachable());
+        // Each survives the signed-envelope round trip.
+        assert!(
+            SignedRelayDescriptor::decode(&signed_v2.encode())
+                .unwrap()
+                .verify(NOW)
+                .unwrap()
+                .reachable()
+        );
+
+        // An unknown version is refused, and a padded v2 body is refused.
+        let mut v3 = body_v2.clone();
+        v3[4] = 3;
+        assert!(RelayDescriptor::decode(&v3).is_err());
+        let mut padded = body_v2.clone();
+        padded.push(0);
+        assert!(RelayDescriptor::decode(&padded).is_err());
     }
 
     #[test]
