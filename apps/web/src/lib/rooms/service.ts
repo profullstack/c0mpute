@@ -210,6 +210,7 @@ export function createRoomService(d: RoomServiceDeps) {
       org: { id: room.org_id, name: org?.name ?? "" },
       role: room.role ?? null,
       reply_mode: room.reply_mode,
+      topic: room.topic,
       agents: room.agents.map((a) => ({ id: a.id, name: a.name, about: a.about, available: d.available(a), on_call: onCall(a) })),
       members: members.map((m) => ({ user_id: m.user_id, name: m.name, role: m.role })),
       team: { id: room.org_id, name: org?.name ?? "", members: teamRole.length, not_in_room: outside.map((m) => ({ user_id: m.user_id, name: m.name })) },
@@ -230,7 +231,7 @@ export function createRoomService(d: RoomServiceDeps) {
       const [lines, members, size] = await Promise.all([d.store.context(room.id, CONTEXT_MESSAGES), d.store.members(room.id), teamSize(room.org_id)]);
       const people = members.map((m) => cleanName(m.name, 60)).filter(Boolean);
       const opened_by = cleanName(members.find((m) => m.user_id === room.created_by)?.name, 60) || null;
-      const out = await d.generate(agent, promptFor(agent, { name: room.name, people, agents: room.agents, spoken: o.spoken, opened_by }, lines), asker, { maxTokens: ANSWER_MAX_TOKENS });
+      const out = await d.generate(agent, promptFor(agent, { name: room.name, people, agents: room.agents, spoken: o.spoken, opened_by, topic: room.topic }, lines), asker, { maxTokens: ANSWER_MAX_TOKENS });
       // Its own words only: a model that also wrote lines for the others does not get to speak for them.
       const text = ownWords(agent, out.text, [...room.agents.map((a) => a.name), ...people]);
       if (!text) throw new Error("the model returned nothing");
@@ -404,10 +405,11 @@ export function createRoomService(d: RoomServiceDeps) {
       if (b.agents !== undefined && (!Array.isArray(b.agents) || b.agents.some((x) => typeof x !== "string"))) throw bad("agents: a list of participant ids");
       if (b.reply_mode !== undefined && b.reply_mode !== "always" && b.reply_mode !== "mention") throw bad('reply_mode: "always" or "mention"');
       if (b.name !== undefined && typeof b.name !== "string") throw bad("name: a string");
+      if (b.topic !== undefined && typeof b.topic !== "string") throw bad("topic: a string");
       const cur = await member(user, roomId);
       // Only what is being added is checked, so a room keeps a participant that went away later.
       if (Array.isArray(b.agents)) checkAgents((b.agents as string[]).filter((x) => !cur.agents.some((a) => a.id === x)));
-      const room = await d.store.update(user.id, roomId, { name: b.name as string | undefined, reply_mode: b.reply_mode as ReplyMode | undefined, agents: b.agents as string[] | undefined });
+      const room = await d.store.update(user.id, roomId, { name: b.name as string | undefined, reply_mode: b.reply_mode as ReplyMode | undefined, agents: b.agents as string[] | undefined, topic: b.topic as string | undefined });
       return view({ ...room, role: "owner" });
     },
 
@@ -512,6 +514,33 @@ export function createRoomService(d: RoomServiceDeps) {
       if (!text) throw bad("content: what to say");
       if (text.length > MAX_MESSAGE_CHARS) throw bad(`content: at most ${MAX_MESSAGE_CHARS} characters`);
       const room = await member(user, roomId);
+
+      // /topic [text]: set (or, with no text, show) the room topic. Any member
+      // may set it; it changes the room, posts a notice, and the AIs do not answer.
+      const topicCmd = text.match(/^\/topic(?:\s+([\s\S]*))?$/i);
+      if (topicCmd) {
+        const arg = (topicCmd[1] ?? "").trim();
+        if (!arg) {
+          const msg = await d.store.post(roomId, {
+            kind: "system",
+            author_id: "system",
+            author_name: "c0mpute",
+            content: room.topic ? `Topic: ${room.topic}` : "No topic set. Type /topic <text> to set one.",
+            meta: { topic_show: true },
+          });
+          return { message: msg, pending: [], notice: null };
+        }
+        const updated = await d.store.setTopic(roomId, arg);
+        const msg = await d.store.post(roomId, {
+          kind: "system",
+          author_id: "system",
+          author_name: "c0mpute",
+          content: `${display(user)} set the topic: ${updated.topic}`,
+          meta: { topic: updated.topic },
+        });
+        return { message: msg, pending: [], notice: null };
+      }
+
       const who = responders(room.agents, text, room.reply_mode);
       const message = await d.store.post(roomId, { kind: "user", author_id: user.id, author_name: display(user), content: text });
 

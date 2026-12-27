@@ -233,6 +233,19 @@ describe("rooms", () => {
     expect(charges.length).toBe(1);
   });
 
+  test("/topic sets and shows the room topic without waking the models", async () => {
+    const { svc, drain, charges } = setup();
+    const room = await svc.create(john, { name: "Launch" });
+    const set = await svc.post(john, room.id, { content: "/topic read c0mpute.com/book" });
+    expect(set.pending).toEqual([]);
+    expect(set.message.content).toBe("John Smith set the topic: read c0mpute.com/book");
+    expect((await svc.get(john, room.id)).topic).toBe("read c0mpute.com/book");
+    const show = await svc.post(john, room.id, { content: "/topic" });
+    expect(show.message.content).toBe("Topic: read c0mpute.com/book");
+    await drain();
+    expect(charges.length).toBe(0);
+  });
+
   test("an empty balance posts the message but no model answers; a failed charge hides the answer", async () => {
     const a = setup({ balance: 20 });
     const room = await a.svc.create(john, { name: "Launch", agents: PAIR });

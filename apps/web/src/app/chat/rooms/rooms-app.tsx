@@ -20,6 +20,7 @@ type Room = {
   org: { id: string; name: string };
   role: "owner" | "member" | null;
   reply_mode: "always" | "mention";
+  topic?: string;
   agents: Agent[];
   members: { user_id: string; name: string | null; role: string }[];
   team?: { id: string; name: string; members: number; not_in_room: { user_id: string; name: string | null }[] };
@@ -378,6 +379,8 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
                 {room.members.map((m) => m.name || "someone").join(", ")} · {room.agents.map((a) => a.name).join(", ") || "no AI participants"} ·{" "}
                 {room.reply_mode === "always" ? "the models answer every message" : "the models answer when @mentioned"}
                 {room.pricing.multiplier > 1 ? ` · team of ${room.pricing.team_members}: usage costs ${room.pricing.multiplier}x` : ""}
+                {" · "}
+                {"type /topic <text> to set the room topic"}
               </p>
               <div className="flex flex-wrap gap-2">
                 <button className={btn} onClick={() => setPanel(panel === "invite" ? "none" : "invite")}>
@@ -440,6 +443,12 @@ export function RoomsApp({ initialRoom }: { initialRoom: string | null }) {
                 stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
               }}
             >
+              {room.topic ? (
+                <div className="sticky top-0 z-10 bg-[var(--color-bg)] border-b border-[var(--color-accent-dim)] pt-1 pb-2 text-xs leading-5">
+                  <span className="comment uppercase tracking-wide">topic</span>{" "}
+                  <span className="accent break-words">{room.topic}</span>
+                </div>
+              ) : null}
               {msgs.map((m) =>
                 m.kind === "system" ? (
                   <p key={m.id} className="comment text-xs leading-5">
