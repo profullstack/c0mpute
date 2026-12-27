@@ -23,6 +23,7 @@ export const ROOM_SCHEMA = [
      created_by TEXT NOT NULL,
      reply_mode TEXT NOT NULL DEFAULT 'always',
      agents     TEXT NOT NULL DEFAULT '[]',
+     topic      TEXT NOT NULL DEFAULT '',
      call       TEXT,
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL
@@ -59,6 +60,7 @@ export const MAX_ROOMS_PER_ORG = 200;
 export const MAX_ROOM_MEMBERS = 50;
 export const MAX_ROOM_AGENTS = 4;
 export const MAX_MESSAGE_CHARS = 16_000;
+export const MAX_TOPIC_CHARS = 280;
 export const MAX_MESSAGES_PER_ROOM = 20_000;
 export const PAGE = 200;
 
@@ -91,6 +93,7 @@ export type Room = {
   created_by: string;
   reply_mode: ReplyMode;
   agents: RoomAgent[];
+  topic: string;
   call: RoomCall | null;
   created_at: string;
   updated_at: string;
@@ -145,10 +148,22 @@ function roomRow(r: Row): Room {
     created_by: String(r.created_by),
     reply_mode: r.reply_mode === "mention" ? "mention" : "always",
     agents,
+    topic: typeof r.topic === "string" ? r.topic : "",
     call: call && typeof call === "object" && typeof call.code === "string" ? call : null,
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
   };
+}
+
+/** A room topic: one line, control chars stripped, capped. Empty string clears it. */
+export function cleanTopic(v: unknown): string {
+  return typeof v === "string"
+    ? v
+        .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, MAX_TOPIC_CHARS)
+    : "";
 }
 
 /** One clean line for a room or author name. */
@@ -168,6 +183,13 @@ export function createRoomStore(sql: Sql, opts: { key: Buffer | null; now?: () =
   const init = () =>
     (ready ??= (async () => {
       for (const s of ROOM_SCHEMA) await sql.run(s);
+      // Add columns to tables created before they existed. ADD COLUMN throws
+      // "duplicate column" once the column is there, which is the normal case.
+      try {
+        await sql.run(`ALTER TABLE chat_rooms ADD COLUMN topic TEXT NOT NULL DEFAULT ''`);
+      } catch (e) {
+        if (!/duplicate column/i.test(e instanceof Error ? e.message : String(e))) throw e;
+      }
     })().catch((e) => {
       ready = null;
       throw e;
@@ -272,13 +294,21 @@ export function createRoomStore(sql: Sql, opts: { key: Buffer | null; now?: () =
       return (await roomById(id))!;
     },
 
-    /** Rename, change who answers, or change the AI participants (room owner only). */
-    async update(userId: string, roomId: string, patch: { name?: string; reply_mode?: ReplyMode; agents?: string[] }): Promise<Room> {
+    /** Set (or clear, with "") a room's topic. Any member may do this — it is the /topic command. */
+    async setTopic(roomId: string, topic: string): Promise<Room> {
+      await init();
+      await sql.run(`UPDATE chat_rooms SET topic = ?, updated_at = ? WHERE id = ?`, [cleanTopic(topic), iso(), roomId]);
+      return (await roomById(roomId))!;
+    },
+
+    /** Rename, change who answers, change the AI participants, or set the topic (room owner only). */
+    async update(userId: string, roomId: string, patch: { name?: string; reply_mode?: ReplyMode; agents?: string[]; topic?: string }): Promise<Room> {
       await init();
       const room = await this.room(userId, roomId);
       if (room.role !== "owner") throw new RoomError(403, "forbidden", "only the person who made the room can change it");
       const name = patch.name !== undefined ? cleanName(patch.name) : room.name;
       if (!name) throw new RoomError(400, "invalid_request", "name: 1 to 80 characters");
+      const topic = patch.topic !== undefined ? cleanTopic(patch.topic) : room.topic;
       let ids = room.agents.map((a) => a.id);
       if (patch.agents !== undefined) {
         ids = [...new Set(patch.agents)];
@@ -287,7 +317,7 @@ export function createRoomStore(sql: Sql, opts: { key: Buffer | null; now?: () =
         if (unknown) throw new RoomError(400, "invalid_request", `no such AI participant: ${unknown}`);
       }
       const mode = patch.reply_mode === "mention" || patch.reply_mode === "always" ? patch.reply_mode : room.reply_mode;
-      await sql.run(`UPDATE chat_rooms SET name = ?, reply_mode = ?, agents = ?, updated_at = ? WHERE id = ?`, [name, mode, JSON.stringify(ids), iso(), roomId]);
+      await sql.run(`UPDATE chat_rooms SET name = ?, reply_mode = ?, agents = ?, topic = ?, updated_at = ? WHERE id = ?`, [name, mode, JSON.stringify(ids), topic, iso(), roomId]);
       return (await roomById(roomId))!;
     },
 
