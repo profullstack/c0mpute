@@ -832,6 +832,15 @@ impl Libp2pNetwork {
         descriptor.sign(&self.keypair)
     }
 
+    /// Sign the v2 form of a Scallion relay descriptor (carrying the
+    /// reachability byte), for dual publish alongside [`Self::sign_relay_descriptor`].
+    pub fn sign_relay_descriptor_v2(
+        &self,
+        descriptor: &crate::scallion_handshake::RelayDescriptor,
+    ) -> Result<crate::scallion_handshake::SignedRelayDescriptor> {
+        descriptor.sign_v2(&self.keypair)
+    }
+
     /// Sign a Scallion relay family declaration with this node's identity
     /// key. Fails unless the declaration names this node's peer id.
     pub fn sign_relay_family(

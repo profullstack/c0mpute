@@ -143,6 +143,9 @@ impl Participation {
             operator: operator.to_string(),
             issued_at_ms: now_ms,
             expires_at_ms: now_ms.saturating_add(DESCRIPTOR_LIFETIME_MS),
+            // The builder does not know the node's reachability; the publish
+            // path sets it before signing a v2 descriptor.
+            reachable: false,
         })
     }
 }

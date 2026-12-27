@@ -99,6 +99,31 @@ only to its guard and to DHT peers (connecting to every relay would show
 each one the client's address), so address separation mostly keeps the
 guard's network off the other hops.
 
+### Descriptor v2: reachability (dual publish)
+
+A descriptor has two formats. v1 (`SC1D | version=1 | ...`) is unchanged, so
+every existing descriptor and signature is byte for byte as before. v2 adds a
+trailing `reachable` byte: whether the relay has a direct (not `/p2p-circuit`
+relay-capped) external address. A participating node signs **both** from the
+same content and puts them in its ad as `hardware.scallion.descriptor` (v1)
+and `hardware.scallion.descriptor_v2` (v2), so a peer on either version has
+one it can verify — older nodes read only `descriptor`, newer nodes prefer
+`descriptor_v2`. A v1 descriptor carries no reachability claim and is read as
+`false` ("unknown"), never a claim of being unreachable. The reachability a
+node advertises comes from whether it currently has a direct external
+address, refreshed each time it re-advertises.
+
+**How the client uses it.** Reachability is a **self-declared, unverified**
+claim, so the planner uses it only as a tiebreaker: among routes of equal
+estimated cost, one whose middle and exit both advertise reachability sorts
+ahead of one that does not. It never makes a relay eligible or ineligible and
+never overrides measured cost, so a false or absent claim cannot stop a
+circuit being built or override a genuinely faster path. The intent is to
+keep circuits off capped relayed hops, which is what cut downloads mid-stream
+in issue #1008; whether to weight it more strongly than a tiebreaker is left
+to the independent review and multi-host measurement that must come before
+any anonymity claim.
+
 ## Environment
 
 For a fleet that does not want to edit a file on every box:

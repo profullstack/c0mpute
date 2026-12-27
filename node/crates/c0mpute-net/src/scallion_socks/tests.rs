@@ -489,6 +489,7 @@ fn relay(roles: RelayRoles, exit_ports: Vec<u16>, operator: &str) -> VerifiedRel
         operator: operator.to_string(),
         issued_at_ms: now - 1000,
         expires_at_ms: now + 3_600_000,
+        reachable: false,
     }
     .sign(&id)
     .unwrap()

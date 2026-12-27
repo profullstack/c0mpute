@@ -32,6 +32,13 @@ pub struct RelayCandidate {
     pub can_exit: bool,
     /// A node must explicitly opt in to carrying egress traffic.
     pub exit_opt_in: bool,
+    /// Whether the relay advertised direct reachability (v2 descriptor). A
+    /// self-declared claim, NOT verified, so it is used only as a ranking
+    /// tiebreaker: among routes of equal estimated cost, those whose middle
+    /// and exit are reachable come first, to keep traffic off capped relayed
+    /// links. It never makes a relay eligible or ineligible, so a false or
+    /// absent claim cannot stop a circuit from being built.
+    pub reachable: bool,
 }
 
 /// Latency/loss for one directed edge (client -> guard, guard -> middle, etc).
@@ -158,6 +165,8 @@ pub fn rank_routes_with(
         .filter(|r| fresh(now_ms, r.last_seen_ms, max_age_ms))
         .filter(|r| r.capacity_kbps > 0 && r.capacity_kbps >= min_bandwidth_kbps)
         .collect();
+    // Self-declared reachability, used only as a tiebreaker below.
+    let reachable: HashMap<&str, bool> = eligible.iter().map(|r| (r.peer_id.as_str(), r.reachable)).collect();
     let Some(guard) = eligible.iter().copied().find(|r| r.peer_id == pinned_guard && r.can_guard) else {
         return Vec::new();
     };
@@ -206,9 +215,23 @@ pub fn rank_routes_with(
             });
         }
     }
+    // Cost first. Reachability is only a tiebreaker among routes of equal
+    // estimated cost: a route whose middle and exit both advertise direct
+    // reachability sorts ahead of an equal-cost one that does not, which
+    // keeps circuits off capped relayed links without letting a self-
+    // declared flag override measured speed. The guard is pinned, so only
+    // middle and exit vary here.
+    let unreachable_hops = |m: &str, e: &str| {
+        u8::from(!reachable.get(m).copied().unwrap_or(false))
+            + u8::from(!reachable.get(e).copied().unwrap_or(false))
+    };
     routes.sort_by(|a, b| {
-        (a.estimated_ms, &a.middle, &a.exit)
-            .cmp(&(b.estimated_ms, &b.middle, &b.exit))
+        (a.estimated_ms, unreachable_hops(&a.middle, &a.exit), &a.middle, &a.exit).cmp(&(
+            b.estimated_ms,
+            unreachable_hops(&b.middle, &b.exit),
+            &b.middle,
+            &b.exit,
+        ))
     });
     routes
 }
@@ -334,6 +357,7 @@ mod tests {
             asn, last_seen_ms: 900, capacity_kbps: bandwidth,
             can_guard: roles.0, can_middle: roles.1, can_exit: roles.2,
             exit_opt_in: roles.2,
+            reachable: false,
         }
     }
 
@@ -371,6 +395,43 @@ mod tests {
         assert_eq!((routes[0].guard.as_str(), routes[0].middle.as_str(), routes[0].exit.as_str()),
             ("guard", "middle1", "exit1"));
         assert_eq!(routes[0].estimated_ms, 60);
+    }
+
+    #[test]
+    fn reachability_breaks_ties_but_never_filters_or_overrides_cost() {
+        // Two middles of identical cost and distinct operators.
+        let mut nodes = vec![
+            relay("guard", "op-g", 1, (true, false, false), 100_000),
+            relay("m-aaa", "op-a", 2, (false, true, false), 100_000),
+            relay("m-bbb", "op-b", 3, (false, true, false), 100_000),
+            relay("exit", "op-e", 4, (false, false, true), 100_000),
+        ];
+        let base = vec![
+            edge(CLIENT, "guard", 20),
+            edge("guard", "m-aaa", 20),
+            edge("guard", "m-bbb", 20),
+            edge("m-aaa", "exit", 20),
+            edge("m-bbb", "exit", 20),
+        ];
+
+        // With no reachability claim, the alphabetical tiebreak wins: m-aaa.
+        let routes = rank_routes_with(Diversity::DeclaredOperator, "guard", &nodes, &base, 1_000, 200, 0, 10);
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].middle, "m-aaa");
+
+        // Mark the alphabetically-later middle reachable: it now wins the
+        // equal-cost tie, and the unreachable one is still selectable.
+        nodes[2].reachable = true; // m-bbb
+        let routes = rank_routes_with(Diversity::DeclaredOperator, "guard", &nodes, &base, 1_000, 200, 0, 10);
+        assert_eq!(routes[0].middle, "m-bbb", "a reachable middle wins an equal-cost tie");
+        assert!(routes.iter().any(|r| r.middle == "m-aaa"), "the unreachable middle is never filtered out");
+
+        // Reachability is only a tiebreaker: a faster unreachable middle
+        // still beats a slower reachable one.
+        let mut slow = base.clone();
+        slow.push(LinkSample { from: "guard".into(), to: "m-bbb".into(), rtt_ms: 500, loss_ppm: 0, measured_at_ms: 975 });
+        let routes = rank_routes_with(Diversity::DeclaredOperator, "guard", &nodes, &slow, 1_000, 200, 0, 10);
+        assert_eq!(routes[0].middle, "m-aaa", "measured cost still wins over a reachability claim");
     }
 
     #[test]

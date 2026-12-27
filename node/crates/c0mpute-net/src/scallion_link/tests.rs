@@ -146,6 +146,7 @@ fn describe_ports(net: &Libp2pNetwork, key: &RelayStaticKey, roles: RelayRoles, 
         operator: String::new(),
         issued_at_ms: now - 1000,
         expires_at_ms: now + 3_600_000,
+        reachable: false,
     };
     net.sign_relay_descriptor(&descriptor).unwrap().verify(now).unwrap()
 }
