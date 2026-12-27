@@ -101,6 +101,20 @@ print('  updated', '$f')
 "
 done
 
+# Refresh Cargo.lock so the workspace crates' new version is recorded. CI
+# builds and tests with `--locked`, so a stale lock (lock still on the old
+# version) fails the whole release. This is resolution only, not a build: no
+# target/ dir, so it is safe to run anywhere.
+if command -v cargo >/dev/null 2>&1; then
+  if cargo update --workspace --offline >/dev/null 2>&1 || cargo update --workspace >/dev/null 2>&1; then
+    echo "  updated Cargo.lock"
+  else
+    echo "  ! could not refresh Cargo.lock automatically — run 'cargo update --workspace' before tagging" >&2
+  fi
+else
+  echo "  ! cargo not found — run 'cargo update --workspace' before tagging so CI's --locked build passes" >&2
+fi
+
 echo
 echo "→ bumped to $NEW"
 echo "next: git diff && git commit -am \"bump v$NEW\" && git tag v$NEW && git push origin master --tags"

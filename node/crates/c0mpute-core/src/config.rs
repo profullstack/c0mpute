@@ -529,6 +529,12 @@ pub fn default_roles() -> Vec<Role> {
         // Model host (DIP 0058): starts only where the box can hold it (8 GB
         // RAM, disk, Python); `[models] enabled = false` / C0MPUTE_MODELS=0 opts out.
         Role::ModelHost,
+        // Distributed builds / CI (replaces GitHub Actions): advertises only
+        // where the docker + buildx start-up probe passed, and stays closed to
+        // buyers until the operator trusts one (`c0mpute containers allow`), so
+        // a node without docker is a no-op. On by default; drop it from `roles`
+        // to opt out.
+        Role::Containers,
     ]
 }
 
