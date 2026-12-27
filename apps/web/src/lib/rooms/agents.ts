@@ -23,10 +23,10 @@ export type RoomAgent = {
 };
 
 export const ROOM_AGENTS: RoomAgent[] = [
-  { id: "chatgpt", name: "ChatGPT", provider: "openai", model: "gpt-5", aliases: ["gpt", "openai"], about: "OpenAI GPT-5", heard: "chat ?g ?p ?t|\\bg ?p ?t\\b|chat gbt" },
+  { id: "chatgpt", name: "ChatGPT", provider: "openai", model: "gpt-5.5", aliases: ["gpt", "openai"], about: "OpenAI GPT-5.5", heard: "chat ?g ?p ?t|\\bg ?p ?t\\b|chat gbt" },
   { id: "claude", name: "Claude", provider: "anthropic", model: "claude-sonnet-5-5", aliases: ["anthropic", "sonnet"], about: "Anthropic Claude Sonnet 5.5", heard: "\\bclaude?\\b|\\bclod\\b|\\bklaud\\b" },
   { id: "claude-opus", name: "Claude Opus", provider: "anthropic", model: "claude-opus-5-5", aliases: ["opus"], about: "Anthropic Claude Opus 5.5, the deepest and the dearest", heard: "\\bopus\\b" },
-  { id: "chatgpt-mini", name: "ChatGPT mini", provider: "openai", model: "gpt-5-mini", aliases: ["mini"], about: "OpenAI GPT-5 mini, quick and cheap", heard: "\\bmini\\b" },
+  { id: "chatgpt-mini", name: "ChatGPT mini", provider: "openai", model: "gpt-5.4-mini", aliases: ["mini"], about: "OpenAI GPT-5.4 mini, quick and cheap", heard: "\\bmini\\b" },
   { id: "c0mpute", name: "c0mpute", provider: "c0mpute", model: "auto", aliases: ["open", "c0"], about: "An open model on the c0mpute network", heard: "\\bcompute\\b" },
 ];
 
