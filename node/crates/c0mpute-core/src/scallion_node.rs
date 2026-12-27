@@ -404,6 +404,12 @@ fn roles_line(resolved: &Resolved) -> String {
 
 struct Current {
     b64: String,
+    /// The v2 descriptor (with the reachability byte), base64, published
+    /// alongside the v1 one for dual publish.
+    b64_v2: String,
+    /// The reachability the cached descriptor was signed with, so a change
+    /// forces a fresh signature before the descriptor nears expiry.
+    reachable: bool,
     /// The signed family declaration, base64, when this node declares one.
     family_b64: Option<String>,
     expires_at_ms: u64,
@@ -580,6 +586,9 @@ pub fn relay_stats_json() -> Option<Value> {
 /// declaration, base64, and whether this node carries circuits.
 struct AdParts {
     descriptor: String,
+    /// The v2 descriptor, base64, carried next to the v1 one so a peer on
+    /// either version has one it can verify (dual publish).
+    descriptor_v2: Option<String>,
     family: Option<String>,
     carry: bool,
 }
@@ -587,7 +596,7 @@ struct AdParts {
 /// This node's ad parts for an ad published at `now_ms`. The same
 /// descriptor (and family declaration) is reused until it nears expiry,
 /// then fresh ones are signed.
-fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<AdParts> {
+fn current_descriptor(net: &Libp2pNetwork, now_ms: u64, reachable: bool) -> Option<AdParts> {
     let mut guard = LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     let local = guard.as_mut()?;
     // Another network in this process (tests run several) is not this node.
@@ -595,9 +604,15 @@ fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<AdParts> {
         return None;
     }
     if let Some(c) = &local.current
+        && c.reachable == reachable
         && c.expires_at_ms.saturating_sub(now_ms) > DESCRIPTOR_REFRESH_BEFORE_MS
     {
-        return Some(AdParts { descriptor: c.b64.clone(), family: c.family_b64.clone(), carry: local.carry });
+        return Some(AdParts {
+            descriptor: c.b64.clone(),
+            descriptor_v2: Some(c.b64_v2.clone()),
+            family: c.family_b64.clone(),
+            carry: local.carry,
+        });
     }
     let family_b64 = if local.family.is_empty() {
         None
@@ -612,49 +627,69 @@ fn current_descriptor(net: &Libp2pNetwork, now_ms: u64) -> Option<AdParts> {
             }
         }
     };
-    let descriptor = local.participation.descriptor(
+    let mut descriptor = local.participation.descriptor(
         &local.peer_id,
         local.key.public(),
         &local.operator,
         now_ms,
     )?;
-    match net.sign_relay_descriptor(&descriptor) {
-        Ok(signed) => {
+    descriptor.reachable = reachable;
+    // Dual publish: sign the same content as both v1 (unchanged format) and
+    // v2 (carries reachability). A peer on either version has one it can
+    // verify; a v2-aware peer reads the reachability claim.
+    match (net.sign_relay_descriptor(&descriptor), net.sign_relay_descriptor_v2(&descriptor)) {
+        (Ok(signed), Ok(signed_v2)) => {
             let b64 = B64.encode(signed.encode());
+            let b64_v2 = B64.encode(signed_v2.encode());
             local.current = Some(Current {
                 b64: b64.clone(),
+                b64_v2: b64_v2.clone(),
+                reachable,
                 family_b64: family_b64.clone(),
                 expires_at_ms: descriptor.expires_at_ms,
             });
             debug!(
                 expires_at_ms = descriptor.expires_at_ms,
-                "scallion: signed a fresh relay descriptor"
+                reachable, "scallion: signed a fresh relay descriptor (v1 + v2)"
             );
-            Some(AdParts { descriptor: b64, family: family_b64, carry: local.carry })
+            Some(AdParts { descriptor: b64, descriptor_v2: Some(b64_v2), family: family_b64, carry: local.carry })
         }
-        Err(e) => {
+        (Err(e), _) | (_, Err(e)) => {
             warn!(err = %format!("{e:#}"), "scallion: could not sign the relay descriptor");
             None
         }
     }
 }
 
+/// Whether this node has a direct (not relay-capped) external address, so it
+/// advertises itself reachable in its v2 descriptor. A node reachable only
+/// over a `/p2p-circuit` relay is not, since circuits through it hit the
+/// relay's byte and time caps (#1008).
+pub async fn node_reachable(net: &Libp2pNetwork) -> bool {
+    c0mpute_net::swarm::has_direct_external(&net.advertised_addrs().await)
+}
+
 /// The ad field for a signed, encoded descriptor. `carry`: this node runs
 /// the relay (the field is left out when it does not, as older nodes do).
 pub fn ad_value(encoded: &[u8], carry: bool) -> Value {
-    field(B64.encode(encoded), carry, None)
+    field(B64.encode(encoded), None, carry, None)
 }
 
 /// [`ad_value`] with a signed, encoded family declaration next to the
 /// descriptor.
 pub fn ad_value_with_family(encoded: &[u8], carry: bool, family: &[u8]) -> Value {
-    field(B64.encode(encoded), carry, Some(B64.encode(family)))
+    field(B64.encode(encoded), None, carry, Some(B64.encode(family)))
 }
 
-fn field(b64: String, carry: bool, family: Option<String>) -> Value {
+fn field(b64: String, b64_v2: Option<String>, carry: bool, family: Option<String>) -> Value {
     let mut v = json!({ "v": 1, "descriptor": b64 });
     if carry {
         v["carry"] = json!(true);
+    }
+    // The v2 descriptor rides next to the v1 one; older nodes read only
+    // "descriptor" and ignore this, newer nodes prefer it.
+    if let Some(d2) = b64_v2 {
+        v["descriptor_v2"] = json!(d2);
     }
     // Left out when there is none, as older nodes do; they ignore it when
     // present.
@@ -666,13 +701,16 @@ fn field(b64: String, carry: bool, family: Option<String>) -> Value {
 
 /// Put this node's descriptor into an outgoing ad's hardware blob, or make
 /// sure there is none when the node does not participate.
-pub fn attach(hardware: &mut Value, net: &Libp2pNetwork) {
+pub fn attach(hardware: &mut Value, net: &Libp2pNetwork, reachable: bool) {
     let Some(obj) = hardware.as_object_mut() else {
         return;
     };
-    match current_descriptor(net, unix_now_ms()) {
+    match current_descriptor(net, unix_now_ms(), reachable) {
         Some(parts) => {
-            obj.insert(AD_FIELD.to_string(), field(parts.descriptor, parts.carry, parts.family));
+            obj.insert(
+                AD_FIELD.to_string(),
+                field(parts.descriptor, parts.descriptor_v2, parts.carry, parts.family),
+            );
         }
         None => {
             obj.remove(AD_FIELD);
@@ -682,7 +720,13 @@ pub fn attach(hardware: &mut Value, net: &Libp2pNetwork) {
 
 /// The signed descriptor bytes in an ad's hardware blob, if it carries one.
 pub fn descriptor_from_hardware(hardware: &Value) -> Option<Vec<u8>> {
-    let raw = hardware.get(AD_FIELD)?.get("descriptor")?.as_str()?;
+    let f = hardware.get(AD_FIELD)?;
+    // Prefer the v2 descriptor (carries reachability) when the ad has one,
+    // falling back to v1. The decoder reads either version.
+    let raw = f
+        .get("descriptor_v2")
+        .and_then(Value::as_str)
+        .or_else(|| f.get("descriptor").and_then(Value::as_str))?;
     (raw.len() <= MAX_DESCRIPTOR_B64)
         .then(|| B64.decode(raw).ok())
         .flatten()
@@ -759,6 +803,7 @@ pub fn relay_json(record: &RelayRecord) -> Value {
         "operator": r.operator(),
         "family": record.family,
         "carry": record.carries,
+        "reachable": r.reachable(),
         "issued_at_ms": r.issued_at_ms(),
         "expires_at_ms": r.expires_at_ms(),
         "last_seen_ms": record.last_seen_ms,
@@ -858,6 +903,46 @@ mod tests {
             .sign(id)
             .unwrap()
             .encode()
+    }
+
+    fn signed_v2(id: &Keypair, p: &Participation, reachable: bool) -> Vec<u8> {
+        let peer = id.public().to_peer_id().to_string();
+        let mut d = p.descriptor(&peer, RelayStaticKey::generate().public(), "", NOW).unwrap();
+        d.reachable = reachable;
+        d.sign_v2(id).unwrap().encode()
+    }
+
+    #[test]
+    fn observe_prefers_the_v2_descriptor_and_keeps_its_reachability() {
+        let a = Keypair::generate_ed25519();
+        let a_peer = a.public().to_peer_id();
+        let p = Participation::relay_only();
+        let directory = RwLock::new(RelayDirectory::new());
+
+        // Dual-publish ad: both a v1 and a v2 descriptor, v2 saying reachable.
+        let v1 = signed(&a, &p);
+        let v2 = signed_v2(&a, &p, true);
+        let ad = json!({ AD_FIELD: {
+            "v": 1,
+            "descriptor": B64.encode(&v1),
+            "descriptor_v2": B64.encode(&v2),
+            "carry": true,
+        }});
+        observe(&directory, &a_peer, &ad, NOW);
+        let listed = directory.read().unwrap().list(NOW);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].relay.reachable(), "the v2 descriptor's reachability reached the directory");
+        assert_eq!(relay_json(&listed[0])["reachable"], json!(true));
+
+        // An old-style ad with only a v1 descriptor still ingests, as
+        // "unknown" (not reachable).
+        let b = Keypair::generate_ed25519();
+        let b_peer = b.public().to_peer_id();
+        let ad_v1 = json!({ AD_FIELD: { "v": 1, "descriptor": B64.encode(signed(&b, &p)) } });
+        observe(&directory, &b_peer, &ad_v1, NOW);
+        let listed = directory.read().unwrap().list(NOW);
+        let b_row = listed.iter().find(|r| r.relay.peer_id() == b_peer.to_string()).unwrap();
+        assert!(!b_row.relay.reachable(), "a v1-only ad carries no reachability claim");
     }
 
     #[test]

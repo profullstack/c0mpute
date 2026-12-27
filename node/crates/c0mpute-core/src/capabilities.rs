@@ -762,8 +762,11 @@ async fn advertise(
         last = tokio::time::Instant::now();
         let mut hw = with_instance(hardware.clone(), net.instance_id());
         // This node's signed Scallion relay descriptor, when it participates
-        // (`scallion_node::start`); re-signed there before it expires.
-        crate::scallion_node::attach(&mut hw, &net);
+        // (`scallion_node::start`); re-signed there before it expires. The
+        // reachability it advertises in its v2 descriptor comes from whether
+        // it currently has a direct (not relay-capped) external address.
+        let scallion_reachable = crate::scallion_node::node_reachable(&net).await;
+        crate::scallion_node::attach(&mut hw, &net, scallion_reachable);
         // How much this node seeds, when seeding is on (a summary; no node
         // reads another's).
         crate::seeding_node::attach(&mut hw);

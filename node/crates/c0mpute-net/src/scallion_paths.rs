@@ -1065,6 +1065,7 @@ impl PathPlanner {
                     can_middle: r.roles().middle,
                     can_exit: exit,
                     exit_opt_in: exit,
+                    reachable: r.reachable(),
                 }
             })
             .collect();
