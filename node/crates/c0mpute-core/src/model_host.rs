@@ -3980,7 +3980,8 @@ mod tests {
         if std::env::var_os("C0MPUTE_MODELS").is_none() {
             assert_eq!(gate_reason(&c, 16 * GIB, 100 * GIB), None);
             assert!(gate_reason(&c, 4 * GIB, 100 * GIB).unwrap().contains("RAM"));
-            assert!(gate_reason(&c, 16 * GIB, 5 * GIB).unwrap().contains("disk"));
+            // Below the 5 GB model-host free-disk floor: refused.
+            assert!(gate_reason(&c, 16 * GIB, 2 * GIB).unwrap().contains("disk"));
         }
         assert!(
             gate_reason(
