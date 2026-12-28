@@ -298,6 +298,55 @@ pub fn adopt(data_dir: &Path, mounts: &[Mount]) -> Option<Outcome> {
     Some(Outcome::Adopted { root, volume })
 }
 
+/// Bytes held under `dir` (regular files only, symlinks not followed).
+/// Best-effort: unreadable entries are skipped.
+fn dir_bytes(dir: &Path) -> u64 {
+    fn walk(dir: &Path, depth: usize, total: &mut u64) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if depth < 32 {
+                        walk(&e.path(), depth + 1, total);
+                    }
+                }
+                Ok(t) if t.is_file() => {
+                    if let Ok(m) = e.metadata() {
+                        *total += m.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut total = 0;
+    walk(dir, 0, &mut total);
+    total
+}
+
+/// A node that is not a storage provider must not keep shard data. Stale
+/// `shards/` left under the storage root by an earlier config, or by a
+/// reprovisioned rental that once stored, can fill a small disk and knock
+/// the node out of the job pool (the model host and job scratch both gate on
+/// free disk). Sweep it once at startup so disk is reclaimed with no operator
+/// action. Returns the bytes reclaimed, `0` when there was nothing to do.
+/// Only ever touches `shards/` — never hosted sites or any other role's data.
+pub fn reclaim_shards_if_no_storage(storage_root: &Path, storage_enabled: bool) -> u64 {
+    if storage_enabled {
+        return 0;
+    }
+    let shards = storage_root.join("shards");
+    if !shards.exists() {
+        return 0;
+    }
+    let freed = dir_bytes(&shards);
+    if let Err(e) = std::fs::remove_dir_all(&shards) {
+        tracing::warn!(error = %e, dir = %shards.display(), "could not sweep stale shards");
+        return 0;
+    }
+    freed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +518,29 @@ mod tests {
             assert!(matches!(out, Some(Outcome::NotWritable { .. })), "{out:?}");
             assert!(read_choice(data.path()).is_none());
         }
+    }
+
+    #[test]
+    fn a_non_storage_node_sweeps_stale_shards_but_keeps_them_when_storage_is_on() {
+        let root = tempfile::tempdir().unwrap();
+        let shards = root.path().join("shards/ab");
+        std::fs::create_dir_all(&shards).unwrap();
+        std::fs::write(shards.join("cd"), vec![0u8; 4096]).unwrap();
+        // A hosted site lives beside shards and must never be touched.
+        std::fs::create_dir_all(root.path().join("hosting/site")).unwrap();
+        std::fs::write(root.path().join("hosting/site/index.html"), b"keep").unwrap();
+
+        // Storage on: nothing is removed.
+        assert_eq!(reclaim_shards_if_no_storage(root.path(), true), 0);
+        assert!(root.path().join("shards").exists());
+
+        // Storage off: shards are swept and the bytes reported; hosting stays.
+        let freed = reclaim_shards_if_no_storage(root.path(), false);
+        assert!(freed >= 4096, "reported {freed} bytes freed");
+        assert!(!root.path().join("shards").exists(), "shards removed");
+        assert!(root.path().join("hosting/site/index.html").exists(), "hosting untouched");
+
+        // Idempotent: a second sweep with nothing to do returns 0.
+        assert_eq!(reclaim_shards_if_no_storage(root.path(), false), 0);
     }
 }

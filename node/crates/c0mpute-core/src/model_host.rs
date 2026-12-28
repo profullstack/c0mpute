@@ -822,9 +822,12 @@ fn default_true() -> bool {
 fn default_cache_max_gb() -> u64 {
     30
 }
-/// The 20 GB every node keeps free, and room for the Python runtime.
+/// The free disk the model host keeps in reserve, plus room for the Python
+/// runtime. A small GPU rental (storage and hosting off) only needs room for
+/// the weights it serves, so this is modest; a node with a big disk is free
+/// to raise it in `[models] min_free_disk_gb`.
 fn default_min_free_disk_gb() -> u64 {
-    24
+    5
 }
 fn default_min_ram_gb() -> u64 {
     8

@@ -144,6 +144,21 @@ impl Supervisor {
             store = %self.config.storage.root.display(),
             "supervisor up"
         );
+        // A node that does not provide storage must not keep shard data: stale
+        // shards from an earlier config or a reprovisioned rental can fill a
+        // small disk and drop the node out of the job pool. Reclaim it on
+        // startup, automatically, with no operator action.
+        let freed = crate::volumes::reclaim_shards_if_no_storage(
+            &self.config.storage.root,
+            self.config.storage_enabled(),
+        );
+        if freed > 0 {
+            info!(
+                freed_gib = freed / (1024 * 1024 * 1024),
+                "swept stale shards: this node is not a storage provider"
+            );
+        }
+
         // Every worker serves adult (18+) jobs; every generation runner still
         // runs the child-safety guard before a job (`content_policy`).
         crate::content_policy::set_worker_adult(true);
