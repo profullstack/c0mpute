@@ -49,6 +49,17 @@ fn load(
 }
 
 /// `git config c0mpute.public`: `Some(true)` makes a new repo public.
+/// What an accepted push means for copies right now. It used to say "the
+/// network keeps 3 copies" whatever the gateway answered, also for a repo
+/// that had one copy, or none a minute later (c0mpute#1032).
+fn held_note(holders: usize) -> String {
+    match holders {
+        0 => "the gateway has it; copies on other nodes follow (`c0mpute git ls` shows them)".into(),
+        1 => "1 node holds it now and the network copies it to 3 (`c0mpute git ls` shows them)".into(),
+        n => format!("{n} nodes hold it now (the network keeps 3 copies)"),
+    }
+}
+
 fn public_setting(local: &Local) -> Option<bool> {
     match local.git(&["config", "--bool", "c0mpute.public"]).ok()?.as_str() {
         "true" => Some(true),
@@ -161,11 +172,15 @@ fn serve(
             match pushed {
                 Ok(report) => {
                     if let Some(gw) = &report.gateway {
+                        // What is true now, not what is hoped for: the
+                        // gateway holds the version, and the copies on
+                        // other nodes come later (`c0mpute git ls`).
                         eprintln!(
-                            "c0mpute: {} is now version {} (site {}), accepted by {gw}; the network keeps 3 copies",
+                            "c0mpute: {} is now version {} (site {}), accepted by {gw}; {}",
                             super::url_for(&owner, &repo),
                             report.seq,
-                            report.site_id
+                            report.site_id,
+                            held_note(report.holders)
                         );
                     }
                     for (dst, r) in &report.results {

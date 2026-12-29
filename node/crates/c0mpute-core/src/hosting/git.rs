@@ -75,6 +75,19 @@ enum Current {
     Read(SiteRecord, SiteManifest, RepoDoc),
     /// Known by its record only: no node can serve it any more.
     Lost(SiteRecord),
+    /// Emptied by its owner (`c0mpute hosting rm --name git-<repo>`): a
+    /// site with no files, so nothing of a repo to keep.
+    Emptied(SiteRecord),
+}
+
+impl Current {
+    /// The version a push replaces without anything of it to keep.
+    fn gone(&self) -> Option<&SiteRecord> {
+        match self {
+            Current::Lost(r) | Current::Emptied(r) => Some(r),
+            Current::Read(..) => None,
+        }
+    }
 }
 
 /// Why the current version of a repo could not be read for a push.
@@ -136,12 +149,14 @@ impl Hosting {
     }
 
     /// The manifest and ref map of a repo's current version `cur`, for a
-    /// push that goes over it.
+    /// push that goes over it. `Ok(None)`: the site is empty (its owner
+    /// removed it), which a push starts afresh. Before, such a repo could
+    /// never be pushed to again ("a non-git site already has this name").
     async fn git_current(
         &self,
         cur: &SiteRecord,
         repo: &str,
-    ) -> std::result::Result<(SiteManifest, RepoDoc), Unread> {
+    ) -> std::result::Result<Option<(SiteManifest, RepoDoc)>, Unread> {
         let conflict = |why: String| Unread::Refused(Refused(StatusCode::CONFLICT, why));
         let stored = self
             .manifest(cur)
@@ -150,6 +165,9 @@ impl Hosting {
         let Manifest::Inline(m) = &*stored else {
             return Err(conflict("a non-git site already has this name".into()));
         };
+        if m.files.is_empty() {
+            return Ok(None);
+        }
         let m = m.clone();
         let d = match self.read_file(cur, git::DOC_PATH).await {
             Ok(Some((_, b))) => {
@@ -174,7 +192,7 @@ impl Hosting {
                 )));
             }
         };
-        Ok((m, d))
+        Ok(Some((m, d)))
     }
 
     /// Whether `cur`, a repo version this node could not read just now, is
@@ -323,13 +341,16 @@ impl Hosting {
         let current = self.record_for(&rec.site_id).await;
         let old = match &current {
             Some(cur) => match self.git_current(cur, repo).await {
-                Ok((m, d)) => {
+                Ok(read) => {
                     self.0
                         .git_lost
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&cur.manifest);
-                    Some(Current::Read(cur.clone(), m, d))
+                    Some(match read {
+                        Some((m, d)) => Current::Read(cur.clone(), m, d),
+                        None => Current::Emptied(cur.clone()),
+                    })
                 }
                 Err(Unread::Refused(r)) => return Err(r),
                 Err(Unread::Unavailable(why)) => match self.git_lost(cur).await {
@@ -346,10 +367,13 @@ impl Hosting {
             None => None,
         };
         let rules = match &old {
-            Some(Current::Lost(lost)) => git::check_replace(lost, &rec, &manifest, &doc),
             Some(Current::Read(r, m, d)) => {
                 git::check_update(Some((r, m, d)), &rec, &manifest, &doc)
             }
+            Some(gone) => match gone.gone() {
+                Some(r) => git::check_replace(r, &rec, &manifest, &doc),
+                None => Ok(()),
+            },
             None => git::check_update(None, &rec, &manifest, &doc),
         };
         rules.map_err(|e| Refused(StatusCode::CONFLICT, format!("{e:#}")))?;
@@ -433,7 +457,7 @@ impl Hosting {
             self.policy_note_checked(&rec, digests);
         }
         match &old {
-            Some(Current::Read(old_rec, _, _)) => {
+            Some(Current::Read(old_rec, _, _)) | Some(Current::Emptied(old_rec)) => {
                 let keep = Manifest::Inline(built.manifest.clone());
                 self.collect_garbage(old_rec, Some(&keep)).await;
             }

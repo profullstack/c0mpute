@@ -510,11 +510,12 @@ fn check_packs(new_m: &SiteManifest, doc: &RepoDoc) -> Result<()> {
     Ok(())
 }
 
-/// Server-side rules for a push of `new` over a current version that is
-/// lost: `lost` is its signed record, and no node can serve its manifest or
-/// files any more, so the pack and ref rules of [`check_update`] have nothing
-/// to be checked against. Signatures are checked by the caller (only the
-/// owner's key signs a record for this repo), and so is "lost" (a version
+/// Server-side rules for a push of `new` over a current version that has
+/// nothing left to keep. Either it is lost (`lost` is its signed record, and
+/// no node can serve its manifest or files any more), or its owner emptied
+/// it (`c0mpute hosting rm`). The pack and ref rules of [`check_update`] have
+/// nothing to be checked against. Signatures are checked by the caller (only
+/// the owner's key signs a record for this repo), and so is "lost" (a version
 /// with a live holder is never replaced unread).
 ///
 /// What still holds without the old files: the push must be newer than the

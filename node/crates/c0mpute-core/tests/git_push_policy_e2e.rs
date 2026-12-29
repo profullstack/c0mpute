@@ -17,6 +17,9 @@
 //!   owner replaces it once that has lasted a few holder TTLs: not at once,
 //!   not from another key, not with an older push replayed. Once the repo is
 //!   readable again, a push built on nothing is refused as before.
+//! * A repo its owner removed (`c0mpute hosting rm`, which leaves an empty
+//!   site under the repo's name) takes a push again: it used to be refused
+//!   for good as "a non-git site".
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -27,7 +30,7 @@ use base64::Engine as _;
 use c0mpute_core::git::{self, PushHeader, RepoDoc};
 use c0mpute_core::hosting::git::Refused;
 use c0mpute_core::hosting::replicas::RefusalTally;
-use c0mpute_core::hosting::site::{SiteManifest, SiteRecord, owner_hex};
+use c0mpute_core::hosting::site::{BuiltSite, SiteManifest, SiteRecord, owner_hex};
 use c0mpute_core::hosting::{Hosting, Options, Timing};
 use c0mpute_core::moderation::{Action, Gate, Label, LabelerClient, LabelerSource, ModerationConfig, canonical};
 use c0mpute_net::libp2p::identity::ed25519;
@@ -404,5 +407,36 @@ async fn the_owner_can_push_again_over_a_version_nobody_holds_and_nobody_else_ca
     // And still held after the policy check has had its turns.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(g.holders(&site).await, vec![g.peer_id().to_string()]);
+
+    // The owner removes the repo: `c0mpute hosting rm --name git-repo`
+    // publishes an empty site under its name. Nothing of a repo is left to
+    // keep, so a push starts it afresh (from the owner's key only).
+    let empty = SiteManifest {
+        v: 1,
+        name: git::site_name("repo"),
+        files: BTreeMap::new(),
+    };
+    let removed = SiteRecord::sign(&owner, &git::site_name("repo"), &Hash::of(&empty.to_bytes()), 3500, 0, vec![]).unwrap();
+    g.publish_site(
+        &BuiltSite {
+            manifest: empty,
+            chunks: Vec::new(),
+        },
+        removed.clone(),
+    )
+    .await
+    .expect("the owner empties the site");
+    assert_eq!(g.record_for(&site).await, Some(removed));
+    let (code, why) = refused(g.git_push(&owner_key, "repo", &theirs.body).await, "another key's push to an emptied repo");
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{why}");
+    let again = push(&owner, "repo", "main", b"the repo, pushed after it was removed", 4000, None);
+    let accepted = g
+        .git_push(&owner_key, "repo", &again.body)
+        .await
+        .expect("a push to a repo its owner had removed");
+    assert_eq!(accepted.seq, 4000);
+    assert_eq!(g.record_for(&site).await, Some(again.record.clone()));
+    let (_, head) = g.read_file(&again.record, "HEAD").await.unwrap().expect("HEAD");
+    assert_eq!(head, b"ref: refs/heads/main\n");
     g.stop();
 }
