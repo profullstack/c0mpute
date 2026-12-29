@@ -1475,6 +1475,8 @@ impl Hosting {
         let h = self.clone();
         tokio::spawn(async move {
             let mut last_records = Instant::now() - h.0.timing.records_every;
+            // A records round was under way at the last look.
+            let mut round_seen = false;
             loop {
                 if h.is_stopped() {
                     return;
@@ -1492,13 +1494,20 @@ impl Hosting {
                 // node dropped itself from its own), and each site showed a
                 // copy fewer until the next list (c0mpute#1032).
                 let round = h.0.records_round.load(Ordering::Acquire);
+                if round_seen && !round {
+                    // The round ended since the last look: the next one is
+                    // due `records_every` after that, as it always was, so
+                    // records are gossiped no more often than before.
+                    last_records = Instant::now();
+                }
+                round_seen = round;
                 if !round && last_records.elapsed() >= h.0.timing.records_every {
                     h.0.records_round.store(true, Ordering::Release);
+                    round_seen = true;
                     let r = RecordsRound(h.clone());
                     tokio::spawn(async move {
                         r.0.announce_records().await;
                     });
-                    last_records = Instant::now();
                 } else if !round && h.0.records_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     // (A round saves the records itself when it ends.)
                     h.save_records().await;
