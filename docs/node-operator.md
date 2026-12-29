@@ -95,6 +95,10 @@ Useful flags (all optional; `--help` lists every one):
    itself. The worker trusts only a guard of its own version, so without this, rentals stop quietly after
    every upgrade. Your user is already root-equivalent on the machine (docker group, sudo), so this gives
    it no new power; `--no-guard-sync` leaves it out.
+   Where AppArmor restricts user namespaces (Ubuntu 24.04 and newer), it also writes
+   `/etc/apparmor.d/c0mpute-chromium`, which lets the Playwright Chromium in your home directory start its
+   sandbox: without it the browser aborts at start and the node takes no page screenshots
+   ([node safety](node-safety.md#web-page-screenshots)).
 6. The worker as a service that survives reboots, restarted so it starts renting.
 7. Checks: linked, guard trusted, worker hosting. It exits non-zero and names the line if one fails.
 

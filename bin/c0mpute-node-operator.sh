@@ -29,6 +29,8 @@
 #   4. the root egress guard, which keeps rented boxes off your LAN, off this
 #      machine and off cloud metadata addresses, plus a unit that keeps the
 #      guard's binary in step with c0mpute upgrades
+#      and, where AppArmor restricts user namespaces (Ubuntu 24.04 and newer), a profile that
+#      lets the worker's Playwright Chromium start its sandbox, so it can take page screenshots
 #   5. the worker as a service that survives reboots, restarted so it rents
 #   6. optional: Tailscale, the W3BS fleet agent, an SSH key to authorize
 #   7. checks that the node is linked, guarded and hosting, and says so
@@ -497,6 +499,42 @@ except Exception:
         echo "storage goes to $VOL_DIR when the worker starts (c0mpute disk volume use off: stay on $DATA_DIR)"
       else
         echo "warning: could not make $VOL_DIR; the node stores on $DATA_DIR"
+      fi ;;
+  esac
+fi
+
+# ---------------------------------------------------------------- 4c. Chromium's sandbox under AppArmor
+# Ubuntu 24.04 and newer let a program make a user namespace only if an AppArmor profile grants
+# it. Chromium builds its sandbox from one, so a browser with no profile (a Playwright download
+# in your home directory has none) aborts at start with "No usable sandbox!", and the node
+# serves no page screenshots. This profile confines nothing and grants that one thing to the
+# Playwright browsers of the user the worker runs as: the same shape as the profile Ubuntu
+# ships for /opt/google/chrome/chrome.
+AA_PROFILE=/etc/apparmor.d/c0mpute-chromium
+if [ "$OS" = Linux ] && [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true)" = 1 ]; then
+  say "browser sandbox"
+  case "$HOME_DIR" in
+    *[!A-Za-z0-9._/-]*) echo "skipped: $HOME_DIR cannot be written in an AppArmor path (docs/node-safety.md has the profile to adapt)" ;;
+    *)
+      sudo tee "$AA_PROFILE" >/dev/null <<EOF
+# Written by the c0mpute node operator script (https://c0mpute.com/operator.sh).
+# Lets the worker's Playwright Chromium start its own sandbox where AppArmor
+# restricts user namespaces (kernel.apparmor_restrict_unprivileged_userns=1).
+# It confines nothing and grants only userns.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile c0mpute-chromium $HOME_DIR/.cache/ms-playwright/chromium{,_headless_shell}-[0-9]*/chrome-*/{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {
+  userns,
+  @{exec_path} mr,
+
+  include if exists <local/c0mpute-chromium>
+}
+EOF
+      if sudo apparmor_parser -r -W "$AA_PROFILE" >/dev/null 2>&1; then
+        echo "AppArmor lets the worker's Chromium start its sandbox (undo: sudo apparmor_parser -R $AA_PROFILE && sudo rm $AA_PROFILE)"
+      else
+        echo "warning: could not load $AA_PROFILE; page screenshots stay off while Chromium cannot start its sandbox"
       fi ;;
   esac
 fi
