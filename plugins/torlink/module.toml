@@ -19,6 +19,14 @@
 # The access token is made on the node and never leaves it except in that code.
 # Nothing is downloaded or seeded until the operator adds a torrent, and the
 # c0mpute config is not changed.
+#
+# On a node where torlink is already installed (its units exist, or it answers
+# /health on the unit's port) the installer does nothing: running it again would
+# replace the token and disconnect every site using the seedbox.
+# TORLINK_REINSTALL=1 forces it. To manage a seedbox after install (status, the
+# connect code, token rotation, moving downloads, memory caps, repair, removal)
+# install the manager: `c0mpute plugin install bittorrented`, then
+# `bittorrented status`. See plugins/bittorrented.
 
 [module]
 id          = "torlink"

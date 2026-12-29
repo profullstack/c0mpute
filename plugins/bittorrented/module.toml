@@ -1,0 +1,62 @@
+# c0mpute plugin manifest. See dips/0006-module-model.md.
+#
+# Optional, off unless you install it. `bittorrented` is the command a node
+# operator uses to look after the torlink seedbox on a node: the BitTorrent
+# client (npm `@profullstack/torlink`, CLI `torlnk`) that the torlink plugin or
+# BitTorrented's own installer (bittorrented.com/torlink/install.sh) sets up as
+# two systemd --user units with a cron watchdog. That installer is for the first
+# install only: run again it removes the units and makes a new access token, and
+# every site connected to the seedbox gets 401. Everything after the first
+# install goes through this command instead.
+#
+# `c0mpute plugin install bittorrented` writes ~/.local/bin/bittorrented and
+# stops. It does not start, stop, install or reconfigure torlink. Then:
+#   bittorrented status        units, who holds each port (the unit or a stray
+#                              process), /health, torrent counts, download
+#                              directory and free space, watchdog, and whether
+#                              the token in both units and the watchdog agree
+#   bittorrented install       run the installer only when the node has no
+#                              torlink; --reinstall forces it, after a warning
+#   bittorrented code          the connect code for bittorrented.com/seedboxes
+#   bittorrented restart | logs | ls | add | rm
+#   bittorrented rotate-token  a new token in both units and the watchdog
+#   bittorrented data-dir      move downloads to another disk, keep the original
+#   bittorrented limit         MemoryMax drop-ins for a small box
+#   bittorrented doctor        repair: a stray torlnk on a port, a watchdog that
+#                              does not parse, units missing while cron remains
+#   bittorrented uninstall     remove units, cron lines, watchdog; keep downloads
+# Ports are read from the unit files, so a node that does not run torlink on
+# 9161/9160 is managed the same way. The access token is never printed except
+# inside the connect code. Its source is plugins/bittorrented/install.sh, which
+# carries the command; plugins/bittorrented/test.sh exercises it against fakes.
+
+[module]
+id          = "bittorrented"
+name        = "bittorrented: manage the torlink seedbox on your node"
+version     = "0.3.235"
+kind        = "service"
+category    = "media"
+status      = "available"
+description = "Optional: one command to look after a node's torlink seedbox after install. Status and who holds the ports, the BitTorrented connect code, token rotation, moving downloads to another disk, memory caps, repair and removal. It sets torlink up only when the node has none, and never replaces a working one."
+author      = "Profullstack"
+license     = "MIT"
+homepage    = "https://bittorrented.com/seedboxes"
+source      = "https://github.com/profullstack/c0mpute/tree/master/plugins/bittorrented"
+keywords    = ["torrent", "bittorrent", "seedbox", "torlink", "bittorrented", "manage", "systemd"]
+
+[module.requirements]
+c0mpute      = ">=0.3.107"
+os           = ["linux"]
+arch         = ["x86_64", "aarch64"]
+capabilities = []
+
+[module.dispatch]
+mode   = "subprocess"
+binary = "bittorrented"
+# Standalone CLI on PATH; run it as `bittorrented <args>`.
+
+[module.surfaces]
+cli = "bittorrented"
+
+[module.config.defaults]
+enabled = false
