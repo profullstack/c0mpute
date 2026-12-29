@@ -18,6 +18,7 @@ target = "linux-x86_64"
 run = """
 want="c0mpute $(sed -n '/^\\[workspace.package\\]/,/^\\[/s/^version = "\\(.*\\)"/\\1/p' Cargo.toml)"
 got=$(/out/c0mpute --version)
+sha256sum /out/c0mpute
 echo "built: $got (want: $want)"
 [ "$got" = "$want" ]
 cd /out
@@ -35,6 +36,7 @@ target = "linux-aarch64"
 run = """
 want="c0mpute $(sed -n '/^\\[workspace.package\\]/,/^\\[/s/^version = "\\(.*\\)"/\\1/p' Cargo.toml)"
 file /out/c0mpute
+sha256sum /out/c0mpute
 got=$(qemu-aarch64-static /out/c0mpute --version)
 echo "built: $got (want: $want)"
 [ "$got" = "$want" ]
@@ -52,6 +54,7 @@ target = "windows-x86_64"
 run = """
 want="c0mpute $(sed -n '/^\\[workspace.package\\]/,/^\\[/s/^version = "\\(.*\\)"/\\1/p' Cargo.toml)"
 export WINEDEBUG=-all WINEPREFIX=/tmp/wine
+sha256sum /out/c0mpute.exe
 got=$(wine /out/c0mpute.exe --version 2>/dev/null | tr -d '\\r' | tail -n 1)
 echo "built: $got (want: $want)"
 [ "$got" = "$want" ]
