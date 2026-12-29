@@ -429,6 +429,8 @@ struct Inner {
     records_path: Option<PathBuf>,
     /// A record arrived since records.json was last written.
     records_dirty: std::sync::atomic::AtomicBool,
+    /// A round of [`Hosting::announce_records`] is under way (one at a time).
+    records_round: std::sync::atomic::AtomicBool,
     /// Parsed manifests by hash (small cache).
     manifests: RwLock<HashMap<String, Arc<Manifest>>>,
     /// Parts of large sites' manifests, by hash (a small cache: a gateway
@@ -782,6 +784,7 @@ impl Hosting {
             catalog_path: opts.catalog_path,
             records_path,
             records_dirty: std::sync::atomic::AtomicBool::new(false),
+            records_round: std::sync::atomic::AtomicBool::new(false),
             manifests: RwLock::new(HashMap::new()),
             parts: RwLock::new(HashMap::new()),
             replicating: RwLock::new(HashSet::new()),
@@ -1437,6 +1440,10 @@ impl Hosting {
         for (i, record) in recs.into_iter().enumerate() {
             if i > 0 && i % RECORDS_PER_BURST == 0 {
                 tokio::time::sleep(RECORDS_BURST_PAUSE).await;
+                // The round is a task of its own: it ends with the node.
+                if self.is_stopped() {
+                    return;
+                }
             }
             self.publish(&HostingMsg::Record { record }).await;
         }
@@ -1476,10 +1483,24 @@ impl Hosting {
                 h.announce_refusals().await;
                 h.refresh_chunk_index().await;
                 h.connect_hosts().await;
-                if last_records.elapsed() >= h.0.timing.records_every {
-                    h.announce_records().await;
+                // The records round runs beside this loop, never in it. It
+                // is paced (100 records a second), so on a node holding
+                // 17,000 sites it takes three minutes, and while this loop
+                // waited for it no whole holding list went out: the gap
+                // between two lists passed the holder TTL, every peer
+                // dropped the node and all it holds from its map (and the
+                // node dropped itself from its own), and each site showed a
+                // copy fewer until the next list (c0mpute#1032).
+                let round = h.0.records_round.load(Ordering::Acquire);
+                if !round && last_records.elapsed() >= h.0.timing.records_every {
+                    h.0.records_round.store(true, Ordering::Release);
+                    let r = RecordsRound(h.clone());
+                    tokio::spawn(async move {
+                        r.0.announce_records().await;
+                    });
                     last_records = Instant::now();
-                } else if h.0.records_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                } else if !round && h.0.records_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    // (A round saves the records itself when it ends.)
                     h.save_records().await;
                 }
                 tokio::time::sleep(jitter(h.0.timing.announce_every)).await;
@@ -4904,6 +4925,16 @@ const YOUNG_AT_ONCE: usize = 64;
 /// [`Hosting::spawn_drops`]). Each may wait on a few holders for up to a
 /// fetch timeout, so a batch is kept short and the next pass picks again.
 const DROPS_PER_BATCH: usize = 16;
+
+/// Clears the `records_round` flag when a round of
+/// [`Hosting::announce_records`] ends, however it ends.
+struct RecordsRound(Hosting);
+
+impl Drop for RecordsRound {
+    fn drop(&mut self) {
+        self.0.0.records_round.store(false, Ordering::Release);
+    }
+}
 
 /// Clears the `dropping` flag when a batch ends, however it ends.
 struct DropBatch(Hosting);
