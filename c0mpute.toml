@@ -1,0 +1,68 @@
+# Build and test jobs for `c0mpute ci` (docs/ci.md): they run in containers on
+# a builder node, with no GitHub Actions. `c0mpute ci list` shows them.
+#
+#   c0mpute ci run --job release-linux-x86_64 --artifacts dist
+#
+# scripts/release-on-c0mpute.sh runs the release jobs for a tag, signs the
+# archives and publishes the GitHub release.
+
+[ci]
+timeout_secs = 10800
+cpus = 8
+memory_mb = 14336
+
+# The static Linux binary every x86_64 node installs.
+[ci.jobs.release-linux-x86_64]
+dockerfile = "ci/release.Dockerfile"
+target = "linux-x86_64"
+run = """
+want="c0mpute $(sed -n '/^\\[workspace.package\\]/,/^\\[/s/^version = "\\(.*\\)"/\\1/p' Cargo.toml)"
+got=$(/out/c0mpute --version)
+echo "built: $got (want: $want)"
+[ "$got" = "$want" ]
+cd /out
+tar -czf c0mpute-linux-x86_64.tar.gz c0mpute
+sha256sum c0mpute-linux-x86_64.tar.gz > c0mpute-linux-x86_64.tar.gz.sha256
+cat c0mpute-linux-x86_64.tar.gz.sha256
+"""
+outputs = ["/out/c0mpute-linux-x86_64.tar.gz", "/out/c0mpute-linux-x86_64.tar.gz.sha256"]
+
+# The static Linux binary for arm64 machines, cross-compiled and started once
+# under qemu-user.
+[ci.jobs.release-linux-aarch64]
+dockerfile = "ci/release.Dockerfile"
+target = "linux-aarch64"
+run = """
+want="c0mpute $(sed -n '/^\\[workspace.package\\]/,/^\\[/s/^version = "\\(.*\\)"/\\1/p' Cargo.toml)"
+file /out/c0mpute
+got=$(qemu-aarch64-static /out/c0mpute --version)
+echo "built: $got (want: $want)"
+[ "$got" = "$want" ]
+cd /out
+tar -czf c0mpute-linux-aarch64.tar.gz c0mpute
+sha256sum c0mpute-linux-aarch64.tar.gz > c0mpute-linux-aarch64.tar.gz.sha256
+cat c0mpute-linux-aarch64.tar.gz.sha256
+"""
+outputs = ["/out/c0mpute-linux-aarch64.tar.gz", "/out/c0mpute-linux-aarch64.tar.gz.sha256"]
+
+# c0mpute.exe (msvc), cross-compiled and started once under wine.
+[ci.jobs.release-windows-x86_64]
+dockerfile = "ci/release.Dockerfile"
+target = "windows-x86_64"
+run = """
+want="c0mpute $(sed -n '/^\\[workspace.package\\]/,/^\\[/s/^version = "\\(.*\\)"/\\1/p' Cargo.toml)"
+export WINEDEBUG=-all WINEPREFIX=/tmp/wine
+got=$(wine /out/c0mpute.exe --version 2>/dev/null | tr -d '\\r' | tail -n 1)
+echo "built: $got (want: $want)"
+[ "$got" = "$want" ]
+cd /out
+zip -q c0mpute-windows-x86_64.zip c0mpute.exe
+sha256sum c0mpute-windows-x86_64.zip > c0mpute-windows-x86_64.zip.sha256
+cat c0mpute-windows-x86_64.zip.sha256
+"""
+outputs = ["/out/c0mpute-windows-x86_64.zip", "/out/c0mpute-windows-x86_64.zip.sha256"]
+
+# The workspace build and the test suite (rust.yml's `build + test`).
+[ci.jobs.test]
+dockerfile = "ci/release.Dockerfile"
+target = "test"

@@ -213,3 +213,40 @@ protection, then delete or disable the workflow.
 - **Reading `.github/workflows`.** Jobs are declared in `c0mpute.toml`.
 - **A web view of runs.** Results are the terminal, `--json`, and GitHub
   commit statuses.
+
+## This repository's own jobs, and releasing without GitHub Actions
+
+c0mpute's `c0mpute.toml` declares four jobs, all built from
+`ci/release.Dockerfile`:
+
+| job | what it is |
+|---|---|
+| `test` | the workspace build and `cargo test` on the toolchain `.mise.toml` pins (rust.yml's `build + test`); a failed test gets one retry by name (`ci/test.sh`) |
+| `release-linux-x86_64` | the static (musl) binary, as release.yml builds it |
+| `release-linux-aarch64` | the same for arm64, cross-compiled with zig as the C compiler and linker, then started once under qemu-user |
+| `release-windows-x86_64` | `c0mpute.exe` (msvc), cross-compiled with cargo-xwin, then started once under wine |
+
+Each release job checks that the binary reports the version in `Cargo.toml`,
+packs the archive the installer expects and writes its `.sha256`; they come
+back with `--artifacts`. The cargo registry and target directories are
+BuildKit cache mounts on the builder, so a second run compiles only what
+changed. Day to day, `c0mpute ci run --job test` is the one to run: with no
+`--job` every job runs, release builds included.
+
+A release is five binaries, and the two macOS ones can only be built on a
+Mac. `scripts/release-on-c0mpute.sh` does the rest of what release.yml does:
+
+```sh
+git tag v1.2.3 <commit on master> && git push origin v1.2.3
+scripts/release-on-c0mpute.sh build v1.2.3 dist     # the three ci jobs + the plugin and TUI archives
+# on a Mac, at the tag: build and pack c0mpute-darwin-{aarch64,x86_64}.tar.gz (the script's header has the commands), copy them into dist/
+MINISIGN_SECRET_KEY_FILE=... MINISIGN_PASSWORD=... \
+  scripts/release-on-c0mpute.sh publish v1.2.3 dist # check, sign, upload, publish as Latest
+```
+
+`publish` refuses an incomplete release, signs every archive with the
+release key, verifies each signature against the `minisign.pub` committed at
+the tag (the key every node has compiled in), uploads to a draft and only
+then publishes, the same order as release.yml. The desktop app is not built
+by this path.
+
