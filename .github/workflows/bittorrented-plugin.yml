@@ -1,0 +1,41 @@
+# Shell checks for the two seedbox plugins.
+#
+# plugins/bittorrented/install.sh carries the `bittorrented` command, which
+# rewrites systemd unit files, the watchdog and the crontab on a node, and
+# plugins/torlink/install.sh decides whether BitTorrented's installer may run
+# at all. A mistake in either breaks a live seedbox, so both are exercised
+# here: plugins/bittorrented/test.sh runs them in a scratch $HOME against
+# fakes of systemctl, journalctl, ss, ps, curl and crontab. Nothing real is
+# installed, started or contacted.
+name: bittorrented plugin
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "plugins/bittorrented/**"
+      - "plugins/torlink/**"
+      - ".github/workflows/bittorrented-plugin.yml"
+  pull_request:
+    paths:
+      - "plugins/bittorrented/**"
+      - "plugins/torlink/**"
+      - ".github/workflows/bittorrented-plugin.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Installers parse
+        run: |
+          set -eu
+          sh -n plugins/bittorrented/install.sh
+          sh -n plugins/torlink/install.sh
+      - name: Manager and installer behaviour against fakes
+        run: bash plugins/bittorrented/test.sh
