@@ -145,6 +145,38 @@ it, and relies on the container as the boundary. The official worker image
 does not include Chromium (it would add ~300 MB); build it with
 `--build-arg WITH_CHROMIUM=1` to add Debian's `chromium`.
 
+**Ubuntu 24.04 and newer (AppArmor).** There a program may make a user
+namespace only if an AppArmor profile grants it
+(`kernel.apparmor_restrict_unprivileged_userns=1`), and Chromium builds its
+sandbox from one. Ubuntu ships profiles for `/opt/google/chrome/chrome` and
+`/usr/lib/chromium/chromium`; a Playwright download in a home directory has
+none, so it aborts at start with `No usable sandbox!`, and the worker logs
+`screenshot: not serving` with that cause. The start-up probe runs with a core
+limit of zero and tries one browser of a refused Playwright directory, not
+every revision in it, so a node in this state does not leave a core dump per
+browser at every start. The [node operator script](node-operator.md) installs
+the profile for the user the worker runs as. By hand, as root, with that
+user's home directory in the path:
+
+```
+# /etc/apparmor.d/c0mpute-chromium
+abi <abi/4.0>,
+include <tunables/global>
+
+profile c0mpute-chromium /home/YOU/.cache/ms-playwright/chromium{,_headless_shell}-[0-9]*/chrome-*/{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {
+  userns,
+  @{exec_path} mr,
+
+  include if exists <local/c0mpute-chromium>
+}
+```
+
+then `sudo apparmor_parser -r -W /etc/apparmor.d/c0mpute-chromium` and restart
+the worker. The profile confines nothing and grants only `userns`, the same
+shape as Ubuntu's own profile for Chrome. It does mean that user can make user
+namespaces again by putting a program at that path, so use the account the
+worker runs as, not a shared one.
+
 Turn screenshots off with `C0MPUTE_SCREENSHOT=0`.
 
 ## Models it serves

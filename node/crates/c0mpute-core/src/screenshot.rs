@@ -560,7 +560,19 @@ fn probe() -> Runtime {
     }
     let container = in_container();
     let mut first_error: Option<String> = None;
-    for bin in list.into_iter().take(4) {
+    // Browsers that cannot start for a reason their neighbours share: launching
+    // those too only crashes more browsers at every worker start.
+    let mut blocked: Vec<PathBuf> = Vec::new();
+    let mut sandbox_refused = false;
+    let mut launches = 0;
+    for bin in list {
+        if launches == 4 {
+            break;
+        }
+        if blocked.iter().any(|dir| bin.starts_with(dir)) {
+            continue;
+        }
+        launches += 1;
         let shell = is_headless_shell(&bin);
         match try_launch(&bin, shell, false) {
             Ok(()) => return found(bin, shell, false),
@@ -568,19 +580,66 @@ fn probe() -> Runtime {
                 if container && try_launch(&bin, shell, true).is_ok() {
                     return found(bin, shell, true);
                 }
-                first_error.get_or_insert_with(|| format!("{}: {e:#}", bin.display()));
+                let text = format!("{e:#}");
+                if no_usable_sandbox(&text) {
+                    sandbox_refused = true;
+                    blocked.push(sandbox_family(&bin));
+                }
+                first_error.get_or_insert_with(|| format!("{}: {text}", bin.display()));
             }
         }
     }
     let rt = Runtime {
-        reason: Some(format!(
-            "Chromium did not start headless with its sandbox ({})",
-            first_error.unwrap_or_default()
+        reason: Some(not_serving_reason(
+            &first_error.unwrap_or_default(),
+            sandbox_refused && apparmor_restricts_userns(),
         )),
         ..Default::default()
     };
     warn!(workload = WORKLOAD, reason = rt.reason.as_deref().unwrap_or(""), "screenshot: not serving");
     rt
+}
+
+/// Chromium's own words when neither its namespace sandbox nor a setuid helper
+/// can start (zygote_host_impl_linux.cc). It aborts right after printing them.
+fn no_usable_sandbox(output: &str) -> bool {
+    output.contains("No usable sandbox")
+}
+
+/// The directory whose browsers share a sandbox refusal with `bin`: the whole
+/// Playwright download directory (every revision in it is refused for the same
+/// reason: no AppArmor profile covers that tree), else the binary's own
+/// directory.
+fn sandbox_family(bin: &Path) -> PathBuf {
+    let mut dir = PathBuf::new();
+    for part in bin.components() {
+        dir.push(part);
+        if part.as_os_str() == "ms-playwright" {
+            return dir;
+        }
+    }
+    bin.parent().map(Path::to_path_buf).unwrap_or(dir)
+}
+
+/// Ubuntu 23.10 and newer: a program may make a user namespace only if an
+/// AppArmor profile grants it `userns`. Chromium builds its sandbox from one.
+fn apparmor_restricts_userns() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .is_ok_and(|v| v.trim() == "1")
+}
+
+/// Why the node serves no screenshots, with the fix first when it is known.
+fn not_serving_reason(first_error: &str, apparmor_userns: bool) -> String {
+    if apparmor_userns {
+        format!(
+            "Chromium did not start headless with its sandbox: AppArmor lets only programs with a profile make a \
+             user namespace here (kernel.apparmor_restrict_unprivileged_userns=1) and this browser has none. Give \
+             it a profile that grants `userns` (docs/node-safety.md, \"Web page screenshots\"; the node operator \
+             script installs one), then restart the worker ({first_error})"
+        )
+    } else {
+        format!("Chromium did not start headless with its sandbox ({first_error})")
+    }
 }
 
 /// Profiles a killed worker left behind (older than any job can run).
@@ -632,6 +691,7 @@ fn try_launch(bin: &Path, headless_shell: bool, no_sandbox: bool) -> Result<()> 
         unsafe {
             cmd.pre_exec(|| {
                 close_fds_from(3);
+                no_core_dump();
                 Ok(())
             });
         }
@@ -650,6 +710,21 @@ fn try_launch(bin: &Path, headless_shell: bool, no_sandbox: bool) -> Result<()> 
     } else {
         let tail: String = res.unwrap_or_default().lines().rev().take(3).collect::<Vec<_>>().join(" | ");
         Err(anyhow!("no screenshot written{}", if tail.is_empty() { String::new() } else { format!(": {tail}") }))
+    }
+}
+
+/// For the probe only. A browser that cannot build its sandbox aborts on
+/// purpose (SIGTRAP), and the machine's crash handler would store a core of
+/// the browser for every binary tried, at every worker start. With a core
+/// limit of zero nothing is stored (systemd-coredump logs that the process
+/// ended without a core dump). Jobs keep the machine's limit: a browser that
+/// crashes on a real page is worth a core.
+#[cfg(unix)]
+fn no_core_dump() {
+    let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: setrlimit is async-signal-safe and only reads `none`.
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
     }
 }
 
@@ -1365,6 +1440,35 @@ async fn run_job(net: &Libp2pNetwork, store: &ChunkStore, job: &AcceptedJob) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_refusal_covers_the_whole_playwright_directory() {
+        let fatal = "no screenshot written: [1229/084648.250007:FATAL:content/browser/zygote_host/zygote_host_impl_linux.cc:129] No usable sandbox! If you are running on Ubuntu 23.10+";
+        assert!(no_usable_sandbox(fatal));
+        assert!(!no_usable_sandbox("no screenshot written: error while loading shared libraries: libatk-1.0.so.0"));
+
+        let home = Path::new("/home/worker/.cache/ms-playwright");
+        let shell = home.join("chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell");
+        let family = sandbox_family(&shell);
+        assert_eq!(family, home);
+        // Every other revision in that directory is refused for the same reason.
+        assert!(home.join("chromium_headless_shell-1223/chrome-headless-shell-linux64/chrome-headless-shell").starts_with(&family));
+        assert!(home.join("chromium-1243/chrome-linux64/chrome").starts_with(&family));
+        // A browser the system packaged has its own profile and is still tried.
+        assert!(!Path::new("/usr/bin/chromium").starts_with(&family));
+        assert_eq!(sandbox_family(Path::new("/opt/browsers/chrome")), Path::new("/opt/browsers"));
+    }
+
+    #[test]
+    fn the_reason_names_apparmor_only_when_it_is_the_cause() {
+        let with = not_serving_reason("/x/chrome: no screenshot written: No usable sandbox!", true);
+        assert!(with.contains("kernel.apparmor_restrict_unprivileged_userns=1"), "{with}");
+        assert!(with.contains("grants `userns`"), "{with}");
+        assert!(with.ends_with("(/x/chrome: no screenshot written: No usable sandbox!)"), "{with}");
+        assert!(!with.contains("  "), "one line, no run of spaces: {with}");
+        let without = not_serving_reason("/x/chrome: no screenshot written", false);
+        assert_eq!(without, "Chromium did not start headless with its sandbox (/x/chrome: no screenshot written)");
+    }
 
     #[test]
     fn spec_validation() {

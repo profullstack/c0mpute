@@ -70,8 +70,9 @@ exit 0
   "xcode-select": `#!/bin/sh
 exit 0
 `,
+  // hw.memsize on the made-up Mac; on Linux, whether AppArmor restricts user namespaces.
   sysctl: `#!/bin/sh
-echo 17179869184
+case "$*" in *apparmor_restrict_unprivileged_userns*) echo "\${FAKE_USERNS:-0}" ;; *) echo 17179869184 ;; esac
 `,
   // The installer the script downloads: puts the fake c0mpute where the real one goes.
   curl: `#!/bin/sh
@@ -87,7 +88,7 @@ EOS
 `,
 };
 
-function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boolean; volume?: string } = {}) {
+function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boolean; volume?: string; userns?: "0" | "1" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "operator-sh-"));
   const bin = join(dir, "stubs");
   const home = join(dir, "home");
@@ -118,6 +119,8 @@ function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boole
     C0MPUTE_OPERATOR_SETTLE: "0",
     // What `c0mpute disk volume show --json` answers ("" = nothing, as an older binary would).
     FAKE_VOLUME: opts.volume ?? "",
+    // kernel.apparmor_restrict_unprivileged_userns, as the sysctl stub answers it.
+    FAKE_USERNS: opts.userns ?? "0",
   };
   const p = opts.stdinScript
     ? Bun.spawnSync(["bash", "-s", "--", ...args], { env, stdin: readFileSync(SCRIPT) })
@@ -325,6 +328,29 @@ describe("operator.sh on Linux", () => {
     expect(readFileSync(join(r.home, ".config/c0mpute/config.toml"), "utf8")).toContain('roles = ["storage", "gateway", "verifier", "tts", "stt", "crawl", "hosting", "embed", "inference", "mailbox"]');
     expect(r.log).not.toContain("c0mpute-guard");
     expect(r.log).not.toContain("usermod");
+  });
+
+  test("where AppArmor restricts user namespaces, the worker's Playwright Chromium gets a profile; elsewhere nothing is written", () => {
+    const r = run("Linux", ["--enroll", "c0e_test"], { userns: "1" });
+    expect(r.code).toBe(0);
+    const profile = readFileSync(join(r.root, "etc/apparmor.d/c0mpute-chromium"), "utf8");
+    // Only this user's Playwright browsers, both the headless shells and the full builds, and only userns.
+    expect(profile).toContain(
+      `profile c0mpute-chromium ${r.home}/.cache/ms-playwright/chromium{,_headless_shell}-[0-9]*/chrome-*/{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {`,
+    );
+    expect(profile).toContain("\n  userns,\n");
+    expect(profile).toContain("@{exec_path} mr,");
+    expect(r.log).toContain("sudo apparmor_parser -r -W /etc/apparmor.d/c0mpute-chromium");
+    expect(r.out).toContain("AppArmor lets the worker's Chromium start its sandbox");
+    // Loaded before the worker is restarted, so its start-up probe finds a browser that works.
+    expect(r.log.indexOf("apparmor_parser -r")).toBeLessThan(r.log.indexOf("restart c0mpute-worker.service"));
+
+    const off = run("Linux", ["--enroll", "c0e_test"]);
+    expect(off.code).toBe(0);
+    expect(off.log).not.toContain("apparmor_parser");
+    expect(existsSync(join(off.root, "etc/apparmor.d/c0mpute-chromium"))).toBe(false);
+    // A Mac has no AppArmor, whatever sysctl answers.
+    expect(run("Darwin", ["--enroll", "c0e_test"], { userns: "1" }).log).not.toContain("apparmor_parser");
   });
 
   test("the mac kind is refused on Linux", () => {
