@@ -500,6 +500,48 @@ pub fn decode_push(body: &[u8]) -> Result<(PushHeader, Vec<Vec<u8>>)> {
     Ok((header, chunks))
 }
 
+/// Every pack the ref map names must be in the manifest.
+fn check_packs(new_m: &SiteManifest, doc: &RepoDoc) -> Result<()> {
+    for p in &doc.packs {
+        if !new_m.files.contains_key(&pack_path(p)) || !new_m.files.contains_key(&idx_path(p)) {
+            bail!("ref map names {p} but the push carries no such pack");
+        }
+    }
+    Ok(())
+}
+
+/// Server-side rules for a push of `new` over a current version that is
+/// lost: `lost` is its signed record, and no node can serve its manifest or
+/// files any more, so the pack and ref rules of [`check_update`] have nothing
+/// to be checked against. Signatures are checked by the caller (only the
+/// owner's key signs a record for this repo), and so is "lost" (a version
+/// with a live holder is never replaced unread).
+///
+/// What still holds without the old files: the push must be newer than the
+/// lost record (an old push replayed is refused), and when it names the
+/// version it replaces, that must be the lost one. A client that could not
+/// read the repo at all sends a first push (no `prev`): accepted, since the
+/// refs and packs it would have had to keep are gone with the lost version.
+pub fn check_replace(
+    lost: &SiteRecord,
+    new: &SiteRecord,
+    new_m: &SiteManifest,
+    doc: &RepoDoc,
+) -> Result<()> {
+    check_packs(new_m, doc)?;
+    if new.seq <= lost.seq {
+        bail!(
+            "stale push: version {} is not newer than {}",
+            new.seq,
+            lost.seq
+        );
+    }
+    if doc.prev.as_deref().is_some_and(|p| p != lost.manifest) {
+        bail!("the repo moved on since you fetched it (fetch, then push again)");
+    }
+    Ok(())
+}
+
 /// Server-side ref-update rules for a push of `new` over `old` (both
 /// verified, same repo). Signatures are checked by the caller.
 pub fn check_update(
@@ -508,12 +550,7 @@ pub fn check_update(
     new_m: &SiteManifest,
     doc: &RepoDoc,
 ) -> Result<()> {
-    // Every file the doc names must be in the manifest.
-    for p in &doc.packs {
-        if !new_m.files.contains_key(&pack_path(p)) || !new_m.files.contains_key(&idx_path(p)) {
-            bail!("ref map names {p} but the push carries no such pack");
-        }
-    }
+    check_packs(new_m, doc)?;
     match old {
         None => {
             if doc.prev.is_some() {
@@ -743,6 +780,37 @@ mod tests {
         check_update(old, &r3, &m3, &doc(&[&b], Some(&r1.manifest), true)).unwrap();
         // A doc naming a pack the push lacks.
         assert!(check_update(old, &r3, &m3, &doc(&[&a, &b], Some(&r1.manifest), true)).is_err());
+    }
+
+    #[test]
+    fn a_lost_version_is_replaced_only_by_a_newer_push_built_on_it_or_on_nothing() {
+        let kp = c0mpute_net::libp2p::identity::Keypair::generate_ed25519();
+        let a = format!("pack-{}", "a".repeat(40));
+        let b = format!("pack-{}", "b".repeat(40));
+        let sign = |m: &SiteManifest, seq: u64| {
+            SiteRecord::sign(&kp, &site_name("r"), &Hash::of(&m.to_bytes()), seq, m.total_bytes(), vec![]).unwrap()
+        };
+        // The lost version: only its record is left.
+        let lost_m = manifest_with(&[(&a, b"A")]);
+        let lost = sign(&lost_m, 10);
+        // What a client that could not read the repo sends: a first push
+        // (no prev) with one full pack. None of the lost packs are kept,
+        // and no force is asked for: there is nothing left to compare with.
+        let m = manifest_with(&[(&b, b"B")]);
+        check_replace(&lost, &sign(&m, 11), &m, &doc(&[&b], None, false)).unwrap();
+        // A client that had read the lost version before it went.
+        check_replace(&lost, &sign(&m, 11), &m, &doc(&[&b], Some(&lost.manifest), false)).unwrap();
+        // An old push replayed (same or older seq) never replaces it.
+        assert!(check_replace(&lost, &sign(&m, 10), &m, &doc(&[&b], None, false)).is_err());
+        assert!(check_replace(&lost, &sign(&m, 9), &m, &doc(&[&b], None, false)).is_err());
+        // Built on some other version: a stale or confused client.
+        assert!(check_replace(&lost, &sign(&m, 11), &m, &doc(&[&b], Some("ff"), false)).is_err());
+        // The ref map must still only name packs the push carries.
+        assert!(check_replace(&lost, &sign(&m, 11), &m, &doc(&[&a, &b], None, false)).is_err());
+        // Over a version that can be read, the same first push is refused:
+        // the lost rule never applies to a healthy repo.
+        let old_doc = doc(&[&a], None, false);
+        assert!(check_update(Some((&lost, &lost_m, &old_doc)), &sign(&m, 11), &m, &doc(&[&b], None, false)).is_err());
     }
 
     #[test]

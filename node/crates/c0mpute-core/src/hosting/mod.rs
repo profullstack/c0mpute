@@ -492,6 +492,10 @@ struct Inner {
     /// their copies because it would otherwise take one itself (see
     /// [`Hosting::fill_due`]).
     unproven_since: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Git repo versions (by manifest hash) this node knows by record only
+    /// and found no source for, with when it first saw them so (see
+    /// [`Hosting::git_lost`]).
+    git_lost: std::sync::Mutex<HashMap<String, Instant>>,
     /// Background challenges in flight, as (site id, holder).
     proving: std::sync::Mutex<HashSet<(String, String)>>,
     prove_slots: Semaphore,
@@ -804,6 +808,7 @@ impl Hosting {
             pressure_at: std::sync::Mutex::new(None),
             upkeep: upkeep::State::new(opts.sweep),
             unproven_since: std::sync::Mutex::new(HashMap::new()),
+            git_lost: std::sync::Mutex::new(HashMap::new()),
             proving: std::sync::Mutex::new(HashSet::new()),
             prove_slots: Semaphore::new(PROOF_SLOTS),
             chunk_index: std::sync::Mutex::new(relay::ChunkIndex::default()),
