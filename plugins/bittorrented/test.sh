@@ -698,9 +698,9 @@ bt install
 check "something else on 9161: refuses, because the installer would kill it" bash -c '[ "$1" != 0 ] && [ ! -e "$2" ] && case "$0" in *"not torlink"*) ;; *) exit 1 ;; esac' "$OUT" "$RC" "$FAKE/installer.runs"
 
 empty_box
-printf '%s\n' 'tutorlinkup-web.service loaded active running a site that is not torlink' 'torlink-watch.service loaded inactive dead an old torlink unit' >"$FAKE/list_units_user"
+printf '%s\n' 'mentorlink-web.service loaded active running a site that is not torlink' 'torlink-watch.service loaded inactive dead an old torlink unit' >"$FAKE/list_units_user"
 bt install
-check "a unit that merely has torl in its name: refuses, names it" bash -c '[ "$1" != 0 ] && [ ! -e "$2" ] && case "$0" in *"tutorlinkup-web.service would be disabled"*) ;; *) exit 1 ;; esac' "$OUT" "$RC" "$FAKE/installer.runs"
+check "a unit that merely has torl in its name: refuses, names it" bash -c '[ "$1" != 0 ] && [ ! -e "$2" ] && case "$0" in *"mentorlink-web.service would be disabled"*) ;; *) exit 1 ;; esac' "$OUT" "$RC" "$FAKE/installer.runs"
 check "torlink's own old unit is not counted" hasnt "torlink-watch.service"
 empty_box
 printf '%s\n' 'webapp.service loaded active running Storlet gateway' 'cron.service loaded active running Regular background jobs' >"$FAKE/list_units_system"
@@ -710,12 +710,12 @@ check "units without torl anywhere are not counted" hasnt "cron.service"
 
 empty_box
 {
-  echo "  4301     1 node /srv/tutorlinkup-web/server.js"
+  echo "  4301     1 node /srv/mentorlink-web/server.js"
   echo "  4302     1 node $TORLNK serve --host 0.0.0.0 --port 9161 --daemon"
   echo "  4303     1 /usr/sbin/sshd -D"
 } >"$FAKE/ps_all"
 bt install
-check "a process that merely has torlink in its command line: refuses, names it" bash -c '[ "$1" != 0 ] && [ ! -e "$2" ] && case "$0" in *"PID 4301 would be killed: node /srv/tutorlinkup-web/server.js"*) ;; *) exit 1 ;; esac' "$OUT" "$RC" "$FAKE/installer.runs"
+check "a process that merely has torlink in its command line: refuses, names it" bash -c '[ "$1" != 0 ] && [ ! -e "$2" ] && case "$0" in *"PID 4301 would be killed: node /srv/mentorlink-web/server.js"*) ;; *) exit 1 ;; esac' "$OUT" "$RC" "$FAKE/installer.runs"
 check "torlink's own processes and unrelated ones are not counted" bash -c 'case "$0" in *"PID 4302"* | *"PID 4303"*) exit 1 ;; esac' "$OUT"
 bt install --allow-collateral
 check "--allow-collateral: says what will be hit, then runs the installer" bash -c '[ "$1" = 0 ] && [ -s "$2" ] && case "$0" in *"PID 4301 would be killed"*) ;; *) exit 1 ;; esac' "$OUT" "$RC" "$FAKE/installer.runs"

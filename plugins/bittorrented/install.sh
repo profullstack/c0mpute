@@ -940,7 +940,7 @@ run_upstream_installer() {
 # description, contains "torl" in any case, system and user, and deletes its
 # unit file; and it kills every process whose command line matches torli?nk,
 # apart from its own ancestors. A site called
-# tutorlinkup, or a `journalctl -u torlink-serve -f` in another terminal, is hit
+# mentorlink, or a `journalctl -u torlink-serve -f` in another terminal, is hit
 # the same as an old torlink. Prints what it would hit that is not torlink.
 collateral() {
   local line unit lc pid ppid args anc=" $$ " up=$$ re='torli?nk'
