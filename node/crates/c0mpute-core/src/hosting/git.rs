@@ -62,10 +62,12 @@ impl Refused {
 
 /// Holder TTLs a repo's current version must have gone without any source,
 /// as this node sees it, before its owner's push may replace it unread
-/// ([`Hosting::git_lost`]): ten minutes with the default timing. Long enough
-/// that a node which just started (and has heard no holder yet), or a repo
-/// whose only holder is restarting, is never taken for lost.
-const LOST_AFTER_TTLS: u32 = 3;
+/// ([`Hosting::git_lost`]): twenty minutes with the default timing. Long
+/// enough that a node which just started (and has heard no holder yet), or
+/// a repo whose only holder is restarting, is never taken for lost. It is
+/// also well past the longest time a live holder was seen to drop out of a
+/// peer's map on v0.3.236 (12 minutes, see `Hosting::spawn_announcer`).
+pub const LOST_AFTER_TTLS: u32 = 6;
 /// Lost versions remembered at once (each is a hash and a time).
 const MAX_LOST: usize = 10_000;
 

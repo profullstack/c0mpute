@@ -28,7 +28,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use c0mpute_core::git::{self, PushHeader, RepoDoc};
-use c0mpute_core::hosting::git::Refused;
+use c0mpute_core::hosting::git::{LOST_AFTER_TTLS, Refused};
 use c0mpute_core::hosting::replicas::RefusalTally;
 use c0mpute_core::hosting::site::{BuiltSite, SiteManifest, SiteRecord, owner_hex};
 use c0mpute_core::hosting::{Hosting, Options, Timing};
@@ -369,7 +369,7 @@ async fn the_owner_can_push_again_over_a_version_nobody_holds_and_nobody_else_ca
     assert_eq!(code, StatusCode::BAD_REQUEST, "{why}");
 
     // Once the version has been without a source for long enough...
-    tokio::time::sleep(fast().holder_ttl * 3 + Duration::from_secs(1)).await;
+    tokio::time::sleep(fast().holder_ttl * LOST_AFTER_TTLS + Duration::from_secs(1)).await;
     // ...still not from another key,
     let (code, why) = refused(g.git_push(&owner_key, "repo", &theirs.body).await, "another key's push to a lost repo");
     assert_eq!(code, StatusCode::BAD_REQUEST, "{why}");
