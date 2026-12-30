@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { formatUsd } from "@/lib/auto-earn/money";
+import { listings, type NodeState } from "@/lib/auto-earn/listings";
 import { parseRoute, VENUES } from "@/lib/auto-earn/routes";
 
 // Mirrors GET /api/v1/auto-earn/status (kept loose: this is a client file). Amounts are integer micro-USD.
@@ -40,7 +41,7 @@ const reasonOf = (d: Pick<Decision, "reason_code" | "detail">): string => {
   }
   return "";
 };
-type NodeRow = { node: string; reported_at: number; mode: string; stale: boolean; last_decision: Decision | null };
+type NodeRow = { node: string; reported_at: number; mode: string; stale: boolean; last_decision: Decision | null; state?: NodeState | null };
 type Money = { gross: number; external_commissions: number; platform_fees: number; costs: number; operator_net: number };
 type Totals = { realized: Money; estimated: Money; unpaid: Money; payable: number; receipts: number };
 type Summary = { totals: Totals; by_direction: Record<string, Totals>; by_market: Record<string, Totals>; by_node: Record<string, Totals>; status_counts: Record<string, number> };
@@ -234,6 +235,9 @@ export function AutoEarnDashboard() {
   const routeRows = [...rows.values()].sort((a, b) => a.route.localeCompare(b.route));
   const newRoute = parseRoute(`${from}->${to}`);
   const sum = doc.earnings[win];
+  const { selling, rented } = listings(doc.nodes);
+  const month = doc.earnings["30d"]?.totals.realized;
+  const spent = month ? month.costs + month.external_commissions + month.platform_fees : 0;
 
   return (
     <div className="space-y-10">
@@ -253,7 +257,10 @@ export function AutoEarnDashboard() {
           ) : routes.effective_mode === "live" ? (
             <p>Your nodes trade on other marketplaces for you, inside your budget.</p>
           ) : (
-            <p>Nothing more for you to do. No outside marketplace has passed its test sale yet, so nothing is bought or sold there. The first one that passes starts by itself.</p>
+            <p>
+              {selling.length > 0 ? `${selling.length} of your nodes ${selling.length === 1 ? "is" : "are"} listed for sale. ` : "None of your nodes is listed for sale yet. "}
+              Renting machines to resell has not started: no marketplace has passed its test run.
+            </p>
           )}
           <p className="comment">
             {budget.status.purchases_enabled ? "// spends at most your budget below" : "// spends nothing: no budget is set below"}. Your nodes earn on c0mpute either way
@@ -262,6 +269,36 @@ export function AutoEarnDashboard() {
         <button type="button" role="switch" aria-checked={on} disabled={busy} className="!border border-[var(--color-accent)] px-6 py-3 accent text-base disabled:opacity-50" onClick={() => void putRoutes({ enabled: !on })}>
           {busy ? "saving…" : on ? "Turn off" : "Turn on"}
         </button>
+      </section>
+
+      <section aria-label="Results" className="space-y-3">
+        <h2 className="text-lg font-bold">Results, last 30 days</h2>
+        <dl className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-sm">
+          {(
+            [
+              ["for sale now", String(selling.length)],
+              ["rented out now", String(rented)],
+              ["sales", usd(month?.gross ?? 0)],
+              ["costs and fees", usd(spent)],
+              ["profit", signedUsd(month?.operator_net ?? 0)],
+            ] as const
+          ).map(([label, value]) => (
+            <div key={label} className={`${BOX} p-3`}>
+              <dt className="comment">{label}</dt>
+              <dd className="text-xl">{value}</dd>
+            </div>
+          ))}
+        </dl>
+        {selling.length > 0 && (
+          <ul className="text-sm space-y-1">
+            {selling.map((o) => (
+              <li key={`${o.node}:${o.market}:${o.resource}`}>
+                <b>{shortNode(o.node)}</b>: {o.resource} on {o.market} at ${formatUsd(o.ask_micros)} an hour, listed {ago(doc.now, o.since)}
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className="comment text-sm">// money other marketplaces paid you, and nothing else. What your nodes earn on c0mpute itself is on the earnings page</p>
       </section>
 
       <Section
