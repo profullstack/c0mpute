@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@profullstack/bridges": "0.2.0",
-    "@profullstack/footer": "0.7.9",
+    "@profullstack/footer": "0.10.1",
     "hono": "^4.6.0",
     "postgres": "^3.4.5"
   },
