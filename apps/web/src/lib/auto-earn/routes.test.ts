@@ -71,4 +71,16 @@ describe("auto-earn routes", () => {
     // Another account's canary proves nothing here.
     expect((await s.get("b")).live_blocked_reason).toBe(LIVE_BLOCKED_REASON);
   });
+
+  test("one switch turns all of it on, and off again", async () => {
+    const s = createRouteStore({ sql: memSql(), now: () => 1 });
+    const on = await s.setEnabled("a", true, "a");
+    expect(on.switches).toEqual({ enable_import: true, enable_export: true, enable_cross_market: true });
+    expect([on.mode, on.approvals.filter((a) => a.approved).length]).toEqual(["live", 14]);
+    // It never invents a passed test sale.
+    expect([on.effective_mode, on.qualified_routes]).toEqual(["shadow", []]);
+    const off = await s.setEnabled("a", false, "a");
+    expect([off.mode, off.switches.enable_import, off.switches.enable_export]).toEqual(["shadow", false, false]);
+    await expect(s.setEnabled("a", "yes", "a")).rejects.toThrow(/enabled/);
+  });
 });

@@ -193,6 +193,23 @@ export function createRouteStore(deps: { sql: Sql; now?: () => number }) {
     },
 
     /**
+     * The one switch. On: every direction, every route to and from c0mpute, for
+     * real rather than practice. What it may spend is still the budget and only
+     * the budget, and a route still trades only once it has passed its canary.
+     */
+    async setEnabled(account: string, enabled: unknown, by: string): Promise<RoutesDoc> {
+      if (typeof enabled !== "boolean") throw new RouteError("bad_request", "enabled: true or false");
+      if (enabled) {
+        const known = new Set((await get(account)).approvals.filter((a) => a.approved).map((a) => a.route));
+        for (const v of VENUES) {
+          if (v === "c0mpute") continue;
+          for (const route of [`${v}->c0mpute`, `c0mpute->${v}`]) if (!known.has(route)) await this.setApproval(account, { route, approved: true }, by);
+        }
+      }
+      return this.setSwitches(account, { enable_import: enabled, enable_export: enabled, enable_cross_market: enabled, mode: enabled ? "live" : "shadow" });
+    },
+
+    /**
      * Record that a route passed its canary. Called only by the code that ran
      * a separately authorized canary; no route handler reaches it.
      */

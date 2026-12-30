@@ -185,6 +185,7 @@ export async function getRoutes(req: Request, d: AutoEarnApiDeps): Promise<Respo
  * PUT /api/v1/auto-earn/routes
  * {"route":"vast->c0mpute","approved":true,"scope":{...}} and/or
  * {"enable_import":true,"enable_export":false,"enable_cross_market":false,"mode":"shadow"}
+ * or just {"enabled":true}: the whole of Auto Earn, on or off.
  */
 export async function putRoutes(req: Request, d: AutoEarnApiDeps): Promise<Response> {
   const user = await d.currentUser(req);
@@ -192,10 +193,12 @@ export async function putRoutes(req: Request, d: AutoEarnApiDeps): Promise<Respo
   if (!d.sameOrigin(req)) return err(403, "forbidden", "cross-site request refused");
   const body = await readJson(req);
   if (!body) return err(400, "bad_request", "send a JSON body");
+  const hasEnabled = body.enabled !== undefined;
   const hasApproval = body.route !== undefined || body.approved !== undefined;
   const hasSwitch = ["enable_import", "enable_export", "enable_cross_market", "mode"].some((k) => body[k] !== undefined);
-  if (!hasApproval && !hasSwitch) return err(400, "bad_request", "send a route approval ({route, approved}) or switches (enable_import, enable_export, enable_cross_market, mode)");
+  if (!hasEnabled && !hasApproval && !hasSwitch) return err(400, "bad_request", "send {enabled: true or false}, a route approval ({route, approved}) or switches (enable_import, enable_export, enable_cross_market, mode)");
   try {
+    if (hasEnabled) await d.routes.setEnabled(user.id, body.enabled, user.id);
     if (hasApproval) await d.routes.setApproval(user.id, { route: body.route, approved: body.approved, scope: body.scope }, user.id);
     if (hasSwitch) await d.routes.setSwitches(user.id, body);
     return json(await d.routes.get(user.id));
