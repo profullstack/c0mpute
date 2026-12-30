@@ -212,6 +212,17 @@ pub async fn unseal(
     Ok(())
 }
 
+/// The sealed copy of a pack or index git just wrote, beside it. Never over it:
+/// git makes those files read-only, so opening one for writing fails for
+/// everybody but root ("Permission denied", every private push in v0.3.238).
+fn write_sealed(plain: &Path, sealed: &[u8]) -> Result<PathBuf> {
+    let mut name = plain.as_os_str().to_owned();
+    name.push(".sealed");
+    let to = PathBuf::from(name);
+    std::fs::write(&to, sealed).with_context(|| format!("write {}", to.display()))?;
+    Ok(to)
+}
+
 /// Plaintext of one sealed pack or index.
 fn open_sealed(blob: &[u8], key: &DataKey) -> Result<Vec<u8>> {
     let o = c0mpute_sealed::open(blob, key, None)
@@ -1099,7 +1110,7 @@ pub async fn push(
         if packs.contains(&name) {
             continue;
         }
-        for (path, file) in [(pack_path(&name), pack), (idx_path(&name), idx)] {
+        for (path, mut file) in [(pack_path(&name), pack), (idx_path(&name), idx)] {
             if private {
                 // Sealing works on a whole file in memory. Git cuts packs at
                 // [`PACK_BYTES`], so only one huge object gets near this.
@@ -1111,8 +1122,7 @@ pub async fn push(
                         MAX_SEALED_FILE_BYTES >> 20
                     );
                 }
-                let sealed = seal_file(&std::fs::read(&file)?)?;
-                std::fs::write(&file, sealed)?;
+                file = write_sealed(&file, &seal_file(&std::fs::read(&file)?)?)?;
             }
             new_files.push((path, NewFile::on_disk(file)?));
         }
@@ -1515,6 +1525,24 @@ pub async fn list(gw: &str) -> Result<Vec<serde_json::Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests run as root in CI, where writing over a read-only file works, so
+    /// this checks that the file git wrote is left alone.
+    #[test]
+    fn a_sealed_pack_is_written_beside_the_read_only_one() {
+        let dir = std::env::temp_dir().join(format!("c0-sealed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join("pack-1.pack");
+        std::fs::write(&pack, b"plain").unwrap();
+        let mut mode = std::fs::metadata(&pack).unwrap().permissions();
+        mode.set_readonly(true);
+        std::fs::set_permissions(&pack, mode).unwrap();
+        let sealed = write_sealed(&pack, b"sealed").unwrap();
+        assert_ne!(sealed, pack);
+        assert_eq!(std::fs::read(&pack).unwrap(), b"plain");
+        assert_eq!(std::fs::read(&sealed).unwrap(), b"sealed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn push_specs() {

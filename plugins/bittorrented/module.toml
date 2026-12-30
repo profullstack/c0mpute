@@ -33,7 +33,7 @@
 [module]
 id          = "bittorrented"
 name        = "bittorrented: manage the torlink seedbox on your node"
-version     = "0.3.238"
+version     = "0.3.239"
 kind        = "service"
 category    = "media"
 status      = "available"

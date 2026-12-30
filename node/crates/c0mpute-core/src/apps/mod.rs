@@ -3269,34 +3269,35 @@ impl Apps {
                 file,
                 tag,
             } => {
-                // A node that already has the image is ready whatever happens
-                // below; it only tries to become a source for the others.
-                let hosting = match self.0.hosting.as_ref() {
-                    Some(h) => h,
-                    None if present => return Ok(()),
-                    None => anyhow::bail!("hosting is off on this node"),
+                let Some(hosting) = self.0.hosting.as_ref() else {
+                    if present {
+                        return Ok(());
+                    }
+                    anyhow::bail!("hosting is off on this node");
                 };
+                // A node that already has the image is ready now. Becoming a
+                // source for the others is done beside it, never waited for: a
+                // copy that hung kept apps down after a restart (2026-12-30).
+                if present {
+                    let (a, hosting, rec) = (self.clone(), hosting.clone(), rec.clone());
+                    let (site_id, manifest) = (site_id.clone(), manifest.clone());
+                    tokio::spawn(async move {
+                        match a.site_record(&hosting, &site_id).await {
+                            Some(s) if s.manifest == manifest => a.keep_image_site(&hosting, &s, &rec.app_id).await,
+                            _ => {}
+                        }
+                    });
+                    return Ok(());
+                }
                 let site = match self.site_record(hosting, site_id).await {
                     Some(s) if s.manifest == *manifest => s,
-                    _ if present => return Ok(()),
                     Some(_) => anyhow::bail!(
                         "image site is at another version (waiting for the matching record)"
                     ),
                     None => anyhow::bail!("image site is not known yet"),
                 };
-                // Keep a real copy of the image site (stored and announced), so
-                // every holder of the app is a source the next one can fetch
-                // from: an app never depends on hosting nodes it cannot reach.
                 // A node too full to keep a copy still reads it once below.
-                match hosting.replicate(&site).await {
-                    Ok(()) => hosting.announce_holding().await,
-                    Err(e) => {
-                        debug!(app = %rec.app_id, err = %e, "apps: not keeping a copy of the image site")
-                    }
-                }
-                if present {
-                    return Ok(());
-                }
+                self.keep_image_site(hosting, &site, &rec.app_id).await;
                 let (_, bytes) = hosting
                     .read_file(&site, file)
                     .await?
@@ -3314,6 +3315,19 @@ impl Apps {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Keep a real copy of the image site (stored and announced), so every
+    /// holder of the app is a source the next one can fetch from: an app never
+    /// depends on hosting nodes it cannot reach. Given up after a while; what
+    /// did arrive is kept and the next attempt goes on from there.
+    async fn keep_image_site(&self, hosting: &Hosting, site: &crate::hosting::site::SiteRecord, app: &str) {
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+        match tokio::time::timeout(LONGEST, hosting.replicate(site)).await {
+            Ok(Ok(())) => hosting.announce_holding().await,
+            Ok(Err(e)) => debug!(%app, err = %e, "apps: not keeping a copy of the image site"),
+            Err(_) => debug!(%app, "apps: copying the image site takes too long, going on without"),
         }
     }
 
