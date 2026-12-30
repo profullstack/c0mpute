@@ -108,7 +108,7 @@ c0mpute node link --token c0e_...                                       # instal
         <Code>
 {`curl -fsSL https://c0mpute.com/operator.sh | bash -s -- --enroll c0e_...
 #   --yes                         do not ask
-#   --services ai,storage,hosting exactly these (also: rent, vm, apps, exec)
+#   --services ai,storage,hosting exactly these (also: rent, vm, apps, exec, radio)
 #   --desktops xfce,kde,gnome     VM desktops to offer (needs /dev/kvm)
 #   --rate 0.0833                 your price for a desktop per hour ($2 a day)
 #   --hosting-gib 50              disk for hosting, and again for storage

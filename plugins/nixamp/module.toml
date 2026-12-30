@@ -1,6 +1,7 @@
 # c0mpute plugin manifest. See dips/0006-module-model.md.
 #
-# Optional, off unless you install it. nixamp (https://nixamp.com, npm
+# On every node the operator script sets up (service "radio"; leave it out with
+# --services). nixamp (https://nixamp.com, npm
 # `nixamp`) is a music player and radio server: it plays a folder of music or
 # any link as stations other people can tune in to, and it can broadcast a
 # station to streaming platforms over RTMP. Its source lives upstream; this
@@ -8,12 +9,15 @@
 #
 # `c0mpute plugin install nixamp`:
 #   1. installs the nixamp CLI (nixamp.com/install.sh) if it is not on PATH,
-#   2. checks for ffmpeg and ffprobe, which nixamp needs,
-#   3. prints how to start a station and how to put it on c0mpute Live
-#      (`--rtmp c0mpute=<stream key>`), so the node's own relays and every
-#      other node carry it.
-# Nothing is started and the c0mpute config is not changed: running a radio
-# station is the operator's choice. A node that only wants to be paid for
+#   2. checks for ffmpeg and ffprobe, and fetches Node.js when the machine has
+#      none that will do,
+#   3. on Linux sets up a systemd user service that starts once the operator
+#      signs in with `nixamp login`: the server is then theirs, with its own
+#      name and certificate, listed on nixamp.com, and takes music sent from
+#      bittorrented.com.
+#   4. prints how to put a station on c0mpute Live (`--rtmp c0mpute=<key>`).
+# Until that sign-in nothing runs and nothing listens, and the c0mpute config
+# is never changed. A node that only wants to be paid for
 # relaying live streams needs nothing from here; that is the built-in
 # live-stream plugin, on by default.
 
@@ -24,7 +28,7 @@ version     = "0.3.237"
 kind        = "service"
 category    = "media"
 status      = "available"
-description = "Optional: install the nixamp music player and radio server on a node, and broadcast its stations to c0mpute Live so the network relays them. Needs ffmpeg."
+description = "The nixamp music player and radio server, set up on every new node: sign in once and it broadcasts your music, is listed on nixamp.com, and can go on c0mpute Live. Needs ffmpeg."
 author      = "Profullstack"
 license     = "MIT"
 homepage    = "https://nixamp.com"

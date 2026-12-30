@@ -62,6 +62,8 @@
 #                               vm       rent out VM desktops too (needs /dev/kvm)
 #                               apps     run app backends in containers
 #                               exec     run sandboxed commands in containers
+#                               radio    a nixamp server, to broadcast music from this node; it
+#                                        starts only after you sign in: nixamp login --device
 #   --yes, -y                 do not ask: turn on everything supported (or --services)
 #   --allow-sleep             leave suspend alone (default: sleep is masked, so closing the lid
 #                             or idling does not take the node offline; undo with
@@ -188,6 +190,7 @@ if [ "$OS" = Linux ] && [ "$RENT" = 1 ]; then
   { [ "$HAS_KVM" = 1 ] && [ "$FREE_GIB" -ge 40 ] && [ "$RAM_GB" -ge 12 ]; } && SUPPORTED="$SUPPORTED vm"
   SUPPORTED="$SUPPORTED apps exec"
 fi
+SUPPORTED="$SUPPORTED radio"
 about() {
   case "$1" in
     ai)      echo "the network's standard jobs: chat inference, speech, images, music, embeddings, crawl (each runs only where the hardware fits${GPU:+; GPU: $GPU})" ;;
@@ -197,6 +200,7 @@ about() {
     vm)      echo "rent out VM desktops too: GNOME, KDE or Xfce, the renter has root in their own VM" ;;
     apps)    echo "run app backends for the network in containers" ;;
     exec)    echo "run sandboxed commands for the network in containers" ;;
+    radio)   echo "a nixamp server to broadcast your music from, listed on nixamp.com (starts only once you sign in with nixamp login)" ;;
   esac
 }
 has() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
@@ -205,8 +209,8 @@ if [ "$MAC_HOST" = 1 ]; then
 elif [ -n "$SERVICES" ]; then
   SERVICES="$(printf '%s' "$SERVICES" | tr ',' ' ')"
   for v in $SERVICES; do
-    case "$v" in ai|storage|hosting|rent|vm|apps|exec) ;; *) die "--services: a comma list of ai, storage, hosting, rent, vm, apps, exec" ;; esac
-    has "$v" "$SUPPORTED" || die "--services: this machine cannot do $v$([ "$v" = vm ] && echo " (it needs /dev/kvm, 40 GiB free and 12 GB of RAM)")$([ "$RENT" = 0 ] && echo " with --no-rent")$([ "$OS" = Darwin ] && echo " (a Mac stores, hosts and runs the standard jobs)")"
+    case "$v" in ai|storage|hosting|rent|vm|apps|exec|radio) ;; *) die "--services: a comma list of ai, storage, hosting, rent, vm, apps, exec, radio" ;; esac
+    has "$v" "$SUPPORTED" || die "--services: this machine cannot do $v$([ "$v" = vm ] && echo " (it needs /dev/kvm, 40 GiB free and 12 GB of RAM)")$([ "$RENT" = 0 ] && echo " with --no-rent")$([ "$OS" = Darwin ] && echo " (a Mac stores, hosts, runs the standard jobs and can have nixamp)")"
   done
   if has vm "$SERVICES" && ! has rent "$SERVICES"; then SERVICES="$SERVICES rent"; fi
 elif [ "$ASSUME_YES" = 0 ] && [ -t 1 ] && [ -r /dev/tty ] && [ -z "${C0MPUTE_NO_ASK:-}" ]; then
@@ -594,6 +598,19 @@ else
 fi
 fi
 
+# ---------------------------------------------------------------- 5b. nixamp
+# Installed, and set to start when you sign in. Never a reason for the node's setup to fail.
+RADIO=""
+if [ "$MAC_HOST" = 0 ] && has radio "$SERVICES"; then
+  say "nixamp"
+  if [ "$OS" = Linux ] && ! command -v ffprobe >/dev/null; then
+    if command -v apt-get >/dev/null; then sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null; then sudo dnf install -y -q ffmpeg-free >/dev/null 2>&1 || true; fi
+  fi
+  if NIXAMP_NODE_NAME="$(printf '%s' "${NAME:-$(hostname)}" | cut -d. -f1)" "$BIN" plugin install nixamp </dev/null; then RADIO=ok
+  else RADIO=failed; echo "warning: nixamp was not installed; the node itself is fine. Try again with: c0mpute plugin install nixamp"; fi
+fi
+
 # ---------------------------------------------------------------- 6. extras
 if [ -n "$TS_KEY" ] && [ "$OS" = Darwin ]; then
   say "tailscale"
@@ -653,6 +670,10 @@ echo "node      $PEER"
 "$BIN" node status 2>/dev/null | grep '^linked to account' || { echo "NOT linked"; ok=0; }
 [ "$MAC_HOST" = 1 ] || echo "services  ${SERVICES:-none}"
 [ "$MAC_HOST" = 1 ] || [ -z "$DISK_GIB" ] || echo "disk      sharing at most ${DISK_GIB} GiB with the network (change it: c0mpute disk share <size>)"
+if [ "$RADIO" = ok ]; then
+  if [ -f "${XDG_STATE_HOME:-$HOME_DIR/.local/state}/nixamp/session.json" ]; then echo "nixamp    installed and signed in"
+  else echo "nixamp    installed; sign in once to start it: nixamp login --device"; fi
+fi
 if [ "$CONTAINERS" = 1 ]; then
   "$BIN" apps guard status 2>&1 | grep -c '^ok' >/dev/null && echo "guard     trusted by the worker" || { echo "guard     NOT trusted (sudo journalctl -u c0mpute-apps-guard)"; ok=0; }
 fi
