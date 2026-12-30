@@ -12,7 +12,7 @@
 //! c0mpute chat history                   # saved conversations, this machine's and the account's
 //! cat notes.md | c0mpute chat --system "summarize"
 //! c0mpute chat models | whoami | logout
-//! c0mpute chat mcp                       # stdio MCP bridge to https://c0mpute.com/api/mcp
+//! c0mpute chat mcp                       # stdio MCP bridge to https://c0mpute.com/mcp
 //! c0mpute chat connect hosting --name n1 # publish what you /push hosting from c0mpute.com/chat
 //! c0mpute chat push hosting ls           # your pushed sites (also nodes, status, rm, <name> <dir>)
 //! c0mpute chat plugins add threatcrush   # chat plugins: remote MCP tools the model can use (ls, add, rm, on, off)

@@ -649,7 +649,7 @@ c0mpute rent stop <id>              # end early; files are wiped`,
       {
         title: "Let an agent rent one",
         text: "The c0mpute MCP server rents, checks and stops desktops for an AI agent from your balance, after it tells you the price and you confirm.",
-        example: `# MCP at https://c0mpute.com/api/mcp
+        example: `# MCP at https://c0mpute.com/mcp
 rent_box { "kind": "desktop", "days": 1, "confirm_charge": true }
 rental_status { "id": "<id>" }   # the desktop link once it is running`,
       },
@@ -731,7 +731,7 @@ c0mpute rent marketer show <id>     # cards with their open links`,
       {
         title: "Let an agent run your launch",
         text: "The c0mpute MCP server starts, checks and pauses marketers for an AI agent, after it tells you how billing works and you confirm.",
-        example: `# MCP at https://c0mpute.com/api/mcp
+        example: `# MCP at https://c0mpute.com/mcp
 rent_marketer { "urls": ["https://your-product.com"], "handoff": ["x"], "cap_usd": 5, "confirm_charge": true }
 marketer_status { "id": "<id>" }`,
       },
@@ -774,7 +774,7 @@ cd tipjar && npm test`,
       {
         title: "Start from a stack selection or an agent",
         text: "profullstack.com/stack/build sends its selection here, and the c0mpute MCP server lets an AI agent start and watch a build after it tells you how billing works and you confirm.",
-        example: `# MCP at https://c0mpute.com/api/mcp
+        example: `# MCP at https://c0mpute.com/mcp
 rent_builder { "description": "A dive log PWA ...", "cap_usd": 5, "confirm_charge": true }
 builder_status { "id": "<id>" }`,
       },
@@ -806,7 +806,7 @@ builder_status { "id": "<id>" }`,
       {
         title: "Let an AI agent browse, and watch it work",
         text: "The c0mpute MCP server starts a browser from your balance after the agent tells you the price, then navigates, clicks, types, reads and screenshots it. Open the live link on your phone to watch the agent, or take over.",
-        example: `# MCP at https://c0mpute.com/api/mcp
+        example: `# MCP at https://c0mpute.com/mcp
 start_browser { "minutes": 30, "confirm_charge": true }
 browser_navigate { "id": "<id>", "url": "https://example.com" }
 browser_snapshot { "id": "<id>" }                 # @e3 button "Check out"
@@ -854,7 +854,7 @@ c0mpute rent extend <id> --days 1   # charged now, at the price you rented at`,
         title: "Check before you buy",
         text: "Macs are scarce: one renter per Mac. Ask whether one is free and what it costs today; an agent can rent one with the MCP server after you agree to the price and to Apple's license.",
         example: `curl -s https://c0mpute.com/api/v1/rentals/mac
-# MCP at https://c0mpute.com/api/mcp
+# MCP at https://c0mpute.com/mcp
 rent_box { "kind": "mac", "days": 1, "accept_apple_sla": true, "confirm_charge": true }`,
       },
     ],

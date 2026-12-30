@@ -7,10 +7,10 @@
 //   - CLI device login (the same as `c0mpute chat login`): a short code you
 //     approve at c0mpute.com/cli/approve; gives a full API key. For browsers where
 //     chrome.identity is missing, or to paste nothing and still sign in.
-// Every action is a tool call on https://c0mpute.com/api/mcp (JSON-RPC 2.0).
+// Every action is a tool call on https://c0mpute.com/mcp (JSON-RPC 2.0).
 
 export const SITE = "https://c0mpute.com";
-export const MCP_URL = `${SITE}/api/mcp`;
+export const MCP_URL = `${SITE}/mcp`;
 export const SCOPE = "mcp";
 
 // ── pure helpers (tested in c0mpute.test.js) ─────────────────────────────

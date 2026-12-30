@@ -58,7 +58,7 @@ c0mpute rent stop <id>`}</pre>
           <code>GET</code> lists the store and your choice), or once per session with <code>extensions</code> on the create call.
         </p>
         <p>
-          API: <code>POST /api/v1/rentals {`{kind: "browser", minutes}`}</code>, then <code>POST /api/v1/rentals/&lt;id&gt;/browser {`{commands: ["goto example.com", "snapshot -i"]}`}</code>. MCP (<code>https://c0mpute.com/api/mcp</code>): <code>start_browser</code>, <code>browser_navigate</code>,{" "}
+          API: <code>POST /api/v1/rentals {`{kind: "browser", minutes}`}</code>, then <code>POST /api/v1/rentals/&lt;id&gt;/browser {`{commands: ["goto example.com", "snapshot -i"]}`}</code>. MCP (<code>https://c0mpute.com/mcp</code>): <code>start_browser</code>, <code>browser_navigate</code>,{" "}
           <code>browser_snapshot</code>, <code>browser_run</code>, <code>browser_screenshot</code>, <code>browser_click</code>, <code>browser_type</code>, <code>browser_text</code>, <code>stop_rental</code>.
         </p>
       </section>

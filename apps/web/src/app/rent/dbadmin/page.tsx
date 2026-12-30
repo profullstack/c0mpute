@@ -45,7 +45,7 @@ GRANT USAGE ON SCHEMA public TO c0mpute_dba;
         <h2 className="font-bold">from an agent or the API</h2>
         <p>
           API: <code>POST /api/v1/dbadmins {"{url, goals, cadence, cap_usd}"}</code>, then <code>GET /api/v1/dbadmins/&lt;id&gt;</code> for findings and
-          reports; <code>POST /api/v1/dbadmins/&lt;id&gt; {"{action: \"run\"}"}</code> to check now. MCP (<code>https://c0mpute.com/api/mcp</code>):{" "}
+          reports; <code>POST /api/v1/dbadmins/&lt;id&gt; {"{action: \"run\"}"}</code> to check now. MCP (<code>https://c0mpute.com/mcp</code>):{" "}
           <code>rent_dbadmin</code>, <code>dbadmin_status</code>, <code>dbadmin_control</code>, <code>list_dbadmins</code>.
         </p>
       </section>

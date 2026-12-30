@@ -305,7 +305,7 @@ export default async function LeaderboardPage({ searchParams }: { searchParams: 
         <div className="grid gap-6 xl:grid-cols-2">
           <ResourceTable
             title={`[ MCP tools · ${WINDOW_LABEL[w]} ]`}
-            description={`Agent calls to the c0mpute MCP server (c0mpute.com/api/mcp) by tool: ${n(b.agents.totals.mcp_calls)} in this window. A tool fewer than 3 agents used is counted under other.`}
+            description={`Agent calls to the c0mpute MCP server (c0mpute.com/mcp) by tool: ${n(b.agents.totals.mcp_calls)} in this window. A tool fewer than 3 agents used is counted under other.`}
             columns={[
               { key: "label", label: "Tool" },
               { key: "calls", label: "Calls" },

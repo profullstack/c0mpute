@@ -97,9 +97,9 @@ c0mpute tools run github.list_repos`}</CodeBlock>
   -H "Authorization: Bearer $C0MPUTE_API_KEY" -H "content-type: application/json" \\
   -d '{"tool":"github.create_issue","args":{"owner":"me","repo":"app","title":"Bug"}}'`}</CodeBlock>
         <p className="comment">// MCP: exactly the tools your account can run</p>
-        <CodeBlock>{`claude mcp add --transport http c0mpute-tools https://c0mpute.com/api/mcp/tools \\
+        <CodeBlock>{`claude mcp add --transport http c0mpute-tools https://c0mpute.com/mcp/tools \\
   --header "Authorization: Bearer $C0MPUTE_API_KEY"
-# narrow it: https://c0mpute.com/api/mcp/tools?tools=github.*,nichedb.search&tag=read`}</CodeBlock>
+# narrow it: https://c0mpute.com/mcp/tools?tools=github.*,nichedb.search&tag=read`}</CodeBlock>
         <p className="text-sm text-[var(--color-dim)]">
           Get a <code>c0k_</code> key at <a href="/account">/account</a>. MCP clients that sign in with OAuth can use the URL without a key.
         </p>

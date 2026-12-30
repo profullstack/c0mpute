@@ -81,7 +81,7 @@ describe("oauth store", () => {
 
   test("metadata points at this site", () => {
     expect(authServerMetadata("https://c0mpute.com").registration_endpoint).toBe("https://c0mpute.com/api/oauth/register");
-    expect(protectedResourceMetadata("https://c0mpute.com").resource).toBe("https://c0mpute.com/api/mcp");
+    expect(protectedResourceMetadata("https://c0mpute.com").resource).toBe("https://c0mpute.com/mcp");
   });
 });
 

@@ -50,7 +50,7 @@ export function catalogDoc(tools: ToolSpec[], available?: Set<string>) {
       execute: `${site}/v1/tools/execute`,
       chat: `${site}/v1/chat/completions (c0mpute_tools: ["github.*"])`,
       connections: `${site}/api/v1/connections`,
-      mcp: `${site}/api/mcp/tools`,
+      mcp: `${site}/mcp/tools`,
       docs: `${site}/tools`,
     },
   };

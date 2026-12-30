@@ -64,7 +64,7 @@ curl -s -X POST https://c0mpute.com/api/v1/doofbox/orders -H "authorization: Bea
   -H 'content-type: application/json' \\
   -d '{"base":"thinkstation-p520","gpu":"rtx-3090-24gb","storage":[{"id":"nvme-1tb","qty":1}],"contact_email":"you@example.com"}'`}</pre>
         <p>
-          MCP (<code>https://c0mpute.com/api/mcp</code>): <code>doofbox_catalog</code>, <code>doofbox_suggest</code>, <code>doofbox_quote</code>,{" "}
+          MCP (<code>https://c0mpute.com/mcp</code>): <code>doofbox_catalog</code>, <code>doofbox_suggest</code>, <code>doofbox_quote</code>,{" "}
           <code>order_doofbox</code>, <code>list_doofboxes</code>.
         </p>
       </section>

@@ -2742,7 +2742,7 @@ $ cat notes.md | c0mpute chat --system "summarize" --model huihui_ai/qwen3.5-abl
       </div>
       <div className="space-y-2">
         <h2 className="font-semibold">[ MCP ]</h2>
-        <CodeBlock>{`$ claude mcp add --transport http c0mpute https://c0mpute.com/api/mcp \\
+        <CodeBlock>{`$ claude mcp add --transport http c0mpute https://c0mpute.com/mcp \\
     --header "Authorization: Bearer $C0MPUTE_API_KEY"
 
 # stdio clients: { "command": "c0mpute", "args": ["chat", "mcp"] }

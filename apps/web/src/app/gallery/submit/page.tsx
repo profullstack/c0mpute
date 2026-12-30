@@ -75,7 +75,7 @@ curl -X POST https://c0mpute.com/api/v1/gallery/submissions -H 'content-type: ap
   -d '{"url":"https://example.com","tier":"free","contact_email":"you@example.com"}'`}</pre>
         <p>
           MCP: <code>gallery_submit</code>, <code>gallery_status</code> and <code>gallery_list</code> on{" "}
-          <code>https://c0mpute.com/api/mcp</code>. API reference: <a href="https://github.com/profullstack/c0mpute/blob/master/docs/gallery-api.md">docs/gallery-api.md</a>.
+          <code>https://c0mpute.com/mcp</code>. API reference: <a href="https://github.com/profullstack/c0mpute/blob/master/docs/gallery-api.md">docs/gallery-api.md</a>.
         </p>
       </section>
     </div>

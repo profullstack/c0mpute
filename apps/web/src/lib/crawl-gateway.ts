@@ -21,6 +21,8 @@ export const gateway = createGateway({
   coinpay: { apiKey: env("COINPAY_X402_KEY") },
   payTo: env("CRAWL_PAY_TO"),
   contact: "mailto:support@c0mpute.com",
+  // An agent using c0mpute over MCP is a customer, not a crawler.
+  openPaths: ["/mcp"],
 });
 
 /** Resolves to a Response for a refused crawler, or undefined to carry on. */

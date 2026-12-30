@@ -11,15 +11,15 @@ export const maxDuration = 120;
 
 /**
  * The c0mpute tools MCP server for one person (Streamable HTTP, JSON responses):
- *   claude mcp add --transport http c0mpute-tools "https://c0mpute.com/api/mcp/tools" --header "Authorization: Bearer c0k_..."
+ *   claude mcp add --transport http c0mpute-tools "https://c0mpute.com/mcp/tools" --header "Authorization: Bearer c0k_..."
  *   (or the c0mpute OAuth sign-in, as for /api/mcp)
  * tools/list = exactly the tools this account can run: its linked accounts plus
  * the instant tools. Narrow it with ?tools=github.*,nichedb.search&provider=slack&tag=read.
  */
 export async function POST(req: Request) {
-  if (!/^Bearer\s/i.test(req.headers.get("authorization") ?? "")) return mcpUnauthorized();
+  if (!/^Bearer\s/i.test(req.headers.get("authorization") ?? "")) return mcpUnauthorized(req);
   const user = await currentUser(req, { oauth: true });
-  if (!user) return mcpUnauthorized();
+  if (!user) return mcpUnauthorized(req);
   const body = await req.json().catch(() => null);
   if (!body) return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }, 400);
   const batch = Array.isArray(body) ? body : [body];

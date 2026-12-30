@@ -1,14 +1,14 @@
 # c0mpute in ChatGPT, Claude and Claude Code
 
-c0mpute.com runs a remote MCP server at **`https://c0mpute.com/api/mcp`**. Add
+c0mpute.com runs a remote MCP server at **`https://c0mpute.com/mcp`**. Add
 it to an assistant and you can say "put this page on the network" and get back
 a gateway URL, the same thing `c0mpute hosting publish` does from a terminal.
 
 | Client | How |
 | --- | --- |
-| Claude (claude.ai, desktop, mobile) | Settings, Connectors, Add custom connector, URL `https://c0mpute.com/api/mcp` |
-| ChatGPT | Settings, Apps & Connectors, Advanced, turn on Developer mode, then Create: URL `https://c0mpute.com/api/mcp`, authentication OAuth |
-| Claude Code | `/plugin marketplace add profullstack/claude-plugins` then `/plugin install c0mpute@profullstack`, or `claude mcp add --transport http c0mpute https://c0mpute.com/api/mcp` |
+| Claude (claude.ai, desktop, mobile) | Settings, Connectors, Add custom connector, URL `https://c0mpute.com/mcp` |
+| ChatGPT | Settings, Apps & Connectors, Advanced, turn on Developer mode, then Create: URL `https://c0mpute.com/mcp`, authentication OAuth |
+| Claude Code | `/plugin marketplace add profullstack/claude-plugins` then `/plugin install c0mpute@profullstack`, or `claude mcp add --transport http c0mpute https://c0mpute.com/mcp` |
 | Anything else | Any MCP client that speaks Streamable HTTP + OAuth 2.1, or send `Authorization: Bearer c0k_...` with a key from c0mpute chat |
 
 ## Signing in

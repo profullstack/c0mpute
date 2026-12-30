@@ -69,7 +69,7 @@ c0mpute chat login   # the same thing, kept for scripts that use it`}
         </Code>
         <P>
           API and MCP take <code>Authorization: Bearer c0k_...</code> (a key from <code>c0mpute login</code> or the account page). MCP clients
-          (Claude, ChatGPT) can instead connect to <code>https://c0mpute.com/api/mcp</code> and sign in through OAuth; tools include{" "}
+          (Claude, ChatGPT) can instead connect to <code>https://c0mpute.com/mcp</code> and sign in through OAuth; tools include{" "}
           <code>whoami</code>, <code>list_my_nodes</code>, <code>my_earnings</code>, <code>fleet_list</code>, <code>fleet_plan</code>, <code>fleet_action</code>,{" "}
           <code>fleet_earnings</code>, <code>earnings_pnl</code>, <code>fleet_alerts_get</code>, <code>fleet_alerts_set</code> and <code>link_node</code>.
         </P>
@@ -1109,7 +1109,7 @@ curl -s 'https://c0mpute.com/api/v1/dbml/dbml-to-sql?dialect=mysql' -H "Authoriz
 
 # MCP: validate_dbml, parse_dbml, summarize_dbml, review_dbml, format_dbml,
 # dbml_to_sql, sql_to_dbml, scaffold_dbml, list_review_rules, dbml_syntax
-claude mcp add --transport http c0mpute https://c0mpute.com/api/mcp
+claude mcp add --transport http c0mpute https://c0mpute.com/mcp
 
 # CLI (c0mpute login first; --local runs this binary's own engine, free and offline)
 c0mpute dbml validate schema.dbml

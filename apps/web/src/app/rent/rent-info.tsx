@@ -24,7 +24,7 @@ c0mpute rent ${k} --days 1${ssh ? (k === "w3bs" ? "          # uses ~/.ssh/id_ed
 c0mpute rent list | extend <id> --days 2 | stop <id>`}</pre>
       <p>
         API: <code>POST /api/v1/rentals {`{kind: "${k}", days${ssh ? ', ssh_key' : ""}}`}</code>, then <code>GET /api/v1/rentals/&lt;id&gt;</code> until it is running.
-        MCP (<code>https://c0mpute.com/api/mcp</code>): <code>rent_box</code>, <code>rental_status</code>, <code>extend_rental</code>, <code>stop_rental</code>.
+        MCP (<code>https://c0mpute.com/mcp</code>): <code>rent_box</code>, <code>rental_status</code>, <code>extend_rental</code>, <code>stop_rental</code>.
       </p>
     </section>
   );

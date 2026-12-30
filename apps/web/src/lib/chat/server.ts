@@ -11,6 +11,7 @@ import { createStore, type Sql, type Store, type User } from "./store";
 import { billedSubjectHeaders } from "./billed-subject";
 import { createSpendStore, spendFromCharge, USAGE_CHARGE_PATH, type SpendStore } from "../earnings/spend";
 import { createPushStore, type PushStore } from "./push";
+import { mcpPathOf } from "./mcp-path";
 import { createOAuthStore, type OAuthStore } from "./oauth";
 import { createStorageStore, type StorageStore } from "./storage";
 import { createPluginStore, pluginKey, type PluginStoreDb } from "./plugin-store";
@@ -261,12 +262,12 @@ export function json(body: unknown, status = 200, headers: Record<string, string
  * 401 for the MCP server: names the protected-resource metadata, which is how
  * an MCP client (ChatGPT, claude.ai, Claude Code) finds where to sign in.
  */
-export function mcpUnauthorized() {
+export function mcpUnauthorized(req: Request) {
   return json(
     { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Sign in to c0mpute (OAuth), or send Authorization: Bearer c0k_..." } },
     401,
     {
-      "www-authenticate": `Bearer realm="c0mpute", resource_metadata="${siteUrl()}/.well-known/oauth-protected-resource"`,
+      "www-authenticate": `Bearer realm="c0mpute", resource_metadata="${siteUrl()}/.well-known/oauth-protected-resource${mcpPathOf(req)}"`,
       "access-control-allow-origin": "*",
       "access-control-expose-headers": "www-authenticate",
     },

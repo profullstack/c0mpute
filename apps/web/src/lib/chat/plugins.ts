@@ -64,7 +64,7 @@ const isOwnHost = (u: string) => {
 
 /**
  * The package catalog minus c0mpute itself: its entry points at
- * c0mpute.com/api/mcp, whose hosting tools are already native in c0mpute chat.
+ * c0mpute.com/mcp, whose hosting tools are already native in c0mpute chat.
  */
 export function catalogFor(_site = siteUrl()): CatalogEntry[] {
   const money: CatalogEntry[] = [...FINANCE_CATALOG, ...DOCS_CATALOG].map((e) => ({ slug: e.slug, name: e.name, title: e.name, description: e.description, url: e.url, icon: e.icon, default: e.default }));

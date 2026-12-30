@@ -28,7 +28,7 @@ labelled as credited, not as earnings.
   Approve a short code at c0mpute.com/cli/approve; you get a full API key. Use it
   where `chrome.identity` is missing.
 
-Everything runs as tool calls on `https://c0mpute.com/api/mcp` (the same tools
+Everything runs as tool calls on `https://c0mpute.com/mcp` (the same tools
 Claude, ChatGPT and the CLI use): `whoami`, `chat`, `list_models`,
 `list_rentals`, `earnings_pnl`, `fleet_list`, `fleet_action`, `fleet_earnings`.
 

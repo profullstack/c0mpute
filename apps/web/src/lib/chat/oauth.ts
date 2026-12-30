@@ -1,4 +1,4 @@
-// OAuth 2.1 for the remote MCP server (/api/mcp), so ChatGPT apps, claude.ai
+// OAuth 2.1 for the remote MCP server (/mcp), so ChatGPT apps, claude.ai
 // connectors and Claude Code can sign a person in without a pasted key.
 //
 // c0mpute.com is its own authorization server: dynamic client registration
@@ -9,6 +9,7 @@
 // can see and revoke it with their other keys.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { MCP_PATH, type McpPath } from "./mcp-path";
 import { CLAIMS_SCHEMA, claimOnce, type Sql } from "./store";
 
 export const CLIENT_PREFIX = "c0c_";
@@ -288,9 +289,9 @@ export function authServerMetadata(site: string) {
   };
 }
 
-export function protectedResourceMetadata(site: string) {
+export function protectedResourceMetadata(site: string, path: McpPath = MCP_PATH) {
   return {
-    resource: `${site}/api/mcp`,
+    resource: `${site}${path}`,
     authorization_servers: [site],
     bearer_methods_supported: ["header"],
     scopes_supported: [SCOPE],
