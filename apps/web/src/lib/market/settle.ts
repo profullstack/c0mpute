@@ -77,6 +77,8 @@ export const MARKET_SCHEMA = [
    )`,
   `CREATE INDEX IF NOT EXISTS market_usage_state ON market_usage (state, at)`,
   `CREATE INDEX IF NOT EXISTS market_usage_buyer ON market_usage (buyer_user, at)`,
+  // Covers the join from node_jobs in the operator P&L.
+  `CREATE INDEX IF NOT EXISTS idx_market_usage_report ON market_usage(job_id, state, reason, buyer_user, buyer_peer, cost_usd)`,
 ];
 
 /** Adapter jobs (LoRA training and answers from an adapter): peer to peer, billed nowhere else. */

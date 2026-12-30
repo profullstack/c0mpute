@@ -62,6 +62,8 @@ export const EARNINGS_MIGRATIONS = [
   `ALTER TABLE operator_nodes ADD COLUMN cost_usd_per_month REAL`,
   `ALTER TABLE operator_nodes ADD COLUMN cost_note TEXT`,
   `ALTER TABLE operator_nodes ADD COLUMN cost_updated_at TEXT`,
+  // Covers the operator P&L, which otherwise reads every job row it sums.
+  `CREATE INDEX IF NOT EXISTS idx_node_jobs_report ON node_jobs(node, completed_at, type, busy_s, paid_usd, buyer_peer, billed_elsewhere, job_id)`,
 ];
 
 /** One credited job as an aggregator's `GET /jobs` lists it. */
