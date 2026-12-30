@@ -199,10 +199,11 @@ impl Hosting {
 
     /// Whether `cur`, a repo version this node could not read just now, is
     /// lost: no node holds it, announces any version of the repo, or was
-    /// lately heard publishing it, and that has been so for
+    /// lately heard publishing it, and that has been so without a break for
     /// [`LOST_AFTER_TTLS`] holder TTLs since this node first noticed (a push
-    /// or a read that found it so starts the clock; a source turning up
-    /// stops it). `Err` says what to tell the pusher meanwhile.
+    /// or a read that found it so starts the clock; a source seen here or
+    /// by any repair pass in between, every 30 s, stops it). `Err` says what
+    /// to tell the pusher meanwhile.
     ///
     /// Only then may the owner's push replace the version without reading
     /// it ([`git::check_replace`]). Before this, such a repo could not be
@@ -228,7 +229,10 @@ impl Hosting {
         if lost.len() >= MAX_LOST && !lost.contains_key(&cur.manifest) {
             lost.clear();
         }
-        let since = *lost.entry(cur.manifest.clone()).or_insert_with(Instant::now);
+        let since = lost
+            .entry(cur.manifest.clone())
+            .or_insert_with(|| (cur.site_id.clone(), Instant::now()))
+            .1;
         let grace = self.0.timing.holder_ttl * LOST_AFTER_TTLS;
         let waited = since.elapsed();
         if waited >= grace {

@@ -495,9 +495,10 @@ struct Inner {
     /// [`Hosting::fill_due`]).
     unproven_since: std::sync::Mutex<HashMap<String, Instant>>,
     /// Git repo versions (by manifest hash) this node knows by record only
-    /// and found no source for, with when it first saw them so (see
-    /// [`Hosting::git_lost`]).
-    git_lost: std::sync::Mutex<HashMap<String, Instant>>,
+    /// and found no source for, as (site id, when it first saw them so). An
+    /// entry goes the moment a source is seen ([`Hosting::git_lost`], and
+    /// every repair pass looks).
+    git_lost: std::sync::Mutex<HashMap<String, (String, Instant)>>,
     /// Background challenges in flight, as (site id, holder).
     proving: std::sync::Mutex<HashSet<(String, String)>>,
     prove_slots: Semaphore,
@@ -1549,6 +1550,14 @@ impl Hosting {
             let gap = self.standing_gap();
             map.prune(now, self.0.timing.holder_ttl);
             map.prune_proofs(now, ttl.max(self.standing_span()));
+            // A repo version counted as without a source stops counting the
+            // moment one is seen, so only an unbroken absence makes it lost
+            // (a holder that comes and goes never does).
+            self.0
+                .git_lost
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, (site, _)| map.fetch_sources_at(site, now).iter().all(|p| *p == self.0.me));
             if let Some(r) = my_room {
                 map.set_room_bytes(&self.0.me, Some(r));
                 map.set_room(&self.0.me, Some(r / GIB_BYTES));
