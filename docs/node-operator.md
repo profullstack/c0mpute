@@ -37,11 +37,29 @@ With no flags it offers all of this, and each part only runs where the hardware 
 | `vm` | rent out VM desktops too: GNOME, KDE or Xfce, with root for the renter ([DIP 0049](../dips/0049-desktop-vm.md), node 0.3.170 and later) | Linux, `/dev/kvm`, 40 GiB free, 12 GB of RAM |
 | `apps` | run app backends for the network in containers | Linux, Docker |
 | `exec` | run sandboxed commands for the network in containers | Linux, Docker |
+| `radio` | a [nixamp](https://nixamp.com) server to broadcast your music from ([below](#nixamp-on-your-node)) | ffmpeg (installed for you); port 4321 reachable from outside |
 
 Run in a terminal, it lists what the machine supports and asks `Turn on all of these? [Y/n]`; answering `n`
 asks about each one. `--yes` skips the question. `--services storage,hosting` names them yourself, and a
-service the machine cannot do is refused before anything is installed. A Mac does `ai`, `storage` and
-`hosting`.
+service the machine cannot do is refused before anything is installed. A Mac does `ai`, `storage`,
+`hosting` and `radio` (there it installs the player, with no service).
+
+### nixamp on your node
+
+Every node gets nixamp installed, set to start once you sign in, and not before: until then nothing runs and
+nothing listens.
+
+```sh
+nixamp login --device      # approve it in a browser you are signed in to; the server then starts by itself
+```
+
+It gets a name and an https certificate from nixamp.com, comes back after a reboot, is listed on nixamp.com, and is
+a server you can send music to from bittorrented.com (Broadcast with Nixamp). Listeners connect to port 4321, so a
+node behind a home router needs that port forwarded. It runs at low priority with at most 2 GB of memory.
+
+Leave it out with `--services`, turn it off with `systemctl --user disable --now nixamp nixamp-signin.path`, or
+keep it off the public list with `NIXAMP_NODE_PUBLISH=0 c0mpute plugin install nixamp`. A nixamp you already run on
+the machine is left as it is.
 
 The standard jobs come from the node's own default list, read from the installed binary, so a new machine
 gets every job type the release knows. (Before 2026-12-04 this script wrote `roles = ["storage", "hosting",

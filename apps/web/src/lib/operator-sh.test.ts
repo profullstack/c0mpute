@@ -13,8 +13,9 @@ const SCRIPT = join(import.meta.dir, "../../../../bin/c0mpute-node-operator.sh")
 
 /** The c0mpute binary the fake installer puts in place: answers what the script asks, logs the rest. */
 const FAKE_C0MPUTE = `#!/bin/sh
-echo "c0mpute $*" >> "$STUB_LOG"
+echo "c0mpute $*\${NIXAMP_NODE_NAME:+ name=$NIXAMP_NODE_NAME}" >> "$STUB_LOG"
 case "$*" in
+  "plugin install nixamp") exit "\${FAKE_NIXAMP_EXIT:-0}" ;;
   --version) echo "c0mpute 9.9.9" ;;
   "node status") printf 'node 12D3KooWTestPeer\\nlinked to account u_test\\n' ;;
   "status --json") echo '{"roles":["storage","gateway","verifier","tts","stt","crawl","hosting","embed","inference","mailbox"],"roles_source":"default"}' ;;
@@ -88,7 +89,7 @@ EOS
 `,
 };
 
-function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boolean; volume?: string; userns?: "0" | "1" } = {}) {
+function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boolean; volume?: string; userns?: "0" | "1"; nixampFails?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "operator-sh-"));
   const bin = join(dir, "stubs");
   const home = join(dir, "home");
@@ -121,6 +122,7 @@ function run(os: "Linux" | "Darwin", args: string[], opts: { stdinScript?: boole
     FAKE_VOLUME: opts.volume ?? "",
     // kernel.apparmor_restrict_unprivileged_userns, as the sysctl stub answers it.
     FAKE_USERNS: opts.userns ?? "0",
+    FAKE_NIXAMP_EXIT: opts.nixampFails ? "1" : "0",
   };
   const p = opts.stdinScript
     ? Bun.spawnSync(["bash", "-s", "--", ...args], { env, stdin: readFileSync(SCRIPT) })
@@ -139,7 +141,7 @@ describe("operator.sh on Linux", () => {
     // The node's own default roles are kept (not narrowed to the few this script adds), then rent, apps and exec.
     expect(cfg).toContain('roles = ["storage", "gateway", "verifier", "tts", "stt", "crawl", "hosting", "embed", "inference", "mailbox", "rent", "apps", "exec"]');
     expect(cfg).toContain('kinds = ["desktop"]');
-    expect(r.out).toMatch(/services  ai storage hosting rent (vm )?apps exec/);
+    expect(r.out).toMatch(/services  ai storage hosting rent (vm )?apps exec radio/);
     // A node that sleeps is offline: suspend is masked, and the undo is printed.
     expect(r.log).toContain("sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target");
     expect(r.out).toContain("undo: sudo systemctl unmask sleep.target");
@@ -315,6 +317,23 @@ describe("operator.sh on Linux", () => {
     expect(mac.out).toContain("this machine cannot do rent");
     expect(mac.log).not.toContain("installer");
   });
+
+  test("nixamp: on every node by default, named after it, and never a reason for the setup to fail", () => {
+    const r = run("Linux", ["--enroll", "c0e_test", "--name", "box.example.com"]);
+    expect(r.code).toBe(0);
+    expect(r.log).toContain("c0mpute plugin install nixamp name=box\n");
+    expect(r.out).toContain("nixamp    installed; sign in once to start it: nixamp login --device");
+    // Left out when the services are named without it.
+    const without = run("Linux", ["--enroll", "c0e_test", "--services", "storage,hosting"]);
+    expect(without.log).not.toContain("plugin install nixamp");
+    // It failing is a warning; the node is still set up.
+    const failed = run("Linux", ["--enroll", "c0e_test", "--services", "storage,radio"], { nixampFails: true });
+    expect(failed.code).toBe(0);
+    expect(failed.out).toContain("warning: nixamp was not installed; the node itself is fine");
+    expect(failed.out).not.toContain("nixamp    installed");
+    // A dedicated rent-a-mac host runs nothing else.
+    expect(run("Darwin", ["--enroll", "c0e_test", "--kinds", "mac"]).log).not.toContain("plugin install nixamp");
+  }, 30_000);
 
   test("--allow-sleep leaves suspend alone", () => {
     const r = run("Linux", ["--enroll", "c0e_test", "--allow-sleep"]);
