@@ -258,6 +258,39 @@ struct Hashed {
     digests: Vec<[u8; 32]>,
     /// (name for the labeler, bytes) of the files to send to `/scan`.
     scans: Vec<(&'static str, Vec<u8>)>,
+    /// Every file's path with its SHA-256, to name the file a label is about.
+    paths: Vec<(String, [u8; 32])>,
+}
+
+/// Why a gateway did not take a pushed version ([`Hosting::policy_admit_pushed`]):
+/// the label its operator's policy refuses, and the files it names.
+#[derive(Debug)]
+pub struct PushRefused {
+    pub hit: Hit,
+    /// Paths of the labelled files, in manifest order.
+    pub paths: Vec<String>,
+}
+
+impl std::fmt::Display for PushRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let files = match self.paths.as_slice() {
+            [] => "a file".to_string(),
+            [one] => one.clone(),
+            [first, rest @ ..] => format!("{first} (and {} more)", rest.len()),
+        };
+        write!(
+            f,
+            "refused under this gateway's content policy (DIP-0036): {files} is labelled {} by {}",
+            self.hit.val, self.hit.labeler
+        )?;
+        if let Some(e) = &self.hit.evidence {
+            write!(f, " ({e})")?;
+        }
+        if !self.hit.appeal.is_empty() {
+            write!(f, "; appeal: {}", self.hit.appeal)?;
+        }
+        write!(f, ". Nothing was stored; another gateway may take it")
+    }
 }
 
 /// The label this node refuses a site for, and the files it names.
@@ -344,13 +377,22 @@ impl Hosting {
         }
     }
 
-    /// SHA-256 of every file of a site, from the chunks in the local store.
-    async fn policy_hash(&self, gate: &Gate, rec: &SiteRecord, m: &Manifest) -> Result<Hashed> {
+    /// SHA-256 of every file of a site, from the chunks in the local store
+    /// (and, for a version being pushed, the chunks `pushed` with it, by
+    /// blake3 hex).
+    async fn policy_hash(
+        &self,
+        gate: &Gate,
+        rec: &SiteRecord,
+        m: &Manifest,
+        pushed: Option<&HashMap<String, Vec<u8>>>,
+    ) -> Result<Hashed> {
         let files = self.policy_files(rec, m).await?;
         let (scans, max) = (gate.scans(), gate.max_scan_bytes());
         let mut out = Hashed {
             digests: Vec::with_capacity(files.len()),
             scans: Vec::new(),
+            paths: Vec::with_capacity(files.len()),
         };
         for (path, f) in files {
             if f.chunks.is_empty() {
@@ -361,23 +403,32 @@ impl Hosting {
             let mut keep = name.map(|_| Vec::new());
             let mut hasher = Sha256::new();
             for c in &f.chunks {
-                let hash = Hash::from_hex(c).with_context(|| format!("chunk hash of {path}"))?;
-                let bytes = self
-                    .0
-                    .store
-                    .get(&hash)
-                    .await
-                    .with_context(|| format!("chunk of {path}"))?;
-                hasher.update(&bytes);
+                let stored: Vec<u8>;
+                let bytes: &[u8] = match pushed.and_then(|p| p.get(c)) {
+                    Some(b) => b.as_slice(),
+                    None => {
+                        let hash = Hash::from_hex(c).with_context(|| format!("chunk hash of {path}"))?;
+                        stored = self
+                            .0
+                            .store
+                            .get(&hash)
+                            .await
+                            .with_context(|| format!("chunk of {path}"))?;
+                        stored.as_slice()
+                    }
+                };
+                hasher.update(bytes);
                 if let Some(k) = &mut keep {
-                    k.extend_from_slice(&bytes);
+                    k.extend_from_slice(bytes);
                 }
                 // The size is the publisher's word.
                 if keep.as_ref().is_some_and(|k| k.len() > max) {
                     keep = None;
                 }
             }
-            out.digests.push(hasher.finalize().into());
+            let digest: [u8; 32] = hasher.finalize().into();
+            out.digests.push(digest);
+            out.paths.push((path, digest));
             if let (Some(name), Some(bytes)) = (name, keep) {
                 out.scans.push((name, bytes));
             }
@@ -396,7 +447,7 @@ impl Hosting {
         let Some(gate) = self.policy_gate(rec) else {
             return Ok(());
         };
-        let hashed = match self.policy_hash(&gate, rec, manifest).await {
+        let hashed = match self.policy_hash(&gate, rec, manifest, None).await {
             Ok(h) => h,
             Err(e) => {
                 debug!(site = %rec.site_id, err = %e, "hosting: policy check could not read the site; holding it unchecked");
@@ -419,7 +470,66 @@ impl Hosting {
         }
     }
 
-    fn policy_note_checked(&self, rec: &SiteRecord, digests: Arc<Vec<[u8; 32]>>) {
+    /// The check a version handed to this node over HTTP (a git push) passes
+    /// before the node takes it: the same policy a copy fetched from a peer
+    /// passes in [`Self::policy_admit`], asked before anything is stored or
+    /// acknowledged. `pushed` are the chunks that came with the push; the
+    /// rest are read from the store.
+    ///
+    /// Without this a gateway acknowledged a push, held the first and only
+    /// copy, and let it go seconds later on its own periodic check: the
+    /// pusher had been told "accepted", the repo had no holder, and nothing
+    /// said why (c0mpute#1032).
+    ///
+    /// Nothing is recorded or announced for a refusal: the version never
+    /// became this node's record, so there is no copy of it to speak of.
+    /// Fails open like every policy check: a file that cannot be read here,
+    /// or labelers that do not answer, do not stop the push (the periodic
+    /// check judges the copy again).
+    ///
+    /// `Ok` carries the files' SHA-256 when the version was judged, for
+    /// [`Self::policy_note_checked`] once the push is held.
+    pub(super) async fn policy_admit_pushed(
+        &self,
+        rec: &SiteRecord,
+        manifest: &Manifest,
+        pushed: &HashMap<String, Vec<u8>>,
+    ) -> std::result::Result<Option<Arc<Vec<[u8; 32]>>>, PushRefused> {
+        let Some(gate) = self.policy_gate(rec) else {
+            return Ok(None);
+        };
+        let hashed = match self.policy_hash(&gate, rec, manifest, Some(pushed)).await {
+            Ok(h) => h,
+            Err(e) => {
+                debug!(site = %rec.site_id, err = %e, "hosting: policy check could not read a pushed version; taking it unchecked");
+                return Ok(None);
+            }
+        };
+        match verdict(&gate, &hashed.digests, &hashed.scans).await {
+            Some((hit, flagged)) => {
+                let paths: Vec<String> = hashed
+                    .paths
+                    .iter()
+                    .filter(|(_, d)| flagged.contains(d))
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                info!(
+                    site = %rec.site_id,
+                    name = %rec.name,
+                    labeler = %hit.labeler,
+                    label = %hit.val,
+                    files = ?paths,
+                    "hosting: refusing a pushed version under this node's content policy (DIP-0036)"
+                );
+                Err(PushRefused { hit, paths })
+            }
+            None => Ok(Some(Arc::new(hashed.digests))),
+        }
+    }
+
+    /// `rec` was judged just now and nothing in it is refused: the periodic
+    /// check need not read it again before its next re-check.
+    pub(super) fn policy_note_checked(&self, rec: &SiteRecord, digests: Arc<Vec<[u8; 32]>>) {
         self.0.policy.lock().expect("policy").checked.insert(
             rec.site_id.clone(),
             Checked {
@@ -701,7 +811,7 @@ impl Hosting {
                 Some((digests, _)) => (digests, Vec::new()),
                 None => {
                     let hashed = match self.manifest(&rec).await {
-                        Ok(m) => self.policy_hash(&gate, &rec, &m).await,
+                        Ok(m) => self.policy_hash(&gate, &rec, &m, None).await,
                         Err(e) => Err(e),
                     };
                     match hashed {

@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::Router;
@@ -22,7 +23,7 @@ use axum::routing::get;
 use c0mpute_proto::Hash;
 use tracing::info;
 
-use super::site::{BuiltSite, Manifest, SiteManifest};
+use super::site::{BuiltSite, Manifest, SiteManifest, SiteRecord};
 use super::{Hosting, TARGET_REPLICAS};
 use crate::git::{self, RepoDoc, RepoState};
 
@@ -59,6 +60,46 @@ impl Refused {
     }
 }
 
+/// Holder TTLs a repo's current version must have gone without any source,
+/// as this node sees it, before its owner's push may replace it unread
+/// ([`Hosting::git_lost`]): twenty minutes with the default timing. Long
+/// enough that a node which just started (and has heard no holder yet), or
+/// a repo whose only holder is restarting, is never taken for lost. It is
+/// also well past the longest time a live holder was seen to drop out of a
+/// peer's map on v0.3.236 (12 minutes, see `Hosting::spawn_announcer`).
+pub const LOST_AFTER_TTLS: u32 = 6;
+/// Lost versions remembered at once (each is a hash and a time).
+const MAX_LOST: usize = 10_000;
+
+/// A repo's current version, as a push finds it on this node.
+enum Current {
+    /// Read: its record, manifest and ref map.
+    Read(SiteRecord, SiteManifest, RepoDoc),
+    /// Known by its record only: no node can serve it any more.
+    Lost(SiteRecord),
+    /// Emptied by its owner (`c0mpute hosting rm --name git-<repo>`): a
+    /// site with no files, so nothing of a repo to keep.
+    Emptied(SiteRecord),
+}
+
+impl Current {
+    /// The version a push replaces without anything of it to keep.
+    fn gone(&self) -> Option<&SiteRecord> {
+        match self {
+            Current::Lost(r) | Current::Emptied(r) => Some(r),
+            Current::Read(..) => None,
+        }
+    }
+}
+
+/// Why the current version of a repo could not be read for a push.
+enum Unread {
+    /// It was read, and the push cannot go over it.
+    Refused(Refused),
+    /// Its manifest or ref map could not be fetched.
+    Unavailable(String),
+}
+
 /// What an accepted push produced.
 #[derive(Debug, serde::Serialize)]
 pub struct Accepted {
@@ -86,8 +127,16 @@ impl Hosting {
         self.git_state_of(rec).await
     }
 
-    async fn git_state_of(&self, rec: super::site::SiteRecord) -> Option<RepoState> {
-        let m = self.manifest(&rec).await.ok()?;
+    async fn git_state_of(&self, rec: SiteRecord) -> Option<RepoState> {
+        let m = match self.manifest(&rec).await {
+            Ok(m) => m,
+            Err(_) => {
+                // Every push starts by asking for the state: note when a
+                // version was first found with no source at all.
+                let _ = self.git_lost(&rec).await;
+                return None;
+            }
+        };
         // A repo is a handful of files: always a one-chunk (v1) manifest.
         let Manifest::Inline(m) = &*m else {
             return None;
@@ -101,10 +150,126 @@ impl Hosting {
         })
     }
 
-    /// Verify and accept a push: owner signature, ref-update rules against
-    /// the version this node knows, size budgets, every chunk present (sent,
-    /// already local, or fetched from the current holders). Then hold it and
-    /// gossip the record like a publisher would.
+    /// The manifest and ref map of a repo's current version `cur`, for a
+    /// push that goes over it. `Ok(None)`: the site is empty (its owner
+    /// removed it), which a push starts afresh. Before, such a repo could
+    /// never be pushed to again ("a non-git site already has this name").
+    async fn git_current(
+        &self,
+        cur: &SiteRecord,
+        repo: &str,
+    ) -> std::result::Result<Option<(SiteManifest, RepoDoc)>, Unread> {
+        let conflict = |why: String| Unread::Refused(Refused(StatusCode::CONFLICT, why));
+        let stored = self
+            .manifest(cur)
+            .await
+            .map_err(|e| Unread::Unavailable(format!("current version unavailable: {e}")))?;
+        let Manifest::Inline(m) = &*stored else {
+            return Err(conflict("a non-git site already has this name".into()));
+        };
+        if m.files.is_empty() {
+            return Ok(None);
+        }
+        let m = m.clone();
+        let d = match self.read_file(cur, git::DOC_PATH).await {
+            Ok(Some((_, b))) => {
+                RepoDoc::from_bytes(&b).map_err(|e| conflict(format!("current version: {e}")))?
+            }
+            // The old bundle layout: the push replaces it (a full
+            // pack, checked by the client); refs.json is the ref map.
+            Ok(None) if git::is_legacy(&m) => match self.read_file(cur, git::LEGACY_REFS).await {
+                Ok(Some((_, b))) => RepoDoc::from_legacy(repo, &b)
+                    .map_err(|e| conflict(format!("current version: {e}")))?,
+                Ok(None) => return Err(conflict("current version has no refs.json".into())),
+                Err(e) => {
+                    return Err(Unread::Unavailable(format!(
+                        "current ref map unavailable: {e}"
+                    )));
+                }
+            },
+            Ok(None) => return Err(conflict("a non-git site already has this name".into())),
+            Err(e) => {
+                return Err(Unread::Unavailable(format!(
+                    "current ref map unavailable: {e}"
+                )));
+            }
+        };
+        Ok(Some((m, d)))
+    }
+
+    /// Whether `cur`, a repo version this node could not read just now, is
+    /// lost: no node holds it, announces any version of the repo, or was
+    /// lately heard publishing it, and that has been so without a break for
+    /// [`LOST_AFTER_TTLS`] holder TTLs since this node first noticed (a push
+    /// or a read that found it so starts the clock; a source seen here or
+    /// by any repair pass in between, every 30 s, stops it). `Err` says what
+    /// to tell the pusher meanwhile.
+    ///
+    /// Only then may the owner's push replace the version without reading
+    /// it ([`git::check_replace`]). Before this, such a repo could not be
+    /// repaired by anyone: every push was refused with "current version
+    /// unavailable", for good (c0mpute#1032). The wait is what keeps a
+    /// healthy repo safe from a push built on nothing: a version with any
+    /// live source is read, and the usual rules apply to it.
+    pub(super) async fn git_lost(&self, cur: &SiteRecord) -> std::result::Result<(), String> {
+        let sources = self.0.map.read().await.fetch_sources(&cur.site_id);
+        let held = self
+            .0
+            .catalog
+            .read()
+            .await
+            .sites
+            .get(&cur.site_id)
+            .is_some_and(|r| r.manifest == cur.manifest);
+        let mut lost = self.0.git_lost.lock().unwrap_or_else(|e| e.into_inner());
+        if held || sources.iter().any(|p| *p != self.0.me) {
+            lost.remove(&cur.manifest);
+            return Err(String::new());
+        }
+        if lost.len() >= MAX_LOST && !lost.contains_key(&cur.manifest) {
+            lost.clear();
+        }
+        let since = lost
+            .entry(cur.manifest.clone())
+            .or_insert_with(|| (cur.site_id.clone(), Instant::now()))
+            .1;
+        let grace = self.0.timing.holder_ttl * LOST_AFTER_TTLS;
+        let waited = since.elapsed();
+        if waited >= grace {
+            return Ok(());
+        }
+        Err(format!(
+            "; no node holds it. If none comes back, a push from the repo's owner replaces it: push again in {} s",
+            (grace - waited).as_secs().max(1)
+        ))
+    }
+
+    /// For the error text of a repo version nobody serves: how many
+    /// replicas refuse it under their operators' content policy, and under
+    /// which label (DIP-0036). Empty when none does.
+    async fn git_refused_note(&self, site_id: &str) -> String {
+        let refused = self.refusals(site_id).await;
+        if refused.is_empty() {
+            return String::new();
+        }
+        let n: usize = refused.iter().map(|t| t.count).sum();
+        let why: Vec<String> = refused
+            .iter()
+            .map(|t| format!("{} by {}", t.val, t.labeler))
+            .collect();
+        format!(
+            " ({n} replica{} refused this version under a content policy: {})",
+            if n == 1 { "" } else { "s" },
+            why.join(", ")
+        )
+    }
+
+    /// Verify and accept a push: owner signature, this node's content
+    /// policy, ref-update rules against the version this node knows, size
+    /// budgets, every chunk present (sent, already local, or fetched from
+    /// the current holders). Then hold it and gossip the record like a
+    /// publisher would. A push is acknowledged only once this node holds the
+    /// version: stored, in its catalog, and not refused by its own policy.
     pub async fn git_push(
         &self,
         owner: &str,
@@ -169,72 +334,55 @@ impl Hosting {
             return Err(Refused::bad("ref map names another repo"));
         }
 
+        // This node's own content policy, before anything is stored: the
+        // gateway a push lands on holds the first copy, and a copy it would
+        // let go on its next policy check must not be acknowledged first
+        // (c0mpute#1032). Only the owner's signed pushes get this far.
+        let judged = self
+            .policy_admit_pushed(&rec, &Manifest::Inline(manifest.clone()), &sent_by_hash)
+            .await
+            .map_err(|e| Refused(StatusCode::FORBIDDEN, e.to_string()))?;
+
         let _guard = PUSH_LOCK.lock().await;
         let current = self.record_for(&rec.site_id).await;
         let old = match &current {
-            Some(cur) => {
-                let stored = self.manifest(cur).await.map_err(|e| {
-                    Refused(
-                        StatusCode::BAD_GATEWAY,
-                        format!("current version unavailable: {e}"),
-                    )
-                })?;
-                let Manifest::Inline(m) = &*stored else {
-                    return Err(Refused(
-                        StatusCode::CONFLICT,
-                        "a non-git site already has this name".into(),
-                    ));
-                };
-                let m = m.clone();
-                let d = match self.read_file(cur, git::DOC_PATH).await {
-                    Ok(Some((_, b))) => RepoDoc::from_bytes(&b).map_err(|e| {
-                        Refused(StatusCode::CONFLICT, format!("current version: {e}"))
-                    })?,
-                    // The old bundle layout: the push replaces it (a full
-                    // pack, checked by the client); refs.json is the ref map.
-                    Ok(None) if git::is_legacy(&m) => {
-                        match self.read_file(cur, git::LEGACY_REFS).await {
-                            Ok(Some((_, b))) => RepoDoc::from_legacy(repo, &b).map_err(|e| {
-                                Refused(StatusCode::CONFLICT, format!("current version: {e}"))
-                            })?,
-                            Ok(None) => {
-                                return Err(Refused(
-                                    StatusCode::CONFLICT,
-                                    "current version has no refs.json".into(),
-                                ));
-                            }
-                            Err(e) => {
-                                return Err(Refused(
-                                    StatusCode::BAD_GATEWAY,
-                                    format!("current ref map unavailable: {e}"),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        return Err(Refused(
-                            StatusCode::CONFLICT,
-                            "a non-git site already has this name".into(),
-                        ));
-                    }
-                    Err(e) => {
+            Some(cur) => match self.git_current(cur, repo).await {
+                Ok(read) => {
+                    self.0
+                        .git_lost
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&cur.manifest);
+                    Some(match read {
+                        Some((m, d)) => Current::Read(cur.clone(), m, d),
+                        None => Current::Emptied(cur.clone()),
+                    })
+                }
+                Err(Unread::Refused(r)) => return Err(r),
+                Err(Unread::Unavailable(why)) => match self.git_lost(cur).await {
+                    Ok(()) => Some(Current::Lost(cur.clone())),
+                    Err(wait) => {
+                        let refused = self.git_refused_note(&cur.site_id).await;
                         return Err(Refused(
                             StatusCode::BAD_GATEWAY,
-                            format!("current ref map unavailable: {e}"),
+                            format!("{why}{refused}{wait}"),
                         ));
                     }
-                };
-                Some((cur.clone(), m, d))
-            }
+                },
+            },
             None => None,
         };
-        git::check_update(
-            old.as_ref().map(|(r, m, d)| (r, m, d)),
-            &rec,
-            &manifest,
-            &doc,
-        )
-        .map_err(|e| Refused(StatusCode::CONFLICT, format!("{e:#}")))?;
+        let rules = match &old {
+            Some(Current::Read(r, m, d)) => {
+                git::check_update(Some((r, m, d)), &rec, &manifest, &doc)
+            }
+            Some(gone) => match gone.gone() {
+                Some(r) => git::check_replace(r, &rec, &manifest, &doc),
+                None => Ok(()),
+            },
+            None => git::check_update(None, &rec, &manifest, &doc),
+        };
+        rules.map_err(|e| Refused(StatusCode::CONFLICT, format!("{e:#}")))?;
 
         // Budgets, as a hosting node applies them to any copy it takes: the
         // node's budget (automatic unless `[hosting] max_bytes` is set), the
@@ -245,7 +393,11 @@ impl Hosting {
                 format!("repos are limited to {} MiB", git::MAX_REPO_BYTES >> 20),
             ));
         }
-        let already = old.as_ref().map(|(r, _, _)| r.size).unwrap_or(0);
+        // Nothing of a lost version is here to be counted as already held.
+        let already = match &old {
+            Some(Current::Read(r, _, _)) => r.size,
+            _ => 0,
+        };
         if let Err(e) = self
             .check_room(&rec, rec.size.saturating_sub(already), 0)
             .await
@@ -267,6 +419,16 @@ impl Hosting {
             let hash = Hash::from_hex(h).map_err(|_| Refused::bad("bad chunk hash"))?;
             if self.0.store.has(&hash).await {
                 continue;
+            }
+            // A lost version has no holder to fetch from (that is what lost
+            // means): the push that replaces it carries every file.
+            if matches!(old, Some(Current::Lost(_))) {
+                return Err(Refused(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "chunk {h} is not in the push, and the version it would come from has no holder left: push the whole repo"
+                    ),
+                ));
             }
             // Holder announcements can lag a version that just landed (or
             // lapse under load); refresh them and retry briefly before refusing.
@@ -297,9 +459,24 @@ impl Hosting {
         self.publish_site(&built, rec.clone())
             .await
             .map_err(|e| Refused(StatusCode::CONFLICT, format!("{e:#}")))?;
-        if let Some((old_rec, _, _)) = &old {
-            let keep = Manifest::Inline(built.manifest.clone());
-            self.collect_garbage(old_rec, Some(&keep)).await;
+        if let Some(digests) = judged {
+            self.policy_note_checked(&rec, digests);
+        }
+        match &old {
+            Some(Current::Read(old_rec, _, _)) | Some(Current::Emptied(old_rec)) => {
+                let keep = Manifest::Inline(built.manifest.clone());
+                self.collect_garbage(old_rec, Some(&keep)).await;
+            }
+            // Nothing of it was here to collect.
+            Some(Current::Lost(lost)) => {
+                self.0
+                    .git_lost
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&lost.manifest);
+                info!(site = %rec.site_id, repo = %repo, lost_seq = lost.seq, "git: the owner's push replaced a version no node held any more");
+            }
+            None => {}
         }
         info!(site = %rec.site_id, repo = %repo, seq = rec.seq, refs = doc.refs.len(), packs = doc.packs.len(), "git: accepted a push");
         let holders = self.holders(&rec.site_id).await.len();
@@ -411,6 +588,21 @@ async fn list_repos(State(h): State<Hosting>) -> Response {
             }))
         })
         .collect();
+    // DIP-0036: replicas that refuse a repo's current version under their
+    // own content policy, per labeler and value (never which peers), as
+    // `/hosting/v1/sites` says it. A repo with no copy for that reason was
+    // listed as plain "0 copies", with nothing to tell it from an outage.
+    let mut repos = repos;
+    for v in &mut repos {
+        let Some(site) = v["site_id"].as_str().map(String::from) else {
+            continue;
+        };
+        let refused = h.refusals(&site).await;
+        if !refused.is_empty() {
+            v["refused"] = serde_json::json!(refused.iter().map(|t| t.count).sum::<usize>());
+            v["refused_by"] = serde_json::json!(refused);
+        }
+    }
     axum::Json(serde_json::json!({ "target_copies": TARGET_REPLICAS, "repos": repos }))
         .into_response()
 }
@@ -498,10 +690,16 @@ async fn get_file(
         }
         // Loose objects git probes for over dumb HTTP: never stored.
         Ok(None) => (StatusCode::NOT_FOUND, "not found").into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            format!("repo is unavailable right now: {e}"),
-        )
-            .into_response(),
+        Err(e) => {
+            // A read that finds no source at all starts the clock after
+            // which the owner's push may replace the version.
+            let _ = h.git_lost(&rec).await;
+            let refused = h.git_refused_note(&rec.site_id).await;
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("repo is unavailable right now: {e}{refused}"),
+            )
+                .into_response()
+        }
     }
 }

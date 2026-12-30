@@ -110,6 +110,19 @@ It is git: `git push`, `git pull`, `git fetch`, branches, tags (annotated tags t
 - **Two machines, one key:** the gateway refuses a push built on a version it no longer
   has as current ("the repo moved on since you fetched it"). `git pull`, then push again.
 - **Size:** hosting's site limits apply (see [Limits](#limits)).
+- **A gateway's content policy:** a gateway whose operator subscribes to a labeler
+  ([DIP-0036](../dips/v2.x/0036-layered-moderation.md)) judges a push before it takes it. A
+  refused push fails with the file, the label, the labeler and where to appeal
+  (`HTTP 403 ... refused under this gateway's content policy`); nothing is stored and the
+  repo keeps its last version. It is one operator's choice: the helper tries your next
+  gateway. Private repos are ciphertext, so there is nothing in them to label.
+- **A repo with no live copy:** `c0mpute git ls` shows `copies 0/3` and, when replicas let
+  the repo go under their content policy, how many and under which label. The owner can
+  repair it by pushing again from any clone that has the history: once the gateway has
+  seen no holder of the version for twenty minutes it takes the push as a replacement (before
+  that the push fails with `no node holds it ... push again in N s`). Only the owner key
+  can do this, only with a push newer than the lost version, and never over a version
+  that some node still holds: that one is read, and the usual rules apply.
 
 ## Actions: push to deploy
 
@@ -262,7 +275,7 @@ push rewrites the repo in the current layout (one full pack) with its whole hist
 | Files | A git "dumb HTTP" repository: `HEAD`, `info/refs` (with peeled tags), `objects/info/packs`, `objects/pack/pack-<sha>.pack` + `.idx`. |
 | Ref map | `c0mpute-git.json`: `refs` (ref -> object id), `head`, `packs` (oldest first), `prev` (the manifest hash this version replaces), `force`. The owner-signed record pins the manifest, the manifest pins every file by blake3: the refs are signed. |
 | Push | The helper fetches the current version, checks fast-forward (`+`/`--force` skips it, tags never move without it), packs only the objects the repo lacks (`git pack-objects --revs new ^old`), writes the new ref map, signs a record with `seq` > the old one, and POSTs it with only the new chunks to a gateway. Every 16 packs it writes one full pack instead. |
-| Gateway checks | Owner signature; record and manifest agree; the ref map's `prev` is the version the gateway knows (no lost updates when the owner pushes from two places); a non-forced push keeps every existing pack byte for byte; budgets; every chunk present (sent, local, or fetched from the current holders). Then the gateway holds the repo and gossips the record, and the hosting fill brings it to three copies. |
+| Gateway checks | Owner signature; record and manifest agree; the gateway's own content policy, if it has one (a version it would let go again is refused, not acknowledged); the ref map's `prev` is the version the gateway knows (no lost updates when the owner pushes from two places); a non-forced push keeps every existing pack byte for byte; budgets; every chunk present (sent, local, or fetched from the current holders). Then the gateway holds the repo and gossips the record, and the hosting fill brings it to three copies. A current version that no node holds any more (twenty minutes without a source) is replaced by the owner's next push, which must be newer and carry every file. |
 | Fetch | The helper lists refs from the verified ref map and downloads packs newest first until git has every object it asked for. Packs are named by content, so an incremental fetch downloads only new packs. |
 | Dumb HTTP | `GET /git/<owner>/<repo>.git/<path>` serves the repo's files exactly; git's dumb protocol needs nothing else. Packs are `immutable`-cached, refs `no-cache`. |
 | Push to deploy | When a push moves HEAD's branch and that commit has a `c0mpute.toml` with an `[app]` table, the helper deploys it as an app (see [apps](apps.md)). `git config c0mpute.deploy false` turns it off. |
@@ -272,9 +285,9 @@ push rewrites the repo in the current layout (one full pack) with its whole hist
 
 | Route | |
 |---|---|
-| `GET /git/v1/repos` | repos this gateway knows: owner, repo, `c0mpute://` URL, clone path, seq, size, live copies |
+| `GET /git/v1/repos` | repos this gateway knows: owner, repo, `c0mpute://` URL, clone path, seq, size, live copies, and `refused` / `refused_by` when replicas refuse the version under their content policy |
 | `GET /git/v1/repos/<owner>/<repo>` | `{record, manifest, holders}`: the signed record and the manifest JSON it pins |
-| `POST /git/v1/repos/<owner>/<repo>` | push: `C0GIT1\n`, u32-BE header length, header JSON `{record, manifest}`, then chunks as u32-BE length + bytes. 200 `{site_id, seq, holders}`; 400 malformed; 403 bad signature or pushes off; 409 stale or rule broken; 502 a needed chunk unreachable; 507 over budget |
+| `POST /git/v1/repos/<owner>/<repo>` | push: `C0GIT1\n`, u32-BE header length, header JSON `{record, manifest}`, then chunks as u32-BE length + bytes. 200 `{site_id, seq, holders}`; 400 malformed; 403 bad signature, pushes off, or refused under the gateway's content policy; 409 stale or rule broken; 502 a needed chunk unreachable, or the current version has no live copy yet (the text says when to push again); 507 over budget |
 | `GET /git/v1/sites/<site_id>` | the same `{record, manifest, holders}` by hosting site id (old `c0mpute://<site id>` URLs); the client checks the id against the record |
 | `GET /git/<owner>/<repo>.git/<path>` | repo files for git's dumb HTTP protocol |
 | `GET /git/<owner>/<repo>` and `.../{tree,blob,raw,commits,commit}/...` | the [web view](#web-view) |

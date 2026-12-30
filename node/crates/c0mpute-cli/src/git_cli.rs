@@ -348,6 +348,31 @@ fn web_base(gateway: &str) -> String {
     }
 }
 
+/// What `git ls` says after the size of a repo with no live copy: why, when
+/// the gateway knows (replicas refusing it under their content policy,
+/// DIP-0036), and that its owner can push it again.
+fn no_copy_note(r: &serde_json::Value) -> String {
+    if r["copies"].as_u64() != Some(0) {
+        return String::new();
+    }
+    let why: Vec<String> = r["refused_by"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| Some(format!("{} by {}", t["val"].as_str()?, t["labeler"].as_str()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    if why.is_empty() {
+        return "  (no live copy: unreadable until a holder comes back, or its owner pushes it again)".into();
+    }
+    format!(
+        "  (no live copy: {} replica(s) refused it under a content policy: {}; appeal to the labeler, then push it again)",
+        r["refused"].as_u64().unwrap_or(why.len() as u64),
+        why.join(", ")
+    )
+}
+
 fn human_bytes(n: u64) -> String {
     match n {
         0..1024 => format!("{n} B"),
@@ -537,11 +562,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                     r["url"].as_str().unwrap_or(""),
                     r["copies"],
                     human_bytes(r["size"].as_u64().unwrap_or(0)),
-                    if r["copies"].as_u64() == Some(0) {
-                        "  (no live copy: unreadable until a holder comes back)"
-                    } else {
-                        ""
-                    },
+                    no_copy_note(&r),
                     path.strip_suffix(".git").unwrap_or(path),
                 );
             }

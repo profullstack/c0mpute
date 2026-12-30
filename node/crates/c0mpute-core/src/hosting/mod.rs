@@ -429,6 +429,8 @@ struct Inner {
     records_path: Option<PathBuf>,
     /// A record arrived since records.json was last written.
     records_dirty: std::sync::atomic::AtomicBool,
+    /// A round of [`Hosting::announce_records`] is under way (one at a time).
+    records_round: std::sync::atomic::AtomicBool,
     /// Parsed manifests by hash (small cache).
     manifests: RwLock<HashMap<String, Arc<Manifest>>>,
     /// Parts of large sites' manifests, by hash (a small cache: a gateway
@@ -492,6 +494,11 @@ struct Inner {
     /// their copies because it would otherwise take one itself (see
     /// [`Hosting::fill_due`]).
     unproven_since: std::sync::Mutex<HashMap<String, Instant>>,
+    /// Git repo versions (by manifest hash) this node knows by record only
+    /// and found no source for, as (site id, when it first saw them so). An
+    /// entry goes the moment a source is seen ([`Hosting::git_lost`], and
+    /// every repair pass looks).
+    git_lost: std::sync::Mutex<HashMap<String, (String, Instant)>>,
     /// Background challenges in flight, as (site id, holder).
     proving: std::sync::Mutex<HashSet<(String, String)>>,
     prove_slots: Semaphore,
@@ -778,6 +785,7 @@ impl Hosting {
             catalog_path: opts.catalog_path,
             records_path,
             records_dirty: std::sync::atomic::AtomicBool::new(false),
+            records_round: std::sync::atomic::AtomicBool::new(false),
             manifests: RwLock::new(HashMap::new()),
             parts: RwLock::new(HashMap::new()),
             replicating: RwLock::new(HashSet::new()),
@@ -804,6 +812,7 @@ impl Hosting {
             pressure_at: std::sync::Mutex::new(None),
             upkeep: upkeep::State::new(opts.sweep),
             unproven_since: std::sync::Mutex::new(HashMap::new()),
+            git_lost: std::sync::Mutex::new(HashMap::new()),
             proving: std::sync::Mutex::new(HashSet::new()),
             prove_slots: Semaphore::new(PROOF_SLOTS),
             chunk_index: std::sync::Mutex::new(relay::ChunkIndex::default()),
@@ -1432,6 +1441,10 @@ impl Hosting {
         for (i, record) in recs.into_iter().enumerate() {
             if i > 0 && i % RECORDS_PER_BURST == 0 {
                 tokio::time::sleep(RECORDS_BURST_PAUSE).await;
+                // The round is a task of its own: it ends with the node.
+                if self.is_stopped() {
+                    return;
+                }
             }
             self.publish(&HostingMsg::Record { record }).await;
         }
@@ -1463,6 +1476,8 @@ impl Hosting {
         let h = self.clone();
         tokio::spawn(async move {
             let mut last_records = Instant::now() - h.0.timing.records_every;
+            // A records round was under way at the last look.
+            let mut round_seen = false;
             loop {
                 if h.is_stopped() {
                     return;
@@ -1471,10 +1486,31 @@ impl Hosting {
                 h.announce_refusals().await;
                 h.refresh_chunk_index().await;
                 h.connect_hosts().await;
-                if last_records.elapsed() >= h.0.timing.records_every {
-                    h.announce_records().await;
+                // The records round runs beside this loop, never in it. It
+                // is paced (100 records a second), so on a node holding
+                // 17,000 sites it takes three minutes, and while this loop
+                // waited for it no whole holding list went out: the gap
+                // between two lists passed the holder TTL, every peer
+                // dropped the node and all it holds from its map (and the
+                // node dropped itself from its own), and each site showed a
+                // copy fewer until the next list (c0mpute#1032).
+                let round = h.0.records_round.load(Ordering::Acquire);
+                if round_seen && !round {
+                    // The round ended since the last look: the next one is
+                    // due `records_every` after that, as it always was, so
+                    // records are gossiped no more often than before.
                     last_records = Instant::now();
-                } else if h.0.records_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                }
+                round_seen = round;
+                if !round && last_records.elapsed() >= h.0.timing.records_every {
+                    h.0.records_round.store(true, Ordering::Release);
+                    round_seen = true;
+                    let r = RecordsRound(h.clone());
+                    tokio::spawn(async move {
+                        r.0.announce_records().await;
+                    });
+                } else if !round && h.0.records_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    // (A round saves the records itself when it ends.)
                     h.save_records().await;
                 }
                 tokio::time::sleep(jitter(h.0.timing.announce_every)).await;
@@ -1514,6 +1550,14 @@ impl Hosting {
             let gap = self.standing_gap();
             map.prune(now, self.0.timing.holder_ttl);
             map.prune_proofs(now, ttl.max(self.standing_span()));
+            // A repo version counted as without a source stops counting the
+            // moment one is seen, so only an unbroken absence makes it lost
+            // (a holder that comes and goes never does).
+            self.0
+                .git_lost
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, (site, _)| map.fetch_sources_at(site, now).iter().all(|p| *p == self.0.me));
             if let Some(r) = my_room {
                 map.set_room_bytes(&self.0.me, Some(r));
                 map.set_room(&self.0.me, Some(r / GIB_BYTES));
@@ -4899,6 +4943,16 @@ const YOUNG_AT_ONCE: usize = 64;
 /// [`Hosting::spawn_drops`]). Each may wait on a few holders for up to a
 /// fetch timeout, so a batch is kept short and the next pass picks again.
 const DROPS_PER_BATCH: usize = 16;
+
+/// Clears the `records_round` flag when a round of
+/// [`Hosting::announce_records`] ends, however it ends.
+struct RecordsRound(Hosting);
+
+impl Drop for RecordsRound {
+    fn drop(&mut self) {
+        self.0.0.records_round.store(false, Ordering::Release);
+    }
+}
 
 /// Clears the `dropping` flag when a batch ends, however it ends.
 struct DropBatch(Hosting);
