@@ -105,7 +105,8 @@ export function createVast(opts: { key: () => string; fetch?: typeof fetch }): G
         allocated_storage: q.disk_gb,
         limit: Math.min(Math.max(1, q.limit), 64),
       };
-      if (q.offer_id) body.id = { eq: Number(q.offer_id) };
+      // Vast accepts a filter on `id` and matches nothing with it; the offer's id is `ask_contract_id` here.
+      if (q.offer_id) body.ask_contract_id = { eq: Number(q.offer_id) };
       else if (q.gpu) body.gpu_name = { in: [q.gpu] };
       if (q.min_gpu_ram_gb > 0) body.gpu_ram = { gte: q.min_gpu_ram_gb * 1000 };
       return vastOfferRows(await call("POST", "/api/v0/bundles/", body), q.max_cost_usd_per_hour, q.disk_gb);
