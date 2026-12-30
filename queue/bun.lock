@@ -6,7 +6,7 @@
       "name": "@c0mpute/queue",
       "dependencies": {
         "@profullstack/bridges": "0.2.0",
-        "@profullstack/footer": "0.7.9",
+        "@profullstack/footer": "0.10.1",
         "hono": "^4.6.0",
         "postgres": "^3.4.5",
       },
@@ -19,7 +19,7 @@
   "packages": {
     "@profullstack/bridges": ["@profullstack/bridges@0.2.0", "", { "bin": { "bridges": "bin/bridges.js" } }, "sha512-ai74Zl1mQN2WZDVb93qiwfpqjCDCg/TZkxgFHFn4Rb/Cxdgg2kUst9ep0B609WoulnNjsXN3IU4IMhpzmypg7w=="],
 
-    "@profullstack/footer": ["@profullstack/footer@0.7.9", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-EO0OWFq5jmRib0Eg9NovjqHgixcsRGQGeFTsUyXfRzav21vvAwi6Q69ILIETK6/4d5nBKxHd+vd0r79LmzIPjw=="],
+    "@profullstack/footer": ["@profullstack/footer@0.10.1", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-D7JIaejiEG/bSqnkKzDcrsBrPpOdjcgCQymkMzrY2kQptVl4DYqL4s0lM0icP7pZj2QrTarHCV5OrSNFuVQA/w=="],
 
     "@types/bun": ["@types/bun@1.4.5", "", { "dependencies": { "bun-types": "1.4.5" } }, "sha512-DpgwNI9z0L1S0gtb45QLCWgwCUcMLnsHYMJHQvpNj7erGiCGBvpggltAIeARrtobNMKMuy0UP7i56tKKgwFs/Q=="],
 
