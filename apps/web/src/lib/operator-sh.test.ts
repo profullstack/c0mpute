@@ -358,7 +358,8 @@ describe("operator.sh on Linux", () => {
       `profile c0mpute-chromium ${r.home}/.cache/ms-playwright/chromium{,_headless_shell}-[0-9]*/chrome-*/{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {`,
     );
     expect(profile).toContain("\n  userns,\n");
-    expect(profile).toContain("@{exec_path} mr,");
+    // Ubuntu 24.04 (AppArmor 4.0) does not declare @{exec_path}: a profile that uses it never loads.
+    expect(profile).not.toContain("@{exec_path}");
     expect(r.log).toContain("sudo apparmor_parser -r -W /etc/apparmor.d/c0mpute-chromium");
     expect(r.out).toContain("AppArmor lets the worker's Chromium start its sandbox");
     // Loaded before the worker is restarted, so its start-up probe finds a browser that works.

@@ -530,7 +530,6 @@ include <tunables/global>
 
 profile c0mpute-chromium $HOME_DIR/.cache/ms-playwright/chromium{,_headless_shell}-[0-9]*/chrome-*/{chrome,chrome-headless-shell,headless_shell} flags=(unconfined) {
   userns,
-  @{exec_path} mr,
 
   include if exists <local/c0mpute-chromium>
 }
