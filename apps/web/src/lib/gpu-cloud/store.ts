@@ -141,6 +141,12 @@ export function createGpuRentalsStore(sql: Sql) {
       await ensure();
       return (await sql.all(`SELECT * FROM gpu_rentals WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`, [userId, limit])).map(toRental);
     },
+    /** Every account's rentals, newest first (the house's own board). */
+    async latest(limit = 500): Promise<GpuRental[]> {
+      await ensure();
+      return (await sql.all(`SELECT * FROM gpu_rentals ORDER BY created_at DESC LIMIT ?`, [limit])).map(toRental);
+    },
+
     async withStatus(statuses: GpuRentalStatus[]): Promise<GpuRental[]> {
       await ensure();
       return (await sql.all(`SELECT * FROM gpu_rentals WHERE status IN (${statuses.map(() => "?").join(", ")}) ORDER BY created_at`, statuses)).map(toRental);

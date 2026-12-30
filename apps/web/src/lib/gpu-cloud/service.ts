@@ -23,6 +23,7 @@
 import { randomBytes } from "node:crypto";
 import type { HouseSpend } from "../billing/house-spend";
 import { validSshKey, type Buyer, type Charger } from "../rentals/service";
+import { buildDesk, type Desk, type DeskOffer } from "./desk";
 import { DEFAULT_IMAGE, IMAGE_INFO, IMAGES, isImage, type GpuOffer, type GpuProvider, type OfferQuery } from "./providers";
 import { LIVE, type GpuRental, type GpuRentalsStore } from "./store";
 
@@ -174,6 +175,22 @@ export function createGpuService(d: GpuDeps) {
     return { offers: out, providers: d.providers.map((p) => ({ id: p.id, label: p.label, rentable: p.configured() })) };
   }
 
+  let deskCache: { at: number; offers: DeskOffer[] } | null = null;
+  /** The resale desk for the house's operator: offers with our cost, read from the providers at most once a minute. */
+  async function desk(viewer: string): Promise<Desk> {
+    const t = now().getTime();
+    if (!deskCache || t - deskCache.at > 60_000) {
+      const q = parseOfferQuery({ limit: 64 }, maxCost(), margin());
+      const ps = d.providers.filter((p) => p.configured());
+      const all = (await Promise.all(ps.map((p) => providerOffers(p, q)))).flat();
+      // A provider that failed to answer must not blank the board.
+      if (all.length || !deskCache) {
+        deskCache = { at: t, offers: all.map((o) => ({ gpu: o.gpu_name, gpu_ram_gb: o.gpu_ram_gb, provider: byId.get(o.provider)?.label ?? o.provider, cost_usd_per_hour: o.cost_usd_per_hour, price_usd_per_hour: priceFor(o.cost_usd_per_hour, margin()) })) };
+      }
+    }
+    return buildDesk(deskCache.offers, await d.store.latest(), viewer, t);
+  }
+
   /** Why the house may not buy `extra` more an hour on this provider now, or null. */
   async function houseBlock(p: GpuProvider, order: string, cost: number, price: number): Promise<string | null> {
     const dry = await d.house.authorize({ order_id: order, purpose: `${p.id}:check`, cost_usd: cost, cleared_usd: price }, { dry_run: true });
@@ -236,6 +253,7 @@ export function createGpuService(d: GpuDeps) {
 
   return {
     offers,
+    desk,
 
     images: () => IMAGES.map((id) => ({ id, label: IMAGE_INFO[id], default: id === DEFAULT_IMAGE })),
 

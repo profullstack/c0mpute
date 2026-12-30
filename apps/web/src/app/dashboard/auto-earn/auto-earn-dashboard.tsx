@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { formatUsd } from "@/lib/auto-earn/money";
 import { listings, type NodeState } from "@/lib/auto-earn/listings";
 import { parseRoute, VENUES } from "@/lib/auto-earn/routes";
+import { LiveBoard } from "./live-board";
 
 // Mirrors GET /api/v1/auto-earn/status (kept loose: this is a client file). Amounts are integer micro-USD.
 type Period = { period: string; key: string; cap: number | null; posted: number; reserved: number; remaining: number | null; next_reset_utc: number };
@@ -271,8 +272,10 @@ export function AutoEarnDashboard() {
         </button>
       </section>
 
+      <LiveBoard selling={selling} refresh={load} />
+
       <section aria-label="Results" className="space-y-3">
-        <h2 className="text-lg font-bold">Results, last 30 days</h2>
+        <h2 className="text-lg font-bold">Other marketplaces, last 30 days</h2>
         <dl className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-sm">
           {(
             [
@@ -289,15 +292,6 @@ export function AutoEarnDashboard() {
             </div>
           ))}
         </dl>
-        {selling.length > 0 && (
-          <ul className="text-sm space-y-1">
-            {selling.map((o) => (
-              <li key={`${o.node}:${o.market}:${o.resource}`}>
-                <b>{shortNode(o.node)}</b>: {o.resource} on {o.market} at ${formatUsd(o.ask_micros)} an hour, listed {ago(doc.now, o.since)}
-              </li>
-            ))}
-          </ul>
-        )}
         <p className="comment text-sm">// money other marketplaces paid you, and nothing else. What your nodes earn on c0mpute itself is on the earnings page</p>
       </section>
 
