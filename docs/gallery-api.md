@@ -65,7 +65,7 @@ ignores unknown fields keeps working.
 
 Anyone can submit at [c0mpute.com/gallery/submit](https://c0mpute.com/gallery/submit),
 from the CLI (`c0mpute gallery submit|status|list`), over MCP (`gallery_submit`,
-`gallery_status`, `gallery_list` on `https://c0mpute.com/api/mcp`) or the API below.
+`gallery_status`, `gallery_list` on `https://c0mpute.com/mcp`) or the API below.
 Listings are keyed by URL only (normalized: no scheme, no `www.`, no trailing slash,
 query or fragment), so one site is one listing.
 

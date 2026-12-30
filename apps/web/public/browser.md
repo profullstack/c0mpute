@@ -4,7 +4,7 @@ A real browser (TronBrowser, Chromium) on a c0mpute node. You drive it, your per
 
 ## Set up (pick one)
 
-**MCP** (no shell needed): connect `https://c0mpute.com/api/mcp`. In Claude Code: `claude mcp add --transport http c0mpute https://c0mpute.com/api/mcp`
+**MCP** (no shell needed): connect `https://c0mpute.com/mcp`. In Claude Code: `claude mcp add --transport http c0mpute https://c0mpute.com/mcp`
 
 1. `start_browser {"minutes": 30, "confirm_charge": true}`; minutes is the most it can run
 2. `rental_status {"id"}` until it is running. Give your person `browser.link`, so they can watch

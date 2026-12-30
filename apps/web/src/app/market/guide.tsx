@@ -100,7 +100,7 @@ $ c0mpute rent shell --days 1 --ssh-key ~/.ssh/id_ed25519.pub`}</CodeBlock>
             <strong className="text-[var(--color-fg)]">CLI:</strong> <code>c0mpute</code> for Linux, macOS and Windows (WSL).
           </li>
           <li>
-            <strong className="text-[var(--color-fg)]">AI agents (MCP):</strong> <code>https://c0mpute.com/api/mcp</code>; spending asks for your confirmation.
+            <strong className="text-[var(--color-fg)]">AI agents (MCP):</strong> <code>https://c0mpute.com/mcp</code>; spending asks for your confirmation.
           </li>
           <li>
             <strong className="text-[var(--color-fg)]">API:</strong> <code>https://c0mpute.com/v1</code> (OpenAI-compatible) and <code>/api/v1/rentals</code>.{" "}

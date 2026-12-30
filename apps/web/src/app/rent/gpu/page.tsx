@@ -33,7 +33,7 @@ curl -X POST https://c0mpute.com/api/v1/gpus/rentals \\
 curl -H "authorization: Bearer $C0MPUTE_API_KEY" https://c0mpute.com/api/v1/gpus/rentals/<id>
 curl -X POST -H "authorization: Bearer $C0MPUTE_API_KEY" https://c0mpute.com/api/v1/gpus/rentals/<id>/stop`}</pre>
         <p>
-          MCP (c0mpute.com/api/mcp): <code>gpu_offers</code>, <code>rent_gpu</code>, <code>gpu_rentals</code>, <code>gpu_rental_status</code>,{" "}
+          MCP (c0mpute.com/mcp): <code>gpu_offers</code>, <code>rent_gpu</code>, <code>gpu_rentals</code>, <code>gpu_rental_status</code>,{" "}
           <code>stop_gpu</code>.
         </p>
       </section>

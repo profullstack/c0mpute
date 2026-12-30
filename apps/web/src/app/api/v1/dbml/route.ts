@@ -13,7 +13,7 @@ export async function GET() {
       name: "dbml on c0mpute",
       about: "The dbml.db engine (DBML validate, parse, summary, review, format, DBML <-> SQL, clean-room scaffold) served by c0mpute network nodes, paid per call.",
       endpoints: [...WORK_OPS.map((op) => `POST ${site}/api/v1/dbml/${op}`), `GET ${site}/api/v1/dbml/rules`, `GET ${site}/api/v1/dbml/syntax`, `GET ${site}/api/v1/dbml/price`],
-      mcp: `${site}/api/mcp (tools validate_dbml, review_dbml, dbml_to_sql, sql_to_dbml, scaffold_dbml, ...)`,
+      mcp: `${site}/mcp (tools validate_dbml, review_dbml, dbml_to_sql, sql_to_dbml, scaffold_dbml, ...)`,
       cli: "c0mpute dbml validate|parse|summary|review|format|to-sql|from-sql|scaffold|rules|syntax <file>",
       docs: `${site}/docs#dbml`,
       price: priceCard(),

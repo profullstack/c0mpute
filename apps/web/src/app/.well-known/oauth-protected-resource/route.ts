@@ -3,7 +3,7 @@ import { json, siteUrl } from "@/lib/chat/server";
 
 export const dynamic = "force-dynamic";
 
-/** RFC 9728: the MCP server at /api/mcp is protected by c0mpute.com's own OAuth server. */
+/** RFC 9728: the MCP server at /mcp is protected by c0mpute.com's own OAuth server. */
 export function GET() {
   return json(protectedResourceMetadata(siteUrl()), 200, { ...CORS, "cache-control": "public, max-age=3600" });
 }

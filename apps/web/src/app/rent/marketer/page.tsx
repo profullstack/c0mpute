@@ -39,7 +39,7 @@ c0mpute rent marketer start https://your-product.com \\
 c0mpute rent marketer list | show <id> | run <id> | pause <id> | stop <id>`}</pre>
         <p>
           API: <code>POST /api/v1/marketers {"{urls, goals, cadence, cap_usd, bluesky, mastodon, handoff}"}</code>, then{" "}
-          <code>GET /api/v1/marketers/&lt;id&gt;</code> for runs and reports. MCP (<code>https://c0mpute.com/api/mcp</code>): <code>rent_marketer</code>,{" "}
+          <code>GET /api/v1/marketers/&lt;id&gt;</code> for runs and reports. MCP (<code>https://c0mpute.com/mcp</code>): <code>rent_marketer</code>,{" "}
           <code>marketer_status</code>, <code>marketer_control</code>, <code>list_marketers</code>.
         </p>
       </section>

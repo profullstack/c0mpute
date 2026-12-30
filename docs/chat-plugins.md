@@ -73,7 +73,7 @@ and asks `approve …? [y/N]` on the terminal for destructive tools.
 **Desktop**: Account tab, *Chat plugins*. The Chat tab is the web chat, so
 `/plugin` and the plugins panel work there too.
 
-**MCP** (`https://c0mpute.com/api/mcp`): `chat_plugins_list`,
+**MCP** (`https://c0mpute.com/mcp`): `chat_plugins_list`,
 `chat_plugins_add` (returns `connect_url` for the person to open; takes an
 optional `api_key` and `title`), `chat_plugins_update` (`title`, `enabled`,
 `api_key` or `api_key: null`), `chat_plugins_remove`; the `chat` tool runs with the account's plugins on
@@ -244,7 +244,7 @@ own Mozart account. In the catalog, off until added.
 - **Destructive tools**: MCP's own defaults decide. A tool asks first unless
   it is annotated `readOnlyHint: true` or `destructiveHint: false`.
 - **Catalog**: the package's `CATALOG` minus c0mpute itself (its entry points
-  at c0mpute.com/api/mcp, whose tools are already native in c0mpute chat).
+  at c0mpute.com/mcp, whose tools are already native in c0mpute chat).
   Adding c0mpute's own URL is refused for the same reason.
 
 ## Limits

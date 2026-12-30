@@ -110,7 +110,7 @@ export default async function AdvisorCreatorPage({ searchParams }: Props) {
         <p className="comment">// OpenAI-compatible API: the server expands the command</p>
         <CodeBlock>{`$ curl https://c0mpute.com/v1/chat/completions \\\n    -H "authorization: Bearer $C0MPUTE_API_KEY" -H "content-type: application/json" \\\n    -d '{"model":"auto","messages":[{"role":"user","content":"/article self-hosted git for small teams"}]}'`}</CodeBlock>
         <p className="comment">// MCP: the chat tool accepts the commands; list them at /api/v1/chat/commands</p>
-        <CodeBlock>{`$ claude mcp add --transport http c0mpute https://c0mpute.com/api/mcp`}</CodeBlock>
+        <CodeBlock>{`$ claude mcp add --transport http c0mpute https://c0mpute.com/mcp`}</CodeBlock>
       </section>
 
       <section className="space-y-3">

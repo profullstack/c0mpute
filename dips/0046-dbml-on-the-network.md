@@ -126,7 +126,7 @@ POST /api/v1/dbml/{validate|parse|summary|review|format|dbml-to-sql|sql-to-dbml|
 GET /api/v1/dbml/rules | /syntax | /price | /api/v1/dbml
 ```
 
-MCP on `c0mpute.com/api/mcp`: `validate_dbml`, `parse_dbml`, `summarize_dbml`,
+MCP on `c0mpute.com/mcp`: `validate_dbml`, `parse_dbml`, `summarize_dbml`,
 `review_dbml`, `format_dbml`, `dbml_to_sql`, `sql_to_dbml` (dbml.db's names),
 `scaffold_dbml`, `list_review_rules`, `dbml_syntax`.
 

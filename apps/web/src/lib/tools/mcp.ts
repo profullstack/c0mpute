@@ -86,7 +86,7 @@ export const TOOLS_ADMIN_MCP = [
   },
   {
     name: "tools_run",
-    description: "Run one c0mpute tool by catalog name (e.g. nichedb.search, github.list_repos) with your linked account; billed per successful call after the daily free calls. For a per-tool MCP server use https://c0mpute.com/api/mcp/tools.",
+    description: "Run one c0mpute tool by catalog name (e.g. nichedb.search, github.list_repos) with your linked account; billed per successful call after the daily free calls. For a per-tool MCP server use https://c0mpute.com/mcp/tools.",
     inputSchema: { type: "object", properties: { tool: { type: "string" }, args: { type: "object" }, connection_id: { type: "string", description: "Which linked account (default: the most recently used of that provider)." } }, required: ["tool"] },
     annotations: { title: "Run a c0mpute tool", readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   },

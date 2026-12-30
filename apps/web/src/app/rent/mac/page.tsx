@@ -73,7 +73,7 @@ c0mpute rent connect <id>                       # VNC / Screen Sharing on 127.0.
 c0mpute rent list | extend <id> --days 2 | stop <id>`}</pre>
         <p>
           API: <code>GET /api/v1/rentals/mac</code> (is one free, and the price), then <code>{`POST /api/v1/rentals {kind: "mac", days, accept_apple_sla: true}`}</code>. MCP (
-          <code>https://c0mpute.com/api/mcp</code>): <code>rent_box</code> with kind <code>mac</code>.
+          <code>https://c0mpute.com/mcp</code>): <code>rent_box</code> with kind <code>mac</code>.
         </p>
       </section>
       <section id="host" className="text-sm leading-7 space-y-2">

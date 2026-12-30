@@ -1,5 +1,6 @@
 import { gate } from "@/lib/crawl-gateway";
 import { NextResponse, type NextRequest } from "next/server";
+import { MCP_PATH, MCP_PATH_HEADER, isMcpClient } from "@/lib/chat/mcp-path";
 import { REF_COOKIE, REF_COOKIE_OPTIONS, refFromUrl } from "@/lib/referral-cookie";
 
 export async function proxy(request: NextRequest) {
@@ -8,6 +9,15 @@ export async function proxy(request: NextRequest) {
   // and retrieval crawlers fall through to everything below.
   const answer = await gate(request);
   if (answer) return answer;
+
+  // The MCP server's public address is /mcp, which is also a page.
+  if (request.nextUrl.pathname === MCP_PATH && isMcpClient(request)) {
+    const url = request.nextUrl.clone();
+    url.pathname = "/api/mcp";
+    const headers = new Headers(request.headers);
+    headers.set(MCP_PATH_HEADER, MCP_PATH);
+    return NextResponse.rewrite(url, { request: { headers } });
+  }
 
   const response = NextResponse.next();
   // Spend referrals: keep the FIRST referral code a visitor arrives with

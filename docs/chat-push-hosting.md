@@ -43,7 +43,7 @@ also send binary files as standard base64 in the file's `base64` field (up to
 For larger media or folders, run `c0mpute hosting publish <dir> --name <name> --disks auto` on a
 machine that has the files.
 
-MCP (`https://c0mpute.com/api/mcp`, Bearer `c0k_` key) has `hosting_nodes`,
+MCP (`https://c0mpute.com/mcp`, Bearer `c0k_` key) has `hosting_nodes`,
 `hosting_push`, `hosting_push_status`, `hosting_pushes` and `hosting_push_rm`,
 on the same per-account pushes.
 

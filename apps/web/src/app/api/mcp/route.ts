@@ -7,9 +7,9 @@ export const maxDuration = 300;
 
 /** Remote MCP, OAuth 2.1 or full API key. Bearer keys only, never cookies. */
 export async function POST(req: Request) {
-  if (!/^Bearer\s/i.test(req.headers.get("authorization") ?? "")) return mcpUnauthorized();
+  if (!/^Bearer\s/i.test(req.headers.get("authorization") ?? "")) return mcpUnauthorized(req);
   const user = await currentUser(req, { oauth: true });
-  if (!user) return mcpUnauthorized();
+  if (!user) return mcpUnauthorized(req);
   return handleFullMcp(req, user);
 }
 

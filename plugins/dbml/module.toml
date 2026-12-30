@@ -47,7 +47,7 @@ mode = "in-process"
 [module.surfaces]
 cli = "c0mpute dbml validate|parse|summary|review|format|to-sql|from-sql|scaffold|rules|syntax"
 api = "POST https://c0mpute.com/api/v1/dbml/<op>; GET /api/v1/dbml/price"
-mcp = "https://c0mpute.com/api/mcp (validate_dbml, review_dbml, dbml_to_sql, sql_to_dbml, scaffold_dbml, ...)"
+mcp = "https://c0mpute.com/mcp (validate_dbml, review_dbml, dbml_to_sql, sql_to_dbml, scaffold_dbml, ...)"
 
 [module.config.defaults]
 enabled  = true

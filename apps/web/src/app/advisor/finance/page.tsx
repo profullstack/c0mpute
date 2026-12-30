@@ -100,7 +100,7 @@ export default async function AdvisorFinancePage({ searchParams }: Props) {
         <p className="comment">// OpenAI-compatible API: the server expands the command</p>
         <CodeBlock>{`$ curl https://c0mpute.com/v1/chat/completions \\\n    -H "authorization: Bearer $C0MPUTE_API_KEY" -H "content-type: application/json" \\\n    -d '{"model":"auto","messages":[{"role":"user","content":"/analyze total signups?\\nmonth,signups\\nJan,120\\nFeb,135"}]}'`}</CodeBlock>
         <p className="comment">// MCP: the chat tool accepts the commands; list them at /api/v1/chat/commands</p>
-        <CodeBlock>{`$ claude mcp add --transport http c0mpute https://c0mpute.com/api/mcp\n$ claude plugin marketplace add profullstack/claude-plugins\n$ claude plugin install agentic-advisor-finance@profullstack`}</CodeBlock>
+        <CodeBlock>{`$ claude mcp add --transport http c0mpute https://c0mpute.com/mcp\n$ claude plugin marketplace add profullstack/claude-plugins\n$ claude plugin install agentic-advisor-finance@profullstack`}</CodeBlock>
       </section>
 
       <section className="space-y-3">

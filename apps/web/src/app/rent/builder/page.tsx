@@ -61,7 +61,7 @@ c0mpute rent builder pull <id> ./dive-log --push   # your own c0mpute git repo
 c0mpute rent builder list | pause <id> | resume <id> | stop <id>`}</pre>
         <p>
           API: <code>POST /api/v1/builders {"{description, name, stack, cap_usd}"}</code>, then <code>GET /api/v1/builders/&lt;id&gt;</code> for steps and
-          cost lines and <code>GET /api/v1/builders/&lt;id&gt;/files</code> for the source. MCP (<code>https://c0mpute.com/api/mcp</code>):{" "}
+          cost lines and <code>GET /api/v1/builders/&lt;id&gt;/files</code> for the source. MCP (<code>https://c0mpute.com/mcp</code>):{" "}
           <code>rent_builder</code>, <code>builder_status</code>, <code>builder_files</code>, <code>builder_control</code>, <code>list_builders</code>.
         </p>
       </section>

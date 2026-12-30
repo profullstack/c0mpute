@@ -51,7 +51,7 @@ Since 2026-12-04 (Anthony: "free users 10 asks/day ... beyond that ask packs, pa
 | Web | `/experts`, `/experts/<slug>` (ask, asks left, buy a pack), `/account` (Experts card) |
 | OpenAI API | `POST /v1/chat/completions` with `"model": "expert:<slug>"` (JSON or SSE). Listed in `/v1/models`. |
 | REST | `GET /api/v1/experts` (public catalog, signed manifests), `GET /api/v1/experts/<slug>`, `POST /api/v1/experts/<slug>/ask` `{question}` or `{messages}`, `GET /api/v1/experts/me`, `POST /api/v1/experts/trial`, `POST /api/v1/experts/checkout` `{plan: "all" or slug, email}` |
-| MCP | `list_experts`, `ask_expert`, `experts_status` on `https://c0mpute.com/api/mcp` |
+| MCP | `list_experts`, `ask_expert`, `experts_status` on `https://c0mpute.com/mcp` |
 | CLI | `c0mpute experts [status, trial, subscribe <plan> --email]`, `c0mpute ask <slug> "question"` |
 
 Ask packs: `GET /api/v1/experts/packs` (public: packs and the free count), `POST /api/v1/experts/packs`

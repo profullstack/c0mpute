@@ -280,7 +280,7 @@ export function ConnectionsApp({ connected, error }: { connected: string | null;
       )}
 
       <p>
-        <a href="/tools">tool catalog and pricing</a> · MCP URL for your account: <code>https://c0mpute.com/api/mcp/tools</code>
+        <a href="/tools">tool catalog and pricing</a> · MCP URL for your account: <code>https://c0mpute.com/mcp/tools</code>
       </p>
     </div>
   );
