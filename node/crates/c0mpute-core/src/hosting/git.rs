@@ -6,6 +6,8 @@
 //! * `GET  /git/v1/repos`                       repos this gateway knows
 //! * `GET  /git/v1/repos/{owner}/{repo}`        signed record + manifest
 //! * `POST /git/v1/repos/{owner}/{repo}`        push (body: [`crate::git::encode_push`])
+//! * `POST /git/v1/repos/{owner}/{repo}/staged...` a push in parts, for repos
+//!   over 1 GiB ([`super::git_staged`])
 //! * `GET  /git/{owner}/{repo}.git/{*path}`     the repo's files, for git's
 //!   dumb HTTP protocol (`git clone https://<gateway>/git/<owner>/<repo>.git`)
 
@@ -23,7 +25,7 @@ use axum::routing::get;
 use c0mpute_proto::Hash;
 use tracing::info;
 
-use super::site::{BuiltSite, Manifest, SiteManifest, SiteRecord};
+use super::site::{BuiltSite, FILE_CHUNK_BYTES, FileEntry, Manifest, SiteManifest, SiteRecord};
 use super::{Hosting, TARGET_REPLICAS};
 use crate::git::{self, RepoDoc, RepoState};
 
@@ -32,7 +34,7 @@ static ACCEPT_PUSHES: AtomicBool = AtomicBool::new(true);
 static ONLY_OWNER: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 /// One push at a time per node: the stale-view check and the record swap
 /// must not interleave.
-static PUSH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static PUSH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// `[hosting] git_pushes = false` turns pushes off on this node (reads
 /// stay); `only_owner` restricts them to one key (private mode).
@@ -43,6 +45,17 @@ pub fn set_push_policy(on: bool, only_owner: Option<String>) {
     }
 }
 
+/// Whether this node takes a push from `owner` at all.
+pub(super) fn may_push(owner: &str) -> std::result::Result<(), Refused> {
+    if !ACCEPT_PUSHES.load(Ordering::Relaxed) || !owner_allowed(owner) {
+        return Err(Refused(
+            StatusCode::FORBIDDEN,
+            "this gateway does not accept pushes".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn owner_allowed(owner: &str) -> bool {
     match ONLY_OWNER.read().ok().and_then(|o| o.clone()) {
         Some(only) => only == owner,
@@ -51,11 +64,11 @@ fn owner_allowed(owner: &str) -> bool {
 }
 
 /// A refused push: HTTP status + reason.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Refused(pub StatusCode, pub String);
 
 impl Refused {
-    fn bad(e: impl std::fmt::Display) -> Self {
+    pub(super) fn bad(e: impl std::fmt::Display) -> Self {
         Refused(StatusCode::BAD_REQUEST, format!("{e:#}"))
     }
 }
@@ -72,7 +85,7 @@ pub const LOST_AFTER_TTLS: u32 = 6;
 const MAX_LOST: usize = 10_000;
 
 /// A repo's current version, as a push finds it on this node.
-enum Current {
+pub(super) enum Current {
     /// Read: its record, manifest and ref map.
     Read(SiteRecord, SiteManifest, RepoDoc),
     /// Known by its record only: no node can serve it any more.
@@ -101,7 +114,7 @@ enum Unread {
 }
 
 /// What an accepted push produced.
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Accepted {
     pub site_id: String,
     pub seq: u64,
@@ -137,17 +150,52 @@ impl Hosting {
                 return None;
             }
         };
-        // A repo is a handful of files: always a one-chunk (v1) manifest.
-        let Manifest::Inline(m) = &*m else {
-            return None;
+        // One chunk (v1) up to 1 GiB, a root and its parts above.
+        let (manifest, parts) = match &*m {
+            Manifest::Inline(m) => (m.to_bytes(), Vec::new()),
+            Manifest::Parted(r) => {
+                if r.files > git::MAX_REPO_FILES as u64 {
+                    return None;
+                }
+                let mut parts = Vec::with_capacity(r.parts.len());
+                for pr in &r.parts {
+                    let part = self.part(&rec.site_id, pr).await.ok()?;
+                    parts.push(serde_json::to_string(&*part).ok()?);
+                }
+                (serde_json::to_vec(r).ok()?, parts)
+            }
         };
-        let manifest = String::from_utf8(m.to_bytes()).ok()?;
+        let manifest = String::from_utf8(manifest).ok()?;
         let holders = self.holders(&rec.site_id).await;
         Some(RepoState {
             record: rec,
             manifest,
+            parts,
             holders,
         })
+    }
+
+    /// A repo version's manifest in one piece, its parts fetched when it has
+    /// any. `None` for a site no repo can be (too many files).
+    pub(super) async fn repo_manifest(&self, rec: &SiteRecord, m: &Manifest) -> Result<Option<SiteManifest>> {
+        match m {
+            Manifest::Inline(m) => Ok(Some(m.clone())),
+            Manifest::Parted(r) => {
+                if r.files > git::MAX_REPO_FILES as u64 {
+                    return Ok(None);
+                }
+                let mut files = std::collections::BTreeMap::new();
+                for pr in &r.parts {
+                    let part = self.part(&rec.site_id, pr).await?;
+                    files.extend(part.files.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                Ok(Some(SiteManifest {
+                    v: 1,
+                    name: r.name.clone(),
+                    files,
+                }))
+            }
+        }
     }
 
     /// The manifest and ref map of a repo's current version `cur`, for a
@@ -164,13 +212,16 @@ impl Hosting {
             .manifest(cur)
             .await
             .map_err(|e| Unread::Unavailable(format!("current version unavailable: {e}")))?;
-        let Manifest::Inline(m) = &*stored else {
+        let m = self
+            .repo_manifest(cur, &stored)
+            .await
+            .map_err(|e| Unread::Unavailable(format!("current version unavailable: {e}")))?;
+        let Some(m) = m else {
             return Err(conflict("a non-git site already has this name".into()));
         };
         if m.files.is_empty() {
             return Ok(None);
         }
-        let m = m.clone();
         let d = match self.read_file(cur, git::DOC_PATH).await {
             Ok(Some((_, b))) => {
                 RepoDoc::from_bytes(&b).map_err(|e| conflict(format!("current version: {e}")))?
@@ -264,6 +315,75 @@ impl Hosting {
         )
     }
 
+    /// The version of the repo a push of `rec` goes over, as this node finds
+    /// it. Read it under [`PUSH_LOCK`] when the push is about to be published.
+    pub(super) async fn git_old(&self, rec: &SiteRecord, repo: &str) -> std::result::Result<Option<Current>, Refused> {
+        let Some(cur) = self.record_for(&rec.site_id).await else {
+            return Ok(None);
+        };
+        match self.git_current(&cur, repo).await {
+            Ok(read) => {
+                self.0
+                    .git_lost
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&cur.manifest);
+                Ok(Some(match read {
+                    Some((m, d)) => Current::Read(cur, m, d),
+                    None => Current::Emptied(cur),
+                }))
+            }
+            Err(Unread::Refused(r)) => Err(r),
+            Err(Unread::Unavailable(why)) => match self.git_lost(&cur).await {
+                Ok(()) => Ok(Some(Current::Lost(cur))),
+                Err(wait) => {
+                    let refused = self.git_refused_note(&cur.site_id).await;
+                    Err(Refused(
+                        StatusCode::BAD_GATEWAY,
+                        format!("{why}{refused}{wait}"),
+                    ))
+                }
+            },
+        }
+    }
+
+    /// The ref-update rules for a push over `old`.
+    pub(super) fn git_rules(
+        old: Option<&Current>,
+        rec: &SiteRecord,
+        manifest: &SiteManifest,
+        doc: &RepoDoc,
+    ) -> std::result::Result<(), Refused> {
+        let rules = match old {
+            Some(Current::Read(r, m, d)) => git::check_update(Some((r, m, d)), rec, manifest, doc),
+            Some(gone) => match gone.gone() {
+                Some(r) => git::check_replace(r, rec, manifest, doc),
+                None => Ok(()),
+            },
+            None => git::check_update(None, rec, manifest, doc),
+        };
+        rules.map_err(|e| Refused(StatusCode::CONFLICT, format!("{e:#}")))
+    }
+
+    /// The push is held: let go of what only the version before it used.
+    pub(super) async fn git_replaced(&self, old: Option<&Current>, keep: &Manifest, repo: &str) {
+        match old {
+            Some(Current::Read(old_rec, _, _)) | Some(Current::Emptied(old_rec)) => {
+                self.collect_garbage(old_rec, Some(keep)).await;
+            }
+            // Nothing of it was here to collect.
+            Some(Current::Lost(lost)) => {
+                self.0
+                    .git_lost
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&lost.manifest);
+                info!(site = %lost.site_id, repo = %repo, lost_seq = lost.seq, "git: the owner's push replaced a version no node held any more");
+            }
+            None => {}
+        }
+    }
+
     /// Verify and accept a push: owner signature, this node's content
     /// policy, ref-update rules against the version this node knows, size
     /// budgets, every chunk present (sent, already local, or fetched from
@@ -276,20 +396,18 @@ impl Hosting {
         repo: &str,
         body: &[u8],
     ) -> std::result::Result<Accepted, Refused> {
-        if !ACCEPT_PUSHES.load(Ordering::Relaxed) || !owner_allowed(owner) {
-            return Err(Refused(
-                StatusCode::FORBIDDEN,
-                "this gateway does not accept pushes".into(),
-            ));
-        }
+        may_push(owner)?;
         let (header, sent) = git::decode_push(body).map_err(Refused::bad)?;
         let rec = header.record;
         // Before anything is sized from it: the record's size is the
         // pusher's word (any key signs one).
-        if rec.size > git::MAX_REPO_BYTES {
+        if rec.size > git::MAX_SINGLE_PUSH_BYTES {
             return Err(Refused(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("repos are limited to {} MiB", git::MAX_REPO_BYTES >> 20),
+                format!(
+                    "a repo over {} MiB is pushed in parts (update c0mpute)",
+                    git::MAX_SINGLE_PUSH_BYTES >> 20
+                ),
             ));
         }
         if !rec.verify() {
@@ -344,55 +462,12 @@ impl Hosting {
             .map_err(|e| Refused(StatusCode::FORBIDDEN, e.to_string()))?;
 
         let _guard = PUSH_LOCK.lock().await;
-        let current = self.record_for(&rec.site_id).await;
-        let old = match &current {
-            Some(cur) => match self.git_current(cur, repo).await {
-                Ok(read) => {
-                    self.0
-                        .git_lost
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&cur.manifest);
-                    Some(match read {
-                        Some((m, d)) => Current::Read(cur.clone(), m, d),
-                        None => Current::Emptied(cur.clone()),
-                    })
-                }
-                Err(Unread::Refused(r)) => return Err(r),
-                Err(Unread::Unavailable(why)) => match self.git_lost(cur).await {
-                    Ok(()) => Some(Current::Lost(cur.clone())),
-                    Err(wait) => {
-                        let refused = self.git_refused_note(&cur.site_id).await;
-                        return Err(Refused(
-                            StatusCode::BAD_GATEWAY,
-                            format!("{why}{refused}{wait}"),
-                        ));
-                    }
-                },
-            },
-            None => None,
-        };
-        let rules = match &old {
-            Some(Current::Read(r, m, d)) => {
-                git::check_update(Some((r, m, d)), &rec, &manifest, &doc)
-            }
-            Some(gone) => match gone.gone() {
-                Some(r) => git::check_replace(r, &rec, &manifest, &doc),
-                None => Ok(()),
-            },
-            None => git::check_update(None, &rec, &manifest, &doc),
-        };
-        rules.map_err(|e| Refused(StatusCode::CONFLICT, format!("{e:#}")))?;
+        let old = self.git_old(&rec, repo).await?;
+        Self::git_rules(old.as_ref(), &rec, &manifest, &doc)?;
 
         // Budgets, as a hosting node applies them to any copy it takes: the
         // node's budget (automatic unless `[hosting] max_bytes` is set), the
         // free-disk floor and the per-owner limit.
-        if rec.size > git::MAX_REPO_BYTES {
-            return Err(Refused(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("repos are limited to {} MiB", git::MAX_REPO_BYTES >> 20),
-            ));
-        }
         // Nothing of a lost version is here to be counted as already held.
         let already = match &old {
             Some(Current::Read(r, _, _)) => r.size,
@@ -462,22 +537,7 @@ impl Hosting {
         if let Some(digests) = judged {
             self.policy_note_checked(&rec, digests);
         }
-        match &old {
-            Some(Current::Read(old_rec, _, _)) | Some(Current::Emptied(old_rec)) => {
-                let keep = Manifest::Inline(built.manifest.clone());
-                self.collect_garbage(old_rec, Some(&keep)).await;
-            }
-            // Nothing of it was here to collect.
-            Some(Current::Lost(lost)) => {
-                self.0
-                    .git_lost
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&lost.manifest);
-                info!(site = %rec.site_id, repo = %repo, lost_seq = lost.seq, "git: the owner's push replaced a version no node held any more");
-            }
-            None => {}
-        }
+        self.git_replaced(old.as_ref(), &Manifest::Inline(built.manifest.clone()), repo).await;
         info!(site = %rec.site_id, repo = %repo, seq = rec.seq, refs = doc.refs.len(), packs = doc.packs.len(), "git: accepted a push");
         let holders = self.holders(&rec.site_id).await.len();
         Ok(Accepted {
@@ -485,6 +545,59 @@ impl Hosting {
             seq: rec.seq,
             holders,
         })
+    }
+}
+
+/// A repo file on its way out ([`Hosting::git_file`]).
+struct Sending {
+    entry: FileEntry,
+    /// First byte and length of what `body` carries. `None`: the range asked
+    /// for is outside the file.
+    span: Option<(u64, u64)>,
+    partial: bool,
+    body: Body,
+}
+
+/// Files up to this size are read before the answer starts, so a missing
+/// chunk is a clean 502. A bigger one is streamed, a few chunks at a time.
+const READ_FIRST_BYTES: u64 = 8 * 1024 * 1024;
+
+impl Hosting {
+    /// A repo file, or the byte `range` of it, never held whole in memory
+    /// when it is large: a pack may be gigabytes. `Ok(None)`: no such file.
+    async fn git_file(&self, rec: &SiteRecord, path: &str, range: Option<&str>) -> Result<Option<Sending>> {
+        let manifest = self.manifest(rec).await?;
+        let Some(entry) = self.lookup(rec, &manifest, path).await? else {
+            return Ok(None);
+        };
+        let whole = (0, entry.size.saturating_sub(1));
+        let (partial, start, end) = match range.filter(|_| entry.size > 0).map(|v| super::parse_range(v, entry.size)) {
+            None | Some(super::RangeSpec::Ignore) => (false, whole.0, whole.1),
+            Some(super::RangeSpec::Bytes(a, b)) => (true, a, b),
+            Some(super::RangeSpec::Unsatisfiable) => {
+                return Ok(Some(Sending { entry, span: None, partial: false, body: Body::empty() }));
+            }
+        };
+        let len = if entry.size == 0 { 0 } else { end - start + 1 };
+        let cb = FILE_CHUNK_BYTES as u64;
+        let (first, last) = (start / cb, end / cb);
+        let wanted: Vec<(u64, Hash)> = entry
+            .chunks
+            .iter()
+            .enumerate()
+            .skip(first as usize)
+            .take((last - first + 1) as usize)
+            .map(|(i, h)| Hash::from_hex(h).map(|h| (i as u64, h)).context("bad chunk hash"))
+            .collect::<Result<_>>()?;
+        let sources = std::sync::Arc::new(self.chunk_sources(rec).await);
+        let body = if len <= READ_FIRST_BYTES {
+            Body::from(self.read_range(rec, &sources, &wanted, start, end).await?)
+        } else {
+            let (i, h) = *wanted.first().context("file has no chunks")?;
+            let bytes = self.fetch_chunk(&h, sources.for_chunk(&h)).await?;
+            Body::from_stream(self.stream_range(sources, wanted, (i, bytes), start, end))
+        };
+        Ok(Some(Sending { entry, span: Some((start, len)), partial, body }))
     }
 }
 
@@ -531,9 +644,10 @@ pub fn router() -> Router<Hosting> {
         .route(
             "/git/v1/repos/{owner}/{repo}",
             get(get_repo).post(post_push).layer(DefaultBodyLimit::max(
-                git::MAX_REPO_BYTES as usize + 64 * 1024 * 1024,
+                git::MAX_SINGLE_PUSH_BYTES as usize + 64 * 1024 * 1024,
             )),
         )
+        .merge(super::git_staged::router())
         .route("/git/v1/sites/{site_id}", get(get_repo_by_site))
         .route("/git/{owner}/{repo}", get(browse_home))
         .route("/git/{owner}/{repo}/{*path}", get(get_file))
@@ -563,7 +677,7 @@ async fn get_repo_by_site(State(h): State<Hosting>, AxPath(site_id): AxPath<Stri
     }
 }
 
-fn parse(owner: &str, repo: &str) -> Option<(String, String)> {
+pub(super) fn parse(owner: &str, repo: &str) -> Option<(String, String)> {
     let owner = owner.to_ascii_lowercase();
     let repo = git::strip_dot_git(repo).to_string();
     (git::valid_owner(&owner) && git::valid_repo(&repo)).then_some((owner, repo))
@@ -660,7 +774,8 @@ async fn get_file(
     let Some(rec) = h.record_for(&git::site_id(&owner, &repo)).await else {
         return (StatusCode::NOT_FOUND, "no such repo on the network (yet)").into_response();
     };
-    let mut read = h.read_file(&rec, &path).await;
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let mut read = h.git_file(&rec, &path, range).await;
     if read.is_err() {
         // Right after a push the record can arrive here before any holder's
         // announcement of the new version; give the announcements a moment.
@@ -670,12 +785,28 @@ async fn get_file(
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        read = h.read_file(&rec, &path).await;
+        read = h.git_file(&rec, &path, range).await;
     }
     match read {
-        Ok(Some((entry, bytes))) => {
-            let mut resp = (StatusCode::OK, Body::from(bytes)).into_response();
+        Ok(Some(f)) => {
+            let entry = &f.entry;
+            let Some((start, len)) = f.span else {
+                let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{}", entry.size)) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+                return resp;
+            };
+            let mut resp = f.body.into_response();
+            if f.partial {
+                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{}/{}", start + len - 1, entry.size)) {
+                    resp.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+            }
             let hdr = resp.headers_mut();
+            hdr.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            hdr.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
             if let Ok(v) = HeaderValue::from_str(&entry.content_type) {
                 hdr.insert(header::CONTENT_TYPE, v);
             }

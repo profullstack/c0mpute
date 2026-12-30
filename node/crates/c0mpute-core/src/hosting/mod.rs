@@ -23,6 +23,7 @@ pub mod dns;
 mod edge_api;
 pub mod fetch;
 pub mod git;
+pub mod git_staged;
 mod git_browse;
 pub mod market;
 pub mod meta;
@@ -499,6 +500,11 @@ struct Inner {
     /// entry goes the moment a source is seen ([`Hosting::git_lost`], and
     /// every repair pass looks).
     git_lost: std::sync::Mutex<HashMap<String, (String, Instant)>>,
+    /// Git pushes arriving in parts, by manifest hash ([`git_staged`]).
+    git_staged: std::sync::Mutex<HashMap<String, Arc<git_staged::Staged>>>,
+    /// Bytes of them written here and in no catalog yet: held, as far as the
+    /// budget goes. Unlike `reserving` they are already on the disk.
+    staged: std::sync::atomic::AtomicU64,
     /// Background challenges in flight, as (site id, holder).
     proving: std::sync::Mutex<HashSet<(String, String)>>,
     prove_slots: Semaphore,
@@ -813,6 +819,8 @@ impl Hosting {
             upkeep: upkeep::State::new(opts.sweep),
             unproven_since: std::sync::Mutex::new(HashMap::new()),
             git_lost: std::sync::Mutex::new(HashMap::new()),
+            git_staged: std::sync::Mutex::new(HashMap::new()),
+            staged: std::sync::atomic::AtomicU64::new(0),
             proving: std::sync::Mutex::new(HashSet::new()),
             prove_slots: Semaphore::new(PROOF_SLOTS),
             chunk_index: std::sync::Mutex::new(relay::ChunkIndex::default()),
@@ -2529,7 +2537,9 @@ impl Hosting {
         // Copies still being fetched count: several sites admitted at once
         // each saw the same `held` and together went past the budget.
         let reserving = self.0.reserving.load(Ordering::Relaxed);
-        let on_disk = self.held_bytes().await;
+        // Pushes under way are on the disk already, held or not.
+        let staged = self.0.staged.load(Ordering::Relaxed);
+        let on_disk = self.held_bytes().await.saturating_add(staged);
         let held = on_disk.saturating_add(reserving);
         // The automatic budget is worked out from what is held, not from
         // what is on its way: bytes not written yet are still free space.
@@ -2543,7 +2553,7 @@ impl Hosting {
         }
         if stripe::is_striped(rec.size) {
             let (_, striped) = self.held_split().await;
-            if striped.saturating_add(reserving).saturating_add(extra) > budget.saturating_sub(whole_site_reserve(budget)) {
+            if striped.saturating_add(reserving).saturating_add(staged).saturating_add(extra) > budget.saturating_sub(whole_site_reserve(budget)) {
                 bail!(
                     "the rest of this node's hosting budget is kept for sites under {} GiB ({} GiB of {} GiB)",
                     site::STRIPE_ABOVE / GIB_BYTES,
@@ -3083,22 +3093,7 @@ impl Hosting {
         if let Some(k) = keep {
             live.extend(self.chunk_set(&old.site_id, k).await);
         }
-        let (held, stripes): (Vec<SiteRecord>, HashMap<String, BTreeSet<u32>>) = {
-            let cat = self.0.catalog.read().await;
-            (cat.sites.values().cloned().collect(), cat.stripes.clone())
-        };
-        // Copies under way count too: their fetch skipped every chunk that
-        // was already here, shared with `old` or not.
-        let inflight: Vec<(SiteRecord, Option<BTreeSet<u32>>)> =
-            self.0.inflight.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
-        let mut complete = true;
-        for r in &held {
-            complete &= self.live_chunks_of(r, stripes.get(&r.site_id), &mut live).await;
-        }
-        for (r, gs) in &inflight {
-            complete &= self.live_chunks_of(r, gs.as_ref(), &mut live).await;
-        }
-        if !complete {
+        if !self.all_live_chunks(&mut live).await {
             // Deleting on a partial view could take a chunk another site
             // still uses; leaving garbage is the safe side.
             warn!(site = %old.site_id, "hosting: garbage collection skipped, a site's chunk list is unreadable");
@@ -3113,6 +3108,27 @@ impl Hosting {
             }
         }
         true
+    }
+
+    /// Add to `live` every chunk a held site or a copy under way needs.
+    /// False when one of their chunk lists is unreadable: delete nothing.
+    async fn all_live_chunks(&self, live: &mut HashSet<String>) -> bool {
+        let (held, stripes): (Vec<SiteRecord>, HashMap<String, BTreeSet<u32>>) = {
+            let cat = self.0.catalog.read().await;
+            (cat.sites.values().cloned().collect(), cat.stripes.clone())
+        };
+        // Copies under way count too: their fetch skipped every chunk that
+        // was already here, shared with `old` or not.
+        let inflight: Vec<(SiteRecord, Option<BTreeSet<u32>>)> =
+            self.0.inflight.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        let mut complete = true;
+        for r in &held {
+            complete &= self.live_chunks_of(r, stripes.get(&r.site_id), live).await;
+        }
+        for (r, gs) in &inflight {
+            complete &= self.live_chunks_of(r, gs.as_ref(), live).await;
+        }
+        complete
     }
 
     async fn save_catalog(&self) {
@@ -3206,12 +3222,13 @@ impl Hosting {
         if !applied && self.record_for(&record.site_id).await.as_ref() != Some(&record) {
             bail!("record rejected (bad signature, or an equal or newer version exists)");
         }
-        self.0
-            .catalog
-            .write()
-            .await
-            .sites
-            .insert(record.site_id.clone(), record.clone());
+        {
+            let mut cat = self.0.catalog.write().await;
+            cat.sites.insert(record.site_id.clone(), record.clone());
+            // Every chunk is here now, also when only groups of an older,
+            // striped version were.
+            cat.stripes.remove(&record.site_id);
+        }
         self.save_catalog().await;
         self.publish(&HostingMsg::Record { record: record.clone() }).await;
         self.announce_holding().await;
@@ -4279,8 +4296,9 @@ impl Hosting {
 
     async fn read_entry(&self, rec: &SiteRecord, entry: &site::FileEntry) -> Result<Vec<u8>> {
         // The size is the publisher's word and the whole file lands in
-        // memory: nothing read this way (ref maps, packs, sealed objects,
-        // ad creatives) is bigger than a repo may be.
+        // memory: nothing read this way (ref maps, packs the web view shows,
+        // sealed objects, ad creatives) is bigger than this. Packs git and
+        // the helper download are streamed.
         if entry.size > MAX_READ_FILE_BYTES {
             bail!("file is {} bytes, over the {} read whole", entry.size, MAX_READ_FILE_BYTES);
         }
@@ -5274,7 +5292,7 @@ async fn serve_site_host(State(h): State<Hosting>, req: axum::extract::Request, 
 /// Largest HTML page whose social meta tags get rewritten.
 const MAX_META_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 /// Largest file [`Hosting::read_file`] reads into memory.
-const MAX_READ_FILE_BYTES: u64 = crate::git::MAX_REPO_BYTES;
+const MAX_READ_FILE_BYTES: u64 = site::STRIPE_ABOVE;
 
 /// Rewrite relative `og:image` / `twitter:image` / `og:url` tags of an HTML
 /// response to absolute URLs (see [`meta`]); anything else passes through.

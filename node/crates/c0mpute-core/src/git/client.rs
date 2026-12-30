@@ -2,7 +2,7 @@
 //! repository through the `git` binary. Gateways are untrusted: every state
 //! is checked against the owner key and every file against its chunk hashes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use c0mpute_proto::Hash;
 
 use super::*;
+use crate::hosting::sha_chain;
 use crate::hosting::site::{SiteManifest, SiteRecord};
 use c0mpute_sealed::{DataKey, Kind, SealParams, StoragePublic, StorageSecret};
 use std::sync::Arc;
@@ -308,8 +309,25 @@ async fn download_any(
 
 // ── the local repository ──────────────────────────────────────────────────
 
-/// A written pack: base name (`pack-<sha>`), pack bytes, index bytes.
-type Pack = (String, Vec<u8>, Vec<u8>);
+/// Scratch files inside a repository, deleted when dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A written pack: base name (`pack-<sha>`), pack file, index file.
+type Pack = (String, PathBuf, PathBuf);
+
+/// What goes into the packs of a push.
+enum PackOf<'a> {
+    /// Every object reachable from `wants` and not from `haves`.
+    Revs { wants: &'a [String], haves: &'a [String] },
+    /// The objects a file lists, one `<oid> <path>` a line.
+    List(&'a Path),
+}
 
 /// A local repository, driven through the `git` binary.
 pub struct Local {
@@ -352,32 +370,6 @@ impl Local {
             .stderr(Stdio::piped())
             .output()
             .context("run git")?;
-        if !out.status.success() {
-            bail!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    }
-
-    fn git_stdin(&self, args: &[&str], input: &str) -> Result<String> {
-        use std::io::Write;
-        let mut child = self
-            .cmd()
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("run git")?;
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(input.as_bytes())?;
-        let out = child.wait_with_output()?;
         if !out.status.success() {
             bail!(
                 "git {}: {}",
@@ -439,70 +431,245 @@ impl Local {
         Ok(())
     }
 
+    /// Install a pack downloaded to files in this repo's scratch directory.
+    fn install_pack_files(&self, base: &str, pack: &Path, idx: &Path) -> Result<()> {
+        let dir = self.git_dir.join("objects/pack");
+        std::fs::create_dir_all(&dir)?;
+        for (ext, from) in [("pack", pack), ("idx", idx)] {
+            std::fs::rename(from, dir.join(format!("{base}.{ext}")))?;
+        }
+        Ok(())
+    }
+
     /// Unpack a `git bundle` (old repo layout) into the object store.
     pub fn unbundle(&self, bundle: &[u8]) -> Result<()> {
         let dir = self.scratch()?;
-        let path = dir.join("repo.bundle");
-        let res = std::fs::write(&path, bundle)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| self.git(&["bundle", "unbundle", &path.to_string_lossy()]));
-        let _ = std::fs::remove_dir_all(&dir);
-        res.map(|_| ())
+        let path = dir.0.join("repo.bundle");
+        std::fs::write(&path, bundle)?;
+        self.git(&["bundle", "unbundle", &path.to_string_lossy()])?;
+        Ok(())
     }
 
-    /// Scratch directory inside the repo (never the system temp dir).
-    fn scratch(&self) -> Result<PathBuf> {
-        let d = self
-            .git_dir
-            .join(format!("c0mpute-tmp-{}", std::process::id()));
+    /// A scratch directory of its own inside the repo (never the system temp
+    /// dir, which may be small and is another filesystem).
+    fn scratch(&self) -> Result<Scratch> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let d = self.git_dir.join(format!(
+            "c0mpute-tmp-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&d)?;
-        Ok(d)
+        Ok(Scratch(d))
     }
 
-    /// A pack of every object reachable from `wants` and not from `haves`.
-    /// `None` when there is nothing to send.
-    fn pack(&self, wants: &[String], haves: &[String]) -> Result<Option<Pack>> {
-        let dir = self.scratch()?;
-        let result = (|| {
-            let mut input = String::new();
-            for w in wants {
-                input.push_str(&format!("{w}\n"));
+    /// Write the packs of `what` into `dir`: one, or several when they would
+    /// go over [`pack_bytes`]. Empty when there is nothing to send.
+    fn pack(&self, what: PackOf<'_>, dir: &Path) -> Result<Vec<Pack>> {
+        let input = dir.join("objects.in");
+        let mut args = vec!["pack-objects".to_string()];
+        let input = match what {
+            PackOf::Revs { wants, haves } => {
+                let mut text = String::new();
+                for w in wants {
+                    text.push_str(&format!("{w}\n"));
+                }
+                for h in haves {
+                    text.push_str(&format!("^{h}\n"));
+                }
+                std::fs::write(&input, text)?;
+                args.push("--revs".into());
+                input.as_path()
             }
-            for h in haves {
-                input.push_str(&format!("^{h}\n"));
-            }
-            let base = dir.join("pack");
-            let sha = self.git_stdin(
-                &[
-                    "pack-objects",
-                    "--revs",
-                    "--delta-base-offset",
-                    "-q",
-                    &base.to_string_lossy(),
-                ],
-                &input,
-            )?;
-            let sha = sha.lines().last().unwrap_or("").trim().to_string();
-            if !valid_oid(&sha) {
+            PackOf::List(p) => p,
+        };
+        args.extend([
+            "--delta-base-offset".into(),
+            "-q".into(),
+            format!("--max-pack-size={}", pack_bytes()),
+            dir.join("pack").to_string_lossy().into_owned(),
+        ]);
+        let out = self
+            .cmd()
+            .args(&args)
+            .stdin(std::fs::File::open(input)?)
+            .stderr(Stdio::piped())
+            .output()
+            .context("run git")?;
+        if !out.status.success() {
+            bail!("git pack-objects: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let mut packs = Vec::new();
+        // One name a line, one line a pack.
+        for sha in String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if !valid_oid(sha) {
                 bail!("git pack-objects printed no pack name");
             }
             let name = format!("pack-{sha}");
-            let pack = std::fs::read(dir.join(format!("{name}.pack")))?;
-            let idx = std::fs::read(dir.join(format!("{name}.idx")))?;
+            let pack = dir.join(format!("{name}.pack"));
+            let idx = dir.join(format!("{name}.idx"));
             // Header: "PACK", version, object count (big endian).
-            let objects = pack
-                .get(8..12)
-                .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
-                .unwrap_or(0);
-            Ok(if objects == 0 {
-                None
-            } else {
-                Some((name, pack, idx))
-            })
-        })();
-        let _ = std::fs::remove_dir_all(&dir);
-        result
+            let mut head = [0u8; 12];
+            std::io::Read::read_exact(&mut std::fs::File::open(&pack)?, &mut head)?;
+            if u32::from_be_bytes([head[8], head[9], head[10], head[11]]) > 0 {
+                packs.push((name, pack, idx));
+            }
+        }
+        Ok(packs)
     }
+
+    /// Ids of the objects in the pack `idx` indexes, added to `into`.
+    fn objects_of(&self, idx: &Path, into: &mut HashSet<[u8; 20]>) -> Result<()> {
+        use std::io::BufRead;
+        let mut child = Command::new("git")
+            .arg("show-index")
+            .stdin(std::fs::File::open(idx)?)
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("run git")?;
+        let out = std::io::BufReader::new(child.stdout.take().expect("stdout"));
+        for line in out.lines() {
+            // "<offset> <oid> (<crc>)"
+            if let Some(id) = line?.split(' ').nth(1).and_then(short_oid) {
+                into.insert(id);
+            }
+        }
+        if !child.wait()?.success() {
+            bail!("git show-index failed on {}", idx.display());
+        }
+        Ok(())
+    }
+
+    /// List into `to` the objects reachable from `wants` that are not in `have`.
+    fn list_objects(&self, wants: &[String], have: &HashSet<[u8; 20]>, to: &Path) -> Result<()> {
+        use std::io::{BufRead, Write};
+        let mut child = self
+            .cmd()
+            .args(["rev-list", "--objects"])
+            .args(wants)
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("run git")?;
+        let mut file = std::io::BufWriter::new(std::fs::File::create(to)?);
+        // Paths are bytes, not always UTF-8.
+        for line in std::io::BufReader::new(child.stdout.take().expect("stdout")).split(b'\n') {
+            let line = line?;
+            let oid = line.split(|b| *b == b' ').next().unwrap_or(&[]);
+            let known = std::str::from_utf8(oid).ok().and_then(short_oid).is_some_and(|id| have.contains(&id));
+            if !known {
+                file.write_all(&line)?;
+                file.write_all(b"\n")?;
+            }
+        }
+        file.flush()?;
+        if !child.wait()?.success() {
+            bail!("git rev-list failed");
+        }
+        Ok(())
+    }
+}
+
+/// The first 20 bytes of an object id: all of a SHA-1 one.
+fn short_oid(hex_id: &str) -> Option<[u8; 20]> {
+    hex::decode(hex_id.get(..40)?).ok()?.try_into().ok()
+}
+
+/// Bytes asked for in one request of a large download. A link that breaks
+/// loses at most this much, however large the pack is.
+const RANGE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// One file of a repo into `dest`, a part at a time, each chunk checked
+/// against the signed manifest before it is written. Moves on to the next
+/// gateway when one stops answering, keeping what has arrived.
+async fn download_file(
+    gws: &Gateways,
+    first: &str,
+    owner: &str,
+    repo: &str,
+    path: &str,
+    entry: &FileEntry,
+    dest: &Path,
+) -> Result<()> {
+    use std::io::Write;
+    let client = http();
+    let mut out = std::fs::File::create(dest)?;
+    let mut done = 0usize;
+    let mut last = anyhow!("no gateways");
+    let mut stuck = 0;
+    while done < entry.chunks.len() && stuck < 3 {
+        let before = done;
+        for gw in std::iter::once(first).chain(gws.0.iter().map(|s| s.as_str()).filter(|g| *g != first)) {
+            while done < entry.chunks.len() {
+                let at = done;
+                if let Err(e) = download_range(&client, gw, owner, repo, path, entry, &mut done, &mut out).await {
+                    last = e;
+                    break;
+                }
+                if done == at {
+                    last = anyhow!("{gw} sent nothing of {path}");
+                    break;
+                }
+            }
+        }
+        stuck = if done > before { 0 } else { stuck + 1 };
+        if done < entry.chunks.len() {
+            tokio::time::sleep(Duration::from_secs(1 + 2 * stuck)).await;
+        }
+    }
+    if done < entry.chunks.len() {
+        return Err(last);
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Chunks of `entry` from `done` on, up to [`RANGE_BYTES`] of them.
+#[allow(clippy::too_many_arguments)]
+async fn download_range(
+    client: &reqwest::Client,
+    gw: &str,
+    owner: &str,
+    repo: &str,
+    path: &str,
+    entry: &FileEntry,
+    done: &mut usize,
+    out: &mut std::fs::File,
+) -> Result<()> {
+    use std::io::Write;
+    let url = format!("{gw}/git/{owner}/{repo}.git/{path}");
+    let start = *done as u64 * FILE_CHUNK_BYTES as u64;
+    let end = (start + RANGE_BYTES).min(entry.size);
+    let mut resp = client
+        .get(&url)
+        .header(reqwest::header::RANGE, format!("bytes={start}-{}", end.saturating_sub(1)))
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    // A gateway that does not know ranges sends the file from the start.
+    let mut skip = match resp.status() {
+        reqwest::StatusCode::PARTIAL_CONTENT => 0,
+        reqwest::StatusCode::OK => start,
+        s => bail!("GET {url}: HTTP {s}"),
+    };
+    let mut buf: Vec<u8> = Vec::with_capacity(2 * FILE_CHUNK_BYTES);
+    while let Some(b) = resp.chunk().await? {
+        let drop = skip.min(b.len() as u64);
+        skip -= drop;
+        buf.extend_from_slice(&b[drop as usize..]);
+        while *done < entry.chunks.len() {
+            let want = (entry.size - *done as u64 * FILE_CHUNK_BYTES as u64).min(FILE_CHUNK_BYTES as u64) as usize;
+            if buf.len() < want {
+                break;
+            }
+            if Hash::of(&buf[..want]).to_hex() != entry.chunks[*done] {
+                bail!("{path} from {gw} does not match its signed hash");
+            }
+            out.write_all(&buf[..want])?;
+            buf.drain(..want);
+            *done += 1;
+        }
+    }
+    Ok(())
 }
 
 /// Make every object reachable from `wants` local, downloading the repo's
@@ -531,13 +698,29 @@ pub async fn fetch_objects(
         let (Some(pe), Some(ie)) = (v.manifest.files.get(&pp), v.manifest.files.get(&ip)) else {
             bail!("ref map names {base} but the repo has no such pack");
         };
-        let mut pack = download_any(gws, gw, owner, repo, &pp, pe).await?;
-        let mut idx = download_any(gws, gw, owner, repo, &ip, ie).await?;
-        if let Some(k) = &v.key {
-            pack = open_sealed(&pack, k)?;
-            idx = open_sealed(&idx, k)?;
+        if pe.size > RANGE_BYTES {
+            // To disk, in parts: a pack may be larger than memory, and a
+            // break near its end must not start it over.
+            let dir = local.scratch()?;
+            let (pf, xf) = (dir.0.join("pack"), dir.0.join("idx"));
+            download_file(gws, gw, owner, repo, &pp, pe, &pf).await?;
+            download_file(gws, gw, owner, repo, &ip, ie, &xf).await?;
+            if let Some(k) = &v.key {
+                for f in [&pf, &xf] {
+                    let open = open_sealed(&std::fs::read(f)?, k)?;
+                    std::fs::write(f, open)?;
+                }
+            }
+            local.install_pack_files(base, &pf, &xf)?;
+        } else {
+            let mut pack = download_any(gws, gw, owner, repo, &pp, pe).await?;
+            let mut idx = download_any(gws, gw, owner, repo, &ip, ie).await?;
+            if let Some(k) = &v.key {
+                pack = open_sealed(&pack, k)?;
+                idx = open_sealed(&idx, k)?;
+            }
+            local.install_pack(base, &pack, &idx)?;
         }
-        local.install_pack(base, &pack, &idx)?;
         downloaded += 1;
         if local.complete(wants) {
             return Ok(downloaded);
@@ -861,27 +1044,79 @@ pub async fn push(
             .blob)
     };
     let mut packs = old_packs.clone();
-    let mut new_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut new_files: Vec<(String, NewFile)> = Vec::new();
+    // New packs stay in here, on disk, until they are sent.
+    let scratch = local.scratch()?;
     // An old bundle-layout repo becomes one full pack (its bundle is dropped).
     let legacy = state.as_ref().is_some_and(|(v, _)| is_legacy(&v.manifest));
     // A re-key re-seals everything: one full pack under the new key.
-    let repack = legacy || rekey || old_packs.len() + 1 > REPACK_AFTER;
-    let made = if repack {
+    // Otherwise only the small packs are rewritten, once there are many:
+    // rewriting the big ones too would send a large repo again in full every
+    // few pushes.
+    let (big, small): (Vec<String>, Vec<String>) = old_packs
+        .iter()
+        .cloned()
+        .partition(|p| files.get(&pack_path(p)).is_some_and(|e| is_big_pack(e.size)));
+    let whole = legacy || rekey;
+    let repack = whole || small.len() + 1 > REPACK_AFTER;
+    let made = if whole || (repack && big.is_empty()) {
         files.clear();
         packs.clear();
-        local.pack(&wants, &[])?
-    } else if new_refs == remote_refs {
-        None // readers changed, objects did not
-    } else {
-        local.pack(&wants, &tips)?
-    };
-    if let Some((real, pack, idx)) = made {
-        let name = if private { random_pack_name() } else { real };
-        if !packs.contains(&name) {
-            new_files.push((pack_path(&name), seal_file(&pack)?));
-            new_files.push((idx_path(&name), seal_file(&idx)?));
-            packs.push(name);
+        local.pack(PackOf::Revs { wants: &wants, haves: &[] }, &scratch.0)?
+    } else if repack {
+        let mut kept = HashSet::new();
+        for p in &big {
+            let installed = local.git_dir.join("objects/pack").join(format!("{p}.idx"));
+            if installed.exists() {
+                local.objects_of(&installed, &mut kept)?;
+                continue;
+            }
+            let (ip, (v, gw)) = (idx_path(p), state.as_ref().context("big packs of no version")?);
+            let entry = files.get(&ip).with_context(|| format!("the repo has no {ip}"))?;
+            let f = scratch.0.join("kept.idx");
+            download_file(gws, gw, owner, repo, &ip, entry, &f).await?;
+            if let Some(k) = &v.key {
+                let open = open_sealed(&std::fs::read(&f)?, k)?;
+                std::fs::write(&f, open)?;
+            }
+            local.objects_of(&f, &mut kept)?;
         }
+        for p in &small {
+            files.remove(&pack_path(p));
+            files.remove(&idx_path(p));
+        }
+        packs = big;
+        let list = scratch.0.join("objects.list");
+        local.list_objects(&wants, &kept, &list)?;
+        local.pack(PackOf::List(&list), &scratch.0)?
+    } else if new_refs == remote_refs {
+        Vec::new() // readers changed, objects did not
+    } else {
+        local.pack(PackOf::Revs { wants: &wants, haves: &tips }, &scratch.0)?
+    };
+    for (real, pack, idx) in made {
+        let name = if private { random_pack_name() } else { real };
+        if packs.contains(&name) {
+            continue;
+        }
+        for (path, file) in [(pack_path(&name), pack), (idx_path(&name), idx)] {
+            if private {
+                // Sealing works on a whole file in memory. Git cuts packs at
+                // [`PACK_BYTES`], so only one huge object gets near this.
+                let size = std::fs::metadata(&file)?.len();
+                if size > MAX_SEALED_FILE_BYTES {
+                    bail!(
+                        "a pack of this private repo is {} MiB: one file in its history is too large to encrypt (limit {} MiB)",
+                        size >> 20,
+                        MAX_SEALED_FILE_BYTES >> 20
+                    );
+                }
+                let sealed = seal_file(&std::fs::read(&file)?)?;
+                std::fs::write(&file, sealed)?;
+            }
+            new_files.push((path, NewFile::on_disk(file)?));
+        }
+        packs.push(name);
     }
 
     let mut peeled = BTreeMap::new();
@@ -896,7 +1131,7 @@ pub async fn push(
         .cloned();
     let doc = if let Some(blob) = sealed_refs_blob {
         // Gateways see pack names, `prev` and `force`; refs only sealed.
-        new_files.push((SEALED_REFS.into(), blob));
+        new_files.push((SEALED_REFS.into(), NewFile::Bytes(blob)));
         RepoDoc {
             v: 2,
             repo: repo.to_string(),
@@ -920,83 +1155,113 @@ pub async fn push(
             pushed_at: now_ms(),
             sealed: false,
         };
-        new_files.push(("HEAD".into(), doc.head_file().into_bytes()));
-        new_files.push(("info/refs".into(), doc.info_refs(&peeled).into_bytes()));
-        new_files.push(("objects/info/packs".into(), doc.packs_file().into_bytes()));
+        new_files.push(("HEAD".into(), NewFile::Bytes(doc.head_file().into_bytes())));
+        new_files.push(("info/refs".into(), NewFile::Bytes(doc.info_refs(&peeled).into_bytes())));
+        new_files.push(("objects/info/packs".into(), NewFile::Bytes(doc.packs_file().into_bytes())));
         doc
     };
-    new_files.push((DOC_PATH.into(), doc.to_bytes()));
+    let doc_bytes = doc.to_bytes();
+    new_files.push((DOC_PATH.into(), NewFile::Bytes(doc_bytes.clone())));
 
-    let mut chunks = Vec::new();
-    let mut seen = HashSet::new();
-    for (path, bytes) in &new_files {
-        let (entry, cs) = file_entry(path, bytes);
-        for (h, c) in entry.chunks.iter().zip(cs) {
-            if seen.insert(h.clone()) {
-                chunks.push(c);
-            }
+    let total = files.values().map(|f| f.size).sum::<u64>() + new_files.iter().map(|(_, f)| f.size()).sum::<u64>();
+    if total > MAX_REPO_BYTES {
+        bail!(
+            "repo would be {} MiB, over the {} GiB limit for a repo (keep large binaries out of git)",
+            total >> 20,
+            MAX_REPO_BYTES >> 30
+        );
+    }
+    // Above this the site is striped, its manifest has parts, and it states
+    // each file's SHA-256 for the nodes that hold only pieces (DIP-0036).
+    let large = crate::hosting::stripe::is_striped(total);
+    if !large {
+        for f in files.values_mut() {
+            f.sha256 = None;
+            f.sha256_mid = None;
+        }
+    }
+    let mut from: HashMap<String, Piece> = HashMap::new();
+    for (i, (path, file)) in new_files.iter().enumerate() {
+        let entry = file.entry(path, large)?;
+        for (n, h) in entry.chunks.iter().enumerate() {
+            let at = n as u64 * FILE_CHUNK_BYTES as u64;
+            from.entry(h.clone()).or_insert(Piece {
+                file: i,
+                at,
+                len: (entry.size - at).min(FILE_CHUNK_BYTES as u64) as usize,
+            });
         }
         files.insert(path.clone(), entry);
+    }
+    if files.len() > MAX_REPO_FILES {
+        bail!("repo would have {} files, over the {MAX_REPO_FILES} a repo may have", files.len());
     }
     let manifest = SiteManifest {
         v: 1,
         name: site_name(repo),
         files,
     };
-    let total = manifest.total_bytes();
-    if total > MAX_REPO_BYTES {
-        bail!(
-            "repo would be {} MiB, over the {} MiB limit for a repo (keep large binaries out of git)",
-            total >> 20,
-            MAX_REPO_BYTES >> 20
-        );
-    }
-    let mbytes = manifest.to_bytes();
+    let stored = manifest.stored();
     let seq = now_ms().max(old_seq + 1);
     let record = SiteRecord::sign(
         keypair,
         &site_name(repo),
-        &Hash::of(&mbytes),
+        &stored.hash(),
         seq,
         total,
         domains,
     )?;
-    let header = PushHeader {
-        record,
-        manifest: String::from_utf8(mbytes).expect("manifest is JSON"),
+    let root = String::from_utf8(stored.root).expect("manifest is JSON");
+    let single = if large {
+        None
+    } else {
+        // One request, as every gateway takes it.
+        let mut order: Vec<&Piece> = from.values().collect();
+        order.sort_by_key(|p| (p.file, p.at));
+        let chunks = order.into_iter().map(|p| p.read(&new_files)).collect::<Result<Vec<_>>>()?;
+        let header = PushHeader {
+            record: record.clone(),
+            manifest: root.clone(),
+        };
+        Some(encode_push(&header, &chunks))
     };
-    let body = encode_push(&header, &chunks);
     trace(&format!(
         "packed and signed at {:?} ({} bytes to send)",
         t0.elapsed(),
-        body.len()
+        single.as_ref().map(|b| b.len() as u64).unwrap_or_else(|| from.values().map(|p| p.len as u64).sum())
     ));
+    let staged = StagedPush {
+        header: serde_json::to_vec(&StagedHeader {
+            record,
+            manifest: root,
+            parts: stored
+                .parts
+                .into_iter()
+                .map(|p| String::from_utf8(p).expect("manifest part is JSON"))
+                .collect(),
+            doc: String::from_utf8(doc_bytes).expect("ref map is JSON"),
+        })?,
+        files: &new_files,
+        from: &from,
+        total,
+    };
 
     let client = http();
     let mut errors = Vec::new();
     for gw in &gws.0 {
         let url = format!("{gw}/git/v1/repos/{owner}/{repo}");
-        match client
-            .post(&url)
-            .header("content-type", "application/x-c0mpute-git-push")
-            .body(body.clone())
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => {
-                let v: serde_json::Value = r.json().await.unwrap_or_default();
-                let holders = v["holders"].as_u64().unwrap_or(0) as usize;
+        let sent = match &single {
+            Some(body) => send_single(&client, &url, body.clone()).await,
+            None => staged.send(&client, &url).await,
+        };
+        match sent {
+            Ok(holders) => {
                 trace(&format!("accepted by {gw} at {:?}", t0.elapsed()));
                 let mut r = report(Some(gw.clone()), seq, holders, results);
                 r.head_moved = head_moved;
                 return Ok(r);
             }
-            Ok(r) => {
-                let status = r.status();
-                let text = r.text().await.unwrap_or_default();
-                errors.push(format!("{gw}: HTTP {status}: {}", text.trim()));
-            }
-            Err(e) => errors.push(format!("{gw}: {e}")),
+            Err(e) => errors.push(format!("{gw}: {e:#}")),
         }
     }
     let why = errors.join("; ");
@@ -1008,6 +1273,216 @@ pub async fn push(
         .map(|(d, r)| (d, r.and(Err(why.clone()))))
         .collect();
     Ok(report(None, seq, 0, results))
+}
+
+/// Largest pack or index of a private repo: it is encrypted in memory.
+const MAX_SEALED_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// A file of the version being pushed that the gateway may not have.
+enum NewFile {
+    Bytes(Vec<u8>),
+    Disk(PathBuf, u64),
+}
+
+impl NewFile {
+    fn on_disk(path: PathBuf) -> Result<Self> {
+        let size = std::fs::metadata(&path)?.len();
+        Ok(NewFile::Disk(path, size))
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            NewFile::Bytes(b) => b.len() as u64,
+            NewFile::Disk(_, n) => *n,
+        }
+    }
+
+    /// Its manifest entry, read a chunk at a time. `declare`: with the file's
+    /// SHA-256, as striped sites state it.
+    fn entry(&self, path: &str, declare: bool) -> Result<FileEntry> {
+        use std::io::Read;
+        let size = self.size();
+        let count = size.div_ceil(FILE_CHUNK_BYTES as u64).max(1) as usize;
+        let mut chain = (declare && count <= sha_chain::MAX_DECLARED_CHUNKS).then(sha_chain::Chain::new);
+        let mut from: Box<dyn Read> = match self {
+            NewFile::Bytes(b) => Box::new(b.as_slice()),
+            NewFile::Disk(p, _) => Box::new(std::fs::File::open(p)?),
+        };
+        // The type and the empty file's one chunk.
+        let mut entry = file_entry(path, &[]).0;
+        entry.size = size;
+        if size > 0 {
+            entry.chunks.clear();
+        }
+        let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(FILE_CHUNK_BYTES as u64) as usize;
+            from.read_exact(&mut buf[..n])?;
+            left -= n as u64;
+            entry.chunks.push(Hash::of(&buf[..n]).to_hex());
+            if let Some(c) = &mut chain {
+                c.push(&buf[..n], left == 0);
+            }
+        }
+        if let Some(c) = chain {
+            let (sha256, mid) = c.declare();
+            entry.sha256 = Some(sha256);
+            entry.sha256_mid = mid;
+        }
+        Ok(entry)
+    }
+}
+
+/// Where the bytes of one chunk are among the new files.
+struct Piece {
+    file: usize,
+    at: u64,
+    len: usize,
+}
+
+impl Piece {
+    fn read(&self, files: &[(String, NewFile)]) -> Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        match &files[self.file].1 {
+            NewFile::Bytes(b) => Ok(b[self.at as usize..self.at as usize + self.len].to_vec()),
+            NewFile::Disk(p, _) => {
+                let mut f = std::fs::File::open(p)?;
+                f.seek(SeekFrom::Start(self.at))?;
+                let mut out = vec![0u8; self.len];
+                f.read_exact(&mut out)?;
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Holders of a version from a gateway's answer to an accepted push.
+fn holders_of(v: &serde_json::Value) -> usize {
+    v["holders"].as_u64().unwrap_or(0) as usize
+}
+
+async fn send_single(client: &reqwest::Client, url: &str, body: Vec<u8>) -> Result<usize> {
+    let r = client
+        .post(url)
+        .header("content-type", "application/x-c0mpute-git-push")
+        .body(body)
+        .send()
+        .await?;
+    let status = r.status();
+    if !status.is_success() {
+        bail!("HTTP {status}: {}", r.text().await.unwrap_or_default().trim());
+    }
+    Ok(holders_of(&r.json().await.unwrap_or_default()))
+}
+
+/// A push sent in parts: see [`StagedHeader`].
+struct StagedPush<'a> {
+    header: Vec<u8>,
+    files: &'a [(String, NewFile)],
+    from: &'a HashMap<String, Piece>,
+    total: u64,
+}
+
+impl StagedPush<'_> {
+    /// Send it to one gateway. A part that fails is sent again, and a gateway
+    /// that forgot the push (it restarted) is asked what it still needs.
+    async fn send(&self, client: &reqwest::Client, url: &str) -> Result<usize> {
+        let mut last = anyhow!("not sent");
+        for attempt in 0..5u64 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(2 * attempt)).await;
+            }
+            match self.attempt(client, url).await? {
+                Ok(holders) => return Ok(holders),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// `Ok(Err(..))`: worth opening the push again.
+    async fn attempt(&self, client: &reqwest::Client, url: &str) -> Result<Result<usize>> {
+        use reqwest::StatusCode as S;
+        let r = client
+            .post(format!("{url}/staged"))
+            .header("content-type", "application/json")
+            .body(self.header.clone())
+            .send()
+            .await?;
+        let status = r.status();
+        if status == S::NOT_FOUND || status == S::METHOD_NOT_ALLOWED {
+            bail!(
+                "this repo is {} MiB and the gateway runs a c0mpute that takes repos up to {} MiB: it has to be updated first",
+                self.total >> 20,
+                MAX_SINGLE_PUSH_BYTES >> 20
+            );
+        }
+        if !status.is_success() {
+            let e = anyhow!("HTTP {status}: {}", r.text().await.unwrap_or_default().trim());
+            return if status == S::BAD_GATEWAY || status == S::SERVICE_UNAVAILABLE { Ok(Err(e)) } else { Err(e) };
+        }
+        let open: StagedOpen = r.json().await.context("the gateway's answer")?;
+        // In file order, so the disk is read forwards. What is missing there
+        // and not new here, the gateway fetches from the repo's holders.
+        let mut todo: Vec<&Piece> = open.missing.iter().filter_map(|h| self.from.get(h)).collect();
+        todo.sort_by_key(|p| (p.file, p.at));
+        let all: u64 = todo.iter().map(|p| p.len as u64).sum();
+        let (mut sent, mut told) = (0u64, 0u64);
+        for batch in todo.chunks((STAGED_PART_BYTES / FILE_CHUNK_BYTES).max(1)) {
+            let chunks = batch.iter().map(|p| p.read(self.files)).collect::<Result<Vec<_>>>()?;
+            let body = encode_chunks(&chunks);
+            drop(chunks);
+            let mut tries = 0u64;
+            loop {
+                let err = match client.post(format!("{url}/staged/{}", open.id)).body(body.clone()).send().await {
+                    Ok(r) if r.status().is_success() => break,
+                    Ok(r) => {
+                        let status = r.status();
+                        let e = anyhow!("HTTP {status}: {}", r.text().await.unwrap_or_default().trim());
+                        if status == S::GONE {
+                            return Ok(Err(e));
+                        }
+                        if !(status.is_server_error() && status != S::INSUFFICIENT_STORAGE) {
+                            return Err(e);
+                        }
+                        e
+                    }
+                    Err(e) => e.into(),
+                };
+                tries += 1;
+                if tries > 5 {
+                    return Err(err);
+                }
+                tokio::time::sleep(Duration::from_secs(2 * tries)).await;
+            }
+            sent += batch.iter().map(|p| p.len as u64).sum::<u64>();
+            if sent - told >= 256 * 1024 * 1024 || sent == all {
+                told = sent;
+                eprintln!("c0mpute: sent {} of {} MiB", sent >> 20, all >> 20);
+            }
+        }
+        // The gateway checks and publishes in the background: ask until done.
+        let mut lost = 0;
+        loop {
+            match client.post(format!("{url}/staged/{}/commit", open.id)).send().await {
+                Ok(r) if r.status() == S::ACCEPTED => lost = 0,
+                Ok(r) if r.status().is_success() => return Ok(Ok(holders_of(&r.json().await.unwrap_or_default()))),
+                Ok(r) => {
+                    let status = r.status();
+                    let e = anyhow!("HTTP {status}: {}", r.text().await.unwrap_or_default().trim());
+                    return if status == S::GONE || status == S::BAD_GATEWAY { Ok(Err(e)) } else { Err(e) };
+                }
+                Err(e) => {
+                    lost += 1;
+                    if lost > 10 {
+                        return Err(e.into());
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 }
 
 /// Phase timings on stderr when `C0MPUTE_GIT_TRACE` is set.

@@ -132,7 +132,8 @@ settled, the default counts announcements for filling, as every version before d
 | Site, free (v1 record) | 4 TiB while hosting is free in the beta (`BETA_FREE_HOSTING`); 64 GiB after |
 | Files per site | 10,000,000 |
 | One file | 128 GiB |
-| Small sites other features publish (ad creatives, app images, podcast shows, git repos) | 1 GiB, built in memory |
+| Small sites other features publish (ad creatives, app images, podcast shows) | 1 GiB, built in memory |
+| [Git repos](git-hosting.md#limits) | 100 GiB; over 1 GiB pushed in parts and striped |
 | Node budget | `[hosting] max_bytes`; `0` (default) = automatic, see [What a node holds](#what-a-node-holds-and-how-it-gives-it-back) |
 | Free-disk floor | a copy must leave max(10 GiB, 5% of the disk), capped at 50 GiB, free, whatever the budget says |
 | Giving space back | see [What a node holds](#what-a-node-holds-and-how-it-gives-it-back) |
