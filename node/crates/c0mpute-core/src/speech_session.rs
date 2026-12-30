@@ -93,6 +93,10 @@ struct ReadyLine {
 /// What the worker prints for each utterance.
 #[derive(Debug, Deserialize)]
 struct SaidLine {
+    /// The request this answers. Absent only when the worker could not parse
+    /// the request at all.
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     ok: bool,
     #[serde(default)]
@@ -213,8 +217,9 @@ impl WarmWorker {
         out: &std::path::Path,
     ) -> Result<Utterance> {
         self.next_id += 1;
+        let id = self.next_id.to_string();
         let mut request = serde_json::json!({
-            "id": self.next_id.to_string(),
+            "id": id,
             "text": text,
             "voice": voice,
             "locale": locale,
@@ -231,13 +236,27 @@ impl WarmWorker {
         )?;
         self.stdin.flush().await?;
 
-        let answer = tokio::time::timeout(say_timeout(voice, text), self.stdout.next_line())
-            .await
-            .context("the warm speech worker did not answer in time")?
-            .context("reading from the warm speech worker")?
-            .context("the warm speech worker exited mid-utterance")?;
-        let said: SaidLine = serde_json::from_str(&answer)
-            .with_context(|| format!("warm worker said {answer:.200}"))?;
+        // A caller that hangs up drops this future after the request went out,
+        // so the worker still renders that line and its answer stays in the
+        // pipe. Skip answers to earlier requests: taking one as ours put every
+        // later line, on every session sharing the worker, one answer behind,
+        // each looking for a WAV not written yet (HTTP 502, 2026-12-30). Each
+        // answer gets its own timeout, since an abandoned line renders first.
+        let said = loop {
+            let answer = tokio::time::timeout(say_timeout(voice, text), self.stdout.next_line())
+                .await
+                .context("the warm speech worker did not answer in time")?
+                .context("reading from the warm speech worker")?
+                .context("the warm speech worker exited mid-utterance")?;
+            let said: SaidLine = serde_json::from_str(&answer)
+                .with_context(|| format!("warm worker said {answer:.200}"))?;
+            match &said.id {
+                Some(other) if *other != id => {
+                    debug!(answered = %other, waiting_for = %id, "skipping the answer to an abandoned line");
+                }
+                _ => break said,
+            }
+        };
         if !said.ok {
             return Ok(Utterance::Failed(anyhow::anyhow!(
                 "the warm speech worker could not say it: {}",
@@ -753,15 +772,18 @@ mod tests {
     /// Stands in for the Python worker: writes a WAV to `out` the way
     /// soundfile does (failing if the directory is gone), answers `ok: false`
     /// for a line containing FAIL, and keeps serving either way.
+    /// A line containing SLOW takes a while, so a caller can hang up on it.
     const FAKE_WORKER: &str = r#"while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in *SLOW*) sleep 0.5 ;; esac
   out=$(printf '%s\n' "$line" | sed -n 's/.*"out":"\([^"]*\)".*/\1/p')
   case "$line" in
-    *FAIL*) echo '{"ok":false,"error":"the model choked on this line"}'; continue ;;
+    *FAIL*) echo '{"id":"'"$id"'","ok":false,"error":"the model choked on this line"}'; continue ;;
   esac
   if printf 'RIFF0000WAVE' > "$out" 2>/dev/null; then
-    echo '{"ok":true,"seconds":0.5,"ms":1}'
+    echo '{"id":"'"$id"'","ok":true,"seconds":0.5,"ms":1}'
   else
-    echo '{"ok":false,"error":"Error opening the output: System error"}'
+    echo '{"id":"'"$id"'","ok":false,"error":"Error opening the output: System error"}'
   fi
 done"#;
 
@@ -879,6 +901,29 @@ done"#;
         assert_eq!(ids(&store.list().await), both);
         assert!(store.say(&one, "again", "en-us", 1.0, None).await.unwrap().wav.starts_with(b"RIFF"));
         assert!(store.say(&two, "hello", "en-us", 1.0, None).await.unwrap().wav.starts_with(b"RIFF"));
+    }
+
+    #[tokio::test]
+    async fn a_line_the_caller_hung_up_on_does_not_put_later_lines_one_answer_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionStore::new();
+        let worker = fake_worker();
+        let one = add_session(&store, &worker, root.path()).await;
+        let two = add_session(&store, &worker, root.path()).await;
+
+        // The HTTP client times out: axum drops the handler, and this future.
+        let hung_up = tokio::time::timeout(
+            Duration::from_millis(150),
+            store.say(&one, "SLOW", "en-us", 1.0, None),
+        )
+        .await;
+        assert!(hung_up.is_err(), "the slow line should still have been rendering");
+
+        for id in [&one, &two, &one] {
+            // SLOW again, so a stale answer would be read before the WAV exists.
+            let spoken = store.say(id, "SLOW next", "en-us", 1.0, None).await.unwrap();
+            assert!(spoken.wav.starts_with(b"RIFF"));
+        }
     }
 
     #[tokio::test]
