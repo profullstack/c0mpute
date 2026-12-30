@@ -5,7 +5,7 @@ export default function PrivacyPage() {
     <div className="max-w-3xl mx-auto px-6 py-16 space-y-8 text-sm leading-7">
       <header className="space-y-2">
         <h1 className="text-2xl font-bold accent">privacy</h1>
-        <p className="comment">// last updated 2026-05-03 — v1 placeholder</p>
+        <p className="comment">// last updated 2026-12-29</p>
       </header>
 
       <Block title="what we collect">
@@ -26,7 +26,6 @@ export default function PrivacyPage() {
         <ul className="list-disc pl-6 space-y-1">
           <li>No tracking pixels on this website. No third-party analytics scripts.</li>
           <li>No CLI telemetry by default.</li>
-          <li>No long-lived bearer tokens — auth is signed-request envelopes per DIP-0007.</li>
         </ul>
       </Block>
 
@@ -59,12 +58,32 @@ export default function PrivacyPage() {
 
       <Block title="ChatGPT and Codex plugin">
         <p>
-          If you connect the c0mpute plugin, it can read your nodes, rented
-          machines, fine-tuning jobs, hosted sites and spendable balance when
-          you ask about them, and the answer goes to OpenAI so it can reply to
-          you. It never sends passwords, keys or connection details, and it
-          cannot change anything or spend money. Disconnect it any time by
-          revoking its key on <a href="/account">your account page</a>.
+          When you connect the plugin, OpenAI sends c0mpute the inputs for
+          each tool you use. These can include prompts, files, commands and
+          resource identifiers. c0mpute sends the results back to OpenAI.
+          Results can include account balances, job output, site URLs and
+          connection details. Check inputs and outputs for sensitive data
+          before sharing them.
+        </p>
+        <p>
+          <strong>Read-only access</strong> (<code>account:read</code>) lets
+          the plugin inspect your nodes, rentals, fine-tuning jobs, hosted
+          sites and balance. It cannot change resources or spend money.
+          Existing read-only connections stay read-only unless you authorize
+          a new connection with full access.
+        </p>
+        <p>
+          <strong>Full access</strong> (<code>mcp</code>) lets the plugin
+          create, change and delete resources within your account permissions.
+          It can publish files on public sites, run commands in authorized
+          workspaces and submit jobs to network workers. Paid actions such as
+          renting machines or running models can spend your c0mpute balance.
+          Review the price and duration before approving a charge.
+        </p>
+        <p>
+          Revoke the plugin key on <a href="/account">your account page</a>
+          to stop future access. Revoking access does not take down published
+          sites or stop active rentals. Manage those resources separately.
         </p>
       </Block>
 
