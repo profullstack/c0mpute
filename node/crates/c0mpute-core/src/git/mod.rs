@@ -31,7 +31,7 @@ use anyhow::{Context, Result, bail};
 use c0mpute_proto::Hash;
 use serde::{Deserialize, Serialize};
 
-use crate::hosting::site::{self, FILE_CHUNK_BYTES, FileEntry, SiteManifest, SiteRecord};
+use crate::hosting::site::{self, FILE_CHUNK_BYTES, FileEntry, Manifest, ManifestPart, SiteManifest, SiteRecord};
 
 /// Site names of git repos start with this, so a repo never collides with a
 /// static site of the same owner.
@@ -46,9 +46,46 @@ pub const REPACK_AFTER: usize = 16;
 pub const PUSH_MAGIC: &[u8] = b"C0GIT1\n";
 /// Default gateway when nothing is configured: the local node.
 pub const DEFAULT_GATEWAY: &str = "http://127.0.0.1:7777";
-/// Largest repo: the size above which hosting stripes a site across nodes.
-/// A push is held whole by the gateway it lands on, so repos stay unstriped.
-pub const MAX_REPO_BYTES: u64 = site::STRIPE_ABOVE;
+/// Largest repo. Above [`crate::hosting::stripe::stripe_above`] (1 GiB) a repo
+/// is a striped site, and is pushed in parts ([`StagedHeader`]) so neither the
+/// pusher nor the gateway ever holds more than one part in memory.
+pub const MAX_REPO_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+/// Largest repo a single `POST` may carry: that body is held whole by the
+/// gateway it lands on. It is all a gateway before staged pushes accepts.
+pub const MAX_SINGLE_PUSH_BYTES: u64 = site::STRIPE_ABOVE;
+/// Largest header of a staged push. A 100 GiB repo lists about 100,000 chunks
+/// (their hashes and SHA-256 states), some 12 MiB.
+pub const MAX_STAGED_HEADER_BYTES: usize = 48 * 1024 * 1024;
+/// Largest body of one part of a staged push.
+pub const MAX_STAGED_PART_BYTES: usize = 36 * 1024 * 1024;
+/// Chunk bytes the client puts in one part: small enough that a slow uplink
+/// gets one across well within a request timeout.
+pub const STAGED_PART_BYTES: usize = 8 * 1024 * 1024;
+/// Most files a repo version may have (packs, indexes and a few small ones).
+pub const MAX_REPO_FILES: usize = 10_000;
+/// Size git cuts packs at, so that sealing one, and fetching one again, is
+/// bounded however big the repo is. A single object larger than this still
+/// makes a larger pack.
+pub const PACK_BYTES: u64 = 256 * 1024 * 1024;
+
+static PACK_BYTES_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(PACK_BYTES);
+
+/// [`PACK_BYTES`], unless a test lowered it.
+pub fn pack_bytes() -> u64 {
+    PACK_BYTES_NOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Lower [`pack_bytes`] for this process (git takes no less than 1 MiB).
+/// Never call it outside tests.
+#[doc(hidden)]
+pub fn set_pack_bytes_for_tests(bytes: u64) {
+    PACK_BYTES_NOW.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A pack big enough to be left alone when the small ones are repacked.
+pub fn is_big_pack(bytes: u64) -> bool {
+    bytes >= pack_bytes() / 2
+}
 /// Tried after the local node when no gateway is configured, so a machine
 /// that runs no node can still push and clone.
 pub const PUBLIC_GATEWAY: &str = "https://gateway.c0mpute.com";
@@ -401,7 +438,12 @@ pub fn matches_entry(entry: &FileEntry, bytes: &[u8]) -> bool {
 pub struct RepoState {
     pub record: SiteRecord,
     /// The manifest JSON exactly as stored (its blake3 is `record.manifest`).
+    /// For a repo over 1 GiB this is the manifest's root and `parts` has the
+    /// rest; clients from before that refuse it by its version number.
     pub manifest: String,
+    /// The manifest parts the root names, in its order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
     #[serde(default)]
     pub holders: Vec<String>,
 }
@@ -435,12 +477,105 @@ impl RepoState {
         if Hash::of(self.manifest.as_bytes()).to_hex() != r.manifest {
             bail!("manifest does not match the signed record");
         }
-        let m = SiteManifest::from_bytes(self.manifest.as_bytes())?;
+        let m = assemble_manifest(self.manifest.as_bytes(), &self.parts)?;
         if m.total_bytes() != r.size || m.name != r.name {
             bail!("manifest does not match its record");
         }
         Ok(m)
     }
+}
+
+/// One manifest from a stored one: the root, and for a large repo the parts
+/// it names. Every part is checked against its hash in the root.
+pub fn assemble_manifest(root: &[u8], parts: &[String]) -> Result<SiteManifest> {
+    match Manifest::from_bytes(root)? {
+        Manifest::Inline(m) => {
+            if !parts.is_empty() {
+                bail!("a one-chunk manifest has no parts");
+            }
+            Ok(m)
+        }
+        Manifest::Parted(r) => {
+            if r.files > MAX_REPO_FILES as u64 {
+                bail!("a repo has at most {MAX_REPO_FILES} files");
+            }
+            if parts.len() != r.parts.len() {
+                bail!("the manifest names {} parts, {} given", r.parts.len(), parts.len());
+            }
+            let mut files = BTreeMap::new();
+            for (pr, bytes) in r.parts.iter().zip(parts) {
+                files.extend(ManifestPart::from_bytes(bytes.as_bytes(), pr)?.files);
+            }
+            if files.len() as u64 != r.files {
+                bail!("manifest parts overlap");
+            }
+            Ok(SiteManifest {
+                v: 1,
+                name: r.name,
+                files,
+            })
+        }
+    }
+}
+
+/// The body of `POST /git/v1/repos/<owner>/<repo>/staged`, which opens a push
+/// in parts. It carries everything that is signed, so the gateway knows whose
+/// push it is, how big it is and which chunks belong to it before it takes
+/// one byte of a pack; the chunks follow as [`encode_chunks`] bodies to
+/// `.../staged/<id>`, and `.../staged/<id>/commit` makes it the repo's version.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StagedHeader {
+    pub record: SiteRecord,
+    /// The stored manifest: its root, and its parts when it has any.
+    pub manifest: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
+    /// The ref map ([`DOC_PATH`]): the update rules are checked on it first.
+    pub doc: String,
+}
+
+/// The answer to an opened staged push.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StagedOpen {
+    /// Names the push in the calls that follow (its manifest's hash).
+    pub id: String,
+    /// Chunks the gateway does not have. Opening the same push again after an
+    /// interruption lists what is still missing.
+    pub missing: Vec<String>,
+}
+
+/// The body of one part of a staged push: chunks as u32-BE length + bytes.
+pub fn encode_chunks(chunks: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(chunks.iter().map(|c| c.len() + 4).sum());
+    push_chunks(&mut out, chunks);
+    out
+}
+
+fn push_chunks(out: &mut Vec<u8>, chunks: &[Vec<u8>]) {
+    for c in chunks {
+        out.extend_from_slice(&(c.len() as u32).to_be_bytes());
+        out.extend_from_slice(c);
+    }
+}
+
+pub fn decode_chunks(mut rest: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let Some((len, tail)) = rest.split_first_chunk::<4>() else {
+            bail!("truncated push body");
+        };
+        let n = u32::from_be_bytes(*len) as usize;
+        if n > FILE_CHUNK_BYTES {
+            bail!("chunk over {FILE_CHUNK_BYTES} bytes");
+        }
+        if tail.len() < n {
+            bail!("truncated push body");
+        }
+        let (chunk, tail) = tail.split_at(n);
+        out.push(chunk);
+        rest = tail;
+    }
+    Ok(out)
 }
 
 /// The body of `POST /git/v1/repos/<owner>/<repo>`.
@@ -460,10 +595,7 @@ pub fn encode_push(header: &PushHeader, chunks: &[Vec<u8>]) -> Vec<u8> {
     out.extend_from_slice(PUSH_MAGIC);
     out.extend_from_slice(&(h.len() as u32).to_be_bytes());
     out.extend_from_slice(&h);
-    for c in chunks {
-        out.extend_from_slice(&(c.len() as u32).to_be_bytes());
-        out.extend_from_slice(c);
-    }
+    push_chunks(&mut out, chunks);
     out
 }
 
@@ -489,14 +621,7 @@ pub fn decode_push(body: &[u8]) -> Result<(PushHeader, Vec<Vec<u8>>)> {
     }
     let header: PushHeader =
         serde_json::from_slice(take(&mut rest, hlen)?).context("push header")?;
-    let mut chunks = Vec::new();
-    while !rest.is_empty() {
-        let n = len(&mut rest)?;
-        if n > FILE_CHUNK_BYTES {
-            bail!("chunk over {FILE_CHUNK_BYTES} bytes");
-        }
-        chunks.push(take(&mut rest, n)?.to_vec());
-    }
+    let chunks = decode_chunks(rest)?.into_iter().map(<[u8]>::to_vec).collect();
     Ok((header, chunks))
 }
 
@@ -589,6 +714,34 @@ pub fn check_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_bodies_round_trip_and_truncation_is_refused() {
+        let chunks = vec![b"one".to_vec(), Vec::new(), vec![7; FILE_CHUNK_BYTES]];
+        let body = encode_chunks(&chunks);
+        assert_eq!(decode_chunks(&body).unwrap(), chunks.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        assert!(decode_chunks(&body[..body.len() - 1]).is_err());
+        assert!(decode_chunks(&[0, 0, 1]).is_err());
+        let over = ((FILE_CHUNK_BYTES + 1) as u32).to_be_bytes();
+        assert!(decode_chunks(&over).unwrap_err().to_string().contains("chunk over"));
+    }
+
+    #[test]
+    fn a_parted_manifest_assembles_only_from_its_own_parts() {
+        // More than INLINE_FILES files makes a parted manifest at any size.
+        let files: BTreeMap<String, FileEntry> =
+            (0..5_001).map(|i| (format!("objects/pack/f{i:05}"), file_entry("x", &[i as u8]).0)).collect();
+        let m = SiteManifest { v: 1, name: "git-big".into(), files };
+        let stored = m.stored();
+        assert!(stored.parts.len() > 1);
+        let parts: Vec<String> = stored.parts.iter().map(|p| String::from_utf8(p.clone()).unwrap()).collect();
+        assert_eq!(assemble_manifest(&stored.root, &parts).unwrap(), m);
+        assert!(assemble_manifest(&stored.root, &parts[1..]).is_err());
+        let mut swapped = parts.clone();
+        swapped.swap(0, 1);
+        assert!(assemble_manifest(&stored.root, &swapped).is_err());
+        assert!(assemble_manifest(&stored.root, &[]).is_err());
+    }
 
     #[test]
     fn urls_parse() {

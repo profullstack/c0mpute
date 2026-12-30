@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 
 use super::Hosting;
 use super::TARGET_REPLICAS;
-use super::site::{Manifest, SiteRecord};
+use super::site::SiteRecord;
 use crate::git::pack::{self, Commit, Kind, PackSet, TreeEntry};
 use crate::git::{self, RepoDoc};
 
@@ -235,9 +235,10 @@ async fn load(h: &Hosting, owner: &str, repo: &str, headers: &HeaderMap) -> Resu
         )
     };
     let manifest = h.manifest(&rec).await.map_err(unavailable)?;
-    let Manifest::Inline(m) = &*manifest else {
+    let Some(m) = h.repo_manifest(&rec, &manifest).await.map_err(unavailable)? else {
         return Err(message(StatusCode::NOT_FOUND, "Not a repo", ""));
     };
+    let m = &m;
     let base = base_url(headers);
     let copies = h.holders(&site_id).await.len();
     if git::is_legacy(m) {

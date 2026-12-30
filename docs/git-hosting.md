@@ -286,18 +286,42 @@ push rewrites the repo in the current layout (one full pack) with its whole hist
 | Route | |
 |---|---|
 | `GET /git/v1/repos` | repos this gateway knows: owner, repo, `c0mpute://` URL, clone path, seq, size, live copies, and `refused` / `refused_by` when replicas refuse the version under their content policy |
-| `GET /git/v1/repos/<owner>/<repo>` | `{record, manifest, holders}`: the signed record and the manifest JSON it pins |
+| `GET /git/v1/repos/<owner>/<repo>` | `{record, manifest, parts, holders}`: the signed record and the manifest JSON it pins (`parts` only for a repo over 1 GiB, whose `manifest` is the root that names them) |
 | `POST /git/v1/repos/<owner>/<repo>` | push: `C0GIT1\n`, u32-BE header length, header JSON `{record, manifest}`, then chunks as u32-BE length + bytes. 200 `{site_id, seq, holders}`; 400 malformed; 403 bad signature, pushes off, or refused under the gateway's content policy; 409 stale or rule broken; 502 a needed chunk unreachable, or the current version has no live copy yet (the text says when to push again); 507 over budget |
+| `POST /git/v1/repos/<owner>/<repo>/staged` | open a push in parts: JSON `{record, manifest, parts, doc}` (`doc` is the ref map). 200 `{id, missing}`: the chunk hashes this gateway lacks. Refusals as for a push, plus 413 over 100 GiB, 429 too many open |
+| `POST /git/v1/repos/<owner>/<repo>/staged/<id>` | chunks of that push, as u32-BE length + bytes, at most 36 MiB. 204; 400 a chunk the manifest does not list; 410 the push is not open here (any more): open it again; 507 over budget |
+| `POST /git/v1/repos/<owner>/<repo>/staged/<id>/commit` | publish it. 202 while it is being checked (ask again), then what a push answers |
 | `GET /git/v1/sites/<site_id>` | the same `{record, manifest, holders}` by hosting site id (old `c0mpute://<site id>` URLs); the client checks the id against the record |
-| `GET /git/<owner>/<repo>.git/<path>` | repo files for git's dumb HTTP protocol |
+| `GET /git/<owner>/<repo>.git/<path>` | repo files for git's dumb HTTP protocol; `Range` is honoured |
 | `GET /git/<owner>/<repo>` and `.../{tree,blob,raw,commits,commit}/...` | the [web view](#web-view) |
 
 ### Limits
 
-1 GiB per repo (`MAX_REPO_BYTES`: above that hosting would stripe the site across nodes,
-and a push is held whole by its gateway), and the gateway's hosting budget plus the
-per-owner limit. Repo names are 1-59 of `a-z`, `0-9` and `-`. SHA-1 repositories. Keep
-large binaries out of git.
+100 GiB per repo (`MAX_REPO_BYTES`), and the gateway's hosting budget plus the
+per-owner limit. Repo names are 1-59 of `a-z`, `0-9` and `-`. SHA-1 repositories.
+One file in the history of a **private** repo may be at most about 2 GiB (it is encrypted
+in memory).
+
+### Repos over 1 GiB
+
+- **They are pushed in parts.** The helper first sends the signed record, the manifest and
+  the ref map; the gateway checks the key, the size, the update rules and its room, and
+  answers which chunks it lacks. The chunks follow, 8 MiB a request, each admitted
+  against the budget and the free-disk floor before it is written. Neither side holds more
+  than a part in memory. A push cut short resumes when the same command retries; one that is
+  given up on is deleted by the gateway after ten idle minutes. Up to 1 GiB nothing changed:
+  one `POST`, which every version of c0mpute takes.
+- **They are [striped](hosting.md)**: hosting nodes hold 64 MiB groups of them, three copies
+  of each, rather than the whole repo.
+- **The gateway you push to and the ones people clone from must run a version with this.**
+  An older gateway takes no push over 1 GiB (the helper says so) and answers "no such repo"
+  for one; an older helper refuses its manifest version. Hosting nodes need nothing new.
+- **Disk:** the helper writes the packs it sends inside `.git` first, so a first push needs
+  about the repo's size free there.
+- Git cuts packs at 256 MiB, and once there are 16 small packs only those are rewritten, so
+  a large repo is not sent again in full every few pushes. Objects a force push left behind
+  in a large pack stay there.
+
 ## Paying hosts
 
 Repos are hosting sites, so free copies are kept by volunteers exactly like free sites, and
@@ -308,7 +332,8 @@ published today is a free (v1) site.
 ## Not yet
 
 - **Smart HTTP.** Clones are dumb HTTP: a clone downloads every pack (bounded by repacking
-  every 16 pushes), there is no object negotiation. Fine at the 1 GiB repo cap.
+  small packs every 16 pushes), there is no object negotiation: a first clone of a large
+  repo is all of it.
 - **Collaborators.** One key writes a repo (from any of your machines: `c0mpute git key import`). Multi-writer repos need a signed writer list in
   the ref map and gateways checking it.
 - **Server-side fast-forward.** Gateways enforce `prev` and pack retention, not commit
