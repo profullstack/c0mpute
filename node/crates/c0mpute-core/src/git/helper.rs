@@ -48,7 +48,6 @@ fn load(
     Ok(s)
 }
 
-/// `git config c0mpute.public`: `Some(true)` makes a new repo public.
 /// What an accepted push means for copies right now. It used to say "the
 /// network keeps 3 copies" whatever the gateway answered, also for a repo
 /// that had one copy, or none a minute later (c0mpute#1032).
@@ -60,6 +59,7 @@ fn held_note(holders: usize) -> String {
     }
 }
 
+/// `git config c0mpute.public`: `Some(true)` makes a new repo public.
 fn public_setting(local: &Local) -> Option<bool> {
     match local.git(&["config", "--bool", "c0mpute.public"]).ok()?.as_str() {
         "true" => Some(true),
