@@ -24,7 +24,7 @@ export default async function AutoEarnPage() {
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-12 space-y-8">
       <header className="space-y-2">
         <h1 className="text-2xl font-bold accent">Auto Earn</h1>
-        <p className="comment">// rent capacity from other markets when it pays, sell your idle capacity to them, inside a budget you set</p>
+        <p className="comment">// one switch: your nodes also earn on other marketplaces, inside a budget you set</p>
         <DashboardTabs active="/dashboard/auto-earn" />
       </header>
       <AutoEarnDashboard />

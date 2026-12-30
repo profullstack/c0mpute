@@ -207,7 +207,8 @@ export function AutoEarnDashboard() {
 
   const { budget, routes } = doc;
   const tz = budget.policy?.timezone;
-  const anyOn = routes.switches.enable_import || routes.switches.enable_export || routes.switches.enable_cross_market;
+  // On = really trading was asked for in some direction; practice mode counts as off.
+  const on = routes.mode === "live" && (routes.switches.enable_import || routes.switches.enable_export || routes.switches.enable_cross_market);
   const putRoutes = (body: Record<string, unknown>) => act(async () => void (await call("/api/v1/auto-earn/routes", { method: "PUT", body: JSON.stringify(body) })));
   const budgetBody = (dryRun: boolean) => ({
     daily: form.daily.trim() || null,
@@ -242,87 +243,26 @@ export function AutoEarnDashboard() {
         </p>
       )}
 
-      <section aria-label="mode" className={`space-y-2 text-sm p-3 !border ${anyOn ? "border-[var(--color-accent)]" : "border-[var(--color-rule)]"}`}>
-        {!anyOn ? (
-          <p>
-            <b>Auto Earn is off.</b> No direction is switched on, so nothing is bought and nothing is listed.
+      <section aria-label="Auto Earn switch" className={`flex flex-wrap items-center justify-between gap-4 p-4 !border ${on ? "border-[var(--color-accent)]" : "border-[var(--color-rule)]"}`}>
+        <div className="space-y-1 text-sm max-w-2xl">
+          <p className="text-lg">
+            Auto Earn is <b className={on ? "accent" : ""}>{on ? "on" : "off"}</b>
           </p>
-        ) : routes.effective_mode === "live" ? (
-          <p>
-            <b className="accent">Live.</b> Your nodes may buy and sell on the routes you approved, inside your budget.
-          </p>
-        ) : (
-          <p>
-            <b>Shadow mode.</b> Your nodes work out what they would do and log it. They buy nothing and sell nothing.
-          </p>
-        )}
-        {routes.mode === "live" && routes.effective_mode !== "live" && (
+          {!on ? (
+            <p>Turn it on to sell your idle capacity on other marketplaces, and rent from them when it pays.</p>
+          ) : routes.effective_mode === "live" ? (
+            <p>Your nodes trade on other marketplaces for you, inside your budget.</p>
+          ) : (
+            <p>Nothing more for you to do. No outside marketplace has passed its test sale yet, so nothing is bought or sold there. The first one that passes starts by itself.</p>
+          )}
           <p className="comment">
-            // you asked for live, but it is blocked: {routes.live_blocked_reason}
+            {budget.status.purchases_enabled ? "// spends at most your budget below" : "// spends nothing: no budget is set below"}. Your nodes earn on c0mpute either way
           </p>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="comment">mode:</span>
-          {(["shadow", "live"] as const).map((m) => (
-            <button key={m} type="button" disabled={busy || routes.mode === m} aria-pressed={routes.mode === m} className={`${BTN} ${routes.mode === m ? "accent border-[var(--color-accent)]" : ""}`} onClick={() => void putRoutes({ mode: m })}>
-              {m}
-            </button>
-          ))}
-          <span className="comment">
-            platform fee: {doc.fee_bps / 100}% of gross, charged once; exports: {doc.export_fee_bps / 100}% (you are paid on your own market account)
-          </span>
         </div>
+        <button type="button" role="switch" aria-checked={on} disabled={busy} className="!border border-[var(--color-accent)] px-6 py-3 accent text-base disabled:opacity-50" onClick={() => void putRoutes({ enabled: !on })}>
+          {busy ? "saving…" : on ? "Turn off" : "Turn on"}
+        </button>
       </section>
-
-      <Section id="ae-readiness" title="Readiness" note="each direction is switched on by itself and needs its own approved routes">
-        <div className="overflow-x-auto">
-          <table className={`${TABLE} min-w-[640px]`}>
-            <thead>
-              <tr>
-                <th scope="col">direction</th>
-                <th scope="col">switch</th>
-                <th scope="col" className="!text-right">approved routes</th>
-                <th scope="col">blocked by</th>
-                <th scope="col">
-                  <span className="sr-only">change</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody className={ROWS}>
-              {DIRECTIONS.map((d) => {
-                const on = routes.switches[d.flag];
-                const approved = routes.approvals.filter((a) => a.direction === d.key && a.approved).length;
-                const blocked = !on
-                  ? "switched off"
-                  : approved === 0
-                    ? "no approved route"
-                    : d.key !== "export" && !budget.status.purchases_enabled
-                      ? `budget: ${budget.status.disabled_reason ?? "purchases disabled"}`
-                      : routes.effective_mode !== "live"
-                        ? routes.mode === "live"
-                          ? (routes.live_blocked_reason ?? "shadow mode")
-                          : "shadow mode: decisions are logged only"
-                        : "";
-                return (
-                  <tr key={d.key}>
-                    <th scope="row">
-                      {d.label} <span className="comment">// {d.what}</span>
-                    </th>
-                    <td>{on ? <span className="accent">on</span> : "off"}</td>
-                    <td className="text-right">{approved}</td>
-                    <td>{blocked || <span className="accent">ready</span>}</td>
-                    <td className="text-right">
-                      <button type="button" disabled={busy} className={BTN} onClick={() => void putRoutes({ [d.flag]: !on })}>
-                        turn {on ? "off" : "on"}
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </Section>
 
       <Section
         id="ae-budget"
@@ -456,75 +396,6 @@ export function AutoEarnDashboard() {
         </form>
       </Section>
 
-      <Section id="ae-routes" title="Routes" note="a route is one direction between two markets. Approving it does not approve the way back">
-        {routeRows.length === 0 ? (
-          <p className="comment text-sm">// no route approved yet</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className={`${TABLE} min-w-[560px]`}>
-              <thead>
-                <tr>
-                  <th scope="col">route</th>
-                  <th scope="col">direction</th>
-                  <th scope="col">approval</th>
-                  <th scope="col">canary</th>
-                  <th scope="col">
-                    <span className="sr-only">change</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody className={ROWS}>
-                {routeRows.map((r) => (
-                  <tr key={r.route}>
-                    <th scope="row">{r.route.replace("->", " to ")}</th>
-                    <td>{r.direction.replace("_", " ")}</td>
-                    <td>{r.approved ? <span className="accent">approved</span> : r.stored ? "revoked" : "not approved"}</td>
-                    <td>{r.qualified ? "qualified" : "not qualified"}</td>
-                    <td className="text-right">
-                      <button type="button" disabled={busy} className={BTN} onClick={() => void putRoutes({ route: r.route, approved: !r.approved })}>
-                        {r.approved ? "revoke" : "approve"}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-        <form
-          className="flex flex-wrap items-end gap-3 text-sm"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (newRoute) void putRoutes({ route: newRoute.route, approved: true });
-          }}
-        >
-          <label className="flex flex-col gap-1">
-            <span>from</span>
-            <select className={INPUT} value={from} onChange={(e) => setFrom(e.target.value)}>
-              {VENUES.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="flex flex-col gap-1">
-            <span>to</span>
-            <select className={INPUT} value={to} onChange={(e) => setTo(e.target.value)}>
-              {VENUES.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button type="submit" disabled={busy || !newRoute} className={`${BOX} px-3 py-1`}>
-            approve route
-          </button>
-          <span className="comment">{newRoute ? `// ${newRoute.direction.replace("_", " ")}` : "// pick two different markets"}</span>
-        </form>
-      </Section>
-
       <Section id="ae-earnings" title="Earnings" note="realized is confirmed or paid money only. Estimates and balances a market still holds are shown apart and never added to it">
         <div className="flex flex-wrap items-center gap-2 text-sm">
           {WINDOWS.map((w) => (
@@ -611,6 +482,130 @@ export function AutoEarnDashboard() {
             <b>{doc.unmatched_funds.length} unmatched payment{doc.unmatched_funds.length === 1 ? "" : "s"}</b> on your market accounts match no receipt. They are in the JSON download and are not counted above.
           </p>
         )}
+      </Section>
+
+      <details className="space-y-10">
+        <summary className="cursor-pointer text-sm">Advanced: directions, routes, nodes and what they decided</summary>
+        <p className="comment text-sm">
+          // platform fee: {doc.fee_bps / 100}% of gross, charged once; exports: {doc.export_fee_bps / 100}% (you are paid on your own market account)
+        </p>
+      <Section id="ae-readiness" title="Readiness" note="each direction is switched on by itself and needs its own approved routes">
+        <div className="overflow-x-auto">
+          <table className={`${TABLE} min-w-[640px]`}>
+            <thead>
+              <tr>
+                <th scope="col">direction</th>
+                <th scope="col">switch</th>
+                <th scope="col" className="!text-right">approved routes</th>
+                <th scope="col">blocked by</th>
+                <th scope="col">
+                  <span className="sr-only">change</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody className={ROWS}>
+              {DIRECTIONS.map((d) => {
+                const on = routes.switches[d.flag];
+                const approved = routes.approvals.filter((a) => a.direction === d.key && a.approved).length;
+                const blocked = !on
+                  ? "switched off"
+                  : approved === 0
+                    ? "no approved route"
+                    : d.key !== "export" && !budget.status.purchases_enabled
+                      ? `budget: ${budget.status.disabled_reason ?? "purchases disabled"}`
+                      : routes.effective_mode !== "live"
+                        ? routes.mode === "live"
+                          ? "waiting for a test sale"
+                          : "practice only: turn Auto Earn on"
+                        : "";
+                return (
+                  <tr key={d.key}>
+                    <th scope="row">
+                      {d.label} <span className="comment">// {d.what}</span>
+                    </th>
+                    <td>{on ? <span className="accent">on</span> : "off"}</td>
+                    <td className="text-right">{approved}</td>
+                    <td>{blocked || <span className="accent">ready</span>}</td>
+                    <td className="text-right">
+                      <button type="button" disabled={busy} className={BTN} onClick={() => void putRoutes({ [d.flag]: !on })}>
+                        turn {on ? "off" : "on"}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </Section>
+
+      <Section id="ae-routes" title="Routes" note="a route is one direction between two markets. Approving it does not approve the way back">
+        {routeRows.length === 0 ? (
+          <p className="comment text-sm">// no route approved yet</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className={`${TABLE} min-w-[560px]`}>
+              <thead>
+                <tr>
+                  <th scope="col">route</th>
+                  <th scope="col">direction</th>
+                  <th scope="col">approval</th>
+                  <th scope="col">test sale</th>
+                  <th scope="col">
+                    <span className="sr-only">change</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody className={ROWS}>
+                {routeRows.map((r) => (
+                  <tr key={r.route}>
+                    <th scope="row">{r.route.replace("->", " to ")}</th>
+                    <td>{r.direction.replace("_", " ")}</td>
+                    <td>{r.approved ? <span className="accent">approved</span> : r.stored ? "revoked" : "not approved"}</td>
+                    <td>{r.qualified ? "passed" : "not yet"}</td>
+                    <td className="text-right">
+                      <button type="button" disabled={busy} className={BTN} onClick={() => void putRoutes({ route: r.route, approved: !r.approved })}>
+                        {r.approved ? "revoke" : "approve"}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <form
+          className="flex flex-wrap items-end gap-3 text-sm"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (newRoute) void putRoutes({ route: newRoute.route, approved: true });
+          }}
+        >
+          <label className="flex flex-col gap-1">
+            <span>from</span>
+            <select className={INPUT} value={from} onChange={(e) => setFrom(e.target.value)}>
+              {VENUES.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1">
+            <span>to</span>
+            <select className={INPUT} value={to} onChange={(e) => setTo(e.target.value)}>
+              {VENUES.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button type="submit" disabled={busy || !newRoute} className={`${BOX} px-3 py-1`}>
+            approve route
+          </button>
+          <span className="comment">{newRoute ? `// ${newRoute.direction.replace("_", " ")}` : "// pick two different markets"}</span>
+        </form>
       </Section>
 
       <Section id="ae-nodes" title="Nodes" note="each node reports its own Auto Earn daemon. A report older than 5 minutes is stale">
@@ -709,6 +704,7 @@ export function AutoEarnDashboard() {
           </div>
         )}
       </Section>
+      </details>
     </div>
   );
 }
