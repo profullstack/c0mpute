@@ -21,7 +21,7 @@
     },
     "apps/desktop": {
       "name": "@c0mpute/desktop",
-      "version": "0.3.233",
+      "version": "0.3.239",
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@types/bun": "latest",
@@ -37,7 +37,7 @@
     },
     "apps/tui": {
       "name": "@c0mpute/tui",
-      "version": "0.3.233",
+      "version": "0.3.239",
       "bin": {
         "c0mpute-tui": "./src/index.ts",
       },
@@ -51,7 +51,7 @@
     },
     "apps/web": {
       "name": "c0mpute",
-      "version": "0.3.233",
+      "version": "0.3.239",
       "dependencies": {
         "@akashnetwork/chain-sdk": "1.0.0-alpha.47",
         "@c0mpute/dbml-engine": "workspace:*",
@@ -71,7 +71,7 @@
         "@profullstack/gated-digital-assets": "^0.1.0",
         "@profullstack/modern-css": "0.2.0",
         "@profullstack/tron-agent": "^0.1.0",
-        "@profullstack/x402-gateway": "^0.20.0",
+        "@profullstack/x402-gateway": "^0.25.0",
         "@simplewebauthn/browser": "14.0.0",
         "@simplewebauthn/server": "14.0.3",
         "@sqlitecloud/drivers": "^1.0.982",
@@ -95,28 +95,28 @@
     },
     "packages/captcha": {
       "name": "@profullstack/c0mpute-captcha",
-      "version": "0.3.233",
+      "version": "0.3.239",
       "bin": {
         "c0mpute-captcha": "./bin/c0mpute-captcha.js",
       },
     },
     "packages/dbml-engine": {
       "name": "@c0mpute/dbml-engine",
-      "version": "0.3.233",
+      "version": "0.3.239",
       "dependencies": {
         "@dbml/core": "13.1.0",
       },
     },
     "packages/git-coinpay": {
       "name": "@profullstack/c0mpute-git-coinpay",
-      "version": "0.3.233",
+      "version": "0.3.239",
       "bin": {
         "c0mpute-git-coinpay": "cli.mjs",
       },
     },
     "packages/sealed": {
       "name": "@profullstack/c0mpute-sealed",
-      "version": "0.3.233",
+      "version": "0.3.239",
       "dependencies": {
         "@noble/curves": "^1.9.7",
         "@noble/hashes": "^1.8.0",
@@ -124,7 +124,7 @@
     },
     "packages/shared": {
       "name": "@c0mpute/shared",
-      "version": "0.3.233",
+      "version": "0.3.239",
       "devDependencies": {
         "typescript": "^7.0.2",
       },
@@ -433,7 +433,7 @@
 
     "@profullstack/cross-promo": ["@profullstack/cross-promo@0.2.0", "", { "bin": { "cross-promo": "bin/cross-promo.js" } }, "sha512-+9o0utY0e10bhuwZ6bZp5wnsgnINBgwluMOkO5lDNfiMYrhLzUgeqQLdrmOuCxl4KysOBF14QIYNwZbPlNxa2w=="],
 
-    "@profullstack/footer": ["@profullstack/footer@0.9.2", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-aCapyIZki2x3MerVf1aDLfwnr8XdC1NCppwcDE6B0PIM/jSaKM+vbdN54fyhAJFVSa0Iiw3q+MuXF6FFWsF7pg=="],
+    "@profullstack/footer": ["@profullstack/footer@0.10.2", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-J+bUwsnGHnrosB6dD5gjZsBcxOp7/P93U6+YqHUKL0o+Wf/4fhid+hoFzMJEqu/zHlEc5j6PCE5imJhZs6y+VA=="],
 
     "@profullstack/gated-digital-assets": ["@profullstack/gated-digital-assets@0.1.0", "", {}, "sha512-cGyCHDLUQo8JT7KCNPQYUfPaWkje7rmp0omPTRalTlOMQXBdI0+dqf0IeM52C9TzBd+Jgz82MOPThYPxhjx9mg=="],
 
@@ -447,7 +447,7 @@
 
     "@profullstack/voice-agent": ["@profullstack/voice-agent@0.1.1", "", { "bin": { "voice-agent": "dist/cli.js" } }, "sha512-Y1kwefvlXNRNNMG6M43JsNwf2dJmkFLCkum9bFsP2i6P6D7L7HzIq6QSR6YbZEy/MrvZG6STYAcVFbnJJtXnoA=="],
 
-    "@profullstack/x402-gateway": ["@profullstack/x402-gateway@0.20.0", "", { "dependencies": { "@profullstack/keys": "^0.1.0" } }, "sha512-gdOAsrxwBw4REZJHSpFR8HnC5lmuqQJGDPV8SAqZX6CQTi4HY7ztwysGcd9dp70EDYugYcHERC5hIrFtAFi1dA=="],
+    "@profullstack/x402-gateway": ["@profullstack/x402-gateway@0.25.0", "", { "dependencies": { "@profullstack/keys": "^0.1.0" } }, "sha512-xgHkJwy3fm1troFXgJJF0iPNksXtdH1JXsIJbmWAeArsdR4Zdy9SpUXD9ee3uGM1PJCXZl2Y5jxXgJpvcg+w+Q=="],
 
     "@scure/base": ["@scure/base@2.5.1", "", {}, "sha512-pi38Cjk4fPUzffos11L3gf7w5WQMcY1PUG96T7FNb7OOdUxpvJaKg/SCSU/O8xaDqoJdcfDj1w3bz75wYW6fqQ=="],
 
